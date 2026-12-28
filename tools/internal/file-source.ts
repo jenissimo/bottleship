@@ -12,7 +12,7 @@
  * at byte 0 without a multi-GB carve-out copy first.
  */
 
-import { openSync, readSync, fstatSync } from "node:fs";
+import { closeSync, openSync, readSync, fstatSync } from "node:fs";
 import type { RandomAccessSource } from "@bottleship/formats/unpack/source";
 
 export class FileSource implements RandomAccessSource {
@@ -39,5 +39,10 @@ export class FileSource implements RandomAccessSource {
             got += n;
         }
         return got === out.length ? out : out.subarray(0, got);
+    }
+
+    /** Windows keeps an open file from being replaced. */
+    close(): void {
+        closeSync(this.fd);
     }
 }

@@ -8,6 +8,10 @@ import { GpuWriteLedger } from "../../../core/gpu/gpu-write-ledger";
 import { registerBackendQualitySupport } from "../shared/quality-capabilities";
 import { withShader, type PipelineRecipe } from "../shared/shader-modules";
 import type { PipelineBuild } from "./pipeline-builds";
+import { pipelineLibrary } from "../shared/pipeline-library";
+import {
+    linkTitleProgram, programRecipe, programVertexBuffers, titlePipeline, type ProgramLink, type TitleState,
+} from "./title-programs";
 import { EmulatorConfig } from "../../../core/emulator-config-manager";
 // Side-effect import: the surface-side device-loss observer. A pure-d3d9 title never loads the
 // ddraw executor, but its render targets and the texture-handle registry are the same objects.
@@ -114,7 +118,7 @@ import { recordGpuError } from "../../../core/gpu-error-log";
 import { D3DSWAPEFFECT_DISCARD, d3d9SwapEffectDiscardsBackBuffer, readD3d9SwapEffect } from "../../../modules/d3d9/presentation-params";
 import { statsOverlay } from "../../../core/stats-overlay";
 import {
-    compileVertexShader, compilePixelShader, linkProgram, computeCubeMask, computeVolumeMask,
+    compileVertexShader, compilePixelShader, computeCubeMask, computeVolumeMask,
     computeVertexVolumeMask,
     CompiledVs, CompiledPs, LinkResult, RawVertexElement, PROG_BIND,
 } from "./shader";
@@ -2670,11 +2674,17 @@ export class D3D9Device {
         return tokens;
     }
 
+    /** The device that draws, not the front that records for it, knows the title's pipelines. */
+    private buildProgramsAhead(): void {
+        if (this.role !== "front") this.backendExecutor.buildProgramsAhead("d3d9", (shader) => this.packedConstantsOf(shader));
+    }
+
     createVertexShader(bytecodePtr: number, mem: Uint8Array): { hr: number; handle: number; bytecode: Uint32Array } {
         return this.createVertexShaderFromTokens(this.captureShaderTokens(bytecodePtr, mem));
     }
 
     createVertexShaderFromTokens(bytecode: Uint32Array): { hr: number; handle: number; bytecode: Uint32Array } {
+        this.buildProgramsAhead();
         try {
             if (bytecode.length === 0) throw new Error("shader bytecode has no END token");
             const compiled = compileVertexShader(bytecode);
@@ -2701,6 +2711,7 @@ export class D3D9Device {
     }
 
     createPixelShaderFromTokens(bytecode: Uint32Array): { hr: number; handle: number; bytecode: Uint32Array } {
+        this.buildProgramsAhead();
         try {
             if (bytecode.length === 0) throw new Error("shader bytecode has no END token");
             const compiled = compilePixelShader(bytecode);
@@ -4911,16 +4922,19 @@ export class D3D9Device {
     captureIndexedUpBytes(
         primitiveType: number, minVertexIndex: number, numVertices: number, primitiveCount: number,
         indexDataPtr: number, indexIs32: boolean, vertexDataPtr: number, stride: number,
+        ringSources?: { index: Uint8Array; vertex: Uint8Array },
     ): { index: Uint8Array; vertex: Uint8Array } | null {
         const idxCount = d3dPrimitiveVertexCount(primitiveType, primitiveCount);
         const indexBytes = idxCount * (indexIs32 ? 4 : 2);
         const vertexBytes = (minVertexIndex + numVertices) * stride;
         if (!Number.isSafeInteger(indexBytes) || indexBytes <= 0 || !Number.isSafeInteger(vertexBytes) || vertexBytes <= 0) return null;
-        const mem = this.memory;
-        if (!isValidAddress(mem, indexDataPtr, indexBytes) || !isValidAddress(mem, vertexDataPtr, vertexBytes)) return null;
+        const vertexMem = ringSources?.vertex ?? this.memory;
+        const indexMem = ringSources?.index ?? vertexMem;
+        if (!this.upSourceInRange(indexMem, ringSources?.index, indexDataPtr, indexBytes)
+            || !this.upSourceInRange(vertexMem, ringSources?.vertex, vertexDataPtr, vertexBytes)) return null;
         return {
-            index: mem.slice(indexDataPtr, indexDataPtr + indexBytes),
-            vertex: mem.slice(vertexDataPtr, vertexDataPtr + vertexBytes),
+            index: indexMem.slice(indexDataPtr, indexDataPtr + indexBytes),
+            vertex: vertexMem.slice(vertexDataPtr, vertexDataPtr + vertexBytes),
         };
     }
 
@@ -5802,6 +5816,7 @@ export class D3D9Device {
             entry.view = null;
             entry.dirty = true;
         }
+        this.stageWindowResolved = 0;
         this.arenaSamplerBankGeneration++;
     }
 
@@ -8732,7 +8747,8 @@ export class D3D9Device {
         indexIs32: boolean,
         vertexDataPtr: number,
         stride: number,
-        /** Split twin: the index and vertex spans copied at the call; the pointers are offsets into them. */
+        /** Where the index and vertex bytes were copied to at the call (the WBUF ring, or a split
+         *  twin's record); the pointers are offsets into them. */
         upSources?: { index: Uint8Array; vertex: Uint8Array },
     ): number {
         if (this.gpuGone) return d3d9DropDraw("drawIndexedPrimitiveUP:deviceLost");
@@ -11202,7 +11218,7 @@ export class D3D9Device {
                 this.pipelineBuild(gpuDevice, withShader(recipe, shaderModule), null, "ffp-pipeline"),
                 hasTexture, false, ffpStageCount,
                 layoutStrides(vertexBuffers), layoutAttributeEnds(vertexBuffers), undefined, cubeMask,
-                { recipe, source: countingSource });
+                { recipe, source: countingSource, title: null });
             d3d9NoteFfpSamplerDims(cubeMask);
             this.pipelineCache.set(cacheKey, pipelineId);
             return pipelineId;
@@ -11691,7 +11707,9 @@ export class D3D9Device {
         try {
             const colorTargets = this.activeColorTargetStates(ps?.analysis.writesColor);
             const boundColorTargets = colorTargets?.reduce<number>((mask, target, i) => target ? mask | 1 << i : mask, 0);
-            const link = linkProgram({ vs, ps, declElements, streamStride: stride, streamStrides, alphaTest, cubeMask, volumeMask, vertexVolumeMask, comparisonSamplers, samplerStates, projectedStages, ffpStageCount: hybridStages || undefined, preTransformed, pointExpansion, pointSpriteEnable, clipPlanes, depthBias, boundColorTargets, packedConstants: this.packedConstantsOf(vs), packedPixelConstants: ps && this.packedConstantsOf(ps) });
+            const program: ProgramLink = { declElements, streamStride: stride, streamStrides, alphaTest, cubeMask, volumeMask, vertexVolumeMask, comparisonSamplers, samplerStates, projectedStages, ffpStageCount: hybridStages || undefined, preTransformed, pointExpansion, pointSpriteEnable, clipPlanes, depthBias, boundColorTargets };
+            const packing = (shader: CompiledVs | CompiledPs) => this.packedConstantsOf(shader);
+            const link = linkTitleProgram(program, vs, ps, packing);
             const diagnostic = this.shaderOutputOverride;
             if (diagnostic && diagnostic.vs === this.activeVertexShader && diagnostic.ps === this.activePixelShader) {
                 if (!/return (?:oC0|r0);/.test(link.wgsl)) {
@@ -11719,24 +11737,14 @@ export class D3D9Device {
                 if (cullD3D === D3DCULL_CW) cullMode = "front";
                 else if (cullD3D === D3DCULL_CCW) cullMode = "back";
             }
-            // One layout per stream the declaration spans. A declaration addresses its elements
-            // as (stream, offset) and each stream steps by ITS OWN stride, so folding them into
-            // a single slot-0 layout reads every non-zero stream's attributes out of stream 0 —
-            // and sizes the draw against the wrong stride, which WebGPU rejects (invalidating
-            // the whole frame's command buffer, not just the draw).
-            const buffers: (GPUVertexBufferLayout | null)[] = applyStepModes(streamStrides
-                ? link.vertexBuffers
-                : [{
-                    arrayStride: (stride && stride > 0) ? stride : link.arrayStride,
-                    attributes: link.vertexAttributes,
-                }], this.streams.freq);
+            // A draw sized against the wrong stride is one WebGPU rejects, and the whole frame's
+            // command buffer with it.
+            const buffers = programVertexBuffers(program, link, this.streams.freq);
             if (!validateWebGpuVertexBufferStrides(buffers, "programmable")) return -1;
             const depthStencil = buildDepthStencilState(this.activeDepthTargetFormat(), this.getRS, depthBias);
             pair.pipelineState = { colorTargets, vertexBuffers: buffers, depthStencil };
-            const recipe: PipelineRecipe = {
-                layout: pipelineLayout,
-                vertex: { entryPoint: "vs_main", buffers },
-                fragment: { entryPoint: "fs_main", targets: colorTargets },
+            const state: TitleState = {
+                targets: colorTargets,
                 primitive: {
                     topology, frontFace: "cw", cullMode,
                     ...(topology === "triangle-strip" ? { stripIndexFormat: "uint16" as const } : {}),
@@ -11747,22 +11755,25 @@ export class D3D9Device {
                 },
                 depthStencil,
             };
+            const recipe = programRecipe(pipelineLayout, buffers, state);
+            const descriptor = withShader(recipe, module);
+            const screen = this.renderTargetIndices[0] === null ? this.backend.getFormat() : null;
+            const instanced = buffers.flatMap((buffer, stream) => buffer?.stepMode === "instance" ? [stream] : []);
+            const title = diagnostic ? null : titlePipeline("d3d9", { link: program, instanced }, vs, ps, state, screen);
+            if (title) pipelineLibrary.rememberSource(descriptor, title);
             pair.build = "built";
             const pipelineId = this.backendExecutor.registerPipeline(
-                this.pipelineBuild(gpuDevice, withShader(recipe, module), pair, `programmable-pipeline:${pair.handle}`),
+                this.pipelineBuild(gpuDevice, descriptor, pair, `programmable-pipeline:${pair.handle}`),
                 link.hasTexture, true, 1, layoutStrides(buffers), layoutAttributeEnds(buffers), arenaIdentity, 0,
-                { recipe, source: link.wgsl });
+                { recipe, source: link.wgsl, title });
             // Exact programmable MegaBatch variant. A new shader stage costs the driver tens of
             // milliseconds, so it is built for the first arena run that would draw with it; the
             // inputs are captured here because GPURenderPipeline is opaque and cannot be cloned.
-            const hasInstanceRateStream = buffers.some(buffer => buffer?.stepMode === "instance");
-            if (!diagnostic && !preTransformed && !pointExpansion && !hasInstanceRateStream
+            if (!diagnostic && !preTransformed && !pointExpansion && instanced.length === 0
                 && !vs.analysis.readsIntegerBooleanBank) {
-                const megaOptions: Parameters<typeof linkProgram>[0] = {
-                    vs, ps, declElements, streamStride: stride, streamStrides: streamStrides?.slice() ?? null, alphaTest,
-                    cubeMask, volumeMask, vertexVolumeMask, comparisonSamplers: new Map(comparisonSamplers), samplerStates,
-                    projectedStages, ffpStageCount: hybridStages || undefined,
-                    pointSpriteEnable, clipPlanes, depthBias, boundColorTargets, vsConstantMode: "instance-storage",
+                const megaProgram: ProgramLink = {
+                    ...program, streamStrides: streamStrides?.slice() ?? null, comparisonSamplers: new Map(comparisonSamplers),
+                    vsConstantMode: "instance-storage",
                 };
                 this.backendExecutor.deferMegaBatchPipeline(pipelineId, (attach) => {
                     // MegaBatch is an optional companion to the exact programmable pipeline.
@@ -11772,7 +11783,7 @@ export class D3D9Device {
                         Logger.warn(LogCategory.D3D9, `[D3D9] MegaBatch variant unavailable: ${error}`);
                     };
                     try {
-                        const megaLink = linkProgram(megaOptions);
+                        const megaLink = linkTitleProgram(megaProgram, vs, ps, packing);
                         if (megaLink.interpolantBudgetExceeded || megaLink.vsStorageSlotBytes <= 0) return;
                         const module = gpuDevice.createShaderModule({ code: megaLink.wgsl });
                         this.observeShaderCompilation(module, null, `programmable-megabatch:${pair.handle}`);
@@ -11781,6 +11792,8 @@ export class D3D9Device {
                             megaLink.volumeMask, megaLink.vertexVolumeMask, true,
                         );
                         const megaDescriptor = withShader({ ...recipe, layout: megaLayout.pipelineLayout }, module);
+                        const megaTitle = titlePipeline("d3d9", { link: megaProgram }, vs, ps, state, screen);
+                        if (megaTitle) pipelineLibrary.rememberSource(megaDescriptor, megaTitle);
                         const slotBytes = megaLink.vsStorageSlotBytes;
                         if (this.backendExecutor.buildsPipelinesLater()) {
                             gpuDevice.createRenderPipelineAsync(megaDescriptor)
@@ -12519,6 +12532,8 @@ export class D3D9Device {
             && this.stageWindowHasPs === (ps !== null)
             && this.stageWindowRtGuard === this.attachmentGeneration
             && !(globalThis as { __noD3D9StagePartial?: boolean }).__noD3D9StagePartial;
+        const samplerDevice = this.backend.getDevice();
+        if (samplerDevice) this.readySamplerCache(samplerDevice);
         const known = stagePartialValid ? this.stageWindowResolved : 0;
         const verify = !!(globalThis as { __d3d9VerifyStagePartial?: boolean }).__d3d9VerifyStagePartial;
         const samplerStages = ps ? PROG_BIND.MAX_TEX : this.activeStageCount();
@@ -12540,6 +12555,10 @@ export class D3D9Device {
                 }
                 state.textures[stage] = view;
                 reused++;
+                if (ps) {
+                    state.samplers[stage] = this.stageWindowSamplers[stage] ?? null;
+                    continue;
+                }
             } else {
                 state.textures[stage] = this.stageWindowTextures[stage] = this.resolveFragmentStageView(stage, ps, cubeMask, volumeMask);
                 this.stageWindowSrcTex[stage] = ti ?? -1;
@@ -12885,19 +12904,23 @@ export class D3D9Device {
         return this.resolveTextureView(stage, ti, false);
     }
 
+    /** The sampler cache of this device. Samplers kept from another device or quality setting are dropped. */
+    private readySamplerCache(device: GPUDevice): DxSamplerCache {
+        const token = DxSamplerCache.qualityToken();
+        if (!this.samplerCache || device !== this.stageSamplerDevice || token !== this.stageSamplerQualityToken) {
+            if (!this.samplerCache || device !== this.stageSamplerDevice) this.samplerCache = new DxSamplerCache(device);
+            this.stageSamplerDevice = device;
+            this.stageSamplerQualityToken = token;
+            this.stageSamplersValid = 0;
+            this.stageWindowResolved = 0;
+        }
+        return this.samplerCache;
+    }
+
     private resolveStageSampler(stage: number, comparison = false): GPUSampler | null {
         const device = this.backend.getDevice();
         if (!device) return null;
-        if (!this.samplerCache || device !== this.stageSamplerDevice) {
-            this.samplerCache = new DxSamplerCache(device);
-            this.stageSamplerDevice = device;
-            this.stageSamplersValid = 0;
-        }
-        const token = DxSamplerCache.qualityToken();
-        if (token !== this.stageSamplerQualityToken) {
-            this.stageSamplerQualityToken = token;
-            this.stageSamplersValid = 0;
-        }
+        const cache = this.readySamplerCache(device);
         const slot = d3d9TextureStageSlot(stage);
         const bit = slot >= 0 ? (1 << slot) : 0;
         if (!comparison && bit !== 0 && (this.stageSamplersValid & bit) !== 0) return this.stageSamplers[slot]!;
@@ -12910,7 +12933,7 @@ export class D3D9Device {
         // Keep unsupported D3D9 modes explicit all the way to the draw boundary.  Pipeline
         // resolution normally rejects them first; tryAcquire is the defensive second fence for
         // direct/cached binding paths and returns null instead of silently changing semantics.
-        const sampler = this.samplerCache.tryAcquire(spec, comparison);
+        const sampler = cache.tryAcquire(spec, comparison);
         if (!comparison && bit !== 0 && !ownLimit) {
             this.stageSamplers[slot] = sampler;
             this.stageSamplersValid |= bit;
@@ -13225,16 +13248,13 @@ export class D3D9Device {
         // Programmable (VS/PS) draws carry their own per-draw constants/textures;
         // the frame-level uniforms serve only the FFP path.
         const renderViewport = { ...this.viewport };
+        const uniformW = renderViewport.width || vpW, uniformH = renderViewport.height || vpH;
+        let ffpBlock: Float32Array | null = null;
         const uniforms: UniformData = {
-            viewportWidth: renderViewport.width || vpW,
-            viewportHeight: renderViewport.height || vpH,
+            viewportWidth: uniformW,
+            viewportHeight: uniformH,
             mvp: this.stateTracker.getMVP(),
-            // Expanded FFP uniform block (viewport + MVP + worldView + material/lights/ambient).
-            // Consumed by the FFP shader path; the programmable path ignores it.
-            ffpBlock: this.buildFfpUniformBlock(
-                renderViewport.width || vpW,
-                renderViewport.height || vpH,
-            ),
+            ffpBlock: () => ffpBlock ??= this.buildFfpUniformBlock(uniformW, uniformH),
         };
         const textureView = this.resolveCurrentTexture();
         const system = System.getInstance();

@@ -7,7 +7,6 @@ import { dsoundModule } from "../../api/dsound.api";
 import { System } from "../../core/system";
 import { allocateComObject, freeComObject } from "../../core/com/com-memory";
 import { TimerKind } from "../../core/scheduler/types";
-import { setTimerHandler } from "../../core/scheduler/timer-wheel";
 import { TimeService } from "../../runtime/time";
 import { hostStall } from "../../runtime/host-stall";
 import { pickDefined, savestateParticipants, savestatesEnabled, stateKeys, type FieldPolicy } from "../../savestate/participant";
@@ -484,9 +483,6 @@ export class DSound implements IModule {
     private nextBufferId = DSOUND_AUDIO_ID_BASE;
     private notifyTimerId: number | null = null;
 
-    constructor() {
-        setTimerHandler(TimerKind.DSOUND_NOTIFY, () => this.checkNotifications());
-    }
     /** Primary buffer COM pointer per DirectSound device object (CreateSoundBuffer
      *  PRIMARYBUFFER). Each device object owns its own primary buffer, created with the
      *  DSBCAPS controls THAT caller asked for; a second request on the same device object
@@ -2768,8 +2764,9 @@ export class DSound implements IModule {
     }
 
     private startNotificationPump(): void {
-        if (this.notifyTimerId !== null) return;
         const scheduler = System.getInstance().scheduler;
+        scheduler?.timerWheel.bind(TimerKind.DSOUND_NOTIFY, () => this.checkNotifications());
+        if (this.notifyTimerId !== null) return;
         if (!scheduler) {
             // One-shot start (not re-entered per call like winmm), so a missing
             // scheduler here means notifications are permanently dead — make it

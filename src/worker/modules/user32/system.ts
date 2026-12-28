@@ -424,6 +424,13 @@ export interface User32SystemState {
     sysColorBrushes: Array<[number, number]>;
 }
 
+/** A null handle hides the pointer independently of the ShowCursor display count. */
+export function setGuestCursor(hCursor: number): number {
+    const prev = installCursorAndUpdateHostVisibility(hCursor);
+    Logger.verbose(LogCategory.USER32, `SetCursor(0x${hCursor.toString(16)}) -> prev=0x${prev.toString(16)}`);
+    return prev;
+}
+
 export function createSystemExports(): Record<string, ThunkImplementation> {
     const exports: Record<string, ThunkImplementation> = {};
     // @participant(user32-system)
@@ -1864,16 +1871,7 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
     // LoadImageW - load image, cursor, or icon (wide)
     exports["LoadImageW"] = async (ctx, mem, args) => markSharedImage(await loadImageCommon(ctx, mem, args, true), args[5] >>> 0);
 
-    // SetCursor - set cursor shape
-    exports['SetCursor'] = (ctx, mem, args) => {
-        const hCursor = args[0] >>> 0;
-        // SetCursor(NULL) hides the pointer (SDL2 hides its cursor this way, never
-        // calling ShowCursor). A non-NULL cursor is DRAWN by the system on real
-        // Windows — custom images are forwarded to the host for rendering.
-        const prev = installCursorAndUpdateHostVisibility(hCursor);
-        Logger.verbose(LogCategory.USER32, `SetCursor(0x${hCursor.toString(16)}) -> prev=0x${prev.toString(16)}`);
-        return prev;
-    };
+    exports['SetCursor'] = (_ctx, _mem, args) => setGuestCursor(args[0] >>> 0);
 
     // ==================== SystemParametersInfo ====================
 

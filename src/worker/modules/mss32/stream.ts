@@ -531,6 +531,12 @@ export function createStreamExports(ctx: MSSContext): Record<string, ThunkImplem
         return 0;
     };
 
+    // _AIL_stream_loop_count@4: loops left as the host last reported them, else the set count.
+    exports["_AIL_stream_loop_count@4"] = (ctxThunk, mem, args) => {
+        const stream = ctx.streams.get(args[0]);
+        return stream ? stream.remainingPasses ?? stream.loopCount : 0;
+    };
+
     // _AIL_set_stream_playback_rate@8
     exports["_AIL_set_stream_playback_rate@8"] = (ctxThunk, mem, args) => {
         const streamHandle = args[0];

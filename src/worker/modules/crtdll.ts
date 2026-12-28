@@ -260,7 +260,7 @@ export class Crtdll implements IModule {
         const bytes = size >>> 0;
         if (bytes === 0) return 0;
         try {
-            const ptr = this.process.memory.alloc(bytes);
+            const ptr = this.process.memory.allocHeapBlock(bytes);
             this.crtAllocations.set(ptr >>> 0, bytes >>> 0);
             return ptr;
         } catch (e) {

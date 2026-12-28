@@ -15,6 +15,7 @@
  *   bun tools/wgb.ts bake-aot <archive.wgb> <layer.zip> <out.wgb>  — attach a signed AOT layer
  *   bun tools/wgb.ts patch-manifest <archive.wgb> <json-path> <value> — set a single JSON path
  *   bun tools/wgb.ts processors <archive.wgb>                      — is a second guest processor worth a try?
+ *   bun tools/wgb.ts shaders  <archive.wgb> [list.bin...]          — what shaders it brings; add lists from `harness.ts shaders`
  *
  * WGB files are uncompressed (Store-only) ZIP archives.
  *
@@ -538,7 +539,8 @@ Usage:
   bun tools/wgb.ts manifest      <archive.wgb>
   bun tools/wgb.ts set-manifest  <archive.wgb> <manifest.json>
   bun tools/wgb.ts patch-manifest <archive.wgb> <json.path> <value>
-  bun tools/wgb.ts processors    <archive.wgb>                    — is a second guest processor worth a try?`;
+  bun tools/wgb.ts processors    <archive.wgb>                    — is a second guest processor worth a try?
+  bun tools/wgb.ts shaders       <archive.wgb> [list.bin...]      — what shaders it brings; add recorded lists`;
 
 const cmd = process.argv[2];
 const args = process.argv.slice(3);
@@ -598,6 +600,12 @@ switch (cmd) {
         if (!args[0]) { console.error("Usage: wgb.ts processors <archive>"); process.exit(1); }
         await printProcessorAdvice(args[0]);
         break;
+    case "shaders": {
+        if (!args[0]) { console.error("Usage: wgb.ts shaders <archive> [list.bin...]"); process.exit(1); }
+        const { bundleShaders } = await import("./internal/bundle-shaders");
+        await bundleShaders(args[0], args.slice(1), (entry, log) => writeOverride(args[0]!, entry, Buffer.from(log), undefined, "Wrote"));
+        break;
+    }
     case "set-manifest":
         if (!args[0] || !args[1]) { console.error("Usage: wgb.ts set-manifest <archive> <manifest.json>"); process.exit(1); }
         cmdSetManifest(args[0], args[1]);

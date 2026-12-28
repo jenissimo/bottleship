@@ -17,6 +17,7 @@
  *   bun tools/harness.ts stack 3 --after 45  attach while healthy, sample after a delayed stall
  *   bun tools/harness.ts audiocapture [sec] [out.wav]  record the final audio mix to a WAV
  *   bun tools/harness.ts processors <bundle>  is the game faster with two guest processors?
+ *   bun tools/harness.ts shaders [out.bin]    the shaders of the running game, for its bundle
  *
  * Scripts import the fluent builder from here:
  *     import { harness } from "../tools/harness";
@@ -799,6 +800,17 @@ async function cmdTrace(secondsArg?: string, out?: string, ...rest: string[]): P
     console.log(`  analyze: bun tools/analyze-trace.ts ${file} --thread worker --top 40`);
 }
 
+/** shaders [out.bin] — what a bundle can carry to have its shaders built ahead: see docs/bundles.md. */
+async function cmdShaders(out = artifact("logs/shaders.bin")): Promise<void> {
+    const result = await execViaCdp([{ cmd: "pipelineSources", args: [] } as HarnessStep]);
+    const { title, logs } = result.steps?.[0]?.result as { title: string | null; logs: string[] };
+    const { describeShaderList, mergeShaderLists } = await import("./internal/bundle-shaders");
+    const list = mergeShaderLists(logs.map((log) => new Uint8Array(Buffer.from(log, "base64"))));
+    if (!list) throw new Error(title ? `${title} has drawn with no Direct3D 8 or 9 shaders yet` : "no game is running");
+    await Bun.write(out, list.log);
+    console.log(`${title}: ${describeShaderList(list)}\n  bun tools/wgb.ts shaders <bundle.wgb> "${out}"`);
+}
+
 /** crashes [minutes] — Chrome's own crash dumps for this profile, newest last.
  *  A renderer crash is invisible from inside the tooling (the page target survives, the
  *  workers vanish, nothing is logged), so "the worker died silently" is what it looks like
@@ -1040,12 +1052,13 @@ async function main(): Promise<void> {
         case "trace": await cmdTrace(rest[0], rest[1], ...rest.slice(2)); break;
         case "workers": await cmdWorkers(rest); break;
         case "processors": await compareProcessors(rest, harness); break;
+        case "shaders": await cmdShaders(rest[0]); break;
         case "crashes": await cmdCrashes(rest); break;
         case "reload": await cmdReload(); break;
         case "console": await cmdConsole(rest); break;
         case "regress": await cmdRegress(rest); break;
         case undefined:
-            console.log("usage: bun tools/harness.ts <up|run <script>|repl|health|eval <expr>|worker-eval <expr>|fixture <save|restore> <name> [--container <id>]|shot [out.png] [--mirror] [--verify]|gridShot [out.png] [step]|trace <sec> [out.json.gz]|workers <sec> [--heap]|processors <bundle> [--args <command line>] [--play <script>]|crashes [minutes]|console [sec] [--all] [--raw]|reload|regress [--only <glob>]|device <profile>|tap <x> <y>|<any-harness-command> [args...] [--parent]>");
+            console.log("usage: bun tools/harness.ts <up|run <script>|repl|health|eval <expr>|worker-eval <expr>|fixture <save|restore> <name> [--container <id>]|shot [out.png] [--mirror] [--verify]|gridShot [out.png] [step]|trace <sec> [out.json.gz]|workers <sec> [--heap]|processors <bundle> [--args <command line>] [--play <script>]|shaders [out.bin]|crashes [minutes]|console [sec] [--all] [--raw]|reload|regress [--only <glob>]|device <profile>|tap <x> <y>|<any-harness-command> [args...] [--parent]>");
             process.exit(0);
             break;
         // Any other token is dispatched as a harness RPC command (report, stubs, backtrace,

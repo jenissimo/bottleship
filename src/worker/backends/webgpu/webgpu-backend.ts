@@ -49,15 +49,23 @@ export class WebGPUBackend implements RenderBackend {
     }
 
     private useWebGL2Device(device: GPUDevice): void {
+        this.adopting = device;
+        void device.lost.then((info) => this.handleDeviceLost(device, info));
+        this.publishDevice(device);
+    }
+
+    private publishDevice(device: GPUDevice): void {
+        if (this.adopting !== device) return;
+        this.adopting = null;
         this.device = device;
         this.queue = device.queue;
-        this.bcSupported = false;
+        this.bcSupported = !this.webgl2 && device.features.has("texture-compression-bc");
         this.configureContext();
         this.createDeviceResources();
-        void device.lost.then((info) => this.handleDeviceLost(device, info));
     }
 
     private device: GPUDevice | null = null;
+    private adopting: GPUDevice | null = null;
     private queue: GPUQueue | null = null;
     private context: GPUCanvasContext | null = null;
     private format: GPUTextureFormat | null = null;
@@ -126,8 +134,7 @@ export class WebGPUBackend implements RenderBackend {
         }
 
         this.format = navigator.gpu.getPreferredCanvasFormat();
-        this.configureContext();
-        this.createDeviceResources();
+        this.publishDevice(device);
     }
 
     /** Replace only the presentation surface: textures, pipelines and guest state survive. */
@@ -175,14 +182,12 @@ export class WebGPUBackend implements RenderBackend {
         return await withGpuTimeout("requestDevice()", adapter.requestDevice({ requiredFeatures }));
     }
 
-    /** Take ownership of a device: capabilities, queue, and the two error channels. */
+    /** Take ownership of a device: capabilities and the two error channels. */
     private async adoptDevice(device: GPUDevice): Promise<void> {
         // Byte census for harness `footprint` (estimates; see gpu-memory-census.ts).
         instrumentGpuDeviceCensus(device);
         pipelineLibrary.attach(device);
-        this.device = device;
-        this.bcSupported = device.features.has("texture-compression-bc");
-        this.queue = device.queue;
+        this.adopting = device;
 
         // Capability answers start conservative for every new device.  The
         // asynchronous probe publishes a contract only after the actual
@@ -212,7 +217,7 @@ export class WebGPUBackend implements RenderBackend {
         // Do not expose D3D9 creation/caps entry points until the device-specific
         // contracts have been measured. Before this await the only honest answer
         // is refusal, which would make a title cache a permanently false result.
-        await probeD3D9WebGpuCapabilities(device, () => this.device === device);
+        await probeD3D9WebGpuCapabilities(device, () => this.adopting === device);
     }
 
     private configureContext(): void {
@@ -226,6 +231,16 @@ export class WebGPUBackend implements RenderBackend {
             // reliably readable (see mirrorPresentedFrame).
             usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC,
         });
+    }
+
+    ensureCanvasConfigured(): void {
+        if (!this.context || !this.device || !this.format) return;
+        try {
+            this.context.getCurrentTexture();
+        } catch (error) {
+            if (!(error instanceof DOMException) || error.name !== "InvalidStateError") throw error;
+            this.configureContext();
+        }
     }
 
     /** The backend's own eagerly-built resources. Everything else here is lazy. */
@@ -242,6 +257,7 @@ export class WebGPUBackend implements RenderBackend {
      * is meaningless, and the getters below recreate lazily from these nulls.
      */
     private dropDeviceResources(): void {
+        this.adopting = null;
         this.device = null;
         this.queue = null;
         this.screenMirror = null;
@@ -282,7 +298,7 @@ export class WebGPUBackend implements RenderBackend {
      * replacement.
      */
     private handleDeviceLost(device: GPUDevice, info: GPUDeviceLostInfo): void {
-        if (device !== this.device) return;           // a previous device, already replaced
+        if (device !== this.device && device !== this.adopting) return; // a previous device, already replaced
         const forced = this.forcingLoss;
         this.forcingLoss = false;
 
@@ -314,10 +330,10 @@ export class WebGPUBackend implements RenderBackend {
                         device = await this.requestDevice();
                         await this.adoptDevice(device);
                         // The canvas configuration belongs to the OLD device; a swap chain is not
-                        // transferable, so it has to be configured again before getCurrentTexture.
-                        this.configureContext();
-                        this.createDeviceResources();
+                        // transferable, so publishing configures it again before getCurrentTexture.
+                        this.publishDevice(device);
                     }
+                    if (this.device !== device) throw new Error("replacement device was lost too");
                     gpuDeviceLifecycle.notifyRecreated(device);
                     return true;
                 } catch (err) {

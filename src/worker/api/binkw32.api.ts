@@ -34,6 +34,7 @@ export const binkw32Module: ModuleDescriptor = {
         makeFunc("_BinkDoFrame@4", 1),            // handle
         makeFunc("_BinkNextFrame@4", 1),          // handle
         makeFunc("_BinkWait@4", 1),               // handle
+        makeFunc("_BinkService@4", 1),            // handle
         makeFunc("_BinkGoto@12", 3),              // handle, frame, flags
         makeFunc("_BinkPause@8", 2),              // handle, pause
         makeFunc("_BinkGetRects@8", 2),           // handle, flags

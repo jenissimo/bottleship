@@ -5,6 +5,10 @@ protected mode. wwt_abi11_threads.wasm is built from the same source.
 The source revisions and build instructions are documented in
 tools/build-wwt-cpu/README.md in the BottleShip repository.
 
+WebWindows d3dgpu-dxbc, 821e6deb55901d7d1908762851a00b59f323f785, Apache-2.0
+wwt-dxbc.wasm includes the WebWindows DXBC shader translator and the
+BottleShip Wasm interface in tools/build-wwt-dxbc.
+
 Apache License
                         Version 2.0, January 2004
                      http://www.apache.org/licenses/

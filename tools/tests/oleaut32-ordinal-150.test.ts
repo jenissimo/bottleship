@@ -21,6 +21,7 @@ function createOleaut32ForBstrTests(): Oleaut32 {
                 next += size;
                 return result;
             },
+            allocHeapBlock(size: number) { return this.alloc(size); },
             free: () => {},
         },
     } as any;

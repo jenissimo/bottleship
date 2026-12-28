@@ -45,7 +45,59 @@ export function createTranslator(instance: WebAssembly.Instance) {
 type Compile = Awaited<ReturnType<typeof shaderCompiler>>;
 export type Stage = { module: { code: string }; entryPoint?: string };
 
-export function link(gl: WebGL2RenderingContext, compile: Compile, vs: Stage, fs?: Stage) {
+/** @transient(constant shader text) */
+const SRGB_DECODE = `vec4 srgb_decode_(vec4 c) {
+    return vec4(mix(c.rgb / 12.92, pow((max(c.rgb, 0.04045) + 0.055) / 1.055, vec3(2.4)), greaterThan(c.rgb, vec3(0.04045))), c.a);
+}
+`;
+/** @transient(constant shader text) */
+const SRGB_ENCODE = `vec4 srgb_encode_(vec4 v) {
+    vec3 c = clamp(v.rgb, 0.0, 1.0);
+    return vec4(mix(c * 12.92, 1.055 * pow(max(c, 0.0031308), vec3(1.0 / 2.4)) - 0.055, greaterThan(c, vec3(0.0031308))), v.a);
+}
+`;
+
+function decodeSamples(code: string, image: string) {
+    const calls = new RegExp(`\\b(?:texture(?!Size)\\w*|texelFetch\\w*)\\(${image}\\b`, "g");
+    let out = "";
+    let from = 0;
+    for (let call = calls.exec(code); call; call = calls.exec(code)) {
+        let end = code.indexOf("(", call.index) + 1;
+        for (let depth = 1; depth > 0; end++) {
+            if (code[end] === "(") depth++;
+            else if (code[end] === ")") depth--;
+        }
+        out += code.slice(from, call.index) + "srgb_decode_(" + code.slice(call.index, end) + ")";
+        from = calls.lastIndex = end;
+    }
+    return out + code.slice(from);
+}
+
+function withDefinition(code: string, definition: string) {
+    const at = code.search(/^(?!#|precision\b|\s*$)/m);
+    return code.slice(0, at) + definition + code.slice(at);
+}
+
+export type Transfer = { encode: readonly number[]; decode: readonly Key[] };
+
+export function applyTransfer(code: string, textures: Reflection["textures"], { encode, decode }: Transfer) {
+    const images = textures.filter(([, key]) => decode.some(([group, id]) => key[0] === group && key[1] === id));
+    let out = code;
+    for (const [name] of images) out = decodeSamples(out, name);
+    if (out !== code) out = withDefinition(out, SRGB_DECODE);
+    const targets = [...code.matchAll(/layout\(location\s*=\s*(\d+)\)\s*out\s+(?:(?:low|medium|high)p\s+)?vec4\s+(\w+)/g)]
+        .filter(match => encode.includes(Number(match[1])));
+    if (!targets.length) return out;
+    out = withDefinition(out, SRGB_ENCODE).replace(/\bvoid main\(\)/, "void linear_main_()");
+    return `${out}\nvoid main() {\n    linear_main_();\n${targets.map(([, , name]) => `    ${name} = srgb_encode_(${name});\n`).join("")}}\n`;
+}
+
+export function encodeSrgb(value: number) {
+    const c = Math.min(1, Math.max(0, value));
+    return c > 0.0031308 ? 1.055 * c ** (1 / 2.4) - 0.055 : c * 12.92;
+}
+
+export function link(gl: WebGL2RenderingContext, compile: Compile, vs: Stage, fs?: Stage, transfer?: Transfer) {
     const program = gl.createProgram();
     if (!program) throw new Error("WebGL2 program allocation failed");
     const blocks: { index: number; key: Key; size: number }[] = [];
@@ -61,7 +113,7 @@ export function link(gl: WebGL2RenderingContext, compile: Compile, vs: Stage, fs
             : { code: "#version 300 es\nvoid main() {}", textures: [], uniforms: [] };
         shaders.push(info);
         const shader = gl.createShader(vertex ? gl.VERTEX_SHADER : gl.FRAGMENT_SHADER)!;
-        gl.shaderSource(shader, info.code);
+        gl.shaderSource(shader, transfer ? applyTransfer(info.code, info.textures, vertex ? { ...transfer, encode: [] } : transfer) : info.code);
         gl.compileShader(shader);
         gl.attachShader(program, shader);
         gl.deleteShader(shader);
@@ -90,5 +142,5 @@ export function link(gl: WebGL2RenderingContext, compile: Compile, vs: Stage, fs
             if (location) images.push({ key, sampler, location });
         }
     }
-    return { program, blocks, images, readsVertexId: /\bgl_VertexID\b/.test(shaders[0].code) };
+    return { program, blocks, images, unitsAssigned: false, readsVertexId: /\bgl_VertexID\b/.test(shaders[0].code) };
 }

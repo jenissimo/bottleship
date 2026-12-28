@@ -163,6 +163,8 @@ export function installFakeOpfs(): FakeDirHandle {
     const root = new FakeDirHandle("");
     (globalThis as unknown as { navigator: unknown }).navigator = {
         storage: { getDirectory: async () => root },
+        // With few processors, or none reported, background work waits for a quiet moment.
+        hardwareConcurrency: 8,
     };
     return root;
 }

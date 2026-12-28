@@ -6,12 +6,16 @@ import type { WwtMode } from "./mode";
 import type { WwtWallClock } from "./wall-clock";
 import { sha256Hex } from "../savestate/chunk-store";
 
-export const WWT_ABI11_SHA256 = "1bbc0a49bbee85670bcd611b7698e6295c2e4d91633fd0cebb479707a8b353eb";
+export const WWT_ABI11_SHA256 = "7ac006b8ebfeb9712b6011d6233ea51f7bfa6ef8570372f6e851a52215297911";
 /** The same compiler source built with threads (wwt_abi11_threads.wasm). Empty: there is no such build, translate on one thread. */
-export const WWT_ABI11_THREADS_SHA256: string = "417c780ce0a2095903d7948519f678c8cea0bedb78ea1192d437e191237e066d";
+export const WWT_ABI11_THREADS_SHA256: string = "8fa80d4e9367129c2e7c2717c60ba25fe4573731e045353f5c8826710388bf7c";
 
 export interface WwtAbi {
     version: number;
+    cpu64?: Record<string, number>;
+    funcs64_section?: string;
+    stop_address64?: number;
+    yield_address64?: number;
     traps_section?: string;
     trap?: Record<string, number>;
     stop_address: number;
@@ -53,6 +57,8 @@ export interface WwtMachine {
     updateCodePermissions?(firstPage: number, endPage: number): boolean;
     setParkExit?(address: number, publish: (cpu: number, pc: number) => void): () => void;
     dispose?(): void;
+    /** The guest memory is about to go to another program. */
+    endProgram?(): void;
     codeEnd?: (address: number) => number;
     invalidateTranslationPages?(first: number, end: number, startByte?: number, endByte?: number): boolean;
     registerTransientCode?(start: number, end: number): void;

@@ -6,6 +6,12 @@
 // (the #PF handler → faultRecorder). Drives the in-UI crash report.
 // Harness-grade fields mirror HarnessReport in worker/harness/build-report.ts.
 export interface CrashFault {
+  win64?: {
+    rip: string; rsp: string; teb: string; tid: number; faultAddress?: string;
+    regs: Record<string, string>;
+    threads: { active: { tid: number; pc: string; blocked: boolean; suspended: number }[] };
+    trace?: { frames: { rip: string; rsp: string }[]; reason?: string };
+  };
   /** Human label for the crash class, e.g. "Unhandled access violation". */
   reason?: string;
   eip: number;
@@ -114,7 +120,17 @@ export function formatGuestReport(f: CrashFault, gameName: string, crashed: bool
     crashed ? `BottleShip crash report` : `BottleShip exit report`,
     `game: ${gameName}`,
   ];
-  if (crashed) {
+  if (f.win64) {
+    const w = f.win64;
+    lines.push(f.reason || "AMD64", `RIP=${w.rip} RSP=${w.rsp} TEB=${w.teb} thread=T${w.tid}`);
+    if (w.faultAddress) lines.push(`address=${w.faultAddress}`);
+    lines.push(Object.entries(w.regs).map(([name, value]) => `${name}=${value}`).join(" "));
+    for (const frame of w.trace?.frames ?? []) lines.push(`  RIP=${frame.rip} RSP=${frame.rsp}`);
+    if (w.trace?.reason) lines.push(w.trace.reason);
+    for (const t of w.threads.active) {
+      lines.push(`  T${t.tid} RIP=${t.pc} blocked=${t.blocked} suspended=${t.suspended}`);
+    }
+  } else if (crashed) {
     lines.push(
       `fault: ${f.reason || "unhandled access violation"}`,
       `EIP=${hx(f.eip)} addr=${hx(f.faultAddr)} errorCode=${hx(f.errorCode)} thread=T${f.threadId ?? "?"}`,

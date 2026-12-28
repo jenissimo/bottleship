@@ -116,7 +116,7 @@ export async function createWebGL2Device(display: OffscreenCanvas, handoff = fal
     function read(src: Region) {
         const [x, y, z] = xyz(src.origin);
         gl.bindFramebuffer(gl.FRAMEBUFFER, scratch);
-        attach(gl, gl.COLOR_ATTACHMENT0, { texture: src.texture, mipLevel: src.mipLevel ?? 0, layer: z, levels: 1 });
+        attach(gl, gl.COLOR_ATTACHMENT0, { texture: src.texture, mipLevel: src.mipLevel ?? 0, layer: z, levels: 1, srgb: false });
         gl.disable(gl.SCISSOR_TEST);
         return [x, y];
     }

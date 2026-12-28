@@ -102,13 +102,23 @@ export function notePeAotLookup(hit: Uint8Array<ArrayBuffer> | null): void {
     stats.bytesRead += hit.byteLength;
 }
 
+/** New seeds are worth another translation once they are this part of the known ones, so a program that keeps finding a few does not translate all its files at every start. */
+const WORTH_REFRESHING = 1 / 8;
+
 export type PeAotPlan = "use" | "use-and-refresh" | "rebuild";
+
+/** How many addresses of the profile a cached translation does not know yet. */
+export function missingSeeds(cachedSeeds: readonly number[], profile: readonly number[]): number {
+    const known = new Set(cachedSeeds);
+    return profile.filter(address => !known.has(address)).length;
+}
 
 export function planPeAot(cachedSeeds: readonly number[] | null, profile: readonly number[], refreshInBackground: boolean): PeAotPlan {
     if (!cachedSeeds) return "rebuild";
-    const known = new Set(cachedSeeds);
-    if (profile.every(address => known.has(address))) return "use";
-    return refreshInBackground ? "use-and-refresh" : "rebuild";
+    const missing = missingSeeds(cachedSeeds, profile);
+    if (!missing) return "use";
+    if (!refreshInBackground) return "rebuild";
+    return missing >= cachedSeeds.length * WORTH_REFRESHING ? "use-and-refresh" : "use";
 }
 
 export async function writePeAot(key: string, bytes: Uint8Array<ArrayBuffer>, seeds: readonly number[] = []): Promise<void> {

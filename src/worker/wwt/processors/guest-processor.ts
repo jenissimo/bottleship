@@ -1,4 +1,5 @@
 import { CPU_VIEW_OFFSETS } from "../../core/cpu/cpu-views";
+import { chaoticHandlers, chaoticWait } from "../../core/scheduler/processor-chaos";
 import { crtMath } from "../../modules/crt-math-functions";
 import { locateTrap } from "../traps";
 import { publishWwtWallTick } from "../wall-clock-tick";
@@ -54,11 +55,12 @@ export class GuestProcessor {
             sleep_processor: (changes: number, seen: number, ms: number) => Number(this.sleep(changes >>> 2, seen, ms)),
         } }).exports;
         (hypercall.__stack_pointer as WebAssembly.Global).value = start.hypercallStackTop;
-        this.dispatchInteger = hypercall.dispatch_integer_native as WasmFn;
+        const dispatch = hypercall.dispatch_integer_native as WasmFn;
+        this.dispatchInteger = start.chaos ? chaoticHandlers(dispatch) : dispatch;
     }
 
-    /** The translation is linked when its code is first reached. */
-    addImage(image: P.ProcessorImage): void { this.images.push(image); }
+    /** A translation is linked when its code is first reached. */
+    addImages(images: P.ProcessorImage[]): void { for (const image of images) this.images.push(image); }
 
     /** Runs the thread that the main worker put into the CPU state, until it takes the processor back. */
     run(entry: number): void {
@@ -107,7 +109,7 @@ export class GuestProcessor {
         const index = this.images.findIndex(image => image.firstSlot <= slot && slot < image.firstSlot + image.slotCount);
         if (index < 0) return this.table.get(slot) !== this.missEntry;
         const [image] = this.images.splice(index, 1);
-        this.link(image!.module, image!.firstSlot, 0);
+        this.link(image!.module, image!.firstSlot, image!.lockedSlots);
         return true;
     }
 
@@ -148,6 +150,7 @@ export class GuestProcessor {
         ints[control + P.ARG_B] = b;
         ints[control + P.ARG_C] = c;
         this.times[P.CALLED_AT] = this.now();
+        if (this.start.chaos) chaoticWait();
         Atomics.store(ints, control + P.STATE, P.POSTED);
         this.ring();
     }
@@ -163,6 +166,7 @@ export class GuestProcessor {
     private wakeWaiters(slot: number): void {
         const { ints, control } = this;
         Atomics.or(ints, control + P.SIGNALS + (slot >>> 5), 1 << (slot & 31));
+        if (this.start.chaos) chaoticWait();
         if (Atomics.exchange(ints, control + P.SIGNALLED, 1) === 0) this.ring();
     }
 
@@ -193,6 +197,7 @@ export class GuestProcessor {
     }
 
     private takeAnswer(): void {
+        if (this.start.chaos) chaoticWait();
         const missing = this.ints[this.control + P.TABLE_LENGTH] - this.table.length;
         if (missing > 0) this.table.grow(missing, this.missEntry);
         const released = Atomics.load(this.ints, this.control + P.RELEASED);

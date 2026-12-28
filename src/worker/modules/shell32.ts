@@ -266,6 +266,28 @@ export function shellImagePath(system: Pick<System, "resolveImagePath" | "execut
     return system.resolveImagePath(target, directory);
 }
 
+/**
+ * lpDirectory is relative to the caller's current directory, which also stands in for NULL.
+ * With NULL, a name not found there is then looked for next to the running image.
+ */
+export function shellLaunchImage(
+    system: Pick<System, "resolveImagePath" | "executablePath"> & {
+        fileSystem: Pick<System["fileSystem"], "resolvePath" | "currentDir" | "fileExists">;
+    },
+    file: string, directory: string,
+): { imagePath: string; currentDirectory: string } {
+    const stated = directory.trim().replace(/^"+|"+$/g, "").replace(/\//g, "\\");
+    // An absolute directory stays as written: resolvePath applies the CD redirect, and a
+    // run-from-CD check expects the child to see the drive the caller named.
+    const currentDirectory = !stated ? system.fileSystem.currentDir
+        : /^[a-z]:\\/i.test(stated) ? stated : system.fileSystem.resolvePath(stated);
+    let imagePath = shellImagePath(system, file, currentDirectory);
+    if (!stated && !(imagePath && system.fileSystem.fileExists(imagePath))) {
+        imagePath = shellImagePath(system, file, "");
+    }
+    return { imagePath, currentDirectory };
+}
+
 export class Shell32 implements IModule {
     name = "shell32";
     exports: Record<string, ThunkImplementation> = {};
@@ -296,8 +318,10 @@ export class Shell32 implements IModule {
             directory: string, nShowCmd: number, retainProcess = false,
         ): Promise<ShellLaunch> => {
             const system = System.getInstance();
-            const imagePath = shellImagePath(system, file, directory);
+            const { imagePath, currentDirectory } = shellLaunchImage(system, file, directory);
             if (!imagePath || !system.fileSystem.fileExists(imagePath)) {
+                Logger.warn(LogCategory.SYSTEM,
+                    `[SHELL32] ${apiName}("${file}", dir="${directory}") -> file not found`);
                 system.scheduler.setLastError(2);
                 return { value: 2 };
             }
@@ -307,7 +331,6 @@ export class Shell32 implements IModule {
             }
 
             const manager = getVirtualProcessManager();
-            const currentDirectory = directory || system.fileSystem.currentDir;
             const proc = manager.createProcess({ applicationName: imagePath,
                 commandLine: parameters, currentDirectory, creationFlags: 0, runtimeBacked: true });
             startProcessRuntime(system.fileSystem, proc.processId, {

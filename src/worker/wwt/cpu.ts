@@ -20,14 +20,13 @@ import { readCallSamples, type CallSampleCursor } from "./call-samples";
 import { WwtMmio } from "./mmio";
 import { TimeService } from "../runtime/time";
 import type { WwtMode } from "./mode";
-import { WWT_WALL_QUANTUM_MS } from "./wall-clock";
+import { WWT_SLICE_MS, WWT_WALL_QUANTUM_MS, wwtSliceMs } from "./wall-clock";
 import { runSmcPage } from "./hot-smc";
 
 const PAGE = 0x1000;
 const ARITHMETIC_FLAGS = 0x8d5;
 const SYSTEM_FLAGS = 0x00247300;
 const EFLAGS_DIRECTION = 0x400;
-const SLICE_MS = 5;
 const DEFAULT_SLICE_BUDGET = 500_003;
 /** Between two looks at the clock. */
 const SMC_BATCH_INSNS = 16384;
@@ -421,6 +420,7 @@ export class WwtCpu {
         // The scheduler takes its thread back later, and until then nobody answers it.
         if (this.second?.busy) this.second.stop();
         this.peAotGeneration++;
+        this.machine.endProgram?.();
         this.bundlePeAot = undefined;
         this.profileRecorder?.reset();
         this.profileRecorder = undefined;
@@ -586,16 +586,16 @@ export class WwtCpu {
         const clock = this.machine.wallClock;
         if (clock) {
             clock.setRunning(true);
-            const duration = this.timerSliceMs > 0 ? Math.min(this.timerSliceMs, SLICE_MS) : SLICE_MS;
+            const duration = wwtSliceMs(this.timerSliceMs);
             const deadline = clock.arm(duration);
             if (deadline === undefined) return 1;
             this.wallDeadline = deadline;
             this.sliceStart = deadline - Math.ceil(duration);
-            this.sliceCapped = duration < SLICE_MS;
+            this.sliceCapped = duration < WWT_SLICE_MS;
             if (this.sliceCapped) this.yieldCauses.timerCappedSlices++;
             this.yieldCauses.slices++;
         } else {
-            this.sliceDeadline = performance.now() + SLICE_MS;
+            this.sliceDeadline = performance.now() + WWT_SLICE_MS;
         }
         this.running = true;
         try {
@@ -894,7 +894,7 @@ export class WwtCpu {
         if (this.yieldRequested || this.cycleBudget[0] === 0 || !clock || !this.sliceCapped || !this.onTimerDeadline
             || !this.inbandTimers) return true;
         const now = clock.now();
-        const end = this.sliceStart + SLICE_MS;
+        const end = this.sliceStart + WWT_SLICE_MS;
         if (now >= end) return true;
         if (publish) this.publishGuestState(cpu, eip);
         const ip = this.instruction_pointer[0], sp = this.reg32[4], fs = this.segment_offsets[4];

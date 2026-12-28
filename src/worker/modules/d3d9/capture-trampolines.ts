@@ -1048,6 +1048,36 @@ export function writeMultiStructCaptureTrampoline(
 }
 
 /**
+ * Turn the primitive count in ecx into its vertex count, by the D3DPRIMITIVETYPE in eax:
+ * 4→*3, 5/6→+2, 3→+1, 2→*2. Any other type jumps to .ovf.
+ */
+function emitPrimitiveVertexCount(
+    mem: Uint8Array, at: () => number, w8: (v: number) => void, w32: (v: number) => void, ovfPatch: number[],
+): void {
+    const havePatch: number[] = []; // rel8 sites → .have
+    w8(0x83); w8(0xF8); w8(4); w8(0x75); w8(0x05);          // cmp eax,4; jne +5
+    w8(0x8D); w8(0x0C); w8(0x49);                           //   lea ecx,[ecx+ecx*2]
+    w8(0xEB); havePatch.push(at()); w8(0);                  //   jmp .have
+    w8(0x83); w8(0xF8); w8(5);                              // cmp eax,5
+    const je5 = at() + 1; w8(0x74); w8(0);                  // je .plus2
+    w8(0x83); w8(0xF8); w8(6);                              // cmp eax,6
+    const je6 = at() + 1; w8(0x74); w8(0);                  // je .plus2
+    w8(0x83); w8(0xF8); w8(3); w8(0x75); w8(0x03);          // cmp eax,3; jne +3
+    w8(0x41);                                               //   inc ecx
+    w8(0xEB); havePatch.push(at()); w8(0);                  //   jmp .have
+    w8(0x83); w8(0xF8); w8(2);                              // cmp eax,2
+    w8(0x0F); w8(0x85); ovfPatch.push(at()); w32(0);        // jne .ovf
+    w8(0xD1); w8(0xE1);                                     // shl ecx,1
+    w8(0xEB); havePatch.push(at()); w8(0);                  // jmp .have
+    const plus2Addr = at();                                 // .plus2:
+    mem[je5] = plus2Addr - (je5 + 1);
+    mem[je6] = plus2Addr - (je6 + 1);
+    w8(0x83); w8(0xC1); w8(2);                              // add ecx,2
+    const haveAddr = at();                                  // .have:
+    for (const p of havePatch) mem[p] = haveAddr - (p + 1);
+}
+
+/**
  * Capture-at-call WBUF trampoline for IDirect3DDevice9_DrawPrimitiveUP
  * (this, PrimitiveType, PrimitiveCount, pVertexStreamZeroData, VertexStreamZeroStride).
  * Computes vertexCount from (PrimitiveType, PrimitiveCount) in x86, copies
@@ -1073,7 +1103,6 @@ export function writeUpDrawCaptureTrampoline(
     const w32 = (v: number) => { dv.setUint32(off, v >>> 0, true); off += 4; };
     const ramLimit = mem.length >>> 0;
     const ovfPatch: number[] = [];
-    const havePatch: number[] = []; // rel8 sites → .have
     const pf = stubsPreserveEflags() ? 4 : 0;
     // 5 pushes [+ flags] + retAddr: this, primType, primCount, pData, stride from [esp+24+pf].
     const THIS = 24 + pf, PRIM_TYPE = 28 + pf, PRIM_COUNT = 32 + pf, P_DATA = 36 + pf, STRIDE = 40 + pf;
@@ -1086,27 +1115,7 @@ export function writeUpDrawCaptureTrampoline(
     w8(0x8B); w8(0x4C); w8(0x24); w8(PRIM_COUNT);           // mov ecx, [esp+primCount]
     w8(0x85); w8(0xC9);                                     // test ecx, ecx
     w8(0x0F); w8(0x84); ovfPatch.push(off); w32(0);         // jz .ovf
-    // vertexCount by primType: 4→*3, 5/6→+2, 3→+1, 2→*2, else .ovf
-    w8(0x83); w8(0xF8); w8(4); w8(0x75); w8(0x05);          // cmp eax,4; jne +5
-    w8(0x8D); w8(0x0C); w8(0x49);                           //   lea ecx,[ecx+ecx*2]
-    w8(0xEB); havePatch.push(off); w8(0);                   //   jmp .have
-    w8(0x83); w8(0xF8); w8(5);                              // cmp eax,5
-    const je5 = off + 1; w8(0x74); w8(0);                   // je .plus2
-    w8(0x83); w8(0xF8); w8(6);                              // cmp eax,6
-    const je6 = off + 1; w8(0x74); w8(0);                   // je .plus2
-    w8(0x83); w8(0xF8); w8(3); w8(0x75); w8(0x03);          // cmp eax,3; jne +3
-    w8(0x41);                                               //   inc ecx
-    w8(0xEB); havePatch.push(off); w8(0);                   //   jmp .have
-    w8(0x83); w8(0xF8); w8(2);                              // cmp eax,2
-    w8(0x0F); w8(0x85); ovfPatch.push(off); w32(0);         // jne .ovf
-    w8(0xD1); w8(0xE1);                                     // shl ecx,1
-    w8(0xEB); havePatch.push(off); w8(0);                   // jmp .have
-    const plus2Addr = off;                                  // .plus2:
-    mem[je5] = plus2Addr - (je5 + 1);
-    mem[je6] = plus2Addr - (je6 + 1);
-    w8(0x83); w8(0xC1); w8(2);                              // add ecx,2
-    const haveAddr = off;                                   // .have:
-    for (const p of havePatch) mem[p] = haveAddr - (p + 1);
+    emitPrimitiveVertexCount(mem, () => off, w8, w32, ovfPatch);
     w8(0x8B); w8(0x44); w8(0x24); w8(STRIDE);               // mov eax, [esp+stride]
     w8(0x85); w8(0xC0);                                     // test eax, eax
     w8(0x0F); w8(0x84); ovfPatch.push(off); w32(0);         // jz .ovf
@@ -1160,6 +1169,143 @@ export function writeUpDrawCaptureTrampoline(
 
     if (off > codeRegionBase + CODE_SIZE) throw new Error('writeUpDrawCaptureTrampoline: code overflow');
     Logger.log(LogCategory.SYSTEM, `UpDrawCapture trampoline: 0x${trampStart.toString(16)}`);
+    return { trampAddr: trampStart, codeRegionBase, codeRegionEnd: codeRegionBase + CODE_SIZE };
+}
+
+/**
+ * Capture-at-call WBUF trampoline for IDirect3DDevice9_DrawIndexedPrimitiveUP
+ * (this, PrimitiveType, MinVertexIndex, NumVertices, PrimitiveCount, pIndexData, IndexDataFormat,
+ * pVertexStreamZeroData, VertexStreamZeroStride). Ring entry, the WBUF_ARG_UP_DRAW layout:
+ * [funcId][this][primType][primCount][stride][byteCount][numVertices][indexFormat]
+ * [indices, padded to a dword][vertices], with byteCount from numVertices on.
+ *
+ * Takes only calls the handler draws: a known type and index format, 1..0x4000 primitives,
+ * 1..0xFFFF vertices from index 0 on, a dword stride up to 512, both arrays inside RAM and
+ * 64 KiB of payload at most. Everything else, and a full ring, takes the OUT trap, whose handler
+ * owns the errors. Register the code region non-preemptible (same rule as above).
+ */
+export function writeIndexedUpDrawCaptureTrampoline(
+    allocator: StubAllocator,
+    getMemory: () => Uint8Array,
+    ctrlAddr: number,
+    dataBase: number,
+    capacity: number,
+): { trampAddr: number; codeRegionBase: number; codeRegionEnd: number } {
+    const CODE_SIZE = 448;
+    const codeRegionBase = allocator.alloc(CODE_SIZE, 'THUNK_CODE', 'rx');
+    const mem = getMemory();
+    const dv = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+    let off = codeRegionBase;
+    const w8 = (v: number) => { mem[off++] = v & 0xFF; };
+    const w32 = (v: number) => { dv.setUint32(off, v >>> 0, true); off += 4; };
+    const ramLimit = mem.length >>> 0;
+    const ovfPatch: number[] = [];
+    const ovf = (cc: number) => { w8(0x0F); w8(cc); ovfPatch.push(off); w32(0); };
+    const JAE = 0x83, JZ = 0x84, JNZ = 0x85, JA = 0x87;
+    const pf = stubsPreserveEflags() ? 4 : 0;
+    // 6 pushes [+ flags] + retAddr: the arguments from [esp+28+pf].
+    const arg = (i: number) => 28 + pf + i * 4;
+    const THIS = arg(0), PRIM_TYPE = arg(1), MIN_VERTEX = arg(2), NUM_VERTICES = arg(3), PRIM_COUNT = arg(4),
+        P_INDICES = arg(5), FORMAT = arg(6), P_VERTICES = arg(7), STRIDE = arg(8);
+
+    const trampStart = off;
+    if (pf) w8(0x9C);                                       // pushfd
+    w8(0x52); w8(0x53); w8(0x51); w8(0x56); w8(0x57); w8(0x55); // push edx,ebx,ecx,esi,edi,ebp
+    w8(0x89); w8(0xC7);                                     // mov edi, eax (funcId)
+    w8(0x83); w8(0x7C); w8(0x24); w8(MIN_VERTEX); w8(0);    // cmp dword [esp+minVertexIndex], 0
+    ovf(JNZ);
+    w8(0x8B); w8(0x4C); w8(0x24); w8(PRIM_COUNT);           // mov ecx, [esp+primCount]
+    w8(0x8D); w8(0x51); w8(0xFF);                           // lea edx, [ecx-1]
+    w8(0x81); w8(0xFA); w32(0x3FFF);                        // cmp edx, 0x3FFF
+    ovf(JA);
+    w8(0x8B); w8(0x44); w8(0x24); w8(PRIM_TYPE);            // mov eax, [esp+primType]
+    emitPrimitiveVertexCount(mem, () => off, w8, w32, ovfPatch); // ecx = index count
+    w8(0x8B); w8(0x44); w8(0x24); w8(FORMAT);               // mov eax, [esp+format]
+    w8(0x83); w8(0xF8); w8(102);                            // cmp eax, D3DFMT_INDEX32
+    w8(0x75); w8(0x04);                                     // jne +4
+    w8(0x01); w8(0xC9);                                     //   add ecx, ecx
+    w8(0xEB); w8(0x09);                                     //   jmp .words
+    w8(0x83); w8(0xF8); w8(101);                            // cmp eax, D3DFMT_INDEX16
+    ovf(JNZ);
+    // .words: ecx counts 16-bit words
+    w8(0x8D); w8(0x6C); w8(0x09); w8(0x03);                 // lea ebp, [ecx+ecx+3]
+    w8(0x83); w8(0xE5); w8(0xFC);                           // and ebp, -4 (index bytes, padded)
+    w8(0x8B); w8(0x74); w8(0x24); w8(P_INDICES);            // mov esi, [esp+pIndices]
+    w8(0x85); w8(0xF6);                                     // test esi, esi
+    ovf(JZ);
+    w8(0x81); w8(0xFE); w32(ramLimit);                      // cmp esi, ramLimit (kills lea wrap)
+    ovf(JAE);
+    w8(0x8D); w8(0x04); w8(0x2E);                           // lea eax, [esi+ebp] (end)
+    w8(0x3D); w32(ramLimit);                                // cmp eax, ramLimit
+    ovf(JA);
+    w8(0x8B); w8(0x44); w8(0x24); w8(STRIDE);               // mov eax, [esp+stride]
+    w8(0x85); w8(0xC0);                                     // test eax, eax
+    ovf(JZ);
+    w8(0xA8); w8(0x03);                                     // test al, 3 (dword-multiple only)
+    ovf(JNZ);
+    w8(0x3D); w32(512);                                     // cmp eax, 512
+    ovf(JA);
+    w8(0x8B); w8(0x54); w8(0x24); w8(NUM_VERTICES);         // mov edx, [esp+numVertices]
+    w8(0x8D); w8(0x5A); w8(0xFF);                           // lea ebx, [edx-1]
+    w8(0x81); w8(0xFB); w32(0xFFFE);                        // cmp ebx, 0xFFFE (kills imul wrap)
+    ovf(JA);
+    w8(0x0F); w8(0xAF); w8(0xC2);                           // imul eax, edx (vertex bytes)
+    w8(0x8D); w8(0x54); w8(0x28); w8(0x08);                 // lea edx, [eax+ebp+8] (byteCount)
+    w8(0x81); w8(0xFA); w32(65536);                         // cmp edx, 64KiB
+    ovf(JA);
+    w8(0x8B); w8(0x5C); w8(0x24); w8(P_VERTICES);           // mov ebx, [esp+pVertices]
+    w8(0x85); w8(0xDB);                                     // test ebx, ebx
+    ovf(JZ);
+    w8(0x81); w8(0xFB); w32(ramLimit);                      // cmp ebx, ramLimit (kills add wrap)
+    ovf(JAE);
+    w8(0x01); w8(0xD8);                                     // add eax, ebx (end)
+    w8(0x3D); w32(ramLimit);                                // cmp eax, ramLimit
+    ovf(JA);
+    w8(0xA1); w32(ctrlAddr);                                // mov eax, [ctrlAddr]
+    w8(0x8D); w8(0x5C); w8(0x10); w8(24);                   // lea ebx, [eax+edx+24]
+    w8(0x81); w8(0xFB); w32(capacity);                      // cmp ebx, capacity
+    ovf(JA);
+    w8(0x8D); w8(0x98); w32(dataBase);                      // lea ebx, [eax+dataBase]
+    w8(0x89); w8(0x3B);                                     // mov [ebx], edi (funcId)
+    for (const [i, disp] of [THIS, PRIM_TYPE, PRIM_COUNT, STRIDE].entries()) {
+        w8(0x8B); w8(0x44); w8(0x24); w8(disp);             // mov eax, [esp+disp]
+        w8(0x89); w8(0x43); w8((i + 1) * 4);                // mov [ebx+(i+1)*4], eax
+    }
+    w8(0x89); w8(0x53); w8(20);                             // mov [ebx+20], edx (byteCount)
+    w8(0x8B); w8(0x44); w8(0x24); w8(NUM_VERTICES); w8(0x89); w8(0x43); w8(24);
+    w8(0x8B); w8(0x44); w8(0x24); w8(FORMAT); w8(0x89); w8(0x43); w8(28);
+    w8(0x8D); w8(0x7B); w8(32);                             // lea edi, [ebx+32]
+    w8(0x89); w8(0xC8);                                     // mov eax, ecx
+    w8(0xD1); w8(0xE9);                                     // shr ecx, 1
+    w8(0xF3); w8(0xA5);                                     // rep movsd (indices)
+    w8(0xA8); w8(0x01);                                     // test al, 1
+    w8(0x74); w8(0x04);                                     // jz +4
+    w8(0x0F); w8(0xB7); w8(0x06);                           //   movzx eax, word [esi]
+    w8(0xAB);                                               //   stosd
+    w8(0x8B); w8(0x74); w8(0x24); w8(P_VERTICES);           // mov esi, [esp+pVertices]
+    w8(0x8D); w8(0x4A); w8(0xF8);                           // lea ecx, [edx-8]
+    w8(0x29); w8(0xE9);                                     // sub ecx, ebp (vertex bytes)
+    w8(0xC1); w8(0xE9); w8(2);                              // shr ecx, 2
+    w8(0xF3); w8(0xA5);                                     // rep movsd
+    w8(0x83); w8(0xC2); w8(24);                             // add edx, 24
+    w8(0x01); w8(0x15); w32(ctrlAddr);                      // add [ctrlAddr], edx
+    w8(0x5D); w8(0x5F); w8(0x5E); w8(0x59); w8(0x5B); w8(0x5A); // pops
+    w8(0xBA); w32(0xB077);
+    w8(0x31); w8(0xC0);                                     // xor eax, eax
+    if (pf) w8(0x9D);                                       // popfd
+    w8(0xC2); w8(36); w8(0);                                // ret 36
+
+    const ovfAddr = off;                                    // .ovf: OUT-trap fallback
+    w8(0x89); w8(0xF8);                                     // mov eax, edi
+    w8(0x5D); w8(0x5F); w8(0x5E); w8(0x59); w8(0x5B); w8(0x5A);
+    if (pf) w8(0x9D);                                       // popfd
+    w8(0xBA); w32(0xB077);
+    w8(0xEF);
+    w8(0xC2); w8(36); w8(0);
+    for (const p of ovfPatch) dv.setInt32(p, ovfAddr - (p + 4), true);
+
+    if (off > codeRegionBase + CODE_SIZE) throw new Error('writeIndexedUpDrawCaptureTrampoline: code overflow');
+    Logger.log(LogCategory.SYSTEM, `IndexedUpDrawCapture trampoline: 0x${trampStart.toString(16)} (${off - trampStart} bytes)`);
     return { trampAddr: trampStart, codeRegionBase, codeRegionEnd: codeRegionBase + CODE_SIZE };
 }
 

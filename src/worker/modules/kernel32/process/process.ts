@@ -18,6 +18,7 @@ import {
 import { isValidAddress, isValidUserAddress } from '../../../core/memory/address-guard';
 import { raiseGuestAccessViolation } from '../../../core/thunking/guest-fault';
 import { ThreadState } from '../../../core/scheduler/types';
+import { isValidThreadPriority } from '../../../core/scheduler/thread-priority';
 import { Mem } from '../../../core/memory/mem-accessor';
 import { invalidateGuestCode, invalidateAllGuestCode } from '../../../core/memory/guest-code';
 import { Marshaler } from '../../../core/memory/marshaler';
@@ -89,18 +90,6 @@ let currentPriorityClass = NORMAL_PRIORITY_CLASS;
 
 /** Shared with native thread-information queries; no duplicate priority-class state. */
 export function getCurrentProcessPriorityClass(): number { return currentPriorityClass; }
-
-/**
- * The relative priorities SetThreadPriority accepts: IDLE and TIME_CRITICAL always,
- * LOWEST..HIGHEST in the ordinary classes, and the wider -7..6 band under REALTIME
- * (ntdll NtSetInformationThread / Wine SetThreadPriority).
- */
-function isValidThreadPriority(priority: number): boolean {
-    if (priority === -15 || priority === 15) return true;
-    return currentPriorityClass === REALTIME_PRIORITY_CLASS
-        ? priority >= -7 && priority <= 6
-        : priority >= -2 && priority <= 2;
-}
 
 // Tracks the last ES_CONTINUOUS SetThreadExecutionState value.
 // Initial state: ES_CONTINUOUS only (no active power-management request).
@@ -1695,7 +1684,7 @@ export const exports: Record<string, ThunkImplementation> = {
             current.backgroundMode = begin;
             return { value: 1, stackCleanup: 8 };
         }
-        if (!isValidThreadPriority(nPriority)) {
+        if (!isValidThreadPriority(currentPriorityClass, nPriority)) {
             scheduler.setLastError(ERROR_INVALID_PARAMETER);
             return { value: 0, stackCleanup: 8 };
         }

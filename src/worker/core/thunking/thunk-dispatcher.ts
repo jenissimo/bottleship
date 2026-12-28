@@ -15,6 +15,7 @@ import {
     writeMultiStructCaptureTrampoline,
     writeMappedLockTrampoline,
     MAPPED_LOCK_ARGS,
+    writeIndexedUpDrawCaptureTrampoline,
     writeUpDrawCaptureTrampoline,
     writeCountedCaptureTrampoline,
     writeGatedReturnTrampoline,
@@ -167,8 +168,8 @@ export type WriteBufPairRunHandler = (
  *  from its entry pointer, including the struct and shader-constant captures; d3d8: likewise,
  *  including SetTransform's captured matrix — tools/tests/d3d8-wbuf-transport-handlers). */
 const WBUF_TRANSPORT_SAFE_MODULES = new Set(['d3d9', 'd3d8']);
-/** wbufTransportSafe values. READS_GUEST: a handler of such a module that needs guest memory
- *  itself, so a split drain runs it recorded instead of copying its entry to the twin. */
+/** wbufTransportSafe values. READS_GUEST: a handler of such a module that needs guest memory, or
+ *  state only the front has, so a split drain runs it recorded instead of copying its entry to the twin. */
 const WBUF_NOT_TRANSPORT_SAFE = 0;
 const WBUF_TRANSPORT_SAFE = 1;
 const WBUF_READS_GUEST = 2;
@@ -623,7 +624,7 @@ export class ThunkDispatcher {
     // Pending registrations for stubs that aren't created yet
     private pendingRegistrations: Map<string, { impl: ThunkImplementation; dllName: string; functionName: string }> = new Map();
     private pendingFastPathRegistrations: Map<string, { impl: FastPathImplementation; dllName: string; functionName: string; trivial?: boolean }> = new Map();
-    private pendingWriteBufRegistrations: Map<string, { handler: WriteBufHandler; dllName: string; functionName: string; argCount: number; isStdcall: boolean; zeroArg?: boolean; ptrDeref?: boolean; floatCount?: number; shaderConstant?: boolean; shadowRegisters?: number; coalesceArgMask?: number; shadowSpec?: ShadowTrampolineSpec; barrier?: boolean; structCapture?: { ptrArgIndex: number; payloadDwords: number }; multiStructCapture?: { ptrArgIndices: number[]; payloadDwords: number }; upDraw?: boolean; countedCapture?: CountedCaptureSpec; shadowList?: ShadowListBinding; mappedLock?: MappedLockSpec; readsGuest?: boolean }> = new Map();
+    private pendingWriteBufRegistrations: Map<string, { handler: WriteBufHandler; dllName: string; functionName: string; argCount: number; isStdcall: boolean; zeroArg?: boolean; ptrDeref?: boolean; floatCount?: number; shaderConstant?: boolean; shadowRegisters?: number; coalesceArgMask?: number; shadowSpec?: ShadowTrampolineSpec; barrier?: boolean; structCapture?: { ptrArgIndex: number; payloadDwords: number }; multiStructCapture?: { ptrArgIndices: number[]; payloadDwords: number }; upDraw?: { indexed: boolean }; countedCapture?: CountedCaptureSpec; shadowList?: ShadowListBinding; mappedLock?: MappedLockSpec; readsGuest?: boolean }> = new Map();
     private pendingConstStubRegistrations: Map<string, { dllName: string; functionName: string; value: number; popBytes: number }> = new Map();
     private pendingGatedReturnRegistrations: Map<string, { dllName: string; functionName: string; value: number; popBytes: number }> = new Map();
     /** Per-(dll:func) guest dword a gated-return stub reads, and the stub's code. */
@@ -5100,7 +5101,7 @@ export class ThunkDispatcher {
      * @param coalesceArgMask Optional bitmask over arg0..arg2 that defines the state slot.
      *                        During one drain only the last entry per (funcId + selected args)
      *                        is applied; use only for scalar last-write-wins state setters.
-     * @param opts.readsGuest The handler reads guest memory besides its entry (Unlock).
+     * @param opts.readsGuest The handler needs what only the front has besides its entry: guest
      */
     registerWriteBufferFunction(
         dllName: string,
@@ -5960,18 +5961,19 @@ export class ThunkDispatcher {
     }
 
     /**
-     * Capture-at-call WBUF registration for DrawPrimitiveUP. The trampoline copies the UP vertex
-     * bytes into the ring at call time (guest may reuse the buffer immediately after RET); the
-     * drain handler passes the ring address of the captured bytes to the device. Registered as a
-     * coalescer BARRIER (a draw observes buffered state). FastPath stays as the fallback.
+     * Capture-at-call WBUF registration for DrawPrimitiveUP, or with `indexed` for
+     * DrawIndexedPrimitiveUP. The trampoline copies the UP vertices (and indices) into the ring
+     * at call time (guest may reuse the buffer immediately after RET); the drain handler passes
+     * the ring address of the captured bytes to the device. Registered as a coalescer BARRIER
+     * (a draw observes buffered state). FastPath stays as the fallback.
      */
-    registerUpDrawWriteBufferFunction(dllName: string, funcName: string, handler: WriteBufHandler): void {
+    registerUpDrawWriteBufferFunction(dllName: string, funcName: string, handler: WriteBufHandler, indexed = false): void {
         const key = `${dllName}:${funcName}`.toLowerCase();
         this.pendingWriteBufRegistrations.set(key, {
-            handler, dllName, functionName: funcName, argCount: 5, isStdcall: true, upDraw: true,
+            handler, dllName, functionName: funcName, argCount: indexed ? 9 : 5, isStdcall: true, upDraw: { indexed },
         });
         if (this.writeBufControlAddr === 0 || !this.thunkMemoryManager || !this.getMemory) return;
-        const h = writeUpDrawCaptureTrampoline(
+        const h = (indexed ? writeIndexedUpDrawCaptureTrampoline : writeUpDrawCaptureTrampoline)(
             this.thunkMemoryManager.stubAllocator,
             this.getMemory, this.writeBufControlAddr, this.writeBufDataBase, this.writeBufCapacity);
         try { System.getInstance().scheduler?.registerNonPreemptibleRange(h.codeRegionBase, h.codeRegionEnd); } catch { /* non-fatal */ }
@@ -6766,6 +6768,11 @@ export class ThunkDispatcher {
             const outer = this.sehDispatchStack[this.sehDispatchStack.length - 1];
             sched.enterCriticalRuntime('seh_dispatch', outer.ownerThreadId, outer.generation >>> 0);
             // Keep transient ranges and pin active
+            if (this.sehRuntimePinned && this.sehRuntimePinnedThreadId !== outer.ownerThreadId) {
+                sched.unpinThread(this.sehRuntimePinnedThreadId);
+                sched.pinThread(outer.ownerThreadId);
+                this.sehRuntimePinnedThreadId = outer.ownerThreadId;
+            }
         } else {
             this._clearSehTransientRanges();
             if (this.sehRuntimePinned) {
@@ -9131,7 +9138,7 @@ export class ThunkDispatcher {
         }
 
         if (pending.upDraw) {
-            this.registerUpDrawWriteBufferFunction(pending.dllName, pending.functionName, pending.handler);
+            this.registerUpDrawWriteBufferFunction(pending.dllName, pending.functionName, pending.handler, pending.upDraw.indexed);
             return;
         }
 

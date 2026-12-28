@@ -1162,7 +1162,7 @@ export const exports: Record<string, ThunkImplementation> = (() => {
         const desc = process.memory.alloc(MEM_ENTRY_SIZE);
         let dataPtr = 0;
         if (uBytes > 0) {
-            dataPtr = process.memory.alloc(uBytes);
+            dataPtr = process.memory.allocHeapBlock(uBytes);
             if (zeroInit || DEBUG_FORCE_ZERO_HEAP) {
                 mem.fill(0, dataPtr, dataPtr + uBytes);
             }
@@ -1297,7 +1297,7 @@ export const exports: Record<string, ThunkImplementation> = (() => {
         let newDataPtr = 0;
         if (newBytes > 0) {
             try {
-                newDataPtr = process.memory.alloc(newBytes);
+                newDataPtr = process.memory.allocHeapBlock(newBytes);
             } catch {
                 return 0;
             }
@@ -1926,7 +1926,7 @@ export const exports: Record<string, ThunkImplementation> = (() => {
             }
             try {
                 const allocBytes = dwBytes <= HEAP_SMALL_ALLOC_MAX ? alignSmallAlloc(dwBytes) : dwBytes;
-                const address = process.memory.alloc(allocBytes);
+                const address = process.memory.allocHeapBlock(allocBytes);
 
                 if (zeroMemory) {
                     mem.fill(0, address, address + allocBytes);
@@ -2080,7 +2080,7 @@ export const exports: Record<string, ThunkImplementation> = (() => {
                 return 0;
             }
             try {
-                const address = process.memory.alloc(allocSize);
+                const address = process.memory.allocHeapBlock(allocSize);
 
                 if (fixedLocalHandles.has(address)) {
                     Logger.error(LogCategory.KERNEL32,
@@ -2215,7 +2215,7 @@ export const exports: Record<string, ThunkImplementation> = (() => {
                 }
             }
             try {
-                const newAddress = process.memory.alloc(dwBytes);
+                const newAddress = process.memory.allocHeapBlock(dwBytes);
 
                 // Copy old data to new location. Size resolution must mirror HeapSize:
                 // slab first (sub-allocations inside the 4MB WASM arena are NOT tracked in
@@ -3669,7 +3669,7 @@ export function registerFastPathHeapFunctions(dispatcher: HleDispatcher): void {
 
         try {
             const allocBytes = dwBytes <= HEAP_SMALL_ALLOC_MAX ? alignSmallAlloc(dwBytes) : dwBytes;
-            const address = process.memory.alloc(allocBytes) >>> 0;
+            const address = process.memory.allocHeapBlock(allocBytes) >>> 0;
             if (zeroMemory) {
                 mem8.fill(0, address, address + allocBytes);
             }

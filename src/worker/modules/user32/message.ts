@@ -67,6 +67,7 @@ const WM_NCHITTEST = 0x0084;
 const WM_SETCURSOR_MSG = 0x0020;
 const WM_PAINT = 0x000F;
 const WM_SETTEXT_MSG = 0x000C;
+const WM_SIZE = 0x0005;
 const WM_GETTEXT_MSG = 0x000D;
 const WM_GETTEXTLENGTH_MSG = 0x000E;
 const USER_TIMER_MINIMUM = 10;
@@ -201,14 +202,38 @@ export function sendToTopLevelSync(
     tag: string,
     value: number,
 ): ThunkResult | number {
+    const targets: SentMessage[] = [];
+    System.getInstance().windowManager.forEachTopLevel((win) => {
+        targets.push({ hwnd: win.hwnd, message, wParam, lParam });
+    });
+    return sendSequenceSync(ctx, mem, targets, stackCleanup, tag, value);
+}
+
+export interface SentMessage {
+    hwnd: number;
+    message: number;
+    wParam: number;
+    lParam: number;
+}
+
+/** Send `messages` in order from inside an API call, with sendToTopLevelSync's delivery rules. */
+export function sendSequenceSync(
+    ctx: X86Context,
+    mem: Uint8Array,
+    messages: readonly SentMessage[],
+    stackCleanup: number,
+    tag: string,
+    value: number,
+): ThunkResult | number {
     const system = System.getInstance();
     const wm = system.windowManager;
     const callbackManager = system.process?.dispatcher?.callbackManager;
     const threadId = system.scheduler.getCurrentThreadId();
-    const own: number[] = [];
-    wm.forEachTopLevel((win) => {
-        if (callbackManager && win.creatorThreadId === threadId && guestWndProcOf(win.hwnd)) own.push(win.hwnd);
-        else wm.postMessage(win.hwnd, message, wParam, lParam);
+    const own = messages.filter((m) => {
+        const sent = !!callbackManager
+            && wm.getWindow(m.hwnd)?.creatorThreadId === threadId && !!guestWndProcOf(m.hwnd);
+        if (!sent) wm.postMessage(m.hwnd, m.message, m.wParam, m.lParam);
+        return sent;
     });
     if (!callbackManager || own.length === 0) return value;
 
@@ -216,14 +241,14 @@ export function sendToTopLevelSync(
     const reusedFrame = isCallbackStub(thunkReturnAddr, callbackManager);
     const frameId = suspendCaller(ctx, thunkReturnAddr, callbackManager, reusedFrame, stackCleanup, tag);
     if (frameId === 0) {
-        Logger.error(LogCategory.USER32, `${tag}: failed to save suspended context for msg=0x${message.toString(16)}`);
+        Logger.error(LogCategory.USER32, `${tag}: failed to save suspended context for msg=0x${own[0].message.toString(16)}`);
         return { value, stackCleanup };
     }
 
     let next = 0;
     const sendNext = (): number => {
         while (next < own.length) {
-            const hwnd = own[next++];
+            const { hwnd, message, wParam, lParam } = own[next++];
             const wndProc = guestWndProcOf(hwnd);
             if (!wndProc) continue;
             const id = callbackManager.invokeCallback(
@@ -254,6 +279,33 @@ export function sendToTopLevelSync(
         skipStackCheck: true,
         preserveCallbackReturnAddress: reusedFrame,
     };
+}
+
+/**
+ * The messages a DirectDraw mode set owes: WM_DISPLAYCHANGE to the top-level windows, then
+ * WM_SIZE to the exclusive window as SetWindowPos resizes it. Both are SENT — a guest that
+ * drains its queue without dispatching (an intro-video skip loop) must not lose the size.
+ */
+export function sendModeSetMessages(
+    ctx: X86Context,
+    mem: Uint8Array,
+    mode: { width: number; height: number; bpp: number } | null,
+    size: Omit<SentMessage, "message"> | null,
+    stackCleanup: number,
+    tag: string,
+    value: number,
+): ThunkResult | number {
+    const messages: SentMessage[] = [];
+    if (mode) {
+        const lParam = (((mode.height & 0xFFFF) << 16) | (mode.width & 0xFFFF)) >>> 0;
+        Logger.log(LogCategory.USER32, `${tag}: WM_DISPLAYCHANGE ${mode.width}x${mode.height}x${mode.bpp}`);
+        System.getInstance().windowManager.forEachTopLevel((win) => {
+            messages.push({ hwnd: win.hwnd, message: WM_DISPLAYCHANGE, wParam: mode.bpp >>> 0, lParam });
+        });
+    }
+    if (size) messages.push({ ...size, message: WM_SIZE });
+    if (messages.length === 0) return value;
+    return sendSequenceSync(ctx, mem, messages, stackCleanup, tag, value);
 }
 
 /** WM_DISPLAYCHANGE after a mode set (wParam = bpp, lParam = MAKELPARAM(width, height)): Windows

@@ -320,7 +320,7 @@ export class VirtualFileSystem {
     });
     private romWhiteouts: Set<string> = new Set();
     private romLoadPromises: Map<string, { generation: number; promise: Promise<Uint8Array> }> = new Map();
-    private romGeneration = 0;
+    private mountVersion = 0;
     /**
      * Un-evictable pin of small ROM files, consulted first by the sync read path.
      * Sync consumers (GetPrivateProfileString, msvcrt buffered fgetc) can't await,
@@ -386,6 +386,23 @@ export class VirtualFileSystem {
         return this.overlay?.unsavedFiles() ?? [];
     }
 
+    /** A composite operation must still own the same ROM and writable tree after each yield. */
+    get mountGeneration(): number { return this.mountVersion; }
+
+    private checkMount(generation: number): void {
+        if (generation !== this.mountVersion) throw new DOMException("VFS: filesystem changed", "AbortError");
+    }
+
+    async detachOverlay(): Promise<void> {
+        const previous = this.overlay;
+        this.mountVersion++;
+        this.overlay = null;
+        this.overlayGameId = null;
+        this.romWhiteouts.clear();
+        this.windowEpochs.clear();
+        await previous?.close();
+    }
+
     /**
      * Open the writable overlay for a game's container (bottleship/games/<containerDir>/overlay/).
      * On a game switch (different gameId) the previous overlay is closed and re-rooted, so game B
@@ -393,16 +410,22 @@ export class VirtualFileSystem {
      */
     async initOverlay(gameId: string): Promise<void> {
         if (this.overlay && this.overlayGameId === gameId) return;
-        if (this.overlay) {
-            try { await this.overlay.close(); } catch { /* best-effort */ }
+        const closing = this.detachOverlay();
+        const generation = this.mountVersion;
+        await closing;
+        const overlay = new OpfsOverlay();
+        await overlay.initialize(gameId);
+        if (generation !== this.mountVersion) {
+            await overlay.close();
+            throw new Error("VFS: filesystem changed while opening overlay");
         }
-        this.overlay = new OpfsOverlay();
-        await this.overlay.initialize(gameId);
+        this.mountVersion++;
+        this.overlay = overlay;
         this.overlayGameId = gameId;
     }
 
     reset(): void {
-        this.romGeneration++;
+        this.mountVersion++;
         this.romArchive = null;
         this.romIndex.clear();
         this.romDirs.clear();
@@ -419,7 +442,9 @@ export class VirtualFileSystem {
     }
 
     mountRom(archive: ZipArchive, romPrefix: string, index: Map<string, ZipEntry>): void {
-        this.romGeneration++;
+        this.mountVersion++;
+        this.romCache.clear();
+        this.romLoadPromises.clear();
         this.romArchive = archive;
         this.romPrefix = romPrefix.replace(/\\/g, "/").replace(/^\/+/, "").replace(/\/+$/, "");
         
@@ -762,7 +787,7 @@ export class VirtualFileSystem {
      * Synchronous CreateDirectory — registers the directory in overlay index immediately
      * (Windows-visible before the call returns). OPFS persistence is scheduled async.
      */
-    createDirectorySync(path: string): { ok: true } | { ok: false; error: number } {
+    createDirectorySync(path: string, track?: (work: Promise<void>) => void): { ok: true } | { ok: false; error: number } {
         const full = normalizePath(this.resolvePath(path));
         if (/^[A-Za-z]:\\$/.test(full)) {
             return { ok: false, error: 183 }; // ERROR_ALREADY_EXISTS
@@ -780,9 +805,10 @@ export class VirtualFileSystem {
             return { ok: false, error: 5 }; // ERROR_ACCESS_DENIED
         }
         this.overlay.registerDirectorySync(full);
-        void this.overlay.ensureDirectory(full).catch((e) => {
+        const commit = this.overlay.ensureDirectory(full).catch((e) => {
             Logger.error(LogCategory.SYSTEM, `VFS: ensureDirectory("${full}") failed: ${e}`);
         });
+        track?.(commit);
         publishFsChange(full, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_ACTION_ADDED);
         return { ok: true };
     }
@@ -1110,7 +1136,8 @@ export class VirtualFileSystem {
             return sync;
         }
 
-        const mine = this.enqueueRead(handle, () => this.readLocked(handle, length));
+        const generation = this.mountVersion;
+        const mine = this.enqueueRead(handle, () => this.readLocked(handle, length, generation));
         // The census charges the async answer here, where the queue wait is included —
         // `readLocked` alone would price the fetch and hide the serialisation behind it.
         const t0 = performance.now();
@@ -1131,7 +1158,8 @@ export class VirtualFileSystem {
         return mine;
     }
 
-    private async readLocked(handle: VfsFileHandle, length: number): Promise<Uint8Array> {
+    private async readLocked(handle: VfsFileHandle, length: number, generation: number): Promise<Uint8Array> {
+        this.checkMount(generation);
         // Re-check the window: a read that queued behind another one may now be a hit.
         // Deliberately the UNCENSUSED inner ladder — this read was already counted on the
         // way in, and counting the re-check would make one guest read look like two.
@@ -1153,6 +1181,7 @@ export class VirtualFileSystem {
                 const prefetchOffset = handle.prefetchOffset;
                 const prefetchEpoch = handle.prefetchEpoch ?? this.epochOf(handle);
                 const prefetched = await pending;
+                this.checkMount(generation);
                 if (handle.prefetchPromise === pending) {
                     handle.prefetchPromise = null;
                     handle.prefetchOffset = undefined;
@@ -1187,6 +1216,7 @@ export class VirtualFileSystem {
                 : Math.max(length, VirtualFileSystem.PREFETCH_CHUNK_SIZE);
             const readEpoch = this.epochOf(handle);
             const dataWindow = await this.fetchRange(handle, offset, readSize);
+            this.checkMount(generation);
             this.installWindow(handle, dataWindow, offset, readEpoch);
 
             const data = dataWindow.subarray(0, Math.min(length, dataWindow.byteLength));
@@ -1279,6 +1309,7 @@ export class VirtualFileSystem {
         }
 
         const t0 = performance.now(), pos = handle.position;
+        const generation = this.mountVersion;
         // Keep the file-object queue for the entire read, including all bounded chunks.
         return this.enqueueRead(handle, async () => {
             const chunkSize = VirtualFileSystem.READ_INTO_CHUNK;
@@ -1287,7 +1318,8 @@ export class VirtualFileSystem {
             try {
                 while (totalRead < length) {
                     const chunk = Math.min(chunkSize, length - totalRead);
-                    const data = await this.readLocked(handle, chunk);
+                    const data = await this.readLocked(handle, chunk, generation);
+                    this.checkMount(generation);
                     if (data.length === 0) break;
                     currentTarget().set(data, targetOffset + totalRead);
                     totalRead += data.length;
@@ -1324,13 +1356,13 @@ export class VirtualFileSystem {
     }
 
     private async copyRomPrefix(overlay: OpfsOverlay, path: string, offset: number): Promise<void> {
-        const generation = this.romGeneration;
+        const generation = this.mountVersion;
         for (;;) {
             const start = overlay.getSize(path) ?? 0;
             const count = Math.min(this.romPrefixEnd(overlay, path, offset) - start, 1024 * 1024);
             if (count <= 0) return;
             const bytes = await this.readRom(path, start, count);
-            if (this.overlay !== overlay || this.romGeneration !== generation) {
+            if (this.overlay !== overlay || this.mountVersion !== generation) {
                 throw new Error(`VFS: ROM changed while preserving "${path}"`);
             }
             // Another writer may have filled the prefix or truncated the file during the read.
@@ -1389,11 +1421,11 @@ export class VirtualFileSystem {
             let offset = appendOnly ? this.getFileSize(handle.path) : handle.position;
             const sizeBefore = fsChangeWatched() ? this.getFileSize(handle.path) : 0;
             let payload = data;
+            const generation = this.mountVersion;
             if ((overlay.getSize(handle.path) ?? 0) < this.romPrefixEnd(overlay, handle.path, offset)) {
-                const generation = this.romGeneration;
                 payload = data.slice();
                 await this.copyRomPrefix(overlay, handle.path, offset);
-                if (this.overlay !== overlay || this.romGeneration !== generation) {
+                if (this.overlay !== overlay || this.mountVersion !== generation) {
                     throw new Error("VFS: mounted filesystem changed during write");
                 }
                 if (appendOnly) offset = this.getFileSize(handle.path);
@@ -1404,6 +1436,7 @@ export class VirtualFileSystem {
             const written = appendOnly
                 ? overlay.writeFileSync(handle.path, offset, payload)
                 : await overlay.writeFile(handle.path, offset, payload);
+            this.checkMount(generation);
             const writeTime = performance.now() - writeStart;
             if (written > 0) this.publishWrite(handle.path, sizeBefore, offset + written);
             if (harnessBus.fileEvents && written > 0) harnessBus.emit("fileWritten", { path: handle.path, offset, length: written, sync: false });
@@ -1432,7 +1465,9 @@ export class VirtualFileSystem {
         const visibleInRom = existsInRom && !this.isRomWhiteout(full);
         if (!overwrite && visibleInRom) return false;
         const existed = visibleInRom || overlay.hasFile(full);
+        const generation = this.mountVersion;
         if (!await overlay.replaceFile(full, bytes, overwrite)) return false;
+        this.checkMount(generation);
         this.bumpWindowEpoch(full);
         this.clearRomWhiteout(full);
         if (existsInRom) overlay.markShadowed(full);
@@ -1466,7 +1501,9 @@ export class VirtualFileSystem {
         const romEntry = rel ? this.romIndex.get(rel) : undefined;
         const hasRomFile = !!romEntry && !romEntry.isDirectory && !this.romWhiteouts.has(rel);
         this.bumpWindowEpoch(full); // windows on a deleted (or now whited-out) file describe nothing
+        const generation = this.mountVersion;
         const deletedOverlay = await this.overlay.deleteFile(full);
+        this.checkMount(generation);
         if (hasRomFile) {
             this.romWhiteouts.add(rel);
             publishFsChange(full, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_REMOVED);
@@ -1819,7 +1856,9 @@ export class VirtualFileSystem {
 
         if (offset < overlaySize && this.overlay) {
             const ovLen = Math.min(toRead, overlaySize - offset);
+            const generation = this.mountVersion;
             const ov = await this.overlay.readFile(full, offset, ovLen);
+            this.checkMount(generation);
             const n = Math.min(ov.length, ovLen);
             if (n > 0) out.set(ov.subarray(0, n), 0);
             copied += n;
@@ -2168,11 +2207,11 @@ export class VirtualFileSystem {
                 return this.romArchive.readEntryRange(entry, offset, length);
             }
 
+            const generation = this.mountVersion;
             const pending = this.romLoadPromises.get(rel);
-            if (pending) {
+            if (pending?.generation === generation) {
                 data = await pending.promise;
             } else {
-                const generation = this.romGeneration;
                 const loadPromise = this.romArchive.readEntry(entry)
                     .finally(() => {
                         const current = this.romLoadPromises.get(rel);
@@ -2184,7 +2223,7 @@ export class VirtualFileSystem {
                 data = await loadPromise;
             }
 
-            this.addRomCache(rel, data);
+            if (generation === this.mountVersion) this.addRomCache(rel, data);
         }
 
         const end = Math.min(data.byteLength, offset + length);
@@ -2212,9 +2251,9 @@ export class VirtualFileSystem {
      * Prefetch a single ROM entry into romCache with deduplication via romLoadPromises.
      * Skips files > MAX_CACHE_ENTRY_SIZE (served via range reads on demand).
      */
-    private async _prefetchEntry(rel: string, entry: ZipEntry, generation = this.romGeneration, signal?: AbortSignal): Promise<void> {
+    private async _prefetchEntry(rel: string, entry: ZipEntry, generation = this.mountVersion, signal?: AbortSignal): Promise<void> {
         const key = rel.toLowerCase();
-        if (signal?.aborted || generation !== this.romGeneration) return;
+        if (signal?.aborted || generation !== this.mountVersion) return;
         if (this.romCache.has(key)) return;
         if (!this.romArchive) return;
 
@@ -2226,7 +2265,7 @@ export class VirtualFileSystem {
 
         const loadPromise = this.romArchive.readEntry(entry)
             .then(data => {
-                if (!signal?.aborted && generation === this.romGeneration) {
+                if (!signal?.aborted && generation === this.mountVersion) {
                     this.addRomCache(key, data);
                 }
                 return data;
@@ -2260,17 +2299,17 @@ export class VirtualFileSystem {
         let processed = 0;
         const total = rels.length;
         const queue = [...rels];
-        const generation = this.romGeneration;
+        const generation = this.mountVersion;
         const workers = Array.from({ length: Math.min(concurrency, queue.length || 1) }, async () => {
             while (queue.length > 0) {
-                if (signal?.aborted || generation !== this.romGeneration) break;
+                if (signal?.aborted || generation !== this.mountVersion) break;
                 const rel = queue.shift()!;
                 const key = rel.toLowerCase();
                 const entry = this.romIndex.get(key);
                 if (entry && !entry.isDirectory && entry.uncompressedSize <= this.MAX_CACHE_ENTRY_SIZE && !this.romCache.has(key)) {
                     try {
                         await this._prefetchEntry(rel, entry, generation, signal);
-                        if (!signal?.aborted && generation === this.romGeneration && this.romCache.has(key)) prefetched++;
+                        if (!signal?.aborted && generation === this.mountVersion && this.romCache.has(key)) prefetched++;
                     } catch (_) { /* best-effort — range request issues are non-fatal */ }
                 }
                 onProgress?.(++processed, total);
@@ -2287,6 +2326,7 @@ export class VirtualFileSystem {
      */
     async pinRomFiles(rels: string[], concurrency = 8): Promise<number> {
         if (!this.romArchive) return 0;
+        const generation = this.mountVersion;
         let pinned = 0;
         const queue = [...rels];
         const tryPin = (key: string, data: Uint8Array): boolean => {
@@ -2298,7 +2338,7 @@ export class VirtualFileSystem {
             return true;
         };
         const workers = Array.from({ length: Math.min(concurrency, queue.length || 1) }, async () => {
-            while (queue.length > 0) {
+            while (queue.length > 0 && generation === this.mountVersion) {
                 if (this.romPinnedBytes >= this.PIN_TOTAL_MAX) { queue.length = 0; break; }
                 const rel = queue.shift()!;
                 const key = rel.toLowerCase();
@@ -2308,7 +2348,7 @@ export class VirtualFileSystem {
                 try {
                     const cached = this.romCache.get(key);
                     const data = cached ?? await this.romArchive!.readEntry(entry);
-                    if (tryPin(key, data)) pinned++;
+                    if (generation === this.mountVersion && tryPin(key, data)) pinned++;
                 } catch (_) { /* best-effort — a missing/short read just stays unpinned */ }
             }
         });
@@ -2341,7 +2381,7 @@ export class VirtualFileSystem {
     }
 
     private async _runProgressivePrefetch(signal?: AbortSignal): Promise<void> {
-        const generation = this.romGeneration;
+        const generation = this.mountVersion;
         const archive = this.romArchive;
         if (!archive) return;
         // Sort by size ascending so small files fill cache quickly
@@ -2373,7 +2413,7 @@ export class VirtualFileSystem {
         const remaining = (): number =>
             legacy ? Number.POSITIVE_INFINITY : this.ROM_CACHE_MAX_BYTES - this.romCache.byteSize;
         for (const [rel, entry] of entries) {
-            if (signal?.aborted || generation !== this.romGeneration) return;
+            if (signal?.aborted || generation !== this.mountVersion) return;
             if (this.romCache.has(rel)) continue;
             if (entry.uncompressedSize > remaining()) break;   // ascending sizes: nothing after fits either
             try {

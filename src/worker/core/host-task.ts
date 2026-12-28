@@ -63,3 +63,34 @@ export function createTickYield(yieldCallback: (tick: number) => void): (t: numb
         }
     };
 }
+
+/** A posted task cannot be cancelled. Only the current ticket can run the CPU. */
+export class GuestTick {
+    private ticket = 0;
+    private timer?: ReturnType<typeof setTimeout>;
+    private readonly deliver = (ticket: number) => {
+        if (ticket !== this.ticket) return;
+        this.timer = undefined;
+        this.run();
+    };
+    private readonly post = createTickYield(this.deliver);
+
+    constructor(private readonly run: () => void) {}
+
+    cancel(): void {
+        ++this.ticket;
+        if (this.timer !== undefined) clearTimeout(this.timer);
+        this.timer = undefined;
+    }
+
+    schedule(delayMs: number, manual: boolean): void {
+        this.cancel();
+        if (!Number.isFinite(delayMs) || (manual && delayMs > 0)) return;
+        if (delayMs <= 0 && !(globalThis as { __win64TimerYield?: boolean }).__win64TimerYield) {
+            this.post(0, this.ticket);
+        } else {
+            const delay = Math.min(0x7fffffff, Math.max(0, Math.ceil(delayMs)));
+            this.timer = setTimeout(this.deliver, delay, this.ticket);
+        }
+    }
+}

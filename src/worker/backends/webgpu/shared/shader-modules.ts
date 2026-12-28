@@ -16,8 +16,8 @@ export function withShader(recipe: PipelineRecipe, module: GPUShaderModule): GPU
     return { ...recipe, vertex: { ...recipe.vertex, module }, fragment: { ...recipe.fragment, module } };
 }
 
-/** The last few modules, for pipelines in a row that share one. */
-export class RecentModules<T extends GPUShaderModule | Promise<GPUShaderModule>> {
+/** The last few modules, or what holds one each, for pipelines in a row that share one. */
+export class RecentModules<T extends GPUShaderModule | Promise<GPUShaderModule> | { readonly module: GPUShaderModule }> {
     private readonly modules = new Map<string, T>();
 
     constructor(private readonly limit = 16) {}

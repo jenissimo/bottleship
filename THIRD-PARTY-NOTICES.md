@@ -21,6 +21,14 @@ several threads. Source and reproducible build instructions are in
 [tools/build-wwt-cpu](tools/build-wwt-cpu/README.md).
 License notices for these binaries ship in `public/wwt-compiler-NOTICES.txt`. BottleShip supplies the worker and HLE.
 
+### WebWindows DXBC translator (`public/wwt-dxbc.wasm`)
+
+The shader compiler uses the `d3dgpu-dxbc` crate from the pinned
+[WebWindows fork](https://github.com/jenissimo/WebWindows/tree/821e6deb55901d7d1908762851a00b59f323f785/crates/d3dgpu-dxbc)
+under the Apache-2.0 option of its MIT OR Apache-2.0 license.
+BottleShip supplies the [Wasm interface and build](tools/build-wwt-dxbc/README.md).
+The Apache license ships in `public/wwt-compiler-NOTICES.txt`.
+
 ### v86 (legacy comparison build, `vendor/v86`, `public/v86.wasm` and `libv86.mjs`)
 - x86 CPU/system emulator. Git submodule of the BottleShip fork of
   [copy/v86](https://github.com/copy/v86).

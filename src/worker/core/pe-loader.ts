@@ -2029,12 +2029,12 @@ export class PELoader {
                 if (PELoader.CRT_SLAB_MODULES.has(dllName) && !this.charInlineStubs
                     && !(globalThis as { __noCrtCharStubs?: boolean }).__noCrtCharStubs) {
                     const process = System.getInstance().process;
-                    const msvcrt = process?.getModule?.('msvcrt') as { getCtypeTableAddr?: () => number } | undefined;
-                    const table = msvcrt?.getCtypeTableAddr?.();
-                    if (process?.thunkMemoryManager && table) {
-                        this.charInlineStubs = writeCrtCharStubs(process.thunkMemoryManager.stubAllocator, this.getMemory, table);
+                    const msvcrt = process?.getModule?.('msvcrt') as { getCharStubAddresses?: () => Parameters<typeof writeCrtCharStubs>[2] } | undefined;
+                    const addresses = msvcrt?.getCharStubAddresses?.();
+                    if (process?.thunkMemoryManager && addresses) {
+                        this.charInlineStubs = writeCrtCharStubs(process.thunkMemoryManager.stubAllocator, this.getMemory, addresses);
                     } else {
-                        Logger.warn(LogCategory.SYSTEM, `[PE] CRT character stubs skipped for ${dllName}: ctype table ${table}`);
+                        Logger.warn(LogCategory.SYSTEM, `[PE] CRT character stubs skipped for ${dllName}`);
                     }
                 }
 

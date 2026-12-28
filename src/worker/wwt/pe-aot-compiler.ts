@@ -1,5 +1,5 @@
 import type { PeAotWork } from "./pe-aot-progress";
-import { peAotHost, peAotThreadCounts } from "./pe-aot-thread-count";
+import { peAotHost, peAotRefreshPace, peAotThreadCounts } from "./pe-aot-thread-count";
 import type { PeAotHelperRequest, PeAotThreadError } from "./pe-aot-thread-protocol";
 import type { CodeWrites } from "./translator";
 
@@ -175,11 +175,23 @@ function startCompile({ loadThreaded, ...translation }: PeAotCompileRequest, wai
     };
 }
 
+interface QueuedRefresh {
+    /** What the next start gains by it, for comparison only. */
+    gain: number;
+    start: () => void;
+    drop: () => void;
+}
+
 export class PeAotCompiler {
     private backgroundKey: string | undefined;
     private readonly active = new Map<string, Promise<Uint8Array<ArrayBuffer>>>();
+    private readonly queued = new Map<string, QueuedRefresh>();
+    private refreshes = 0;
+    private quietTimer: ReturnType<typeof setTimeout> | undefined;
     // What stopped them, mostly a lack of memory, would stop them again with the next file.
     private threadsFailed = false;
+
+    constructor(private readonly pace = peAotRefreshPace(peAotHost())) {}
 
     private start(request: PeAotCompileRequest, waiting: boolean, onProgress?: (update: PeAotCompileUpdate) => void): CompileJob {
         const allowed = this.threadsFailed ? { ...request, loadThreaded: undefined } : request;
@@ -196,6 +208,7 @@ export class PeAotCompiler {
         ).finally(() => {
             this.active.delete(key);
             this.backgroundKey = undefined;
+            if (this.quietTimer === undefined) this.startQueued();
         });
     }
 
@@ -246,13 +259,54 @@ export class PeAotCompiler {
         return foreground;
     }
 
-    refresh(request: PeAotCompileRequest, key: string,
-        publish: NonNullable<CompileOptions["publish"]>, budgetMs = BACKGROUND_COMPILE_BUDGET_MS): Promise<void> | undefined {
-        if (this.backgroundKey !== undefined || this.active.has(key)) return;
-        const job = this.start(request, false);
-        const defer = Promise.reject<Uint8Array<ArrayBuffer>>(new PeAotCompileTimeoutError(COLD_COMPILE_BUDGET_MS));
-        void defer.catch(() => undefined);
-        this.active.set(key, defer);
-        return this.keepInBackground(job, key, publish, budgetMs);
+    /**
+     * Translates a file again while the program runs, for the next start. One at a time, the largest
+     * gain first. Resolves once it is stored or this start will not get to it.
+     */
+    refresh(request: PeAotCompileRequest, key: string, publish: NonNullable<CompileOptions["publish"]>,
+        gain = 0, budgetMs = BACKGROUND_COMPILE_BUDGET_MS): Promise<void> | undefined {
+        if (this.active.has(key) || this.queued.has(key)) return;
+        return new Promise(resolve => {
+            const start = () => {
+                const job = this.start(request, false);
+                const defer = Promise.reject<Uint8Array<ArrayBuffer>>(new PeAotCompileTimeoutError(COLD_COMPILE_BUDGET_MS));
+                void defer.catch(() => undefined);
+                this.active.set(key, defer);
+                resolve(this.keepInBackground(job, key, publish, budgetMs));
+            };
+            this.queued.set(key, { gain, start, drop: resolve });
+            // A waiting one holds its whole file in memory.
+            if (this.queued.size > this.pace.most - this.refreshes) this.dropLeast();
+            clearTimeout(this.quietTimer);
+            this.quietTimer = undefined;
+            if (!this.pace.quietMs) return this.startQueued();
+            this.quietTimer = setTimeout(() => {
+                this.quietTimer = undefined;
+                this.startQueued();
+            }, this.pace.quietMs);
+        });
+    }
+
+    private startQueued(): void {
+        if (this.backgroundKey !== undefined || !this.queued.size) return;
+        const [key, next] = [...this.queued].reduce((best, entry) => entry[1].gain > best[1].gain ? entry : best);
+        this.queued.delete(key);
+        this.refreshes++;
+        next.start();
+    }
+
+    private dropLeast(): void {
+        const [key, { drop }] = [...this.queued].reduce((least, entry) => entry[1].gain < least[1].gain ? entry : least);
+        this.queued.delete(key);
+        drop();
+    }
+
+    /** The program has ended: what it queued is not worth the processor of the next one. */
+    endProgram(): void {
+        clearTimeout(this.quietTimer);
+        this.quietTimer = undefined;
+        for (const { drop } of this.queued.values()) drop();
+        this.queued.clear();
+        this.refreshes = 0;
     }
 }

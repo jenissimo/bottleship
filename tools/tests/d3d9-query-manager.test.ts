@@ -937,7 +937,7 @@ describe("D3D9 WebGPU query manager", () => {
         expect(manager.beginOcclusion("mixed", pass as unknown as QueryPassEncoder, record, 1).ok).toBe(true);
         expect(manager.endOcclusion("mixed", pass as unknown as QueryPassEncoder, record).ok).toBe(true);
         expect((manager as unknown as { records: Map<string, { sampleScaleMixed?: boolean; sampleScale?: number }> })
-            .records.get("string:mixed")).toMatchObject({ sampleScaleMixed: true, sampleScale: 1 });
+            .records.get("mixed")).toMatchObject({ sampleScaleMixed: true, sampleScale: 1 });
     });
 
     test("a re-arm across a full pool falls back for that one query, not for the pass", () => {

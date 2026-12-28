@@ -186,8 +186,11 @@ export class SplitRenderClient implements SplitRemote {
 
     private syncPipelineLibrary(): void {
         if (pipelineLibrary.title === this.sentLibraryTitle) return;
-        this.sentLibraryTitle = pipelineLibrary.title;
-        this.worker.postMessage({ type: "pipelineLibrary", gameId: this.sentLibraryTitle });
+        const gameId = this.sentLibraryTitle = pipelineLibrary.title;
+        this.worker.postMessage({ type: "pipelineLibrary", gameId });
+        void pipelineLibrary.bundled.then((log) => {
+            if (log && this.sentLibraryTitle === gameId) this.worker.postMessage({ type: "bundledPipelines", log });
+        });
     }
 
     /** True once the worker reported a live GPU device; false on an init failure or timeout. */

@@ -75,6 +75,7 @@ describe("HeapSize / HeapReAlloc fast path == slow path", () => {
                 return addr;
             },
             allocAt: (addr: number, size: number) => { allocations.set(addr, size); return addr; },
+            allocHeapBlock: (size: number) => memoryManager.alloc(size),
             allocFromHigh: (size: number) => memoryManager.alloc(size, "HEAP", "rw", 0x10000),
             allocSlabArena: () => SLAB_BASE,
             free: (addr: number) => { allocations.delete(addr); },

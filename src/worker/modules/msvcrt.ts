@@ -10,6 +10,7 @@ import { Process } from "../core/process";
 import { ThunkImplementation, ThunkResult } from "../core/thunking/thunk-dispatcher";
 import { Logger, LogCategory } from "../core/logger";
 import { Mem } from "../core/memory/mem-accessor";
+import { lockGuestStubs, unlockGuestStubs } from "../core/guest-stub-lock";
 import { scanCString, scanWString, findString } from './crt-string-scan';
 import type { Vc6LocaleSnapshot } from "./crt-cpp-locale-vc6";
 import { System } from "../core/system";
@@ -33,7 +34,7 @@ import { retireMbwcStubTable } from "./kernel32/codepage-lut";
 import { EmulatorConfig } from "../core/emulator-config-manager";
 import { hypercallDataManager } from "../core/cpu/hypercall-data";
 import { asBufferSource } from "../../dom-buffer";
-import { getSlabSizeForPtr, freeHeapBlock, maybeGrowHeapSlab, HEAP_SMALL_ALLOC_MAX } from "./kernel32/memory";
+import { getSlabSizeForPtr, maybeGrowHeapSlab, HEAP_SMALL_ALLOC_MAX } from "./kernel32/memory";
 import { ensureNativeQsort } from "./crt-qsort";
 import { ensureNativeCBsearch } from "./crt-cbsearch";
 import { LARGE_IO_TRACE_ENABLED, traceLargeRead } from "../core/diagnostics/large-io-trace";
@@ -433,10 +434,10 @@ export class Msvcrt implements IModule {
         for (const [token, st] of s.streams) {
             const handle = st.own ? this.restoreFileHandle(st.own) : this.fds.get(st.fd);
             if (!handle) throw new Error(`msvcrt: FILE 0x${token.toString(16)} names descriptor ${st.fd}, which the snapshot does not hold`);
-            const stream: MsvcrtFileStream = { fd: st.fd, handle, ungetChar: st.ungetChar, text: st.text, eof: st.eof, err: st.err };
+            const stream = this.makeFileStream(st.fd, handle, st.text, st.structPtr ?? undefined, st.eof, st.err);
+            stream.ungetChar = st.ungetChar;
             if (st.ungetWide !== null) stream.ungetWide = st.ungetWide;
             if (st.wideRead) stream.wideRead = true;
-            if (st.structPtr !== null) stream.structPtr = st.structPtr;
             if (st.bufPtr !== null) stream.bufPtr = st.bufPtr;
             this.fileStreams.set(token, stream);
         }
@@ -1336,10 +1337,10 @@ export class Msvcrt implements IModule {
         return this.terminateProcess(code, reason);
     }
 
-    /** The table _pctype points to: 256 words of character class bits. */
-    getCtypeTableAddr(): number {
-        if (this.pctypeTableAddr === 0) this.ensureRuntimeStorage();
-        return this.pctypeTableAddr;
+    /** What the guest stubs of crt-char-stubs.ts refer to: the 256 words of character classes, errno and _doserrno. */
+    getCharStubAddresses(): { ctypeTable: number; errno: number; dosErrno: number } {
+        this.ensureRuntimeStorage();
+        return { ctypeTable: this.pctypeTableAddr, errno: this.errnoAddr, dosErrno: this.dosErrnoAddr };
     }
 
     getCaseTableAddrs(): { lower: number; upper: number } {
@@ -1834,7 +1835,7 @@ export class Msvcrt implements IModule {
             maybeGrowHeapSlab();
         }
         try {
-            const ptr = this.process.memory.alloc(allocBytes);
+            const ptr = this.process.memory.allocHeapBlock(allocBytes);
             this.crtAllocations.set(ptr >>> 0, bytes >>> 0);
             return ptr;
         } catch (e) {
@@ -1860,9 +1861,7 @@ export class Msvcrt implements IModule {
         }
         if (this.crtAllocations.has(addr)) {
             try {
-                // Respect lookaside park-state: a malloc'd block that was HeapFree-parked
-                // must not be double-handed-out by a second free here (see kernel32).
-                freeHeapBlock(this.process, addr);
+                this.process.memory.recycle(addr);
                 this.crtAllocations.delete(addr);
             } catch (e) {
                 Logger.warn(LogCategory.SYSTEM, `msvcrt.free failed: ${e}`);
@@ -1870,11 +1869,11 @@ export class Msvcrt implements IModule {
             }
             return 0;
         }
-        // HeapAlloc / direct MemoryManager blocks are not tracked in crtAllocations.
+        // Not tracked: a block of HeapAlloc, or one that heap_slab.rs handed out a second time.
         const guestSize = this.process.memory.getSize(addr);
         if (guestSize !== undefined) {
             try {
-                freeHeapBlock(this.process, addr);
+                this.process.memory.recycle(addr);
             } catch (e) {
                 Logger.warn(LogCategory.SYSTEM, `msvcrt.free failed: ${e}`);
                 this.setErrno(22);
@@ -2105,7 +2104,7 @@ export class Msvcrt implements IModule {
         if (!stream || !fmtPtr) return -1; // EOF
         const format = this.readCString(fmtPtr, 0x10000);
         const targets = variadicSlots(ctx, args, 2, countScanfSlots(format));
-        this.flushGetcBuffer(filePtr, stream.handle);
+        this.flushGetcBuffer(filePtr, stream);
         const vfs = System.getInstance().fileSystem;
         const startPos = stream.handle.position;
         // Peek a chunk from the current position, parse, then rewind to exactly what was consumed.
@@ -2239,7 +2238,7 @@ export class Msvcrt implements IModule {
 
     private read(ctx: any, mem: Uint8Array, fd: number, buffer: number, count: number): number | Promise<ThunkResult> {
         if (fd === 0) return 0;
-        const handle = this.fds.get(fd);
+        const handle = this.descriptorFile(fd);
         if (!handle) {
             this.setErrno(9);
             return -1;
@@ -2279,7 +2278,7 @@ export class Msvcrt implements IModule {
             Logger.info(LogCategory.SYSTEM, `[CRT] ${text.trimEnd()}`);
             return size;
         }
-        const handle = this.fds.get(fd);
+        const handle = this.descriptorFile(fd);
         if (!handle) {
             this.setErrno(9);
             return -1;
@@ -2331,7 +2330,7 @@ export class Msvcrt implements IModule {
     }
 
     private lseek(fd: number, offset: number, origin: number): number {
-        const handle = this.fds.get(fd);
+        const handle = this.descriptorFile(fd);
         if (!handle) {
             this.setErrno(9);
             return -1;
@@ -2352,7 +2351,7 @@ export class Msvcrt implements IModule {
     }
 
     private lseeki64(fd: number, offsetLo: number, offsetHi: number, origin: number): number {
-        const handle = this.fds.get(fd);
+        const handle = this.descriptorFile(fd);
         if (!handle) {
             this.setErrno(9);
             return returnInt64(this.process.v86, -1);
@@ -2361,7 +2360,7 @@ export class Msvcrt implements IModule {
     }
 
     private tell(fd: number): number {
-        const handle = this.fds.get(fd);
+        const handle = this.descriptorFile(fd);
         if (!handle) {
             this.setErrno(9);
             return -1;
@@ -2379,7 +2378,7 @@ export class Msvcrt implements IModule {
     }
 
     private eof(fd: number): number {
-        const handle = this.fds.get(fd);
+        const handle = this.descriptorFile(fd);
         if (!handle) {
             this.setErrno(9);
             return -1;
@@ -3102,10 +3101,19 @@ export class Msvcrt implements IModule {
      */
     private static readonly MSVC_FILE_SIZE = 32;
     private static readonly MSVC_FILE_CNT_OFF = 4;
+    private static readonly MSVC_FILE_BASE_OFF = 8;
     private static readonly MSVC_FILE_FLAG_OFF = 12;
     private static readonly MSVC_FILE_FD_OFF = 16;
+    /** `_charbuf`, which no macro looks at: the file position behind the buffer, all ones from 4 GB on. */
+    private static readonly MSVC_FILE_END_OFF = 20;
+    private static readonly MSVC_FILE_BUFSIZ_OFF = 24;
     private static readonly MSVC_IOREAD = 0x0001;
     private static readonly MSVC_IOWRT = 0x0002;
+    /**
+     * Set while the buffer holds bytes of the file and nothing is pushed back. The guest's getc macro
+     * and the native fread, fseek, ftell and fgetc (crt_files.rs) then use it without a call to this module.
+     */
+    private static readonly MSVC_IOMYBUF = 0x0008;
     private static readonly MSVC_IOEOF = 0x0010;
     private static readonly MSVC_IOERR = 0x0020;
     private static readonly MSVC_IORW = 0x0080;
@@ -3117,6 +3125,8 @@ export class Msvcrt implements IModule {
      *  of per byte — turns a per-byte OUT-trap storm (minutes for a big LZSS stream)
      *  into a few chunk reads. */
     private static readonly GETC_CHUNK = 256 * 1024;
+    /** What an MSVC FILE reads ahead: the CRT's own _INTERNAL_BUFSIZ. */
+    private static readonly READ_BUFFER = 4096;
     /** Buffered getc: on refill, read a 256KB CHUNK into a guest buffer and point the
      *  guest's FILE->curp/level at it, so the inlined getc macro drains it straight from
      *  guest RAM with ZERO traps (faithful to how Borland's getc drains FILE's internal
@@ -3147,8 +3157,9 @@ export class Msvcrt implements IModule {
      * by a whole chunk up front, so any non-getc op (fseek/ftell/fread) must first
      * "give back" the bytes the guest hasn't consumed yet, else positions drift.
      */
-    private flushGetcBuffer(filePtr: number, handle: VfsFileHandle): void {
-        if (!this.useRealFileStructs) return;
+    private flushGetcBuffer(filePtr: number, stream: MsvcrtFileStream): void {
+        if (!this.useRealFileStructs) { this.dropReadBuffer(stream); return; }
+        const handle = stream.handle;
         const levelOff = Msvcrt.BORLAND_FILE_LEVEL_OFF;
         const curpOff = Msvcrt.BORLAND_FILE_CURP_OFF;
         const level = Mem.readInt32(filePtr + levelOff) ?? 0;
@@ -3159,6 +3170,80 @@ export class Msvcrt implements IModule {
             Mem.writeUint32(filePtr + levelOff, 0); // level = 0 → next getc refills
             Mem.writeUint32(filePtr + curpOff, 0);
         }
+    }
+
+    /** The bytes a FILE's buffer still holds. Its file handle stands behind them. */
+    private bufferedBytes(stream: MsvcrtFileStream): number {
+        const file = stream.structPtr;
+        if (file === undefined) return 0;
+        if (this.useRealFileStructs) return Math.max(0, Mem.readInt32(file + Msvcrt.BORLAND_FILE_LEVEL_OFF) ?? 0);
+        if (!((Mem.readUint32(file + Msvcrt.MSVC_FILE_FLAG_OFF) ?? 0) & Msvcrt.MSVC_IOMYBUF)) return 0;
+        return Math.max(0, Mem.readInt32(file + Msvcrt.MSVC_FILE_CNT_OFF) ?? 0);
+    }
+
+    /** Gives back what an MSVC FILE has read ahead: afterwards the handle stands where the stream does. */
+    private dropReadBuffer(stream: MsvcrtFileStream): void {
+        const file = stream.structPtr;
+        if (file === undefined || this.useRealFileStructs) return;
+        let left = 0;
+        const locked = lockGuestStubs();
+        try {
+            const flag = Mem.readUint32(file + Msvcrt.MSVC_FILE_FLAG_OFF) ?? 0;
+            if (!(flag & Msvcrt.MSVC_IOMYBUF)) return;
+            left = this.bufferedBytes(stream);
+            Mem.writeUint32(file + Msvcrt.MSVC_FILE_FLAG_OFF, flag & ~Msvcrt.MSVC_IOMYBUF);
+            Mem.writeUint32(file, 0);
+            Mem.writeUint32(file + Msvcrt.MSVC_FILE_CNT_OFF, 0);
+        } finally { unlockGuestStubs(locked); }
+        if (left) System.getInstance().fileSystem.setPosition(stream.handle, -left, 1 /* FILE_CURRENT */);
+    }
+
+    /**
+     * The next `count` bytes of a binary stream that is only read, through the buffer of its FILE; fewer
+     * at the end of the file. Null where the buffer does not apply or the file is not resident: nothing
+     * is buffered then, and the stream has not moved. The view is good for this turn only.
+     */
+    private takeBuffered(stream: MsvcrtFileStream, count: number): Uint8Array | null {
+        const file = stream.structPtr;
+        if (file === undefined || this.useRealFileStructs || stream.text) return null;
+        let next = 0;
+        const locked = lockGuestStubs();
+        try {
+            const left = this.bufferedBytes(stream);
+            if (left >= count) {
+                next = Mem.readUint32(file) ?? 0;
+                Mem.writeUint32(file, next + count);
+                Mem.writeUint32(file + Msvcrt.MSVC_FILE_CNT_OFF, left - count);
+            }
+        } finally { unlockGuestStubs(locked); }
+        if (next) return Mem.getView()!.subarray(next, next + count);
+        this.dropReadBuffer(stream);
+        // A Win32 handle under the descriptor moves without our knowledge.
+        if (count > Msvcrt.READ_BUFFER || stream.ungetChar >= 0 || stream.ungetWide !== undefined || stream.wideRead
+            || (stream.handle.access & 0xc0000000) >>> 0 !== 0x80000000 || this.fdHandles?.has(stream.fd)) return null;
+        stream.bufPtr ||= this.malloc(Msvcrt.READ_BUFFER) >>> 0;
+        const base = stream.bufPtr, view = Mem.getView();
+        if (!base || !view) return null;
+        const got = System.getInstance().fileSystem.readIntoSync(stream.handle, view, base, Msvcrt.READ_BUFFER, "park-preferred");
+        if (got === null) return null;
+        const taken = Math.min(got, count), end = stream.handle.position;
+        const filling = lockGuestStubs();
+        try {
+            Mem.writeUint32(file, base + taken);
+            Mem.writeUint32(file + Msvcrt.MSVC_FILE_CNT_OFF, got - taken);
+            Mem.writeUint32(file + Msvcrt.MSVC_FILE_BASE_OFF, base);
+            Mem.writeUint32(file + Msvcrt.MSVC_FILE_BUFSIZ_OFF, Msvcrt.READ_BUFFER);
+            Mem.writeUint32(file + Msvcrt.MSVC_FILE_END_OFF, Math.min(end, 0xffffffff));
+            Mem.writeUint32(file + Msvcrt.MSVC_FILE_FLAG_OFF, (Mem.readUint32(file + Msvcrt.MSVC_FILE_FLAG_OFF) ?? 0) | Msvcrt.MSVC_IOMYBUF);
+        } finally { unlockGuestStubs(filling); }
+        return Mem.getView()!.subarray(base, base + taken);
+    }
+
+    /** The file behind a descriptor. A FILE on it shares its cursor and gives back what it has read ahead. */
+    private descriptorFile(fd: number): VfsFileHandle | undefined {
+        const handle = this.fds.get(fd);
+        if (handle) for (const stream of this.fileStreams.values()) if (stream.handle === handle) this.dropReadBuffer(stream);
+        return handle;
     }
 
     private fopen(pathPtr: number, modePtr: number): number {
@@ -3179,6 +3264,7 @@ export class Msvcrt implements IModule {
         const mode = wide ? this.readWString(modePtr, 16) : this.readCString(modePtr, 16);
         const existing = this.fileStreams.get(filePtr);
         if (existing) {
+            this.dropReadBuffer(existing);
             this.dropFd(existing.fd);
             this.fileStreams.delete(filePtr);
             // Same teardown fclose does, minus the FILE* itself — that is the caller's
@@ -3300,7 +3386,7 @@ export class Msvcrt implements IModule {
             Mem.writeUint32(structPtr + Msvcrt.MSVC_FILE_FLAG_OFF, flagBase);
             Mem.writeUint32(structPtr + Msvcrt.MSVC_FILE_FD_OFF, fd);
         }
-        this.fileStreams.set(filePtr, this.makeFileStream(fd, handle, text, structPtr, flagBase));
+        this.fileStreams.set(filePtr, this.makeFileStream(fd, handle, text, structPtr));
         return filePtr >>> 0;
     }
 
@@ -3311,14 +3397,13 @@ export class Msvcrt implements IModule {
      */
     private makeFileStream(
         fd: number, handle: VfsFileHandle, text: boolean,
-        structPtr: number | undefined, flagBase: number | undefined,
+        structPtr: number | undefined, eof = false, err = false,
     ): MsvcrtFileStream {
-        let eof = false;
-        let err = false;
         const sync = (): void => {
-            if (structPtr === undefined || flagBase === undefined) return;
-            Mem.writeUint32(structPtr + Msvcrt.MSVC_FILE_FLAG_OFF,
-                flagBase | (eof ? Msvcrt.MSVC_IOEOF : 0) | (err ? Msvcrt.MSVC_IOERR : 0));
+            if (structPtr === undefined || this.useRealFileStructs) return;
+            const flag = Mem.readUint32(structPtr + Msvcrt.MSVC_FILE_FLAG_OFF) ?? 0;
+            Mem.writeUint32(structPtr + Msvcrt.MSVC_FILE_FLAG_OFF, (flag & ~(Msvcrt.MSVC_IOEOF | Msvcrt.MSVC_IOERR))
+                | (eof ? Msvcrt.MSVC_IOEOF : 0) | (err ? Msvcrt.MSVC_IOERR : 0));
         };
         return {
             fd, handle, ungetChar: -1, text, structPtr,
@@ -3332,6 +3417,7 @@ export class Msvcrt implements IModule {
     private fclose(filePtr: number): number | Promise<ThunkResult> {
         const stream = this.fileStreams.get(filePtr);
         if (!stream) return -1;
+        this.dropReadBuffer(stream);
         const handleClosed = this.dropFd(stream.fd);
         this.fileStreams.delete(filePtr);
         if (stream.bufPtr) { try { this.free(stream.bufPtr); } catch { /* best-effort */ } }
@@ -3405,7 +3491,7 @@ export class Msvcrt implements IModule {
         const stream = this.fileStreams.get(filePtr);
         if (!stream) { this.setErrno(filePtr ? 9 : 22); return failure; }
         if ((stream.handle.access & 0x80000000) === 0) { stream.err = true; this.setErrno(9); return failure; }
-        this.flushGetcBuffer(filePtr, stream.handle);
+        this.flushGetcBuffer(filePtr, stream);
         if (wide && stream.ungetWide !== undefined) {
             const ch = stream.ungetWide;
             stream.ungetWide = undefined;
@@ -3432,6 +3518,7 @@ export class Msvcrt implements IModule {
             const ch = stream.text ? (count ? decodeCrtFileChar(bytes, codePage) : null) : bytes[0] | (bytes[1] << 8);
             if (ch === null) { stream.err = true; self.setErrno(42); return failure; }
             stream.wideRead = true;
+            self.dropReadBuffer(stream);
             return ch;
         };
         return this.runRead(stream, readValue(this), failure);
@@ -3470,13 +3557,16 @@ export class Msvcrt implements IModule {
         try {
             let step = loop.next(EMPTY_BYTES);
             while (!step.done) {
-                const data = vfs.readSync(stream.handle, step.value, "park-preferred");
+                const data = this.takeBuffered(stream, step.value) ?? vfs.readSync(stream.handle, step.value, "park-preferred");
                 if (data === null) {
                     const wanted = step.value;
                     return (async (): Promise<ThunkResult> => {
                         try {
                             let next = loop.next(await vfs.read(stream.handle, wanted));
-                            while (!next.done) next = loop.next(await vfs.read(stream.handle, next.value));
+                            while (!next.done) {
+                                this.dropReadBuffer(stream);
+                                next = loop.next(await vfs.read(stream.handle, next.value));
+                            }
                             return { value: next.value >>> 0, stackCleanup: 0 };
                         } catch { return { value: fail() >>> 0, stackCleanup: 0 }; }
                     })();
@@ -3524,7 +3614,7 @@ export class Msvcrt implements IModule {
         const stream = this.fileStreams.get(filePtr);
         if (!stream) { this.setErrno(filePtr ? 9 : 22); return failure; }
         if ((stream.handle.access & 0x40000000) === 0) { stream.err = true; this.setErrno(9); return failure; }
-        this.flushGetcBuffer(filePtr, stream.handle);
+        this.flushGetcBuffer(filePtr, stream);
         const returned = wide ? value & 0xffff : value | 0;
         let bytes: Uint8Array | null;
         if (wide && stream.text) {
@@ -3580,17 +3670,18 @@ export class Msvcrt implements IModule {
     private fread(ctx: unknown, mem: Uint8Array, bufPtr: number, size: number, count: number, filePtr: number): number | Promise<ThunkResult> {
         const stream = this.fileStreams.get(filePtr);
         if (!stream) return 0;
-        this.flushGetcBuffer(filePtr, stream.handle);
         const elemSize = size >>> 0;
         const numElems = count >>> 0;
         const totalBytes = elemSize * numElems;
         if (totalBytes === 0) return 0;
+        if (this.useRealFileStructs) this.flushGetcBuffer(filePtr, stream);
         if ((stream.handle.access & 0x80000000) === 0) { stream.err = true; this.setErrno(9); return 0; }
         if (stream.text) return this.runRead(stream, this.readText(stream, bufPtr, totalBytes, elemSize), 0);
         const pushed = stream.ungetChar >= 0 ? 1 : 0;
         if (pushed) { Mem.writeUint8(bufPtr, stream.ungetChar); stream.ungetChar = -1; }
         const wanted = totalBytes - pushed;
         const vfs = System.getInstance().fileSystem;
+        const ahead = wanted ? this.takeBuffered(stream, wanted) : null;
         const startPos = stream.handle.position;
         const finish = (got: number): number => {
             // The end of the file shows only in a read that wanted more.
@@ -3598,6 +3689,7 @@ export class Msvcrt implements IModule {
             if (LARGE_IO_TRACE_ENABLED) traceLargeRead('fread', stream.handle.path, stream.fd, startPos, wanted, got);
             return Math.floor((pushed + got) / elemSize);
         };
+        if (ahead) { Mem.getView()!.set(ahead, bufPtr + pushed); return finish(ahead.length); }
         const synced = wanted ? vfs.readIntoSync(stream.handle, mem, bufPtr + pushed, wanted, "park-preferred") : 0;
         if (synced !== null) return finish(synced);
 
@@ -3654,7 +3746,7 @@ export class Msvcrt implements IModule {
     private fwrite(bufPtr: number, size: number, count: number, filePtr: number): number | Promise<ThunkResult> {
         const stream = this.fileStreams.get(filePtr);
         if (!stream) return 0;
-        this.flushGetcBuffer(filePtr, stream.handle);
+        this.flushGetcBuffer(filePtr, stream);
         const elemSize = size >>> 0;
         const numElems = count >>> 0;
         const totalBytes = elemSize * numElems;
@@ -3726,10 +3818,29 @@ export class Msvcrt implements IModule {
                 return ch & 0xff;
             }
         }
+        if (this.stepBack(stream, ch & 0xff)) { stream.eof = false; return ch & 0xff; }
         if (stream.ungetChar >= 0) return -1; // only one char of push-back guaranteed
         stream.ungetChar = ch & 0xff;
         stream.eof = false;                // ungetc clears EOF indicator
         return ch & 0xff;
+    }
+
+    /** ungetc of the byte that was read last, which the buffer of an MSVC FILE still holds. Any other one leaves nothing buffered. */
+    private stepBack(stream: MsvcrtFileStream, byte: number): boolean {
+        const file = stream.structPtr;
+        if (file === undefined || this.useRealFileStructs) return false;
+        const locked = lockGuestStubs();
+        try {
+            const next = Mem.readUint32(file) ?? 0;
+            if (((Mem.readUint32(file + Msvcrt.MSVC_FILE_FLAG_OFF) ?? 0) & Msvcrt.MSVC_IOMYBUF)
+                && next > (Mem.readUint32(file + Msvcrt.MSVC_FILE_BASE_OFF) ?? 0) && Mem.readUint8(next - 1) === byte) {
+                Mem.writeUint32(file + Msvcrt.MSVC_FILE_CNT_OFF, this.bufferedBytes(stream) + 1);
+                Mem.writeUint32(file, next - 1);
+                return true;
+            }
+        } finally { unlockGuestStubs(locked); }
+        this.dropReadBuffer(stream);
+        return false;
     }
 
     private puts(strPtr: number): number {
@@ -3742,7 +3853,7 @@ export class Msvcrt implements IModule {
     private fputs(strPtr: number, filePtr: number): number {
         const stream = this.fileStreams.get(filePtr);
         if (!stream || !strPtr) return -1; // EOF
-        this.flushGetcBuffer(filePtr, stream.handle);
+        this.flushGetcBuffer(filePtr, stream);
         const bytes: number[] = [];
         for (let i = 0; i < 0x100000; i++) {
             const b = Mem.readUint8(strPtr + i);
@@ -3758,8 +3869,9 @@ export class Msvcrt implements IModule {
     private fseek(filePtr: number, offset: number, origin: number): number {
         const stream = this.fileStreams.get(filePtr);
         if (!stream) return -1;
-        this.flushGetcBuffer(filePtr, stream.handle);
-        if (this.seekHandle(stream.handle, offset, origin, this.logicalPosition(stream)) < 0) return -1;
+        const from = this.logicalPosition(stream);
+        this.flushGetcBuffer(filePtr, stream);
+        if (this.seekHandle(stream.handle, offset, origin, from) < 0) return -1;
         stream.ungetChar = -1;
         stream.eof = false;
         this.discardWidePushback(stream);
@@ -3769,14 +3881,13 @@ export class Msvcrt implements IModule {
     private ftell(filePtr: number): number {
         const stream = this.fileStreams.get(filePtr);
         if (!stream) return -1;
-        this.flushGetcBuffer(filePtr, stream.handle);
         const pos = this.logicalPosition(stream);
         return Number.isNaN(pos) ? -1 : pos;
     }
 
     /** Where the next read starts: a pushed-back character has not been read yet. NaN when it has no encoding. */
     private logicalPosition(stream: MsvcrtFileStream): number {
-        let pos = stream.handle.position;
+        let pos = stream.handle.position - this.bufferedBytes(stream);
         if (stream.ungetChar >= 0) pos--;
         if (stream.ungetWide !== undefined) {
             const bytes = stream.text ? encodeCrtFileChar(stream.ungetWide,
@@ -3863,7 +3974,7 @@ export class Msvcrt implements IModule {
     }
 
     private fdopen(fd: number, modePtr: number): number {
-        const handle = this.fds.get(fd);
+        const handle = this.descriptorFile(fd);
         if (!handle) return 0;
         const mode = this.readCString(modePtr, 16);
         if (!mode) return 0;
@@ -3874,8 +3985,10 @@ export class Msvcrt implements IModule {
     private rewind_fn(filePtr: number): number {
         const stream = this.fileStreams.get(filePtr);
         if (!stream) return 0;
-        this.flushGetcBuffer(filePtr, stream.handle);
+        this.flushGetcBuffer(filePtr, stream);
         this.discardWidePushback(stream);
+        stream.ungetChar = -1;
+        stream.err = false;
         stream.handle.position = 0;
         return 0;
     }
@@ -3904,7 +4017,7 @@ export class Msvcrt implements IModule {
         const position = new DataView(bytes.buffer, bytes.byteOffset, 8).getBigInt64(0, true);
         // A negative or unrepresentable position fails without moving the stream.
         if (position < 0n || position > BigInt(Number.MAX_SAFE_INTEGER)) return fail(22);
-        this.flushGetcBuffer(filePtr, stream.handle);
+        this.flushGetcBuffer(filePtr, stream);
         System.getInstance().fileSystem.setPosition(stream.handle, Number(position), 0);
         stream.ungetChar = -1;
         stream.eof = false;
@@ -3927,7 +4040,8 @@ export class Msvcrt implements IModule {
     private resetFileCnt(filePtr: number): void {
         const stream = this.fileStreams.get(filePtr);
         if (!stream || stream.structPtr === undefined || this.useRealFileStructs) return;
-        Mem.writeUint32(stream.structPtr + Msvcrt.MSVC_FILE_CNT_OFF, 0);
+        const count = stream.structPtr + Msvcrt.MSVC_FILE_CNT_OFF;
+        if ((Mem.readInt32(count) ?? 0) < 0) Mem.writeUint32(count, 0);
     }
 
     private fgetc(filePtr: number): number | Promise<ThunkResult> {
@@ -3984,7 +4098,7 @@ export class Msvcrt implements IModule {
     private fputc(ch: number, filePtr: number): number {
         const stream = this.fileStreams.get(filePtr);
         if (!stream) return -1;
-        this.flushGetcBuffer(filePtr, stream.handle);
+        this.flushGetcBuffer(filePtr, stream);
         const written = System.getInstance().fileSystem.writeSync(
             stream.handle, new Uint8Array([ch & 0xff]));
         if (written < 1) { stream.err = true; return -1; } // EOF
@@ -4015,7 +4129,7 @@ export class Msvcrt implements IModule {
         const stream = this.fileStreams.get(filePtr);
         if (!stream || !fmtPtr) return -1;
         const text = this.formatNarrow(this.readCString(fmtPtr, 0x100000), reader, dialect);
-        this.flushGetcBuffer(filePtr, stream.handle);
+        this.flushGetcBuffer(filePtr, stream);
         const written = System.getInstance().fileSystem.writeSync(stream.handle, encodeAnsi(text));
         if (written < 0) { stream.err = true; return -1; }
         return text.length;
@@ -4041,9 +4155,10 @@ export class Msvcrt implements IModule {
         // then the JS-tracked allocation size. Mirrors kernel32 HeapSize.
         const slabSize = getSlabSizeForPtr(ptr >>> 0);
         if (slabSize !== undefined) return slabSize;
+        // The block may be the second one here: heap_slab.rs hands out blocks of the same rounded size.
+        const size = this.process.memory.getSize(ptr >>> 0) ?? 0;
         const tracked = this.crtAllocations.get(ptr >>> 0);
-        if (tracked !== undefined) return tracked >>> 0;
-        return 0;
+        return tracked === 0 || (tracked !== undefined && tracked <= size && size - tracked < 8) ? tracked : size;
     }
 
     private u32PairToDouble(lo: number, hi: number): number {

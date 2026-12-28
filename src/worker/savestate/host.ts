@@ -86,7 +86,7 @@ function requireBoot(): BootIdentity {
     return boot;
 }
 
-function target(overlay: string): SavestateTarget {
+export function target(overlay: string): SavestateTarget {
     const identity = requireBoot();
     return {
         guestMemory: () => {
@@ -102,6 +102,8 @@ function target(overlay: string): SavestateTarget {
             participants: savestateParticipants.schemas(),
         }),
         overlayState: () => overlay,
+        currentDirectory: () => System.getInstance().fileSystem.currentDir,
+        restoreCurrentDirectory: (directory) => { System.getInstance().fileSystem.currentDir = directory; },
         gameId: () => identity.gameId,
         touchedModules: () => coverageModules(),
     };

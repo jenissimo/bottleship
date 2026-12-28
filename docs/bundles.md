@@ -161,19 +161,19 @@ bun tools/wgb.ts replace game.wgb path/in/zip local-file
 bun tools/wgb.ts patch-manifest game.wgb …  # (alias: pm)
 ```
 
-To test a game in the protected CPU mode, open its usual game URL with `wwtMode=protected` in the query string. If that resolves a compatibility issue, set the choice in the game’s store-only bundle before publishing or compressing it. The command updates the specified file in place.
+To test a 32-bit game in WWT Protected mode, open its usual game URL with `wwtMode=protected` in the query string. If that resolves a compatibility issue, set the choice in the game’s store-only bundle before publishing or compressing it. The command updates the specified file in place.
 
 ```sh
 bun tools/wgb.ts patch-manifest game.wgb emulator.wwtMode protected
 ```
 
-An omitted `emulator.wwtMode` uses the fast WebWindows ABI 11 compiler. `wwtMode=fast` in the URL overrides a bundle’s protected setting for a comparison run.
+With no override, an omitted `emulator.wwtMode` selects WWT Fast (ABI 11). `wwtMode=fast` in the URL overrides a bundle’s Protected setting for a comparison run. [Win64](wwt64-d3d1x.md) always uses Fast.
 
 ### Two processors
 
 A game whose threads work at the same time, such as one with a render thread, can get a second
 processor. It then finds two of them, and one of its busy threads runs in a worker of its own.
-This works in the fast CPU mode only, and in Chromium browsers on an x86 PC. Elsewhere the game gets
+This works in WWT Fast on i386 only, and in Chromium browsers on an x86 PC. Elsewhere the game gets
 one processor, whatever the bundle says.
 
 Leave `emulator.processors` out unless you measured a gain: without it the emulator decides, today
@@ -201,6 +201,25 @@ bun tools/wgb.ts patch-manifest game.wgb emulator.processors 2
 [Performance measurement](performance.md#a-second-guest-processor) has the details, and what to do
 if the game breaks. In the browser the same setting is **Processors** in the import wizard and in
 the settings of a library game.
+
+### Shaders built ahead
+
+A Direct3D 8 or 9 game says which shaders it needs at the draw that needs them, and compiling them
+there holds up the frame. BottleShip remembers them and builds them ahead from the second start on.
+A bundle can bring the list, so that the first start is smooth too:
+
+```sh
+# play through what a player will see, at the settings of the bundle, then with the game still running:
+bun tools/harness.ts shaders shaders.bin
+bun tools/wgb.ts shaders game.wgb shaders.bin   # add it; without a list, say what the bundle has
+```
+
+The list holds the game's own shaders and the state it drew with, not compiled code: browsers do not
+hand that out, and it would fit one graphics card and driver. Each player's machine compiles it, in
+the background while the game starts and loads. The list stays valid for later versions of
+BottleShip. Several lists add up, so record one per level or per quality setting if you like. The
+harness names what a run found ready: `pipelineLibrary()` in [the harness guide](harness.md).
+
 ## Bringing your own game
 
 `manifest.emulator.graphicsAdapter` selects the virtual adapter identity exposed by

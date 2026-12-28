@@ -6,7 +6,7 @@ import {
 import type { WgbAudioIndexRef, WgbBlockIndexRef } from "@bottleship/formats/zip";
 import type { ZipSource } from "@bottleship/formats/zip";
 import {
-    MAX_WGB_ENTRYPOINT_BYTES, MAX_WGB_MANIFEST_BYTES, MAX_WGB_REGISTRY_BYTES, WGB_ZIP_OPTIONS,
+    MAX_WGB_ENTRYPOINT_BYTES, MAX_WGB_MANIFEST_BYTES, MAX_WGB_REGISTRY_BYTES, MAX_WGB_SHADERS_BYTES, WGB_SHADERS_ENTRY, WGB_ZIP_OPTIONS,
 } from "@bottleship/formats/wgb/limits";
 import type { ExeRegistryRedirect } from "@bottleship/formats/sdb";
 import { CachedSource, computeAdaptiveMaxBytes } from "./cached-source";
@@ -475,6 +475,17 @@ export class WgbLoader {
         }
 
         return { manifest, archive, entrypointBytes, registry };
+    }
+}
+
+/** The shaders the bundle brings for the pipeline library. A game runs without them, if less smoothly at first. */
+export async function readBundleShaders(archive: ZipArchive): Promise<Uint8Array | null> {
+    const entry = archive.getEntry(WGB_SHADERS_ENTRY);
+    try {
+        return entry ? await archive.readEntry(entry, MAX_WGB_SHADERS_BYTES) : null;
+    } catch (error) {
+        Logger.warn(LogCategory.SYSTEM, `WGB: ${WGB_SHADERS_ENTRY} is not readable: ${error}`);
+        return null;
     }
 }
 

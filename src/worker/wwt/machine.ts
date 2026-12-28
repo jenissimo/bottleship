@@ -2,7 +2,7 @@ import type { WwtMachine, WwtModule, WwtPeImageBounds } from "./cpu-provider";
 import { WwtCompiler, WwtTranslationStackOverflow, type CodeWrites } from "./translator";
 import { sha256Hex } from "../savestate/chunk-store";
 import { holdsPackedCode } from "./pe-aot";
-import { getPeAotFile, notePeAotLookup, peAotCacheKey, planPeAot, readPeAot, writePeAot } from "./pe-aot-cache";
+import { getPeAotFile, missingSeeds, notePeAotLookup, peAotCacheKey, planPeAot, readPeAot, writePeAot } from "./pe-aot-cache";
 import { PeAotCompiler } from "./pe-aot-compiler";
 import type { PeAotStatus } from "./pe-aot-progress";
 import type { BundlePeAot } from "./pe-aot-layer";
@@ -122,6 +122,8 @@ export class BottleShipMachine implements WwtMachine {
     private peAotWrites: Promise<unknown>[] = [];
     private imageRelinks: Promise<void> = Promise.resolve();
     private fullResets = 0;
+
+    endProgram(): void { this.peCompiler.endProgram(); }
 
     settlePeAotWrites(): Promise<unknown[]> {
         const pending = this.peAotWrites;
@@ -941,14 +943,15 @@ export class BottleShipMachine implements WwtMachine {
             await writePeAot(key, wasm, profile);
             await bundle?.record(key);
         };
+        const refreshInBackground = () => {
+            const refresh = this.peCompiler.refresh(request, key, store, missingSeeds(cached?.seeds ?? [], profile));
+            if (refresh) this.peAotWrites.push(refresh);
+        };
         // A profiled runtime DLL can warm the cache for a future load. Never link
         // after returning to the guest, which may have already unmapped the DLL.
         if (allowCompile === "background" && !layerModule && plan === "rebuild") {
             this.translationStats.runtimePeDemand++;
-            if (background && profile.length && !skipSignal?.aborted) {
-                const refresh = this.peCompiler.refresh(request, key, store);
-                if (refresh) this.peAotWrites.push(refresh);
-            }
+            if (background && profile.length && !skipSignal?.aborted) refreshInBackground();
             onStatus?.({ phase: "fallback", reason: "skipped" });
             return;
         }
@@ -958,10 +961,7 @@ export class BottleShipMachine implements WwtMachine {
         } else if (plan !== "rebuild") {
             bytes = cached!.bytes;
             void bundle?.record(key);
-            if (plan === "use-and-refresh") {
-                const refresh = this.peCompiler.refresh(request, key, store);
-                if (refresh) this.peAotWrites.push(refresh);
-            }
+            if (plan === "use-and-refresh") refreshInBackground();
         } else {
             const start = performance.now();
             if (this.wallClock && typeof Worker !== "undefined") {

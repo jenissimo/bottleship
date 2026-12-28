@@ -5,10 +5,13 @@
  * spec), so records carry no indices, two tabs of one title may append in any order, and a
  * damaged record is recognized by its own key. After the magic the log is a run of frames,
  * `u32 length, u8 kind, payload`:
- *   TEXT      u32[2] key, deflate-raw UTF-8   a shader module or a pipeline layout
- *   PIPELINE  UTF-8 JSON PipelineSpec         naming its texts by key
+ *   TEXT      u32[2] key, deflate-raw UTF-8   what a pipeline names: WGSL, a layout, D3D bytecode ...
+ *   PIPELINE  UTF-8 JSON PipelineSpec or PipelineSource   naming its texts by key
  *   SESSION   u32 number                      the USED frames after it belong to this session
  *   USED      u32[2] key ...                  pipelines the title asked for, in that order
+ *
+ * A bundle carries the same log as `wgb-shaders.bin`, with sources only: WGSL is good for the version
+ * that generated it, a source for every later one.
  */
 
 import { getContainerDir } from "../../../runtime/filesystem/container-store";
@@ -24,6 +27,22 @@ export interface PipelineSpec {
         vertex: Omit<GPUVertexState, "module">;
         fragment?: Omit<GPUFragmentState, "module">;
     };
+}
+
+/** A pipeline in the title's own terms: its shaders as it handed them to the API, and what they are
+ *  linked with. The backend of that API makes the descriptor again from it. */
+export interface PipelineSource {
+    api: string;
+    program: string;
+    vertex: string;
+    fragment: string | null;
+    state: unknown;
+}
+
+/** The texts a pipeline cannot be built without. */
+export function namedTexts(spec: PipelineSpec | PipelineSource): string[] {
+    const first = "api" in spec ? spec.program : spec.layout;
+    return [first, spec.vertex, spec.fragment].filter((key): key is string => key !== null);
 }
 
 export interface LibraryPipeline {
@@ -50,7 +69,8 @@ export interface LibraryStore {
 
 const TEXT = 1, PIPELINE = 2, SESSION = 3, USED = 4;
 // @transient(constant bytes, identical in every session)
-const MAGIC = new TextEncoder().encode("BSPIPE01");
+const MAGIC = new TextEncoder().encode("BSPIPE02");
+const VERSION_AT = 7, WITHOUT_SOURCES = 0x31;
 const HEADER_BYTES = 5;
 const MAX_LOG_BYTES = 128 * 1024 * 1024;
 
@@ -117,9 +137,15 @@ export function joinBytes(parts: readonly Uint8Array[]): Uint8Array {
     return out;
 }
 
+/** Whether a title's own log is from before pipelines were remembered by their sources: it names every
+ *  program by the WGSL of that day. A bundle's list has the same frames and only ever held sources. */
+export function predatesSources(log: Uint8Array): boolean {
+    return log[VERSION_AT] === WITHOUT_SOURCES;
+}
+
 export function parseLibrary(log: Uint8Array): LibraryImage {
     const image: LibraryImage = { session: 0, texts: new Map(), pipelines: new Map(), damaged: true };
-    if (!MAGIC.every((byte, i) => log[i] === byte)) return image;
+    if (!MAGIC.every((byte, i) => log[i] === byte || (i === VERSION_AT && predatesSources(log)))) return image;
     const view = new DataView(log.buffer, log.byteOffset, log.byteLength);
     const utf8 = new TextDecoder();
     let at = MAGIC.length, session = 0, order = 0;
@@ -170,13 +196,26 @@ export function retainRecent(image: LibraryImage, keepSessions: number, limit: n
     const newestFirst = [...image.pipelines].sort(([, a], [, b]) => b.session - a.session || a.order - b.order);
     for (const [key, pipeline] of newestFirst) {
         if (pipelines.size >= limit || pipeline.session <= image.session - keepSessions) break;
-        const spec = JSON.parse(pipeline.spec) as PipelineSpec;
-        const named = [spec.layout, spec.vertex, spec.fragment].filter((k): k is string => k !== null);
+        const named = namedTexts(JSON.parse(pipeline.spec));
         if (!named.every((k) => image.texts.has(k))) continue;
         for (const k of named) texts.set(k, image.texts.get(k)!);
         pipelines.set(key, pipeline);
     }
     return { session: image.session, texts, pipelines, damaged: image.damaged };
+}
+
+/** The pipelines of `images` a bundle can carry, each once, the first image's first. Null when none is a source. */
+export function bundleLog(images: readonly LibraryImage[]): { log: Uint8Array; pipelines: number } | null {
+    const texts = new Map<string, Uint8Array>(), pipelines = new Map<string, LibraryPipeline>();
+    for (const image of images) {
+        for (const [key, { spec }] of retainRecent(image, Infinity, Infinity).pipelines) {
+            const source = JSON.parse(spec) as PipelineSpec | PipelineSource;
+            if (!("api" in source) || pipelines.has(key)) continue;
+            for (const name of namedTexts(source)) texts.set(name, image.texts.get(name)!);
+            pipelines.set(key, { spec, session: 1, order: pipelines.size });
+        }
+    }
+    return pipelines.size ? { log: serializeLibrary({ texts, pipelines }), pipelines: pipelines.size } : null;
 }
 
 /** The log of one title's `role` device, in the title's own container: it goes with the title. */

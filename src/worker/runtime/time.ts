@@ -9,6 +9,13 @@ export class TimeService {
     private mode: TimeMode = "realtime";
     private manualNowMs = 0;
     private manualUnixMs = 0;
+    private readonly clockListeners = new Set<() => void>();
+
+    /** Sleeping guests have no host timer while the test clock is frozen. */
+    onClockChange(wake: () => void): () => void {
+        this.clockListeners.add(wake);
+        return () => this.clockListeners.delete(wake);
+    }
 
     // Instruction-based virtual time: decouples game time from wall-clock.
     // When active, time advances proportionally to CPU instructions executed,
@@ -39,6 +46,7 @@ export class TimeService {
                 this.manualUnixMs = Date.now() + delta;
             }
         }
+        for (const wake of this.clockListeners) wake();
     }
 
     setManualTime(nowMs: number, unixMs?: number): void {
@@ -50,12 +58,14 @@ export class TimeService {
             const delta = nowMs - this.wallMs();
             this.manualUnixMs = Date.now() + delta;
         }
+        for (const wake of this.clockListeners) wake();
     }
 
     advanceByMs(delta: number): void {
         if (this.mode !== "manual") return;
         this.manualNowMs += delta;
         this.manualUnixMs += delta;
+        for (const wake of this.clockListeners) wake();
     }
 
     /**
@@ -235,6 +245,9 @@ export class TimeService {
                 // Sync virtual time to clamped value so we don't accumulate a gap
                 if (this.virtualTimeActive) {
                     this.virtualTimeMs = currentMs;
+                } else {
+                    this.settings++;
+                    this.wallOffsetMs -= delta - TimeService.CLAMP_DELTA_MS;
                 }
             }
         }

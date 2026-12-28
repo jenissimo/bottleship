@@ -115,9 +115,10 @@ const TRANSFORMS: Record<string, Transform> = {
             stride as number, ringSource as Uint8Array | undefined);
         return ["drawPrimitiveUP", [type, count, 0, stride, bytes ?? new Uint8Array(0)]];
     },
-    drawIndexedPrimitiveUP: (front, [type, minV, numV, count, idxPtr, is32, vtxPtr, stride]) => {
+    drawIndexedPrimitiveUP: (front, [type, minV, numV, count, idxPtr, is32, vtxPtr, stride, ringSources]) => {
         const spans = front.captureIndexedUpBytes(type as number, minV as number, numV as number, count as number,
-            idxPtr as number, is32 as boolean, vtxPtr as number, stride as number);
+            idxPtr as number, is32 as boolean, vtxPtr as number, stride as number,
+            ringSources as { index: Uint8Array; vertex: Uint8Array } | undefined);
         return spans ? ["drawIndexedPrimitiveUP", [type, minV, numV, count, 0, is32, 0, stride, spans]] : null;
     },
     setVertexShaderConstantF: (_f, [start, ptr, n, mem]) =>

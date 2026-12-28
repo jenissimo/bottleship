@@ -20,6 +20,7 @@ import { setGuestProcessorCount } from "../../src/worker/core/guest-cpu-identity
 import { hypercallDataManager } from "../../src/worker/core/cpu/hypercall-data";
 import { readRetiredInsns } from "../../src/worker/core/cpu/cpu-views";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
+import { ChaoticChoice, processorChaos } from "../../src/worker/core/scheduler/processor-chaos";
 import { Scheduler } from "../../src/worker/core/scheduler/scheduler";
 import { SystemResourceProvider } from "../../src/worker/core/resources/system-resource-provider";
 import { ThreadState, ThunkBoundaryKind, type Thread } from "../../src/worker/core/scheduler/types";
@@ -240,7 +241,6 @@ beforeAll(async () => {
     cpu.wm.exports.set_wwt_park_exit!(SPIN);
     cpu.enterProtectedMode({ eip: CODE, esp: STACKS, gdtBase: 0, idtBase: 0 });
     cpu.io.register_write(0xb077, null, undefined, undefined, (id: number) => hostCall(id >>> 0));
-    await untilProgress(() => cpu.second!.idle, "the worker starts", progress("nothing", () => 0));
 });
 afterAll(() => {
     cpu.dispose();
@@ -364,7 +364,35 @@ const totals = () => {
 };
 const result = (id: number) => [view.getUint32(RESULTS + id * 8, true), view.getUint32(RESULTS + id * 8 + 4, true)];
 
+const workerStarts = () => untilProgress(() => cpu.second!.prepare(), "the worker starts", progress("nothing", () => 0));
+
+test("the worker starts when it is needed, with the code that was translated before", async () => {
+    const second = cpu.second as any;
+    writeProgram(1000);
+    start([SECOND]);
+    await runUntilFinished(1);
+    expect([second.worker, second.code.length > 0, second.code.some((code: any) => code.wasm)]).toEqual([undefined, true, false]);
+
+    const { assignSecondProcessor } = Scheduler.prototype as any;
+    const choose = () => { assignSecondProcessor.call(scheduler, second, performance.now()); return scheduler.secondProcessorThreads; };
+    scheduler.assignThreads([]);
+    scheduler.secondChoice = { windowMs: 0, choose: () => [SECOND] };
+    expect(choose()).toEqual([]);
+    await workerStarts();
+    expect(choose()).toEqual([SECOND]);
+
+    expect(second.code.every((code: any) => code.sent || code.home)).toBe(true);
+    const started = spyStarts();
+    finished.clear();
+    start([SECOND]);
+    await runUntilFinished(1);
+    expect(started()).toBeGreaterThan(0);
+    expect(totals()).toEqual([2000, 2 * Math.floor(1000 / 16)]);
+});
+
 describe("two processors", () => {
+    beforeAll(workerStarts);
+
     test("one thread on the second processor computes and calls as on the main CPU", async () => {
         writeProgram(5000);
         const started = spyStarts();
@@ -406,13 +434,14 @@ describe("two processors", () => {
     });
 
     test("two threads lose no update and no wake-up", async () => {
-        writeProgram(200_000);
+        const rounds = processorChaos() ? 20_000 : 200_000;
+        writeProgram(rounds);
         const started = spyStarts();
         start([MAIN, SECOND]);
         await runUntilFinished(2);
         expect(started()).toBeGreaterThan(0);
-        expect(totals()).toEqual([400_000, 2 * Math.floor(200_000 / 16)]);
-        expect([result(MAIN), result(SECOND)]).toEqual([[200_000, 200_000], [200_000, 200_000]]);
+        expect(totals()).toEqual([2 * rounds, 2 * Math.floor(rounds / 16)]);
+        expect([result(MAIN), result(SECOND)]).toEqual([[rounds, rounds], [rounds, rounds]]);
         expect(view.getUint32(CS + 12, true)).toBe(0);
         expect(retiredSteppedBack).toBe(false);
     }, 60_000);
@@ -486,6 +515,21 @@ describe("two processors", () => {
         expect(there().size).toBeGreaterThan(0);
         expect(totals()).toEqual([100_000, 2 * Math.floor(50_000 / 16)]);
         expect([SECOND, THIRD].map(result)).toEqual([[50_000, 50_000], [50_000, 50_000]]);
+        expect(retiredSteppedBack).toBe(false);
+    }, 60_000);
+
+    test("two threads that change places at random moments compute as before", async () => {
+        // Long enough for some fifty choices.
+        const rounds = 400_000;
+        writeProgram(rounds);
+        delete scheduler.assignSecondProcessor;
+        scheduler.secondChoice = new ChaoticChoice();
+        const there = spyThreads();
+        start([SECOND, THIRD]);
+        await runUntilFinished(2);
+        expect(there()).toEqual(new Set([SECOND, THIRD]));
+        expect(totals()).toEqual([2 * rounds, 2 * Math.floor(rounds / 16)]);
+        expect([SECOND, THIRD].map(result)).toEqual([[rounds, rounds], [rounds, rounds]]);
         expect(retiredSteppedBack).toBe(false);
     }, 60_000);
 

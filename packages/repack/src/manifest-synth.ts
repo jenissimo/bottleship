@@ -210,6 +210,8 @@ export interface SynthOptions {
         /** Explicit local DLL policy; never inferred from filenames. */
         appDirDlls?: string[];
         skipVideo?: boolean;
+        /** Locale that was installed; selects language-tagged install-script actions. */
+        language?: string;
     };
 }
 
@@ -338,7 +340,7 @@ export function synthesizeManifest(opts: SynthOptions): SynthResult {
 
     // goggame-*.script carries game-specific setRegistry actions (LucasArts keys, etc.)
     // that Inno's [Registry] block does not include — only GOG.com metadata lives there.
-    const scriptRegistry = synthesizeRegistryFromGogScripts(opts.gameFiles, regInstall);
+    const scriptRegistry = synthesizeRegistryFromGogScripts(opts.gameFiles, regInstall, cli.language);
     if (scriptRegistry.length > 0) {
         registry = mergeRegistrySeeds(registry, scriptRegistry);
     }

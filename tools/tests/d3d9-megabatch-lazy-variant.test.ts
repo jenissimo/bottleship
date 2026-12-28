@@ -54,7 +54,7 @@ function rig() {
             return { d };
         },
     };
-    const backend = { getDevice: () => gpu };
+    const backend = { getDevice: () => gpu, getFormat: () => "bgra8unorm" };
     const executor = new D3D9BackendExecutor(backend as never);
     const live = {
         samples: 1,
@@ -64,7 +64,7 @@ function rig() {
     const device: Any = Object.create(D3D9Device.prototype);
     Object.assign(device, {
         backend, backendExecutor: executor, streams: { freq: new Uint32Array(16).fill(1) },
-        shaderOutputOverride: null, shaderBuildFailures: 0, shaderPipelinePairs: new Map(),
+        renderTargetIndices: [null], shaderOutputOverride: null, shaderBuildFailures: 0, shaderPipelinePairs: new Map(),
         beginShaderPair: () => ({ handle: 1 }), recordShaderCensus() {},
         activeColorTargetStates: () => [live.blend],
         activeDepthTargetFormat: () => "depth24plus-stencil8",

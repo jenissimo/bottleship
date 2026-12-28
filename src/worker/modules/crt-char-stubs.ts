@@ -1,7 +1,7 @@
 // Trap-free guest x86 for the C runtime functions a text parser calls once per character:
 // the is* family (one load from the table _pctype points to), abs/labs, and the span
 // searches strspn/strcspn/strpbrk; and for _setjmp3, which a script interpreter calls for
-// every protected call. The handlers in msvcrt.ts, crt-conv.ts, crt-vc9-abi.ts,
+// every protected call; and for _errno, which a caller asks around every strtol. The handlers in msvcrt.ts, crt-conv.ts, crt-vc9-abi.ts,
 // crt-string.ts and crt-vc9-setjmp.ts give the same answers and stay the path for a load with the stubs off.
 // Caller: pe-loader (CRT-module import), via ThunkMemoryManager.stubAllocator.
 // Executed against those handlers in tools/tests/crt-char-stubs.test.ts.
@@ -25,7 +25,7 @@ export const CTYPE_MASK = {
 } as const;
 
 type SpanName = 'strspn' | 'strcspn' | 'strpbrk';
-export type CrtCharStubName = keyof typeof CTYPE_MASK | 'abs' | 'setjmp' | SpanName;
+export type CrtCharStubName = keyof typeof CTYPE_MASK | 'abs' | 'setjmp' | 'errno' | 'doserrno' | SpanName;
 export type CrtCharStubs = Record<CrtCharStubName, number> & { regionBase: number; regionEnd: number };
 
 /** Export (lower-case) -> stub. */
@@ -35,6 +35,7 @@ export const CRT_CHAR_STUB_EXPORTS: ReadonlyMap<string, CrtCharStubName> = new M
     ['abs', 'abs'], ['labs', 'abs'],
     ['strspn', 'strspn'], ['strcspn', 'strcspn'], ['strpbrk', 'strpbrk'],
     ['_setjmp3', 'setjmp'],
+    ['_errno', 'errno'], ['__doserrno', 'doserrno'],
 ]);
 
 const REGION_SIZE = 512;
@@ -49,7 +50,7 @@ const REGION_SIZE = 512;
 export function writeCrtCharStubs(
     allocator: StubAllocator,
     getMemory: () => Uint8Array,
-    ctypeTableAddr: number,
+    addresses: { ctypeTable: number; errno: number; dosErrno: number },
     regionSize = REGION_SIZE,
 ): CrtCharStubs {
     const base = allocator.alloc(regionSize, 'THUNK_CODE', 'rx');
@@ -73,7 +74,7 @@ export function writeCrtCharStubs(
     const emitClass = (mask: number): number => {
         const stub = off;
         w(0x0F, 0xB6, 0x44, 0x24, 0x04);
-        w(0x0F, 0xB7, 0x04, 0x45); u32(ctypeTableAddr);
+        w(0x0F, 0xB7, 0x04, 0x45); u32(addresses.ctypeTable);
         w(0x25); u32(mask);
         w(0xC3);
         return stub;
@@ -151,14 +152,23 @@ export function writeCrtCharStubs(
         return stub;
     };
 
+    /** mov eax, address ; ret */
+    const emitAddress = (address: number): number => {
+        const stub = off;
+        w(0xB8); u32(address); w(0xC3);
+        return stub;
+    };
+
     const stubs = {} as Record<CrtCharStubName, number>;
     for (const [name, mask] of Object.entries(CTYPE_MASK)) stubs[name as keyof typeof CTYPE_MASK] = emitClass(mask);
     stubs.abs = emitAbs();
     stubs.setjmp = emitSetjmp();
+    stubs.errno = emitAddress(addresses.errno);
+    stubs.doserrno = emitAddress(addresses.dosErrno);
     for (const name of ['strspn', 'strcspn', 'strpbrk'] as const) stubs[name] = emitSpan(name);
 
     Logger.log(LogCategory.SYSTEM,
-        `CRT character stubs emitted (${off - base}B) at 0x${base.toString(16)}, ctype table 0x${ctypeTableAddr.toString(16)}`);
+        `CRT character stubs emitted (${off - base}B) at 0x${base.toString(16)}, ctype table 0x${addresses.ctypeTable.toString(16)}`);
 
     return { ...stubs, regionBase: base, regionEnd: base + regionSize };
 }

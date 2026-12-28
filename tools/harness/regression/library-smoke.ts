@@ -17,6 +17,8 @@ import { describeSound, reportSound, soundFile, type SoundRun } from "../sound-c
 const USAGE = `Usage: bun tools/harness/regression/library-smoke.ts DEV_URL OUTPUT_DIR <bundle.wgb> [...]
   --before <dir>    an earlier OUTPUT_DIR to compare with; repeat it for several runs
   --seconds <n>     how long each game runs after its first frame (default 75)
+  --processors <n>  processors of the guest (1 or 2) instead of what the bundle says
+  --chaos           with two: random waits and moves, so that a rare race shows up sooner
   --mute-api <api>  drop every sound of this API, to see that the check reports it
 BS_CDP_PORT picks the browser's debugging port. BS_AUDIBLE=1 lets the games be heard; they
 can take the mouse then.`;
@@ -27,11 +29,15 @@ const { values, positionals } = parseArgs({
         before: { type: "string", multiple: true, default: [] },
         seconds: { type: "string", default: "75" },
         "mute-api": { type: "string" },
+        processors: { type: "string" },
+        chaos: { type: "boolean", default: false },
     },
 });
 const [originArg, out, ...bundles] = positionals;
 const seconds = Number(values.seconds), muteApi = values["mute-api"];
 if (!originArg || !out || bundles.length === 0 || !(seconds > 0)) throw Error(USAGE);
+const processors = values.processors === undefined ? undefined : Number(values.processors);
+if ((processors !== undefined && processors !== 1 && processors !== 2) || (values.chaos && processors !== 2)) throw Error(USAGE);
 if (muteApi && !(SOUND_APIS as readonly string[]).includes(muteApi)) throw Error(`--mute-api takes one of: ${SOUND_APIS.join(", ")}`);
 /** A tab with a session name is quiet, see src/harness/quiet-tab.ts. */
 const url = sessionUrl(new URL(originArg).origin + "/?game=dev", QUIET_SMOKE_RUNS ? cdpSession() || "library-smoke" : "");
@@ -67,15 +73,25 @@ const readState = `(async () => {
     if (!h) return null;
     const event = name => { const e = h.lastEvent(name); return e ? name + " " + JSON.stringify(e).slice(0, 300) : undefined; };
     const state = await h.rpc("state", [["screen"]], { timeoutMs: 3000 }).catch(() => null);
-    return { at: performance.now(), ended: event("process_exit") ?? event("error"), frames: state?.screen?.presentSerial ?? 0, sound: await h.soundLedger("read") };
+    const guest = await h.rpc("guestProcessors", [], { timeoutMs: 3000 }).catch(() => null);
+    return { at: performance.now(), ended: event("process_exit") ?? event("error"), frames: state?.screen?.presentSerial ?? 0, guest, sound: await h.soundLedger("read") };
 })()`;
 
-async function play(bundle: string, game: string): Promise<SoundRun & { firstFrameMs: number | null }> {
+interface SmokeRun extends SoundRun {
+    firstFrameMs: number | null;
+    /** Frames shown so far, at every step after the first one. */
+    frames: number[];
+    /** What the guest had, and its threads that ran on the second processor at some step. */
+    processors: number | null;
+    movedThreads: number[];
+}
+
+async function play(bundle: string, game: string): Promise<SmokeRun> {
     const profile = mkdtempSync(join(tmpdir(), "bs-library-smoke-"));
     const version = await launchOrAttachChrome({ profile, mute: QUIET_SMOKE_RUNS });
     const browser = await CdpSession.connect(version.webSocketDebuggerUrl, { timeoutMs: 8000 });
     let page: CdpSession | undefined;
-    const run = { game, bundle, seconds, muteApi, firstFrameMs: null as number | null, ended: undefined as string | undefined, audioClock: undefined as number | undefined, sound: null as SoundRecord | null };
+    const run = { game, bundle, seconds, muteApi, firstFrameMs: null as number | null, frames: [] as number[], processors: null as number | null, movedThreads: [] as number[], ended: undefined as string | undefined, audioClock: undefined as number | undefined, sound: null as SoundRecord | null };
     try {
         page = await CdpSession.connect((await listTargets()).find(target => target.type === "page")!.webSocketDebuggerUrl, { timeoutMs: 8000 });
         if (QUIET_SMOKE_RUNS) {
@@ -89,6 +105,8 @@ async function play(bundle: string, game: string): Promise<SoundRun & { firstFra
             await Bun.sleep(500);
         }
         if (muteApi) await pageEval(page, muteApiInPage);
+        if (processors !== undefined) await pageEval(page, `window.__BS__.harness.setWorkerFlag("__guestProcessors", ${processors})`);
+        if (values.chaos) await pageEval(page, `window.__BS__.harness.setWorkerFlag("__processorChaos", true)`);
         await pageEval(page, `void window.loadApp(${JSON.stringify("/__wgb/?path=" + encodeURIComponent(bundle))}, {})`);
         const start = Date.now();
         let steps = 0, clock: { at: number; audio: number } | null = null;
@@ -99,11 +117,14 @@ async function play(bundle: string, game: string): Promise<SoundRun & { firstFra
             if (!state) continue; // the page reloads when a launcher starts the game itself
             run.sound = state.sound ?? run.sound;
             run.ended = state.ended;
+            run.processors = state.guest?.count ?? run.processors;
+            run.movedThreads = [...new Set([...run.movedThreads, ...(state.guest?.secondRuns ?? [])])];
             if (run.firstFrameMs === null) {
                 if (state.frames > 0) run.firstFrameMs = Date.now() - start;
                 else if (Date.now() - start > FIRST_FRAME_MS) run.ended ??= "no frame was drawn";
                 continue;
             }
+            run.frames.push(state.frames);
             const audio = state.sound?.measuredMs ?? 0;
             if (!clock || audio < clock.audio) clock = audio > 0 ? { at: state.at, audio } : null; // a reload starts a new clock
             else run.audioClock = (audio - clock.audio) / (state.at - clock.at);
@@ -144,6 +165,8 @@ for (const bundle of bundles) {
     const run = await play(resolve(bundle), game);
     writeFileSync(soundFile(out, game), JSON.stringify(run, null, 2));
     console.log(`\n${game}: ${run.ended ? `ended: ${run.ended}` : `ran ${seconds} s`}, first frame after ${run.firstFrameMs} ms, audio clock at ${Math.round((run.audioClock ?? 0) * 100)}%`);
+    const still = run.frames.length - run.frames.indexOf(run.frames.at(-1)!) - 1;
+    console.log(`     ${run.frames.at(-1) ?? 0} frames${still > 0 ? `, none in the last ${still * STEP_MS / 1000} s` : ""}; processors: ${run.processors}${run.movedThreads.length > 0 ? `, threads on the second one: ${run.movedThreads.length}` : ""}`);
     for (const line of describeSound(run.sound)) console.log(`     ${line}`);
     if (values.before.length > 0 && !reportSound(run, values.before)) process.exitCode = 1;
 }

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { peAotHost, peAotThreadCounts, type PeAotHost } from "../../src/worker/wwt/pe-aot-thread-count";
+import { peAotHost, peAotRefreshPace, peAotThreadCounts, type PeAotHost } from "../../src/worker/wwt/pe-aot-thread-count";
 
 const LARGE = 4 << 20;
 const counts = (host: Partial<PeAotHost>, bytes = LARGE) => {
@@ -15,6 +15,18 @@ describe("threads of a PE translation", () => {
 
     test.each([undefined, null, 0, -4, 2.5, NaN, Infinity, "8", {}])("an odd processor count means one thread: %p", processors => {
         expect(counts({ processors })).toEqual([1, 1]);
+    });
+
+    test("few or unknown processors, or little memory, translate again little, and only once the program is loaded", () => {
+        const pace = (processors: unknown, memoryGB: unknown = 8) => peAotRefreshPace({ sharedMemory: true, processors, memoryGB });
+        const little = { most: 2, quietMs: 20_000 }, all = { most: Infinity, quietMs: 0 };
+        for (const processors of [1, 2, 4, undefined, "8"]) expect(pace(processors)).toEqual(little);
+        for (const processors of [5, 6, 8, 24]) expect(pace(processors)).toEqual(all);
+        for (const memoryGB of [0.5, 2]) expect(pace(8, memoryGB)).toEqual(little);
+        for (const memoryGB of [4, 8, null, NaN]) expect(pace(8, memoryGB)).toEqual(all);
+        const iPhone = peAotHost({ hardwareConcurrency: 6, userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15" });
+        expect(peAotRefreshPace(iPhone)).toEqual(little);
+        expect(peAotRefreshPace(peAotHost({ hardwareConcurrency: 8, userAgent: "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0" }))).toEqual(all);
     });
 
     test("threads need shared memory", () => {

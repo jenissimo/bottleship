@@ -45,8 +45,12 @@ import { D3D9BackendExecutor, UniformData } from "../d3d9/d3d9-backend-executor"
 import { D3D9CommandRecorder } from "../d3d9/d3d9-command-recorder";
 import { RenderFramePool } from "../render-frame";
 import { buildColorTargetState, computeBlendKey } from "../d3d9/d3d9-blend";
+import { pipelineLibrary } from "../shared/pipeline-library";
+import { withShader } from "../shared/shader-modules";
 import {
-    linkProgram,
+    linkTitleProgram, programRecipe, programVertexBuffers, titlePipeline, type ProgramLink, type TitleState,
+} from "../d3d9/title-programs";
+import {
     compileVertexShader,
     computeCubeMask,
     PROG_BIND,
@@ -137,6 +141,9 @@ function copyPrefix(dst: Float32Array, src: Float32Array, n: number): void {
     for (let i = 0; i < n; i++) dst[i] = src[i]!;
 }
 
+/** D3D8 draws capture every register of a shader. */
+const wholeRegisters = (): null => null;
+
 export class D3D8ProgrammableRenderer implements QueueWriteGuard {
     private commandRecorder = new D3D9CommandRecorder(new RenderFramePool(2));
     private backendExecutor: D3D9BackendExecutor;
@@ -167,6 +174,7 @@ export class D3D8ProgrammableRenderer implements QueueWriteGuard {
     /** `submitBatch` submits the waiting draws in their place among the other work of the device. */
     constructor(private backend: WebGPUBackend, private readonly submitBatch: () => void) {
         this.backendExecutor = new D3D9BackendExecutor(backend);
+        this.backendExecutor.buildProgramsAhead("d3d8", wholeRegisters);
     }
 
     /** An upload takes effect before the waiting draws do, so they go first if they sample `texture`. */
@@ -471,9 +479,7 @@ export class D3D8ProgrammableRenderer implements QueueWriteGuard {
 
         let pipelineId: number;
         try {
-            const link = linkProgram({
-                vs,
-                ps,
+            const program: ProgramLink = {
                 declElements: vsObj.decl,
                 streamStride: stride,
                 streamStrides,
@@ -484,7 +490,8 @@ export class D3D8ProgrammableRenderer implements QueueWriteGuard {
                 projectedStages: projectedMask,
                 fixedFunctionPosition: ffpVertex ? FFP_SYNTH_POSITION : null,
                 fixedFunctionLighting: ffpVertex?.lighting,
-            });
+            };
+            const link = linkTitleProgram(program, vs, ps, wholeRegisters);
             if (link.interpolantBudgetExceeded) {
                 throw new Error("D3D8 shader link exceeds WebGPU inter-stage interpolant budget");
             }
@@ -504,19 +511,8 @@ export class D3D8ProgrammableRenderer implements QueueWriteGuard {
             const zEnable = this.getRS(adapter, D3DRENDERSTATE_ZENABLE) !== 0 ? 1 : 0;
             const zWrite = this.getRS(adapter, D3DRENDERSTATE_ZWRITEENABLE) !== 0 ? 1 : 0;
 
-            const descriptor: GPURenderPipelineDescriptor = {
-                layout: pipelineLayout,
-                vertex: {
-                    module,
-                    entryPoint: "vs_main",
-                    // One layout per used stream, slot = stream number (null holes kept).
-                    buffers: link.vertexBuffers,
-                },
-                fragment: {
-                    module,
-                    entryPoint: "fs_main",
-                    targets: [buildColorTargetState(format, (s) => this.getRS(adapter, s))],
-                },
+            const state: TitleState = {
+                targets: [buildColorTargetState(format, (s) => this.getRS(adapter, s))],
                 primitive: {
                     topology,
                     frontFace: "cw",
@@ -534,6 +530,11 @@ export class D3D8ProgrammableRenderer implements QueueWriteGuard {
                     ...legacyDepthBias(this.getRS(adapter, D3DRENDERSTATE_ZBIAS), zEnable !== 0, topology),
                 },
             };
+            const buffers = programVertexBuffers(program, link, null);
+            const descriptor = withShader(programRecipe(pipelineLayout, buffers, state), module);
+            // A vertex stage of our own making is not the title's to remember.
+            const title = ffpVertex ? null : titlePipeline("d3d8", { link: program }, vs, ps, state, format);
+            if (title) pipelineLibrary.rememberSource(descriptor, title);
             const site = `d3d8-programmable-pipeline:${shaders.activeVsHandle}`;
             const now = (): GPURenderPipeline => {
                 gpuDevice.pushErrorScope("validation");
@@ -546,7 +547,7 @@ export class D3D8ProgrammableRenderer implements QueueWriteGuard {
             // Per-slot strides from the SAME layouts the pipeline was built with: the executor's
             // vertex-range guard sizes a non-indexed draw by them, and an empty array disables it.
             pipelineId = this.backendExecutor.registerPipeline({ device: gpuDevice, descriptor, now }, link.hasTexture, true, 1,
-                link.vertexBuffers.map(b => b?.arrayStride ?? 0));
+                buffers.map(b => b?.arrayStride ?? 0));
         } catch (e) {
             this.progPipelineCache.delete(cacheKey);
             recordGpuError("throw", `d3d8-programmable-build:${shaders.activeVsHandle}`, String(e));

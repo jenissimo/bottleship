@@ -97,7 +97,7 @@ beforeEach(() => {
     system.scheduler = sched;
     system.process = {
         getCurrentMemory: () => mem,
-        memory: { alloc: (n: number) => { const p = heap; heap += (n + 15) & ~15; return p; } },
+        memory: { alloc: (n: number) => { const p = heap; heap += (n + 15) & ~15; return p; }, allocHeapBlock(n: number) { return this.alloc(n); } },
         v86: { cpu: { reg32 } },
     };
 });

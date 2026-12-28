@@ -1000,7 +1000,7 @@ export class DInput implements IModule {
         };
 
         // Custom implementation for IDirectInputA_EnumDevices with proper callback invocation
-        this.exports["IDirectInputA_EnumDevices"] = (ctx, mem, args) => {
+        const enumDevices = (di8: boolean): ThunkImplementation => (ctx, mem, args) => {
             const thisPtr = args[0];
             const dwDevType = args[1];  // Device type filter (0 = all)
             const lpCallback = args[2]; // LPDIENUMDEVICESCALLBACKA
@@ -1040,7 +1040,7 @@ export class DInput implements IModule {
             // Add keyboard if requested
             if (matchesFilter(DIDEVTYPE_KEYBOARD, DI8DEVTYPE_KEYBOARD)) {
                 devices.push({
-                    devType: DIDEVTYPE_KEYBOARD, // Use DI5 type for Re-Volt
+                    devType: deviceTypeConstant("keyboard", di8),
                     instanceName: "Keyboard",
                     productName: "Standard 101/102-Key or Microsoft Natural PS/2 Keyboard",
                     // GUID_SysKeyboard: 6F1D2B61-D5A0-11CF-BFC7-444553540000
@@ -1052,7 +1052,7 @@ export class DInput implements IModule {
             // Add mouse if requested
             if (matchesFilter(DIDEVTYPE_MOUSE, DI8DEVTYPE_MOUSE)) {
                 devices.push({
-                    devType: DIDEVTYPE_MOUSE, // Use DI5 type for Re-Volt
+                    devType: deviceTypeConstant("mouse", di8),
                     instanceName: "Mouse",
                     productName: "Microsoft PS/2 Mouse",
                     // GUID_SysMouse: 6F1D2B60-D5A0-11CF-BFC7-444553540000
@@ -1066,7 +1066,7 @@ export class DInput implements IModule {
                 const gamepadState = System.getInstance().inputManager.getGamepadState();
                 if (gamepadState.connected) {
                     devices.push({
-                        devType: DIDEVTYPE_JOYSTICK,
+                        devType: deviceTypeConstant("joystick", di8),
                         instanceName: "Gamepad",
                         productName: "Browser Gamepad",
                         guidInstance: GUID_SYS_GAMEPAD,
@@ -1264,6 +1264,8 @@ export class DInput implements IModule {
                 stackCleanup: 20
             };
         };
+        this.exports["IDirectInputA_EnumDevices"] = enumDevices(false);
+        this.exports["IDirectInput8A_EnumDevices"] = enumDevices(true);
 
         // Custom implementation for IDirectInputA_CreateDevice
         this.exports["IDirectInputA_CreateDevice"] = (ctx, mem, args) => {
@@ -2023,7 +2025,6 @@ export class DInput implements IModule {
         // as explicit literal aliases (not a loop over computed keys) so the signature validator
         // can statically see the IDirectInput8A vtable is complete (loop/template-literal keys
         // are invisible to its static scan → false "VTable incomplete" otherwise).
-        this.exports["IDirectInput8A_EnumDevices"] = this.exports["IDirectInputA_EnumDevices"];
         this.exports["IDirectInput8A_GetDeviceStatus"] = this.exports["IDirectInputA_GetDeviceStatus"];
         this.exports["IDirectInput8A_RunControlPanel"] = this.exports["IDirectInputA_RunControlPanel"];
         // dinput8.dll accepts exactly DIRECTINPUT_VERSION 0x0800.
@@ -2053,7 +2054,7 @@ export class DInput implements IModule {
         this.exports["IDirectInput8W_QueryInterface"] = this.exports["IDirectInputA_QueryInterface"];
         this.exports["IDirectInput8W_AddRef"] = this.exports["IDirectInputA_AddRef"];
         this.exports["IDirectInput8W_Release"] = this.exports["IDirectInputA_Release"];
-        this.exports["IDirectInput8W_EnumDevices"] = this.exports["IDirectInputA_EnumDevices"];
+        this.exports["IDirectInput8W_EnumDevices"] = this.exports["IDirectInput8A_EnumDevices"];
         this.exports["IDirectInput8W_GetDeviceStatus"] = this.exports["IDirectInputA_GetDeviceStatus"];
         this.exports["IDirectInput8W_RunControlPanel"] = this.exports["IDirectInputA_RunControlPanel"];
         this.exports["IDirectInput8W_Initialize"] = this.exports["IDirectInput8A_Initialize"];

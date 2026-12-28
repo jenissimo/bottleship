@@ -120,6 +120,25 @@ only in the level and the time.
 In a harness script the same record comes from `soundLedger("start")` before `openWgb()` and
 `soundLedger("read")` later.
 
+### Does the library run with two processors?
+
+`--processors 1` or `--processors 2` sets the number of guest processors for every bundle of a
+run, whatever its manifest says:
+
+```powershell
+bun tools/harness/regression/library-smoke.ts http://127.0.0.1:5186 logs/processors/two $games --processors 2
+```
+
+Each game gets a line with the frames it showed, for how long the picture stood still at the
+end, and how many of its threads ran on the second processor; `<game>.sound.json` holds the
+same. Repeat a game that stopped or stood still with `--processors 1`: only what works there
+is a fault of the second processor.
+
+A race between two threads may show once in a hundred runs. `--processors 2 --chaos` makes it
+common: both processors wait for a random moment wherever one tells the other something, and
+the threads change places every few milliseconds. The game runs slower then, so do not measure
+with it. In a harness script it is the worker flag `__processorChaos`, set before `openWgb()`.
+
 ## Several games at once
 
 Bringing a game up is mostly *waiting* — a bundle is gigabytes, a boot is minutes — so the harness
@@ -263,8 +282,10 @@ far too much log output to grep. So the harness gives you structured views inste
   instant at which "did we tell the guest?" is answerable.
 - **Pipeline compiles.** A frame that first draws with new state waits for the driver to compile
   its shaders. The pipeline library remembers a title's pipelines (`pipelines-*.bin` in its
-  container) and builds them ahead in the next session. **`pipelineLibrary()`** reports, per GPU
-  device, how many it knows and has built, and what the title's requests found: `ready`, `late`
+  container) and builds them ahead in the next session. Direct3D 8 and 9 shader pipelines are kept as
+  the title's own shaders and state, which a bundle can bring along (`bun tools/harness.ts shaders`,
+  [bundles](bundles.md#shaders-built-ahead)). **`pipelineLibrary()`** reports, per GPU
+  device, how many it knows (`bundled`: from the bundle only) and has built, and what the title's requests found: `ready`, `late`
   (known, not built yet) or `fresh` (never seen). The last two were compiled inside a frame, so a
   hitch comparison needs both arms in the same state: `setWorkerFlag('__noPipelineLibrary', true)`
   before the load turns the library off. D3D9 pipelines the library does not have are built side by

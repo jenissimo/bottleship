@@ -20,6 +20,8 @@ import { isValidAddress } from "../../core/memory/address-guard";
 import { getAbsoluteWindowPosition, virtualScreenHeight, virtualScreenWidth, windows as sharedWindows } from "../../modules/user32/shared-state";
 import { clearPresentedClientRect, setPresentedClientRect } from "../../backends/webgpu/shared/present-geometry";
 import { activateTopLevelWindow } from "../../modules/user32/activation-messages";
+import type { WindowManager } from "./window-manager";
+import { managedClientOrigin } from "./client-origin";
 
 const WM_SIZE = 0x0005;
 const WM_SHOWWINDOW = 0x0018;
@@ -27,6 +29,9 @@ const SIZE_RESTORED = 0;
 const WS_VISIBLE = 0x10000000;
 const WS_CHILD = 0x40000000;
 const HWND_TOP = 0;
+
+/** How the WM_SIZE a resize owes reaches the guest; a caller that can send it synchronously does. */
+export type DeliverSize = (hwnd: number, wParam: number, lParam: number) => void;
 
 /**
  * Put `hwnd`'s client area at `width`x`height` and tell the guest about it.
@@ -40,6 +45,7 @@ export function resizeFullscreenWindowToMode(
     width: number,
     height: number,
     source: string,
+    deliverSize?: DeliverSize,
 ): void {
     if (!hwnd || width <= 0 || height <= 0) return;
     const system = System.getInstance();
@@ -78,8 +84,11 @@ export function resizeFullscreenWindowToMode(
     // and DefWindowProc then has no WM_SIZE to send. Engines that answer WM_SIZE with a
     // device Reset would otherwise Reset, hear WM_SIZE, and Reset again without end.
     if (sizeChanged || !wasVisible) {
-        system.windowManager?.postMessage(hwnd, WM_SIZE, SIZE_RESTORED,
-            ((width & 0xFFFF) | ((height & 0xFFFF) << 16)) >>> 0);
+        const lParam = ((width & 0xFFFF) | ((height & 0xFFFF) << 16)) >>> 0;
+        // A window being shown now has its activation messages still queued; Windows
+        // delivers those before WM_SIZE, so the size stays behind them.
+        if (deliverSize && wasVisible) deliverSize(hwnd, SIZE_RESTORED, lParam);
+        else system.windowManager?.postMessage(hwnd, WM_SIZE, SIZE_RESTORED, lParam);
     }
     Logger.log(LogCategory.SYSTEM,
         `${source}: fullscreen window resize hwnd=0x${hwnd.toString(16)} -> ${width}x${height}`);
@@ -210,15 +219,7 @@ export function presentingDeviceWindow(): number {
  */
 export function publishPresentedClient(hwnd: number): void {
     const win = hwnd ? sharedWindows.get(hwnd >>> 0) : undefined;
-    const deviceWindow = win ? hwnd >>> 0 : 0;
-    if (deviceWindow !== windowedDeviceWindow) {
-        windowedDeviceWindow = deviceWindow;
-        deviceWindowListener?.();
-    }
-    if (!win) {
-        clearPresentedClientRect();
-        return;
-    }
+    if (!win) return publishClientRect(0, 0, 0, 0, 0);
     let x = win.x, y = win.y;
     let cur = win;
     for (let depth = 0; depth < MAX_PARENT_DEPTH && (cur.style & WS_CHILD) !== 0 && cur.parent; depth++) {
@@ -227,13 +228,29 @@ export function publishPresentedClient(hwnd: number): void {
         x += parent.x; y += parent.y;
         cur = parent;
     }
-    setPresentedClientRect(x, y, win.width, win.height);
-    if (!loggedOffScreenClients.has(hwnd >>> 0)) {
+    publishClientRect(hwnd >>> 0, x, y, win.width, win.height);
+}
+
+export function publishManagedClient(windows: Pick<WindowManager, "getWindow">, hwnd: number, origin: { x: number; y: number }): void {
+    const win = hwnd ? windows.getWindow(hwnd) : undefined;
+    if (!win) return publishClientRect(0, 0, 0, 0, 0);
+    managedClientOrigin(windows, win, origin);
+    publishClientRect(hwnd, origin.x, origin.y, win.rect.w, win.rect.h);
+}
+
+function publishClientRect(hwnd: number, x: number, y: number, width: number, height: number): void {
+    if (hwnd !== windowedDeviceWindow) {
+        windowedDeviceWindow = hwnd;
+        deviceWindowListener?.();
+    }
+    if (!hwnd) return clearPresentedClientRect();
+    setPresentedClientRect(x, y, width, height);
+    if (!loggedOffScreenClients.has(hwnd)) {
         const screenW = virtualScreenWidth(), screenH = virtualScreenHeight();
-        if (x < 0 || y < 0 || x + win.width > screenW || y + win.height > screenH) {
-            loggedOffScreenClients.add(hwnd >>> 0);
+        if (x < 0 || y < 0 || x + width > screenW || y + height > screenH) {
+            loggedOffScreenClients.add(hwnd);
             Logger.log(LogCategory.SYSTEM,
-                `Present: the client area of hwnd=0x${(hwnd >>> 0).toString(16)} (${x},${y} ${win.width}x${win.height}) `
+                `Present: the client area of hwnd=0x${hwnd.toString(16)} (${x},${y} ${width}x${height}) `
                 + `reaches past the screen (0,0-${screenW},${screenH})`);
         }
     }
