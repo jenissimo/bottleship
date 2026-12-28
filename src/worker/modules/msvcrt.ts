@@ -67,6 +67,7 @@ import { readAnsi } from "../core/memory/ansi-text";
 import { ensureNativeEHProlog } from "./crt-eh-prolog";
 import { registerRttiExports, demangleTypeInfoName } from "./crt-rtti";
 import { registerUcrtExports } from "./crt-ucrt";
+import { GUEST_LOCK_SIZE, initGuestLock } from "./crt-guest-lock";
 import { invokeGuestVoidChain, readFunctionPointerTable } from "./crt-callback-chain";
 import { CrtEnvironment, readWideEnvironmentString, type CrtEnvironmentState } from "./crt-environment";
 import { savestateParticipants, savestatesEnabled, stateKeys, type FieldPolicy } from "../savestate/participant";
@@ -1063,6 +1064,8 @@ export class Msvcrt implements IModule {
             registerExitHandler: (fn) => this.registerExitHandler(fn) !== 0,
             stdioFile: (i) => this.stdioFile(i),
             stdStreamIndex: (p) => this.stdStreamIndex(p),
+            fileLock: (p) => this.fileLock(p),
+            bufferFields: { base: Msvcrt.MSVC_FILE_BASE_OFF, next: 0, count: Msvcrt.MSVC_FILE_CNT_OFF },
             vfprintf: (f, fmt, va, dialect) => this.fprintfCore(f, fmt, new VaListReader(va), dialect),
             fmodeAddr: () => this.fmodeAddr,
             commandLineAddr: () => this.acmdlnAddr,
@@ -1243,8 +1246,10 @@ export class Msvcrt implements IModule {
             this.crtEnvironment.vector();
         }
         if (this.iobAddr === 0) {
-            this.iobAddr = this.process.memory.alloc(0x60, "THUNK_DATA", "rw");
-            Mem.writeBytes(this.iobAddr, new Uint8Array(0x60));
+            const files = 3 * Msvcrt.MSVC_FILE_SIZE, size = files + 3 * GUEST_LOCK_SIZE;
+            this.iobAddr = this.process.memory.alloc(size, "THUNK_DATA", "rw");
+            Mem.writeBytes(this.iobAddr, new Uint8Array(size));
+            for (let i = 0; i < 3; i++) initGuestLock(this.iobAddr + files + i * GUEST_LOCK_SIZE);
         }
         if (this.pioinfoAddr === 0) {
             this.pioinfoAddr = this.process.memory.alloc(4, "THUNK_DATA", "rw");
@@ -3360,7 +3365,7 @@ export class Msvcrt implements IModule {
      */
     private createFileStream(fd: number, handle: VfsFileHandle, mode: string): number {
         const borland = this.useRealFileStructs;
-        const size = borland ? Msvcrt.BORLAND_FILE_SIZE : Msvcrt.MSVC_FILE_SIZE;
+        const size = borland ? Msvcrt.BORLAND_FILE_SIZE : Msvcrt.MSVC_FILE_SIZE + GUEST_LOCK_SIZE;
         let structPtr: number | undefined = this.malloc(size) >>> 0;
         let filePtr: number;
         if (structPtr) {
@@ -3385,6 +3390,7 @@ export class Msvcrt implements IModule {
         if (structPtr && flagBase !== undefined) {
             Mem.writeUint32(structPtr + Msvcrt.MSVC_FILE_FLAG_OFF, flagBase);
             Mem.writeUint32(structPtr + Msvcrt.MSVC_FILE_FD_OFF, fd);
+            initGuestLock(structPtr + Msvcrt.MSVC_FILE_SIZE);
         }
         this.fileStreams.set(filePtr, this.makeFileStream(fd, handle, text, structPtr));
         return filePtr >>> 0;
@@ -4115,6 +4121,16 @@ export class Msvcrt implements IModule {
         this.ensureRuntimeStorage();
         return (this.iobAddr + index * Msvcrt.MSVC_FILE_SIZE) >>> 0;
     }
+
+    /** The lock of a FILE lies behind it, for the standard streams behind all three. 0 for a pointer that is no FILE. */
+    fileLock(filePtr: number): number {
+        const standard = this.stdStreamIndex(filePtr);
+        if (standard >= 0) return this.iobAddr + 3 * Msvcrt.MSVC_FILE_SIZE + standard * GUEST_LOCK_SIZE;
+        return !this.useRealFileStructs && this.fileStreams.get(filePtr)?.structPtr === filePtr ? filePtr + Msvcrt.MSVC_FILE_SIZE : 0;
+    }
+
+    /** Whether a file is behind the FILE. A standard stream has none until freopen gives it one. */
+    hasOpenFile(filePtr: number): boolean { return this.fileStreams.has(filePtr); }
 
     /** Which standard stream `filePtr` is (0/1/2), or -1 when it is a real file. */
     private stdStreamIndex(filePtr: number): number {
