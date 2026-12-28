@@ -9,6 +9,7 @@ export const PARTICIPANT_IDS = [
     'msvcp140',
     'msvcp90',
     'msvcrt',
+    'crtdll',
     'resources',
     'hypercall-page',
     'scheduler',
