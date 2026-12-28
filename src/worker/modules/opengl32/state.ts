@@ -477,13 +477,6 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
             return 0;
         },
 
-        // Blend
-        glBlendFunc: (_c, _m, args) => {
-            ctx.blendSrc = args[0] >>> 0;
-            ctx.blendDst = args[1] >>> 0;
-            return 0;
-        },
-
         // Cull / FrontFace
         glCullFace: (_c, _m, args) => { ctx.cullFace = args[0] >>> 0; return 0; },
         glFrontFace: (_c, _m, args) => { ctx.frontFace = args[0] >>> 0; return 0; },
@@ -726,23 +719,6 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
                 return 0;
             }
             setTexEnvParam(ctx, target, pname, readU32(getMem(), ptr) | 0);
-            return 0;
-        },
-
-        // Stencil
-        glStencilFunc: (_c, _m, args) => {
-            ctx.stencilFunc = args[0] >>> 0;
-            ctx.stencilRef = args[1] | 0;
-            ctx.stencilMask = args[2] >>> 0;
-            return 0;
-        },
-
-        glStencilMask: (_c, _m, args) => { ctx.stencilWriteMask = args[0] >>> 0; return 0; },
-
-        glStencilOp: (_c, _m, args) => {
-            ctx.stencilFail = args[0] >>> 0;
-            ctx.stencilZFail = args[1] >>> 0;
-            ctx.stencilZPass = args[2] >>> 0;
             return 0;
         },
 

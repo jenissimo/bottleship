@@ -604,10 +604,28 @@ describe("opengl32 savestate participant", () => {
         expect(bytes(capture(restored).saved)).toBe(bytes(saved));
     });
 
-    test("the schema is version 8 with a pinned hash", () => {
+    test("a version 8 save has the same blending for colour and alpha, and the same stencil for both faces", () => {
         const r = makeRig();
-        expect(r.participant.version).toBe(8);
-        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 8, schemaHash: "db466857e009e4d3" });
+        buildScene(r);
+        r.call("glBlendFunc", 0x0302, 0x0303);
+        r.call("glStencilFunc", 0x0207, 5, 0x7F);
+        r.call("glStencilOp", 0x1E01, 0x1E02, 0x1E03);
+        r.call("glStencilMask", 0x3C);
+        const { saved, graph } = capture(r);
+        const old = structuredClone(saved) as unknown as { context: Record<string, SaveValue> & { textureUnits: SaveValue[] } };
+        for (const name of ["blendSrcAlpha", "blendDstAlpha", "blendEquationRgb", "blendEquationAlpha", "blendColor", "stencilBack"]) delete old.context[name];
+        old.context.textureUnits.length = 2;
+        const migration = savestateParticipants.migrationFor("opengl32", { version: 8, schemaHash: "db466857e009e4d3" })!;
+        const restored = makeRig();
+        restoreInto(restored, migration.migrate(old as unknown as SaveValue), graph);
+        expect(restored.ctx.stencilBack).toEqual({ func: 0x0207, ref: 5, mask: 0x7F, fail: 0x1E01, zFail: 0x1E02, zPass: 0x1E03, writeMask: 0x3C });
+        expect(bytes(capture(restored).saved)).toBe(bytes(saved));
+    });
+
+    test("the schema is version 9 with a pinned hash", () => {
+        const r = makeRig();
+        expect(r.participant.version).toBe(9);
+        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 9, schemaHash: "e420cfaa3f5e66a0" });
     });
 });
 

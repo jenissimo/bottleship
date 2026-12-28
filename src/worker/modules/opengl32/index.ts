@@ -7,6 +7,7 @@ import { OpenGLPresenter } from "./presenter";
 import { OpenGLBackendExecutor } from "../../backends/webgpu/opengl/opengl-backend-executor";
 import { buildOpenGLDebugInfo, OpenGLDebugInfo } from "./diagnostics";
 import { createStateExports } from "./state";
+import { createBlendStencilExports } from "./blend-stencil";
 import { createMatrixExports } from "./matrix";
 import { createQueryExports } from "./query";
 import { createImmediateExports, registerWriteBufferGLFunctions } from "./immediate";
@@ -26,7 +27,7 @@ import { DRIVER_MODULE } from "./capabilities";
 import { savestateParticipants, savestatesEnabled } from "../../savestate/participant";
 import type { SaveValue } from "../../savestate/value-codec";
 import {
-    OPENGL32_SCHEMA, captureOpenGL, createRestoreDebt, migrateBakedLists, migrateWithoutObjects, migrateWithoutOffers, prepareOpenGL, restoreOpenGL, settleRestoreDebt,
+    OPENGL32_SCHEMA, captureOpenGL, createRestoreDebt, migrateBakedLists, migrateSharedSides, migrateWithoutObjects, migrateWithoutOffers, prepareOpenGL, restoreOpenGL, settleRestoreDebt,
     type OpenGLSavedState,
 } from "./savestate";
 
@@ -40,12 +41,13 @@ export class OpenGL32 implements IModule {
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'opengl32', version: 8, order: 59, covers: ['opengl32', 'glu32'], schema: OPENGL32_SCHEMA as unknown as SaveValue,
+            id: 'opengl32', version: 9, order: 59, covers: ['opengl32', 'glu32'], schema: OPENGL32_SCHEMA as unknown as SaveValue,
             migrations: {
                 4: { schemaHash: 'd6f14fb250731270', migrate: migrateWithoutOffers },
                 5: { schemaHash: '2ca1f5508ce65350', migrate: migrateWithoutOffers },
                 6: { schemaHash: '7d0494a4dff2a740', migrate: migrateWithoutObjects },
                 7: { schemaHash: 'ee465be233d41992', migrate: migrateBakedLists },
+                8: { schemaHash: 'db466857e009e4d3', migrate: migrateSharedSides },
             },
             prepare: () => prepareOpenGL(this.context),
             capture: (io) => {
@@ -69,6 +71,7 @@ export class OpenGL32 implements IModule {
         this.context.presenter = new OpenGLPresenter(this.context, () => wglSwapInterval(this.wgl));
 
         Object.assign(this.exports, createStateExports(this.context));
+        Object.assign(this.exports, createBlendStencilExports(this.context));
         Object.assign(this.exports, createMatrixExports(this.context));
         Object.assign(this.exports, createQueryExports(this.context));
         Object.assign(this.exports, createImmediateExports(this.context));

@@ -6,7 +6,7 @@ import {
     GL_NO_ERROR, GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE, GL_VENDOR, GL_RENDERER, GL_VERSION, GL_EXTENSIONS,
     GL_VIEWPORT, GL_DEPTH_BITS, GL_STENCIL_BITS,
     GL_DEPTH_RANGE, GL_DEPTH_TEST, GL_BLEND, GL_ALPHA_TEST, GL_CULL_FACE,
-    GL_DEPTH_FUNC, GL_DEPTH_WRITEMASK, GL_BLEND_SRC, GL_BLEND_DST, GL_ALPHA_TEST_FUNC,
+    GL_DEPTH_FUNC, GL_DEPTH_WRITEMASK, GL_ALPHA_TEST_FUNC,
     GL_ALPHA_TEST_REF, GL_CULL_FACE_MODE, GL_FRONT_FACE, GL_SHADE_MODEL,
     GL_MODELVIEW_MATRIX, GL_PROJECTION_MATRIX, GL_TEXTURE_MATRIX,
     GL_MODELVIEW_STACK_DEPTH, GL_PROJECTION_STACK_DEPTH, GL_TEXTURE_STACK_DEPTH,
@@ -39,6 +39,7 @@ import {
     GL_TEXTURE_COMPRESSED, GL_TEXTURE_COMPRESSED_IMAGE_SIZE,
 } from "./constants";
 import { GL_CONTEXT_CORE_PROFILE_BIT, capabilitiesOf, extensionsOf } from "./capabilities";
+import { blendStencilState } from "./blend-stencil";
 import { boundObject } from "./objects";
 import { Logger, LogCategory } from "../../core/logger";
 import { GL_PACK_ROW_LENGTH, GL_PACK_SKIP_PIXELS, GL_PACK_SKIP_ROWS } from "./constants";
@@ -57,6 +58,7 @@ const GL_ACCUM_GREEN_BITS = 0x0D59;
 const GL_ACCUM_BLUE_BITS = 0x0D5A;
 const GL_ACCUM_ALPHA_BITS = 0x0D5B;
 const GL_SHADING_LANGUAGE_VERSION = 0x8B8C;
+const GL_BLEND_COLOR = 0x8005;
 const GL_MAJOR_VERSION = 0x821B;
 const GL_MINOR_VERSION = 0x821C;
 const GL_NUM_EXTENSIONS = 0x821D;
@@ -151,9 +153,9 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
             writeInts(limit);
             return 0;
         }
-        const bound = boundObject(ctx, pname);
-        if (bound !== null) {
-            writeInt(bound);
+        const known = boundObject(ctx, pname) ?? blendStencilState(ctx, pname);
+        if (known !== null) {
+            writeInt(known);
             return 0;
         }
         if (version >= 30) switch (pname) {
@@ -184,8 +186,6 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
             case GL_ALPHA_BITS: writeInt(8); break;
             case GL_DEPTH_FUNC: writeInt(ctx.depthFunc); break;
             case GL_DEPTH_WRITEMASK: writeInt(ctx.depthMask ? 1 : 0); break;
-            case GL_BLEND_SRC: writeInt(ctx.blendSrc); break;
-            case GL_BLEND_DST: writeInt(ctx.blendDst); break;
             case GL_ALPHA_TEST_FUNC: writeInt(ctx.alphaFunc); break;
             case GL_CULL_FACE_MODE: writeInt(ctx.cullFace); break;
             case GL_FRONT_FACE: writeInt(ctx.frontFace); break;
@@ -245,6 +245,7 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
             case GL_FOG_COLOR: writeF32s(ctx.fogColor); break;
             case GL_LINE_WIDTH: writeF32(ctx.lineWidth); break;
             case GL_POINT_SIZE: writeF32(ctx.pointSize); break;
+            case GL_BLEND_COLOR: writeF32s(ctx.blendColor); break;
             default: writeF32(0); break;
         }
         return 0;

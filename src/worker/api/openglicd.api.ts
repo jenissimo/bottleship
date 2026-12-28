@@ -11,6 +11,11 @@ import type { FunctionDescriptor, ModuleDescriptor, ParameterDescriptor } from "
  * integers, f a float, d a double, p a pointer; "=" stands for a result.
  */
 export const OPENGL_FUNCTIONS: Readonly<Record<number, Readonly<Record<string, string>>>> = {
+    14: {
+        "u": "glBlendEquation",
+        "uuuu": "glBlendFuncSeparate",
+        "ffff": "glBlendColor",
+    },
     15: {
         "uu": "glBindBuffer",
         "ip": "glDeleteBuffers glGenBuffers",
@@ -24,7 +29,9 @@ export const OPENGL_FUNCTIONS: Readonly<Record<number, Readonly<Record<string, s
         "=": "glCreateProgram",
         "u=": "glCreateShader glIsProgram glIsShader",
         "u": "glCompileShader glDeleteProgram glDeleteShader glDisableVertexAttribArray glEnableVertexAttribArray glLinkProgram glUseProgram glValidateProgram",
-        "uu": "glAttachShader glDetachShader",
+        "uu": "glAttachShader glBlendEquationSeparate glDetachShader glStencilMaskSeparate",
+        "uuiu": "glStencilFuncSeparate",
+        "uuuu": "glStencilOpSeparate",
         "up=": "glGetAttribLocation glGetUniformLocation",
         "uup": "glBindAttribLocation glGetProgramiv glGetShaderiv glGetVertexAttribdv glGetVertexAttribfv glGetVertexAttribiv glGetVertexAttribPointerv",
         "uip": "glGetUniformfv glGetUniformiv",

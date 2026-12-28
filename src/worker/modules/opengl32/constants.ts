@@ -203,6 +203,8 @@ export const GL_ONE_MINUS_DST_ALPHA = 0x0305;
 export const GL_DST_COLOR = 0x0306;
 export const GL_ONE_MINUS_DST_COLOR = 0x0307;
 export const GL_SRC_ALPHA_SATURATE = 0x0308;
+export const GL_FUNC_ADD = 0x8006;
+export const GL_FUNC_REVERSE_SUBTRACT = 0x800B;
 
 // Render Mode
 /** GL_MAX_NAME_STACK_DEPTH we publish; GL 1.3 requires at least 64. */
@@ -528,6 +530,11 @@ export const GL_NORMAL_MAP = 0x8511;
 export const GL_REFLECTION_MAP = 0x8512;
 
 export const GL_CLAMP_TO_BORDER = 0x812D;
+
+// Buffer objects
+export const GL_HALF_FLOAT = 0x140B;
+export const GL_MAP_READ_BIT = 1;
+export const GL_MAP_WRITE_BIT = 2;
 
 export const MAX_UNIFORM_BUFFER_BINDINGS = 36;
 /** GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, the coarsest one a WebGPU device may ask for. */

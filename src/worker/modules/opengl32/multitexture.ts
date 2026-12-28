@@ -1,4 +1,5 @@
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
+import { textureUnitsOf } from "./capabilities";
 import { OpenGLContext } from "./context";
 import { GL_TEXTURE0 } from "./constants";
 import { guestViews } from "./client-arrays";
@@ -9,7 +10,7 @@ export function createMultitextureExports(ctx: OpenGLContext): Record<string, Th
 
     exports['glActiveTexture'] = (_c, _m, args): number => {
         const unit = (args[0] >>> 0) - GL_TEXTURE0;
-        if (unit >= 0 && unit < ctx.textureUnits.length) ctx.activeTextureUnit = unit;
+        if (unit >= 0 && unit < textureUnitsOf(ctx.offer)) ctx.activeTextureUnit = unit;
         return 0;
     };
 

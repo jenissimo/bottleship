@@ -107,6 +107,12 @@ export function capabilitiesOf(offer: GLContextOffer): GLCapabilities {
     return CAPABILITIES[offer.set];
 }
 
+/** Texture units that glActiveTexture reaches. */
+export function textureUnitsOf(offer: GLContextOffer): number {
+    const { limits, shadingLanguage } = capabilitiesOf(offer);
+    return shadingLanguage ? MaxCombinedTextureImageUnits : limits[GL_MAX_TEXTURE_UNITS][0];
+}
+
 export function extensionsOf(offer: GLContextOffer): readonly string[] {
     const { extensions } = capabilitiesOf(offer);
     return offer.profile === GL_CONTEXT_COMPATIBILITY_PROFILE_BIT ? [...extensions, "GL_ARB_compatibility"] : extensions;

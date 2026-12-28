@@ -7,7 +7,8 @@ import type { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { Mem } from "../../core/memory/mem-accessor";
 import type { OpenGLContext } from "./context";
 import {
-    GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE, GL_OUT_OF_MEMORY, MAX_UNIFORM_BUFFER_BINDINGS, UNIFORM_OFFSET_ALIGNMENT,
+    GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE, GL_MAP_READ_BIT, GL_MAP_WRITE_BIT, GL_OUT_OF_MEMORY, MAX_UNIFORM_BUFFER_BINDINGS,
+    UNIFORM_OFFSET_ALIGNMENT,
 } from "./constants";
 import {
     BUFFER_TARGETS, createGLObjects, fail, UNIFORM_BUFFER_SLOT, useVertexArray, writeInts, type GLBuffer, type GLObjects, type GLVertexArray,
@@ -19,8 +20,6 @@ const GL_READ_ONLY = 0x88B8;
 const GL_WRITE_ONLY = 0x88B9;
 const GL_READ_WRITE = 0x88BA;
 
-export const GL_MAP_READ_BIT = 1;
-export const GL_MAP_WRITE_BIT = 2;
 const GL_MAP_INVALIDATE_RANGE_BIT = 4;
 const GL_MAP_INVALIDATE_BUFFER_BIT = 8;
 const GL_MAP_FLUSH_EXPLICIT_BIT = 0x10;

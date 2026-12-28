@@ -7,8 +7,9 @@ import { Process } from "../../core/process";
 import { WebGPUBackend } from "../../backends/webgpu/webgpu-backend";
 import { GLCvaState, createCvaState } from "./client-arrays";
 import { plainContextOffer, type GLContextOffer } from "./capabilities";
+import { DEFAULT_LIMITS } from "./glsl/builtins";
 import { createGLObjects, type GLBuffer, type GLObjects } from "./objects";
-import { GL_MODELVIEW, GL_LESS, GL_ONE, GL_ZERO, GL_ALWAYS, GL_BACK, GL_CCW, GL_SMOOTH,
+import { GL_MODELVIEW, GL_LESS, GL_ONE, GL_ZERO, GL_FUNC_ADD, GL_ALWAYS, GL_BACK, GL_CCW, GL_SMOOTH,
          GL_FILL, GL_LINEAR, GL_MODULATE, GL_NEAREST, GL_REPEAT, GL_TEXTURE0,
          GL_EYE_LINEAR,
          GL_ADD, GL_REPLACE, GL_ADD_SIGNED, GL_INTERPOLATE, GL_SUBTRACT,
@@ -298,6 +299,8 @@ export function boundTextureStorageId(unit: GLTextureUnit): number {
     return unit.boundTexture === 0 ? DEFAULT_TEXTURE_STORAGE_ID : unit.boundTexture;
 }
 
+export const TEXTURE_UNITS = DEFAULT_LIMITS.MaxCombinedTextureImageUnits;
+
 export function createTextureUnit(): GLTextureUnit {
     return {
         enabled2d: false,
@@ -492,6 +495,16 @@ export interface GLDisplayList {
     prebaked: GLPrebakedItem[] | null;
 }
 
+export interface GLStencilSide {
+    func: number;
+    ref: number;
+    mask: number;
+    fail: number;
+    zFail: number;
+    zPass: number;
+    writeMask: number;
+}
+
 // ---- Frame snapshot for debug ----
 
 export interface GLFrameSnapshot {
@@ -555,9 +568,14 @@ export interface OpenGLContext {
     depthFunc: number;
     depthMask: boolean;
 
-    // Blend
+    // Blend; without a suffix for red, green and blue
     blendSrc: number;
     blendDst: number;
+    blendSrcAlpha: number;
+    blendDstAlpha: number;
+    blendEquationRgb: number;
+    blendEquationAlpha: number;
+    blendColor: Float32Array;
 
     // Alpha test
     alphaFunc: number;
@@ -619,6 +637,7 @@ export interface OpenGLContext {
     // Texture state
     activeTextureUnit: number;
     clientActiveTextureUnit: number;
+    /** The fixed functions use the first two, programs all of them. */
     textureUnits: GLTextureUnit[];
     textures: Map<number, GLTextureObject>;
     nextTextureId: number;
@@ -696,7 +715,7 @@ export interface OpenGLContext {
     pointSize: number;
     lineWidth: number;
 
-    // Stencil
+    // Stencil; the first ones for front faces
     stencilFunc: number;
     stencilRef: number;
     stencilMask: number;
@@ -704,6 +723,7 @@ export interface OpenGLContext {
     stencilZFail: number;
     stencilZPass: number;
     stencilWriteMask: number;
+    stencilBack: GLStencilSide;
 
     // Raster position (window coordinates after MVP transform)
     rasterPosX: number;
@@ -878,6 +898,11 @@ export function createOpenGLContext(process: Process): OpenGLContext {
 
         blendSrc: GL_ONE,
         blendDst: GL_ZERO,
+        blendSrcAlpha: GL_ONE,
+        blendDstAlpha: GL_ZERO,
+        blendEquationRgb: GL_FUNC_ADD,
+        blendEquationAlpha: GL_FUNC_ADD,
+        blendColor: new Float32Array(4),
 
         alphaFunc: GL_ALWAYS,
         alphaRef: 0,
@@ -927,7 +952,7 @@ export function createOpenGLContext(process: Process): OpenGLContext {
 
         activeTextureUnit: 0,
         clientActiveTextureUnit: 0,
-        textureUnits: [createTextureUnit(), createTextureUnit()],
+        textureUnits: Array.from({ length: TEXTURE_UNITS }, createTextureUnit),
         textures: new Map(),
         nextTextureId: 1,
         clipPlanes: new Float64Array(24),
@@ -992,6 +1017,7 @@ export function createOpenGLContext(process: Process): OpenGLContext {
         stencilZFail: 0x1E00,
         stencilZPass: 0x1E00,
         stencilWriteMask: 0xFFFFFFFF,
+        stencilBack: { func: GL_ALWAYS, ref: 0, mask: 0xFFFFFFFF, fail: 0x1E00, zFail: 0x1E00, zPass: 0x1E00, writeMask: 0xFFFFFFFF },
 
         rasterPosX: 0,
         rasterPosY: 0,
