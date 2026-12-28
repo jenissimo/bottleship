@@ -40,7 +40,7 @@ export const CTRL_FREQUENCY = 11;
 export const CTRL_DATA_LENGTH = 12;
 /** Worker sets 1 → worklet stops + resets cursor */
 export const CTRL_STOP_REQUESTED = 13;
-/** Bit 0: FLAG_CIRCULAR (dsound/waveOut/video), Bit 1: FLAG_STREAMING, Bit 2: FLAG_HOST_HOLD (dsound) */
+/** Bit 0: FLAG_CIRCULAR (dsound/waveOut/video), Bit 1: FLAG_STREAMING, Bit 2: FLAG_HOST_HOLD (dsound), Bit 3: FLAG_MATRIX, Bit 4: FLAG_FILTER */
 export const CTRL_FLAGS = 14;
 /** Position seek/reset: producer sets PLAY_CURSOR then stores 1 here → worklet syncs rb.position */
 export const CTRL_RESERVED = 15;
@@ -102,6 +102,26 @@ export const CTRL_LOOP_START_FRAME = 35;
 /** Loop region end, in frames; 0 = the end of the data */
 export const CTRL_LOOP_END_FRAME = 36;
 
+// ─── Gain matrix and filter (slots 37-56), see setRingMatrix and setRingFilter ─
+
+/** Source channels a matrix has gains for; the mixer leaves out the channels after them. */
+export const MATRIX_CHANNELS = 8;
+/** First of the MATRIX_CHANNELS x 2 gains, [channel * 2 + speaker] (float-as-i32); read with FLAG_MATRIX */
+export const CTRL_MATRIX = 37;
+/** One of FILTER_*; read with FLAG_FILTER, as the three after it */
+export const CTRL_FILTER_TYPE = 53;
+/** 2 sin(pi * cutoff / CTRL_FILTER_RATE), 0..1 (float-as-i32) */
+export const CTRL_FILTER_FREQUENCY = 54;
+/** 1 / Q, 0..1.5 (float-as-i32) */
+export const CTRL_FILTER_DAMPING = 55;
+/** Rate in Hz that the producer's filter would run at; the mixer has its own */
+export const CTRL_FILTER_RATE = 56;
+
+export const FILTER_LOW_PASS = 0;
+export const FILTER_BAND_PASS = 1;
+export const FILTER_HIGH_PASS = 2;
+export const FILTER_NOTCH = 3;
+
 /** Int32 entries in the control block */
 export const CTRL_SLOTS = 64;
 /** Size of control block in bytes (CTRL_SLOTS × 4) */
@@ -119,6 +139,9 @@ export const FLAG_CIRCULAR = 1;
 export const FLAG_STREAMING = 2;
 /** The producer is stopped by the host: a looping FLAG_STREAMING source waits there as well. */
 export const FLAG_HOST_HOLD = 4;
+/** The source has a gain for every pair of source channel and speaker; volume, pan and 3D still count on top. */
+export const FLAG_MATRIX = 8;
+export const FLAG_FILTER = 16;
 
 /** Frames BEHIND its read head the ring mixer still reads: its band-limited interpolator's
  *  window (bottleship-audio-worklet.ts) spans this many frames either side of the head. A
@@ -396,6 +419,40 @@ export function setCtrl(sab: SharedArrayBuffer, field: number, value: number): v
  */
 export function getCtrl(sab: SharedArrayBuffer, field: number): number {
     return Atomics.load(ctrlView(sab), field);
+}
+
+/** Gains [channel * 2 + speaker] for up to MATRIX_CHANNELS channels; null goes back to channel 0 left, channel 1 right. */
+export function setRingMatrix(sab: SharedArrayBuffer, gains: ArrayLike<number> | null): void {
+    const ctrl = ctrlView(sab);
+    if (!gains) {
+        Atomics.and(ctrl, CTRL_FLAGS, ~FLAG_MATRIX);
+        return;
+    }
+    for (let i = 0; i < MATRIX_CHANNELS * 2; i++) Atomics.store(ctrl, CTRL_MATRIX + i, floatToI32(i < gains.length ? gains[i]! : 0));
+    Atomics.or(ctrl, CTRL_FLAGS, FLAG_MATRIX);
+}
+
+export interface RingFilter {
+    /** One of FILTER_*. */
+    type: number;
+    /** 2 sin(pi * cutoff / rate) */
+    frequency: number;
+    /** 1 / Q */
+    damping: number;
+    rate: number;
+}
+
+export function setRingFilter(sab: SharedArrayBuffer, filter: RingFilter | null): void {
+    const ctrl = ctrlView(sab);
+    if (!filter) {
+        Atomics.and(ctrl, CTRL_FLAGS, ~FLAG_FILTER);
+        return;
+    }
+    Atomics.store(ctrl, CTRL_FILTER_TYPE, filter.type);
+    Atomics.store(ctrl, CTRL_FILTER_FREQUENCY, floatToI32(filter.frequency));
+    Atomics.store(ctrl, CTRL_FILTER_DAMPING, floatToI32(filter.damping));
+    Atomics.store(ctrl, CTRL_FILTER_RATE, filter.rate);
+    Atomics.or(ctrl, CTRL_FLAGS, FLAG_FILTER);
 }
 
 // ─── Worklet-side helpers ────────────────────────────────────────────────────
