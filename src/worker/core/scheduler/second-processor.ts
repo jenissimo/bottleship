@@ -7,6 +7,8 @@ export interface AwayLoad { ms: number; calls: number }
  * with the thread current and its registers in the CPU, so the host functions see one CPU as ever.
  */
 export interface SecondProcessor {
+    /** Makes sure that its worker starts. Returns whether it is there. */
+    prepare(): boolean;
     /** Can take a thread. */
     readonly idle: boolean;
     /** Its thread waits to be served. */

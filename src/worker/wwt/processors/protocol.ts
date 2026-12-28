@@ -95,11 +95,13 @@ export function waitForSection(ints: Int32Array, section: number, runs: (owner: 
 export const DUE = 0;
 export const NEVER = 0xffffffff;
 
-/** A PE image's translation, which is too large for the transfer buffer. */
+/** A translation that goes as a message: a PE image, which is too large for the transfer buffer, or one from before the worker started. */
 export interface ProcessorImage {
     module: WebAssembly.Module;
     firstSlot: number;
     slotCount: number;
+    /** How many of its functions run under the stub lock: all or none. */
+    lockedSlots: number;
 }
 
 export interface ProcessorStart {
@@ -134,4 +136,4 @@ export interface ProcessorStart {
     cpuFields: { EIP: number; GPR: number; FS_BASE: number; CALL_DEPTH: number; PREEMPT_AT: number };
 }
 
-export type ProcessorMessage = { start: ProcessorStart } | { image: ProcessorImage } | { run: number };
+export type ProcessorMessage = { start: ProcessorStart } | { images: ProcessorImage[] } | { run: number };

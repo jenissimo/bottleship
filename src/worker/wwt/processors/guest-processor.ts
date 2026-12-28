@@ -59,8 +59,8 @@ export class GuestProcessor {
         this.dispatchInteger = start.chaos ? chaoticHandlers(dispatch) : dispatch;
     }
 
-    /** The translation is linked when its code is first reached. */
-    addImage(image: P.ProcessorImage): void { this.images.push(image); }
+    /** A translation is linked when its code is first reached. */
+    addImages(images: P.ProcessorImage[]): void { for (const image of images) this.images.push(image); }
 
     /** Runs the thread that the main worker put into the CPU state, until it takes the processor back. */
     run(entry: number): void {
@@ -109,7 +109,7 @@ export class GuestProcessor {
         const index = this.images.findIndex(image => image.firstSlot <= slot && slot < image.firstSlot + image.slotCount);
         if (index < 0) return this.table.get(slot) !== this.missEntry;
         const [image] = this.images.splice(index, 1);
-        this.link(image!.module, image!.firstSlot, 0);
+        this.link(image!.module, image!.firstSlot, image!.lockedSlots);
         return true;
     }
 
