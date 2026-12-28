@@ -3,10 +3,9 @@
  * preflight-imports: which imports of a game's PEs can we NOT bind yet?
  *
  * The ThunkGenerator refuses to emit a stdcall stub whose argument count it cannot
- * derive, and that refusal fails the WHOLE PE load — one missing name takes the
- * process down at boot with "Stub requires argCount or stackCleanupBytes". Found
- * one boot at a time, that is a reload per name; found here, it is one pass over
- * the bundle.
+ * derive. The loader binds such a function to a trap, and the program ends when it
+ * calls one; an unknown C++ variable fails the whole PE load. Found one boot at a time,
+ * that is a reload per name; found here, it is one pass over the bundle.
  *
  * "Bindable" is decided by replaying APIRegistry.getArgCount's resolution chain
  * against the same two sources it reads — `*.api.ts` descriptors and the generated
@@ -25,9 +24,9 @@
  *
  *   1. BINDABLE?    can ThunkGenerator emit a stack-correct stub for this name? That is
  *                   purely an ARITY question, answered by any of the descriptor tables,
- *                   the win32 reference, or the `@N` decoration. A "no" is fatal at LOAD:
- *                   the importing PE does not map at all. This is the only thing that
- *                   sets a non-zero exit.
+ *                   the win32 reference, or the `@N` decoration. A "no" gets a trap for a
+ *                   function and is fatal at LOAD for a variable: the importing PE does not
+ *                   map at all. That and a wrong arity set a non-zero exit.
  *   2. IMPLEMENTED? is there a JS HANDLER behind the stub? A name can be perfectly
  *                   bindable — a curated arity in tools/reference/win32 is enough — and
  *                   still have nothing behind it, in which case the guest gets the
@@ -43,8 +42,8 @@
  * Usage:
  *   bun tools/preflight-imports.ts <bundle.wgb | directory> [--json] [--dll kernel32]
  *
- * Exit 1 when anything is unbindable, so it can gate a bring-up attempt. An unimplemented
- * (but bindable) import does NOT fail the run — it is a bring-up work list, not a gate.
+ * Exit 1 when the load fails or a stub pops the wrong bytes, so it can gate a bring-up
+ * attempt. A trap or an unimplemented (but bindable) import does NOT fail the run — it is a bring-up work list, not a gate.
  */
 
 import { readdirSync, readFileSync, statSync, openSync, readSync, closeSync } from "fs";
