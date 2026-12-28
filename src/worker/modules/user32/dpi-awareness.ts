@@ -21,6 +21,8 @@ import { windows } from './shared-state';
 import { DESKTOP_HWND } from '../../runtime/windowing/window-manager';
 import { MONITOR_DPI, SYSTEM_DPI, USER_DEFAULT_SCREEN_DPI, isMonitorHandle, mapToDpi } from './monitor';
 import { systemMetricForDpi } from './dpi-metrics';
+import { exports32 } from '../../winapi/guest32';
+import { DPI_AWARENESS_EXPORTS } from '../../winapi/user32/metrics';
 import { adjustWindowRectCore } from './window-geometry';
 
 export const DPI_AWARENESS_INVALID = -1;
@@ -104,8 +106,8 @@ export function getProcessDpiContext(): number {
     return processContext || CONTEXT_UNAWARE;
 }
 
-export function getThreadDpiContext(): number {
-    return threadContexts.get(currentThreadId()) ?? getProcessDpiContext();
+export function getThreadDpiContext(threadId = currentThreadId()): number {
+    return threadContexts.get(threadId) ?? getProcessDpiContext();
 }
 
 /** SetProcessDpiAwarenessContext's core. Returns the Win32 error, 0 on success. */
@@ -148,7 +150,7 @@ export function getDpiForMonitorAsSeen(hMonitor: number): number | null {
     return getThreadDpi();
 }
 
-const isProcessDpiAware = (): boolean => contextAwareness(getThreadDpiContext()) !== DPI_AWARENESS_UNAWARE;
+export const isDpiAware = (threadId = currentThreadId()): boolean => contextAwareness(getThreadDpiContext(threadId)) !== DPI_AWARENESS_UNAWARE;
 
 const isWindowHandle = (hwnd: number): boolean => hwnd === DESKTOP_HWND || windows.has(hwnd);
 
@@ -164,25 +166,16 @@ const ICONMETRICS_SCALED_INTS = [4, 8];
 const ICONMETRICS_FONT = 16;
 
 export function createDpiExports(base: Record<string, ThunkImplementation>): Record<string, ThunkImplementation> {
-    const exports: Record<string, ThunkImplementation> = {};
+    const exports: Record<string, ThunkImplementation> = exports32(DPI_AWARENESS_EXPORTS);
 
     const scaleInt = (addr: number, dpi: number): void => {
         const v = Mem.readInt32(addr) ?? 0;
         Mem.writeUint32(addr, mapToDpi(v, dpi) >>> 0);
     };
 
-    // BOOL SetProcessDPIAware(void) — marks the process system-aware unless its awareness
-    // is already set, and succeeds either way.
-    exports['SetProcessDPIAware'] = () => {
-        setProcessDpiContext(CONTEXT_SYSTEM_AWARE);
-        return 1;
-    };
-
-    exports['IsProcessDPIAware'] = () => (isProcessDpiAware() ? 1 : 0);
-
     // UINT GetDpiForSystem(void) — 96 to an unaware caller, the system DPI otherwise; with a
     // 100%-scaled desktop both agree with gdi32's LOGPIXELSX/Y.
-    exports['GetDpiForSystem'] = () => (isProcessDpiAware() ? SYSTEM_DPI : USER_DEFAULT_SCREEN_DPI);
+    exports['GetDpiForSystem'] = () => (isDpiAware() ? SYSTEM_DPI : USER_DEFAULT_SCREEN_DPI);
 
     // BOOL SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT)
     exports['SetProcessDpiAwarenessContext'] = (_ctx, _mem, args) => {

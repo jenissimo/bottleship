@@ -4,12 +4,12 @@
  * relationship to the text limit, and which messages count as a content change for
  * the parent's repaint (that decision runs on the message-pump hot path).
  */
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { System } from "../../src/worker/core/system";
 import { EDIT_STATE_FIELDS, captureEditControls, editControlCount, handleEditMessage, resetEditStatesForTests, restoreEditControls } from "../../src/worker/modules/user32/edit-control";
 import { isContentChangingMessage } from "../../src/worker/modules/user32/dialog-control-messages";
-import type { WindowInfo } from "../../src/worker/modules/user32/shared-state";
+import { windows, type WindowInfo } from "../../src/worker/modules/user32/shared-state";
 
 const EM_GETSEL = 0x00b0;
 const EM_SETSEL = 0x00b1;
@@ -35,7 +35,7 @@ const ES_READONLY = 0x0800;
 
 let nextHandle = 0;
 function edit(title: string, style = 0): WindowInfo {
-    return {
+    const win: WindowInfo = {
         handle: 0x100 + nextHandle++,
         title,
         style,
@@ -49,7 +49,10 @@ function edit(title: string, style = 0): WindowInfo {
         isSystemControl: true,
         systemControlClass: "Edit",
     };
+    windows.set(win.handle, win);
+    return win;
 }
+afterAll(() => windows.clear());
 
 const mem = new Uint8Array(0x4000);
 const send = (win: WindowInfo, msg: number, wParam = 0, lParam = 0): number | null => {

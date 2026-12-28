@@ -61,8 +61,8 @@ export const PARKED = Number.MIN_SAFE_INTEGER;
  * Win64 needs it. The upper half of a register is undefined for a 32-bit argument, and a handle is
  * returned sign-extended.
  */
-export type SharedExport = readonly [signature: string, run: (guest: Guest, ...args: number[]) => number];
-export type SharedExports = Readonly<Record<string, SharedExport>>;
+export type SharedExport<G extends Guest = Guest> = readonly [signature: string, run: (guest: G, ...args: number[]) => number];
+export type SharedExports<G extends Guest = Guest> = Readonly<Record<string, SharedExport<G>>>;
 
 /** The A and W variants of a function that differ only in how they read text. */
 export function ansiAndWide(name: string, signature: string, run: (wide: boolean) => SharedExport[1]): SharedExports {
@@ -70,8 +70,8 @@ export function ansiAndWide(name: string, signature: string, run: (wide: boolean
 }
 
 /** Runs a shared function with `count` arguments read by `at`. The usual numbers of them take no array. */
-export function invokeShared<Source>(
-    run: SharedExport[1], guest: Guest, count: number, at: (source: Source, index: number) => number, source: Source,
+export function invokeShared<G extends Guest, Source>(
+    run: SharedExport<G>[1], guest: G, count: number, at: (source: Source, index: number) => number, source: Source,
 ): number {
     switch (count) {
         case 0: return run(guest);

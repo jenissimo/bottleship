@@ -25,10 +25,7 @@ export function installWindowInput(machine: Win64Machine, desktop: Desktop) {
     let serial = 0;
     const packets = new Map<number, MousePacket>();
     const stats = { posted: 0, read: 0, dx: 0, dy: 0 };
-    let dpiAware = false;
 
-    user("SetProcessDPIAware", () => { dpiAware = true; return 1; });
-    user("IsProcessDPIAware", () => +dpiAware);
     user("GetCursorPos", c => {
         if (!memory.valid(c.arg(0), 8, WRITE)) return fail(c, 998);
         input.poll();

@@ -8,6 +8,8 @@ import { SystemResourceProvider } from "../../src/worker/core/resources/system-r
 import { WwtCompiler } from "../../src/worker/wwt/translator";
 import { Win64Machine } from "../../src/worker/wwt/win64/machine";
 import { installWin64Desktop } from "../../src/worker/wwt/win64/desktop";
+import { Win64Handles } from "../../src/worker/wwt/win64/handles";
+import { Win64Threads } from "../../src/worker/wwt/win64/threads";
 import { Win64Heap } from "../../src/worker/wwt/win64/heap";
 import { fixture, OPT } from "./fixtures/amd64-pe";
 
@@ -22,7 +24,7 @@ function harness(cursorReply = 0n) {
     const heap = new Win64Heap(machine);
     const resourceProvider = SystemResourceProvider.getInstance();
     const desktop = installWin64Desktop(machine, { windowManager: windows, inputManager: input, fileSystem: fs,
-        resourceProvider }, heap);
+        resourceProvider }, new Win64Threads(machine, new Win64Handles(), () => {}).guest, heap);
     windows.setQuitSource(desktop.quit);
     const { file, u64 } = fixture();
     u64(OPT + 72, 0x100000n);

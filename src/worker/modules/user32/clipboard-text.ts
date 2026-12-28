@@ -2,23 +2,17 @@
  * Text access to the user32 clipboard for the control classes that need it
  * (EDIT's WM_COPY/WM_CUT/WM_PASTE).
  *
- * The store is the clipboard map system.ts publishes: format → guest HGLOBAL. Text
- * therefore has to live in GUEST memory, allocated exactly the way Wine's
- * EDIT_WM_Copy does it (GlobalAlloc(GMEM_MOVEABLE|GMEM_DDESHARE)), or a guest that
- * GlobalLocks what GetClipboardData handed it gets ERROR_INVALID_HANDLE.
+ * Text has to live in guest memory, allocated the way Wine's EDIT_WM_Copy does it
+ * (GlobalAlloc(GMEM_MOVEABLE|GMEM_DDESHARE)), or a guest that GlobalLocks what
+ * GetClipboardData handed it gets ERROR_INVALID_HANDLE.
  */
 
 import { Mem } from '../../core/memory/mem-accessor';
 import { Marshaler } from '../../core/memory/marshaler';
 import { exports as kernel32Memory } from '../kernel32/memory';
 import { encodeAnsi, readAnsiFromGuest } from '../codepage-utils';
-import {
-    clipboardDataByFormat,
-    openClipboard,
-    closeClipboard,
-    emptyClipboard,
-    setClipboardFormatData,
-} from './shared-state';
+import { clipboardContents, closeClipboard, emptyClipboard, openClipboard, setClipboardData } from '../../winapi/user32/clipboard';
+import { userGuest32 } from '../../winapi/user32/user-guest32';
 
 const CF_TEXT = 1;
 const CF_UNICODETEXT = 13;
@@ -60,20 +54,19 @@ export function setClipboardText(mem: Uint8Array, owner: number, text: string): 
     globalUnlock(mem, hWide);
     globalUnlock(mem, hAnsi);
 
-    if (!openClipboard(owner)) return false;
-    emptyClipboard();
-    // Windows SYNTHESIZES the other charset on demand; our clipboard is a plain
-    // format→handle map, so both charsets are published up front instead.
-    setClipboardFormatData(CF_UNICODETEXT, hWide);
-    setClipboardFormatData(CF_TEXT, hAnsi);
-    closeClipboard();
+    if (!openClipboard(userGuest32, owner)) return false;
+    emptyClipboard(userGuest32);
+    // Windows derives the other charset on demand. Our clipboard does not, so it gets both.
+    setClipboardData(userGuest32, CF_UNICODETEXT, hWide);
+    setClipboardData(userGuest32, CF_TEXT, hAnsi);
+    closeClipboard(userGuest32);
     return true;
 }
 
 /** Clipboard text, or null when the clipboard holds no text format. */
 export function getClipboardText(mem: Uint8Array): string | null {
     for (const format of [CF_UNICODETEXT, CF_TEXT]) {
-        const handle = clipboardDataByFormat.get(format) ?? 0;
+        const handle = clipboardContents(format);
         if (!handle) continue;
         const ptr = globalLock(mem, handle);
         if (!ptr) continue;

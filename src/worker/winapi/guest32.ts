@@ -39,7 +39,7 @@ export const memory32: GuestMemory = {
     bytes: (address, size) => Mem.readBytes(address, size) ?? NOTHING,
 };
 
-class Guest32 implements Guest {
+export class Guest32 implements Guest {
     readonly memory = memory32;
     private call!: X86Context;
     private cleanup = 0;
@@ -92,14 +92,14 @@ class Guest32 implements Guest {
 // @transient(holds the call being answered, and only until it is answered)
 export const guest32 = new Guest32();
 
-function bind([signature, run]: SharedExport): ThunkImplementation {
+function bind<G extends Guest32>([signature, run]: SharedExport<G>, guest: G): ThunkImplementation {
     const letters = signature.slice(0, signature.indexOf(":")), count = letters.length;
     const signed = [...letters].map(letter => letter === "i");
     const at = (args: number[], i: number) => signed[i] ? args[i]! | 0 : args[i]! >>> 0;
-    return (call, _mem, args) => guest32.at(call, 4 * count).answer(invokeShared(run, guest32, count, at, args));
+    return (call, _mem, args) => guest.at(call, 4 * count).answer(invokeShared(run, guest, count, at, args));
 }
 
 /** Handlers of an i386 module for shared functions. */
-export function exports32(table: SharedExports): Record<string, ThunkImplementation> {
-    return Object.fromEntries(Object.entries(table).map(([name, shared]) => [name, bind(shared)]));
+export function exports32<G extends Guest32 = Guest32>(table: SharedExports<G>, guest = guest32 as G): Record<string, ThunkImplementation> {
+    return Object.fromEntries(Object.entries(table).map(([name, shared]) => [name, bind(shared, guest)]));
 }

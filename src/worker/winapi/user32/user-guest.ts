@@ -1,0 +1,8 @@
+import type { Guest } from "../guest";
+
+/** What USER32 behaviour asks of the calling program besides what every function gets. */
+export interface UserGuest extends Guest {
+    isWindow(hwnd: number): boolean;
+    /** GlobalFree of the program's own heap. */
+    freeGlobal(handle: number): void;
+}
