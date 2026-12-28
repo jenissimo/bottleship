@@ -4,6 +4,7 @@ import { basePriority, isValidThreadPriority, NORMAL_PRIORITY_CLASS } from "../.
 import { TimerWheel } from "../../core/scheduler/timer-wheel";
 import { INFINITE, ThreadState, TimerKind, WAIT_FAILED, WAIT_TIMEOUT } from "../../core/scheduler/types";
 import { TimeService } from "../../runtime/time";
+import { WWT_WALL_QUANTUM_MS, wwtSliceMs } from "../wall-clock";
 import type { Win64Call, Win64Handler } from "./abi";
 import type { Win64Handles } from "./handles";
 import type { Win64Context, Win64Machine } from "./machine";
@@ -55,6 +56,7 @@ interface Thread {
     suspended: number;
     state: ThreadState;
     priority: number;
+    remainingMs?: number;
     background?: boolean;
     timer?: number;
     notify?: (result: number) => void;
@@ -80,6 +82,8 @@ export class Win64Threads {
     private readonly critical = new Map<bigint, Critical>();
     private readonly named = new Map<string, { signal: Signal; refs: number }>();
     private started = false;
+    private continuation?: Thread;
+    private quantumEnd = 0;
     private expiredWait = false;
     private tid = 0x18;
     private disposed = false;
@@ -87,7 +91,7 @@ export class Win64Threads {
     readonly stats = { created: 0, exited: 0, switches: 0, asyncCalls: 0, preemptions: 0, sleeps: 0, eventWaits: 0 };
 
     constructor(private readonly machine: Win64Machine, private readonly handles: Win64Handles,
-        private readonly wake: () => void) {
+        private readonly wake: () => void, private readonly wallNow = () => performance.now()) {
         const { imports, memory } = machine;
         this.timers.bind(TimerKind.SLEEP_TIMEOUT, (tid, _arg, id) => {
             const t = this.threads.get(tid);
@@ -273,9 +277,9 @@ export class Win64Threads {
         return this.threads.get(context.tid)!;
     }
 
-    private makeReady(t: Thread): void {
+    private makeReady(t: Thread, first = false): void {
         t.state = ThreadState.READY;
-        this.ready.enqueue(t.context.tid);
+        this.ready.enqueue(t.context.tid, first);
     }
 
     run() {
@@ -283,10 +287,17 @@ export class Win64Threads {
         if (this.asyncError) throw this.asyncError;
         const machine = this.machine;
         this.expiredWait = false;
-        this.timers.poll(this.clock.nowMs());
+        const now = this.clock.nowMs();
+        this.timers.poll(now);
         // A timed-out import publishes its return register in a microtask. Let it
         // compete with all other ready threads before picking a lower-priority peer.
         if (this.expiredWait) return this.nextDelay();
+        // Check again after the host queue delay. A higher priority still wins
+        // over the thread with time remaining in its quantum.
+        const wall = this.wallNow();
+        const continuing = wall < this.quantumEnd ? this.continuation : undefined;
+        if (this.continuation) this.makeReady(this.continuation, !!continuing);
+        this.continuation = undefined;
         // The initial slice sets up the image entry frame, even if a TLS callback
         // created a higher-priority worker before the first runSlice.
         const t = this.started ? this.ready.pick() : this.current();
@@ -295,7 +306,13 @@ export class Win64Threads {
             this.ready.remove(t.context.tid);
             t.state = ThreadState.RUNNING;
             if (t.context !== machine.activeContext) ++this.stats.switches;
-            const edge = machine.runSlice(t.context);
+            if (t !== continuing) {
+                if (continuing) continuing.remainingMs = this.quantumEnd - wall;
+                this.quantumEnd = wall + (t.remainingMs ?? WWT_WALL_QUANTUM_MS);
+                t.remainingMs = undefined;
+            }
+            const budget = this.timers.sliceBudgetMs(now, this.clock.timerResolutionMs);
+            const edge = machine.runSlice(t.context, Math.min(wwtSliceMs(budget), this.quantumEnd - wall));
             if (edge.kind === "exit") return edge;
             if (edge.kind === "thread-exit") {
                 ++this.stats.exited;
@@ -330,16 +347,15 @@ export class Win64Threads {
                     }
                 }
             } else {
-                // A WWT poll is a dispatch boundary. Its count is not a retired-instruction clock.
+                this.continuation = t;
                 ++this.stats.preemptions;
-                this.makeReady(t);
             }
         }
         return this.nextDelay();
     }
 
     private nextDelay() {
-        const delay = this.ready.ids.length ? 0 : this.timers.nextFireIn(this.clock.nowMs());
+        const delay = this.continuation || this.ready.ids.length ? 0 : this.timers.nextFireIn(this.clock.nowMs());
         return { kind: "sleep", milliseconds: delay === Infinity ? INFINITE : delay } as const;
     }
 
@@ -351,6 +367,7 @@ export class Win64Threads {
         }
         for (const e of this.events) e.cancel();
         this.timers.reset();
+        this.continuation = undefined;
         this.ready.ids.length = 0;
         this.threads.clear();
         this.critical.clear();

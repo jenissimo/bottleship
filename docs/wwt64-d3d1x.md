@@ -39,11 +39,20 @@ GS base, stack, TLS and callback chain per thread. A parked import has already
 popped its return address. Completion updates only the owning register block.
 Scheduled process attach runs on the main thread and can itself park in an import.
 
-The v86 budget is based on retired instructions. WWT i386 ABI 11 supplies a
-wall-clock quantum to the i386 scheduler. The fast AMD64 translator has no
-retired instruction counter. It can yield at a translated poll and check for
-ready peers. Poll counts vary with the translated code. They do not designate
-a guest duration. A yield need not change the guest thread.
+Both WWT Fast adapters use the [same wall clock and budgets](../src/worker/wwt/wall-clock.ts).
+Each machine has a ticker that updates a shared millisecond value while guest
+code runs. The active register block holds the next deadline in `PREEMPT_AT`.
+At a translated safe point, the generated code compares the tick with the
+deadline before calling back into the worker. A delayed import can also yield
+after saving its return PC. The worker can service messages every 5 ms of
+execution, or earlier for a timer. Actual return depends on the next safe point.
+
+The base guest quantum is 20 ms. At a worker boundary a higher-priority peer
+can run immediately. Equal-priority peers wait until the quantum expires or
+the running thread yields or blocks. Time spent in the host queue counts
+towards expiry. `Sleep(0)` gives up the remaining time. These wall deadlines
+remain active when tests freeze the guest clock. The [other CPU modes](architecture.md#scheduling-and-cpu-context)
+use a separate budget based on retired instructions.
 
 The [worker queue](../src/worker/core/host-task.ts) coalesces immediate wakes and
 discards stale callbacks after pause, disposal or a superseding deadline.

@@ -89,17 +89,26 @@ async function run(name: string, variant: keyof typeof apis) {
     const colors = new Set(new Uint32Array(screen.data.buffer, screen.data.byteOffset, screen.width * screen.height));
     assert(colors.size > 2, "Empty composite");
     if (indexed) {
-        const resize = (width: number, height: number) =>
-            checked(harness().evalPage(`window.worker.postMessage({type:'resize',width:${width},height:${height}})`));
+        const resize = async (width: number, height: number) => {
+            // Queue the capture immediately after the resize on the same port.
+            // Between CDP calls the host ResizeObserver can restore the layout size.
+            const result = await checked(harness().evalPage(`(() => {
+                window.worker.postMessage({type:'resize',width:${width},height:${height}});
+                return window.__BS__.harness.shot({source:'screen'});
+            })()`));
+            const shot = result.evalPage as { base64: string; source: string };
+            assert.equal(shot.source, "screen");
+            const image = PNG.sync.read(Buffer.from(shot.base64, "base64"));
+            assert.deepEqual([image.width, image.height], [width, height]);
+            return image;
+        };
         try {
-            await resize(320, 256);
-            const resized = await snap("screen");
-            assert.deepEqual([resized.width, resized.height], [320, 256]);
+            const resized = await resize(320, 256);
             assert(new Set(new Uint32Array(resized.data.buffer, resized.data.byteOffset, 320 * 256)).size > 2);
         } finally {
-            await resize(screen.width, screen.height);
+            const restored = await resize(screen.width, screen.height);
+            assert.equal(Buffer.compare(restored.data, screen.data), 0);
         }
-        assert.equal(Buffer.compare((await snap("screen")).data, screen.data), 0);
     }
     const parked = await status();
     const report = (await checked(harness().report())).report as { win64: Status; cpu: unknown };

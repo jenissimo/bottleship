@@ -237,10 +237,9 @@ export interface Thread {
     // The processors it may run on, if that was set for the thread itself. Absent = the process's.
     affinity?: number;
 
-    // Timing — wall-clock stamp (diagnostics / timer-thread fairness budget).
+    // Wall-clock start of the thread's quantum in WWT Fast.
     lastSwitchTime: number;
-    // Retired-instruction stamp at the last switch. Preemption quantum is measured against this
-    // (deterministic guest clock) instead of wall-clock, so the switch point is platform-independent.
+    // Start of the instruction budget, also used for quantum expiry in Protected and legacy v86.
     lastSwitchInsn: number;
 
     // TEB guest memory address
@@ -406,9 +405,8 @@ export interface V86Cpu {
     is_jumping?: boolean;
     update_seg?(index: number): void;
     segment_offsets?: Int32Array;
-    /** Monotonic count of retired guest instructions (32-bit, wraps). v86 advances this as it
-     *  executes; it is the deterministic clock the scheduler uses to drive preemption (instead
-     *  of wall-clock) and that hypercall-data.ts uses for instruction-based virtual time. */
+    /** Wrapping 32-bit retirement count in WWT Protected and legacy v86.
+     *  WWT Fast counts only observed retirements and supplies a wall-clock quantum. */
     instruction_counter?: Int32Array;
     /** v86-exported 1-byte FPU/SIMD dirty flag. */
     fpu_simd_dirty?: Uint8Array;
@@ -462,13 +460,8 @@ export interface SchedulerConfig {
 
 export const DEFAULT_SCHEDULER_CONFIG: SchedulerConfig = {
     enabled: true,
-    // NT's client quantum is ~15.6 ms (two clock ticks). A 1 ms quantum preempts ~15x
-    // more often than the OS these titles were written against, which turns a benign
-    // guest race into a reliable one: a thread that seeks then reads a shared file
-    // handle gets split by a peer far more often than it ever would on Windows.
-    // Measured on Natalie Brooks, 6 level loads per arm: crashed 4/6 at 1 ms vs 0/6
-    // at 16 ms; corrupted archive reads per load 2.8 -> 1.7 mean. Preemption frequency
-    // is part of faithfulness, not just a tuning knob.
+    // The instruction budget models the NT client quantum. WWT Fast takes its
+    // wall-time quantum from WWT_WALL_QUANTUM_MS in wwt/wall-clock.ts.
     minQuantumMs: 16,
     debugLogging: false,
     asyncHleWaitEnabled: true,

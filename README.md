@@ -39,9 +39,9 @@ stores, and fussy on current Windows — has no easy home. BottleShip aims squar
 
 ## How it works
 
-BottleShip doesn't boot Windows. It loads and links the game's PE executable, translates its
-x86 code to WebAssembly with the [WebWindows](https://github.com/Glavin001/WebWindows)
-compiler, and handles the Win32 and DirectX calls that the game makes.
+BottleShip loads and links the game's PE executable, translates its x86 code to WebAssembly
+with [BottleShip's WebWindows compiler](https://github.com/jenissimo/WebWindows) (WWT),
+and handles the Win32 and DirectX calls that the game makes.
 
 ```mermaid
 flowchart LR
@@ -58,8 +58,10 @@ flowchart LR
   copy-on-write overlay).
 - Hot guest/host calls stay entirely inside WASM for speed.
 
-Games start in Fast mode. If a game stalls or relies on memory page permissions, try Protected
-mode: add `wwtMode=protected` to its URL, or [set it in the game's bundle](docs/bundles.md).
+WWT starts in **Fast** mode by default. If a 32-bit game relies on memory page permissions,
+try **Protected** mode by adding `wwtMode=protected` to the URL or [setting it in the bundle](docs/bundles.md).
+The experimental [Win64 path](docs/wwt64-d3d1x.md) uses WWT Fast and supports a subset of
+Direct3D 10, 10.1 and 11 on WebGPU.
 
 [Read the architecture guide →](docs/architecture.md)
 

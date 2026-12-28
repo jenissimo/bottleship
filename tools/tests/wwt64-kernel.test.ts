@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { WwtCompiler } from "../../src/worker/wwt/translator";
+import { WWT_SLICE_MS, WWT_WALL_QUANTUM_MS } from "../../src/worker/wwt/wall-clock";
 import { Win64Handles } from "../../src/worker/wwt/win64/handles";
 import { Win64Machine } from "../../src/worker/wwt/win64/machine";
 import { installWin64Kernel } from "../../src/worker/wwt/win64/kernel";
@@ -11,12 +12,12 @@ import { DIR, OPT, TEXT, fixture } from "./fixtures/amd64-pe";
 const compiler = await WwtCompiler.fromBytes(await Bun.file("public/wwt-provider/wwt_abi11.wasm").arrayBuffer(), "fast");
 const base = 0x400000n;
 
-function setup() {
+function setup(wallNow?: () => number) {
     const machine = new Win64Machine(compiler, { memory64: false, guestMiB: 16, nativeMiB: 8 });
     const handles = new Win64Handles();
     const heap = installWin64Kernel(machine, {} as System, handles);
     let wakes = 0;
-    const threads = new Win64Threads(machine, handles, () => { ++wakes; });
+    const threads = new Win64Threads(machine, handles, () => { ++wakes; }, wallNow);
     const { imports, memory, call } = machine;
     const f = fixture();
     f.u64(OPT + 24, base);
@@ -45,6 +46,38 @@ function entryCalling(fn: bigint, timeout: number) {
         0xff, 0xd0, 0x48, 0x83, 0xc4, 0x28, 0xc3];
 }
 
+// Two real register blocks enter the same guest loop. Only the instant of each boundary is scripted.
+function slicePair(priority = 0n) {
+    let wall = 100, elapsed = 0, sleep: number | undefined;
+    const { machine, threads, load, memory, api } = setup(() => wall);
+    const boundary = machine.imports.thunk(() => {
+        wall += elapsed;
+        machine.suspend(sleep === undefined ? { kind: "preempt" } : { kind: "sleep", milliseconds: sleep });
+    });
+    const loop = entryCalling(boundary, 0);
+    loop.pop();
+    load([...loop, 0xeb, (-(loop.length + 2)) & 0xff]);
+    const main = machine.activeContext.tid;
+    const out = memory.allocate(4);
+    const handle = api("CreateThread", 0n, 0n, base + 0x1010n, 0n, 0n, out);
+    expect(handle).not.toBe(0n);
+    expect(api("SetThreadPriority", handle, priority)).toBe(1n);
+    const peer = memory.u32(out);
+    const budgets: (number | undefined)[] = [];
+    const run = machine.runSlice.bind(machine);
+    machine.runSlice = (context, duration) => {
+        budgets.push(duration);
+        return run(context, duration);
+    };
+    const step = (ms: number, delay?: number) => {
+        elapsed = ms;
+        sleep = delay;
+        expect(threads.run()).toEqual({ kind: "sleep", milliseconds: 0 });
+        return machine.activeContext.tid;
+    };
+    return { main, peer, threads, budgets, step, delayHost: (ms: number) => { wall += ms; } };
+}
+
 async function withManualClock(run: (clock: TimeService) => Promise<void>) {
     const clock = TimeService.getInstance();
     const mode = clock.getMode(), saved = clock.nowMs(), unix = clock.nowUnixMs();
@@ -58,6 +91,79 @@ async function withManualClock(run: (clock: TimeService) => Promise<void>) {
 }
 
 describe("AMD64 process services", () => {
+    test("host slices preserve the running thread until the Fast wall quantum expires", () => {
+        const { main, peer, threads, budgets, step } = slicePair();
+        for (let left = WWT_WALL_QUANTUM_MS; left > 0; left -= WWT_SLICE_MS) {
+            expect(step(Math.min(left, WWT_SLICE_MS))).toBe(main);
+            expect(budgets.at(-1)).toBe(Math.min(left, WWT_SLICE_MS));
+        }
+        expect(threads.stats.switches).toBe(0);
+        expect(step(1)).toBe(peer);
+        expect(step(1)).toBe(peer);
+        expect(threads.stats.switches).toBe(1);
+        threads.dispose();
+    });
+
+    test("a quantum that expired while the host was busy rotates before guest re-entry", () => {
+        const { main, peer, threads, step, delayHost } = slicePair();
+        expect(step(1)).toBe(main);
+        delayHost(WWT_WALL_QUANTUM_MS - 2);
+        expect(step(0)).toBe(main);
+        delayHost(2);
+        expect(step(1)).toBe(peer);
+        expect(step(1)).toBe(peer);
+        expect(threads.stats.switches).toBe(1);
+        threads.dispose();
+    });
+
+    test("a peer waking on the expiry boundary competes before the spent thread", () => withManualClock(async clock => {
+        const { main, peer, threads, step, delayHost } = slicePair();
+        expect(step(1, WWT_WALL_QUANTUM_MS)).toBe(main);
+        expect(step(WWT_SLICE_MS)).toBe(peer);
+        delayHost(WWT_WALL_QUANTUM_MS - WWT_SLICE_MS);
+        clock.advanceByMs(WWT_WALL_QUANTUM_MS);
+        expect(step(1)).toBe(main);
+        threads.dispose();
+    }));
+
+    test("Sleep(0) yields the turn and the returning thread receives a fresh quantum", () => {
+        const { main, peer, threads, step } = slicePair();
+        for (let left = WWT_WALL_QUANTUM_MS - 1; left > 0; left -= WWT_SLICE_MS) {
+            expect(step(Math.min(left, WWT_SLICE_MS))).toBe(main);
+        }
+        expect(step(0, 0)).toBe(main);
+        expect(step(0, 0)).toBe(peer);
+        expect(step(1)).toBe(main);
+        expect(step(1)).toBe(main);
+        threads.dispose();
+    });
+
+    test("a higher-priority peer interrupts the quantum and its caller keeps the remainder", () => {
+        const { main, peer, threads, step, delayHost, budgets } = slicePair(1n);
+        expect(step(WWT_SLICE_MS)).toBe(main);
+        delayHost(WWT_WALL_QUANTUM_MS - WWT_SLICE_MS - 1);
+        expect(step(WWT_SLICE_MS, 100)).toBe(peer);
+        expect(step(1)).toBe(main);
+        expect(budgets.at(-1)).toBe(1);
+        threads.dispose();
+    });
+
+    test("a pending sleep caps the other thread's slice at the guest timer resolution", () => withManualClock(async clock => {
+        const { main, peer, threads, budgets, step } = slicePair();
+        const resolution = clock.timerResolutionMs;
+        try {
+            clock.setTimerResolutionMs(2);
+            expect(step(1, 3)).toBe(main);
+            expect(step(2)).toBe(peer);
+            clock.advanceByMs(2);
+            expect(step(1)).toBe(peer);
+            expect(budgets).toEqual([WWT_SLICE_MS, 4, 2]);
+        } finally {
+            clock.setTimerResolutionMs(resolution);
+            threads.dispose();
+        }
+    }));
+
     test("Sleep(0) dispatches higher priorities first, then equal-priority peers in FIFO order", () => {
         const { load, api, threads, machine, memory, call } = setup();
         const yieldOnce = machine.imports.thunk(() => {

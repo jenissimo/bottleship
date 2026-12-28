@@ -1,8 +1,14 @@
 import { publishWwtWallTick } from "./wall-clock-tick";
 
 export const WWT_WALL_QUANTUM_MS = 20;
+// Returning control to the worker for timers and messages need not rotate guest threads.
+export const WWT_SLICE_MS = 5;
 
-// The upstream i386 preemption check compares unsigned millisecond values.
+export function wwtSliceMs(timerBudgetMs: number): number {
+    return timerBudgetMs > 0 ? Math.min(timerBudgetMs, WWT_SLICE_MS) : WWT_SLICE_MS;
+}
+
+// The fast preemption check compares unsigned millisecond values.
 // Rotate the epoch between guest slices, while no translated code is active.
 const EPOCH_END = 0xffff0000;
 

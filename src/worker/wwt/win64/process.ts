@@ -33,10 +33,11 @@ export class Win64Process {
     static async load(system: System, file: Uint8Array, guestMiB: number): Promise<Win64Process> {
         const compiler = await WwtCompiler.load("/wwt-provider/wwt_abi11.wasm", "fast");
         if (compiler.cacheId !== WWT_ABI11_SHA256) throw new Error("Unexpected Win64 WWT provider");
-        const machine = new Win64Machine(compiler, { guestMiB, maxPolls: 4096 });
+        const machine = new Win64Machine(compiler, { guestMiB });
         const screen = new Win64Presenter(system);
         let process: Win64Process | undefined;
         try {
+            await machine.initClock();
             process = new Win64Process(system, machine, screen, file);
             system.guests.enter(process);
             process.start(file);
@@ -44,7 +45,10 @@ export class Win64Process {
         } catch (error) {
             if (process && system.guests.amd64 === process) await system.guests.close();
             else if (process) process.dispose();
-            else screen.dispose();
+            else {
+                machine.wallClock?.dispose();
+                screen.dispose();
+            }
             throw error;
         }
     }
@@ -95,6 +99,12 @@ export class Win64Process {
     pause() {
         this.paused = true;
         this.tick.cancel();
+        this.machine.wallClock?.setRunning(false);
+    }
+
+    private stop() {
+        this.pause();
+        this.machine.wallClock?.dispose();
     }
 
     resume() {
@@ -122,7 +132,7 @@ export class Win64Process {
             const edge = this.screen.withValidation(() => this.runtime.threads.run());
             if (edge.kind === "exit") {
                 this.exiting = true;
-                this.pause();
+                this.stop();
                 await this.screen.whenValidated();
                 if (this.disposed || this.ended) return;
                 this.ended = true;
@@ -133,6 +143,9 @@ export class Win64Process {
                 return;
             }
             this.waitUntil = edge.milliseconds === 0xffffffff ? Infinity : this.clock.nowMs() + edge.milliseconds;
+            if (this.waitUntil === Infinity || (edge.milliseconds > 0 && this.clock.getMode() === "manual")) {
+                this.machine.wallClock?.setRunning(false);
+            }
             this.schedule();
         } catch (error) {
             this.fail(error);
@@ -142,7 +155,7 @@ export class Win64Process {
     private fail(error: unknown) {
         if (this.disposed || this.ended) return;
         this.ended = true;
-        this.pause();
+        this.stop();
         if (error instanceof Win64AccessViolation) this.faultAddress = hex(error.address);
         this.fault = error instanceof Error ? error.message : String(error);
         try {
@@ -163,7 +176,7 @@ export class Win64Process {
         this.disposed = true;
         this.detachClock?.();
         if (this.restoreVirtual) this.clock.enableVirtualTime();
-        this.pause();
+        this.stop();
         this.runtime.dispose();
         this.screen.dispose();
     }

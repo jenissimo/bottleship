@@ -100,15 +100,8 @@ type ConditionLock = WaitReason.CRITICAL_SECTION | WaitReason.SRW_LOCK;
 const SOLE_RUNNABLE_SLEEP_CREDIT_MAX_MS = 50;
 
 
-// Fairness budget for the winmm timer thread before its queued callbacks are deferred.
-// The software audio mixer runs as a timeSetEvent callback on this thread, and cutting it
-// short chops the per-tick drain across many scheduler rounds → bursty PCM production →
-// SAB underrun → audible crackle. It needs a few ms to finish one tick.
-//
-// DERIVED, never a bare constant: this budget must never fall BELOW the general quantum,
-// or the thread that needs the most headroom becomes the one preempted soonest. That is
-// what a bare 4 silently became when minQuantumMs moved 1 → 16 — the relation the budget
-// exists to express inverted while the number stayed put.
+// Allow the winmm mixer at least the base instruction budget so it can drain a tick
+// without fragmenting PCM production across scheduler rounds.
 const WINMM_TIMER_QUANTUM_MS = Math.max(4, DEFAULT_SCHEDULER_CONFIG.minQuantumMs);
 
 // NT balance-set manager anti-starvation boost (Windows Internals, "Priority Boosts for CPU
@@ -453,18 +446,8 @@ export class Scheduler {
     public soleRunnableSleepStats = { credits: 0, msCredited: 0 };
     /** Which sleepWithContext branch handled non-zero Sleep (diagnostics). */
     public sleepPathStats = { soleRunnableYield: 0, blockedWait: 0 };
-    /** Round-trip characterisation (block-chaining ROI investigation).
-     *  Splits *why* the scheduler returns to JS main_loop so we can tell honest-quantum exits
-     *  (irrecoverable) from urgent-exits / self-reschedules (potentially recoverable):
-     *  - ticks: tick_hooks_before calls (≈ do_many_cycles round-trips).
-     *  - urgentTicks: ticks where the scheduled thread is WAITING → cycle_limit=0 (the budgetExit
-     *    proxy: a chainable edge in its spin sees limit==0 and bails). Honest 1ms-quantum exits are
-     *    the complement (urgentExit=false runs that reach ~100K instr).
-     *  - urgentNoReady: urgentTicks where runQueue is empty → we're resuming a WAITING thread with
-     *    NOTHING else READY → should have idle-slept instead. Pure recoverable waste (case (c)).
-     *  - selfReschedule: performSwitch picked the same thread back (self-restore fast path) → the
-     *    round-trip produced no switch. Recoverable waste.
-     *  - realSwitch: performSwitch switched to a different thread (legitimate). noRunnable: nothing. */
+    /** A CPU tick can return early for a parked thread. Keep those returns separate
+     *  from actual thread changes and switches back to the current thread. */
     public roundTripStats = { ticks: 0, urgentTicks: 0, urgentNoReady: 0, selfReschedule: 0, realSwitch: 0, noRunnable: 0 };
     /** Suspend-vs-wait interaction census. Every counter sits on a COLD branch (a suspend that
      *  targets a waiter, a wake that lands on a suspended thread) — never on the ~1.4M/s
@@ -484,10 +467,8 @@ export class Scheduler {
      *  the EIP-sampler's yield-point bias. */
     private threadCpuMs = new Map<number, number>();
     private threadCpuMarkMs = 0;
-    /** Per-thread retired guest instructions, folded at the same points as threadCpuMs.
-     *  Wall time says which thread holds the worker; this says how much guest WORK each one
-     *  does, which a slower host cannot inflate. Totals are doubles fed by 32-bit deltas —
-     *  every fold happens well inside one counter wrap. */
+    /** Per-thread instruction deltas, folded alongside threadCpuMs before the counter wraps.
+     *  Only WWT Protected and legacy v86 provide a complete retirement count. */
     private threadRetiredInsns = new Map<number, number>();
     private threadInsnMark = -1;
 
@@ -1157,21 +1138,7 @@ export class Scheduler {
         return true;
     }
 
-    /**
-     * v86 retires ~TARGET_INSN_PER_MS instructions per virtual millisecond — the same shared
-     * constant the instruction-based virtual-time model uses. Preemption is driven by this
-     * RETIRED-INSTRUCTION count, NOT performance.now().
-     *
-     * Why: a wall-clock quantum makes the preemption point fall on different guest-instruction
-     * boundaries on different machines (a fast Mac retires more instructions per wall-ms than a
-     * slower PC, and vice-versa), so the moment a thread is switched out — and therefore which
-     * JIT block / OUT+RET-N window the switch lands in — is a function of platform speed. That
-     * platform-dependent interleaving is the root of the Re-Volt mac wild-ESP/EBP corruption.
-     * Measuring the quantum in retired instructions makes the switch point a function of
-     * deterministic guest state instead, so Mac and PC switch at the same instruction boundary.
-     */
-    /** Retired guest instructions (v86 32-bit counter; wraps ~every 42 s at target MIPS, so
-     *  callers must use an unsigned `>>> 0` delta over a sub-quantum window). */
+    /** Use unsigned deltas because the instruction counter wraps at 32 bits. */
     private retiredInsns(cpu: V86Cpu): number {
         if (PROXY_BASELINE.on) return (cpu?.instruction_counter?.[0] ?? 0) >>> 0;
         return readRetiredInsns(cpu);
@@ -1186,8 +1153,8 @@ export class Scheduler {
         return System.getInstance().windowManager.getForegroundHwnd() ? 1 + FOREGROUND_PRIORITY_SEPARATION : 1;
     }
 
-    /** True once `thread` has retired a full quantum's worth of guest instructions since its last
-     *  switch. Deterministic — independent of wall-clock and platform speed. */
+    /** WWT Fast supplies a wall-time quantum. WWT Protected and legacy v86 count instructions.
+     *  A return to the host at a shorter CPU slice boundary can leave the thread time to run. */
     private quantumExpired(thread: Thread, cpu: V86Cpu, wallMs = performance.now()): boolean {
         const wallQuantum = (cpu as V86Cpu & { wallClockQuantumMs?: number }).wallClockQuantumMs;
         const scale = this.quantumScale();
@@ -1397,42 +1364,22 @@ export class Scheduler {
         }
     }
 
-    /** Retired guest instructions since `thread`'s last switch, as an unsigned sub-quantum
-     *  delta (the v86 counter wraps ~every 42 s, so callers must stay within one quantum). */
+    /** Includes the synthetic charge for thunks made since the switch. */
     private insnsSinceSwitch(thread: Thread, cpu: V86Cpu): number {
         return (this.retiredInsns(cpu) - (thread.lastSwitchInsn >>> 0)) >>> 0;
     }
 
-    /**
-     * Guest instructions the next slice may retire before the earliest pending timer is due,
-     * rounded UP to the process's timer resolution; 0 = no timer, no cap. Timers are only
-     * polled at a boundary, so without this a thread running pure guest code holds every
-     * Sleep(1) for a whole slice even after the app asked for timeBeginPeriod(1). At the NT
-     * default (15.6ms) the result always exceeds the normal slice and changes nothing.
-     */
+    /** Bring the next CPU boundary forward for a pending timer. Zero means no cap. */
     timerSliceBudgetMs(): number {
-        const d = this.timerWheel.nextFireIn(this.timeService.nowMs());
-        if (!Number.isFinite(d)) return 0;
-        const res = this.timeService.timerResolutionMs;
-        return Math.max(res, Math.ceil(d / res) * res);
+        return this.timerWheel.sliceBudgetMs(this.timeService.nowMs(), this.timeService.timerResolutionMs);
     }
 
     timerSliceBudgetInsns(): number {
         return Math.ceil(this.timerSliceBudgetMs() * TARGET_INSN_PER_MS);
     }
 
-    /**
-     * True once `thread` has retired at least `fraction` of one minimum quantum's worth of
-     * guest instructions since its last switch. This is the instruction-based (deterministic,
-     * platform-independent) analogue of a `performance.now() - lastSwitchTime >= minQuantumMs`
-     * wall-clock gate — used by the ThunkDispatcher time-poll force-switch. Measuring the gate
-     * in retired instructions instead of wall-ms keeps the switch point a function of guest
-     * state, not host speed (same rationale as quantumExpired / the Re-Volt mac fix).
-     *
-     * The budget is a FRACTION OF THE QUANTUM, so retuning minQuantumMs retunes every caller
-     * with it — a spin-waiter yields at half the quantum whatever that quantum is, which is
-     * the intended relation. Callers wanting an absolute latency bound must not use this.
-     */
+    /** ThunkDispatcher uses this fraction of the instruction budget for time polling.
+     *  WWT Fast measures ordinary quantum expiry separately in quantumExpired. */
     insnQuantumFraction(thread: Thread, fraction: number): boolean {
         const cpu = this.getCpu();
         if (!cpu) return false;
@@ -1441,10 +1388,7 @@ export class Scheduler {
         return this.insnsSinceSwitch(thread, cpu) >= budget;
     }
 
-    /**
-     * Called by ThunkDispatcher on every thunk completion.
-     * This is the ONLY place context switches happen.
-     */
+    /** Thunks and tick boundaries both route i386 switches through performSwitch. */
     onThunkBoundary(cpu: V86Cpu, kind: ThunkBoundaryKind, cleanup: number): void {
         if (!this.process) return;
 
@@ -1481,7 +1425,7 @@ export class Scheduler {
         // 3b. Dispatch one queued callback if safe
         this.callbackCoord.dispatchOne();
 
-        // 4. Check quantum expiry → request switch (retired-instruction quantum, not wall-clock)
+        // 4. Check quantum expiry using the active CPU's clock.
         if (this.wakePreemptPending) this.pollWakePreempt(cpu);
         if (!this.switchRequested && this.runQueue.length > 0 &&
             !(globalThis as { __noQuantumPreempt?: boolean }).__noQuantumPreempt) {
@@ -1701,10 +1645,8 @@ export class Scheduler {
                 this.tryDispatchTimerThreadCallbacks(cpu);
                 return;
             }
-            // A non-RUNNING current has yielded the CPU and retires 0 instructions at the spin
-            // loop, so the retired-instruction quantum below never expires — switch unconditionally
-            // (peers are runnable, the parked thread's context is already saved). WAITING: async-
-            // parked / blocked: a non-running current must not retain the CPU.
+            // A parked thread has already yielded. Waiting for quantum expiry here can
+            // strand its peers forever when the instruction counter has stopped.
             // READY: the SOLE thread woken WAITING→READY via the wait-engine/timer-wheel path (no
             // async restore) is re-queued but still currentThreadId; with no peer, wakeThread skips
             // requestSwitch() and it's never promoted → frozen at the spin loop with is_running()
@@ -1730,16 +1672,8 @@ export class Scheduler {
                 // The deferral is bounded so a frame-long callback cannot starve them (see
                 // pinDefersSwitch).
                 if (this.pinDefersSwitch(current)) { this.lastTickExit = 6; return; }
-                // Retired-instruction quantum (deterministic), not wall-clock — see quantumExpired().
-                // The quantum is measured in RETIRED GUEST INSTRUCTIONS, and a thread sitting
-                // on the spin loop's `JMP $` advances cpu.instruction_counter by nothing the
-                // scheduler can see — so quantumExpired() is false forever. That is fine for a
-                // properly parked thread (WAITING, skipped entirely), but an ORPHAN left
-                // RUNNING at the park address (async park that lost its restore) then blocks
-                // EVERY switch while peers sit READY: the guest freezes with a non-empty run
-                // queue and `lastTickExit=7` on every tick. It is spinning, not working —
-                // request the switch so peers run. It stays runnable, so a late restore still
-                // resumes it. (HP CoS: froze at the boot splash with window.dll READY.)
+                // A thread left RUNNING at the park address can spin without advancing
+                // the instruction clock. Let peers run and keep it eligible for a late restore.
                 if (this.spinLoopBase > 0 && readEip(cpu) === this.spinLoopBase) {
                     this.requestSwitchAny();
                 }
@@ -3794,18 +3728,9 @@ export class Scheduler {
             return false;
         }
 
-        // Fairness guard: if other threads are runnable and this timer thread has
-        // already consumed its budget, do not dispatch another timer callback on this
-        // boundary. Let regular switch logic run first, otherwise repeated timer
-        // callbacks can starve the game thread. The budget is WINMM_TIMER_QUANTUM_MS,
-        // which is never below the general quantum, so the software audio mixer can
-        // finish a tick's drain before yielding — deferring mid-drain fragments PCM
-        // production into bursts and underruns the audio SAB (audible crackle).
+        // Limit consecutive callbacks when peers are ready. Leave the mixer a full
+        // instruction budget to drain its tick before deferring audio production.
         if (this.hasOtherRunnableThreads(currentThread.id)) {
-            // Instruction-based budget (deterministic, platform-independent) — this gate steers
-            // the T3-audio-timer vs game-thread interleaving, so a wall-clock (performance.now)
-            // measure would fragment the interleaving differently per host speed. Mirror
-            // quantumExpired: budget = WINMM_TIMER_QUANTUM_MS worth of retired instructions.
             const budgetInsns = (WINMM_TIMER_QUANTUM_MS * TARGET_INSN_PER_MS) >>> 0;
             const elapsedInsns = this.insnsSinceSwitch(currentThread, cpu);
             if (elapsedInsns >= budgetInsns) {

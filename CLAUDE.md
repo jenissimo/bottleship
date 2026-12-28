@@ -7,23 +7,31 @@ Legacy Graphics (DirectDraw, D3D3-9). You bridge x86 Windows internals with mode
 
 2. Core Architecture
 
-- Execution Model: x86 emulation via v86 (Web Worker).
-- Thunking Mechanism: Intercept WinAPI calls via OUT traps. Execution pauses, context marshals to JS/TS, executes
-  native logic, and resumes.
+- BottleShip runs x86 code in a Web Worker using its WebWindows (WWT) compiler.
+  WWT Fast is the default. The PE header selects i386 or AMD64. Only i386 also supports
+  WWT Protected. Legacy v86 requires a separate build with `VITE_CPU_BACKEND=v86`.
+  Names like `process.v86` and `V86Cpu` survive in the shared i386 interface.
+  See [CPU modes and scheduling](docs/architecture.md#scheduling-and-cpu-context).
+- i386 WinAPI thunks trap on OUT. [Win64](docs/wwt64-d3d1x.md) uses AMD64 argument
+  registers, XMM slots and the caller's stack. The active guest session owns worker control.
 - Graphics Pipeline: Real-time translation of Legacy Render States & FFP (Fixed-Function Pipeline) → WebGPU/WGSL.
 - Storage: OPFS-backed Virtual File System with Copy-on-Write (CoW) for ROM/User separation.
-- Virtual Memory: x86 paging via PageTableManager (page-table-manager.ts). Identity-mapped 4GB;
-  MEM_DECOMMIT clears the Present bit so stale touches #PF; pages are recommitted on VA handout.
-  (File-level CoW lives in the OPFS overlay, not in paging.)
-- WASM Hypercall Layer: Hot WinAPI paths (sync primitives, math, strings, timers) bypass JS dispatch
-  entirely via io_port_write32(0xB077, id).
-- Thread Scheduler: Cooperative + preemptive. The quantum is measured in RETIRED GUEST
-  INSTRUCTIONS (minQuantumMs x TARGET_INSN_PER_MS), not wall-clock, so a switch point is a
-  function of guest state rather than host speed. minQuantumMs is 16 — NT's client quantum,
-  not a tuning knob: preempting ~15x more often than the OS these titles were written
-  against turns benign guest races into reliable ones. Anything derived from it (the winmm
-  timer budget, insnQuantumFraction callers) must be DERIVED, not a parallel constant.
-  FS base switched per-thread; all context switches must notify ThunkDispatcher.
+- WWT Fast uses flat memory. HLE must validate guest pointers. In paged i386 modes
+  PageTableManager maintains an identity map, MEM_DECOMMIT clears Present and the next
+  VA handout recommits the pages. File-level CoW lives in the OPFS overlay.
+- Hot i386 WinAPI calls (sync primitives, math, strings, timers) can bypass JS dispatch
+  through the WASM hypercall layer.
+- Both architectures reuse the ready queue, priority tables and timer wheel. Threads can
+  yield, block or be preempted. Derive scheduling budgets from the active CPU mode.
+  - WWT Fast on i386 and AMD64 uses `WwtWallClock` and `PREEMPT_AT`. In
+    `src/worker/wwt/wall-clock.ts`, `WWT_WALL_QUANTUM_MS` sets the base thread quantum
+    (20 ms) and `WWT_SLICE_MS` bounds a worker slice (5 ms). Returning to the host can
+    leave time on the current thread's quantum. Poll counts do not measure guest work.
+  - WWT Protected and legacy v86 use retired guest instructions. The base quantum is
+    `minQuantumMs` (16) × `TARGET_INSN_PER_MS`. Keep instruction-based budgets such as
+    `insnQuantumFraction` derived from it.
+  - i386 switches restore FS and notify ThunkDispatcher. Each Win64 thread has a private
+    WWT register block with its own GS base, stack, TLS and callback chain.
 
 3. Engineering Directives
 
@@ -57,17 +65,17 @@ Legacy Graphics (DirectDraw, D3D3-9). You bridge x86 Windows internals with mode
   - Red zone (NOACCESS, kind RESERVED) sits between THUNK and ROM at MEM_GUARD_BASE; SURFACE is placed
     LAST in the layout so it can grow without colliding.
 - Permission Model:
-  - RX / RW / NOACCESS are the GUEST's view, enforced at the CPU page level (PageTableManager) and
-    validated for guest-supplied pointers at the JS accessor layer (Mem). They do NOT constrain the
-    HLE layer: JS is the loader/linker and legitimately publishes executable bytes into THUNK_CODE,
-    CALLBACK_STUB, ROM (PE images) and occasionally HEAP.
+  - RX / RW / NOACCESS are the GUEST's view. Paged i386 modes enforce them at the CPU page
+    level (PageTableManager). In all i386 modes the JS accessor layer (Mem) validates
+    guest-supplied pointers. The HLE loader and linker may publish executable bytes into
+    THUNK_CODE, CALLBACK_STUB, ROM (PE images) and occasionally HEAP.
   - THUNK_CODE is MUTABLE by design — the ThunkGenerator bump arena grows for the life of the
     process and ThunkDispatcher rewrites live stubs in place. Only the static sub-regions
     (callback-stub pool, spin loop) are write-once, and those alone are checksum-guarded; a write
     into the generator arena is normal operation, not corruption.
-  - GUEST-CODE COHERENCE — the binding rule. v86 caches compiled blocks per 4 KiB PHYSICAL page and
-    drops them only when it observes a GUEST store (TLB_HAS_CODE → jit_dirty_page). A JS write
-    through mem8 is invisible to it. Every JS write of bytes the guest may execute MUST go through
+  - GUEST-CODE COHERENCE — JS writes through mem8 bypass the CPU's guest store checks.
+    WWT maps the i386 `jit_dirty_cache` hook to `invalidateCode`. Legacy v86 drops compiled
+    blocks by 4 KiB physical page. Every JS write of bytes the i386 guest may execute MUST go through
     writeGuestCode() / invalidateGuestCode() (core/memory/guest-code.ts), and the invalidation must
     be in the SAME JS TURN as the write — an await in between lets other guest threads re-JIT the
     page. LoadLibrary* handlers are async, so PE loading is a run-time activity concurrent with
@@ -182,14 +190,13 @@ Legacy Graphics (DirectDraw, D3D3-9). You bridge x86 Windows internals with mode
   any disabled-path regression or same-work violation invalidates the A/B. Keeping correct code and
   attributing a causal speedup are separate decisions; a delta inside noise is directional only.
 
-3.5 Thunk System Invariants
+3.5 i386 Thunk System Invariants
 
 - Async thunks MUST: (a) set is_jumping=true AND (b) overwrite [ESP] with spinLoopAddress AND
   (c) call scheduler.markThreadAsyncParked(tid, cpu) + preemptionManager.requestImmediateExit().
   (a)+(b) handle the JIT OUT+RET N atomicity bug (v86 may compile both as one block).
-  (c) transitions the thread to WAITING so the scheduler skips it and v86 leaves its cycle
-  loop immediately — without it v86 honestly JIT-executes JMP $ for a full quantum,
-  burning worker CPU. On completion, wakeThreadForAsyncCompletion flips
+  (c) transitions the thread to WAITING so the scheduler skips it and the CPU can leave
+  its execution loop immediately. On completion, wakeThreadForAsyncCompletion flips
   WAITING→READY; on the same-thread branch of tryApplyPendingAsyncRestoreAtSafePoint,
   markThreadRunningAfterAsyncWake brings READY→RUNNING before applyAsyncRestoreCpuState.
   _restoreAsyncContext uses info.returnAddr (not [ESP]) since [ESP] was intentionally overwritten.
@@ -198,7 +205,7 @@ Legacy Graphics (DirectDraw, D3D3-9). You bridge x86 Windows internals with mode
 - Sync thunks with stackCleanup use manual RET N simulation in _handleSyncResult.
   Thunks that invoke callbacks (e.g. DispatchMessage) MUST set skipStackCheck=true —
   manual RET would overwrite the EIP already set to the WndProc target.
-- Virtual time compensation: after sync thunks, credit elapsed wall-clock to
+- In instruction-based virtual time, after sync thunks credit elapsed wall-clock to
   TimeService.advanceVirtualTime() (gated on a >0.5ms deficit, capped at 16ms per credit).
   Without this, games accelerate because no x86 instructions were generated during the
   thunk (dt starvation).
@@ -210,7 +217,7 @@ Legacy Graphics (DirectDraw, D3D3-9). You bridge x86 Windows internals with mode
   handed multi-second ones when WE stall. See plan/virtual-time.md.
 - lastExpectedEspAfterReturn is set only for sync thunks, never async.
 
-3.6 Thread Safety Rules
+3.6 i386 Thread Safety Rules
 
 - Every code path that switches threads MUST call dispatcher.onThreadSwitch(oldId, newId)
   to save/restore lastExpectedEspAfterReturn per-thread. Missing this causes stale ESP →
@@ -223,7 +230,7 @@ Legacy Graphics (DirectDraw, D3D3-9). You bridge x86 Windows internals with mode
   `switchToThread` no longer exists — do not re-introduce a second switch primitive that could drift.
   Characterized by tools/tests/scheduler-state-machine.test.ts (asserts FS base follows the resumed
   thread, alongside FPU/SSE restore + onThreadSwitch).
-- Shared-register-file rule: all guest threads run over the single v86 register file, so
+- Threads taking turns on the same guest processor share its i386 register file, so
   EVERY piece of shared/lazy CPU state MUST be saved on preempt and restored on resume:
   - x87 FPU — CpuContext.fpu, fpu-helper fpuSnapshot/fpuRestore
     (8×F80 + stack_ptr + stack_empty + control/status).
@@ -241,9 +248,9 @@ Legacy Graphics (DirectDraw, D3D3-9). You bridge x86 Windows internals with mode
   This class survives pipeline-level bisects — suspect context switching first.
 - Self-restore optimization: if performSwitch picks the same thread, skip restore entirely —
   CPU state is already correct, RET N executes naturally.
-- JS and the guest CPU share one worker thread, so a JS mem.set is atomic w.r.t. the guest —
-  code writes need no locking. The hazard is INTERLEAVING: every await inside an async thunk is a
-  yield point at which other guest threads execute over the address space being modified. Never
+- On one processor the guest and JS share a worker. WWT Fast can also run a guest thread on
+  [a second processor](docs/performance.md#a-second-guest-processor) concurrently. Every await
+  inside an async thunk can let peers execute over the address space being modified. Never
   split a guest-code write from its JIT invalidation across an await (see §3.1 coherence rule).
 
 3.7 WASM Hypercall Tiers

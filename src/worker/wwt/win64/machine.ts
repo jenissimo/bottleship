@@ -1,4 +1,5 @@
 import type { WwtCompiler } from "../translator";
+import { WwtWallClock, WWT_SLICE_MS } from "../wall-clock";
 import { x87Math } from "../x87-math";
 import { Win64Call, Win64Imports } from "./abi";
 import { EXECUTE, PAGE, Win64AccessViolation, Win64Memory, WRITE } from "./memory";
@@ -34,7 +35,6 @@ export interface Win64Options {
     memory64?: boolean;
     guestMiB?: number;
     nativeMiB?: number;
-    maxPolls?: number;
 }
 
 export type Win64Boundary =
@@ -76,9 +76,10 @@ export class Win64Machine {
     private readonly pages = new Map<number, number>();
     private readonly tick: number;
     private readonly run: (cpu: Word, entry: Word) => Word;
-    private readonly maxPolls: number;
+    wallClock?: WwtWallClock;
+    private deadline = 0;
     private nativeNext: number;
-    private pollsRemaining = 0;
+    private watchdog = 0;
     private stackBottom = 0n;
     private stackTop = 0n;
     private entry = 0n;
@@ -100,8 +101,6 @@ export class Win64Machine {
         const size = limit + (options.nativeMiB ?? 32) * MIB;
         if (!Number.isSafeInteger(size) || size % WASM_PAGE || size <= limit ||
             size > (this.memory64 ? 16384 : 4096) * MIB) throw new RangeError("Invalid WWT memory size");
-        this.maxPolls = options.maxPolls ?? 1_000_000;
-        if (!Number.isSafeInteger(this.maxPolls) || this.maxPolls <= 0) throw new RangeError("Invalid WWT poll budget");
         const memory = sharedMemory(size / WASM_PAGE, this.memory64);
         this.memory = new Win64Memory(memory, limit);
         this.imports = new Win64Imports(this.memory);
@@ -141,7 +140,7 @@ export class Win64Machine {
                 this.inHostCall = false;
                 this.faultPc = undefined;
                 // Win64Call has already popped the return PC. Save that exact PC across a parked import.
-                if (this.boundary) {
+                if (this.boundary || this.deadlineReached()) {
                     this.nextPc = pc;
                     return this.word(this.yieldPc);
                 }
@@ -152,6 +151,21 @@ export class Win64Machine {
         this.table.set(0, exports.miss_entry);
         this.table.set(1, exports.resume);
         this.run = exports.run as typeof this.run;
+    }
+
+    async initClock(): Promise<void> {
+        if (this.wallClock) throw new Error("WWT clock already initialized");
+        const clock = new WwtWallClock(this.memory.wasm, this.tick);
+        await clock.init();
+        this.wallClock = clock;
+    }
+
+    // An import or emulated instruction may complete after the deadline without
+    // passing a translated back edge. Its side effects and return PC are final.
+    private deadlineReached(): boolean {
+        if (!this.started || !this.wallClock || this.wallClock.now() < this.deadline) return false;
+        this.boundary = { kind: "preempt" };
+        return true;
     }
 
     private constant(value: number): WebAssembly.Global | number {
@@ -205,13 +219,14 @@ export class Win64Machine {
             math: x87Math, sin: Math.sin, cos: Math.cos,
             preempt: (_cpu: Word, pc: Word) => {
                 this.stats.polls++;
-                if (--this.pollsRemaining < 0) {
-                    if (!this.started) throw new Error(`WWT poll budget exceeded at 0x${unsigned(pc).toString(16)}`);
-                    this.nextPc = unsigned(pc);
-                    this.boundary = { kind: "preempt" };
-                    return 1;
+                // Synchronous fixture invocations have no worker to advance the clock.
+                if (!this.wallClock || !this.started) {
+                    if (--this.watchdog < 0) throw new Error(`WWT runaway call at 0x${unsigned(pc).toString(16)}`);
+                    return 0;
                 }
-                return 0;
+                this.nextPc = unsigned(pc);
+                this.boundary = { kind: "preempt" };
+                return 1;
             },
             fault: (_cpu: Word, code: number, pc: Word, info: Word) => {
                 this.faultPc = unsigned(pc);
@@ -426,7 +441,7 @@ export class Win64Machine {
     }
 
     /** No extra call frame on resume. WWT unwinds its Wasm frames while the Windows stack remains live. */
-    runSlice(thread?: Win64Context): Win64Boundary {
+    runSlice(thread?: Win64Context, durationMs = WWT_SLICE_MS): Win64Boundary {
         if (!this.entry || this.running || this.terminated) throw new Error("Win64 process is not ready");
         if (thread) this.selectThread(thread);
         if (!this.started) {
@@ -438,6 +453,16 @@ export class Win64Machine {
         }
         this.boundary = undefined;
         try {
+            const clock = this.wallClock;
+            if (clock) {
+                clock.setRunning(true);
+                clock.publish(performance.now());
+                const deadline = clock.arm(durationMs);
+                // Epoch rotation needs the ticker's acknowledgement before re-entry.
+                if (deadline === undefined) return { kind: "preempt" };
+                this.deadline = deadline;
+                this.call.setPreemptAt(deadline);
+            }
             const exit = this.execute(this.nextPc);
             if (exit === this.yieldPc && this.boundary) {
                 const result: Win64Boundary = this.takeBoundary();
@@ -474,7 +499,7 @@ export class Win64Machine {
     private execute(pc: bigint): bigint {
         const depth = new DataView(this.memory.wasm.buffer, this.call.cpu + this.compiler.abi.cpu.CALL_DEPTH, 4);
         const saved = depth.getUint32(0, true);
-        this.pollsRemaining = this.maxPolls;
+        this.watchdog = 1_000_000;
         this.running = true;
         try {
             for (;;) {
@@ -493,6 +518,10 @@ export class Win64Machine {
                     pc = op(this.call);
                     ++this.stats.sse3;
                     this.faultPc = undefined;
+                    if (this.deadlineReached()) {
+                        this.nextPc = pc;
+                        return this.yieldPc;
+                    }
                 }
             }
         } finally {

@@ -1,4 +1,5 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
+import { WWT_SLICE_MS } from "../../src/worker/wwt/wall-clock";
 import { WwtCompiler } from "../../src/worker/wwt/translator";
 import { hasMemory64, Win64Machine } from "../../src/worker/wwt/win64/machine";
 import { WRITE } from "../../src/worker/wwt/win64/memory";
@@ -105,21 +106,53 @@ for (const memory64 of hasMemory64() ? [false, true] : [false]) {
             expect(m.stats.hostCalls).toBe(3);
         });
 
-        test("loop preemption resumes with live CPU state and retires each increment exactly once", () => {
-            const m = new Win64Machine(compiler, { guestMiB: 8, nativeMiB: 8, memory64, maxPolls: 8 });
-            m.imports.define("d3d11.dll", 0xf00d, () => 1);
+        test("the Fast ticker interrupts a pure CPU loop and resumes each increment exactly once", async () => {
+            const m = machine();
             m.imports.define("d3d11.dll", "D3D11CreateDevice", () => 0);
-            m.load(program([0xb9, 0, 0x10, 0, 0, 0x31, 0xc0, 0xff, 0xc0, 0xff, 0xc9, 0x75, 0xfa, 0xc3]));
-            let preemptions = 0, next = m.runSlice();
-            while (next.kind === "preempt" && ++preemptions <= 4096) {
-                expect(m.call.reg(0) + m.call.reg(1)).toBe(4096n);
-                next = m.runSlice();
+            m.load(program([0xb9, 0, 0, 0, 1, 0x31, 0xc0, 0xff, 0xc0, 0xff, 0xc9, 0x75, 0xfa, 0xc3]));
+            await m.initClock();
+            try {
+                let preemptions = 0, next = m.runSlice(undefined, 1);
+                while (next.kind === "preempt" && ++preemptions <= 4096) {
+                    expect(m.call.reg(0) + m.call.reg(1)).toBe(0x1000000n);
+                    next = m.runSlice();
+                }
+                expect(preemptions).toBeGreaterThan(0);
+                expect(m.stats.polls).toBe(preemptions);
+                expect(next).toEqual({ kind: "exit", exitCode: 0x1000000 });
+            } finally {
+                m.wallClock!.dispose();
             }
-            expect(preemptions).toBeGreaterThan(0);
-            expect(next).toEqual({ kind: "exit", exitCode: 4096 });
         });
 
-        test("a second native WWT register block has private GS, caller stack and return state", () => {
+        test("epoch rotation defers entry and a long import resumes after the call", async () => {
+            const m = machine();
+            m.imports.define("d3d11.dll", "D3D11CreateDevice", () => {
+                const clock = m.wallClock!;
+                clock.publish(performance.now() + WWT_SLICE_MS * 10);
+                return 41;
+            });
+            m.load(program([0x48, 0x83, 0xec, 0x28, 0xff, 0x15, 0x46, 0x20, 0, 0,
+                0x48, 0x83, 0xc4, 0x28, 0xff, 0xc0, 0xc3]));
+            await m.initClock();
+            const clock = m.wallClock!;
+            try {
+                clock.reset();
+                expect(m.runSlice()).toEqual({ kind: "preempt" });
+                expect(m.stats.hostCalls).toBe(0);
+                for (let i = 0; i < 500 && clock.arm(1) === undefined; ++i) await Bun.sleep(1);
+                const arm = spyOn(clock, "arm");
+                expect(m.runSlice()).toEqual({ kind: "preempt" });
+                expect(arm).toHaveBeenCalledWith(WWT_SLICE_MS);
+                expect(m.resumeAddress).toBe(low + 0x101an);
+                expect(m.runSlice()).toEqual({ kind: "exit", exitCode: 42 });
+                expect(m.stats.hostCalls).toBe(1);
+            } finally {
+                clock.dispose();
+            }
+        });
+
+        test("each WWT register block has private GS, caller stack, return state and deadline", async () => {
             const m = machine();
             m.imports.define("d3d11.dll", "D3D11CreateDevice", () => {
                 m.suspend({ kind: "sleep", milliseconds: 2 });
@@ -130,13 +163,26 @@ for (const memory64 of hasMemory64() ? [false, true] : [false]) {
             bytes.set([0x65, 0x8b, 0x04, 0x25, 0x48, 0, 0, 0, 0x01, 0xc8, 0xc3], TEXT + 0x60);
             m.load(bytes);
             const parent = m.activeContext;
-            expect(m.runSlice()).toEqual({ kind: "sleep", milliseconds: 2 });
-            const child = m.createThread(24, low + 0x1060n, 18n, 0, false);
-            expect(child.call.teb).not.toBe(parent.call.teb);
-            expect(m.runSlice(child)).toEqual({ kind: "thread-exit", exitCode: 42 });
-            expect(m.runSlice(parent)).toEqual({ kind: "exit", exitCode: 5 });
-            m.releaseThread(child);
-            expect(m.memory.valid(child.stack, 1)).toBe(false);
+            await m.initClock();
+            const clock = m.wallClock!;
+            const deadline = (cpu: number) =>
+                new DataView(m.memory.wasm.buffer, cpu + compiler.abi.cpu.PREEMPT_AT, 4).getUint32(0, true);
+            try {
+                spyOn(clock, "arm").mockReturnValueOnce(0x80000001).mockReturnValueOnce(0x80000002)
+                    .mockReturnValueOnce(0x80000003);
+                expect(m.runSlice()).toEqual({ kind: "sleep", milliseconds: 2 });
+                const child = m.createThread(24, low + 0x1060n, 18n, 0, false);
+                expect(child.call.teb).not.toBe(parent.call.teb);
+                expect(m.runSlice(child)).toEqual({ kind: "thread-exit", exitCode: 42 });
+                expect(deadline(parent.call.cpu)).toBe(0x80000001);
+                expect(deadline(child.call.cpu)).toBe(0x80000002);
+                expect(m.runSlice(parent)).toEqual({ kind: "exit", exitCode: 5 });
+                expect(deadline(parent.call.cpu)).toBe(0x80000003);
+                m.releaseThread(child);
+                expect(m.memory.valid(child.stack, 1)).toBe(false);
+            } finally {
+                clock.dispose();
+            }
         });
 
         test("relocates a movabs and protects HLE reads and writes", () => {

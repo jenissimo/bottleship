@@ -33,6 +33,7 @@ export class Win64Call {
     reg(index: number): bigint { return this.state.getBigUint64(this.gpr + 8 * index, true); }
     setReg(index: number, value: bigint): void { this.state.setBigUint64(this.gpr + 8 * index, value, true); }
     setGs(teb: bigint): void { this.state.setBigUint64(this.gsBase, teb, true); }
+    setPreemptAt(deadline: number): void { this.state.setUint32(this.abi.cpu.PREEMPT_AT, deadline, true); }
     get teb(): bigint { return this.state.getBigUint64(this.gsBase, true); }
     get rsp(): bigint { return this.reg(4); }
     get mxcsr() { return this.state.getUint32(this.abi.cpu.MXCSR, true); }
