@@ -6,7 +6,8 @@ export const SKIP_DIRS = new Set(["__redist", "webcache", "__support"]);
 
 const SKIP_FILE_PATTERNS = [
     /^gog\.ico$/i,
-    /^goggame-.*\.(info|json|script)$/i,
+    /^goggame-.*\.(info|json|script|hashdb|ico)$/i,
+    /^webcache\.zip$/i,
     /^gameinfo$/i,
     /^unins000\.(exe|dat)$/i,
     /^gogbundleuninstall\.(exe|dat)$/i,

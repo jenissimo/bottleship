@@ -88,9 +88,9 @@ function expectedSize(file: FileEntry, dataEntries: ReadonlyArray<{
 }
 
 /**
- * GOG store bookkeeping. `isGogJunk` (the packer's policy) keeps some of these — e.g. it
- * drops `goggame-*.info/json/script` but not `goggame-*.ico` — so absence is never a defect
- * and their presence is not worth a line of output either way.
+ * GOG store bookkeeping. `isGogJunk` (the packer's policy) keeps some of these - e.g. a game's
+ * `language.ini` - so absence is never a defect and their presence is not worth a line of output
+ * either way.
  */
 const GOG_ARTIFACT = /^(goggame-\d+\.\w+|gog\.ico|webcache\.zip|gameinfo|unins\S*|goggame\.dll|language\.ini)$/i;
 
