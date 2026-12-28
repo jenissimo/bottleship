@@ -231,7 +231,17 @@ import {
 
 /** Shared, never-mutated answer for the common "no shadow samplers bound" case: the
  *  bound-bank memo hands this out instead of allocating an empty Map for every draw. */
-const EMPTY_COMPARISON_SAMPLERS: Map<number, { clampDref?: boolean }> = new Map();
+/** The depth textures of `mask`, for the linker. `clampDref`: those of them that compare against a clamped reference. */
+function comparisonSamplersOf(mask: number, clampDref: number): Map<number, { clampDref?: boolean }> {
+    const samplers = new Map<number, { clampDref?: boolean }>();
+    for (let stage = 0; mask >> stage !== 0; stage++) {
+        if ((mask >> stage) & 1) samplers.set(stage, (clampDref >> stage) & 1 ? { clampDref: true } : {});
+    }
+    return samplers;
+}
+
+/** What of the texture bank a draw samples, as bitmasks of stages. */
+interface SampledBank { cube: number; volume: number; vertexVolume: number; comparison: number; clampDref: number }
 const ALL_PIXEL_STAGES = (1 << PROG_BIND.MAX_TEX) - 1;
 // @transient(sampled views are derived from the live GPU textures that weakly key the cache)
 const depthSampleViews = new WeakMap<GPUTexture, GPUTextureView>();
@@ -2056,7 +2066,7 @@ export class D3D9Device {
     private lastCaptureIndex = -1;
     private _lrVs = 0; private _lrPs = 0; private _lrDecl = 0; private _lrFvf = 0; private _lrStride: number | null = null;
     private _lrStateBits = 0; private _lrTopo = ""; private _lrForceCull = false;
-    private _lrBlend = ""; private _lrAlpha = ""; private _lrDepth = ""; private _lrCube = 0; private _lrComparison = 0; private _lrComparisonKey = ""; private _lrVolume = 0; private _lrVertexVolume = 0; private _lrProj = 0; private _lrHybridStages = 0; private _lrSamplerKey = ""; private _lrPipelineId = -1;
+    private _lrBlend = ""; private _lrAlpha = ""; private _lrDepth = ""; private _lrCube = 0; private _lrComparison = 0; private _lrClampDref = 0; private _lrVolume = 0; private _lrVertexVolume = 0; private _lrProj = 0; private _lrHybridStages = 0; private _lrSamplerKey = ""; private _lrPipelineId = -1;
     /** Identity of the vertex input: which slots the layout has and each one's stride. */
     private _lrStreamHash = 0;
     private _lrTarget = "";
@@ -10699,12 +10709,7 @@ export class D3D9Device {
         const ptKey = preTransformed
             ? `:pt${preTransformed.viewportWidth}x${preTransformed.viewportHeight}c${preTransformed.pixelCenterOffset}`
             : "";
-        const comparisonSamplers = ps ? this.boundComparisonSamplers() : EMPTY_COMPARISON_SAMPLERS;
-        const comparisonMask = ps ? this.boundComparisonMask() : 0;
-        const comparisonKey = ps ? this.boundComparisonKey() : "";
-        const cubeMask = (computeCubeMask(ps) | this.boundCubeMask()) & ~comparisonMask;
-        const volumeMask = ps ? ((computeVolumeMask(ps) | this.boundVolumeMask()) & ~comparisonMask) : 0;
-        const vertexVolumeMask = computeVertexVolumeMask(vs) | this.boundVertexVolumeMask();
+        const sampled = this.sampledBank(vs, ps);
         this.refreshStateKeys();
         const projKey = this.stateKeyProjected;
         const blendKey = this.stateKeyBlend;
@@ -10718,7 +10723,7 @@ export class D3D9Device {
             state: `:full${stateKey}:bits${stateBits}:top${topology}:fc${effectiveForceCull ? 1 : 0}`,
             point: `:pe${pointExpansion ? 1 : 0}:psp${pointSpriteEnable ? 1 : 0}:cp${programmableClipPlanes ? 1 : 0}`,
             blend: `:bl${blendKey}:at${alphaKey}:dep${depthKey}`,
-            masks: `:cm${cubeMask}:dm${comparisonMask}:dc${comparisonKey}:vm${volumeMask}:vvm${vertexVolumeMask}`,
+            masks: `:cm${sampled.cube}:dm${sampled.comparison}:dc${sampled.clampDref}:vm${sampled.volume}:vvm${sampled.vertexVolume}`,
             projection: `:pj${projKey}:hs${hybridStages}`,
             sampler: `:sam${samplerKey}`,
             target: `:rt${targetKey}${ptKey}`,
@@ -11402,7 +11407,7 @@ export class D3D9Device {
         const samplerSlots = this.pixelSamplerSlots(ps);
         const vertexSamplerSlots = this.vertexSamplerSlots(vs);
         this.refreshSamplerSlots(samplerSlots | vertexSamplerSlots);
-        this.refreshBoundBank();
+        const sampled = this.sampledBank(vs, ps, samplerSlots | vertexSamplerSlots);
         const words = this.pipelineVariants.words;
         words[0] = this.activeVertexShader;
         words[1] = this.activePixelShader;
@@ -11411,11 +11416,11 @@ export class D3D9Device {
         words[4] = this.stateTracker.getFVF();
         words[5] = DRAW_TOPOLOGIES.indexOf(topology) * 2 + (forceCullNone ? 1 : 0);
         words[6] = slotMask;
-        words[7] = this.boundBankCubeMask;
-        words[8] = this.boundBankVolumeMask;
-        words[9] = this.boundBankVertexVolumeMask;
-        words[10] = this.boundBankComparisonMask;
-        words[11] = this.boundBankClampDrefMask;
+        words[7] = sampled.cube;
+        words[8] = sampled.volume;
+        words[9] = sampled.vertexVolume;
+        words[10] = sampled.comparison;
+        words[11] = sampled.clampDref;
         let n = 12;
         for (let slots = slotMask; slots !== 0; slots &= slots - 1) {
             const slot = 31 - Math.clz32(slots & -slots);
@@ -11539,7 +11544,8 @@ export class D3D9Device {
         if (!vs) return -1;
         const ps = this.getActivePsShader();
         const hybridStages = ps ? 0 : this.activeStageCount();
-        if (!ps && this.boundVolumeMask() !== 0) {
+        const { cube: cubeMask, volume: volumeMask, vertexVolume: vertexVolumeMask, comparison: comparisonMask, clampDref } = this.sampledBank(vs, ps);
+        if (!ps && volumeMask !== 0) {
             Logger.error(LogCategory.D3D9, "[D3D9] pixel volume texture requires a programmable pixel shader; refusing hybrid FFP draw");
             return -1;
         }
@@ -11587,16 +11593,7 @@ export class D3D9Device {
             : "";
 
         const alphaTest = this.getAlphaTest();
-        // Effective cube mask (dcl_cube ∪ bound cube textures) — part of the pipeline identity since
-        // the same shader sampled with a 2D vs a cube texture compiles to different texN dimensions.
-        const comparisonSamplers = ps ? this.boundComparisonSamplers() : EMPTY_COMPARISON_SAMPLERS;
-        const comparisonMask = ps ? this.boundComparisonMask() : 0;
-        const comparisonKey = ps ? this.boundComparisonKey() : "";
-        // A live depth resource fixes the stage to texture_depth_2d even if stale or
-        // mismatched bytecode declared a cube sampler there.
-        const cubeMask = (computeCubeMask(ps) | this.boundCubeMask()) & ~comparisonMask;
-        const volumeMask = ps ? ((computeVolumeMask(ps) | this.boundVolumeMask()) & ~comparisonMask) : 0;
-        const vertexVolumeMask = computeVertexVolumeMask(vs) | this.boundVertexVolumeMask();
+
         // Per-stage D3DTTFF_PROJECTED key — part of the pipeline identity: the same ps_1_x shader
         // compiles to a projective-divide sample vs a plain sample depending on the stage flag.
         // The pipeline descriptor also carries D3DRS_MULTISAMPLEMASK/ANTIALIAS, folded into the
@@ -11627,7 +11624,7 @@ export class D3D9Device {
             && this._lrForceCull === forceCullNone && this._lrBlend === blendKey
             && this._lrAlpha === alphaKey && this._lrDepth === depthKey
             && this._lrCube === cubeMask && this._lrComparison === comparisonMask
-            && this._lrComparisonKey === comparisonKey
+            && this._lrClampDref === clampDref
             && this._lrVolume === volumeMask && this._lrVertexVolume === vertexVolumeMask
             && this._lrProj === projKey && this._lrHybridStages === hybridStages
             && this._lrSamplerKey === samplerKey
@@ -11659,7 +11656,7 @@ export class D3D9Device {
             // The last-resolve fields carry none of the three, so a plain draw after such a one
             // would take its pipeline.
             if (preTransformed || pointExpansion || programmableClipPlanes) return;
-            this._storeLastResolve(stride, stateBits, topology, forceCullNone, blendKey, alphaKey, depthKey, cubeMask, comparisonMask, comparisonKey, volumeMask, vertexVolumeMask, projKey, hybridStages, samplerKey, streamHash, targetKey, id, arenaIdentity, arenaIdentityWords);
+            this._storeLastResolve(stride, stateBits, topology, forceCullNone, blendKey, alphaKey, depthKey, cubeMask, comparisonMask, clampDref, volumeMask, vertexVolumeMask, projKey, hybridStages, samplerKey, streamHash, targetKey, id, arenaIdentity, arenaIdentityWords);
             armMemo();
         };
         if (isWasmPathEnabled() && arenaCacheKey !== null) {
@@ -11673,7 +11670,7 @@ export class D3D9Device {
             }
         }
 
-        const cacheKey = `${this.activeVertexShader}:${this.activePixelShader}:${this.activeVertexDecl}:fvf${this.stateTracker.getFVF() >>> 0}:${stateBits}:${topology}:${forceCullNone ? 1 : 0}:pe${pointExpansion ? 1 : 0}:ps${pointSpriteEnable ? 1 : 0}:cp${programmableClipPlanes ? 1 : 0}:${blendKey}:${alphaKey}:${depthKey}:cm${cubeMask}:dm${comparisonMask}:dc${comparisonKey}:vm${volumeMask}:vvm${vertexVolumeMask}:pj${projKey}:hs${hybridStages}:sm${samplerKey}:rt${targetKey}${ptKey}${this.streamKey(slotMask, stride ?? 0)}`;
+        const cacheKey = `${this.activeVertexShader}:${this.activePixelShader}:${this.activeVertexDecl}:fvf${this.stateTracker.getFVF() >>> 0}:${stateBits}:${topology}:${forceCullNone ? 1 : 0}:pe${pointExpansion ? 1 : 0}:ps${pointSpriteEnable ? 1 : 0}:cp${programmableClipPlanes ? 1 : 0}:${blendKey}:${alphaKey}:${depthKey}:cm${cubeMask}:dm${comparisonMask}:dc${clampDref}:vm${volumeMask}:vvm${vertexVolumeMask}:pj${projKey}:hs${hybridStages}:sm${samplerKey}:rt${targetKey}${ptKey}${this.streamKey(slotMask, stride ?? 0)}`;
         const cached = this.progPipelineCache.get(cacheKey);
         if (cached !== undefined) {
             d3d9PerfBackendInc("progPipelineCacheHits");
@@ -11686,7 +11683,7 @@ export class D3D9Device {
         d3d9PerfBackendInc("progPipelineCacheMisses");
         if (this.frameSnapshot.frameCounters) this.frameSnapshot.frameCounters.cacheMisses++;
 
-        const pipelineId = this.buildProgrammablePipeline(vs, ps, declElements, stride, stateBits, topology, forceCullNone, alphaTest, cubeMask, volumeMask, vertexVolumeMask, comparisonSamplers, samplerStates, projKey, hybridStages, streamStrides, preTransformed, pointExpansion, pointSpriteEnable, programmableClipPlanes, arenaIdentity);
+        const pipelineId = this.buildProgrammablePipeline(vs, ps, declElements, stride, stateBits, topology, forceCullNone, alphaTest, cubeMask, volumeMask, vertexVolumeMask, comparisonSamplersOf(comparisonMask, clampDref), samplerStates, projKey, hybridStages, streamStrides, preTransformed, pointExpansion, pointSpriteEnable, programmableClipPlanes, arenaIdentity);
         this.progPipelineCache.set(cacheKey, pipelineId);
         if (isWasmPathEnabled() && arenaCacheKey !== null) this.cacheArenaPipeline(arenaCacheKey, pipelineId);
         remember(pipelineId);
@@ -11839,36 +11836,55 @@ export class D3D9Device {
     /** Remember the just-resolved pipeline identity for the next-draw numeric fast path. VS/PS/decl
      *  come from the current device state (unchanged across the resolve). */
     private _storeLastResolve(stride: number | null, stateBits: number, topo: string, forceCull: boolean,
-        blend: string, alpha: string, depth: string, cube: number, comparison: number, comparisonKey: string,
+        blend: string, alpha: string, depth: string, cube: number, comparison: number, clampDref: number,
         volume: number, vertexVolume: number, proj: number, hybridStages: number,
         samplerKey: string, streamHash: number, targetKey: string, id: number,
         arenaIdentity?: string, arenaIdentityWords?: Uint32Array): void {
         this._lrVs = this.activeVertexShader; this._lrPs = this.activePixelShader; this._lrDecl = this.activeVertexDecl; this._lrFvf = this.stateTracker.getFVF() >>> 0;
         this._lrStride = stride; this._lrStateBits = stateBits; this._lrTopo = topo; this._lrForceCull = forceCull;
-        this._lrBlend = blend; this._lrAlpha = alpha; this._lrDepth = depth; this._lrCube = cube; this._lrComparison = comparison; this._lrComparisonKey = comparisonKey; this._lrVolume = volume; this._lrVertexVolume = vertexVolume; this._lrProj = proj; this._lrHybridStages = hybridStages; this._lrSamplerKey = samplerKey; this._lrStreamHash = streamHash; this._lrTarget = targetKey; this._lrPipelineId = id; this._lrArenaIdentity = arenaIdentity; this._lrArenaIdentityWords = arenaIdentityWords ? new Uint32Array(arenaIdentityWords) : undefined; this._lrValid = true;
+        this._lrBlend = blend; this._lrAlpha = alpha; this._lrDepth = depth; this._lrCube = cube; this._lrComparison = comparison; this._lrClampDref = clampDref; this._lrVolume = volume; this._lrVertexVolume = vertexVolume; this._lrProj = proj; this._lrHybridStages = hybridStages; this._lrSamplerKey = samplerKey; this._lrStreamHash = streamHash; this._lrTarget = targetKey; this._lrPipelineId = id; this._lrArenaIdentity = arenaIdentity; this._lrArenaIdentityWords = arenaIdentityWords ? new Uint32Array(arenaIdentityWords) : undefined; this._lrValid = true;
     }
 
-    /** Bitmask of stages that currently have a CUBE texture bound. D3D9 ps_1_x / FFP have no
-     *  sampler dcls, so cube reflections (NFSU) are only detectable from the bound texture's type;
-     *  this is unioned with the PS's declared dcl_cube mask to form the effective cube mask used
-     *  for the pipeline layout + shader codegen + bind group (all three must agree). */
+    /** Of the draw that asked last: the object is reused. */
+    private readonly sampled: SampledBank = { cube: 0, volume: 0, vertexVolume: 0, comparison: 0, clampDref: 0 };
+
     /**
-     * The four "what is bound right now" answers below are all functions of the texture bank
-     * alone — a format IS resource identity, so they change exactly when a different texture
-     * is bound (or a volume is registered/released). Every programmable draw asks for all of
-     * them twice (pipeline resolve + draw-state capture), and each was a fresh 16-stage walk,
-     * with the comparison map a fresh allocation on top. Resolve them once per bank
-     * generation instead — the same generation the arena representability memo already
-     * trusts for the same reason.
+     * The kinds of texture that this draw samples: the pipeline's layout, its shaders and the bind group
+     * all go by them. ps_1_x and the fixed function declare no samplers, so the bound texture tells its
+     * kind, and a depth texture wins over what a shader declares. What a title left bound in a stage that
+     * the shaders do not sample is left out, or every mixture of those would get a pipeline of its own.
+     * `slots`: the sampled pixel stages, and the vertex stages above them.
+     */
+    private sampledBank(vs: CompiledVs | null, ps: CompiledPs | null, slots = this.sampledSlots(vs, ps)): SampledBank {
+        this.refreshBoundBank();
+        const out = this.sampled;
+        out.comparison = ps ? this.boundBankComparisonMask & slots : 0;
+        out.clampDref = this.boundBankClampDrefMask & out.comparison;
+        out.cube = (computeCubeMask(ps) | this.boundBankCubeMask) & slots & ~out.comparison;
+        out.volume = (computeVolumeMask(ps) | this.boundBankVolumeMask) & slots & ~out.comparison;
+        out.vertexVolume = (computeVertexVolumeMask(vs) | this.boundBankVertexVolumeMask) & (slots >>> D3D9_PIXEL_TEXTURE_STAGE_COUNT);
+        return out;
+    }
+
+    private sampledSlots(vs: CompiledVs | null, ps: CompiledPs | null): number {
+        return (ps ? this.pixelSamplerSlots(ps) : (1 << Math.max(1, this.activeStageCount())) - 1) | (vs ? this.vertexSamplerSlots(vs) : 0);
+    }
+
+    /**
+     * What is bound right now is a function of the texture bank alone — a format IS resource
+     * identity, so the masks change exactly when a different texture is bound (or a volume is
+     * registered/released). Every programmable draw asks for all of them twice (pipeline resolve
+     * + draw-state capture), so they are resolved once per bank generation — the same generation
+     * the arena representability memo already trusts for the same reason.
      */
     private boundBankGeneration = -1;
     private boundBankCubeMask = 0;
     private boundBankVolumeMask = 0;
     private boundBankVertexVolumeMask = 0;
-    private boundBankComparison: Map<number, { clampDref?: boolean }> = EMPTY_COMPARISON_SAMPLERS;
+    /** Depth textures: standard D3D9 depth formats are shadow resources, unless they are vendor
+     *  FOURCC variants. Sampling has a format-specific Dref clamp lowering, hence the second mask. */
     private boundBankComparisonMask = 0;
     private boundBankClampDrefMask = 0;
-    private boundBankComparisonKey = "";
 
     private refreshBoundBank(): void {
         if (this.boundBankGeneration === this.arenaSamplerBankGeneration
@@ -11877,7 +11893,8 @@ export class D3D9Device {
         let cube = 0;
         let volume = 0;
         let vertexVolume = 0;
-        let comparison: Map<number, { clampDref?: boolean }> | null = null;
+        let comparison = 0;
+        let clampDref = 0;
         for (let stage = 0; stage < PROG_BIND.MAX_TEX; stage++) {
             const ti = this.stateTracker.getTexture(stage);
             if (ti === null) continue;
@@ -11885,8 +11902,8 @@ export class D3D9Device {
             if (this.textures.isCubeMap(ti)) { cube |= (1 << stage); continue; }
             const format = this.textures.getFormat(ti);
             if (isDxDepthStencilFormat(format, 9)) {
-                if (comparison === null) comparison = new Map<number, { clampDref?: boolean }>();
-                comparison.set(stage, (format === 71 || format === 84) ? { clampDref: true } : {});
+                comparison |= (1 << stage);
+                if (format === 71 || format === 84) clampDref |= (1 << stage);
             }
         }
         for (let n = 0; n < D3D9_VERTEX_TEXTURE_SAMPLER_COUNT; n++) {
@@ -11897,25 +11914,8 @@ export class D3D9Device {
         this.boundBankCubeMask = cube;
         this.boundBankVolumeMask = volume;
         this.boundBankVertexVolumeMask = vertexVolume;
-        this.boundBankComparison = comparison ?? EMPTY_COMPARISON_SAMPLERS;
-        // Depth sampling has a format-specific Dref clamp lowering, so the canonical identity
-        // needs the per-stage flag, not just the mask. Built here for the same reason as the
-        // masks: it is a function of the bank, and both the pipeline resolve and the draw-state
-        // capture ask for it on every draw.
-        let comparisonMask = 0;
-        let clampDrefMask = 0;
-        for (const [stage, spec] of this.boundBankComparison) {
-            comparisonMask |= 1 << stage;
-            if (spec.clampDref) clampDrefMask |= 1 << stage;
-        }
-        this.boundBankComparisonMask = comparisonMask;
-        this.boundBankClampDrefMask = clampDrefMask;
-        this.boundBankComparisonKey = comparisonMask === 0
-            ? ""
-            : Array.from(this.boundBankComparison.entries())
-                .sort(([a], [b]) => a - b)
-                .map(([stage, spec]) => `${stage}:${spec.clampDref ? 1 : 0}`)
-                .join(",");
+        this.boundBankComparisonMask = comparison;
+        this.boundBankClampDrefMask = clampDref;
     }
 
     private boundCubeMask(): number {
@@ -11927,30 +11927,6 @@ export class D3D9Device {
     private boundVolumeMask(): number {
         this.refreshBoundBank();
         return this.boundBankVolumeMask;
-    }
-
-    /** Bitmask of VS vertex-texture stages currently backed by a CPU volume resource. */
-    private boundVertexVolumeMask(): number {
-        this.refreshBoundBank();
-        return this.boundBankVertexVolumeMask;
-    }
-
-    /** Standard D3D9 depth formats are shadow resources unless they are unsupported
-     * vendor FOURCC variants. The format is resource identity, so this mask changes
-     * exactly when a different texture is bound. */
-    private boundComparisonSamplers(): Map<number, { clampDref?: boolean }> {
-        this.refreshBoundBank();
-        return this.boundBankComparison;
-    }
-
-    private boundComparisonMask(): number {
-        this.refreshBoundBank();
-        return this.boundBankComparisonMask;
-    }
-
-    private boundComparisonKey(): string {
-        this.refreshBoundBank();
-        return this.boundBankComparisonKey;
     }
 
     /** The Rust arena ABI remains at its stable eight-texture layout. Route any draw whose
@@ -12471,15 +12447,9 @@ export class D3D9Device {
             state.psVersion = this.copyConstantPrefixWithKey(state.psBits, state.psBits, psLen);
         }
 
-        // Cube-sampler mask for this PS — must match the pipeline's layout (resolveProgrammablePipeline
-        // built it with link.cubeMask, derived identically) so the bind group stays compatible.
-        // Effective cube mask = shader dcl_cube ∪ stages with a cube texture bound. MUST equal the
-        // mask resolveProgrammablePipeline used to build the pipeline layout (same derivation) so
-        // the per-draw bind group stays compatible.
-        const comparisonMask = ps ? this.boundComparisonMask() : 0;
-        const cubeMask = (computeCubeMask(ps) | this.boundCubeMask()) & ~comparisonMask;
-        const volumeMask = ps ? ((computeVolumeMask(ps) | this.boundVolumeMask()) & ~comparisonMask) : 0;
-        const vertexVolumeMask = vs ? (computeVertexVolumeMask(vs) | this.boundVertexVolumeMask()) : 0;
+        // The masks that resolveProgrammablePipeline built the pipeline's layout with, so that the
+        // bind group of this draw fits it.
+        const { cube: cubeMask, volume: volumeMask, vertexVolume: vertexVolumeMask, comparison: comparisonMask } = this.sampledBank(vs, ps);
         state.cubeMask = cubeMask;
         state.volumeMask = volumeMask;
         state.vertexVolumeMask = vertexVolumeMask;

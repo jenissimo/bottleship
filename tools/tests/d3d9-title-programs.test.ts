@@ -160,7 +160,8 @@ test("a list that arrives late brings what was not drawn yet", async () => {
 test("draws that differ in what their shaders ignore are one entry, in every session", async () => {
     const store = memoryStore(), entries = () => parseLibrary(store.log!).pipelines.size;
     // PS_CONSTANT samples nothing.
-    const draws = ["nearest", "linear"].map((min) => (at: Any) => at.draw(PS_CONSTANT, { samplers: new Map([[0, { ...SAMPLER, min }]]) }));
+    const draws = [...["nearest", "linear"].map((min) => ({ samplers: new Map([[0, { ...SAMPLER, min }]]) })),
+        { cube: 5 }, { volume: 2 }, { comparison: new Map([[3, {}]]) }].map((options) => (at: Any) => at.draw(PS_CONSTANT, options));
     for (const order of [draws, draws.toReversed(), draws]) {
         const next = await session("bgra8unorm", null, store);
         for (const draw of order) draw(next);
