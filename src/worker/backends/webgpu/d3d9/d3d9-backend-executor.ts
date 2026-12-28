@@ -25,7 +25,7 @@ import {
 import { PROG_BIND } from "./shader";
 import { BANK_PAGE_COUNT, BANK_PAGE_WORDS } from "./shader/passes/pack-constants";
 import { PS_PROGRAMMABLE_BIND_BYTES, VS_PROGRAMMABLE_BIND_BYTES, VS_HIDDEN_VEC4_COUNT } from "./shader/link/uniforms";
-import { padRegion, vertexRangeEndBytes, zeroStreamBuffer } from "../shared/vertex-streams";
+import { instanceStepSlots, padRegion, vertexRangeEndBytes, zeroStreamBuffer } from "../shared/vertex-streams";
 import { noteBufferUpload } from "../buffer-upload";
 import { d3d9WasmArena, ArenaCommandType, D3D9_ARENA_BUMP_CAP, D3D9_ARENA_CMD_CAP } from "./d3d9-wasm-arena";
 import { FFP_UNIFORM_BYTES, FFP_MAX_STAGES } from "./ffp-lighting";
@@ -68,6 +68,8 @@ export interface PipelineInfo {
      *  WebGPU's non-indexed draw rule, which sizes the LAST vertex by its final attribute and
      *  not by a whole stride. Empty (or 0 for a slot) falls back to the stride. */
     attrEnds: number[];
+    /** The slots that step per instance, a bit each. */
+    instanceSlots: number;
     /** Optional exact-instancing variant. It differs only in binding 0 (VS constants in
      * instance-indexed read-only storage); the recorder continues to name the normal id. */
     megaBatch?: { pipeline: GPURenderPipeline; vsSlotBytes: number };
@@ -1280,7 +1282,10 @@ export class D3D9BackendExecutor {
         this.pipelines.push(pipeline);
         if (later) this.pipelineBuilds.note(id, build);
         if (counting) this.countingRecipes.set(id, counting);
-        this.pipelineInfo.push({ hasTexture, programmable, ffpStageCount, ffpCubeMask, strides, attrEnds });
+        this.pipelineInfo.push({
+            hasTexture, programmable, ffpStageCount, ffpCubeMask, strides, attrEnds,
+            instanceSlots: instanceStepSlots(build.descriptor.vertex.buffers ?? []),
+        });
         if (programmable && arenaIdentity !== undefined) {
             this.arenaPipelinesByIdentity.set(arenaIdentity, id);
         }
@@ -1427,9 +1432,9 @@ export class D3D9BackendExecutor {
     }
 
     /**
-     * Walk the frame's commands, size every non-indexed draw by WebGPU's rule, and stage the
-     * copies that make a short slot behave like hardware robustness. Runs on the frame's
-     * encoder BEFORE its render pass opens — the only place a buffer copy is legal.
+     * Walk the frame's commands, size what WebGPU checks of every draw, and stage the copies
+     * that make a short slot behave like hardware robustness. Runs on the frame's encoder
+     * BEFORE its render pass opens — the only place a buffer copy is legal.
      */
     private planVertexRangePadding(frame: RenderFrame, device: GPUDevice, encoder: GPUCommandEncoder): void {
         this.padCount = 0;
@@ -1455,29 +1460,32 @@ export class D3D9BackendExecutor {
                 }
                 continue;
             }
-            // Indexed draws are deliberately absent: WebGPU cannot bound an index-driven
-            // vertex range and validates nothing, so there is no rejection to pre-empt.
-            if (type !== RenderCommandType.Draw) continue;
+            const indexed = type === RenderCommandType.DrawIndexed;
+            if (!indexed && type !== RenderCommandType.Draw) continue;
+            const info = pipelineId >= 0 ? this.pipelineInfo[pipelineId] : undefined;
+            const strides = info?.strides;
+            // WebGPU cannot bound an index-driven vertex range: of an indexed draw it checks
+            // the slots that step per instance and nothing else.
+            if (!strides || (indexed && !info!.instanceSlots)) continue;
             // A malformed command must not reach vertexRangeEndBytes: its bitwise
             // padding path can turn a NaN/negative count into an enormous region,
             // and a later WebGPU validation error would poison the whole frame.
             if (validateD3D9RasterDrawCommand({
-                kind: "non-indexed",
+                kind: indexed ? "indexed" : "non-indexed",
                 count: frame.commandA[i]!,
                 start: frame.commandB[i]!,
+                baseVertex: indexed ? frame.commandC[i]! : 0,
                 instanceCount: frame.commandD[i]!,
             }) !== null) continue;
-            const info = pipelineId >= 0 ? this.pipelineInfo[pipelineId] : undefined;
-            const strides = info?.strides;
-            if (!strides) continue;
-            const vertexCount = frame.commandA[i];
-            const firstVertex = frame.commandB[i];
             const slots = Math.min(strides.length, MAX_VB_SLOTS);
             for (let slot = 0; slot < slots; slot++) {
                 const stride = strides[slot]!;
                 if (stride <= 0) continue;
-                const need = vertexRangeEndBytes(firstVertex, vertexCount, stride,
-                    info!.attrEnds[slot] ?? 0);
+                const perInstance = ((info!.instanceSlots >>> slot) & 1) !== 0;
+                if (indexed && !perInstance) continue;
+                const first = perInstance ? 0 : frame.commandB[i]!;
+                const count = perInstance ? frame.commandD[i]! : frame.commandA[i]!;
+                const need = vertexRangeEndBytes(first, count, stride, info!.attrEnds[slot] ?? 0);
                 const have = this.planVbSize[slot]!;
                 if (need <= have) continue;
 
@@ -1486,14 +1494,14 @@ export class D3D9BackendExecutor {
                 // every draw, and the sink keeps the last non-empty detail either way.
                 const sample = this.vertexRangeRejects % 500 === 1;
                 d3d9PerfVertexRangeOOB(need - have, !sample ? "" :
-                    `slot=${slot} first=${firstVertex} count=${vertexCount} stride=${stride} `
-                    + `need=${need} bound=${have} guestStride=${frame.commandC[i]} `
+                    `slot=${slot} first=${first} count=${count} stride=${stride} `
+                    + `need=${need} bound=${have} guestStride=${indexed ? 0 : frame.commandC[i]} `
                     + `pipeline=${pipelineId} programmable=${info!.programmable} `
                     + `pipelineStrides=[${strides.join(",")}]`);
                 if (sample) {
                     Logger.warn(LogCategory.D3D9,
-                        `[D3D9] slot ${slot} short for this draw: needs ${need}B (first=${firstVertex} `
-                        + `count=${vertexCount} stride=${stride}), ${have}B bound — padding with zeros`);
+                        `[D3D9] slot ${slot} short for this draw: needs ${need}B (first=${first} `
+                        + `count=${count} stride=${stride}), ${have}B bound — padding with zeros`);
                 }
                 padBytes = this.addPadEntry(frame, i, slot, need, have, padBytes);
             }
@@ -4158,9 +4166,11 @@ export class D3D9BackendExecutor {
                             this.metrics.drawIndexedSkippedValidator++;
                             break;
                         }
+                        const padStart = this.applyVertexPadding(renderPass, i, device);
                         renderPass.drawIndexed(indexCount, frame.commandD[i], startIndex, baseVertex, 0);
                         this.metrics.drawCalls++;
                         this.metrics.drawIndexedCalls++;
+                        if (this.padCursor > padStart) this.restoreVertexPadding(renderPass, padStart);
                         break;
                     }
 
