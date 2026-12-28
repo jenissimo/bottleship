@@ -1963,9 +1963,8 @@ export const exports: Record<string, ThunkImplementation> = {
                 target = hSourceHandle >>> 0;
             } else {
                 const virtual = getVirtualProcessManager().duplicateHandle(hSourceHandle >>> 0);
-                target = virtual ?? (sourceObject.kind === 'event'
-                    ? (System.getInstance().scheduler.syncObjects.duplicateEvent(hSourceHandle) ?? 0)
-                    : resourceProvider.registerKernelObject(sourceObject));
+                target = virtual ?? System.getInstance().scheduler.syncObjects.duplicate(hSourceHandle)
+                    ?? resourceProvider.registerKernelObject(sourceObject);
                 if (!target) {
                     if (closeSource) fileIo.CloseHandle!(ctx, mem, [hSourceHandle]);
                     System.getInstance().scheduler.setLastError(ERROR_NO_SYSTEM_RESOURCES);
@@ -2006,10 +2005,9 @@ export const exports: Record<string, ThunkImplementation> = {
                 const resourceProvider = System.getInstance().resourceProvider;
                 const resource = resourceProvider.getResource(hSourceHandle >>> 0);
                 if (resource?.type === 'kernel_object') {
-                    // Event aliases must share signal consumption and all wait lists.
-                    targetHandle = resource.resource?.kind === "event"
-                        ? (System.getInstance().scheduler.syncObjects.duplicateEvent(hSourceHandle) ?? 0)
-                        : resourceProvider.registerKernelObject(resource.resource) >>> 0;
+                    // The handles of an event, mutex or semaphore share its state and all wait lists.
+                    targetHandle = System.getInstance().scheduler.syncObjects.duplicate(hSourceHandle)
+                        ?? resourceProvider.registerKernelObject(resource.resource) >>> 0;
                 } else {
                     // Fallback for non-virtual handles: preserve legacy behavior.
                     targetHandle = hSourceHandle;

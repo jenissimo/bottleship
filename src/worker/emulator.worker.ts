@@ -76,7 +76,7 @@ setChildBootContext(() => ({
   wwtProcessors: activeWwtProcessors,
   config: EmulatorConfig.getInstance().snapshotForChild(),
   registry: System.getInstance().registry.serialize(),
-  namedObjects: namedObjects.snapshot(),
+  sessionObjects: shareObjects(),
   debugFlags: appliedWorkerFlags(),
 }));
 setChildRegistrySink((mutation, childId) => System.getInstance().registry.applyMutation(mutation, { from: 'child', id: childId }));
@@ -92,7 +92,7 @@ import { memoryWatch } from "./core/memory/memory-watch";
 import { memWriteTrap } from "./core/memory/mem-write-trap";
 import { Kernel32 } from "./modules/kernel32";
 import { adoptNamedObjects, namedObjects, type NamedObjectSpec } from "./modules/kernel32/named-objects";
-import { adoptInheritedHandles } from "./modules/kernel32/inherited-handles";
+import { adoptInheritedHandles, shareObjects } from "./modules/kernel32/inherited-handles";
 import { User32 } from "./modules/user32";
 import { GDI32 } from "./modules/gdi32";
 import { bundledFontsReady, loadBundledFonts } from "./modules/gdi32/bundled-fonts";
@@ -3673,9 +3673,9 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
         // image before restoring inherited objects; otherwise that stale TEB survives
         // while the new bootloader resets FS, and CRT startup faults at fs:[0].
         await prepareFullGameSwitch();
-        // Inherited handles first: they hold the PARENT's values, and every object this
-        // process creates from here on (the named-object adoption below included) must be
-        // allocated around them, as a Windows child's own handles are.
+        if (boot.sessionObjects) shareObjects(boot.sessionObjects);
+        // Inherited handles hold the PARENT's values, and every object this process creates
+        // from here on must be allocated around them, as a Windows child's own handles are.
         if (boot.inheritedHandles?.length) adoptInheritedHandles(boot.inheritedHandles);
         // A child is matched on its own image, not on its parent's: it inherits the bundle's
         // whole rule list in its EmulatorConfig and picks the entry that names it.
@@ -3691,11 +3691,6 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
         for (const mutation of pendingRegistryDown.splice(0)) {
           system.registry.applyMutation(mutation, { from: 'owner' });
         }
-        if (boot.namedObjects) adoptNamedObjects(boot.namedObjects, {
-          event: (manualReset, initialState) => system.scheduler.createEvent(manualReset, initialState),
-          mutex: () => system.scheduler.createMutex(false),
-          semaphore: (initialCount, maximumCount) => system.scheduler.createSemaphore(initialCount, maximumCount),
-        });
         system.fileSystem = createChildVfsClient(boot.io,
           request => self.postMessage({ type: 'child_io', request }), boot.currentDirectory);
         process.loader.setVfs(system.fileSystem);

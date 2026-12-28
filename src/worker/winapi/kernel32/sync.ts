@@ -21,6 +21,10 @@ const readName = (memory: GuestMemory, name: number, wide: boolean): string | un
 function create(guest: Guest, attributes: number, pName: number, wide: boolean, spec: Omit<NamedObjectSpec, "name">, make: () => number): number {
     const name = readName(guest.memory, pName, wide);
     if (name === undefined) return fail(guest, ERROR_FILENAME_EXCED_RANGE);
+    return name ? namedObjects.whole(() => createWithName(guest, attributes, name, spec, make)) : createWithName(guest, attributes, "", spec, make);
+}
+
+function createWithName(guest: Guest, attributes: number, name: string, spec: Omit<NamedObjectSpec, "name">, make: () => number): number {
     if (name) {
         const existing = namedObjects.acquire(spec.kind, name);
         // A second instance of a program recognizes itself by this error.
@@ -39,7 +43,7 @@ function open(guest: Guest, kind: NamedObjectKind, inherit: number, pName: numbe
     if (!pName) return fail(guest, ERROR_INVALID_PARAMETER);
     const name = readName(guest.memory, pName, wide);
     if (name === undefined) return fail(guest, ERROR_FILENAME_EXCED_RANGE);
-    const handle = namedObjects.acquire(kind, name);
+    const handle = namedObjects.whole(() => namedObjects.acquire(kind, name));
     if (handle === undefined) return fail(guest, namedObjects.isTaken(name) ? ERROR_INVALID_HANDLE : ERROR_FILE_NOT_FOUND);
     if (inherit) markInheritable(handle);
     return handle;

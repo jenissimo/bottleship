@@ -38,7 +38,29 @@ interface NamedEntry extends NamedObjectSpec {
     refCount: number;
 }
 
+/** The names of all processes of the session. */
+export interface SessionNames {
+    /** Runs `step` while no other process creates or opens a name. */
+    whole<T>(step: () => T): T;
+    kindOf(name: string): NamedObjectKind | undefined;
+    /** A new handle of this process for the object that has the name. */
+    open(name: string): { handle: number } & Omit<NamedObjectSpec, 'kind' | 'name'> | undefined;
+    publish(handle: number, name: string): void;
+}
+
 class NamedObjectRegistry {
+    // @transient(a savestate does not cover several processes)
+    private session: SessionNames | null = null;
+
+    /** From now on the names here are those of the session. Null: this process is alone. */
+    join(session: SessionNames | null): void {
+        this.session = session;
+        if (session) for (const { handle, name } of this.byKey.values()) session.publish(handle, name);
+    }
+
+    /** A name that is looked up and then made has to be free all the time in between. */
+    whole<T>(step: () => T): T { return this.session ? this.session.whole(step) : step(); }
+
     // key = `${kind}\0${name}` so the three object types keep independent
     // name lookups (OpenMutex must not resolve an event of the same name).
     private byKey = new Map<string, NamedEntry>();
@@ -51,7 +73,7 @@ class NamedObjectRegistry {
 
     /** Objects of all kinds share one namespace, so a taken name makes Create* and Open* of another kind fail. */
     isTaken(name: string): boolean {
-        return KINDS.some(kind => this.byKey.has(this.keyOf(kind, name)));
+        return KINDS.some(kind => this.byKey.has(this.keyOf(kind, name))) || this.session?.kindOf(name) !== undefined;
     }
 
     /** Peek an existing entry without changing its refcount. */
@@ -66,9 +88,16 @@ class NamedObjectRegistry {
      */
     acquire(kind: NamedObjectKind, name: string): number | undefined {
         const entry = this.byKey.get(this.keyOf(kind, name));
-        if (!entry) return undefined;
+        if (!entry) return this.openInSession(kind, name);
         entry.refCount++;
         return entry.handle;
+    }
+
+    private openInSession(kind: NamedObjectKind, name: string): number | undefined {
+        const opened = this.session?.kindOf(name) === kind ? this.session.open(name) : undefined;
+        if (!opened) return undefined;
+        this.enter({ ...opened, kind, name, refCount: 1 });
+        return opened.handle;
     }
 
     /**
@@ -79,18 +108,20 @@ class NamedObjectRegistry {
         kind: NamedObjectKind, name: string, handle: number,
         spec?: Omit<NamedObjectSpec, 'kind' | 'name'>,
     ): void {
-        const entry: NamedEntry = { ...spec, kind, name, handle: handle >>> 0, refCount: 1 };
-        this.byKey.set(this.keyOf(kind, name), entry);
-        this.byHandle.set(handle >>> 0, entry);
+        this.enter({ ...spec, kind, name, handle: handle >>> 0, refCount: 1 });
+        this.session?.publish(handle >>> 0, name);
+    }
+
+    private enter(entry: NamedEntry): void {
+        this.byKey.set(this.keyOf(entry.kind, entry.name), entry);
+        this.byHandle.set(entry.handle, entry);
     }
 
     /**
      * Every name currently live in the namespace, with the shape it was created with.
      *
-     * The object namespace is per-SESSION, not per-process: a name a still-running process
-     * holds open is visible to every process started after it. A launcher that starts the
-     * game and keeps running is exactly that case, and the handshake it publishes this way
-     * ("I started you") is what a Create* in the child observes as ERROR_ALREADY_EXISTS.
+     * For the image that replaces this one in the same worker (adoptNamedObjects). Processes that
+     * run at the same time have one table of names (session-objects.ts).
      */
     snapshot(): NamedObjectSpec[] {
         return [...this.byKey.values()].map(({ handle: _h, refCount: _r, ...spec }) => ({ ...spec }));

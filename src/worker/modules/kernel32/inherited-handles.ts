@@ -13,122 +13,54 @@
  *   - process / thread handles become foreign records in the child's VirtualProcessManager,
  *     signalled when the process-IPC layer reports that pid dead (with its exit code);
  *     TerminateProcess on one asks the process that holds the target's runtime.
- *   - events become one object held from several workers: the creating process ("owner")
- *     is authoritative and relays every state change to the others over process IPC.
- *   - anything else (mutex, semaphore, file, pipe, section, ...) is NOT carried yet; the
+ *   - events, mutexes and semaphores are one object for all their holders (shared-objects.ts).
+ *   - anything else (file, pipe, section, ...) is NOT carried yet; the
  *     parent logs each such handle once, and the child sees ERROR_INVALID_HANDLE as before.
- *
- * Known limits of the event relay: changes are asynchronous (a SetEvent in one process is
- * visible to another a message hop later), and an auto-reset event signalled while waiters
- * in two processes are parked can release one waiter in each before the owner's reset
- * arrives. Both are invisible to the parent/child "signal and wait" pattern this exists for.
  */
 import { Logger, LogCategory } from '../../core/logger';
 import { System } from '../../core/system';
 import { getProcessIpc, type ProcessIpc } from '../../core/process-ipc';
 import { currentProcessId } from '../../core/process-identity';
 import type { InheritedHandleSpec } from '../../core/child-process';
-import type { KernelEventObject, KernelThreadObject } from '../../core/scheduler/types';
-
-const STILL_ACTIVE = 259;
-import type { SharedEventChange, SharedEventIdentity } from '../../core/scheduler/sync-objects';
+import type { KernelThreadObject } from '../../core/scheduler/types';
+import { connectObjects, disconnectObjects, holdForChild, objectSignalled, openObject, processEnded, shareObject } from './shared-objects';
 import { getVirtualProcessManager } from './process/virtual-process-manager';
 import { Mem } from '../../core/memory/mem-accessor';
 
+const STILL_ACTIVE = 259;
 const TOPIC = 'kernel32.inherited-handles';
 
 type Message =
-    | { op: 'subscribe'; id: number }
-    | { op: 'change'; id: number; change: SharedEventChange }
-    | { op: 'state'; ownerPid: number; id: number; signaled: boolean }
+    | { op: 'signalled'; slot: number }
     | { op: 'terminate'; pid: number; exitCode: number };
 
-interface OwnedEvent { event: KernelEventObject; subscribers: Set<number>; }
-
-// @transient(cross-worker relay state: a savestate does not cover child processes)
-const owned = new Map<number, OwnedEvent>();
-// @transient(cross-worker relay state: a savestate does not cover child processes)
-const proxies = new Map<string, KernelEventObject>();
-// @transient(cross-worker relay state)
-let nextShareId = 1;
-// @transient(cross-worker relay state)
-let applyingRemote = false;
 // @transient(cross-worker relay state)
 let service: { ipc: ProcessIpc; generation: number } | null = null;
 // @transient(diagnostics)
 const reportedUncarried = new Set<string>();
 
-const proxyKey = (ownerPid: number, id: number): string => `${ownerPid}:${id}`;
+const tell = (pid: number, slot: number): void => { getProcessIpc().post(pid, TOPIC, { op: 'signalled', slot } satisfies Message); };
 
-/** Apply a state another process decided, without relaying it back out. */
-function applyState(event: KernelEventObject, signaled: boolean, change: SharedEventChange | 'state'): void {
-    const sched = System.getInstance().scheduler;
-    const handle = sched.syncObjects.handlesOfEvent(event)[0];
-    applyingRemote = true;
-    try {
-        if (change === 'consume') {
-            // An auto-reset waiter elsewhere took the signal: clear it, wake nobody.
-            event.signaled = false;
-        } else if (signaled) {
-            if (handle !== undefined) sched.setEvent(handle);
-            else { event.signaled = true; if (event.manualReset) event.pendingWake = true; }
-        } else if (handle !== undefined) sched.resetEvent(handle);
-        else { event.signaled = false; event.pendingWake = false; }
-    } finally {
-        applyingRemote = false;
-    }
-}
-
-function broadcast(id: number, entry: OwnedEvent, except?: number): void {
-    const ipc = getProcessIpc();
-    const message: Message = { op: 'state', ownerPid: currentProcessId, id, signaled: entry.event.signaled };
-    for (const pid of entry.subscribers) if (pid !== except && !ipc.post(pid, TOPIC, message)) entry.subscribers.delete(pid);
-}
-
-function onLocalChange(_event: KernelEventObject, share: SharedEventIdentity, change: SharedEventChange): void {
-    if (applyingRemote) return;
-    const { ownerPid, id } = share;
-    if (ownerPid === currentProcessId) {
-        const entry = owned.get(id);
-        if (entry) broadcast(id, entry);
-        return;
-    }
-    getProcessIpc().post(ownerPid, TOPIC, { op: 'change', id, change } satisfies Message);
-}
-
-function serve(payload: unknown, source: number): unknown {
+function serve(payload: unknown): unknown {
     const message = payload as Message;
     switch (message?.op) {
-        case 'subscribe': {
-            const entry = owned.get(message.id);
-            if (!entry) return false;
-            entry.subscribers.add(source);
-            getProcessIpc().post(source, TOPIC, { op: 'state', ownerPid: currentProcessId, id: message.id, signaled: entry.event.signaled } satisfies Message);
+        case 'signalled':
+            objectSignalled(message.slot);
             return true;
-        }
-        case 'change': {
-            const entry = owned.get(message.id);
-            if (!entry) return false;
-            applyState(entry.event, message.change === 'set', message.change);
-            broadcast(message.id, entry, source);
-            return true;
-        }
-        case 'state': {
-            const event = proxies.get(proxyKey(message.ownerPid, message.id));
-            if (event && event.signaled !== message.signaled) applyState(event, message.signaled, 'state');
-            return true;
-        }
         case 'terminate':
             return getVirtualProcessManager().terminateChildByPid(message.pid, message.exitCode >>> 0);
     }
     return false;
 }
 
+/** The objects and names of this process, for a child that is about to start or from the parent of this one. */
+export function shareObjects(buffer?: SharedArrayBuffer): SharedArrayBuffer | undefined {
+    return ensureService() ? connectObjects(tell, buffer) : undefined;
+}
+
 /** The relay topic and the process-exit hook, once per guest lifetime of this process. */
 function ensureService(): ProcessIpc | null {
     const ipc = getProcessIpc();
-    // The scheduler (and its sync-object manager) can be replaced by a session reset.
-    System.getInstance().scheduler.syncObjects.onSharedEventChange = onLocalChange;
     if (service?.ipc === ipc && service.generation === ipc.guestGeneration) return ipc;
     try {
         ipc.register(TOPIC, serve);
@@ -139,7 +71,7 @@ function ensureService(): ProcessIpc | null {
     if (service?.ipc !== ipc) {
         ipc.onProcessExit((pid, exitCode) => {
             getVirtualProcessManager().foreignProcessExited(pid, exitCode);
-            for (const entry of owned.values()) entry.subscribers.delete(pid);
+            processEnded(pid);
         });
     }
     service = { ipc, generation: ipc.guestGeneration };
@@ -179,22 +111,11 @@ export function collectInheritedHandles(childPid: number, exclude: readonly numb
             });
             continue;
         }
-        if (object?.kind === 'event') {
-            if (!ensureService()) continue;
-            const syncObjects = system.scheduler.syncObjects;
-            const event = syncObjects.shareEvent(handle)!;
-            let share = syncObjects.shareOf(event);
-            if (!share) {
-                share = { ownerPid: currentProcessId, id: nextShareId++ };
-                syncObjects.markShared(event, share);
-                owned.set(share.id, { event, subscribers: new Set() });
-            }
-            // A direct child is a subscriber from the start, so no change made between
-            // this snapshot and the child's first instruction is lost. Holders further down
-            // subscribe themselves when they adopt the handle.
-            if (share.ownerPid === currentProcessId) owned.get(share.id)?.subscribers.add(childPid);
-            specs.push({ handle, access, kind: 'event', ownerPid: share.ownerPid, id: share.id,
-                manualReset: event.manualReset, signaled: event.signaled });
+        if (object?.kind === 'event' || object?.kind === 'mutex' || object?.kind === 'semaphore') {
+            if (!shareObjects()) continue;
+            const slot = shareObject(handle);
+            // Held for the child from now on: the parent may close its handle before the child starts.
+            if (slot >= 0 && holdForChild(slot, childPid)) specs.push({ handle, access, kind: object.kind, slot });
             continue;
         }
         const kind = object?.kind ?? 'unknown';
@@ -202,7 +123,7 @@ export function collectInheritedHandles(childPid: number, exclude: readonly numb
             reportedUncarried.add(kind);
             Logger.warn(LogCategory.KERNEL32,
                 `CreateProcess(bInheritHandles): inheritable ${kind} handle 0x${handle.toString(16)} is not carried to the child ` +
-                `(only process, thread and event handles cross workers); the child will see ERROR_INVALID_HANDLE for it`);
+                `(only process, thread, event, mutex and semaphore handles cross workers); the child will see ERROR_INVALID_HANDLE for it`);
         }
     }
     if (specs.length) ensureService();
@@ -222,18 +143,9 @@ export function adoptInheritedHandles(specs: readonly InheritedHandleSpec[]): nu
         // a grandchild started with bInheritHandles inherits it again.
         const attributes = { grantedAccess: spec.access >>> 0, flags: 1 };
         let ok = false;
-        if (spec.kind === 'event') {
-            const key = proxyKey(spec.ownerPid, spec.id);
-            const syncObjects = system.scheduler.syncObjects;
-            const event: KernelEventObject = proxies.get(key)
-                ?? (spec.ownerPid === currentProcessId ? owned.get(spec.id)?.event : undefined)
-                ?? { kind: 'event', manualReset: spec.manualReset, signaled: spec.signaled, pendingWake: spec.manualReset && spec.signaled };
-            syncObjects.markShared(event, { ownerPid: spec.ownerPid, id: spec.id });
-            ok = syncObjects.adoptEventAt(spec.handle, event, attributes);
-            if (ok && spec.ownerPid !== currentProcessId && !proxies.has(key)) {
-                proxies.set(key, event);
-                ipc?.post(spec.ownerPid, TOPIC, { op: 'subscribe', id: spec.id } satisfies Message);
-            }
+        if ('slot' in spec) {
+            const object = openObject(spec.slot);
+            ok = !!object && system.scheduler.syncObjects.adoptAt(spec.handle, object, attributes);
         } else {
             ok = manager.adoptForeign(spec.handle, spec, spec.access);
             if (ok) system.resourceProvider.setHandleAttributes(spec.handle, attributes);
@@ -245,7 +157,7 @@ export function adoptInheritedHandles(specs: readonly InheritedHandleSpec[]): nu
         else Logger.warn(LogCategory.KERNEL32, `Inherited ${spec.kind} handle 0x${spec.handle.toString(16)} could not be installed (value in use)`);
     }
     Logger.log(LogCategory.KERNEL32, `Adopted ${adopted}/${specs.length} inherited handles: ` +
-        specs.map(s => `0x${s.handle.toString(16)}=${s.kind}${s.kind === 'event' ? '' : `(pid ${s.pid})`}`).join(', '));
+        specs.map(s => `0x${s.handle.toString(16)}=${s.kind}${'pid' in s ? `(pid ${s.pid})` : ''}`).join(', '));
     return adopted;
 }
 
@@ -264,9 +176,10 @@ export async function terminateForeignProcess(pid: number, ownerPid: number, exi
 }
 
 /**
- * Session reset: the shared events belonged to handle tables that no longer exist. The IPC
+ * Session reset: the shared objects belonged to handle tables that no longer exist. The IPC
  * registration is left alone — it is per guest lifetime and ensureService renews it.
  */
 export function resetInheritedHandleState(): void {
-    owned.clear(); proxies.clear(); reportedUncarried.clear();
+    disconnectObjects();
+    reportedUncarried.clear();
 }

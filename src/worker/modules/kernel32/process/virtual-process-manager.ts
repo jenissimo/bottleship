@@ -647,7 +647,7 @@ export class VirtualProcessManager {
         this.pruneStaleHandles();
         const system = System.getInstance();
         const event = { kind: 'event' as const, manualReset: true, signaled: description.terminated };
-        if (!system.scheduler.syncObjects.adoptEventAt(handle, event, { grantedAccess: access, flags: 0 })) return false;
+        if (!system.scheduler.syncObjects.adoptAt(handle, event, { grantedAccess: access, flags: 0 })) return false;
         let process = this.processesByPid.get(description.pid);
         if (!process) {
             process = {

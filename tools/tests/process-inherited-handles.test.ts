@@ -7,14 +7,14 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { System } from '../../src/worker/core/system';
 import { Mem } from '../../src/worker/core/memory/mem-accessor';
-import { stopChildProcesses, type ChildBoot } from '../../src/worker/core/child-process';
+import { setChildBootContext, stopChildProcesses, type ChildBoot } from '../../src/worker/core/child-process';
 import { closeProcessNetworkNamespace } from '../../src/worker/core/process-network';
 import { currentProcessId } from '../../src/worker/core/process-identity';
 import { VirtualFileSystem } from '../../src/worker/runtime/filesystem/vfs';
 import { exports as processApi } from '../../src/worker/modules/kernel32/process/process';
 import { exports as syncApi } from '../../src/worker/modules/kernel32/sync';
 import { getVirtualProcessManager } from '../../src/worker/modules/kernel32/process/virtual-process-manager';
-import { resetInheritedHandleState } from '../../src/worker/modules/kernel32/inherited-handles';
+import { resetInheritedHandleState, shareObjects } from '../../src/worker/modules/kernel32/inherited-handles';
 import type { ZipArchive, ZipEntry } from '@bottleship/formats/zip';
 
 const WAIT_OBJECT_0 = 0, WAIT_TIMEOUT = 0x102;
@@ -71,6 +71,7 @@ describe('inherited handles across a real child process', () => {
 
     beforeEach(() => {
         savedVfs = system.fileSystem; savedProcess = system.process;
+        setChildBootContext(() => ({ sessionObjects: shareObjects() }));
         memory.fill(0); workers.length = 0;
         for (const key of ['Worker', 'self']) hostGlobals.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
         const RealWorker = globalThis.Worker;
@@ -104,6 +105,7 @@ describe('inherited handles across a real child process', () => {
             if (descriptor) Object.defineProperty(globalThis, key, descriptor);
             else Reflect.deleteProperty(globalThis, key);
         }
+        setChildBootContext(undefined);
         await stopChildProcesses(); await closeProcessNetworkNamespace(); manager.reset(); resetInheritedHandleState();
         system.scheduler.syncObjects.reset();
         system.fileSystem = savedVfs; system.process = savedProcess;
@@ -141,7 +143,7 @@ describe('inherited handles across a real child process', () => {
 
         child = new Worker(new URL('./fixtures/inherited-handles-child.ts', import.meta.url).href, { type: 'module' });
         const boot = monitor.worker.boot!;
-        const adopted = await ask({ type: 'boot', identity: boot.processIdentity, port: boot.ipcPort, specs }, [boot.ipcPort!]);
+        const adopted = await ask({ type: 'boot', identity: boot.processIdentity, port: boot.ipcPort, specs, objects: boot.sessionObjects }, [boot.ipcPort!]);
         expect(adopted.adopted).toBe(specs.length);
         expect(adopted.valid).toEqual(specs.map(() => true)); // was ERROR_INVALID_HANDLE before
         expect(carried).not.toContain(adopted.own);
@@ -189,6 +191,6 @@ describe('inherited handles across a real child process', () => {
         expect((await createProcess(true, 0, 2048)).worker.boot!.inheritedHandles ?? []).toEqual([]);
         expect(value(processApi.SetHandleInformation!(ctx, memory, [event, 1, 1]))).toBe(1);
         const specs = (await createProcess(true, 0, 2100)).worker.boot!.inheritedHandles!;
-        expect(specs).toMatchObject([{ handle: event, kind: 'event', manualReset: true, signaled: false }]);
+        expect(specs).toMatchObject([{ handle: event, kind: 'event' }]);
     });
 });

@@ -6,7 +6,6 @@ import { noteSharedBuffer } from '../../utils/shared-buffer-census';
 import { createChildNetworkNamespace, type NetworkNamespaceBoot } from './process-network';
 import type { VirtualFileSystem } from '../runtime/filesystem/vfs';
 import type { RegistryMutation, RegistryStore } from '../runtime/filesystem/registry';
-import type { NamedObjectSpec } from '../modules/kernel32/named-objects';
 import type { GuestImagePatch } from './system';
 import type { HostJitMode } from '../../utils/host-jit-policy';
 import type { ProcessStartupInfo } from './process-startup-info';
@@ -78,12 +77,9 @@ export type InheritedHandleSpec = {
     terminated: boolean;
     exitCode: number;
 } | {
-    kind: 'event';
-    /** The process that created the event and relays its state to every holder. */
-    ownerPid: number;
-    id: number;
-    manualReset: boolean;
-    signaled: boolean;
+    kind: 'event' | 'mutex' | 'semaphore';
+    /** In the table of session objects. */
+    slot: number;
 });
 
 export interface ChildProcessRequest {
@@ -110,7 +106,8 @@ export interface ChildBoot extends ChildProcessRequest {
     ipcPort?: MessagePort;
     config?: Record<string, unknown>;
     registry?: ReturnType<RegistryStore['serialize']>;
-    namedObjects?: NamedObjectSpec[];
+    /** Events, mutexes and semaphores of all processes, with their names (session-objects.ts). */
+    sessionObjects?: SharedArrayBuffer;
     /** The parent's host JIT mode: the page that decided it is not this worker's. */
     jitMode?: HostJitMode;
     cpuBackend?: 'v86' | 'wwt';
@@ -201,7 +198,7 @@ let nextChildBootId = 1;
 const unfinished = new Set<ChildProcessRecord>();
 let publishSession: ((port: MessagePort, record: ChildProcessRecord) => void) | undefined;
 let sessionFinished: (() => void) | undefined;
-let bootContext: (() => Pick<ChildBoot, 'config' | 'registry' | 'namedObjects' | 'jitMode' | 'jitReason' | 'cpuBackend' | 'wwtFlatRam' | 'wwtMode' | 'wwtProcessors' | 'debugFlags'>) | undefined;
+let bootContext: (() => Pick<ChildBoot, 'config' | 'registry' | 'sessionObjects' | 'jitMode' | 'jitReason' | 'cpuBackend' | 'wwtFlatRam' | 'wwtMode' | 'wwtProcessors' | 'debugFlags'>) | undefined;
 export function setChildBootContext(provider: typeof bootContext): void { bootContext = provider; }
 
 /** Applies a child's registry write to THIS process's store — the registry is system-wide,
