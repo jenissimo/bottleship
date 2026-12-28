@@ -1,4 +1,5 @@
-import { GLCommandStream, GLTextureObject } from "../../../modules/opengl32/context";
+import type { GLCommandStream } from "../../../modules/opengl32/context";
+import type { GLTextureObject } from "../../../modules/opengl32/texture-object";
 import type { GLFramePacket } from "../../../modules/opengl32/frame-data";
 
 export interface OpenGLFrameInput {
