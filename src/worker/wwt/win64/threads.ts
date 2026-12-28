@@ -140,6 +140,7 @@ export class Win64Threads implements GuestKernel {
         });
     }
 
+    get handsSectionsOver(): boolean { return true; }
     setLastError(code: number): void { this.machine.memory.set32(this.machine.call.teb + 0x68n, code); }
     getCurrentThreadId(): number { return this.machine.activeContext.tid; }
     isThreadAlive(id: number): boolean { return this.threads.has(id); }

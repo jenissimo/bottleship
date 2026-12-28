@@ -148,9 +148,9 @@ function enter(guest: Guest, section: number): number {
         Logger.warn(LogCategory.KERNEL32, `Critical section 0x${section.toString(16)}: T${me} takes it, its owner T${owner} has ended`);
     } else if (owner !== 0) {
         const event = lockEvent(memory, kernel, section);
-        // A release that found only suspended waiters on one processor leaves the old owner and the
-        // signal: the section belongs to whoever consumes it.
-        if (guest.processors > 1 || !kernel.syncObjects.tryWait([event], false, me, () => null).ready) {
+        // A hand-over that found only suspended waiters leaves the old owner and the signal: the
+        // section belongs to whoever consumes it.
+        if (!kernel.handsSectionsOver || !kernel.syncObjects.tryWait([event], false, me, () => null).ready) {
             return guest.waitForSection(section, event);
         }
     }
@@ -177,7 +177,7 @@ function leave(guest: Guest, section: number): number {
  * The last release: hand the section to a waiter, or free it. A section nobody waits for loses its
  * LockSemaphore, because the i386 stubs and the Wasm handler release on their own only without one.
  */
-export function releaseCriticalSection({ memory, kernel, processors }: Guest, section: number, owner: number): void {
+export function releaseCriticalSection({ memory, kernel }: Guest, section: number, owner: number): void {
     const at = CRITICAL_SECTION[memory.pointerSize];
     const event = memory.u32(section + at.LockSemaphore), known = isEvent(kernel, event);
     const awaited = known && kernel.hasWaitersForHandle(event);
@@ -187,9 +187,9 @@ export function releaseCriticalSection({ memory, kernel, processors }: Guest, se
         memory.setPointer(section + at.LockSemaphore, 0);
     }
     memory.setU32(section + at.RecursionCount, 0);
-    // On one processor the waiter wakes up as the owner, so the section never looks free. With more,
-    // it is free for whoever comes first (see Scheduler.waitForCriticalSection).
-    if (!awaited || processors > 1) {
+    // Handed over, the section never looks free: the waiter wakes up as its owner. Otherwise it is
+    // free for whoever comes first (see Scheduler.waitForCriticalSection).
+    if (!awaited || !kernel.handsSectionsOver) {
         memory.setU32(section + at.LockCount, FREE);
         memory.setPointer(section + at.OwningThread, 0);
     }

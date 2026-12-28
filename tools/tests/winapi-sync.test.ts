@@ -1,6 +1,8 @@
 /** Events, mutexes, semaphores, critical sections and waits: one behaviour, called through both ABIs. */
 import { describe, expect, test } from "bun:test";
+import { setGuestProcessorCount } from "../../src/worker/core/guest-cpu-identity";
 import { SystemResourceProvider } from "../../src/worker/core/resources/system-resource-provider";
+import { System } from "../../src/worker/core/system";
 import { CRITICAL_SECTION } from "../../src/worker/winapi/kernel32/critical-section";
 import { SECURITY_ATTRIBUTES } from "../../src/worker/winapi/kernel32/security-attributes";
 import { guestRigs, type GuestRig } from "./helpers/both-abis";
@@ -173,6 +175,45 @@ describe.each(guestRigs())("%s", (abi, create) => {
             expect(await waiter.result()).toBe(0);
             expect(rig.call("WaitForSingleObject", event, 0)).toBe(WAIT_TIMEOUT);
         });
+    });
+});
+
+describe("i386 only", () => {
+    const create = guestRigs()[0]![1], at = CRITICAL_SECTION[4];
+
+    test("a section is refused only where the program itself could not write", () => {
+        const rig = create(), section = rig.data(at.size), process = System.getInstance().process as any;
+        let pages = true;
+        process.addressSpace = { validateRange: () => false, getMemorySize: () => 0x20000 };
+        process.pageTableManager = { isRangeAccessible: () => pages };
+        const owner = () => rig.memory.pointer(section + at.OwningThread);
+        rig.call("InitializeCriticalSection", section);
+        rig.call("EnterCriticalSection", section);
+        expect(owner()).toBe(rig.me);
+        pages = false;
+        rig.call("LeaveCriticalSection", section);
+        expect(owner()).toBe(rig.me);
+        pages = true;
+        rig.call("LeaveCriticalSection", section);
+        expect(owner()).toBe(0);
+        rig.call("EnterCriticalSection", 0);
+        rig.call("EnterCriticalSection", 0x20000 - at.size + 4);
+    });
+
+    test("without a retry stub a section is handed over, whatever number of processors the program sees", async () => {
+        const rig = create(), section = rig.data(at.size);
+        setGuestProcessorCount(2);
+        try {
+            rig.call("InitializeCriticalSection", section);
+            rig.call("EnterCriticalSection", section);
+            const waiter = await rig.peer("EnterCriticalSection", section);
+            rig.call("LeaveCriticalSection", section);
+            expect(await waiter.result()).toBe(0);
+            expect(rig.memory.pointer(section + at.OwningThread)).toBe(waiter.id);
+            expect(rig.call("TryEnterCriticalSection", section)).toBe(0);
+        } finally {
+            setGuestProcessorCount(1);
+        }
     });
 });
 

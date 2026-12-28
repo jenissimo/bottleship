@@ -38,7 +38,7 @@ export type GuestKernel = Pick<Scheduler,
     "createEvent" | "setEvent" | "resetEvent" | "pulseEvent" | "hasWaitersForHandle" |
     "createMutex" | "releaseMutex" | "createSemaphore" | "releaseSemaphore" |
     "registerCriticalSectionOwner" | "clearCriticalSectionOwner" | "getCriticalSectionOwner" |
-    "registerCsLockSemaphore" | "unregisterCsLockSemaphore" | "getCsLockSemaphore">;
+    "registerCsLockSemaphore" | "unregisterCsLockSemaphore" | "getCsLockSemaphore" | "handsSectionsOver">;
 
 export interface Guest {
     readonly memory: GuestMemory;
@@ -47,7 +47,7 @@ export interface Guest {
     readonly processors: number;
     /** Waits for the objects as WaitForMultipleObjectsEx does: the answer, or PARKED. */
     wait(handles: number[], all: boolean, timeoutMs: number, alertable: boolean): number;
-    /** Parks the calling thread until `event` hands it the critical section. */
+    /** Parks the calling thread until `event` hands it the critical section, or lets it try again (see handsSectionsOver). */
     waitForSection(section: number, event: number): number;
 }
 

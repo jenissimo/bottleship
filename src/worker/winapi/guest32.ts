@@ -14,11 +14,21 @@ const NOTHING = new Uint8Array(0);
 const admitted = (address: number, size: number, perms: "r" | "rw"): boolean =>
     System.getInstance().process?.addressSpace ? isValidUserAddress(address, size, perms) : address !== 0;
 
+/**
+ * Whether the CPU would let the program write there itself. The region map can refuse more, and what
+ * guest code uses without asking us (a section taken by an inline stub) must not be refused here.
+ */
+function usable(address: number, size: number): boolean {
+    const process = System.getInstance().process, length = process?.getCurrentMemory?.().length;
+    return address !== 0 && (length === undefined || address + size <= length) &&
+        process?.pageTableManager?.isRangeAccessible(address, size, true) !== false;
+}
+
 export const memory32: GuestMemory = {
     pointerSize: 4,
     readable: (address, size) => admitted(address, size, "r"),
     writable: (address, size) => admitted(address, size, "rw"),
-    usable: (address, size) => admitted(address, size, "rw"),
+    usable,
     u8: address => Mem.readUint8(address) ?? 0,
     u16: address => Mem.readUint16(address) ?? 0,
     u32: address => Mem.readUint32(address) ?? 0,
@@ -73,9 +83,8 @@ class Guest32 implements Guest {
 
     waitForSection(section: number, event: number): number {
         const { call, cleanup, kernel } = this, returnAddress = this.memory.u32(call.esp);
-        if (!kernel.waitForCriticalSection(event, returnAddress, call)) {
-            kernel.enterCriticalSectionWithContext(section, event, returnAddress, call.esp + 4 + cleanup, call);
-        }
+        if (kernel.handsSectionsOver) kernel.enterCriticalSectionWithContext(section, event, returnAddress, call.esp + 4 + cleanup, call);
+        else kernel.waitForCriticalSection(event, returnAddress, call);
         return this.park();
     }
 }

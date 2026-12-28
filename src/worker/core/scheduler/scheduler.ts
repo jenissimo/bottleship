@@ -3902,14 +3902,20 @@ export class Scheduler {
     }
 
     /**
+     * Whether the thread that leaves a section makes the next one its owner. The number of processors
+     * that the program sees does not decide it: the other way needs the retry stub.
+     */
+    get handsSectionsOver(): boolean { return this.sectionRetry === 0; }
+
+    /**
      * With a second processor: blocks the current thread, which called EnterCriticalSection, until
      * the section's owner has left it. Then it tries again. To hand the section over to it, as on
      * one processor, would let nobody in until it runs, and the thread that left would wait for it
-     * at its next try, and so on in turns. Returns false on one processor.
+     * at its next try, and so on in turns.
      */
-    waitForCriticalSection(lockSemHandle: number, returnAddr: number, call: Omit<CpuContext, "eip" | "domain">): boolean {
+    waitForCriticalSection(lockSemHandle: number, returnAddr: number, call: Omit<CpuContext, "eip" | "domain">): void {
         const thread = this.getCurrentThread();
-        if (!thread || !this.sectionRetry) return false;
+        if (!thread) return;
         const esp = (call.esp - 4) >>> 0;
         guardStackWrite(esp, 4, 'sched:sectionRetry', returnAddr);
         Mem.writeUint32(esp, returnAddr);
@@ -3918,7 +3924,6 @@ export class Scheduler {
         this.resetEvent(lockSemHandle);
         this.blockOnCriticalSection(thread, lockSemHandle, 0,
             { eax, ecx, edx, ebx, esp, ebp, esi, edi, eflags, eip: this.sectionRetry, domain: "guest" });
-        return true;
     }
 
     private blockOnCriticalSection(thread: Thread, lockSemHandle: number, handOver: number, context: CpuContext): boolean {
