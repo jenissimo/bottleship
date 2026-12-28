@@ -71,9 +71,9 @@ const chooseWwtProcessors = (mode: WwtMode, manifest?: WgbManifest): Promise<num
   return resolveWwtProcessors(mode, wanted, processorsChosenFor);
 };
 /** A crash with a second processor that no thread ever used is none of its doing. */
-const noteCrashForProcessors = async (cpu: WwtEmulator["cpu"]): Promise<void> => {
+const noteCrashForProcessors = async (cpu: WwtEmulator["cpu"], notice: Record<string, unknown>): Promise<void> => {
   if (processorsChosenFor === undefined || (activeWwtProcessors === 2 && !cpu.second?.used)) return;
-  await noteProcessorCrash(processorsChosenFor, activeWwtProcessors);
+  if (await noteProcessorCrash(processorsChosenFor, activeWwtProcessors)) notice.nextWithOneProcessor = true;
 };
 execHealth.setSinks((hint) => self.postMessage(hint), (snapshot) => {
   statsOverlay.setExecHealth(snapshot);
@@ -2862,7 +2862,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       system.i386Controls = { pause: pauseI386, resume: resumeI386 };
       if (v86 instanceof WwtEmulator) {
         const { cpu } = v86;
-        system.onCrash = () => noteCrashForProcessors(cpu);
+        system.onCrash = notice => noteCrashForProcessors(cpu, notice);
         if (guestProcessorCount() > 1) cpu.processorNumber = second => system.scheduler.processorNumberOn(second);
         if (cpu.second) {
           system.scheduler.attachSecondProcessor(cpu.second);

@@ -34,21 +34,21 @@ afterAll(() => {
 describe("crashes and the number of guest processors", () => {
     test("a crash with two makes the second one suspect, for this game only", async () => {
         expect(await secondProcessorIsSuspect(GAME)).toBe(false);
-        await noteProcessorCrash(GAME, 2);
+        expect(await noteProcessorCrash(GAME, 2)).toBe(true);
         expect(await secondProcessorIsSuspect(GAME)).toBe(true);
         expect(await secondProcessorIsSuspect(OTHER)).toBe(false);
     });
 
     test("a crash with one as well clears it: the game gets two again", async () => {
         await noteProcessorCrash(GAME, 2);
-        await noteProcessorCrash(GAME, 1);
+        expect(await noteProcessorCrash(GAME, 1)).toBe(false);
         expect(await secondProcessorIsSuspect(GAME)).toBe(false);
-        await noteProcessorCrash(GAME, 2);
+        expect(await noteProcessorCrash(GAME, 2)).toBe(false);
         expect(await secondProcessorIsSuspect(GAME)).toBe(false);
     });
 
     test("a crash with one alone says nothing", async () => {
-        await noteProcessorCrash(GAME, 1);
+        expect(await noteProcessorCrash(GAME, 1)).toBe(false);
         expect(files.size).toBe(0);
         await noteProcessorCrash(GAME, 2);
         expect(await secondProcessorIsSuspect(GAME)).toBe(true);
@@ -69,7 +69,7 @@ describe("crashes and the number of guest processors", () => {
     test("a browser without storage starts and crashes as before", async () => {
         Object.defineProperty(globalThis, "navigator", { value: {}, configurable: true });
         expect(await getContainerDir(GAME, true)).toBeNull();
-        await noteProcessorCrash(GAME, 2);
+        expect(await noteProcessorCrash(GAME, 2)).toBe(false);
         expect(await secondProcessorIsSuspect(GAME)).toBe(false);
     });
 });

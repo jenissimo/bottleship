@@ -33,18 +33,20 @@ export async function secondProcessorIsSuspect(gameId: string): Promise<boolean>
     return withTwo === true && withOne !== true;
 }
 
-/** Remembers a crash, so that the next start tries one processor, or two again if one did not help. */
-export async function noteProcessorCrash(gameId: string, processors: number): Promise<void> {
+/** Remembers a crash. True: the next start tries one processor. It tries two again once one did not help. */
+export async function noteProcessorCrash(gameId: string, processors: number): Promise<boolean> {
     try {
         const crashes = await readCrashes(gameId);
         if (processors === 2) crashes.withTwo = true;
         else if (crashes.withTwo) crashes.withOne = true;
-        else return;
+        else return false;
         const file = await (await getContainerDir(gameId, true))?.getFileHandle(PROCESSOR_CRASHES_FILE, { create: true });
         const writable = await file?.createWritable();
         await writable?.write(JSON.stringify(crashes));
         await writable?.close();
+        return !!writable && !crashes.withOne;
     } catch (error) {
         Logger.warn(LogCategory.SYSTEM, `The crash with ${processors} guest processors was not remembered: ${error}`);
+        return false;
     }
 }
