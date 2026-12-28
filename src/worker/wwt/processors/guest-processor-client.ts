@@ -44,7 +44,7 @@ const ENABLED = 0x08, LAST_ERROR = 0x24, TEB_BASE = 0x28, MIPS_ESTIMATE = 0x30, 
     OBJECTS_PAGE = 0x1c60, OBJECT_CHANGES = 0x1c68, WAITS_FOR = 0x1c6c;
 
 interface SharedCode extends Omit<LinkedCode, "wasm"> {
-    /** Until the other worker has them. */
+    /** What goes through the transfer buffer, until it does. */
     wasm?: Uint8Array;
     locked: boolean;
     /** Never sent. */
@@ -84,7 +84,9 @@ export class GuestProcessorClient implements SecondProcessor {
     /** The other worker's copy of the compatibility registers, for its native handlers. */
     private readonly hostState: number;
     private readonly savedRegisters: Uint8Array;
-    private readonly worker: Worker;
+    private readonly layout: P.ProcessorStart;
+    /** Until a thread is chosen for the processor there is none: many games never keep two busy. */
+    private worker?: Worker;
     private readonly wakeProcessors: (changes: number) => void;
     private readonly code: SharedCode[] = [];
     /** Translations that the other worker still has, though they are gone for good. */
@@ -114,7 +116,7 @@ export class GuestProcessorClient implements SecondProcessor {
 
     /** `cpu`: its registers. `mainPreemptAt`: the word that makes the main CPU look for requests. */
     constructor(private readonly machine: BottleShipMachine, private readonly host: ProcessorHost,
-        private readonly hypercall: WwtHypercall, private readonly cpu: number, private readonly mainPreemptAt: number) {
+        private readonly hypercall: WwtHypercall, private readonly cpu: number, mainPreemptAt: number) {
         const { memory } = machine;
         this.ints = new Int32Array(memory.buffer);
         this.bytes = new Uint8Array(memory.buffer);
@@ -132,7 +134,7 @@ export class GuestProcessorClient implements SecondProcessor {
         this.page = machine.nativeAlloc(pageBytes, 64);
         const stack = machine.nativeAlloc(stackBytes, 64);
         this.hostState = machine.nativeAlloc(PAGE, PAGE);
-        const config = allocateHandlerConfig(machine, this.page, this.hostState, undefined);
+        const hypercallConfig = allocateHandlerConfig(machine, this.page, this.hostState, undefined);
         this.savedRegisters = new Uint8Array(host.hostState.bytes);
 
         this.ints[this.control + P.TABLE_LENGTH] = Math.max(TABLE_LENGTH, machine.table.length);
@@ -141,14 +143,21 @@ export class GuestProcessorClient implements SecondProcessor {
         machine.onRelease = firstSlot => this.forget(firstSlot);
         machine.onTableGrowth = () => this.growTable();
 
-        this.worker = new Worker(new URL("./guest-processor.worker.ts", import.meta.url), { type: "module" });
-        this.worker.onmessage = () => { this.ready = true; };
-        this.worker.onerror = event => { this.failure = new Error(event.message || "The second guest processor failed"); };
-        const start: P.ProcessorStart = { ...machine.processorLayout(), hypercall: hypercall.module, lockOwner: SECOND, control, cpu,
-            mainPreemptAt, transfer: this.transfer, lock, hypercallConfig: config, hypercallPage: this.page,
+        this.layout = { ...machine.processorLayout(), hypercall: hypercall.module, lockOwner: SECOND, control, cpu,
+            mainPreemptAt, transfer: this.transfer, lock, hypercallConfig, hypercallPage: this.page,
             hypercallStackTop: stack + stackBytes, hostState: this.hostState, bootUptimeMs: TimeService.GUEST_BOOT_UPTIME_MS,
             tebThreadId: TEB_OFFSETS.clientIdThread, chaos: this.chaos };
-        this.worker.postMessage({ start } satisfies P.ProcessorMessage);
+    }
+
+    prepare(): boolean {
+        if (!this.worker) {
+            this.worker = new Worker(new URL("./guest-processor.worker.ts", import.meta.url), { type: "module" });
+            this.worker.onmessage = () => { this.ready = true; };
+            this.worker.onerror = event => { this.failure = new Error(event.message || "The second guest processor failed"); };
+            this.worker.postMessage({ start: this.layout } satisfies P.ProcessorMessage);
+            this.postImages();
+        }
+        return this.ready;
     }
 
     get idle(): boolean { return this.ready && !this.occupied; }
@@ -182,7 +191,7 @@ export class GuestProcessorClient implements SecondProcessor {
     }
 
     dispose(): void {
-        this.worker.terminate();
+        this.worker?.terminate();
         this.ints[(this.hypercall.pageAddress + STUB_LOCK) >>> 2] = 0;
         setGuestStubLock(null);
     }
@@ -397,20 +406,26 @@ export class GuestProcessorClient implements SecondProcessor {
     private post(eip: number): void {
         this.setRunning();
         this.inGuest = true;
-        this.worker.postMessage({ run: eip } satisfies P.ProcessorMessage);
+        this.worker!.postMessage({ run: eip } satisfies P.ProcessorMessage);
     }
 
-    /** PE images go as messages, which the other worker reads only outside the guest. */
     private sendImages(eip: number): void {
         this.goOn(0, true);
+        this.postImages();
+        this.post(eip);
+    }
+
+    /** PE images, and what was translated before there was a worker, go as messages, which it reads only outside the guest. */
+    private postImages(): void {
+        const images: P.ProcessorImage[] = [];
         for (const code of this.code) {
             if (code.sent || code.home || (code.wasm && code.wasm.length <= TRANSFER_BYTES)) continue;
             code.sent = true;
             code.wasm = undefined;
             const { module, firstSlot, slotCount } = code;
-            this.worker.postMessage({ image: { module, firstSlot, slotCount } } satisfies P.ProcessorMessage);
+            images.push({ module, firstSlot, slotCount, lockedSlots: code.locked ? slotCount : 0 });
         }
-        this.post(eip);
+        this.worker!.postMessage({ images } satisfies P.ProcessorMessage);
     }
 
     private share(code: LinkedCode): void {
@@ -420,7 +435,7 @@ export class GuestProcessorClient implements SecondProcessor {
             table.set(slot, this.lock.wrap(table.get(slot) as (cpu: number) => number));
         }
         const home = !!ranges && intersects(ranges, this.homeRanges);
-        this.code.push({ ...code, wasm: home ? undefined : code.wasm, locked, home, sent: false });
+        this.code.push({ ...code, wasm: home || !this.worker ? undefined : code.wasm, locked, home, sent: false });
     }
 
     private findCode(slot: number): SharedCode | undefined {

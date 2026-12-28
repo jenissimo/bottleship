@@ -2722,7 +2722,9 @@ export class Scheduler {
             if (last === undefined || t.state === ThreadState.TERMINATED || t.id === this.cachedWinmmTimerThreadId) continue;
             loads.push({ id: t.id, ms: ms - last + (away.get(t.id)?.ms ?? 0), bound: this.sharesItsProcessor(t) });
         }
-        this.assignThreads(this.secondChoice.choose(loads, windowMs, now, this.assigned, away));
+        const chosen = this.secondChoice.choose(loads, windowMs, now, this.assigned, away);
+        // Until its worker is there, a thread could not show what it takes off: it is chosen again then.
+        if (chosen.length === 0 || second.prepare()) this.assignThreads(chosen);
     }
 
     private assignThreads(chosen: readonly number[]): void {

@@ -8,8 +8,8 @@ self.onmessage = ({ data }: MessageEvent<ProcessorMessage>) => {
     if ("start" in data) {
         processor = new GuestProcessor(data.start);
         self.postMessage("ready");
-    } else if ("image" in data) {
-        processor!.addImage(data.image);
+    } else if ("images" in data) {
+        processor!.addImages(data.images);
     } else {
         processor!.run(data.run);
     }

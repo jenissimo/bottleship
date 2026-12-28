@@ -241,7 +241,6 @@ beforeAll(async () => {
     cpu.wm.exports.set_wwt_park_exit!(SPIN);
     cpu.enterProtectedMode({ eip: CODE, esp: STACKS, gdtBase: 0, idtBase: 0 });
     cpu.io.register_write(0xb077, null, undefined, undefined, (id: number) => hostCall(id >>> 0));
-    await untilProgress(() => cpu.second!.idle, "the worker starts", progress("nothing", () => 0));
 });
 afterAll(() => {
     cpu.dispose();
@@ -365,7 +364,35 @@ const totals = () => {
 };
 const result = (id: number) => [view.getUint32(RESULTS + id * 8, true), view.getUint32(RESULTS + id * 8 + 4, true)];
 
+const workerStarts = () => untilProgress(() => cpu.second!.prepare(), "the worker starts", progress("nothing", () => 0));
+
+test("the worker starts when it is needed, with the code that was translated before", async () => {
+    const second = cpu.second as any;
+    writeProgram(1000);
+    start([SECOND]);
+    await runUntilFinished(1);
+    expect([second.worker, second.code.length > 0, second.code.some((code: any) => code.wasm)]).toEqual([undefined, true, false]);
+
+    const { assignSecondProcessor } = Scheduler.prototype as any;
+    const choose = () => { assignSecondProcessor.call(scheduler, second, performance.now()); return scheduler.secondProcessorThreads; };
+    scheduler.assignThreads([]);
+    scheduler.secondChoice = { windowMs: 0, choose: () => [SECOND] };
+    expect(choose()).toEqual([]);
+    await workerStarts();
+    expect(choose()).toEqual([SECOND]);
+
+    expect(second.code.every((code: any) => code.sent || code.home)).toBe(true);
+    const started = spyStarts();
+    finished.clear();
+    start([SECOND]);
+    await runUntilFinished(1);
+    expect(started()).toBeGreaterThan(0);
+    expect(totals()).toEqual([2000, 2 * Math.floor(1000 / 16)]);
+});
+
 describe("two processors", () => {
+    beforeAll(workerStarts);
+
     test("one thread on the second processor computes and calls as on the main CPU", async () => {
         writeProgram(5000);
         const started = spyStarts();
