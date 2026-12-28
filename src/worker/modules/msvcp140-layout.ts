@@ -8,6 +8,7 @@
  */
 import { NARROW, WIDE, type CharCode } from "../api/msvcp140-exports";
 import { Mem } from "../core/memory/mem-accessor";
+import { EXCEPTION_SLOTS } from "./crt-cpp-exception";
 
 export const u8 = (at: number): number => Mem.readUint8(at) ?? 0;
 export const u32 = (at: number): number => (Mem.readUint32(at) ?? 0) >>> 0;
@@ -114,7 +115,7 @@ export const VTABLES: Record<string, string[]> = {
     "%filebuf": ["%streambuf.deleting", "filebuf._Lock", "filebuf._Unlock", "%filebuf.overflow", "%filebuf.pbackfail", "%streambuf.showmanyc",
         "%filebuf.underflow", "%filebuf.uflow", "%streambuf.xsgetn", "%filebuf.xsputn", "%streambuf.seekoff", "%streambuf.seekpos",
         "%streambuf.setbuf", "filebuf.sync", "%streambuf.imbue"],
-    exception: ["exception.deleting", "exception.what"],
+    exception: [...EXCEPTION_SLOTS],
     iostream_category: ["category.deleting", "category.name", "category.message", "category.default_error_condition",
         "category.equivalentCode", "category.equivalentCondition"],
 };

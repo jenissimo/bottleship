@@ -30,6 +30,7 @@ export interface GuestDll {
     readonly cpu: WwtCpu;
     readonly process: Process;
     readonly vfs: VirtualFileSystem;
+    readonly msvcrt: Msvcrt;
     readonly msvcp140: Msvcp140;
     memory(): Uint8Array;
     view(): DataView;
@@ -98,7 +99,7 @@ export async function loadGuestDll(image: Uint8Array): Promise<GuestDll> {
     }
 
     return {
-        cpu, process, vfs, msvcp140, memory, view,
+        cpu, process, vfs, msvcrt, msvcp140, memory, view,
         allocate: bytes => process.memory.alloc(bytes),
         call(name, ...args) {
             const entry = module.exports.get(name) ?? module.exports.get(name.toLowerCase());
