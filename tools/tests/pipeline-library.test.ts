@@ -290,6 +290,25 @@ describe("pipeline library", () => {
         expect(calls.async).toBe(5);
     });
 
+    test("pipelines that share their shaders are built one after another, and others pass them", async () => {
+        const store = memoryStore(), front = { primitive: { topology: "triangle-list", cullMode: "front" } }, none = { primitive: { topology: "triangle-list" } };
+        const first = await session(store);
+        for (const change of [{}, front, none]) draw(first.device, "a", change);
+        for (const name of ["b", "c"]) draw(first.device, name);
+        await first.library.flush();
+
+        const order: string[] = [];
+        const { held, library, device } = await session(store, { hold: true, reject: (code) => { order.push(code.slice(3, 4)); return false; } });
+        const finish = async () => { held.shift()!(); await settle(); };
+        expect(library.getStats()).toMatchObject({ width: 2, waiting: 5 });
+        expect(draw(device, "a", none).built).toBe("sync");
+        for (let i = 0; i < 4; i++) await finish();
+        // The second a had to wait for the first, b did not.
+        expect(order).toEqual(["a", "b", "a", "c"]);
+        expect(held).toHaveLength(0);
+        expect(library.getStats()).toMatchObject({ built: 4, late: 1, waiting: 0 });
+    });
+
     test("asking again for a recorded pipeline writes nothing", async () => {
         const store = memoryStore(), { library, device } = await session(store);
         draw(device, "a");

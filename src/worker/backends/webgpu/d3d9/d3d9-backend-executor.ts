@@ -1280,7 +1280,7 @@ export class D3D9BackendExecutor {
         const pipeline = later ? undefined : build.now();
         const id = this.pipelines.length;
         this.pipelines.push(pipeline);
-        if (later) this.pipelineBuilds.note(id, build);
+        if (later) this.pipelineBuilds.note(id, { ...build, shaders: counting?.source });
         if (counting) this.countingRecipes.set(id, counting);
         this.pipelineInfo.push({
             hasTexture, programmable, ffpStageCount, ffpCubeMask, strides, attrEnds,
