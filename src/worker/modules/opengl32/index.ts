@@ -15,6 +15,9 @@ import { createWglExports, createWglState, resetWglState, wglSwapInterval, type 
 import { createListExports } from "./lists";
 import { createArrayExports } from "./arrays";
 import { createMultitextureExports } from "./multitexture";
+import { createBufferExports } from "./buffers";
+import { createVertexArrayExports } from "./vertex-arrays";
+import { createProgramExports } from "./programs";
 import { registerWriteBufferGLStateFunctions } from "./wbuf-state";
 import { GL_COMPILE, GL_TEXTURE0 } from "./constants";
 import { resetImmediateMaterials } from "./lighting";
@@ -22,7 +25,7 @@ import { DRIVER_MODULE } from "./capabilities";
 import { savestateParticipants, savestatesEnabled } from "../../savestate/participant";
 import type { SaveValue } from "../../savestate/value-codec";
 import {
-    OPENGL32_SCHEMA, captureOpenGL, createRestoreDebt, migrateWithoutOffers, prepareOpenGL, restoreOpenGL, settleRestoreDebt,
+    OPENGL32_SCHEMA, captureOpenGL, createRestoreDebt, migrateWithoutObjects, migrateWithoutOffers, prepareOpenGL, restoreOpenGL, settleRestoreDebt,
     type OpenGLSavedState,
 } from "./savestate";
 
@@ -32,19 +35,21 @@ import {
  * replay as well as on the prebaked path.
  */
 function snapshotAttributeVector(name: string, args: number[], ctx: OpenGLContext): { fn: string; args: number[] } | null {
-    const match = /^gl(Vertex|Normal|Color|TexCoord|MultiTexCoord)([1-4])(ub|ui|us|b|s|i|f|d)v(ARB)?$/.exec(name);
+    const match = /^gl(Vertex|Normal|Color|TexCoord|MultiTexCoord|VertexAttrib)([1-4])(ub|ui|us|b|s|i|f|d)v(ARB)?$/.exec(name);
     if (!match) return null;
     const family = match[1], count = Number(match[2]), type = match[3];
-    const multi = family === "MultiTexCoord";
+    const multi = family === "MultiTexCoord", attribute = family === "VertexAttrib";
+    // The other types have no scalar form.
+    if (attribute && !["s", "f", "d"].includes(type)) return null;
     // Other MultiTexCoord vector exports are stubs; do not turn them into
     // working scalar calls or read an address the original stub never used.
     if (multi && (type !== "f" || (count !== 2 && count !== 4))) return null;
     const unit = (args[0] >>> 0) - GL_TEXTURE0;
     if (multi && (unit < 0 || unit >= ctx.currentTexCoord.length)) return null;
     const memory = ctx.process.getCurrentMemory();
-    const ptr = args[multi ? 1 : 0] >>> 0;
+    const ptr = args[multi || attribute ? 1 : 0] >>> 0;
     const view = new DataView(memory.buffer, memory.byteOffset, memory.byteLength);
-    const values: number[] = multi ? [args[0]] : [];
+    const values: number[] = multi || attribute ? [args[0]] : [];
     const size = type === "d" ? 8 : type === "f" || type === "i" || type === "ui" ? 4
         : type === "s" || type === "us" ? 2 : 1;
     for (let i = 0; i < count; i++) {
@@ -74,10 +79,11 @@ export class OpenGL32 implements IModule {
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'opengl32', version: 6, order: 59, covers: ['opengl32', 'glu32'], schema: OPENGL32_SCHEMA as unknown as SaveValue,
+            id: 'opengl32', version: 7, order: 59, covers: ['opengl32', 'glu32'], schema: OPENGL32_SCHEMA as unknown as SaveValue,
             migrations: {
                 4: { schemaHash: 'd6f14fb250731270', migrate: migrateWithoutOffers },
                 5: { schemaHash: '2ca1f5508ce65350', migrate: migrateWithoutOffers },
+                6: { schemaHash: '7d0494a4dff2a740', migrate: migrateWithoutObjects },
             },
             prepare: () => prepareOpenGL(this.context),
             capture: (io) => {
@@ -109,6 +115,10 @@ export class OpenGL32 implements IModule {
         Object.assign(this.exports, createListExports(this.context));
         Object.assign(this.exports, createArrayExports(this.context));
         Object.assign(this.exports, createMultitextureExports(this.context));
+        const objectExports = {
+            ...createBufferExports(this.context), ...createVertexArrayExports(this.context), ...createProgramExports(this.context),
+        };
+        Object.assign(this.exports, objectExports);
 
         // Display-list recording wrapper:
         // when glNewList(.., GL_COMPILE/GL_COMPILE_AND_EXECUTE) is active,
@@ -126,6 +136,8 @@ export class OpenGL32 implements IModule {
             "glSelectBuffer",
             "glFeedbackBuffer",
             "glRenderMode",
+            // Of the object calls only these go into a list; the rest runs at once.
+            ...Object.keys(objectExports).filter(name => !/^gl(UseProgram|Uniform(Matrix)?\d|VertexAttribI?\d)/.test(name)),
         ]);
 
         for (const [name, impl] of Object.entries(this.exports)) {

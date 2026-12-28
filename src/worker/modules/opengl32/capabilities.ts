@@ -6,11 +6,13 @@
  * asks what is bound, never what kind of context it runs in.
  */
 
+import { OPENGL_FUNCTIONS } from "../../api/openglicd.api";
+import { DEFAULT_LIMITS } from "./glsl/builtins";
 import {
     GL_IMPL_MAX_TEXTURE_SIZE, GL_MAX_ATTRIB_STACK_DEPTH, GL_MAX_CLIENT_ATTRIB_STACK_DEPTH, GL_MAX_CLIP_PLANES,
     GL_MAX_ELEMENTS_INDICES, GL_MAX_ELEMENTS_VERTICES, GL_MAX_LIGHTS, GL_MAX_MODELVIEW_STACK_DEPTH,
     GL_MAX_PROJECTION_STACK_DEPTH, GL_MAX_TEXTURE_SIZE, GL_MAX_TEXTURE_STACK_DEPTH, GL_MAX_TEXTURE_UNITS,
-    GL_MAX_VIEWPORT_DIMS, NAME_STACK_MAX_DEPTH,
+    GL_MAX_VIEWPORT_DIMS, MAX_UNIFORM_BUFFER_BINDINGS, NAME_STACK_MAX_DEPTH, UNIFORM_OFFSET_ALIGNMENT,
 } from "./constants";
 
 const GL_MAX_LIST_NESTING = 0x0B31;
@@ -44,6 +46,26 @@ const LEGACY_LIMITS: GLCapabilities["limits"] = {
     [GL_MAX_ELEMENTS_INDICES]: [65536],
 };
 
+const { MaxVertexAttribs, MaxVertexUniformComponents, MaxFragmentUniformComponents, MaxVaryingFloats, MaxVertexTextureImageUnits,
+    MaxCombinedTextureImageUnits, MaxTextureImageUnits, MaxTextureCoords } = DEFAULT_LIMITS;
+/** Of one stage. */
+const MAX_UNIFORM_BLOCKS = 12;
+const MAX_UNIFORM_BLOCK_SIZE = 65536;
+const blockComponents = MAX_UNIFORM_BLOCKS * MAX_UNIFORM_BLOCK_SIZE / 4;
+
+/** What the GLSL translator and the buffer bindings are built for, by the GL_MAX_* name in the comment. */
+const SHADER_LIMITS: GLCapabilities["limits"] = {
+    0x8869: [MaxVertexAttribs],
+    0x8B4A: [MaxVertexUniformComponents], 0x8B49: [MaxFragmentUniformComponents], 0x8B4B: [MaxVaryingFloats],
+    // GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS, COMBINED_TEXTURE_IMAGE_UNITS, TEXTURE_IMAGE_UNITS, TEXTURE_COORDS
+    0x8B4C: [MaxVertexTextureImageUnits], 0x8B4D: [MaxCombinedTextureImageUnits], 0x8872: [MaxTextureImageUnits], 0x8871: [MaxTextureCoords],
+    // GL_MAX_VERTEX_UNIFORM_BLOCKS, FRAGMENT_UNIFORM_BLOCKS, COMBINED_UNIFORM_BLOCKS, UNIFORM_BUFFER_BINDINGS
+    0x8A2B: [MAX_UNIFORM_BLOCKS], 0x8A2D: [MAX_UNIFORM_BLOCKS], 0x8A2E: [MAX_UNIFORM_BLOCKS * 2], 0x8A2F: [MAX_UNIFORM_BUFFER_BINDINGS],
+    // GL_MAX_UNIFORM_BLOCK_SIZE, GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, COMBINED_VERTEX_UNIFORM_COMPONENTS, COMBINED_FRAGMENT_UNIFORM_COMPONENTS
+    0x8A30: [MAX_UNIFORM_BLOCK_SIZE], 0x8A34: [UNIFORM_OFFSET_ALIGNMENT],
+    0x8A31: [MaxVertexUniformComponents + blockComponents], 0x8A33: [MaxFragmentUniformComponents + blockComponents],
+};
+
 // combine and dot3 are published in both spellings: the EXT and ARB versions share every token,
 // and Quake 3 engines look for the EXT name only. env_add is spelled both ways as well.
 const LEGACY_EXTENSIONS = [
@@ -64,7 +86,7 @@ const LEGACY_EXTENSIONS = [
 
 const CAPABILITIES = {
     "1.3": { version: 13, versionString: "1.3.0", shadingLanguage: null, extensions: LEGACY_EXTENSIONS, limits: LEGACY_LIMITS },
-    "3.2": { version: 32, versionString: "3.2.0", shadingLanguage: "1.50", extensions: LEGACY_EXTENSIONS, limits: LEGACY_LIMITS },
+    "3.2": { version: 32, versionString: "3.2.0", shadingLanguage: "1.50", extensions: LEGACY_EXTENSIONS, limits: { ...LEGACY_LIMITS, ...SHADER_LIMITS } },
 } as const satisfies Record<string, GLCapabilities>;
 
 export const GL_CONTEXT_CORE_PROFILE_BIT = 1;
@@ -149,10 +171,9 @@ export function requestedContextOffer(request: ContextRequest): GLContextOffer |
  *  the driver, and only wglGetProcAddress knows them. */
 export const DRIVER_MODULE = "openglicd";
 
-/** Functions newer than OpenGL 1.3, by the version that brought them. */
-const FUNCTIONS_BY_VERSION: readonly (readonly [version: number, names: readonly string[]])[] = [
-    [30, ["glGetStringi"]],
-];
+/** Version that brought each function newer than OpenGL 1.3. @transient(constant, derived from the descriptor table) */
+const FUNCTION_VERSIONS: ReadonlyMap<string, number> = new Map(Object.entries(OPENGL_FUNCTIONS).flatMap(([version, functions]) =>
+    Object.values(functions).flatMap(names => names.split(" ").map(name => [name, Number(version)] as const))));
 
 const NEWER_CONTEXT_FUNCTIONS: readonly string[] = [
     "wglChoosePixelFormatARB", "wglGetPixelFormatAttribivARB", "wglGetPixelFormatAttribfvARB", "wglCreateContextAttribsARB",
@@ -164,8 +185,7 @@ const NEWER_CONTEXT_FUNCTIONS: readonly string[] = [
  */
 export function offersEntryPoint(offer: GLContextOffer, name: string): boolean {
     if (NEWER_CONTEXT_FUNCTIONS.includes(name)) return newerContextsEnabled();
-    const { version } = capabilitiesOf(offer);
-    return FUNCTIONS_BY_VERSION.some(([since, names]) => version >= since && names.includes(name));
+    return capabilitiesOf(offer).version >= (FUNCTION_VERSIONS.get(name) ?? Infinity);
 }
 
 export function wglExtensionsString(): string {

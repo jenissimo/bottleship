@@ -7,6 +7,7 @@ import { Process } from "../../core/process";
 import { WebGPUBackend } from "../../backends/webgpu/webgpu-backend";
 import { GLCvaState, createCvaState } from "./client-arrays";
 import { plainContextOffer, type GLContextOffer } from "./capabilities";
+import { createGLObjects, type GLBuffer, type GLObjects } from "./objects";
 import { GL_MODELVIEW, GL_LESS, GL_ONE, GL_ZERO, GL_ALWAYS, GL_BACK, GL_CCW, GL_SMOOTH,
          GL_FILL, GL_LINEAR, GL_MODULATE, GL_NEAREST, GL_REPEAT, GL_TEXTURE0,
          GL_EYE_LINEAR,
@@ -454,7 +455,11 @@ export interface GLArrayPointer {
     size: number;
     type: number;
     stride: number;
-    pointer: number; // guest address
+    /** What the program gave: a guest address, or an offset into `buffer`. */
+    pointer: number;
+    buffer: GLBuffer | null;
+    /** Guest address of element 0; resolveClientArrays sets it before every use. */
+    address: number;
     enabled: boolean;
 }
 
@@ -497,6 +502,7 @@ export interface OpenGLContext {
     drawableDC: number;
     /** What the context made current last offers; see capabilities.ts. */
     offer: GLContextOffer;
+    objects: GLObjects;
 
     // Error
     error: number; // GL_NO_ERROR = 0
@@ -779,10 +785,6 @@ function createLightDefault(index: number): GLLightState {
     };
 }
 
-function defaultArrayPointer(): GLArrayPointer {
-    return { size: 4, type: 0x1406/*GL_FLOAT*/, stride: 0, pointer: 0, enabled: false };
-}
-
 function createTexGenState(objectPlane: [number, number, number, number]): GLTexGenState {
     return {
         mode: GL_EYE_LINEAR,
@@ -813,6 +815,8 @@ export function createOpenGLContext(process: Process): OpenGLContext {
     const modelviewStack = createMatrixStack(32);
     const projectionStack = createMatrixStack(32);
     const textureStack = createMatrixStack(32);
+    const objects = createGLObjects();
+    const { fixed } = objects.vertexArray;
 
     const ctx: OpenGLContext = {
         process,
@@ -821,6 +825,7 @@ export function createOpenGLContext(process: Process): OpenGLContext {
         presenter: null,
         drawableDC: 0,
         offer: plainContextOffer(),
+        objects,
 
         error: 0,
 
@@ -937,10 +942,10 @@ export function createOpenGLContext(process: Process): OpenGLContext {
         currentNormal: new Float32Array([0, 0, 1]),
         currentTexCoord: [new Float32Array([0, 0, 0, 1]), new Float32Array([0, 0, 0, 1])],
 
-        vertexArray: defaultArrayPointer(),
-        normalArray: defaultArrayPointer(),
-        colorArray: defaultArrayPointer(),
-        texCoordArrays: [defaultArrayPointer(), defaultArrayPointer()],
+        vertexArray: fixed.vertex,
+        normalArray: fixed.normal,
+        colorArray: fixed.color,
+        texCoordArrays: fixed.texCoords,
         cva: createCvaState(),
 
         displayLists: new Map(),

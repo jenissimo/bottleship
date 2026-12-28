@@ -528,3 +528,7 @@ export const GL_NORMAL_MAP = 0x8511;
 export const GL_REFLECTION_MAP = 0x8512;
 
 export const GL_CLAMP_TO_BORDER = 0x812D;
+
+export const MAX_UNIFORM_BUFFER_BINDINGS = 36;
+/** GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, the coarsest one a WebGPU device may ask for. */
+export const UNIFORM_OFFSET_ALIGNMENT = 256;

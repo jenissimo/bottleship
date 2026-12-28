@@ -11,6 +11,7 @@ export function openGLRig(driverFunctions: readonly string[] = []) {
     const mem = new Uint8Array(1 << 20);
     Mem.bind(() => mem);
     let next = HEAP;
+    const freed: number[] = [];
     const stubs = new Map<string, number>();
     const declare = (module: string, names: readonly string[]) => names.forEach(name => stubs.set(`${module}:${name}`, 0x21000000 + stubs.size * 16));
     declare("opengl32", opengl32Module.functions.map(({ name }) => name));
@@ -19,7 +20,14 @@ export function openGLRig(driverFunctions: readonly string[] = []) {
     const gl = new OpenGL32();
     const process = {
         getCurrentMemory: () => mem,
-        memory: { alloc: (size: number) => { const at = next; next += (size + 15) & ~15; return at; } },
+        memory: {
+            alloc: (size: number, _kind?: string, _perms?: string, alignment = 16) => {
+                const at = Math.ceil(next / alignment) * alignment;
+                next = at + size;
+                return at;
+            },
+            free: (address: number) => { freed.push(address); },
+        },
         dispatcher: {
             thunkGenerator: {
                 getDataExportAddress: () => undefined,
@@ -37,7 +45,7 @@ export function openGLRig(driverFunctions: readonly string[] = []) {
         return at;
     };
     return {
-        gl, mem, call, writeText,
+        gl, mem, call, writeText, freed,
         view: new DataView(mem.buffer),
         context: () => gl.getContext()!,
         readText: (address: number): string | null => address ? new TextDecoder().decode(mem.subarray(address, mem.indexOf(0, address))) : null,

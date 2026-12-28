@@ -125,6 +125,18 @@ function arrayStride(arr: GLArrayPointer, comps: number): number {
     return arr.stride > 0 ? arr.stride : comps * elemSize(arr.type);
 }
 
+/** Where the arrays lie now: a buffer moves when it gets new storage. */
+export function resolveClientArrays(ctx: OpenGLContext): void {
+    resolveArray(ctx.vertexArray);
+    resolveArray(ctx.normalArray);
+    resolveArray(ctx.colorArray);
+    for (let unit = 0; unit < ctx.texCoordArrays.length; unit++) resolveArray(ctx.texCoordArrays[unit]);
+}
+
+function resolveArray(array: GLArrayPointer): void {
+    array.address = array.buffer ? array.buffer.address && array.buffer.address + array.pointer : array.pointer;
+}
+
 // ---------------------------------------------------------------------------
 // Draw-range validation
 // ---------------------------------------------------------------------------
@@ -142,8 +154,8 @@ function arrayOutOfRange(
 ): boolean {
     if (comps <= 0) return true;
     const stride = arrayStride(arr, comps);
-    const start = arr.pointer + lo * stride;
-    const end = arr.pointer + hi * stride + comps * elemSize(arr.type);
+    const start = arr.address + lo * stride;
+    const end = arr.address + hi * stride + comps * elemSize(arr.type);
     if (end > limit) return true;
     if (!space) return false;
     // A region the map knows to be unreadable is a hard reject; an address it has no
@@ -157,6 +169,7 @@ function arrayOutOfRange(
  * gathering; a false answer must fail the draw with GL_INVALID_OPERATION.
  */
 export function validateClientArrayRange(ctx: OpenGLContext, lo: number, hi: number): boolean {
+    resolveClientArrays(ctx);
     if (hi < lo) return true;
     if (lo < 0) return false;
     const limit = toPlainGuestMemory(ctx.process.getCurrentMemory()).length;
@@ -165,16 +178,16 @@ export function validateClientArrayRange(ctx: OpenGLContext, lo: number, hi: num
     }).addressSpace;
 
     let bad = "";
-    if (ctx.vertexArray.enabled && ctx.vertexArray.pointer
+    if (ctx.vertexArray.enabled && ctx.vertexArray.address
         && arrayOutOfRange(ctx.vertexArray, ctx.vertexArray.size, lo, hi, limit, space)) bad = "vertex";
-    else if (ctx.colorArray.enabled && ctx.colorArray.pointer
+    else if (ctx.colorArray.enabled && ctx.colorArray.address
         && arrayOutOfRange(ctx.colorArray, ctx.colorArray.size, lo, hi, limit, space)) bad = "color";
-    else if (ctx.normalArray.enabled && ctx.normalArray.pointer
+    else if (ctx.normalArray.enabled && ctx.normalArray.address
         && arrayOutOfRange(ctx.normalArray, 3, lo, hi, limit, space)) bad = "normal";
     else {
         for (let unit = 0; unit < ctx.texCoordArrays.length; unit++) {
             const arr = ctx.texCoordArrays[unit];
-            if (arr.enabled && arr.pointer && arrayOutOfRange(arr, arr.size, lo, hi, limit, space)) {
+            if (arr.enabled && arr.address && arrayOutOfRange(arr, arr.size, lo, hi, limit, space)) {
                 bad = `texcoord${unit}`;
                 break;
             }
@@ -293,7 +306,7 @@ function gatherPosition(
     v: GuestViews, arr: GLArrayPointer, idx: Uint32Array, count: number,
     dst: Float32Array, dstBase: number,
 ): void {
-    const size = arr.size, type = arr.type, ptr = arr.pointer;
+    const size = arr.size, type = arr.type, ptr = arr.address;
     const es = elemSize(type);
     const stride = arrayStride(arr, size);
     const V = VERT_FLOATS;
@@ -322,7 +335,7 @@ function gatherColor(
     v: GuestViews, arr: GLArrayPointer, idx: Uint32Array, count: number,
     dst: Float32Array, dstBase: number,
 ): void {
-    const size = arr.size, type = arr.type, ptr = arr.pointer;
+    const size = arr.size, type = arr.type, ptr = arr.address;
     const es = elemSize(type);
     const stride = arrayStride(arr, size);
     const V = VERT_FLOATS;
@@ -357,7 +370,7 @@ function gatherNormal(
     v: GuestViews, arr: GLArrayPointer, idx: Uint32Array, count: number,
     dst: Float32Array, dstBase: number,
 ): void {
-    const type = arr.type, ptr = arr.pointer;
+    const type = arr.type, ptr = arr.address;
     const es = elemSize(type);
     // A normal array is three components whatever `size` happens to hold.
     const stride = arr.stride > 0 ? arr.stride : 3 * es;
@@ -387,7 +400,7 @@ function gatherTexCoord(
     v: GuestViews, arr: GLArrayPointer, idx: Uint32Array, count: number,
     dst: Float32Array, dstBase: number, slot: number,
 ): void {
-    const size = arr.size, type = arr.type, ptr = arr.pointer;
+    const size = arr.size, type = arr.type, ptr = arr.address;
     const es = elemSize(type);
     const stride = arrayStride(arr, size);
     const V = VERT_FLOATS;
@@ -514,6 +527,7 @@ function ctxArray(ctx: OpenGLContext, slot: number): GLArrayPointer {
 /** Snapshot the enabled arrays and drop every cached window. */
 export function cvaLock(ctx: OpenGLContext, first: number, count: number): void {
     const cva = ctx.cva;
+    resolveClientArrays(ctx);
     cva.active = count > 0;
     cva.first = first;
     cva.count = count;
@@ -521,8 +535,8 @@ export function cvaLock(ctx: OpenGLContext, first: number, count: number): void 
     for (let slot = 0; slot < CVA_ATTRIBS; slot++) {
         const arr = ctxArray(ctx, slot);
         const a = cva.attribs[slot];
-        a.covered = arr.enabled && arr.pointer !== 0;
-        a.size = arr.size; a.type = arr.type; a.stride = arr.stride; a.pointer = arr.pointer;
+        a.covered = arr.enabled && arr.address !== 0;
+        a.size = arr.size; a.type = arr.type; a.stride = arr.stride; a.pointer = arr.address;
         a.first = 0; a.end = 0;
     }
 }
@@ -546,7 +560,7 @@ function cvaUsable(ctx: OpenGLContext, slot: number, lo: number, hi: number): bo
     const a = cva.attribs[slot];
     if (!a.covered) return false;
     const arr = ctxArray(ctx, slot);
-    return arr.enabled && arr.pointer === a.pointer && arr.size === a.size
+    return arr.enabled && arr.address === a.pointer && arr.size === a.size
         && arr.type === a.type && arr.stride === a.stride;
 }
 
@@ -703,6 +717,7 @@ export function gatherVertices(
     dst: Float32Array, dstBase: number, allowClipCache: boolean,
 ): VertexSpace {
     if (count <= 0) return VertexSpace.OBJECT;
+    resolveClientArrays(ctx);
     const v = guestViews(ctx);
     const lo = _idxMin, hi = _idxMax;
 
@@ -717,14 +732,14 @@ export function gatherVertices(
         cvaFill(ctx, v, CVA_POS, lo, hi);
         gatherFromCache(ctx, CVA_POS, idx, count, dst, dstBase, SLOT_POS);
         space = VertexSpace.CLIP;
-    } else if (posArr.enabled && posArr.pointer) {
+    } else if (posArr.enabled && posArr.address) {
         gatherPosition(v, posArr, idx, count, dst, dstBase);
     } else {
         fillConst4(dst, dstBase, count, SLOT_POS, 0, 0, 0, 1);
     }
 
     const colArr = ctx.colorArray;
-    if (colArr.enabled && colArr.pointer) {
+    if (colArr.enabled && colArr.address) {
         if (cvaUsable(ctx, CVA_COLOR, lo, hi)) {
             cvaFill(ctx, v, CVA_COLOR, lo, hi);
             gatherFromCache(ctx, CVA_COLOR, idx, count, dst, dstBase, SLOT_COLOR);
@@ -737,7 +752,7 @@ export function gatherVertices(
     }
 
     const nrmArr = ctx.normalArray;
-    if (nrmArr.enabled && nrmArr.pointer) {
+    if (nrmArr.enabled && nrmArr.address) {
         if (cvaUsable(ctx, CVA_NORMAL, lo, hi)) {
             cvaFill(ctx, v, CVA_NORMAL, lo, hi);
             gatherFromCache(ctx, CVA_NORMAL, idx, count, dst, dstBase, SLOT_NORMAL);
@@ -763,7 +778,7 @@ function gatherUnit(
     unit: number, cvaSlot: number, dstSlot: number, lo: number, hi: number,
 ): void {
     const arr = ctx.texCoordArrays[unit];
-    if (arr.enabled && arr.pointer) {
+    if (arr.enabled && arr.address) {
         if (cvaUsable(ctx, cvaSlot, lo, hi)) {
             cvaFill(ctx, v, cvaSlot, lo, hi);
             gatherFromCache(ctx, cvaSlot, idx, count, dst, dstBase, dstSlot);

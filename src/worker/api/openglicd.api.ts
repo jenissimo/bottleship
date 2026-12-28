@@ -6,24 +6,94 @@
 
 import type { FunctionDescriptor, ModuleDescriptor, ParameterDescriptor } from "./types";
 
-const u = (name: string): ParameterDescriptor => ({ name, type: "u32" });
-const i = (name: string): ParameterDescriptor => ({ name, type: "i32" });
-const p = (name: string): ParameterDescriptor => ({ name, type: "ptr" });
+/**
+ * OpenGL functions by the version that brought them, then by their parameters: u and i are 32-bit
+ * integers, f a float, d a double, p a pointer; "=" stands for a result.
+ */
+export const OPENGL_FUNCTIONS: Readonly<Record<number, Readonly<Record<string, string>>>> = {
+    15: {
+        "uu": "glBindBuffer",
+        "ip": "glDeleteBuffers glGenBuffers",
+        "u=": "glIsBuffer glUnmapBuffer",
+        "uipu": "glBufferData",
+        "uiip": "glBufferSubData glGetBufferSubData",
+        "uu=": "glMapBuffer",
+        "uup": "glGetBufferParameteriv glGetBufferPointerv",
+    },
+    20: {
+        "=": "glCreateProgram",
+        "u=": "glCreateShader glIsProgram glIsShader",
+        "u": "glCompileShader glDeleteProgram glDeleteShader glDisableVertexAttribArray glEnableVertexAttribArray glLinkProgram glUseProgram glValidateProgram",
+        "uu": "glAttachShader glDetachShader",
+        "up=": "glGetAttribLocation glGetUniformLocation",
+        "uup": "glBindAttribLocation glGetProgramiv glGetShaderiv glGetVertexAttribdv glGetVertexAttribfv glGetVertexAttribiv glGetVertexAttribPointerv",
+        "uip": "glGetUniformfv glGetUniformiv",
+        "uipp": "glGetAttachedShaders glGetProgramInfoLog glGetShaderInfoLog glGetShaderSource glShaderSource",
+        "uuipppp": "glGetActiveAttrib glGetActiveUniform",
+        "uiuuip": "glVertexAttribPointer",
+        "if": "glUniform1f", "iff": "glUniform2f", "ifff": "glUniform3f", "iffff": "glUniform4f",
+        "ii": "glUniform1i", "iii": "glUniform2i", "iiii": "glUniform3i", "iiiii": "glUniform4i",
+        "iip": "glUniform1fv glUniform2fv glUniform3fv glUniform4fv glUniform1iv glUniform2iv glUniform3iv glUniform4iv",
+        "iiup": "glUniformMatrix2fv glUniformMatrix3fv glUniformMatrix4fv",
+        "uf": "glVertexAttrib1f", "uff": "glVertexAttrib2f", "ufff": "glVertexAttrib3f", "uffff": "glVertexAttrib4f",
+        "ud": "glVertexAttrib1d", "udd": "glVertexAttrib2d", "uddd": "glVertexAttrib3d", "udddd": "glVertexAttrib4d",
+        "ui": "glVertexAttrib1s", "uii": "glVertexAttrib2s", "uiii": "glVertexAttrib3s", "uiiii": "glVertexAttrib4s", "uuuuu": "glVertexAttrib4Nub",
+        "up": "glVertexAttrib1fv glVertexAttrib2fv glVertexAttrib3fv glVertexAttrib4fv glVertexAttrib1dv glVertexAttrib2dv glVertexAttrib3dv glVertexAttrib4dv"
+            + " glVertexAttrib1sv glVertexAttrib2sv glVertexAttrib3sv glVertexAttrib4sv glVertexAttrib4bv glVertexAttrib4iv glVertexAttrib4ubv glVertexAttrib4uiv"
+            + " glVertexAttrib4usv glVertexAttrib4Nbv glVertexAttrib4Niv glVertexAttrib4Nsv glVertexAttrib4Nubv glVertexAttrib4Nuiv glVertexAttrib4Nusv",
+    },
+    21: {
+        "iiup": "glUniformMatrix2x3fv glUniformMatrix2x4fv glUniformMatrix3x2fv glUniformMatrix3x4fv glUniformMatrix4x2fv glUniformMatrix4x3fv",
+    },
+    30: {
+        "u": "glBindVertexArray",
+        "u=": "glIsVertexArray",
+        "ip": "glDeleteVertexArrays glGenVertexArrays",
+        "uu=": "glGetStringi",
+        "up=": "glGetFragDataLocation",
+        "uuu": "glBindBufferBase glVertexAttribI2ui",
+        "uuuii": "glBindBufferRange",
+        "uup": "glBindFragDataLocation glGetIntegeri_v glGetVertexAttribIiv glGetVertexAttribIuiv",
+        "uip": "glGetUniformuiv",
+        "uii": "glFlushMappedBufferRange glVertexAttribI2i",
+        "uiiu=": "glMapBufferRange",
+        "uiuip": "glVertexAttribIPointer",
+        "iu": "glUniform1ui", "iuu": "glUniform2ui", "iuuu": "glUniform3ui", "iuuuu": "glUniform4ui",
+        "iip": "glUniform1uiv glUniform2uiv glUniform3uiv glUniform4uiv",
+        "ui": "glVertexAttribI1i", "uiii": "glVertexAttribI3i", "uiiii": "glVertexAttribI4i",
+        "uu": "glVertexAttribI1ui", "uuuu": "glVertexAttribI3ui", "uuuuu": "glVertexAttribI4ui",
+        "up": "glVertexAttribI1iv glVertexAttribI2iv glVertexAttribI3iv glVertexAttribI4iv glVertexAttribI1uiv glVertexAttribI2uiv glVertexAttribI3uiv"
+            + " glVertexAttribI4uiv glVertexAttribI4bv glVertexAttribI4sv glVertexAttribI4ubv glVertexAttribI4usv",
+    },
+    31: {
+        "up=": "glGetUniformBlockIndex",
+        "uuu": "glUniformBlockBinding",
+        "uuup": "glGetActiveUniformBlockiv",
+        "uuipp": "glGetActiveUniformBlockName glGetActiveUniformName",
+        "uipp": "glGetUniformIndices",
+        "uipup": "glGetActiveUniformsiv",
+        "uuiii": "glCopyBufferSubData",
+    },
+};
 
-const gl = (name: string, params: ParameterDescriptor[], returnType: "u32" | "void" = "void"): FunctionDescriptor => ({
-    name, params, returnType, callingConvention: "stdcall",
-});
+const WGL_FUNCTIONS: Readonly<Record<string, string>> = {
+    // WGL_ARB_pixel_format, WGL_ARB_create_context
+    "uppupp=": "wglChoosePixelFormatARB",
+    "uiiupp=": "wglGetPixelFormatAttribivARB wglGetPixelFormatAttribfvARB",
+    "uup=": "wglCreateContextAttribsARB",
+};
+
+const TYPES: Readonly<Record<string, ParameterDescriptor["type"]>> = { u: "u32", i: "i32", f: "f32", d: "f64", p: "ptr" };
+
+const describe = (functions: Readonly<Record<string, string>>): FunctionDescriptor[] =>
+    Object.entries(functions).flatMap(([signature, names]) => names.split(" ").map(name => ({
+        name,
+        params: [...signature.replace("=", "")].map((letter, index) => ({ name: `arg${index}`, type: TYPES[letter] })),
+        returnType: signature.endsWith("=") ? "u32" : "void",
+        callingConvention: "stdcall",
+    })));
 
 export const openglIcdModule: ModuleDescriptor = {
     name: "openglicd",
-    functions: [
-        // WGL_ARB_pixel_format, WGL_ARB_create_context
-        gl("wglChoosePixelFormatARB", [u("hdc"), p("intAttribs"), p("floatAttribs"), u("maxFormats"), p("formats"), p("numFormats")], "u32"),
-        gl("wglGetPixelFormatAttribivARB", [u("hdc"), i("pixelFormat"), i("layerPlane"), u("count"), p("attributes"), p("values")], "u32"),
-        gl("wglGetPixelFormatAttribfvARB", [u("hdc"), i("pixelFormat"), i("layerPlane"), u("count"), p("attributes"), p("values")], "u32"),
-        gl("wglCreateContextAttribsARB", [u("hdc"), u("shareContext"), p("attribs")], "u32"),
-
-        // OpenGL 3.0
-        gl("glGetStringi", [u("name"), u("index")], "u32"),
-    ],
+    functions: [...describe(WGL_FUNCTIONS), ...Object.values(OPENGL_FUNCTIONS).flatMap(describe)],
 };

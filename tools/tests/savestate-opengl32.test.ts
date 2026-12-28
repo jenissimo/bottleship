@@ -12,10 +12,11 @@ import { CF_POLYGON_OFFSET_FACTOR, CF_POLYGON_OFFSET_UNITS, CMD_F32, LEGACY_CMD_
 import { createCvaState } from "../../src/worker/modules/opengl32/client-arrays";
 import { createWglState } from "../../src/worker/modules/opengl32/wgl";
 import {
-    GL_ARRAY_POINTER_FIELDS, GL_CVA_ATTRIB_FIELDS, GL_CVA_FIELDS, GL_DISPLAY_LIST_FIELDS, GL_LIGHT_FIELDS,
+    GL_CVA_ATTRIB_FIELDS, GL_CVA_FIELDS, GL_DISPLAY_LIST_FIELDS, GL_LIGHT_FIELDS,
     GL_MATRIX_STACK_FIELDS, GL_TEXGEN_FIELDS, GL_TEXTURE_FIELDS, GL_TEXTURE_UNIT_FIELDS, OPENGL_CONTEXT_FIELDS,
     WGL_BINDING_FIELDS, WGL_CONTEXT_FIELDS, WGL_STATE_FIELDS,
 } from "../../src/worker/modules/opengl32/savestate";
+import { GL_ARRAY_POINTER_FIELDS } from "../../src/worker/modules/opengl32/savestate-objects";
 import { preserveMemBinding } from "./helpers/scoped-process-state";
 
 preserveMemBinding();
@@ -88,6 +89,14 @@ function makeRig(mem: Uint8Array = new Uint8Array(1 << 20)): Rig {
         gl, mem, ctx: gl.getContext()!, participant, off,
         call: (name, ...args) => gl.exports[name]!(null as never, mem, args as never) as number,
     };
+}
+
+/** Takes a saved context back to the time when its arrays were plain fields. */
+function withoutObjects(context: Record<string, SaveValue>): void {
+    const { vertexArrays } = context.objects as unknown as { vertexArrays: { fixed: Record<string, SaveValue>[] }[] };
+    const [vertexArray, normalArray, colorArray, ...texCoordArrays] = vertexArrays[0].fixed.map(({ buffer: _, ...array }) => array);
+    delete context.objects;
+    Object.assign(context, { vertexArray, normalArray, colorArray, texCoordArrays });
 }
 
 function buildScene(r: Rig): void {
@@ -551,6 +560,7 @@ describe("opengl32 savestate participant", () => {
         const { saved, graph } = capture(r);
         const old = structuredClone(saved) as { context: Record<string, SaveValue>; wgl: { contexts: [number, Record<string, SaveValue>][] } };
         delete old.context.offer;
+        withoutObjects(old.context);
         old.context.stringCache = [[0x1F02, 0x5000]];
         for (const [, entry] of old.wgl.contexts) delete entry.offer;
         const migration = savestateParticipants.migrationFor("opengl32", { version: 5, schemaHash: "2ca1f5508ce65350" })!;
@@ -561,10 +571,29 @@ describe("opengl32 savestate participant", () => {
         expect(bytes(capture(restored).saved)).toBe(bytes(saved));
     });
 
-    test("the schema is version 6 with a pinned hash", () => {
+    test("a version 6 save keeps its fixed-function arrays", () => {
         const r = makeRig();
-        expect(r.participant.version).toBe(6);
-        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 6, schemaHash: "7d0494a4dff2a740" });
+        buildScene(r);
+        r.call("glVertexPointer", 3, 0x1406, 24, 0x4000);
+        r.call("glEnableClientState", 0x8074);
+        r.call("glClientActiveTexture", 0x84C1);
+        r.call("glTexCoordPointer", 2, 0x1402, 8, 0x5000);
+        const { saved, graph } = capture(r);
+        const old = structuredClone(saved) as { context: Record<string, SaveValue> };
+        withoutObjects(old.context);
+        const migration = savestateParticipants.migrationFor("opengl32", { version: 6, schemaHash: "7d0494a4dff2a740" })!;
+        const restored = makeRig();
+        restoreInto(restored, migration.migrate(old as unknown as SaveValue), graph);
+        expect(restored.ctx.vertexArray).toMatchObject({ size: 3, stride: 24, pointer: 0x4000, enabled: true, buffer: null });
+        expect(restored.ctx.texCoordArrays[1]).toMatchObject({ size: 2, type: 0x1402, stride: 8, pointer: 0x5000, enabled: false });
+        expect(restored.ctx.vertexArray).toBe(restored.ctx.objects.vertexArray.fixed.vertex);
+        expect(bytes(capture(restored).saved)).toBe(bytes(saved));
+    });
+
+    test("the schema is version 7 with a pinned hash", () => {
+        const r = makeRig();
+        expect(r.participant.version).toBe(7);
+        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 7, schemaHash: "ee465be233d41992" });
     });
 });
 
