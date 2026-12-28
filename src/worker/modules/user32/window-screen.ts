@@ -1,16 +1,18 @@
-/** What moving, showing and hiding a window of an i386 program does to the flat overlay and its device contexts. */
+/** What moving, showing, hiding and destroying a window of an i386 program does to the flat overlay and everything else that we keep for it. */
 import { System } from '../../core/system';
 import { refreshHostView } from '../../runtime/windowing/host-view-policy';
 import type { WindowGuest, WindowScreen } from '../../winapi/user32/user-guest';
 import { UserGuest32 } from '../../winapi/user32/user-guest32';
-import { isAnimateControlWindow, onAnimateShowWindow } from './animate-control';
+import { clearMciWndState } from '../msvfw32-mciwnd';
+import { clearAnimateState, isAnimateControlWindow, onAnimateShowWindow } from './animate-control';
+import { resetControlInteractionState } from './control-interaction';
 import { applyComboBoxClosedHeight } from './controls';
 import { noteDialogOverlayCandidate } from './dialog-overlay';
 import { eraseHiddenWindowPixels, repaintDialogAfterContentChange, repaintDialogOverlayIfVisible, requestGuestDialogPaint } from './dialog-paint';
 import { hasPendingUpdate } from './paint-region';
-import { hasSystemControlChildren, isEffectivelyVisible, type WindowInfo } from './shared-state';
+import { finalizeWindowDestroy, hasSystemControlChildren, isEffectivelyVisible, killWindowTimers, type WindowInfo } from './shared-state';
 import { syncWindowDCsToGeometry } from './window-dc-geometry';
-import { guestWndProcOf } from './window-guest';
+import { guestWndProcOf, post } from './window-guest';
 
 const WM_PAINT = 0x000F;
 const WS_CHILD = 0x40000000;
@@ -62,6 +64,16 @@ class WindowGuest32 extends UserGuest32 implements WindowGuest {
     receives(hwnd: number): boolean { return guestWndProcOf(hwnd) !== 0; }
     allocate(size: number): number { return System.getInstance().process?.memory.alloc(size, 'HEAP', 'rw') ?? 0; }
     release(address: number): void { System.getInstance().process?.memory.free(address); }
+    post = post;
+
+    retire({ handle, nativeClassName }: WindowInfo): void {
+        killWindowTimers(handle);
+        clearAnimateState(handle);
+        clearMciWndState(handle);
+        if (nativeClassName === '#32770') resetControlInteractionState();
+    }
+
+    forget(hwnd: number): void { finalizeWindowDestroy(hwnd); }
 }
 
 // @transient(holds the call being answered, and only until it is answered)

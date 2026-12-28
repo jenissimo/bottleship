@@ -39,7 +39,11 @@ import { invokeOverlayRepairRepaint } from './control-interaction';
 import { paintTraceEnabled, logOverlayMutation } from './paint-trace';
 
 const WS_CHILD = 0x40000000;
+const WS_MINIMIZE = 0x20000000;
 const WS_CAPTION = 0x00c00000;
+
+/** Not hidden, not an icon and not on its way out. */
+const isShown = (win: WindowInfo): boolean => win.visible && (win.style & WS_MINIMIZE) === 0 && !win.pendingDestroy;
 
 // @transient(overlay-form marks, re-derived when the form is shown again or after a restore)
 const overlayForms = new Set<number>();
@@ -198,7 +202,7 @@ export function ownsGameSurface(hwnd: number): boolean {
 export function floatsOverGameWindow(win: WindowInfo): boolean {
     const area = win.width * win.height;
     for (const other of windows.values()) {
-        if (other.handle === win.handle || !other.visible || other.pendingDestroy) continue;
+        if (other.handle === win.handle || !isShown(other)) continue;
         if ((other.style & WS_CHILD) !== 0 || other.nativeClassName === '#32770' || hasOverlayForm(other.handle)) continue;
         if (other.width * other.height > area) return true;
     }
@@ -291,7 +295,7 @@ export function getWindowVisualBounds(hwnd: number): DialogOverlayRect | null {
         visited.add(h);
         const w = windows.get(h);
         if (!w) return;
-        // Skip invisible/being-destroyed descendants (but always include the root
+        // Skip invisible/minimized/being-destroyed descendants (but always include the root
         // itself). Our owned-popup dialogs (e.g. an "Advanced" sub-dialog) are linked
         // via the same parent/children[] fields as real template child controls, so an
         // owner's bounds would otherwise transiently swell to include a just-hidden or
@@ -300,7 +304,7 @@ export function getWindowVisualBounds(hwnd: number): DialogOverlayRect | null {
         // child is still structurally listed but already invisible. Nothing is drawn
         // there, so it must not stretch the background fill / erase rect either,
         // or a plain empty rect is left oversized until the next unrelated full repaint.
-        if (h !== hwnd && (!w.visible || w.pendingDestroy)) return;
+        if (h !== hwnd && !isShown(w)) return;
         const { x, y } = getAbsoluteWindowPosition(w);
         const own: DialogOverlayRect = { x, y, w: w.width, h: w.height };
         const drawn = clip ? intersectOverlayRects(own, clip) : own;
@@ -720,7 +724,7 @@ export function getLiveDialogOverlays(renderActive?: RenderActive | null): Array
  * bug in our own window bookkeeping, to be fixed there rather than compensated here.
  */
 export function dialogNeedsPointMouseRouting(win: WindowInfo): boolean {
-    if (!win.visible || win.pendingDestroy) return false;
+    if (!isShown(win)) return false;
     if (win.nativeClassName !== '#32770') {
         // Plain window hosting system controls: point-route only while it's the
         // live overlay over a game-owned screen (windowed mode routes normally).
@@ -766,7 +770,7 @@ export function resolveMouseTargetHwnd(screenX: number, screenY: number): number
     const wm = System.getInstance().windowManager;
     for (const hwnd of wm.getZOrder()) {
         const win = wm.getWindow(hwnd);
-        if (!win?.visible || (win.style & WS_CHILD) !== 0) continue;
+        if (!win?.visible || (win.style & (WS_CHILD | WS_MINIMIZE)) !== 0) continue;
         const r = win.rect;
         if (screenX < r.x || screenY < r.y || screenX >= r.x + r.w || screenY >= r.y + r.h) continue;
         return hwnd;

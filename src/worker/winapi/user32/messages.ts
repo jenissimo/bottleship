@@ -48,7 +48,6 @@ function postMessage(guest: UserGuest, hwnd: number, message: number,
     }
     // It belongs to another process, which would read the message.
     if (hwnd === DESKTOP_HWND) return 1;
-    // Not isWindow: a window still takes messages while it handles WM_DESTROY.
     if (!guest.windows.getWindow(hwnd)) return fail(guest, ERROR_INVALID_WINDOW_HANDLE);
     post(guest, hwnd, 0, message, wParam, wUpper, lParam, lUpper);
     return 1;

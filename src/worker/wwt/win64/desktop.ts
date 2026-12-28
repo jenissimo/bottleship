@@ -12,6 +12,7 @@ import { ACTIVATION_EXPORTS } from "../../winapi/user32/activation";
 import { CLIPBOARD_EXPORTS, resetClipboard } from "../../winapi/user32/clipboard";
 import { CURSOR_EXPORTS } from "../../winapi/user32/cursor";
 import { defaultProcedure } from "../../winapi/user32/default-procedure";
+import { DESTROY_EXPORTS, endThreadWindows } from "../../winapi/user32/destroy";
 import { MSG, POST_EXPORTS, writeMessage } from "../../winapi/user32/messages";
 import { DPI_AWARENESS_EXPORTS, METRIC_EXPORTS } from "../../winapi/user32/metrics";
 import type { Sending } from "../../winapi/user32/sending";
@@ -32,10 +33,10 @@ import { installWindowResources } from "./window-resources";
 import { readString } from "./modules";
 import { defineSending, defineShared } from "./shared";
 
-const WM_CREATE = 1, WM_DESTROY = 2, WM_MOVE = 3, WM_SIZE = 5, WM_PAINT = 15, WM_CLOSE = 16;
+const WM_CREATE = 1, WM_MOVE = 3, WM_SIZE = 5, WM_PAINT = 15;
 const WM_SETCURSOR = 0x20;
-const WM_NCCREATE = 0x81, WM_NCDESTROY = 0x82, WM_KEYDOWN = 0x100, WM_CHAR = 0x102;
-const ERROR_INVALID_WINDOW_HANDLE = 1400, ERROR_CANNOT_FIND_WND_CLASS = 1407;
+const WM_NCCREATE = 0x81, WM_KEYDOWN = 0x100, WM_CHAR = 0x102;
+const ERROR_CANNOT_FIND_WND_CLASS = 1407;
 const CW_USEDEFAULT = -2147483648;
 const WS_POPUP = 0x80000000, WS_CHILD = 0x40000000, WS_MINIMIZE = 0x20000000, WS_VISIBLE = 0x10000000, WS_MAXIMIZE = 0x01000000;
 const SW_SHOWMINIMIZED = 2, SW_SHOWMAXIMIZED = 3, SW_SHOW = 5;
@@ -85,14 +86,13 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, pro
     kernel("GetCurrentProcess", () => -1n);
     kernel("GetCurrentThread", () => -2n);
 
-    function drop(hwnd: number): number {
+    function drop(hwnd: number): void {
         handles.delete(hwnd);
         procedures.delete(hwnd);
         state.drop(hwnd);
         gdi.drop(hwnd);
-        const result = +windows.destroyWindow(hwnd);
+        windows.destroyWindow(hwnd);
         desktop.refreshHostView?.();
-        return result;
     }
     function send(hwnd: number, message: number, wp: bigint, lp: bigint, complete: Procedure): Win64Result {
         const address = procedures.get(hwnd);
@@ -116,12 +116,6 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, pro
             return finish(step.value);
         };
         return advance(0n);
-    }
-    function destroy(hwnd: number, closing = false): Win64Result {
-        return send(hwnd, WM_DESTROY, 0n, 0n, () => send(hwnd, WM_NCDESTROY, 0n, 0n, () => {
-            const destroyed = drop(hwnd);
-            return closing ? 0 : destroyed;
-        }));
     }
     /** The end of CreateWindowEx: the window hears of its size and becomes visible. False if a procedure has destroyed it. */
     function* appear(view: WindowView, command: number | undefined): Sending<boolean> {
@@ -151,12 +145,10 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, pro
         if (message === 0x84) return 1; // HTCLIENT
         if (message === WM_SETCURSOR) return setCursorMessage(hwnd, wp, lp, result => result);
         if (message === WM_PAINT) windows.clearPaintMessage(hwnd);
-        if (message === WM_CLOSE && handles.has(hwnd)) return destroy(hwnd, true);
         const answer = defaultProcedure(guest, hwnd, message, Number(BigInt.asUintN(32, wp)), Number(lp)) ?? 0;
         return typeof answer === "number" ? answer : converse(answer, result => result);
     }
 
-    user("DestroyWindow", c => handles.has(c.u32(0)) ? destroy(c.u32(0)) : fail(c, ERROR_INVALID_WINDOW_HANDLE));
     const exits = new Map<number, { exitCode: number }>();
     const quit: QuitSource = {
         pending: tid => exits.get(tid) ?? null,
@@ -188,12 +180,16 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, pro
             catch { return 0; }
         },
         release: (address: number) => { memory.free(BigInt(address)); },
+        post: (hwnd: number, message: number, wParam: number, lParam: number) => { windows.postMessage(hwnd, message, wParam, lParam); },
+        // Timers and dialogs of ours do not exist here.
+        retire() {},
+        forget: drop,
     });
     defineShared(imports, "user32.dll", guest, {
         ...CLIPBOARD_EXPORTS, ...METRIC_EXPORTS, ...DPI_AWARENESS_EXPORTS, ...USER_ATOM_EXPORTS, ...POST_EXPORTS,
         ...WINDOW_EXPORTS, ...CURSOR_EXPORTS,
     });
-    defineSending(imports, "user32.dll", guest, { ...ACTIVATION_EXPORTS, ...WINDOW_POS_EXPORTS, ...SHOW_WINDOW_EXPORTS }, converse);
+    defineSending(imports, "user32.dll", guest, { ...ACTIVATION_EXPORTS, ...WINDOW_POS_EXPORTS, ...SHOW_WINDOW_EXPORTS, ...DESTROY_EXPORTS }, converse);
     windows.registerActivationObserver(recordLastActive);
     user("GetKeyState", c => input.getKeyState(c.u32(0)));
     user("TranslateMessage", c => {
@@ -325,6 +321,7 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, pro
     return {
         stats,
         quit,
+        endThread: (tid: number) => { endThreadWindows(guest, tid); },
         dispose() {
             exits.clear();
             dialogs.dispose();
