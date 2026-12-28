@@ -119,11 +119,14 @@ describe("scheduler/thread worker time", () => {
         pause(false);
         expect(s.getThreadCpuMs()[1]).toBe(5);
 
+        any.bootstrapUntilFirstWait.add(1);
+        any.bootstrapRan.set(1, [0, 0]);
         clock += 3;
         pause(true);
         clock += 3000;
         pause(false);
         expect(s.getThreadCpuMs()[1]).toBe(8);
+        expect(any.bootstrapPreferenceSpent(any.threads.get(1), cpu)).toBe(false);
     });
 
     test("instructions retired before the engine stops are kept", () => {
