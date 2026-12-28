@@ -23,21 +23,16 @@ import {
     GL_COMPRESSED_RGB_S3TC_DXT1_EXT, GL_COMPRESSED_RGBA_S3TC_DXT1_EXT,
     GL_COMPRESSED_RGBA_S3TC_DXT3_EXT, GL_COMPRESSED_RGBA_S3TC_DXT5_EXT,
 } from "./constants";
+import { bitsToF32 } from "./by-value";
+import { capabilitiesOf } from "./capabilities";
+import { GL_MAX_TEXTURE_MAX_ANISOTROPY, GL_TEXTURE_MAX_ANISOTROPY } from "./extensions";
+import { fail } from "./objects";
 import { Logger, LogCategory } from "../../core/logger";
 import {
     decodeOpenGLCompressedTextureToRgba8,
     decodeOpenGLPixelsToRgba8,
     isOpenGLCompressedTextureFormat,
 } from "../../backends/webgpu/shared/texture-formats";
-
-/** @transient(float bit-conversion scratch, written before every read) */
-const _f32ab = new ArrayBuffer(4);
-/** @transient(view over the float bit-conversion scratch) */
-const _f32dv = new DataView(_f32ab);
-function bitsToF32(bits: number): number {
-    _f32dv.setUint32(0, bits >>> 0, true);
-    return _f32dv.getFloat32(0, true);
-}
 
 export function convertPixelsToRGBA8(
     mem: Uint8Array,
@@ -181,7 +176,7 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
             tex = {
                 id, width: 0, height: 0, internalFormat: GL_RGBA,
                 data: null, wrapS: GL_REPEAT, wrapT: GL_REPEAT,
-                minFilter: GL_NEAREST, magFilter: GL_NEAREST,
+                minFilter: GL_NEAREST, magFilter: GL_NEAREST, maxAnisotropy: 1,
                 dirty: false, gpuVersion: 0,
             };
             ctx.textures.set(id, tex);
@@ -522,40 +517,30 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
         return 0;
     };
 
-    exports['glTexParameteri'] = (_c, _m, args): number => {
-        const target = args[0] >>> 0;
-        const pname = args[1] >>> 0;
-        const param = args[2] | 0;
-        if (!isSupportedTextureTarget(target)) return 0;
-        const texId = boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit]);
-        const tex = ensureTexture(texId);
+    /** Every parameter we have is one value, whichever call brings it; null for memory that cannot be read. */
+    function setTextureParameter(target: number, pname: number, value: number | null): 0 {
+        if (!isSupportedTextureTarget(target) || value === null) return 0;
+        const tex = ensureTexture(boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit]));
         switch (pname) {
-            case GL_TEXTURE_WRAP_S: tex.wrapS = param; break;
-            case GL_TEXTURE_WRAP_T: tex.wrapT = param; break;
-            case GL_TEXTURE_MAG_FILTER: tex.magFilter = param; break;
-            case GL_TEXTURE_MIN_FILTER: tex.minFilter = param; break;
+            case GL_TEXTURE_WRAP_S: tex.wrapS = value | 0; break;
+            case GL_TEXTURE_WRAP_T: tex.wrapT = value | 0; break;
+            case GL_TEXTURE_MAG_FILTER: tex.magFilter = value | 0; break;
+            case GL_TEXTURE_MIN_FILTER: tex.minFilter = value | 0; break;
+            case GL_TEXTURE_MAX_ANISOTROPY:
+                if (!(GL_MAX_TEXTURE_MAX_ANISOTROPY in capabilitiesOf(ctx.offer).limits)) break;
+                if (!(value >= 1)) return fail(ctx, GL_INVALID_VALUE);
+                tex.maxAnisotropy = value;
+                break;
         }
         return 0;
-    };
+    }
 
-    exports['glTexParameterf'] = (_c, _m, args): number => {
-        const target = args[0] >>> 0;
-        const pname = args[1] >>> 0;
-        const param = bitsToF32(args[2]) | 0;
-        if (!isSupportedTextureTarget(target)) return 0;
-        const texId = boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit]);
-        const tex = ensureTexture(texId);
-        switch (pname) {
-            case GL_TEXTURE_WRAP_S: tex.wrapS = param; break;
-            case GL_TEXTURE_WRAP_T: tex.wrapT = param; break;
-            case GL_TEXTURE_MAG_FILTER: tex.magFilter = param; break;
-            case GL_TEXTURE_MIN_FILTER: tex.minFilter = param; break;
-        }
-        return 0;
-    };
-
-    exports['glTexParameterfv'] = (): number => 0;
-    exports['glTexParameteriv'] = (): number => 0;
+    exports['glTexParameteri'] = (_c, _m, args): number => setTextureParameter(args[0] >>> 0, args[1] >>> 0, args[2] | 0);
+    exports['glTexParameterf'] = (_c, _m, args): number => setTextureParameter(args[0] >>> 0, args[1] >>> 0, bitsToF32(args[2]));
+    exports['glTexParameteriv'] = (_c, _m, args): number =>
+        setTextureParameter(args[0] >>> 0, args[1] >>> 0, Mem.readInt32(args[2] >>> 0));
+    exports['glTexParameterfv'] = (_c, _m, args): number =>
+        setTextureParameter(args[0] >>> 0, args[1] >>> 0, Mem.readFloat32(args[2] >>> 0));
 
     exports['glTexImage1D'] = (): number => 0;
     exports['glTexSubImage1D'] = (): number => 0;

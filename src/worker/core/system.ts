@@ -537,6 +537,7 @@ export class System {
             dispatcher.discardSehContextsFor(tid);
             disconnectApartment(this.process, tid);
             comApartments.leaveThread(tid);
+            if (!this.isExiting) this.windowManager.threadEnded(tid);
         };
         this.scheduler.onHasMessageWaiters = () => this.windowManager.hasWaiters() || hasWaitingModalPump();
         this.scheduler.onThreadOwnsSuspendedFrame = (threadId) => {

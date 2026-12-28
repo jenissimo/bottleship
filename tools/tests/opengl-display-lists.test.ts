@@ -7,6 +7,7 @@ import { captureOpenGL, createRestoreDebt, OPENGL32_SCHEMA, restoreOpenGL } from
 import { createWglState } from "../../src/worker/modules/opengl32/wgl";
 import { openGLRig } from "./helpers/opengl-rig";
 import { preserveMemBinding } from "./helpers/scoped-process-state";
+import { doubleWords } from "./helpers/stack-words";
 
 preserveMemBinding();
 
@@ -342,7 +343,7 @@ describe("baked lists", () => {
         const value = (): number => bits(random(9) / 8);
         const attribute = (): [string, ...number[]] => [
             ["glColor3f", value(), value(), value()], ["glColor4ub", random(256), random(256), random(256), random(256)], ["glColor3s", random(32768), -random(32768), 0],
-            ["glNormal3f", value(), value(), value()], ["glNormal3b", random(128), -random(128), 0], ["glTexCoord2f", value(), value()], ["glTexCoord1d", random(9) / 8],
+            ["glNormal3f", value(), value(), value()], ["glNormal3b", random(128), -random(128), 0], ["glTexCoord2f", value(), value()], ["glTexCoord1d", ...doubleWords(random(9) / 8)],
             ["glMultiTexCoord2f", GL_TEXTURE0 + random(3), value(), value()], ["glMultiTexCoord1i", GL_TEXTURE0 + 1, random(9)],
         ][random(9)] as [string, ...number[]];
         const calls: [string, ...number[]][] = seed % 2 ? []
@@ -394,6 +395,18 @@ describe("baked lists", () => {
     });
 });
 
+test("a form with fewer coordinates sets the others to 0, 0, 1", () => {
+    const r = openGLRig();
+    floats(r, DATA, .5, .25);
+    for (const [name, ...args] of [["glTexCoord2f", bits(.5), bits(.25)], ["glTexCoord2fv", DATA], ["glMultiTexCoord2fv", GL_TEXTURE0, DATA]] as [string, ...number[]][]) {
+        r.call("glTexCoord4f", bits(9), bits(9), bits(9), bits(9));
+        r.call(name, ...args);
+        expect([...r.context().currentTexCoord[0]], name).toEqual([.5, .25, 0, 1]);
+    }
+    r.call("glTexCoord1iv", DATA + 8);
+    expect([...r.context().currentTexCoord[0]]).toEqual([0, 0, 0, 1]);
+});
+
 test("texture coordinates: glTexCoord is unit 0 whatever unit is active, and every glMultiTexCoord works", () => {
     const r = openGLRig();
     r.call("glActiveTexture", GL_TEXTURE0 + 1);
@@ -409,7 +422,7 @@ test("texture coordinates: glTexCoord is unit 0 whatever unit is active, and eve
         const expected = values.map((value, at) => at < count ? value : at === 3 ? 1 : 0);
         write[type](values);
         currentTexCoord[1].fill(9);
-        r.call(`glMultiTexCoord${count}${type}`, GL_TEXTURE0 + 1, ...values.slice(0, count).map(value => type === "f" ? bits(value) : value));
+        r.call(`glMultiTexCoord${count}${type}`, GL_TEXTURE0 + 1, ...values.slice(0, count).flatMap(value => type === "f" ? bits(value) : type === "d" ? doubleWords(value) : value));
         expect([type, count, ...currentTexCoord[1]]).toEqual([type, count, ...expected]);
         currentTexCoord[1].fill(9);
         r.call(`glMultiTexCoord${count}${type}v`, GL_TEXTURE0 + 1, DATA);

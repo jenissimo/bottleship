@@ -11,7 +11,7 @@ import { paintChildControls, repaintChildControls, restoreClientUnderStampedCont
 import { registerOwnedPopupRestamper } from './paint-hooks';
 import { registerFullDialogRepainter, registerOverlayRepairRepainter } from './control-interaction';
 import { getWindowVisualBounds, eraseDialogOverlay, isGameContentOnScreen, isScreenOwnerWindow, repairOverlayWindowsOverlappingRect } from './dialog-overlay';
-import { invalidateWindow, hasPendingUpdate, type ClientRect } from './paint-region';
+import { clearWindowUpdate, invalidateWindow, hasPendingUpdate, type ClientRect } from './paint-region';
 import type { GDIContext } from '../gdi32/context';
 import { paintTraceEnabled, logPaintRequest, logOverlayMutation, logChromeStamp } from './paint-trace';
 import { getSystemColorRef, COLOR_BTNFACE_INDEX } from './system';
@@ -195,6 +195,25 @@ function requestDefaultDialogPaint(win: WindowInfo): void {
     }
 }
 
+function dropChromeDeadline(hwnd: number): void {
+    clearTimeout(chromeDeadlines.get(hwnd));
+    chromeDeadlines.delete(hwnd);
+}
+
+/**
+ * DefDlgProc's own paint for a WM_PAINT that the dialog procedure has declined. A dialog that comes
+ * back to the screen has no other: its pixels are gone, and the deadline is only for the first paint.
+ * No code of the program runs here, so it draws neither the background nor the controls that the program owns.
+ */
+export function paintDeclinedDialog(hwnd: number): void {
+    const win = windows.get(hwnd);
+    if (!win || !hasPendingUpdate(hwnd) || !isEffectivelyVisible(win) || win.guestCustomPaint || win.guestValidatedPaint) return;
+    if (win.overlayOnFlipScreen && hasOnlySubclassedDialogControls(win)) return;
+    dropChromeDeadline(hwnd);
+    clearWindowUpdate(hwnd);
+    paintDialogToOverlay(hwnd, 'full');
+}
+
 /**
  * UpdateWindow's tail: run DefDlgProc's own paint NOW, because the window's WM_PAINT has
  * just been delivered by hand rather than left to a pump.
@@ -207,11 +226,7 @@ function requestDefaultDialogPaint(win: WindowInfo): void {
  * else-branch, not a substitute for it.
  */
 export function completeDefaultDialogPaint(dialogHwnd: number): void {
-    const timer = chromeDeadlines.get(dialogHwnd);
-    if (timer !== undefined) {
-        clearTimeout(timer);
-        chromeDeadlines.delete(dialogHwnd);
-    }
+    dropChromeDeadline(dialogHwnd);
     const win = windows.get(dialogHwnd);
     if (!win || win.pendingDestroy || !isEffectivelyVisible(win)) return;
     if (win.paintCycleRan || win.guestCustomPaint || win.guestValidatedPaint || !hasPendingUpdate(dialogHwnd)) return;

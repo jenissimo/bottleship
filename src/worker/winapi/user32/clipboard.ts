@@ -7,7 +7,7 @@ import {
     ERROR_ACCESS_DENIED, ERROR_CLIPBOARD_NOT_OPEN, ERROR_INVALID_WINDOW_HANDLE, ERROR_NOT_FOUND, ERROR_SUCCESS,
 } from "../../core/thunking/thunk-errors";
 import { fail, type SharedExports } from "../guest";
-import { isWindow } from "../../modules/user32/shared-state";
+import { windows } from "../../modules/user32/shared-state";
 import type { UserGuest } from "./user-guest";
 
 /** Handle per format, 0 for data that is only promised. */
@@ -32,7 +32,7 @@ function release(): void {
 function isOpen(guest: UserGuest): boolean {
     if (openWindow === null) return false;
     const { kernel } = guest;
-    if ((openWindow === 0 || isWindow(openWindow)) &&
+    if ((openWindow === 0 || windows.has(openWindow)) &&
         (openThread === kernel.getCurrentThreadId() || kernel.isThreadAlive(openThread))) return true;
     release();
     return false;
@@ -49,7 +49,7 @@ function isGlobalMemory(format: number): boolean {
 }
 
 export function openClipboard(guest: UserGuest, hwnd: number): number {
-    if (hwnd !== 0 && !isWindow(hwnd)) return fail(guest, ERROR_INVALID_WINDOW_HANDLE);
+    if (hwnd !== 0 && !windows.has(hwnd)) return fail(guest, ERROR_INVALID_WINDOW_HANDLE);
     if (isOpen(guest) && openWindow !== hwnd) return fail(guest, ERROR_ACCESS_DENIED);
     openThread = guest.kernel.getCurrentThreadId();
     openWindow = hwnd;
@@ -106,7 +106,7 @@ export const CLIPBOARD_EXPORTS: SharedExports<UserGuest> = {
     EnumClipboardFormats: ["u:u", enumClipboardFormats],
     CountClipboardFormats: [":i", () => contents.size],
     GetClipboardSequenceNumber: [":u", () => sequence],
-    GetClipboardOwner: [":h", guest => isWindow(owner) ? owner : 0],
+    GetClipboardOwner: [":h", () => windows.has(owner) ? owner : 0],
     GetOpenClipboardWindow: [":h", guest => isOpen(guest) ? openWindow! : 0],
 };
 

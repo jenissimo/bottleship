@@ -20,20 +20,12 @@ import {
     GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T,
     GL_OBJECT_LINEAR, GL_EYE_LINEAR, GL_SPHERE_MAP, GL_STENCIL_TEST, GL_RENDER, GL_SELECT, GL_FOG,
 } from "./constants";
+import { bitsToF32, bitsToF64 } from "./by-value";
 import { selectDraw } from "./selection";
 import { Logger, LogCategory } from "../../core/logger";
 import { fillInherited, guestViews } from "./client-arrays";
 import { captureGLDrawEmissionIfArmed, type GLDrawEmissionCapture } from "./frame-capture";
 import { applyLightingFlat, immediateMaterialIndex, resetImmediateMaterials } from "./lighting";
-
-/** @transient(float bit-conversion scratch, written before every read) */
-const _f32ab = new ArrayBuffer(4);
-/** @transient(view over the float bit-conversion scratch) */
-const _f32dv = new DataView(_f32ab);
-export function bitsToF32(bits: number): number {
-    _f32dv.setUint32(0, bits >>> 0, true);
-    return _f32dv.getFloat32(0, true);
-}
 
 // Module-level scratch buffers — zero allocations on hot paths
 /** @transient(matrix product scratch, written before every read) */
@@ -512,15 +504,15 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         return 0;
     };
     exports['glVertex2d'] = (_c, _m, args): number => {
-        pushVertex(ctx, args[0] as number, args[1] as number, 0, 1);
+        pushVertex(ctx, bitsToF64(args[0], args[1]), bitsToF64(args[2], args[3]), 0, 1);
         return 0;
     };
     exports['glVertex3d'] = (_c, _m, args): number => {
-        pushVertex(ctx, args[0] as number, args[1] as number, args[2] as number, 1);
+        pushVertex(ctx, bitsToF64(args[0], args[1]), bitsToF64(args[2], args[3]), bitsToF64(args[4], args[5]), 1);
         return 0;
     };
     exports['glVertex4d'] = (_c, _m, args): number => {
-        pushVertex(ctx, args[0] as number, args[1] as number, args[2] as number, args[3] as number);
+        pushVertex(ctx, bitsToF64(args[0], args[1]), bitsToF64(args[2], args[3]), bitsToF64(args[4], args[5]), bitsToF64(args[6], args[7]));
         return 0;
     };
     exports['glVertex2i'] = (_c, _m, args): number => {
@@ -535,9 +527,18 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         pushVertex(ctx, args[0] | 0, args[1] | 0, args[2] | 0, args[3] | 0);
         return 0;
     };
-    exports['glVertex2s'] = exports['glVertex2i'];
-    exports['glVertex3s'] = exports['glVertex3i'];
-    exports['glVertex4s'] = exports['glVertex4i'];
+    exports['glVertex2s'] = (_c, _m, args): number => {
+        pushVertex(ctx, (args[0] << 16) >> 16, (args[1] << 16) >> 16, 0, 1);
+        return 0;
+    };
+    exports['glVertex3s'] = (_c, _m, args): number => {
+        pushVertex(ctx, (args[0] << 16) >> 16, (args[1] << 16) >> 16, (args[2] << 16) >> 16, 1);
+        return 0;
+    };
+    exports['glVertex4s'] = (_c, _m, args): number => {
+        pushVertex(ctx, (args[0] << 16) >> 16, (args[1] << 16) >> 16, (args[2] << 16) >> 16, (args[3] << 16) >> 16);
+        return 0;
+    };
 
     // Vector variants - read from guest ptr using cached DataView
     exports['glVertex2fv'] = (_c, _m, args): number => {
@@ -647,18 +648,18 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         return 0;
     };
     exports['glColor3d'] = (_c, _m, args): number => {
-        ctx.currentColor[0] = args[0] as number;
-        ctx.currentColor[1] = args[1] as number;
-        ctx.currentColor[2] = args[2] as number;
+        ctx.currentColor[0] = bitsToF64(args[0], args[1]);
+        ctx.currentColor[1] = bitsToF64(args[2], args[3]);
+        ctx.currentColor[2] = bitsToF64(args[4], args[5]);
         ctx.currentColor[3] = 1;
         applyColorMaterial(ctx);
         return 0;
     };
     exports['glColor4d'] = (_c, _m, args): number => {
-        ctx.currentColor[0] = args[0] as number;
-        ctx.currentColor[1] = args[1] as number;
-        ctx.currentColor[2] = args[2] as number;
-        ctx.currentColor[3] = args[3] as number;
+        ctx.currentColor[0] = bitsToF64(args[0], args[1]);
+        ctx.currentColor[1] = bitsToF64(args[2], args[3]);
+        ctx.currentColor[2] = bitsToF64(args[4], args[5]);
+        ctx.currentColor[3] = bitsToF64(args[6], args[7]);
         applyColorMaterial(ctx);
         return 0;
     };
@@ -917,9 +918,9 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         return 0;
     };
     exports['glNormal3d'] = (_c, _m, args): number => {
-        ctx.currentNormal[0] = args[0] as number;
-        ctx.currentNormal[1] = args[1] as number;
-        ctx.currentNormal[2] = args[2] as number;
+        ctx.currentNormal[0] = bitsToF64(args[0], args[1]);
+        ctx.currentNormal[1] = bitsToF64(args[2], args[3]);
+        ctx.currentNormal[2] = bitsToF64(args[4], args[5]);
         return 0;
     };
     exports['glNormal3dv'] = (_c, _m, args): number => {
@@ -969,177 +970,6 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         ctx.currentNormal[0] = dv.getInt16(ptr, true) / 32767;
         ctx.currentNormal[1] = dv.getInt16(ptr+2, true) / 32767;
         ctx.currentNormal[2] = dv.getInt16(ptr+4, true) / 32767;
-        return 0;
-    };
-
-    // glTexCoord variants
-    exports['glTexCoord1f'] = (_c, _m, args): number => {
-        ctx.currentTexCoord[0][0] = bitsToF32(args[0]);
-        ctx.currentTexCoord[0][1] = 0;
-        return 0;
-    };
-    exports['glTexCoord2f'] = (_c, _m, args): number => {
-        ctx.currentTexCoord[0][0] = bitsToF32(args[0]);
-        ctx.currentTexCoord[0][1] = bitsToF32(args[1]);
-        return 0;
-    };
-    exports['glTexCoord3f'] = (_c, _m, args): number => {
-        ctx.currentTexCoord[0][0] = bitsToF32(args[0]);
-        ctx.currentTexCoord[0][1] = bitsToF32(args[1]);
-        ctx.currentTexCoord[0][2] = bitsToF32(args[2]);
-        return 0;
-    };
-    exports['glTexCoord4f'] = (_c, _m, args): number => {
-        ctx.currentTexCoord[0][0] = bitsToF32(args[0]);
-        ctx.currentTexCoord[0][1] = bitsToF32(args[1]);
-        ctx.currentTexCoord[0][2] = bitsToF32(args[2]);
-        ctx.currentTexCoord[0][3] = bitsToF32(args[3]);
-        return 0;
-    };
-    exports['glTexCoord1d'] = (_c, _m, args): number => {
-        ctx.currentTexCoord[0][0] = args[0] as number;
-        ctx.currentTexCoord[0][1] = 0;
-        return 0;
-    };
-    exports['glTexCoord2d'] = (_c, _m, args): number => {
-        ctx.currentTexCoord[0][0] = args[0] as number;
-        ctx.currentTexCoord[0][1] = args[1] as number;
-        return 0;
-    };
-    exports['glTexCoord3d'] = (_c, _m, args): number => {
-        ctx.currentTexCoord[0][0] = args[0] as number;
-        ctx.currentTexCoord[0][1] = args[1] as number;
-        ctx.currentTexCoord[0][2] = args[2] as number;
-        return 0;
-    };
-    exports['glTexCoord4d'] = (_c, _m, args): number => {
-        ctx.currentTexCoord[0][0] = args[0] as number;
-        ctx.currentTexCoord[0][1] = args[1] as number;
-        ctx.currentTexCoord[0][2] = args[2] as number;
-        ctx.currentTexCoord[0][3] = args[3] as number;
-        return 0;
-    };
-    exports['glTexCoord1i'] = (_c, _m, args): number => { ctx.currentTexCoord[0][0] = args[0] | 0; return 0; };
-    exports['glTexCoord2i'] = (_c, _m, args): number => { ctx.currentTexCoord[0][0] = args[0] | 0; ctx.currentTexCoord[0][1] = args[1] | 0; return 0; };
-    exports['glTexCoord3i'] = (_c, _m, args): number => { const tc = ctx.currentTexCoord[0]; tc[0] = args[0] | 0; tc[1] = args[1] | 0; tc[2] = args[2] | 0; return 0; };
-    exports['glTexCoord4i'] = (_c, _m, args): number => { const tc = ctx.currentTexCoord[0]; tc[0] = args[0] | 0; tc[1] = args[1] | 0; tc[2] = args[2] | 0; tc[3] = args[3] | 0; return 0; };
-    exports['glTexCoord1s'] = exports['glTexCoord1i'];
-    exports['glTexCoord2s'] = exports['glTexCoord2i'];
-    exports['glTexCoord3s'] = exports['glTexCoord3i'];
-    exports['glTexCoord4s'] = exports['glTexCoord4i'];
-
-    // Vector tex coord variants — use cached DataView
-    exports['glTexCoord1fv'] = (_c, _m, args): number => {
-        const ptr = args[0] >>> 0;
-        ctx.currentTexCoord[0][0] = getMemDV(ctx).getFloat32(ptr, true);
-        ctx.currentTexCoord[0][1] = 0;
-        return 0;
-    };
-    exports['glTexCoord2fv'] = (_c, _m, args): number => {
-        const ptr = args[0] >>> 0;
-        const dv = getMemDV(ctx);
-        ctx.currentTexCoord[0][0] = dv.getFloat32(ptr, true);
-        ctx.currentTexCoord[0][1] = dv.getFloat32(ptr+4, true);
-        return 0;
-    };
-    exports['glTexCoord3fv'] = (_c, _m, args): number => {
-        const ptr = args[0] >>> 0;
-        const dv = getMemDV(ctx);
-        const tc = ctx.currentTexCoord[0];
-        tc[0] = dv.getFloat32(ptr, true); tc[1] = dv.getFloat32(ptr+4, true); tc[2] = dv.getFloat32(ptr+8, true);
-        return 0;
-    };
-    exports['glTexCoord4fv'] = (_c, _m, args): number => {
-        const ptr = args[0] >>> 0;
-        const dv = getMemDV(ctx);
-        const tc = ctx.currentTexCoord[0];
-        tc[0] = dv.getFloat32(ptr, true); tc[1] = dv.getFloat32(ptr+4, true); tc[2] = dv.getFloat32(ptr+8, true); tc[3] = dv.getFloat32(ptr+12, true);
-        return 0;
-    };
-    exports['glTexCoord1dv'] = (_c, _m, args): number => {
-        const ptr = args[0] >>> 0;
-        ctx.currentTexCoord[0][0] = getMemDV(ctx).getFloat64(ptr, true);
-        ctx.currentTexCoord[0][1] = 0;
-        return 0;
-    };
-    exports['glTexCoord2dv'] = (_c, _m, args): number => {
-        const ptr = args[0] >>> 0;
-        const dv = getMemDV(ctx);
-        ctx.currentTexCoord[0][0] = dv.getFloat64(ptr, true);
-        ctx.currentTexCoord[0][1] = dv.getFloat64(ptr+8, true);
-        return 0;
-    };
-    exports['glTexCoord3dv'] = (_c, _m, args): number => {
-        const ptr = args[0] >>> 0;
-        const dv = getMemDV(ctx);
-        const tc = ctx.currentTexCoord[0];
-        tc[0] = dv.getFloat64(ptr, true); tc[1] = dv.getFloat64(ptr+8, true); tc[2] = dv.getFloat64(ptr+16, true);
-        return 0;
-    };
-    exports['glTexCoord4dv'] = (_c, _m, args): number => {
-        const ptr = args[0] >>> 0;
-        const dv = getMemDV(ctx);
-        const tc = ctx.currentTexCoord[0];
-        tc[0] = dv.getFloat64(ptr, true); tc[1] = dv.getFloat64(ptr+8, true); tc[2] = dv.getFloat64(ptr+16, true); tc[3] = dv.getFloat64(ptr+24, true);
-        return 0;
-    };
-    exports['glTexCoord1iv'] = (_c, _m, args): number => {
-        ctx.currentTexCoord[0][0] = getMemDV(ctx).getInt32(args[0] >>> 0, true);
-        return 0;
-    };
-    exports['glTexCoord2iv'] = (_c, _m, args): number => {
-        const ptr = args[0] >>> 0;
-        const dv = getMemDV(ctx);
-        ctx.currentTexCoord[0][0] = dv.getInt32(ptr, true);
-        ctx.currentTexCoord[0][1] = dv.getInt32(ptr+4, true);
-        return 0;
-    };
-    exports['glTexCoord3iv'] = (_c, _m, args): number => {
-        const ptr = args[0] >>> 0;
-        const dv = getMemDV(ctx);
-        const tc = ctx.currentTexCoord[0];
-        tc[0] = dv.getInt32(ptr, true); tc[1] = dv.getInt32(ptr+4, true); tc[2] = dv.getInt32(ptr+8, true);
-        return 0;
-    };
-    exports['glTexCoord4iv'] = (_c, _m, args): number => {
-        const ptr = args[0] >>> 0;
-        const dv = getMemDV(ctx);
-        const tc = ctx.currentTexCoord[0];
-        tc[0] = dv.getInt32(ptr, true); tc[1] = dv.getInt32(ptr+4, true); tc[2] = dv.getInt32(ptr+8, true); tc[3] = dv.getInt32(ptr+12, true);
-        return 0;
-    };
-    exports['glTexCoord1sv'] = (_c, _m, args): number => {
-        const ptr = args[0] >>> 0;
-        const dv = getMemDV(ctx);
-        const tc = ctx.currentTexCoord[0];
-        tc[0] = dv.getInt16(ptr, true);
-        return 0;
-    };
-    exports['glTexCoord2sv'] = (_c, _m, args): number => {
-        const ptr = args[0] >>> 0;
-        const dv = getMemDV(ctx);
-        const tc = ctx.currentTexCoord[0];
-        tc[0] = dv.getInt16(ptr, true);
-        tc[1] = dv.getInt16(ptr+2, true);
-        return 0;
-    };
-    exports['glTexCoord3sv'] = (_c, _m, args): number => {
-        const ptr = args[0] >>> 0;
-        const dv = getMemDV(ctx);
-        const tc = ctx.currentTexCoord[0];
-        tc[0] = dv.getInt16(ptr, true);
-        tc[1] = dv.getInt16(ptr+2, true);
-        tc[2] = dv.getInt16(ptr+4, true);
-        return 0;
-    };
-    exports['glTexCoord4sv'] = (_c, _m, args): number => {
-        const ptr = args[0] >>> 0;
-        const dv = getMemDV(ctx);
-        const tc = ctx.currentTexCoord[0];
-        tc[0] = dv.getInt16(ptr, true);
-        tc[1] = dv.getInt16(ptr+2, true);
-        tc[2] = dv.getInt16(ptr+4, true);
-        tc[3] = dv.getInt16(ptr+6, true);
         return 0;
     };
 
@@ -1267,6 +1097,7 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
                 const tc = ctx.currentTexCoord[0];
                 tc[0] = bitsToF32(mem32[ptr >> 2]);
                 tc[1] = bitsToF32(mem32[(ptr + 4) >> 2]);
+                tc[2] = 0; tc[3] = 1;
             });
     }
 
@@ -1320,6 +1151,7 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
             const tc = ctx.currentTexCoord[0];
             tc[0] = bitsToF32(mem32[ptr >> 2]);
             tc[1] = bitsToF32(mem32[(ptr + 4) >> 2]);
+            tc[2] = 0; tc[3] = 1;
         });
 
     // --- glColor4f (r, g, b, a) ---

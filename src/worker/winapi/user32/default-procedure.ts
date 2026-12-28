@@ -1,5 +1,6 @@
-/** What DefWindowProc does about the place and the state of a window (Wine win32u/defwnd.c). */
+/** What DefWindowProc does about the place, the state and the end of a window (Wine win32u/defwnd.c). */
 import { windows } from "../../modules/user32/shared-state";
+import { destroyWindow } from "./destroy";
 import { answering, type Sending } from "./sending";
 import { positionOf, showWindow, sizeOf } from "./show-window";
 import type { WindowGuest } from "./user-guest";
@@ -35,6 +36,7 @@ export function defaultProcedure(guest: WindowGuest, hwnd: number, message: numb
             const moved = !(flags & SWP.NOCLIENTMOVE), resized = !(flags & SWP.NOCLIENTSIZE) || (flags & SWP.STATECHANGED) !== 0;
             return moved || resized ? tellPlace(hwnd, moved, resized) : 0;
         }
+        case WM_CLOSE: return answering(destroyWindow(guest, hwnd), 0);
         // TRUE lets the change happen.
         case WM_NCACTIVATE: case WM_QUERYOPEN: return 1;
         case WM_SYSCOMMAND:

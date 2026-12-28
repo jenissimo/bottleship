@@ -3,21 +3,10 @@
  * Column-major 4x4 matrices (OpenGL convention).
  */
 import type { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
+import { bitsToF32, bitsToF64 } from "./by-value";
 import { OpenGLContext, mat4Identity, mat4Multiply, GLMatrixStack } from "./context";
 import { GL_MODELVIEW, GL_PROJECTION, GL_TEXTURE, GL_STACK_OVERFLOW, GL_STACK_UNDERFLOW,
          GL_INVALID_ENUM, GL_NO_ERROR } from "./constants";
-
-// ---- f32 bit reinterpretation ----
-
-/** @transient(float bit-conversion scratch, written before every read) */
-const _f32ab = new ArrayBuffer(4);
-/** @transient(view over the float bit-conversion scratch) */
-const _f32dv = new DataView(_f32ab);
-
-function bitsToF32(bits: number): number {
-    _f32dv.setUint32(0, bits >>> 0, true);
-    return _f32dv.getFloat32(0, true);
-}
 
 // ---- Matrix construction helpers (column-major) ----
 
@@ -259,22 +248,9 @@ export function createMatrixExports(ctx: OpenGLContext): Record<string, ThunkImp
 
         // 10. glTranslated
         glTranslated: (_sysCtx, _mem, args) => {
-            // f64 params: each is two 32-bit args (lo, hi) in little-endian
-            const mem = ctx.process.getCurrentMemory();
-            const view = new DataView(mem.buffer, mem.byteOffset);
-            // Args passed on stack as doubles: read from guest stack
-            // For stdcall f64 params, each double occupies 2 DWORD slots
-            const ab = new ArrayBuffer(8);
-            const dv = new DataView(ab);
-            dv.setUint32(0, args[0] >>> 0, true);
-            dv.setUint32(4, args[1] >>> 0, true);
-            const x = dv.getFloat64(0, true);
-            dv.setUint32(0, args[2] >>> 0, true);
-            dv.setUint32(4, args[3] >>> 0, true);
-            const y = dv.getFloat64(0, true);
-            dv.setUint32(0, args[4] >>> 0, true);
-            dv.setUint32(4, args[5] >>> 0, true);
-            const z = dv.getFloat64(0, true);
+            const x = bitsToF64(args[0], args[1]);
+            const y = bitsToF64(args[2], args[3]);
+            const z = bitsToF64(args[4], args[5]);
             mat4Translation(_tempMat, x, y, z);
             multiplyCurrentByTemp(ctx, _tempMat);
             return 0;
@@ -293,20 +269,10 @@ export function createMatrixExports(ctx: OpenGLContext): Record<string, ThunkImp
 
         // 12. glRotated
         glRotated: (_sysCtx, _mem, args) => {
-            const ab = new ArrayBuffer(8);
-            const dv = new DataView(ab);
-            dv.setUint32(0, args[0] >>> 0, true);
-            dv.setUint32(4, args[1] >>> 0, true);
-            const angle = dv.getFloat64(0, true);
-            dv.setUint32(0, args[2] >>> 0, true);
-            dv.setUint32(4, args[3] >>> 0, true);
-            const x = dv.getFloat64(0, true);
-            dv.setUint32(0, args[4] >>> 0, true);
-            dv.setUint32(4, args[5] >>> 0, true);
-            const y = dv.getFloat64(0, true);
-            dv.setUint32(0, args[6] >>> 0, true);
-            dv.setUint32(4, args[7] >>> 0, true);
-            const z = dv.getFloat64(0, true);
+            const angle = bitsToF64(args[0], args[1]);
+            const x = bitsToF64(args[2], args[3]);
+            const y = bitsToF64(args[4], args[5]);
+            const z = bitsToF64(args[6], args[7]);
             mat4Rotation(_tempMat, angle, x, y, z);
             multiplyCurrentByTemp(ctx, _tempMat);
             return 0;
@@ -324,17 +290,9 @@ export function createMatrixExports(ctx: OpenGLContext): Record<string, ThunkImp
 
         // 14. glScaled
         glScaled: (_sysCtx, _mem, args) => {
-            const ab = new ArrayBuffer(8);
-            const dv = new DataView(ab);
-            dv.setUint32(0, args[0] >>> 0, true);
-            dv.setUint32(4, args[1] >>> 0, true);
-            const x = dv.getFloat64(0, true);
-            dv.setUint32(0, args[2] >>> 0, true);
-            dv.setUint32(4, args[3] >>> 0, true);
-            const y = dv.getFloat64(0, true);
-            dv.setUint32(0, args[4] >>> 0, true);
-            dv.setUint32(4, args[5] >>> 0, true);
-            const z = dv.getFloat64(0, true);
+            const x = bitsToF64(args[0], args[1]);
+            const y = bitsToF64(args[2], args[3]);
+            const z = bitsToF64(args[4], args[5]);
             mat4Scale(_tempMat, x, y, z);
             multiplyCurrentByTemp(ctx, _tempMat);
             return 0;
@@ -342,26 +300,12 @@ export function createMatrixExports(ctx: OpenGLContext): Record<string, ThunkImp
 
         // 15. glOrtho
         glOrtho: (_sysCtx, _mem, args) => {
-            const ab = new ArrayBuffer(8);
-            const dv = new DataView(ab);
-            dv.setUint32(0, args[0] >>> 0, true);
-            dv.setUint32(4, args[1] >>> 0, true);
-            const left = dv.getFloat64(0, true);
-            dv.setUint32(0, args[2] >>> 0, true);
-            dv.setUint32(4, args[3] >>> 0, true);
-            const right = dv.getFloat64(0, true);
-            dv.setUint32(0, args[4] >>> 0, true);
-            dv.setUint32(4, args[5] >>> 0, true);
-            const bottom = dv.getFloat64(0, true);
-            dv.setUint32(0, args[6] >>> 0, true);
-            dv.setUint32(4, args[7] >>> 0, true);
-            const top = dv.getFloat64(0, true);
-            dv.setUint32(0, args[8] >>> 0, true);
-            dv.setUint32(4, args[9] >>> 0, true);
-            const near = dv.getFloat64(0, true);
-            dv.setUint32(0, args[10] >>> 0, true);
-            dv.setUint32(4, args[11] >>> 0, true);
-            const far = dv.getFloat64(0, true);
+            const left = bitsToF64(args[0], args[1]);
+            const right = bitsToF64(args[2], args[3]);
+            const bottom = bitsToF64(args[4], args[5]);
+            const top = bitsToF64(args[6], args[7]);
+            const near = bitsToF64(args[8], args[9]);
+            const far = bitsToF64(args[10], args[11]);
             mat4Ortho(_tempMat, left, right, bottom, top, near, far);
             multiplyCurrentByTemp(ctx, _tempMat);
             return 0;
@@ -369,26 +313,12 @@ export function createMatrixExports(ctx: OpenGLContext): Record<string, ThunkImp
 
         // 16. glFrustum
         glFrustum: (_sysCtx, _mem, args) => {
-            const ab = new ArrayBuffer(8);
-            const dv = new DataView(ab);
-            dv.setUint32(0, args[0] >>> 0, true);
-            dv.setUint32(4, args[1] >>> 0, true);
-            const left = dv.getFloat64(0, true);
-            dv.setUint32(0, args[2] >>> 0, true);
-            dv.setUint32(4, args[3] >>> 0, true);
-            const right = dv.getFloat64(0, true);
-            dv.setUint32(0, args[4] >>> 0, true);
-            dv.setUint32(4, args[5] >>> 0, true);
-            const bottom = dv.getFloat64(0, true);
-            dv.setUint32(0, args[6] >>> 0, true);
-            dv.setUint32(4, args[7] >>> 0, true);
-            const top = dv.getFloat64(0, true);
-            dv.setUint32(0, args[8] >>> 0, true);
-            dv.setUint32(4, args[9] >>> 0, true);
-            const near = dv.getFloat64(0, true);
-            dv.setUint32(0, args[10] >>> 0, true);
-            dv.setUint32(4, args[11] >>> 0, true);
-            const far = dv.getFloat64(0, true);
+            const left = bitsToF64(args[0], args[1]);
+            const right = bitsToF64(args[2], args[3]);
+            const bottom = bitsToF64(args[4], args[5]);
+            const top = bitsToF64(args[6], args[7]);
+            const near = bitsToF64(args[8], args[9]);
+            const far = bitsToF64(args[10], args[11]);
             mat4Frustum(_tempMat, left, right, bottom, top, near, far);
             multiplyCurrentByTemp(ctx, _tempMat);
             return 0;

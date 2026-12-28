@@ -19,7 +19,7 @@ export function installWindowState(machine: Win64Machine, desktop: Desktop, send
 
     /** The rectangle is the one of the whole window. */
     function create(hwnd: number, x: number, y: number, width: number, height: number, atom: number, menu: number): WindowView {
-        const win = windows.getWindow(hwnd)!, view = new WindowView(win, atom, win.style & WS_CHILD ? undefined : menu || undefined);
+        const win = windows.getWindow(hwnd)!, view = new WindowView(win, atom, menu);
         views.set(hwnd, view);
         if (view.parent) views.get(view.parent)?.children.push(hwnd);
         Object.assign(view, clientRectFromWindowPos(view, x, y, width, height));

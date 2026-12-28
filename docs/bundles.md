@@ -222,8 +222,9 @@ bun tools/wgb.ts shaders game.wgb shaders.bin   # add it; without a list, say wh
 The list holds the game's own shaders and the state it drew with, not compiled code: browsers do not
 hand that out, and it would fit one graphics card and driver. Each player's machine compiles it, in
 the background while the game starts and loads. The list stays valid for later versions of
-BottleShip. Several lists add up, so record one per level or per quality setting if you like. The
-harness names what a run found ready: `pipelineLibrary()` in [the harness guide](harness.md).
+BottleShip. Several lists add up, so record one per level or per quality setting if you like. A list
+that was recorded with the bundle holds what the bundle had; `--replace` in front of it leaves out
+the entries that turned out to need no pipeline of their own. The harness names what a run found ready: `pipelineLibrary()` in [the harness guide](harness.md).
 
 ## Bringing your own game
 

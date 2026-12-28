@@ -5,11 +5,12 @@
  */
 
 import type { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
-import { elementIndices } from "./arrays";
+import { arrayDrawCalls, elementIndices } from "./arrays";
+import { pushF64 } from "./by-value";
 import {
     attributesWithoutArray, elemSize, gatherVertices, InheritedAttribute, lastIndexMax, lastIndexMin, sequentialIndices, validateClientArrayRange,
 } from "./client-arrays";
-import { GL_INVALID_OPERATION, GL_INVALID_VALUE, GL_TEXTURE0 } from "./constants";
+import { GL_INVALID_OPERATION, GL_TEXTURE0 } from "./constants";
 import { VERT_FLOATS, type GLListCommand, type OpenGLContext } from "./context";
 
 export type ListRecorder = (ctx: OpenGLContext, args: number[]) => void;
@@ -24,6 +25,7 @@ const AT_ONCE: ReadonlySet<string> = new Set([
     "glClientActiveTexture", "glClientActiveTextureARB", "glLockArraysEXT", "glUnlockArraysEXT",
     "glPixelStorei", "glPixelStoref", "glReadPixels", "glFinish", "glFlush",
     "glRenderMode", "glSelectBuffer", "glFeedbackBuffer", "glAreTexturesResident",
+    "glDrawArraysInstanced", "glDrawElementsInstanced", "glDrawElementsInstancedBaseVertex",
 ]);
 const AT_ONCE_FAMILIES = /^(?:wgl|gl(?:Get|Is|Delete|Gen(?!erate)))/;
 
@@ -114,7 +116,7 @@ function recordData(name: string, extents: readonly Extent[]): ListRecorder {
     };
 }
 
-/** The by-value call takes float bits, doubles as numbers and the rest as integers. */
+/** The call by value takes floats and doubles as their bits, and the rest as integers. */
 function recordAttribute(name: string, [, indexed, count, type]: RegExpExecArray, scalar: string): ListRecorder {
     const prefix = indexed ? 1 : 0, size = TYPE_SIZE[type], n = Number(count || 1);
     return (ctx, args) => {
@@ -130,7 +132,7 @@ function recordAttribute(name: string, [, indexed, count, type]: RegExpExecArray
             const at = i * size;
             switch (type) {
                 case "f": case "ui": values.push(view.getUint32(at, true)); break;
-                case "d": values.push(view.getFloat64(at, true)); break;
+                case "d": pushF64(values, view.getFloat64(at, true)); break;
                 case "i": values.push(view.getInt32(at, true)); break;
                 case "s": values.push(view.getInt16(at, true)); break;
                 case "us": values.push(view.getUint16(at, true)); break;
@@ -230,12 +232,10 @@ function recordElement(ctx: OpenGLContext, index: number): void {
 
 const RECORDERS: Readonly<Record<string, ListRecorder>> = {
     glArrayElement: (ctx, args) => recordElement(ctx, args[0] | 0),
-    glDrawArrays: (ctx, args) => recordDraw(ctx, args[0] >>> 0, sequentialIndices(args[1] | 0, Math.max(0, args[2] | 0)), args[2] | 0),
-    glDrawElements: (ctx, args) => recordDraw(ctx, args[0] >>> 0, elementIndices(ctx, args[1] | 0, args[2] >>> 0, args[3] >>> 0), args[1] | 0),
-    glDrawRangeElements: (ctx, args) => {
-        if (args[2] >>> 0 < args[1] >>> 0) ctx.error = GL_INVALID_VALUE;
-        else recordDraw(ctx, args[0] >>> 0, elementIndices(ctx, args[3] | 0, args[4] >>> 0, args[5] >>> 0), args[3] | 0);
-    },
+    ...arrayDrawCalls({
+        vertices: (ctx, mode, first, count) => recordDraw(ctx, mode, sequentialIndices(first, Math.max(0, count)), count),
+        elements: (ctx, mode, count, type, pointer, baseVertex) => recordDraw(ctx, mode, elementIndices(ctx, count, type, pointer, baseVertex), count),
+    }),
     glBitmap: (ctx, args) => recordImage(ctx, "glBitmap", args, 6, GL_COLOR_INDEX, GL_BITMAP, args[0] | 0, args[1] | 0),
     glPolygonStipple: (ctx, args) => recordImage(ctx, "glPolygonStipple", args, 0, GL_COLOR_INDEX, GL_BITMAP, 32, 32),
 };

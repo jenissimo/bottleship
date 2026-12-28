@@ -15,7 +15,7 @@
  *   bun tools/wgb.ts bake-aot <archive.wgb> <layer.zip> <out.wgb>  — attach a signed AOT layer
  *   bun tools/wgb.ts patch-manifest <archive.wgb> <json-path> <value> — set a single JSON path
  *   bun tools/wgb.ts processors <archive.wgb>                      — was the game made for several processors?
- *   bun tools/wgb.ts shaders  <archive.wgb> [list.bin...]          — what shaders it brings; add lists from `harness.ts shaders`
+ *   bun tools/wgb.ts shaders  <archive.wgb> [[--replace] list.bin...] — what shaders it brings; add lists from `harness.ts shaders`
  *
  * WGB files are uncompressed (Store-only) ZIP archives.
  *
@@ -540,7 +540,7 @@ Usage:
   bun tools/wgb.ts set-manifest  <archive.wgb> <manifest.json>
   bun tools/wgb.ts patch-manifest <archive.wgb> <json.path> <value>
   bun tools/wgb.ts processors    <archive.wgb>                    — was the game made for several processors?
-  bun tools/wgb.ts shaders       <archive.wgb> [list.bin...]      — what shaders it brings; add recorded lists`;
+  bun tools/wgb.ts shaders       <archive.wgb> [[--replace] list.bin...] — what shaders it brings; add recorded lists, or take them instead`;
 
 const cmd = process.argv[2];
 const args = process.argv.slice(3);
@@ -601,9 +601,10 @@ switch (cmd) {
         await printProcessorAdvice(args[0]);
         break;
     case "shaders": {
-        if (!args[0]) { console.error("Usage: wgb.ts shaders <archive> [list.bin...]"); process.exit(1); }
+        const lists = args.slice(1).filter((arg) => arg !== "--replace"), replace = args.includes("--replace");
+        if (!args[0] || (replace && !lists.length)) { console.error("Usage: wgb.ts shaders <archive> [[--replace] list.bin...]"); process.exit(1); }
         const { bundleShaders } = await import("./internal/bundle-shaders");
-        await bundleShaders(args[0], args.slice(1), (entry, log) => writeOverride(args[0]!, entry, Buffer.from(log), undefined, "Wrote"));
+        await bundleShaders(args[0], lists, replace, (entry, log) => writeOverride(args[0]!, entry, Buffer.from(log), undefined, "Wrote"));
         break;
     }
     case "set-manifest":

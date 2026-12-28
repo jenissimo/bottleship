@@ -25,7 +25,7 @@ export function readbackTexelBytes(format: GPUTextureFormat): number | null {
 }
 
 /** IEEE half → f32.  Subnormals and Inf/NaN included; the caller clamps for display. */
-function halfToFloat(bits: number): number {
+export function halfToFloat(bits: number): number {
     const sign = (bits & 0x8000) ? -1 : 1;
     const exponent = (bits >> 10) & 0x1f;
     const mantissa = bits & 0x3ff;
