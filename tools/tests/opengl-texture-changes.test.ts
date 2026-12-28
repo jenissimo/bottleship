@@ -174,7 +174,7 @@ describe("the changes in a packet", () => {
         const backend = {} as never;
         const client = {
             packet: async (_api: string, at: number, packet: never, transfer: Transferable[]) => {
-                sent.push(transfer.reduce((sum, item) => sum + (item as ArrayBuffer).byteLength, 0));
+                sent.push(transfer.reduce<number>((sum, item) => sum + (item as ArrayBuffer).byteLength, 0));
                 return (await replayOpenGLPacket(backend, null, at, structuredClone(packet, { transfer }))).value;
             },
         };
