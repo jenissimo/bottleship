@@ -3,7 +3,7 @@
  * pipeline the device would have built from the same descriptor, and every other request must
  * reach the device unchanged.
  */
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { PipelineLibrary } from "../../src/worker/backends/webgpu/shared/pipeline-library";
 import {
     bundleLog, contentKey, joinBytes, opfsLibraryStore, parseLibrary, pipelineFrame, retainRecent, serializeLibrary, sessionFrame, textFrame,
@@ -74,7 +74,7 @@ function draw(device: GPUDevice, name: string, change: Record<string, unknown> =
 const settle = async (): Promise<void> => { for (let i = 0; i < 40; i++) await new Promise<void>((r) => setImmediate(r)); };
 
 async function session(store: LibraryStore, options: Parameters<typeof fakeDevice>[0] = {}) {
-    const library = new PipelineLibrary(), fake = fakeDevice(options);
+    const library = new PipelineLibrary(24), fake = fakeDevice(options);
     library.attach(fake.device);
     await library.open("title", "render", store);
     await settle();
@@ -288,6 +288,48 @@ describe("pipeline library", () => {
         await finish();
         expect((await own).built).toBe("async");
         expect(calls.async).toBe(5);
+    });
+
+    test("pipelines that share their shaders are built one after another, and others pass them", async () => {
+        const store = memoryStore(), front = { primitive: { topology: "triangle-list", cullMode: "front" } }, none = { primitive: { topology: "triangle-list" } };
+        const first = await session(store);
+        for (const change of [{}, front, none]) draw(first.device, "a", change);
+        for (const name of ["b", "c"]) draw(first.device, name);
+        await first.library.flush();
+
+        const order: string[] = [];
+        const { held, library, device } = await session(store, { hold: true, reject: (code) => { order.push(code.slice(3, 4)); return false; } });
+        const finish = async () => { held.shift()!(); await settle(); };
+        expect(library.getStats()).toMatchObject({ width: 2, waiting: 5 });
+        expect(draw(device, "a", none).built).toBe("sync");
+        for (let i = 0; i < 4; i++) await finish();
+        // The second a had to wait for the first, b did not.
+        expect(order).toEqual(["a", "b", "a", "c"]);
+        expect(held).toHaveLength(0);
+        expect(library.getStats()).toMatchObject({ built: 4, late: 1, waiting: 0 });
+    });
+
+    test("a width is judged by what one new shader takes", async () => {
+        const store = memoryStore(), first = await session(store), front = { primitive: { topology: "triangle-list", cullMode: "front" } };
+        const names = Array.from({ length: 24 }, (_, i) => `s${i}`);
+        for (const [i, name] of names.entries()) {
+            draw(first.device, name);
+            if (i < 3) draw(first.device, name, front); // brings no new shader
+        }
+        await first.library.flush();
+        let now = 0;
+        const clock = spyOn(performance, "now").mockImplementation(() => now);
+        try {
+            // One after another, 100 ms each: with two at a time a build takes 200 ms, and has two new shaders.
+            const { held, library } = await session(store, { hold: true });
+            const finish = async () => { now += 100; held.shift()!(); await settle(); };
+            for (let i = 0; i < 26; i++) await finish();
+            expect(library.getStats()).toMatchObject({ width: 2, widths: [], built: 26 });
+            await finish();
+            expect(library.getStats()).toMatchObject({ width: 4, widths: [[2, 100]], built: 27 });
+        } finally {
+            clock.mockRestore();
+        }
     });
 
     test("asking again for a recorded pipeline writes nothing", async () => {

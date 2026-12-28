@@ -14,6 +14,10 @@ export function registerHostRing(id: number, sab: SharedArrayBuffer, origin: Sou
     post({ type: "audio_register", payload: { id, sab, origin } });
 }
 
+export function unregisterHostRing(id: number): void {
+    post({ type: "audio_unregister", payload: { id } });
+}
+
 /** Transfers `payload.data`: the caller must not touch it afterwards. */
 export function playHostEncoded(payload: AudioPlayEncodedPayload & { origin: SoundOrigin }): void {
     post({ type: "audio_play_encoded", payload }, [payload.data.buffer as ArrayBuffer]);

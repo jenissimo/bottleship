@@ -88,3 +88,20 @@ the time.
 
 Fix what is wrong in our code for every game. If the game itself cannot stand two processors, its
 bundle gets `emulator.processors: 1`.
+
+## Shaders on a first start
+
+A title's shaders are compiled when it first draws with them, on a first start all of them. The pipeline
+library builds what it knows from earlier sessions or from the bundle's shader list before the title asks
+(`pipelineLibrary` in the harness tells how far it is, and how many it builds at a time). To see a first
+start again, give every shader a constant that no cache has seen, or use a new browser profile.
+
+**A full shader cache of the driver looks like a hang of ours.** NVIDIA's driver keeps up to 1 GB for each
+program in `%LOCALAPPDATA%\NVIDIA\DXCache`, or in `%USERPROFILE%\AppData\LocalLow\NVIDIA\DXCache` for the
+GPU process of a browser. It searches what is there for every new shader, so the fuller it is, the longer
+each one takes: the smallest pipeline took 20 ms with an almost empty cache, 80 ms after a first start of
+Crysis, and 500 ms, no two at once, with a full one. Crysis then stood still for 38 seconds at the start of
+a level. The library's `width` stays at 2 on such a machine, and `widths` tells what a new shader took at
+each width that was tried. To make sure, copy the browser's folder and give its program another name: the
+driver keeps the caches by that name, so the copy starts with an empty one. The remedy is the user's: close
+the browser and empty its cache there, or in the settings of the driver.
