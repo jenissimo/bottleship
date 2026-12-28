@@ -100,6 +100,8 @@ export interface ProcessorImage {
     module: WebAssembly.Module;
     firstSlot: number;
     slotCount: number;
+    /** Where the main worker keeps its cells (`CallCells`), 0 if it has none. */
+    cells: number;
     /** How many of its functions run under the stub lock: all or none. */
     lockedSlots: number;
 }

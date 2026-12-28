@@ -14,14 +14,17 @@ import { minimalPe } from "./fixtures/minimal-pe";
 
 type Bytes = Uint8Array<ArrayBuffer>;
 const BASE = 0x80000000;
+// Below the image, as most libraries of a program are below some other.
+const LIBRARY = 0x1000;
 const IMAGE = 0xa0000, IMAGE_END = IMAGE + 0x3000;
 const executable = (pc: number) => pc >= BASE + 0x1000 && pc < BASE + 0x3000;
 const encode = (pairs: unknown) => peUsualTargets("image", BASE, 0x4000, executable, { images: { image: pairs } });
 const words = (bytes: Bytes | undefined) => bytes && [...new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.length / 4)];
 
-test("only pairs inside the code of the image reach the compiler, and calls without a usual target", async () => {
-    const pairs = [[0x1020, 0x2030], [0x1030, 0], [-1, 0x1000], [0x1010], [0x1010, 0x3010], ["4096", 0x1000], [0x1020, 0x1000 + 0.5], null, [0x2040, 0x1000]];
-    expect(words(await encode(pairs))).toEqual([0x80001020, 0x80002030, 0x80001030, 0, 0x80002040, 0x80001000]);
+test("only calls in the code of the image reach the compiler, with a target in its code, in another image or none", async () => {
+    const pairs = [[0x1020, 0x2030], [0x1030, 0], [-1, 0x1000], [0x1010], [0x1010, 0x3010], ["4096", 0x1000], [0x1020, 0x1000 + 0.5], null, [0x2040, 0x1000],
+        [0x2050, 0x90001000], [0x2060, 0x4000], [0x2070, 2 ** 32], [0x4000, 0x90001000]];
+    expect(words(await encode(pairs))).toEqual([0x80001020, 0x80002030, 0x80001030, 0, 0x80002040, 0x80001000, 0x80002050, 0x10001000, 0x80002060, 0x80004000]);
     for (const nothing of [[], undefined, "pairs", [[0, 0]]]) expect(await encode(nothing)).toBeUndefined();
     for (const source of [{}, { images: { other: [[0x1020, 0x2030]] } }]) {
         expect(await peUsualTargets("image", BASE, 0x4000, executable, source)).toBeUndefined();
@@ -121,6 +124,7 @@ test("the recorder learns where the calls of an image mostly go, from every proc
             recorder.watch("other", BASE, BASE + 0x4000);
             // Loaded where the other one was.
             recorder.watch("image", BASE, BASE + 0x4000);
+            recorder.watch("library", LIBRARY, LIBRARY + 0x4000);
             const see = (cpu: number, slot: number, ret: number, target: number, times = 1) => {
                 for (; times > 0; times--) {
                     words.set([ret, target], (cpu + OFFSET) / 4 + slot * 2);
@@ -131,17 +135,18 @@ test("the recorder learns where the calls of an image mostly go, from every proc
             return { recorder, see };
         };
         const learned = async (digest = "image") => words2(await peUsualTargets(digest, BASE, 0x4000, executable));
-        const words2 = (bytes: Bytes | undefined) => bytes && [...new Uint32Array(bytes.buffer)].map(word => word ? (word - BASE).toString(16) : "none");
+        const words2 = (bytes: Bytes | undefined) => bytes && [...new Uint32Array(bytes.buffer)].map(word => word === LIBRARY + 0x1000 ? "library" : word ? (word - BASE).toString(16) : "none");
         const first = start();
         first.see(0, 0, BASE + 0x1020, BASE + 0x2030, 2);
         first.see(256, 0, BASE + 0x1020, BASE + 0x2000);
-        // Mostly into another image, too rare, from no image.
+        first.see(0, 4, BASE + 0x10c0, LIBRARY + 0x1000, 3);
+        // Mostly into no image, too rare, from no image.
         first.see(0, 1, BASE + 0x1040, 0x5000, 6);
         first.see(0, 1, BASE + 0x1040, BASE + 0x2000, 5);
         first.see(0, 2, BASE + 0x1060, BASE + 0x2000);
         first.see(0, 3, 0x5000, BASE + 0x2000, 5);
         await first.recorder.flush();
-        expect(await learned()).toEqual(["1040", "none"]);
+        expect(await learned()).toEqual(["1040", "none", "10c0", "library"]);
         const second = start();
         second.see(256, 0, BASE + 0x1020, BASE + 0x2030);
         // Seen often without a usual target, and not often enough to tell.
@@ -152,20 +157,20 @@ test("the recorder learns where the calls of an image mostly go, from every proc
         // Nothing went by since.
         for (let i = 0; i < 5; i++) second.recorder.poll(now += 1000);
         await second.recorder.flush();
-        expect(await learned()).toEqual(["1020", "2030", "1040", "none", "1080", "none"]);
+        expect(await learned()).toEqual(["1020", "2030", "1040", "none", "1080", "none", "10c0", "library"]);
         expect(await learned("other")).toBeUndefined();
         // Another image takes the place of this one while calls of it are not written yet.
         second.see(0, 0, BASE + 0x1040, BASE + 0x2010, 20);
         second.recorder.watch("other", BASE, BASE + 0x4000);
         second.see(0, 0, BASE + 0x1060, BASE + 0x2020, 3);
         await second.recorder.flush();
-        expect(await learned()).toEqual(["1020", "2030", "1040", "2010", "1080", "none"]);
+        expect(await learned()).toEqual(["1020", "2030", "1040", "2010", "1080", "none", "10c0", "library"]);
         expect(await learned("other")).toEqual(["1060", "2020"]);
-        const file = findFakeByName(root, "image.calls")!;
+        const file = findFakeByName(root, "image.calls2")!;
         const rows = [...new Uint32Array(file.data.slice().buffer)].map(word => word.toString(16));
         expect(Array.from({ length: rows.length / 3 }, (_, i) => rows.slice(i * 3, i * 3 + 3).join(" "))).toEqual([
             "1020 2000 1", "1020 2030 3", "1040 0 6", "1040 2000 5", "1040 2010 14", "1060 2000 1",
-            "1080 2000 8", "1080 2010 8", "10a0 2000 7", "10a0 2010 7",
+            "1080 2000 8", "1080 2010 8", "10a0 2000 7", "10a0 2010 7", "10c0 80002000 3",
         ]);
         file.data = file.data.slice(1);
         expect(await learned()).toBeUndefined();
@@ -187,7 +192,7 @@ test("a host with few processors uses known pairs without learning others, unles
     try {
         installFakeOpfs();
         const base = 0x10000, file = minimalPe(0x1000);
-        const writer = await (await (await openPeProfiles(true))!.getFileHandle(await sha256Hex(file) + ".calls", { create: true })).createWritable();
+        const writer = await (await (await openPeProfiles(true))!.getFileHandle(await sha256Hex(file) + ".calls2", { create: true })).createWritable();
         await writer.write(new Uint8Array(Uint32Array.of(0x1020, 0x2030, 3).buffer));
         await writer.close();
         const register = async (processors: number, flag?: boolean) => {
@@ -313,4 +318,37 @@ test("a host starts from the bundle's translation although it knows entries that
         // Both lack entries now, its own fewer.
         expect(await start(false, lacks, [], bundle)).toEqual({ source: "cache", lacks: entries.slice(9), translated: [[false, pairs, entries]] });
     });
+}, 30_000);
+
+test("the cell of a function in another image follows the lookup", async () => {
+    const artifact = await Bun.file(process.env.BS_WWT_TEST_COMPILER ?? new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url)).arrayBuffer();
+    const compiler = await WwtCompiler.fromBytes(artifact, "fast"), machine = new BottleShipMachine(compiler, 4 << 20, 0x40000, 0);
+    await machine.init();
+    try {
+        const LIBRARY_AT = IMAGE + 0x10000, from = IMAGE + 0x1000, to = LIBRARY_AT + 0x1000, back = from + 6;
+        const memory = new Uint8Array(machine.memory.buffer), words = new Uint32Array(machine.memory.buffer), cells: Array<number | undefined> = [];
+        memory.set([0xff, 0x15, 0x00, 0x20, 0x0a, 0x00, 0xc3], from); // call [IMAGE + 0x2000]; ret
+        memory.set([0xb8, 42, 0, 0, 0, 0xc3], to);
+        machine.canWriteCode = () => false;
+        machine.onLink = code => { cells.push(code.cells); };
+        const load = async (base: number, entry: number, pairs: number[] = []) => {
+            const file = minimalPe(0x1000), end = base + 0x3000, wasm = compiler.translatePe(packMappedPe(memory.subarray(base, end), file, base), [entry], 4 << 20, false, false,
+                "ignore", undefined, new Uint8Array(Uint32Array.from(pairs).buffer));
+            machine.loadModuleSync(wasm, "image");
+        };
+        await load(IMAGE, from, [back, to]);
+        const cell = cells[0]! / 4;
+        expect(words[cell]).toBe(0);
+        await load(LIBRARY_AT, to);
+        expect(cells[1]).toBeUndefined();
+        expect(words[cell]).toBe(machine.lookup(to));
+        expect(words[cell]).toBeGreaterThan(1);
+
+        // Translated code that writes there empties the lookup by itself.
+        machine.setL1(to >>> 12, machine.zeroL2);
+        machine.invalidateTranslationPages(to >>> 12, (to >>> 12) + 1);
+        expect(words[cell]).toBe(0);
+        await load(LIBRARY_AT, to);
+        expect(words[cell]).toBe(machine.lookup(to));
+    } finally { machine.dispose(); }
 }, 30_000);

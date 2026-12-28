@@ -9,11 +9,12 @@ const SAMPLE_MS = 100;
 const FLUSH_MS = 30_000;
 const MAX_FLUSH_MS = 240_000;
 
-const fileName = (digest: string) => digest + ".calls";
+const fileName = (digest: string) => digest + ".calls2";
 
 /**
  * Rows of three words in the order of the first two: the return address and the target of a call, both
- * relative to the image (0: outside of it), and how often it was seen.
+ * relative to the image, and how often it was seen. A target in another image is relative to this one
+ * as well, one in no image is 0.
  */
 async function readRows(dir: FileSystemDirectoryHandle, digest: string): Promise<Uint32Array> {
     try {
@@ -59,8 +60,8 @@ function usualTargets(rows: Uint32Array): Array<[number, number]> {
 
 /**
  * Where the indirect calls of an image mostly go, for its translation: pairs of the address that the
- * call returns to and the function, both in the image. The function is 0 for a call without a usual
- * one in the image, which need not be recorded any more. A wrong pair costs time and nothing else.
+ * call returns to, in the image, and the function, in any. The function is 0 for a call without a usual
+ * one, which need not be recorded any more. A wrong pair costs time and nothing else.
  */
 export async function peUsualTargets(digest: string, base: number, size: number,
     executable: (pc: number) => boolean,
@@ -68,9 +69,12 @@ export async function peUsualTargets(digest: string, base: number, size: number,
     const dir = given ? undefined : await openPeProfiles(false);
     const pairs = given ? (given as { images?: Record<string, unknown> }).images?.[digest] : dir && usualTargets(await readRows(dir, digest));
     if (!Array.isArray(pairs)) return;
-    const valid = (rva: unknown) => Number.isSafeInteger(rva) && (rva as number) >= 0 && (rva as number) < size && executable(base + (rva as number));
-    const words = pairs.filter(pair => Array.isArray(pair) && pair.length === 2 && valid(pair[0]) && (pair[1] === 0 || valid(pair[1])))
-        .flatMap(([ret, target]: [number, number]) => [base + ret, target && base + target]);
+    const word = (rva: unknown) => Number.isSafeInteger(rva) && (rva as number) >= 0 && (rva as number) < 2 ** 32;
+    const valid = (rva: unknown) => word(rva) && (rva as number) < size && executable(base + (rva as number));
+    // The other image may not be loaded yet.
+    const outside = (rva: unknown) => word(rva) && (rva as number) >= size;
+    const words = pairs.filter(pair => Array.isArray(pair) && pair.length === 2 && valid(pair[0]) && (pair[1] === 0 || valid(pair[1]) || outside(pair[1])))
+        .flatMap(([ret, target]: [number, number]) => [base + ret, target && (base + target) % 2 ** 32]);
     return words.length ? new Uint8Array(Uint32Array.from(words).buffer) : undefined;
 }
 
@@ -122,17 +126,21 @@ export class PeCallRecorder {
         }
     }
 
+    private imageAt(pc: number) {
+        return this.images.find(({ base, end }) => pc >= base && pc < end);
+    }
+
     /** What was seen since the last time, for each image. */
     private take(): Map<string, Uint32Array> {
         const taken = new Map<string, number[]>();
         for (const ret of [...this.votes.keys()].sort((a, b) => a - b)) {
-            const image = this.images.find(({ base, end }) => ret >= base && ret < end);
+            const image = this.imageAt(ret);
             if (!image) continue;
             let rows = taken.get(image.digest);
             if (!rows) taken.set(image.digest, rows = []);
             const inside = new Map<number, number>();
             for (const [target, votes] of this.votes.get(ret)!) {
-                const rva = target >= image.base && target < image.end ? target - image.base : 0;
+                const rva = this.imageAt(target) ? (target - image.base) >>> 0 : 0;
                 inside.set(rva, (inside.get(rva) ?? 0) + votes);
             }
             for (const [rva, votes] of [...inside].sort((a, b) => a[0] - b[0])) rows.push(ret - image.base, rva, votes);

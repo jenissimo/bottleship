@@ -109,15 +109,15 @@ export class GuestProcessor {
         const index = this.images.findIndex(image => image.firstSlot <= slot && slot < image.firstSlot + image.slotCount);
         if (index < 0) return this.table.get(slot) !== this.missEntry;
         const [image] = this.images.splice(index, 1);
-        this.link(image!.module, image!.firstSlot, image!.lockedSlots);
+        this.link(image!.module, image!.firstSlot, image!.lockedSlots, image!.cells);
         return true;
     }
 
-    private link(module: WebAssembly.Module, firstSlot: number, lockedSlots: number): void {
+    private link(module: WebAssembly.Module, firstSlot: number, lockedSlots: number, cells = 0): void {
         const { memory, lookupL1, storeMap, zeroL2, tick, accessLimit, lock, lockOwner, hypercallConfig } = this.start;
         new WebAssembly.Instance(module, { env: {
             memory, table: this.table, table_base: firstSlot, lookup_l1: lookupL1, store_map: storeMap, zero_l2: zeroL2,
-            tick, guest_limit: accessLimit,
+            tick, guest_limit: accessLimit, cells,
             fault: (_cpu: number, code: number, pc: number, info: number) => this.enterAgain(pc) || this.call(P.CALL_FAULT, code, pc, info),
             // A stub that holds the lock ends by itself in a moment.
             preempt: (_cpu: number, pc: number) => this.ints[lock >>> 2] === lockOwner ? 0 : this.call(P.CALL_PREEMPT, pc, 0, 0),

@@ -426,8 +426,8 @@ export class GuestProcessorClient implements SecondProcessor {
             if (code.sent || code.home || (code.wasm && code.wasm.length <= TRANSFER_BYTES)) continue;
             code.sent = true;
             code.wasm = undefined;
-            const { module, firstSlot, slotCount } = code;
-            images.push({ module, firstSlot, slotCount, lockedSlots: code.locked ? slotCount : 0 });
+            const { module, firstSlot, slotCount, cells = 0 } = code;
+            images.push({ module, firstSlot, slotCount, cells, lockedSlots: code.locked ? slotCount : 0 });
         }
         this.worker!.postMessage({ images } satisfies P.ProcessorMessage);
     }

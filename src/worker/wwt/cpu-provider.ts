@@ -18,6 +18,7 @@ export interface WwtAbi {
     stop_address64?: number;
     yield_address64?: number;
     traps_section?: string;
+    cells_section?: string;
     trap?: Record<string, number>;
     stop_address: number;
     yield_address: number;

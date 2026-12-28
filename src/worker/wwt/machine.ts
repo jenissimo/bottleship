@@ -3,6 +3,7 @@ import { WwtCompiler, WwtTranslationStackOverflow, type CodeWrites } from "./tra
 import { sha256Hex } from "../savestate/chunk-store";
 import { holdsPackedCode } from "./pe-aot";
 import { PeCallRecorder } from "./pe-call-targets";
+import { CallCells, type ModuleCells } from "./call-cells";
 import { getPeAotFile, joinSeeds, joinUsualTargets, missingSeeds, missingUsualTargets, notePeAotLookup, outgrewUsualTargets, peAotCacheKey, planPeAot, readPeAot, writePeAot } from "./pe-aot-cache";
 import { PeAotCompiler } from "./pe-aot-compiler";
 import { hostImprovesPeAot } from "./pe-aot-thread-count";
@@ -50,6 +51,7 @@ interface LinkedModule {
     entryPages: Set<number>;
     firstSlot: number;
     slotCount: number;
+    readonly cells?: ModuleCells;
 }
 
 /** A translation as another processor needs it, for a function table and an instance of its own. */
@@ -61,6 +63,8 @@ export interface LinkedCode {
     readonly ranges?: Uint32Array;
     readonly firstSlot: number;
     readonly slotCount: number;
+    /** Where its cells are, if it has any (see `CallCells`). */
+    readonly cells?: number;
 }
 
 /** Hosts the i386 compiler's generated modules in the BottleShip worker. */
@@ -105,6 +109,7 @@ export class BottleShipMachine implements WwtMachine {
     private readonly bytes;
     private readonly words;
     private readonly allocatedL2 = new Map<number, number>();
+    private readonly callCells;
     private readonly entriesByPage = new Map<number, Set<number>>();
     // Direct-JMP entries that take their target's slot, keyed by the target's page.
     private readonly aliasesByTargetPage = new Map<number, Map<number, number>>();
@@ -165,6 +170,7 @@ export class BottleShipMachine implements WwtMachine {
         this.memory = new WebAssembly.Memory({initial: pages, maximum: pages, shared: true});
         this.bytes = new Uint8Array(this.memory.buffer);
         this.words = new Uint32Array(this.memory.buffer);
+        this.callCells = new CallCells(this.words);
         this.cursor = this.storeMap + PAGE_COUNT;
         this.tickAddr = this.nativeAlloc(4);
         if (this.abi.version === 11) {
@@ -519,6 +525,7 @@ export class BottleShipMachine implements WwtMachine {
         for (let slot = module.firstSlot; slot < module.firstSlot + module.slotCount; slot++) {
             this.table.set(slot, null);
         }
+        if (module.cells) this.callCells.remove(module.cells);
         this.onRelease?.(module.firstSlot);
     }
 
@@ -541,6 +548,7 @@ export class BottleShipMachine implements WwtMachine {
                 const slot = this.words[index];
                 if (slot < module.firstSlot || slot >= module.firstSlot + module.slotCount) continue;
                 this.words[index] = 0;
+                this.callCells.set(pc, 0);
                 entries.delete(pc);
             }
             if (!entries.size) {
@@ -583,6 +591,8 @@ export class BottleShipMachine implements WwtMachine {
                 this.setL1(page, this.zeroL2);
                 invalidated = true;
             }
+            // Translated code that writes to a page takes it out of the lookup by itself, but not out of the cells.
+            this.callCells.clearPage(page);
             const entries = this.entriesByPage.get(page);
             if (entries && this.traps) for (const pc of entries) this.traps.removeAll(pc);
             this.entriesByPage.delete(page);
@@ -693,6 +703,7 @@ export class BottleShipMachine implements WwtMachine {
                 const index = l2 / 4 + (pc & (PAGE - 1));
                 if (l2 === this.zeroL2 || this.words[index] !== slot) continue;
                 this.words[index] = 0;
+                this.callCells.set(pc, 0);
                 this.entriesByPage.get(source)?.delete(pc);
                 // A direct jump can reuse an entry which is itself an alias.
                 if (source !== target) pages.push(source);
@@ -1090,10 +1101,13 @@ export class BottleShipMachine implements WwtMachine {
             sourcePages = Uint32Array.from(pages);
         }
         const base = this.wallClock ? this.reserveUpstreamTableSlots(map[0]) : this.table.grow(map[0]);
+        const cellsSection = this.abi.cells_section && WebAssembly.Module.customSections(module, this.abi.cells_section)[0];
+        const cells = cellsSection && { address: this.nativeAlloc(cellsSection.byteLength), targets: new Uint32Array(cellsSection) };
+        if (cells) this.callCells.add(cells, pc => this.lookup(pc));
         const instance = new WebAssembly.Instance(module, {env: {
             memory: this.memory, table: this.table, table_base: base, lookup_l1: this.lookupL1,
             store_map: this.storeMap, zero_l2: this.zeroL2, tick: this.tickAddr,
-            guest_limit: this.accessLimit,
+            guest_limit: this.accessLimit, cells: cells?.address ?? 0,
             fault: (cpu: number, code: number, pc: number, info: number) => this.resumeFault(cpu, code, pc, info),
             preempt: (cpu: number, pc: number) => this.resumePreempt(cpu, pc >>> 0),
             math: x87Math, sin: Math.sin, cos: Math.cos,
@@ -1101,12 +1115,12 @@ export class BottleShipMachine implements WwtMachine {
             hle_out32: () => 0, hle_out32_config: 0, ...this.natives,
         }});
         this.evalFlags ??= instance.exports.eflags as WasmFn;
-        this.onLink?.({ module, wasm: demand?.wasm, ranges: demand?.ranges, firstSlot: base, slotCount: map[0] });
+        this.onLink?.({ module, wasm: demand?.wasm, ranges: demand?.ranges, firstSlot: base, slotCount: map[0], cells: cells?.address });
         const entries = map.subarray(1);
         const trapSection = this.abi.traps_section && WebAssembly.Module.customSections(module, this.abi.traps_section)[0];
         const traps = this.traps && trapSection ? WwtTrapMap.parse(trapSection) : undefined;
         this.linkModule({ code, codeWrites, relink, root: demand?.root, wasmBytes: demand?.wasm.byteLength ?? 0, traps, entries,
-            sourcePages: sourcePages ?? new Uint32Array(), firstSlot: base, slotCount: map[0],
+            sourcePages: sourcePages ?? new Uint32Array(), firstSlot: base, slotCount: map[0], cells,
             entryPages: new Set(entries.map(pc => pc >>> 12)) }, keepExisting);
         return {instance, entries: map[0]};
     }
@@ -1212,6 +1226,7 @@ export class BottleShipMachine implements WwtMachine {
             this.markCodePage(page);
         }
         this.words[l2 / 4 + (pc & (PAGE - 1))] = slot;
+        this.callCells.set(pc, slot);
         this.entriesByPage.get(page)!.add(pc);
         if (this.parkExit?.address === pc) this.wrapParkEntry(pc, slot);
     }
