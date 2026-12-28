@@ -8,6 +8,13 @@ const SETTLED_VOTES = 16;
 const SAMPLE_MS = 100;
 const FLUSH_MS = 30_000;
 const MAX_FLUSH_MS = 240_000;
+/** What is learned pays only after another translation in the background, which takes a processor from the game. */
+const FEWEST_PROCESSORS = 4;
+
+/** Any other host uses the pairs that its cache or the bundle has. */
+export function hostLearnsCalls(navigator: { hardwareConcurrency?: unknown } | undefined = globalThis.navigator): boolean {
+    return Number(navigator?.hardwareConcurrency) >= FEWEST_PROCESSORS;
+}
 
 const fileName = (digest: string) => digest + ".calls";
 

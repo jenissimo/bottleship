@@ -133,7 +133,20 @@ export function planPeAot(cachedSeeds: readonly number[] | null, profile: readon
  * calls faster, so the old one stays good.
  */
 export function outgrewUsualTargets(cached: Uint8Array<ArrayBuffer> | undefined, learned: Uint8Array<ArrayBuffer> | undefined): boolean {
-    return !!learned && missingUsualTargets(cached, learned) * 4 > learned.length / 8;
+    return missingUsualTargets(cached, learned) * 4 > (joinUsualTargets(cached, learned)?.length ?? 0) / 8;
+}
+
+/**
+ * For a new translation. The cached one can come from another machine, and calls that it knows a
+ * target for are not recorded here. For the same call, what was learned here counts.
+ */
+export function joinUsualTargets(cached: Uint8Array<ArrayBuffer> | undefined, learned: Uint8Array<ArrayBuffer> | undefined): Uint8Array<ArrayBuffer> | undefined {
+    if (!cached || !learned) return learned ?? cached;
+    const targets = new Map<number, number>();
+    for (const pairs of [cached, learned].map(bytes => new Uint32Array(bytes.slice().buffer))) {
+        for (let i = 0; i < pairs.length; i += 2) targets.set(pairs[i]!, pairs[i + 1]!);
+    }
+    return new Uint8Array(Uint32Array.from([...targets].flat()).buffer);
 }
 
 /** How many of the learned pairs a cached translation was made without. */
