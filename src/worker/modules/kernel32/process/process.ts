@@ -31,7 +31,9 @@ import { getVirtualProcessManager, VIRTUAL_CURRENT_PROCESS_ID } from './virtual-
 import { listProcesses, listThreads, type ProcessEntry, type ThreadEntry } from './process-list';
 import { hostToolsEnabled } from '../../../core/host-tool-bridge';
 import { startProcessRuntime } from './runtime-child';
-import { applyInheritFlag, collectInheritedHandles, terminateForeignProcess } from '../inherited-handles';
+import { memory32 } from '../../../winapi/guest32';
+import { applyInheritance } from '../../../winapi/kernel32/security-attributes';
+import { collectInheritedHandles, terminateForeignProcess } from '../inherited-handles';
 import { createActCtxExports } from './actctx';
 import { versionVerifyExports } from './version-verify';
 import { processorRelations, writeCacheDescriptor } from './processor-topology';
@@ -964,8 +966,8 @@ const finishVirtualProcess = (
         }
         // lpProcessAttributes/lpThreadAttributes decide whether THESE handles can be
         // inherited by the next child the caller starts.
-        applyInheritFlag(proc.processHandle, inheritance.lpProcessAttributes);
-        applyInheritFlag(proc.threadHandle, inheritance.lpThreadAttributes);
+        applyInheritance(memory32, proc.processHandle, inheritance.lpProcessAttributes);
+        applyInheritance(memory32, proc.threadHandle, inheritance.lpThreadAttributes);
     }
     const setError = (code: number): void => {
         if (system.scheduler.getCurrentThreadId() === ownerThread) system.scheduler.setLastError(code);
@@ -1961,9 +1963,8 @@ export const exports: Record<string, ThunkImplementation> = {
                 target = hSourceHandle >>> 0;
             } else {
                 const virtual = getVirtualProcessManager().duplicateHandle(hSourceHandle >>> 0);
-                target = virtual ?? (sourceObject.kind === 'event'
-                    ? (System.getInstance().scheduler.syncObjects.duplicateEvent(hSourceHandle) ?? 0)
-                    : resourceProvider.registerKernelObject(sourceObject));
+                target = virtual ?? System.getInstance().scheduler.syncObjects.duplicate(hSourceHandle)
+                    ?? resourceProvider.registerKernelObject(sourceObject);
                 if (!target) {
                     if (closeSource) fileIo.CloseHandle!(ctx, mem, [hSourceHandle]);
                     System.getInstance().scheduler.setLastError(ERROR_NO_SYSTEM_RESOURCES);
@@ -2004,10 +2005,9 @@ export const exports: Record<string, ThunkImplementation> = {
                 const resourceProvider = System.getInstance().resourceProvider;
                 const resource = resourceProvider.getResource(hSourceHandle >>> 0);
                 if (resource?.type === 'kernel_object') {
-                    // Event aliases must share signal consumption and all wait lists.
-                    targetHandle = resource.resource?.kind === "event"
-                        ? (System.getInstance().scheduler.syncObjects.duplicateEvent(hSourceHandle) ?? 0)
-                        : resourceProvider.registerKernelObject(resource.resource) >>> 0;
+                    // The handles of an event, mutex or semaphore share its state and all wait lists.
+                    targetHandle = System.getInstance().scheduler.syncObjects.duplicate(hSourceHandle)
+                        ?? resourceProvider.registerKernelObject(resource.resource) >>> 0;
                 } else {
                     // Fallback for non-virtual handles: preserve legacy behavior.
                     targetHandle = hSourceHandle;

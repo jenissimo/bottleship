@@ -24,7 +24,7 @@ const messages: Record<number, string> = {
 
 interface WaveDevice {
     id: number;
-    event: bigint;
+    event: number;
     format: { channels: number; sampleRate: number; bitsPerSample: number };
     retired: boolean;
     sab: SharedArrayBuffer;
@@ -48,7 +48,7 @@ export function installWin64Audio(machine: Win64Machine, threads: Win64Threads) 
         if (memory.valid(ptr, 4, WRITE)) memory.set32(ptr, (memory.u32(ptr) & ~INQUEUE) | DONE);
         if (cancelled) ++stats.cancelled;
         else ++stats.completed;
-        if (d.event) threads.signal(d.event);
+        if (d.event) threads.setEvent(d.event);
     }
     function pump(d: WaveDevice) {
         if (d.retired) return;
@@ -100,7 +100,7 @@ export function installWin64Audio(machine: Win64Machine, threads: Win64Threads) 
     function close(d: WaveDevice) {
         retire(d);
         devices.delete(BigInt(d.id));
-        if (d.event) threads.signal(d.event);
+        if (d.event) threads.setEvent(d.event);
     }
 
     api("waveOutGetNumDevs", () => 1);
@@ -129,8 +129,8 @@ export function installWin64Audio(machine: Win64Machine, threads: Win64Threads) 
             fmt.getUint32(8, true) !== sampleRate * align) return BADFORMAT;
         if (flags & 1) return 0;
         if (!memory.valid(c.arg(0), 8, WRITE)) return INVALPARAM;
-        const event = callback ? c.arg(3) : 0n;
-        if (callback && !threads.signal(event)) return INVALHANDLE;
+        const event = callback ? c.handle(3) : 0;
+        if (callback && !threads.setEvent(event)) return INVALHANDLE;
         const id = next++, format = { channels, sampleRate, bitsPerSample };
         const sab = ring(id, format);
         devices.set(BigInt(id), { id, event, sab, format, retired: false, data: new Uint8Array(sab, CTRL_BLOCK_BYTES),

@@ -71,7 +71,8 @@ export const USER32_SCHEMA = {
     editControl: EDIT_STATE_FIELDS,
     windows: keys<User32WindowState>({
         windows: true, buttonCheckStates: true, listControlStates: true, trackbarStates: true, controlImageHandles: true,
-        clipboard: true, clipboardOpenOwner: true, clipboardSequence: true, cursorDisplayCount: true, cursorClipRect: true,
+        clipboard: true, clipboardOpenOwner: true, clipboardSequence: true, clipboardOpenThread: true, clipboardOwner: true,
+        cursorDisplayCount: true, cursorClipRect: true,
         currentCursorHandle: true, lockWindowUpdateHwnd: true, doubleClickTimeMs: true,
     }),
     window: savedWindowFieldSchema,
@@ -202,7 +203,17 @@ export function registerUser32Participants(): void {
         restore: (s) => System.getInstance().windowManager.restoreQueueState(s as unknown as MessageQueueState),
     });
     savestateParticipants.add({
-        id: 'user32', version: 3, order: 40, covers: ['user32'], schema: USER32_SCHEMA as unknown as SaveValue,
+        id: 'user32', version: 4, order: 40, covers: ['user32'], schema: USER32_SCHEMA as unknown as SaveValue,
+        migrations: {
+            3: {
+                schemaHash: '27613b887125a206',
+                // Without its thread nobody could close an open clipboard, so it comes back closed.
+                migrate: saved => {
+                    const { windows, ...rest } = saved as unknown as User32State;
+                    return { ...rest, windows: { ...windows, clipboardOpenOwner: null, clipboardOpenThread: 0, clipboardOwner: 0 } } as unknown as SaveValue;
+                },
+            },
+        },
         capture: () => refusing(captureUser32State) as unknown as SaveValue,
         restore: (s) => restoreUser32State(s as unknown as User32State),
     });

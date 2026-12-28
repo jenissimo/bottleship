@@ -5,6 +5,7 @@ import { getActiveDeviceCursor, getActiveDeviceCursorKind } from "../../core/dev
 import { resetPointerPolicy, setPointerClipped, setPointerVisibilityFacts, setPointerWarping } from "../../core/pointer-policy";
 import { IDC_ARROW, getSystemCursorHandle } from "./system-cursors";
 import { pickDefined, type FieldPolicy } from "../../savestate/participant";
+import { captureClipboard, resetClipboard, restoreClipboard, type ClipboardState } from "../../winapi/user32/clipboard";
 
 // Window storage
 export interface WindowInfo {
@@ -767,8 +768,6 @@ export function releaseCapture(): number {
     return System.getInstance().windowManager.releaseCapture();
 }
 
-// Clipboard storage
-// Stores HGLOBAL-like handles by clipboard format (CF_* constants).
 // Button check states for CheckDlgButton / IsDlgButtonChecked
 // @participant(user32)
 export const buttonCheckStates: Map<number, number> = new Map();
@@ -830,11 +829,6 @@ export function getOrCreateTrackbarState(hwnd: number): TrackbarState {
 // Static control bitmap associations (hwnd → hBitmap handle for SS_BITMAP / STM_SETIMAGE)
 // @participant(user32)
 export const controlImageHandles: Map<number, number> = new Map();
-
-// @participant(user32)
-export const clipboardDataByFormat: Map<number, number> = new Map();
-// @participant(user32)
-export let clipboardOpenOwner: number | null = null;
 
 export function getCursorDisplayCount(): number {
     return cursorDisplayCount;
@@ -1035,40 +1029,6 @@ export function updateCursorDisplayCount(delta: number): number {
     return cursorDisplayCount;
 }
 
-export function isClipboardOpen(): boolean {
-    return clipboardOpenOwner !== null;
-}
-
-export function openClipboard(owner: number): boolean {
-    if (clipboardOpenOwner !== null) return false;
-    clipboardOpenOwner = owner >>> 0;
-    return true;
-}
-
-export function closeClipboard(): boolean {
-    if (clipboardOpenOwner === null) return false;
-    clipboardOpenOwner = null;
-    return true;
-}
-
-/** GetClipboardSequenceNumber: bumped by every content change, whoever makes it. */
-// @participant(user32)
-let clipboardSequence = 1;
-
-export function getClipboardSequenceNumber(): number {
-    return clipboardSequence;
-}
-
-export function emptyClipboard(): void {
-    clipboardDataByFormat.clear();
-    clipboardSequence = (clipboardSequence + 1) >>> 0;
-}
-
-export function setClipboardFormatData(format: number, hData: number): void {
-    clipboardDataByFormat.set(format, hData);
-    clipboardSequence = (clipboardSequence + 1) >>> 0;
-}
-
 /** The double-click interval (SetDoubleClickTime / SPI_SETDOUBLECLICKTIME) that both
  *  GetDoubleClickTime answers and the WM_*BUTTONDBLCLK synthesizer applies. */
 const DEFAULT_DOUBLE_CLICK_MS = 500;
@@ -1101,8 +1061,7 @@ export function resetUser32SharedState(): void {
     listControlStates.clear();
     trackbarStates.clear();
     controlImageHandles.clear();
-    clipboardDataByFormat.clear();
-    clipboardOpenOwner = null;
+    resetClipboard();
     doubleClickTimeMs = DEFAULT_DOUBLE_CLICK_MS;
     Logger.log(LogCategory.USER32, 'User32 shared state reset');
 }
@@ -1137,15 +1096,12 @@ export const TRACKBAR_FIELDS = {
 
 export type SavedWindowInfo = ReturnType<typeof savedWindow>;
 
-export interface User32WindowState {
+export interface User32WindowState extends ClipboardState {
     windows: SavedWindowInfo[];
     buttonCheckStates: Array<[number, number]>;
     listControlStates: Array<[number, ListControlState]>;
     trackbarStates: Array<[number, TrackbarState]>;
     controlImageHandles: Array<[number, number]>;
-    clipboard: Array<[number, number]>;
-    clipboardOpenOwner: number | null;
-    clipboardSequence: number;
     cursorDisplayCount: number;
     cursorClipRect: CursorClipRect | null;
     currentCursorHandle: number;
@@ -1173,9 +1129,7 @@ export function captureUser32Windows(): User32WindowState {
         listControlStates: [...listControlStates].map(([h, l]) => [h, savedList(l)]),
         trackbarStates: [...trackbarStates].map(([h, t]) => [h, pickDefined(t, TRACKBAR_FIELDS)]),
         controlImageHandles: [...controlImageHandles],
-        clipboard: [...clipboardDataByFormat],
-        clipboardOpenOwner,
-        clipboardSequence,
+        ...captureClipboard(),
         cursorDisplayCount,
         cursorClipRect: cursorClipRect ? { ...cursorClipRect } : null,
         currentCursorHandle,
@@ -1195,9 +1149,7 @@ export function restoreUser32Windows(s: User32WindowState): void {
     refill(listControlStates, s.listControlStates, savedList);
     refill(trackbarStates, s.trackbarStates, t => ({ ...t }));
     refill(controlImageHandles, s.controlImageHandles, v => v);
-    refill(clipboardDataByFormat, s.clipboard, v => v);
-    clipboardOpenOwner = s.clipboardOpenOwner;
-    clipboardSequence = s.clipboardSequence;
+    restoreClipboard(s);
     cursorDisplayCount = s.cursorDisplayCount;
     currentCursorHandle = s.currentCursorHandle;
     lockWindowUpdateHwnd = s.lockWindowUpdateHwnd;

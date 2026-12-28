@@ -265,7 +265,7 @@ export class DirectPlayNetworkApi {
     }
     private retainLobbyEvent(handle: number): number {
         if (!handle) return 0;
-        const alias = System.getInstance().scheduler.syncObjects.duplicateEvent(handle) ?? 0;
+        const alias = System.getInstance().scheduler.syncObjects.duplicate(handle) ?? 0;
         if (alias) this.lobbyOwnedEvents.add(alias);
         return alias;
     }

@@ -488,7 +488,7 @@ export function installWin64Files(machine: Win64Machine, system: Pick<System, "f
         if (channel !== -11 && channel !== -12) return fail(c, INVALID_PARAMETER, INVALID_HANDLE);
         let h = standard.get(channel);
         if (!h) {
-            h = handles.create("output", channel);
+            h = BigInt(handles.create("output", channel));
             standard.set(channel, h);
         }
         return h;

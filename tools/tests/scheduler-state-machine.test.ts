@@ -2603,7 +2603,7 @@ describe("event handle aliases share signal state", () => {
     test("alias creation hands off the current WASM signal and closing either handle preserves the other", () => {
         const scheduler = new Scheduler(), handle = scheduler.createEvent(false, false);
         hypercallDataManager.writeEventMirrorSignaled(handle, true, false);
-        const alias = scheduler.syncObjects.duplicateEvent(handle)!;
+        const alias = scheduler.syncObjects.duplicate(handle)!;
         expect(alias).not.toBe(handle);
         expect(hypercallDataManager.readEventMirrorState(handle)).toBeNull();
         expect(hypercallDataManager.readEventMirrorState(alias)).toBeNull();
@@ -2618,7 +2618,7 @@ describe("event handle aliases share signal state", () => {
     test("manual aliases wake every handle's waiters and auto-reset aliases release exactly one", () => {
         for (const manual of [true, false]) {
             const scheduler = new Scheduler(), handle = scheduler.createEvent(manual, false);
-            const alias = scheduler.syncObjects.duplicateEvent(handle)!;
+            const alias = scheduler.syncObjects.duplicate(handle)!;
             const a = inject(scheduler, mkThread(1, ThreadState.READY));
             const b = inject(scheduler, mkThread(2, ThreadState.READY));
             blockOn(scheduler, a, [handle]); blockOn(scheduler, b, [alias]);

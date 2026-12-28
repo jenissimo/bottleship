@@ -41,7 +41,6 @@ export interface WwtHypercall {
     };
     supportsHandler(handlerId: number): boolean;
     dispatch(functionId: number): boolean;
-    dispatchInteger(functionId: number): boolean | null;
 }
 
 /**
@@ -153,11 +152,5 @@ export async function installWwtHypercall(
         directInteger,
         supportsHandler: id => supported[id] === 1,
         dispatch,
-        dispatchInteger: id => {
-            if (id <= 0 || id >= 0x10000 || page[8] === 0) return null;
-            const handler = page[id < 4096 ? 0x100 + id : 0x4000 + id - 4096];
-            if ((handler >= 17 && handler <= 45) || supported[handler] !== 1) return null;
-            return dispatch(id);
-        },
     };
 }

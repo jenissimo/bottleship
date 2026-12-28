@@ -1,4 +1,5 @@
 import { IModule } from "../../core/module";
+import { StalledOutput } from "./stalled-output";
 import { Process } from "../../core/process";
 import { ThunkImplementation, ThunkResult, X86Context } from "../../core/thunking/thunk-dispatcher";
 import { Logger, LogCategory } from "../../core/logger";
@@ -280,6 +281,9 @@ type ApiCursorCache = {
     playCursor: number;
     writeCursor: number;
 };
+
+// @transient(progress of the host's sound output, observed again after a load)
+const stalledOutput = new StalledOutput();
 
 // @transient(the last GetCurrentPosition answer per live buffer, answered again from the ring after a load)
 const apiCursorCaches = new WeakMap<object, ApiCursorCache>();
@@ -2795,12 +2799,24 @@ export class DSound implements IModule {
         this.notifyTimerId = null;
     }
 
+    private advanceStalledOutput(): void {
+        const elapsed = stalledOutput.elapsed(ensureAudioStatsSab(), performance.now());
+        if (elapsed === 0) return;
+        const advanced = new Set<SoundBuffer>();
+        for (const { type, buffer } of this.objects.values()) {
+            if (type !== "IDirectSoundBuffer8" || !buffer || advanced.has(buffer)) continue;
+            advanced.add(buffer);
+            stalledOutput.advance(buffer, elapsed);
+        }
+    }
+
     private checkNotifications(): void {
         const system = System.getInstance();
         if (!system.process || system.isExiting) return;
         const scheduler = system.scheduler;
         if (!scheduler) return;
 
+        this.advanceStalledOutput();
         for (const obj of this.objects.values()) {
             if (obj.type !== "IDirectSoundBuffer8" || !obj.buffer) continue;
             const buffer = obj.buffer;

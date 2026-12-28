@@ -486,7 +486,7 @@ describe("schema pin and mutation", () => {
             "cpu": { version: 1, schemaHash: "4aad346ee75f6054" },
             "window-manager": { version: 1, schemaHash: "0a7d493b700e7f53" },
             "message-queue": { version: 2, schemaHash: "1751784f458bae6d" },
-            "user32": { version: 3, schemaHash: "27613b887125a206" },
+            "user32": { version: 4, schemaHash: "5a99be9f38035b65" },
             "user32-timers": { version: 2, schemaHash: "ba3ad8089d775350" },
             "user32-input": { version: 5, schemaHash: "f6f9a5ba9190e0b0" },
             "user32-system": { version: 2, schemaHash: "fadba1b947547be7" },

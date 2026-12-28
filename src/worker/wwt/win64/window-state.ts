@@ -1,4 +1,3 @@
-import { systemMetricForDpi } from "../../modules/user32/dpi-metrics";
 import { EmulatorConfig, encodeAnsiString } from "../../core/emulator-config-manager";
 import { getVirtualScreenRect } from "../../modules/user32/shared-state";
 import { getWindowFrameMetrics } from "../../modules/user32/window-geometry";
@@ -91,20 +90,6 @@ export function installWindowState(machine: Win64Machine, desktop: Desktop, send
     }
     const pointOrigin = { x: 0, y: 0 };
     const origin = (win: WindowObject) => managedClientOrigin(windows, win, pointOrigin);
-    user("GetSystemMetrics", c => {
-        const index = c.i32(0);
-        const metric = systemMetricForDpi(index, 96);
-        if (metric !== null) return metric;
-        switch (index) {
-            case 0: case 16: case 61: case 78: return getVirtualScreenRect().right;
-            case 1: case 17: case 62: case 79: return getVirtualScreenRect().bottom;
-            case 5: case 6: case 19: case 67: case 80: return 1;
-            case 7: case 8: return 3;
-            case 43: return 5;
-            case 45: case 46: return 2;
-            default: return 0;
-        }
-    });
     for (const ex of ["", "Ex"]) user("AdjustWindowRect" + ex, c => {
         if (!memory.valid(c.arg(0), 16, WRITE)) return fail(c, 998);
         const r = memory.view(c.arg(0), 16, WRITE);

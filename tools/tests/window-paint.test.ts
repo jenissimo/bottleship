@@ -1,7 +1,7 @@
 /**
  * Window paint fidelity harness — invalid regions, child Z-order, overlay repair hooks.
  */
-import { describe, expect, test, beforeEach } from 'bun:test';
+import { afterAll, describe, expect, test, beforeEach } from 'bun:test';
 import {
     invalidateWindow,
     validateWindow,
@@ -45,6 +45,8 @@ function mkWin(handle: number, w = 100, h = 80): WindowInfo {
         wndProc: 0,
     };
 }
+
+afterAll(() => windows.clear());
 
 describe('owner-draw active subtree guard', () => {
     const ROOT = 0x10001;

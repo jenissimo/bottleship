@@ -206,10 +206,10 @@ export function installWin64Winsock(machine: Win64Machine, threads: Pick<Win64Th
     }
 
     function publish(table: WsaSocketTable, id: number): bigint {
-        const h: bigint = handles.create("socket", id, () => {
+        const h: bigint = BigInt(handles.create("socket", id, () => {
             open.delete(h);
             if (table.isValid(id)) table.closesocket(id);
-        });
+        }));
         open.add(h);
         return h;
     }

@@ -1,76 +1,48 @@
 import { EmulatorConfig } from "../../core/emulator-config-manager";
 import { ReadyQueue } from "../../core/scheduler/ready-queue";
+import { SyncObjectManager } from "../../core/scheduler/sync-objects";
 import { basePriority, isValidThreadPriority, NORMAL_PRIORITY_CLASS } from "../../core/scheduler/thread-priority";
 import { TimerWheel } from "../../core/scheduler/timer-wheel";
-import { INFINITE, ThreadState, TimerKind, WAIT_FAILED, WAIT_TIMEOUT } from "../../core/scheduler/types";
+import {
+    INFINITE, THREAD_STATE_NAMES, ThreadState, TimerKind, WAIT_FAILED, WAIT_TIMEOUT, WaitReason, type KernelThreadObject, type WaitInfo,
+} from "../../core/scheduler/types";
+import { WaitEngine } from "../../core/scheduler/wait-engine";
 import { TimeService } from "../../runtime/time";
+import { PARKED, type Guest, type GuestKernel } from "../../winapi/guest";
+import { CRITICAL_SECTION_EXPORTS, takeCriticalSection } from "../../winapi/kernel32/critical-section";
+import { resetEvent, setEvent, SYNC_EXPORTS } from "../../winapi/kernel32/sync";
 import { WWT_WALL_QUANTUM_MS, wwtSliceMs } from "../wall-clock";
 import type { Win64Call, Win64Handler } from "./abi";
 import type { Win64Handles } from "./handles";
 import type { Win64Context, Win64Machine } from "./machine";
 import { WRITE } from "./memory";
+import { defineShared } from "./shared";
 
-const INVALID_HANDLE = 6, INVALID_PARAMETER = 87, CURRENT_THREAD = 0xfffffffffffffffen;
+const INVALID_HANDLE = 6, INVALID_PARAMETER = 87, CURRENT_THREAD = 0xfffffffe, FIRST_TID = 0x14;
 const BACKGROUND_BEGIN = 0x10000, BACKGROUND_END = 0x20000;
 const error = (c: Win64Call, code: number, result = 0) => {
     c.memory.set32(c.teb + 0x68n, code);
     return result;
 };
 
-class Signal {
-    private readonly waiters = new Set<(result: number) => void>();
-    constructor(readonly manual: boolean, public signaled = false) {}
-    set() {
-        this.signaled = true;
-        for (const notify of this.waiters) {
-            notify(0);
-            if (!this.manual) { this.signaled = false; break; }
-        }
-    }
-    wait(machine: Win64Machine, ms: number, thread: Thread, timers: TimerWheel, clock: TimeService) {
-        if (this.signaled) {
-            if (!this.manual) this.signaled = false;
-            return 0;
-        }
-        if (!ms) return WAIT_TIMEOUT;
-        machine.suspendAsync(new Promise<number>(resolve => {
-            const notify = (result: number) => {
-                if (thread.timer !== undefined) timers.cancel(thread.timer);
-                thread.timer = undefined;
-                thread.notify = undefined;
-                this.waiters.delete(notify);
-                resolve(result);
-            };
-            this.waiters.add(notify);
-            thread.notify = notify;
-            if (ms !== INFINITE) thread.timer = timers.add(ms, false, TimerKind.SLEEP_TIMEOUT, thread.context.tid, clock.nowMs());
-        }));
-    }
-    cancel() {
-        for (const wake of this.waiters) wake(WAIT_FAILED);
-    }
-}
-
 interface Thread {
-    context: Win64Context;
+    readonly id: number;
+    readonly context: Win64Context;
+    /** What the thread's handles name. It outlives the thread. */
+    readonly object: KernelThreadObject & { data: Thread };
+    handle: number;
     suspended: number;
     state: ThreadState;
     priority: number;
+    waitInfo: WaitInfo | null;
     remainingMs?: number;
     background?: boolean;
     timer?: number;
     notify?: (result: number) => void;
-    done: Signal;
-    code?: number;
-}
-interface Critical {
-    owner: number;
-    recursion: number;
-    waiters: { tid: number; ready: () => void }[];
 }
 
 /** All native register blocks live in the same WWT memory. Switch only after Wasm has unwound. */
-export class Win64Threads {
+export class Win64Threads implements GuestKernel {
     private readonly threads = new Map<number, Thread>();
     private readonly ready = new ReadyQueue<Thread>(id => {
         const t = this.threads.get(id);
@@ -78,14 +50,17 @@ export class Win64Threads {
     }, t => basePriority(NORMAL_PRIORITY_CLASS, t.priority)!);
     private readonly clock = TimeService.getInstance();
     private readonly timers = new TimerWheel();
-    private readonly events = new Set<Signal>();
-    private readonly critical = new Map<bigint, Critical>();
-    private readonly named = new Map<string, { signal: Signal; refs: number }>();
+    readonly syncObjects = new SyncObjectManager();
+    private readonly waits = new WaitEngine();
+    private readonly sectionOwners = new Map<number, number>();
+    private readonly sectionEvents = new Map<number, number>();
+    /** The running program as WinAPI behaviour shared with i386 sees it. */
+    readonly guest: Guest;
     private started = false;
     private continuation?: Thread;
     private quantumEnd = 0;
     private expiredWait = false;
-    private tid = 0x18;
+    private tid = FIRST_TID + 4;
     private disposed = false;
     private asyncError?: Error;
     readonly stats = { created: 0, exited: 0, switches: 0, asyncCalls: 0, preemptions: 0, sleeps: 0, eventWaits: 0 };
@@ -93,6 +68,11 @@ export class Win64Threads {
     constructor(private readonly machine: Win64Machine, private readonly handles: Win64Handles,
         private readonly wake: () => void, private readonly wallNow = () => performance.now()) {
         const { imports, memory } = machine;
+        this.guest = {
+            memory, kernel: this, processors: 1,
+            wait: (objects, all, ms, alertable) => this.wait(objects, all, ms, alertable),
+            waitForSection: (section, event) => this.park(WaitReason.CRITICAL_SECTION, [event], false, INFINITE, false, section),
+        };
         this.timers.bind(TimerKind.SLEEP_TIMEOUT, (tid, _arg, id) => {
             const t = this.threads.get(tid);
             if (!t || t.timer !== id) return;
@@ -103,10 +83,11 @@ export class Win64Threads {
             } else this.makeReady(t);
         });
         const api = (name: string, fn: Win64Handler) => imports.define("kernel32.dll", name, fn);
-        const getThread = (c: Win64Call) => c.arg(0) === CURRENT_THREAD
-            ? this.current() : handles.get<Thread>(c.arg(0), "thread");
-        const event = (c: Win64Call) => handles.get<Signal>(c.arg(0), "event");
-        api("CloseHandle", c => handles.close(c.arg(0)) ? 1 : error(c, INVALID_HANDLE));
+        const getThread = (c: Win64Call) => {
+            const handle = c.handle(0);
+            return handle === CURRENT_THREAD ? this.current() : handles.get<Thread>(handle, "thread");
+        };
+        api("CloseHandle", c => handles.close(c.handle(0)) ? 1 : error(c, INVALID_HANDLE));
         api("CreateThread", c => {
             this.current();
             const out = c.arg(5);
@@ -119,7 +100,7 @@ export class Win64Threads {
             this.tid += 4;
             const thread = this.add(context, (c.u32(4) >> 2) & 1);
             if (out) memory.set32(out, tid);
-            return handles.create("thread", thread);
+            return thread.handle = handles.add(thread.object);
         });
         api("ResumeThread", c => {
             const t = getThread(c);
@@ -150,100 +131,114 @@ export class Win64Threads {
         api("GetExitCodeThread", c => {
             const t = getThread(c);
             if (!t) return error(c, INVALID_HANDLE);
-            memory.set32(c.arg(1), t.code ?? 259);
+            memory.set32(c.arg(1), t.object.exitCode ?? 259);
             return 1;
         });
         api("ExitThread", c => machine.suspend({ kind: "thread-exit", exitCode: c.u32(0) }));
-        for (const wide of [false, true]) api(wide ? "CreateEventW" : "CreateEventA", c => {
-            let name = "";
-            const ptr = c.arg(3);
-            if (ptr) for (let i = 0; i <= 260; ++i) {
-                const v = wide ? memory.view(ptr + BigInt(2 * i), 2).getUint16(0, true)
-                    : memory.view(ptr + BigInt(i), 1).getUint8(0);
-                if (!v) break;
-                if (i === 260) return error(c, 123);
-                name += String.fromCharCode(v);
-            }
-            let record = name ? this.named.get(name) : undefined;
-            if (!record) {
-                record = { signal: new Signal(!!c.u32(1), !!c.u32(2)), refs: 0 };
-                if (name) this.named.set(name, record);
-                this.events.add(record.signal);
-            }
-            memory.set32(c.teb + 0x68n, record.refs++ ? 183 : 0);
-            return handles.create("event", record.signal, () => {
-                if (--record.refs === 0) {
-                    if (name) this.named.delete(name);
-                    this.events.delete(record.signal);
-                }
-            });
-        });
-        api("SetEvent", c => this.signal(c.arg(0)) ? 1 : error(c, INVALID_HANDLE));
-        api("ResetEvent", c => {
-            const e = event(c);
-            if (!e) return error(c, INVALID_HANDLE);
-            e.signaled = false;
-            return 1;
-        });
-        api("WaitForSingleObject", c => {
-            const signal = event(c) ?? getThread(c)?.done;
-            if (!signal) return error(c, INVALID_HANDLE, INFINITE);
-            ++this.stats.eventWaits;
-            return signal.wait(machine, c.u32(1), this.current(), this.timers, this.clock);
-        });
-        const update = (ptr: bigint, cs: Critical) => {
-            memory.set32(ptr + 8n, cs.recursion + cs.waiters.length - 1);
-            memory.set32(ptr + 12n, cs.recursion);
-            memory.set64(ptr + 16n, BigInt(cs.owner));
-        };
-        api("InitializeCriticalSection", c => {
-            const ptr = c.arg(0);
-            memory.bytes(ptr, 40, WRITE).fill(0);
-            const cs = { owner: 0, recursion: 0, waiters: [] };
-            this.critical.set(ptr, cs);
-            update(ptr, cs);
-        });
-        api("DeleteCriticalSection", c => { this.critical.delete(c.arg(0)); });
-        for (const attempt of [false, true]) api(attempt ? "TryEnterCriticalSection" : "EnterCriticalSection", c => {
-            const ptr = c.arg(0), cs = this.critical.get(ptr);
-            if (!cs) throw new Error("Invalid CRITICAL_SECTION");
-            const tid = memory.u32(c.teb + 0x48n);
-            if (!cs.owner || cs.owner === tid) {
-                cs.owner = tid;
-                ++cs.recursion;
-                update(ptr, cs);
-                return attempt ? 1 : undefined;
-            }
-            if (attempt) return 0;
-            machine.suspendAsync(new Promise<void>(ready => cs.waiters.push({ tid, ready })));
-            update(ptr, cs);
-        });
-        api("LeaveCriticalSection", c => {
-            const ptr = c.arg(0), cs = this.critical.get(ptr);
-            if (!cs || cs.owner !== memory.u32(c.teb + 0x48n)) throw new Error("Invalid critical section owner");
-            if (!--cs.recursion) {
-                const next = cs.waiters.shift();
-                cs.owner = next?.tid ?? 0;
-                if (next) { cs.recursion = 1; next.ready(); }
-            }
-            update(ptr, cs);
+        defineShared(imports, "kernel32.dll", this.guest, {
+            ...SYNC_EXPORTS, ...CRITICAL_SECTION_EXPORTS, SetEvent: ["h:u", setEvent], ResetEvent: ["h:u", resetEvent],
         });
     }
 
-    signal(handle: bigint): boolean {
-        const event = this.handles.get<Signal>(handle, "event");
-        if (!event || this.disposed) return false;
+    /** Who waits for a message waits for the queue, not here. */
+    wakeMessageWaiters(): void {}
+    get handsSectionsOver(): boolean { return true; }
+    setLastError(code: number): void { this.machine.memory.set32(this.machine.call.teb + 0x68n, code); }
+    getCurrentThreadId(): number { return this.machine.activeContext.tid; }
+    isThreadAlive(id: number): boolean { return this.threads.has(id); }
+    /** Ids are never given out twice, so one below the next that is not running has ended. */
+    getThreadStateById(id: number) {
+        const ended = id >= FIRST_TID && id < this.tid && id % 4 === 0;
+        const state = this.threads.get(id)?.state ?? (ended ? ThreadState.TERMINATED : undefined);
+        return state === undefined ? null : { state, stateName: THREAD_STATE_NAMES[state] };
+    }
+    reportFatalGuard(code: number, at = 0): void { throw new Error(`Win64 fatal guard 0x${code.toString(16)} at 0x${at.toString(16)}`); }
+
+    createEvent(manualReset: boolean, initialState: boolean): number { return this.syncObjects.createEvent(manualReset, initialState); }
+    setEvent(handle: number): boolean {
+        if (this.disposed) return false;
         // An external producer (waveOut) can signal before a delayed host tick.
         this.timers.poll(this.clock.nowMs());
-        event.set();
-        return true;
+        return this.signalled(handle, this.syncObjects.setEvent(handle));
+    }
+    resetEvent(handle: number): boolean { return this.syncObjects.resetEvent(handle); }
+    pulseEvent(handle: number): boolean { return this.setEvent(handle) && this.resetEvent(handle); }
+    createMutex(owned: boolean): number { return this.syncObjects.createMutex(owned, this.getCurrentThreadId()); }
+    releaseMutex(handle: number): boolean { return this.signalled(handle, this.syncObjects.releaseMutex(handle, this.getCurrentThreadId())); }
+    createSemaphore(count: number, max: number): number { return this.syncObjects.createSemaphore(count, max); }
+    releaseSemaphore(handle: number, count: number) {
+        const result = this.syncObjects.releaseSemaphore(handle, count);
+        this.signalled(handle, result.ok);
+        return result;
+    }
+    hasWaitersForHandle(handle: number): boolean { return this.waits.getHandleWaiters(handle).length > 0; }
+
+    registerCriticalSectionOwner(section: number, threadId: number): void { this.sectionOwners.set(section, threadId); }
+    getCriticalSectionOwner(section: number): number | null { return this.sectionOwners.get(section) ?? null; }
+    clearCriticalSectionOwner(section: number): boolean { return this.sectionOwners.delete(section); }
+    registerCsLockSemaphore(section: number, event: number): void { this.sectionEvents.set(section, event); }
+    unregisterCsLockSemaphore(section: number): void { this.sectionEvents.delete(section); }
+    getCsLockSemaphore(section: number): number { return this.sectionEvents.get(section) ?? 0; }
+
+    /** After a change of the object, completes the waits that it now satisfies. */
+    private signalled(handle: number, changed = true): boolean {
+        if (changed) for (const id of this.waits.getHandleWaiters(handle)) {
+            const t = this.threads.get(id);
+            if (!t?.waitInfo) continue;
+            const decision = this.syncObjects.tryWait(t.waitInfo.handles, t.waitInfo.waitAll, id, this.threadOf);
+            if (decision.ready) t.notify!(decision.result);
+        }
+        return changed;
+    }
+
+    private readonly threadOf = (id: number) => this.threads.get(id) ?? null;
+
+    private wait(handles: number[], all: boolean, ms: number, alertable: boolean): number {
+        ++this.stats.eventWaits;
+        const objects = handles.map(handle => handle === CURRENT_THREAD ? this.handleOf(this.current()) : handle);
+        if (!this.syncObjects.validateHandles(objects)) {
+            this.setLastError(INVALID_HANDLE);
+            return WAIT_FAILED;
+        }
+        if (all && this.syncObjects.hasDuplicateObjects(objects)) {
+            this.setLastError(INVALID_PARAMETER);
+            return WAIT_FAILED;
+        }
+        const decision = this.syncObjects.tryWait(objects, all, this.current().id, this.threadOf);
+        if (decision.ready) return decision.result;
+        return ms ? this.park(all ? WaitReason.MULTIPLE_OBJECTS : WaitReason.SINGLE_OBJECT, objects, all, ms, alertable, 0) : WAIT_TIMEOUT;
+    }
+
+    /** The handle from the thread's creation may be closed, and the first thread never had one. */
+    private handleOf(t: Thread): number {
+        if (this.handles.get<Thread>(t.handle, "thread") !== t) t.handle = this.handles.add(t.object);
+        return t.handle;
+    }
+
+    /** The wait ends with the signal, the timeout or the process. It then hands over the section `csAddress`, if there is one. */
+    private park(reason: WaitReason, handles: number[], waitAll: boolean, ms: number, alertable: boolean, csAddress: number): number {
+        const t = this.current();
+        this.machine.suspendAsync(new Promise<number>(resolve => {
+            t.waitInfo = { reason, handles, waitAll, timeoutTimerId: 0, alertable, csAddress, srwWantExclusive: false };
+            this.waits.registerWait(t);
+            t.notify = result => {
+                if (t.timer !== undefined) this.timers.cancel(t.timer);
+                this.waits.unregisterWait(t);
+                t.waitInfo = null;
+                t.timer = t.notify = undefined;
+                if (csAddress && result !== WAIT_FAILED) takeCriticalSection(this.guest.memory, this, csAddress, t.id);
+                resolve(result);
+            };
+            if (ms !== INFINITE) t.timer = this.timers.add(ms, false, TimerKind.SLEEP_TIMEOUT, t.id, this.clock.nowMs());
+        }));
+        return PARKED;
     }
 
     /** An async import may finish from external I/O or from this thread's guest deadline. */
     deadline(ms: number, expire: () => void): () => void {
         const t = this.current();
         if (t.timer !== undefined || t.notify) throw new Error("Thread already waiting");
-        const timer = this.timers.add(ms, false, TimerKind.SLEEP_TIMEOUT, t.context.tid, this.clock.nowMs());
+        const timer = this.timers.add(ms, false, TimerKind.SLEEP_TIMEOUT, t.id, this.clock.nowMs());
         t.timer = timer;
         t.notify = result => {
             t.notify = undefined;
@@ -258,14 +253,16 @@ export class Win64Threads {
 
     snapshot() {
         return { ...this.stats, active: Array.from(this.threads.values(), t => ({
-            tid: t.context.tid, suspended: t.suspended, blocked: t.state === ThreadState.WAITING,
+            tid: t.id, suspended: t.suspended, blocked: t.state === ThreadState.WAITING,
             pc: "0x" + (t.context === this.machine.activeContext ? this.machine.resumeAddress : t.context.pc).toString(16),
         })) };
     }
 
     private add(context: Win64Context, suspended: number): Thread {
-        const t: Thread = { context, suspended, priority: 0, state: ThreadState.SUSPENDED, done: new Signal(true) };
-        this.threads.set(context.tid, t);
+        const id = context.tid, object = { kind: "thread", threadId: id } as Thread["object"];
+        const t: Thread = { id, context, object, handle: 0, suspended, priority: 0, state: ThreadState.SUSPENDED, waitInfo: null };
+        object.data = t;
+        this.threads.set(id, t);
         if (!suspended) this.makeReady(t);
         ++this.stats.created;
         return t;
@@ -279,7 +276,7 @@ export class Win64Threads {
 
     private makeReady(t: Thread, first = false): void {
         t.state = ThreadState.READY;
-        this.ready.enqueue(t.context.tid, first);
+        this.ready.enqueue(t.id, first);
     }
 
     run() {
@@ -303,7 +300,7 @@ export class Win64Threads {
         const t = this.started ? this.ready.pick() : this.current();
         if (t) {
             this.started = true;
-            this.ready.remove(t.context.tid);
+            this.ready.remove(t.id);
             t.state = ThreadState.RUNNING;
             if (t.context !== machine.activeContext) ++this.stats.switches;
             if (t !== continuing) {
@@ -316,13 +313,15 @@ export class Win64Threads {
             if (edge.kind === "exit") return edge;
             if (edge.kind === "thread-exit") {
                 ++this.stats.exited;
-                t.code = edge.exitCode;
+                t.object.exitCode = edge.exitCode;
+                t.object.terminated = true;
                 t.state = ThreadState.TERMINATED;
                 this.timers.poll(this.clock.nowMs());
-                t.done.set();
-                this.threads.delete(t.context.tid);
+                for (const mutex of this.syncObjects.releaseAllMutexesForThread(t.id)) this.signalled(mutex);
+                this.signalled(t.handle);
+                this.threads.delete(t.id);
                 machine.releaseThread(t.context);
-                if (!this.threads.size) return { kind: "exit", exitCode: t.code } as const;
+                if (!this.threads.size) return { kind: "exit", exitCode: edge.exitCode } as const;
             } else if (edge.kind === "async") {
                 ++this.stats.asyncCalls;
                 t.state = ThreadState.WAITING;
@@ -343,7 +342,7 @@ export class Win64Threads {
                 else {
                     t.state = ThreadState.WAITING;
                     if (edge.milliseconds !== INFINITE) {
-                        t.timer = this.timers.add(edge.milliseconds, false, TimerKind.SLEEP_TIMEOUT, t.context.tid, this.clock.nowMs());
+                        t.timer = this.timers.add(edge.milliseconds, false, TimerKind.SLEEP_TIMEOUT, t.id, this.clock.nowMs());
                     }
                 }
             } else {
@@ -361,17 +360,13 @@ export class Win64Threads {
 
     dispose() {
         this.disposed = true;
-        for (const t of this.threads.values()) {
-            t.notify?.(WAIT_FAILED);
-            t.done.cancel();
-        }
-        for (const e of this.events) e.cancel();
+        for (const t of this.threads.values()) t.notify?.(WAIT_FAILED);
+        this.syncObjects.reset();
         this.timers.reset();
         this.continuation = undefined;
         this.ready.ids.length = 0;
         this.threads.clear();
-        this.critical.clear();
-        this.events.clear();
-        this.named.clear();
+        this.sectionOwners.clear();
+        this.sectionEvents.clear();
     }
 }

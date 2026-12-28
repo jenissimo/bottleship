@@ -10,6 +10,8 @@ import { Thread, ThreadState, WaitReason, WaitInfo, WAIT_OBJECT_0, WAIT_TIMEOUT 
 import { SyncObjectManager } from './sync-objects';
 import { hypercallDataManager } from '../cpu/hypercall-data';
 
+type Waiter = Pick<Thread, 'id' | 'waitInfo'>;
+
 export class WaitEngine {
     // Push-based indexes — O(1) signal delivery
     private handleWaiters = new Map<number, Set<number>>();     // Event/Mutex/Semaphore/CS-LockSem handle → threadIds
@@ -25,7 +27,7 @@ export class WaitEngine {
     /**
      * Register a thread as waiting. Must be called when thread enters WAITING state.
      */
-    registerWait(thread: Thread): void {
+    registerWait(thread: Waiter): void {
         const info = thread.waitInfo;
         if (!info) return;
 
@@ -64,7 +66,7 @@ export class WaitEngine {
     /**
      * Unregister a thread from waiting. Must be called when thread leaves WAITING state.
      */
-    unregisterWait(thread: Thread): void {
+    unregisterWait(thread: Waiter): void {
         const info = thread.waitInfo;
         if (!info) return;
 

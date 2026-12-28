@@ -62,7 +62,7 @@ import {
     ThunkBoundaryKind, TimerKind, ApcKind, PendingApc, ApcCallbackLifetime,
     CriticalRuntimeSection, TransientExecRangeKind,
     isValidTransition,
-    KernelThreadObject,
+    KernelThreadObject, KernelSyncObject,
     SchedulerConfig, DEFAULT_SCHEDULER_CONFIG,
     WAIT_OBJECT_0, WAIT_IO_COMPLETION, WAIT_TIMEOUT, WAIT_FAILED, WAIT_ABANDONED, type KernelObject,
     WAIT_BLOCKED_NO_SWITCH, INFINITE, CREATE_SUSPENDED, threadStackReserve,
@@ -86,6 +86,8 @@ import {
 } from './scheduler-diagnostics';
 import { isRecoverableHandlerEip, PF_HALT_TARGET } from '../bootloader';
 import { acquireSrwLockOrQueue, ensureSrwWaitEvent } from '../../modules/kernel32/srw-lock';
+import { memory32 } from '../../winapi/guest32';
+import { lockEvent, takeCriticalSection } from '../../winapi/kernel32/critical-section';
 import type { WinMM, PendingTimerCallback as PostedTimerCallback } from '../../modules/winmm';
 
 // Max virtual-time advance per idle pollTimeouts() pump. Bounds the jump when the
@@ -3885,7 +3887,7 @@ export class Scheduler {
         );
         if (decision.ready) {
             // Event already signaled — acquire CS directly, no state transitions needed
-            this.takeCriticalSection(lpCriticalSection, thread.id);
+            takeCriticalSection(memory32, this, lpCriticalSection, thread.id);
             return true;
         }
 
@@ -3900,14 +3902,20 @@ export class Scheduler {
     }
 
     /**
+     * Whether the thread that leaves a section makes the next one its owner. The number of processors
+     * that the program sees does not decide it: the other way needs the retry stub.
+     */
+    get handsSectionsOver(): boolean { return this.sectionRetry === 0; }
+
+    /**
      * With a second processor: blocks the current thread, which called EnterCriticalSection, until
      * the section's owner has left it. Then it tries again. To hand the section over to it, as on
      * one processor, would let nobody in until it runs, and the thread that left would wait for it
-     * at its next try, and so on in turns. Returns false on one processor.
+     * at its next try, and so on in turns.
      */
-    waitForCriticalSection(lockSemHandle: number, returnAddr: number, call: Omit<CpuContext, "eip" | "domain">): boolean {
+    waitForCriticalSection(lockSemHandle: number, returnAddr: number, call: Omit<CpuContext, "eip" | "domain">): void {
         const thread = this.getCurrentThread();
-        if (!thread || !this.sectionRetry) return false;
+        if (!thread) return;
         const esp = (call.esp - 4) >>> 0;
         guardStackWrite(esp, 4, 'sched:sectionRetry', returnAddr);
         Mem.writeUint32(esp, returnAddr);
@@ -3916,7 +3924,6 @@ export class Scheduler {
         this.resetEvent(lockSemHandle);
         this.blockOnCriticalSection(thread, lockSemHandle, 0,
             { eax, ecx, edx, ebx, esp, ebp, esi, edi, eflags, eip: this.sectionRetry, domain: "guest" });
-        return true;
     }
 
     private blockOnCriticalSection(thread: Thread, lockSemHandle: number, handOver: number, context: CpuContext): boolean {
@@ -4082,7 +4089,7 @@ export class Scheduler {
 
     private lockWaitEvent(kind: ConditionLock, lockPtr: number): number {
         return kind === WaitReason.CRITICAL_SECTION
-            ? this.ensureCsLockSemaphore(lockPtr) : ensureSrwWaitEvent(lockPtr, this);
+            ? lockEvent(memory32, this, lockPtr) : ensureSrwWaitEvent(lockPtr, this);
     }
 
     /** Take the lock back for a finished CV wait; false while another thread holds it, whose release then wakes a waiter. */
@@ -4103,10 +4110,10 @@ export class Scheduler {
             // A release that found only suspended waiters keeps the old owner in the section and
             // leaves the event signalled: that section is free to whoever consumes the signal.
             const handover = this.syncObjects.tryWait(
-                [this.ensureCsLockSemaphore(lockPtr)], false, threadId, (tid) => this.threads.get(tid) ?? null);
+                [lockEvent(memory32, this, lockPtr)], false, threadId, (tid) => this.threads.get(tid) ?? null);
             if (!handover.ready && owner !== threadId) return false;
         }
-        this.takeCriticalSection(lockPtr, threadId);
+        takeCriticalSection(memory32, this, lockPtr, threadId);
         return true;
     }
 
@@ -4173,32 +4180,6 @@ export class Scheduler {
         this.criticalSectionOwners.set(address >>> 0, ownerThreadId >>> 0);
     }
 
-    /** `threadId` owns the section from here on, entered once. */
-    private takeCriticalSection(address: number, threadId: number): void {
-        Mem.writeUint32((address + 4) >>> 0, 0);                // LockCount = 0 (locked)
-        Mem.writeUint32((address + 8) >>> 0, 1);                // RecursionCount = 1
-        Mem.writeUint32((address + 12) >>> 0, threadId >>> 0);  // OwningThread
-        this.registerCriticalSectionOwner(address, threadId);
-    }
-
-    /** Lazily create or get the auto-reset event stored at CS+16 (LockSemaphore). It is there
-     *  only while a thread may be waiting: see releaseCriticalSection (kernel32/sync.ts). */
-    ensureCsLockSemaphore(address: number): number {
-        const field = (address + 16) >>> 0;
-        const valid = (handle: number): boolean =>
-            handle !== 0 && handle !== 0xffffffff && this.resourceProvider.isValidHandle(handle);
-        // Uninitialized CS memory (e.g. 0xAAAAAAAA) is not a kernel handle.
-        let handle = Mem.readUint32(field) ?? 0;
-        if (!valid(handle)) {
-            const kept = this.getCsLockSemaphore(address);
-            handle = valid(kept) ? kept : this.createEvent(false, false);
-            Mem.writeUint32(field, handle >>> 0);
-        }
-        // Registered so the thread-termination sweep finds WASM-acquired ownership of this CS.
-        this.registerCsLockSemaphore(address, handle);
-        return handle;
-    }
-
     /** Track every CS that ever grew a LockSemaphore (i.e. ever had contention).
      *  Needed because the WASM EnterCriticalSection fast path acquires ownership by
      *  writing guest memory only — criticalSectionOwners doesn't see it. On thread
@@ -4247,7 +4228,7 @@ export class Scheduler {
     setEvent(handle: number): boolean {
         this.takeSignals();
         const ok = this.syncObjects.setEvent(handle);
-        const waiters = ok ? this.syncObjects.getEventAliases(handle).flatMap(alias => this.waitEngine.getHandleWaiters(alias)) : [];
+        const waiters = ok ? this.syncObjects.aliasesOf(handle).flatMap(alias => this.waitEngine.getHandleWaiters(alias)) : [];
         recordSyncEvent("setBy", handle, this.currentThreadId ?? 0, `ok=${ok} waiters=${waiters.length}`);
         if (ok && waiters.length > 0) {
             this.wakeWaitingThreadsForHandle(handle);
@@ -4265,12 +4246,21 @@ export class Scheduler {
         if (this.waitEngine.getHandleWaiters(handle >>> 0).length > 0) this.wakeWaitingThreadsForHandle(handle >>> 0);
     }
 
+    /** Another process changed an object that threads here may wait for. */
+    signalShared(object: KernelSyncObject): void {
+        const [handle] = this.syncObjects.handlesOf(object);
+        if (handle === undefined || !this.hasWaitersForHandle(handle)) return;
+        const wake = (): void => this.wakeWaitingThreadsForHandle(handle);
+        if (object.kind === 'event' && object.manualReset) this.syncObjects.whileReleased(object, wake);
+        else wake();
+    }
+
     /** PulseEvent: signal, wake waiters while signaled, then reset — single JS orchestration. */
     pulseEvent(handle: number): boolean {
         this.takeSignals();
         const ok = this.syncObjects.setEvent(handle);
         if (!ok) return false;
-        if (this.syncObjects.getEventAliases(handle).some(alias => this.waitEngine.getHandleWaiters(alias).length > 0)) {
+        if (this.syncObjects.aliasesOf(handle).some(alias => this.waitEngine.getHandleWaiters(alias).length > 0)) {
             this.wakeWaitingThreadsForHandle(handle);
         }
         // It was waiting at the pulse, so what is left of that is for it.
@@ -4294,7 +4284,7 @@ export class Scheduler {
 
     /** Check if any threads are currently waiting on the given handle. */
     hasWaitersForHandle(handle: number): boolean {
-        const aliases = this.syncObjects.getEventAliases(handle);
+        const aliases = this.syncObjects.aliasesOf(handle);
         return (aliases.length ? aliases : [handle]).some(alias => this.waitEngine.getHandleWaiters(alias).length > 0);
     }
 
@@ -4341,12 +4331,6 @@ export class Scheduler {
             case 'semaphore': return this.releaseSemaphore(handle, 1).ok ? ERROR_SUCCESS : ERROR_TOO_MANY_POSTS;
             default: return ERROR_INVALID_HANDLE;
         }
-    }
-
-    /** Why a release of this mutex or semaphore failed. */
-    releaseError(handle: number, kind: 'mutex' | 'semaphore'): number {
-        if (this.syncObjects.kindOf(handle) !== kind) return ERROR_INVALID_HANDLE;
-        return kind === 'mutex' ? ERROR_NOT_OWNER : ERROR_TOO_MANY_POSTS;
     }
 
     // ═══════════════════════════════════════════════════════════════════════
@@ -6125,7 +6109,7 @@ export class Scheduler {
         // Transfer CS ownership BEFORE unregistering wait
         const reason = thread.waitInfo?.reason;
         if (reason === WaitReason.CRITICAL_SECTION && thread.waitInfo?.csAddress) {
-            this.takeCriticalSection(thread.waitInfo.csAddress, thread.id);
+            takeCriticalSection(memory32, this, thread.waitInfo.csAddress, thread.id);
             if (thread.waitInfo.pendingEax !== undefined) result = thread.waitInfo.pendingEax;
         } else if (reason === WaitReason.SRW_LOCK && thread.waitInfo?.csAddress) {
             const lockPtr = thread.waitInfo.csAddress;
@@ -6192,7 +6176,7 @@ export class Scheduler {
     }
 
     private wakeWaitingThreadsForHandle(triggerHandle: number): void {
-        const aliases = this.syncObjects.getEventAliases(triggerHandle);
+        const aliases = this.syncObjects.aliasesOf(triggerHandle);
         const waiterIds = aliases.length > 1
             ? [...new Set(aliases.flatMap(handle => this.waitEngine.getHandleWaiters(handle)))]
             : this.waitEngine.getHandleWaiters(triggerHandle);

@@ -361,6 +361,20 @@ describe("mss32 participant", () => {
         expect(rings.has(2)).toBe(false);
     });
 
+    test("a voice stopped part way is restored stopped at that frame", async () => {
+        const ctx = context();
+        const voice = rawSample(ctx, 5);
+        playSample(ctx, voice);
+        const at = 40 * getCtrl(rings.get(5)!, CTRL_BLOCK_ALIGN);
+        setCtrl(rings.get(5)!, CTRL_PLAY_CURSOR, at);
+        voice.isPlaying = false;
+        voice.isStopped = true;
+        const state = captureMssSavestate(ctx);
+        await restoreMssSavestate(context(ctx.memory), throughCodec(state));
+        expect(getCtrl(rings.get(5)!, CTRL_STATE)).toBe(STATE_STOPPED);
+        expect(getCtrl(rings.get(5)!, CTRL_PLAY_CURSOR)).toBe(at);
+    });
+
     test("a one-shot voice the worklet already finished is restored stopped and still playing, so the heartbeat ends it once", async () => {
         const ctx = populated();
         const voice = ctx.samplesById.get(1)!;

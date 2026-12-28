@@ -29,7 +29,11 @@ export interface Message {
     /** Internal provenance: only a generated timer message restarts a USER timer. */
     generatedTimer?: boolean;
     timerEpoch?: number;
+    upper?: UpperHalves;
 }
+
+/** Bits 32 to 63 of the parameters that a 64-bit program posted. Every other message goes without. */
+export type UpperHalves = { readonly wParam: number; readonly lParam: number };
 
 /**
  * The per-thread PostQuitMessage flag, owned by the scheduler. The queue only asks for it,
@@ -140,6 +144,8 @@ class RingBuffer {
     private keyStatesPacked: Uint8Array;
     private mouseEntries: (object | undefined)[] = [];
     private extraInfos: Uint32Array;
+    /** Null until a 64-bit program posts something. */
+    private uppers: (UpperHalves | undefined)[] | null = null;
 
     constructor(capacity: number) {
         this.capacity = nextPowerOfTwo(capacity);
@@ -196,7 +202,8 @@ class RingBuffer {
         targetThreadId = 0,
         keyStatePacked?: Uint8Array,
         extraInfo = 0,
-        mouseEntry?: object
+        mouseEntry?: object,
+        upper?: UpperHalves,
     ): void {
         if (this.count === this.capacity) {
             this.head = (this.head + 1) & this.mask;
@@ -214,6 +221,7 @@ class RingBuffer {
         this.setKeyStateSnapshot(idx, keyStatePacked);
         this.mouseEntries[idx] = mouseEntry ?? (nonClientMouseId(message) ? {} : undefined);
         this.extraInfos[idx] = extraInfo >>> 0;
+        if (upper || this.uppers) (this.uppers ??= [])[idx] = upper;
         this.tail = (this.tail + 1) & this.mask;
         this.count++;
     }
@@ -262,47 +270,9 @@ class RingBuffer {
         if (callerThreadId > 0) {
             for (let i = 0; i < this.count; i++) {
                 const idx = (this.head + i) & this.mask;
-                const target = this.targetThreadIds[idx];
                 if (this.matchesTargetThread(idx, callerThreadId)) {
-                    const result: Message = {
-                        hwnd: this.hwnds[idx],
-                        message: this.messages[idx],
-                        wParam: this.wParams[idx],
-                        lParam: this.lParams[idx],
-                        time: this.times[idx],
-                        ptX: this.ptXs[idx],
-                        mouseEntry: this.mouseEntries[idx],
-                        ptY: this.ptYs[idx],
-                        targetThreadId: target,
-                        keyStatePacked: this.getKeyStateSnapshot(idx),
-                        extraInfo: this.extraInfos[idx],
-                    };
-                    // Remove by shifting earlier entries forward
-                    for (let j = i; j > 0; j--) {
-                        const dst = (this.head + j) & this.mask;
-                        const src = (this.head + j - 1) & this.mask;
-                        this.hwnds[dst] = this.hwnds[src];
-                        this.messages[dst] = this.messages[src];
-                        this.wParams[dst] = this.wParams[src];
-                        this.lParams[dst] = this.lParams[src];
-                        this.times[dst] = this.times[src];
-                        this.ptXs[dst] = this.ptXs[src];
-                        this.ptYs[dst] = this.ptYs[src];
-                        this.targetThreadIds[dst] = this.targetThreadIds[src];
-                        this.mouseEntries[dst] = this.mouseEntries[src];
-                        this.extraInfos[dst] = this.extraInfos[src];
-                        this.keyStatePresent[dst] = this.keyStatePresent[src];
-                        if (this.keyStatePresent[src]) {
-                            const dstOffset = dst * KEY_STATE_BYTES;
-                            const srcOffset = src * KEY_STATE_BYTES;
-                            this.keyStatesPacked.set(
-                                this.keyStatesPacked.subarray(srcOffset, srcOffset + KEY_STATE_BYTES),
-                                dstOffset
-                            );
-                        }
-                    }
-                    this.head = (this.head + 1) & this.mask;
-                    this.count--;
+                    const result = this.messageAt(idx);
+                    this.removeAt(i);
                     return result;
                 }
             }
@@ -310,10 +280,13 @@ class RingBuffer {
         }
         // No thread filter — take head. The target still travels with the message: a caller
         // that drains and re-queues (removeWindow) must hand it back to the same thread.
-        const idx = this.head;
-        this.head = (this.head + 1) & this.mask;
-        this.count--;
-        return {
+        const result = this.messageAt(this.head);
+        this.removeAt(0);
+        return result;
+    }
+
+    private messageAt(idx: number): Message {
+        const result: Message = {
             hwnd: this.hwnds[idx],
             message: this.messages[idx],
             wParam: this.wParams[idx],
@@ -326,29 +299,14 @@ class RingBuffer {
             keyStatePacked: this.getKeyStateSnapshot(idx),
             extraInfo: this.extraInfos[idx],
         };
+        const upper = this.uppers?.[idx];
+        if (upper) result.upper = upper;
+        return result;
     }
 
-    peek(callerThreadId = 0): Message | null {
-        if (this.count === 0) return null;
-        if (callerThreadId > 0) {
-            for (let i = 0; i < this.count; i++) {
-                const idx = (this.head + i) & this.mask;
-                if (!this.matchesTargetThread(idx, callerThreadId)) continue;
-                return {
-                    hwnd: this.hwnds[idx],
-                    message: this.messages[idx],
-                    wParam: this.wParams[idx],
-                    lParam: this.lParams[idx],
-                    time: this.times[idx],
-                    ptX: this.ptXs[idx],
-                    mouseEntry: this.mouseEntries[idx],
-                    ptY: this.ptYs[idx],
-                };
-            }
-            return null;
-        }
-        const idx = this.head;
-        return {
+    /** Without what only a removal reports: the thread, the keys and the extra info. */
+    private peekAt(idx: number): Message {
+        const result: Message = {
             hwnd: this.hwnds[idx],
             message: this.messages[idx],
             wParam: this.wParams[idx],
@@ -358,6 +316,48 @@ class RingBuffer {
             mouseEntry: this.mouseEntries[idx],
             ptY: this.ptYs[idx],
         };
+        const upper = this.uppers?.[idx];
+        if (upper) result.upper = upper;
+        return result;
+    }
+
+    /** Removes the entry at distance `i` from the head. The ones before it move up. */
+    private removeAt(i: number): void {
+        for (let j = i; j > 0; j--) {
+            const dst = (this.head + j) & this.mask;
+            const src = (this.head + j - 1) & this.mask;
+            this.hwnds[dst] = this.hwnds[src];
+            this.messages[dst] = this.messages[src];
+            this.wParams[dst] = this.wParams[src];
+            this.lParams[dst] = this.lParams[src];
+            this.times[dst] = this.times[src];
+            this.ptXs[dst] = this.ptXs[src];
+            this.ptYs[dst] = this.ptYs[src];
+            this.targetThreadIds[dst] = this.targetThreadIds[src];
+            this.mouseEntries[dst] = this.mouseEntries[src];
+            this.extraInfos[dst] = this.extraInfos[src];
+            if (this.uppers) this.uppers[dst] = this.uppers[src];
+            this.keyStatePresent[dst] = this.keyStatePresent[src];
+            if (this.keyStatePresent[src]) {
+                const srcOffset = src * KEY_STATE_BYTES;
+                this.keyStatesPacked.set(this.keyStatesPacked.subarray(srcOffset, srcOffset + KEY_STATE_BYTES), dst * KEY_STATE_BYTES);
+            }
+        }
+        this.head = (this.head + 1) & this.mask;
+        this.count--;
+    }
+
+    peek(callerThreadId = 0): Message | null {
+        if (this.count === 0) return null;
+        if (callerThreadId > 0) {
+            for (let i = 0; i < this.count; i++) {
+                const idx = (this.head + i) & this.mask;
+                if (!this.matchesTargetThread(idx, callerThreadId)) continue;
+                return this.peekAt(idx);
+            }
+            return null;
+        }
+        return this.peekAt(this.head);
     }
 
     /**
@@ -374,53 +374,9 @@ class RingBuffer {
             const msg = this.messages[idx];
             const verdict = classify ? classify(this.hwnds[idx], msg, this.mouseEntries[idx]) : (msg >= msgMin && msg <= msgMax ? 1 : 0);
             if (verdict !== 0 && this.matchesTargetThread(idx, callerThreadId)) {
-                if (verdict === 2) {
-                    return {
-                        hwnd: this.hwnds[idx], message: msg, wParam: this.wParams[idx], lParam: this.lParams[idx],
-                        time: this.times[idx], ptX: this.ptXs[idx], ptY: this.ptYs[idx], mouseEntry: this.mouseEntries[idx],
-                        targetThreadId: this.targetThreadIds[idx], keyStatePacked: this.getKeyStateSnapshot(idx),
-                        extraInfo: this.extraInfos[idx], hitPending: true,
-                    };
-                }
-                const result: Message = {
-                    hwnd: this.hwnds[idx],
-                    message: msg,
-                    wParam: this.wParams[idx],
-                    lParam: this.lParams[idx],
-                    time: this.times[idx],
-                    ptX: this.ptXs[idx],
-                    mouseEntry: this.mouseEntries[idx],
-                    ptY: this.ptYs[idx],
-                    targetThreadId: this.targetThreadIds[idx],
-                    keyStatePacked: this.getKeyStateSnapshot(idx),
-                    extraInfo: this.extraInfos[idx],
-                };
-                // Shift earlier entries forward to close the gap
-                for (let j = i; j > 0; j--) {
-                    const dst = (this.head + j) & this.mask;
-                    const src = (this.head + j - 1) & this.mask;
-                    this.hwnds[dst] = this.hwnds[src];
-                    this.messages[dst] = this.messages[src];
-                    this.wParams[dst] = this.wParams[src];
-                    this.lParams[dst] = this.lParams[src];
-                    this.times[dst] = this.times[src];
-                    this.ptXs[dst] = this.ptXs[src];
-                    this.ptYs[dst] = this.ptYs[src];
-                    this.targetThreadIds[dst] = this.targetThreadIds[src];
-                    this.mouseEntries[dst] = this.mouseEntries[src];
-                    this.extraInfos[dst] = this.extraInfos[src];
-                    this.keyStatePresent[dst] = this.keyStatePresent[src];
-                    if (this.keyStatePresent[src]) {
-                        const dstOffset = dst * KEY_STATE_BYTES;
-                        const srcOffset = src * KEY_STATE_BYTES;
-                        this.keyStatesPacked.set(
-                            this.keyStatesPacked.subarray(srcOffset, srcOffset + KEY_STATE_BYTES),
-                            dstOffset
-                        );
-                    }
-                }
-                this.head = (this.head + 1) & this.mask;
-                this.count--;
+                const result = this.messageAt(idx);
+                if (verdict === 2) result.hitPending = true;
+                else this.removeAt(i);
                 return result;
             }
         }
@@ -439,17 +395,9 @@ class RingBuffer {
             const msg = this.messages[idx];
             const verdict = classify ? classify(this.hwnds[idx], msg, this.mouseEntries[idx]) : (msg >= msgMin && msg <= msgMax ? 1 : 0);
             if (verdict !== 0 && this.matchesTargetThread(idx, callerThreadId)) {
-                return {
-                    ...(verdict === 2 ? { hitPending: true } : {}),
-                    hwnd: this.hwnds[idx],
-                    message: msg,
-                    wParam: this.wParams[idx],
-                    lParam: this.lParams[idx],
-                    time: this.times[idx],
-                    ptX: this.ptXs[idx],
-                    mouseEntry: this.mouseEntries[idx],
-                    ptY: this.ptYs[idx],
-                };
+                const result = this.peekAt(idx);
+                if (verdict === 2) result.hitPending = true;
+                return result;
             }
         }
         return null;
@@ -717,7 +665,8 @@ export class MessageQueue {
         extraInfo = 0,
         synthesizedTimer = true,
         timerEpoch = 0,
-        hardware = false
+        hardware = false,
+        upper?: UpperHalves,
     ): boolean {
         const time = TimeService.getInstance().guestTickMs() | 0;
 
@@ -796,7 +745,7 @@ export class MessageQueue {
             this.drainWaiters();
             return true;
         } else if (!hardware) {
-            this.postedQueue.enqueue(hwnd, msg, wParam, lParam, time, ptX, ptY, targetThreadId, keyStatePacked, extraInfo);
+            this.postedQueue.enqueue(hwnd, msg, wParam, lParam, time, ptX, ptY, targetThreadId, keyStatePacked, extraInfo, undefined, upper);
         } else {
             // Flush any pending mouse move (and its WM_SETCURSOR) before other input
             const pendingSetCursor = this.moveSetCursor.get(hwnd);
@@ -1253,7 +1202,7 @@ export class MessageQueue {
                 }
             }
             for (const m of kept) {
-                queue.enqueue(m.hwnd, m.message, m.wParam, m.lParam, m.time, m.ptX, m.ptY, m.targetThreadId ?? 0, m.keyStatePacked, m.extraInfo ?? 0, m.mouseEntry);
+                queue.enqueue(m.hwnd, m.message, m.wParam, m.lParam, m.time, m.ptX, m.ptY, m.targetThreadId ?? 0, m.keyStatePacked, m.extraInfo ?? 0, m.mouseEntry, m.upper);
             }
         }
     }
@@ -1267,7 +1216,7 @@ export class MessageQueue {
             else kept.push(msg);
         }
         for (const m of kept) {
-            this.postedQueue.enqueue(m.hwnd, m.message, m.wParam, m.lParam, m.time, m.ptX, m.ptY, m.targetThreadId ?? 0, m.keyStatePacked, m.extraInfo ?? 0, m.mouseEntry);
+            this.postedQueue.enqueue(m.hwnd, m.message, m.wParam, m.lParam, m.time, m.ptX, m.ptY, m.targetThreadId ?? 0, m.keyStatePacked, m.extraInfo ?? 0, m.mouseEntry, m.upper);
         }
         return removed;
     }

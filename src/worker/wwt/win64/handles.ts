@@ -1,31 +1,46 @@
-/** Kernel handles are scoped to a single process. Pseudo handles have no table entry. */
+import { SystemResourceProvider } from "../../core/resources/system-resource-provider";
+import { namedObjects } from "../../modules/kernel32/named-objects";
+
+interface Win64Object { kind: string; data?: unknown; close?(): void }
+
+/** Handles of the running AMD64 process, in the kernel handle table that i386 programs use too. */
 export class Win64Handles {
-    private next = 0x400n;
-    private readonly objects = new Map<bigint, { kind: string; data: unknown; close?: () => void }>();
+    private readonly table = SystemResourceProvider.getInstance();
+    private readonly own = new Set<number>();
 
-    create(kind: string, data: unknown, close?: () => void): bigint {
-        const h = this.next;
-        this.next += 4n;
-        this.objects.set(h, { kind, data, close });
-        return h;
+    private at(handle: number | bigint): Win64Object | null {
+        return handle <= 0xffffffff ? this.table.getKernelObject(Number(handle)) : null;
     }
 
-    get<T>(h: bigint, kind: string): T | undefined {
-        const item = this.objects.get(h);
-        return item?.kind === kind ? item.data as T : undefined;
+    add(object: Win64Object): number {
+        const handle = this.table.registerKernelObject(object);
+        if (handle) this.own.add(handle);
+        return handle;
     }
 
-    close(h: bigint): boolean {
-        const item = this.objects.get(h);
-        if (!item) return false;
-        this.objects.delete(h);
-        item.close?.();
+    create(kind: string, data: unknown, close?: () => void): number {
+        return this.add({ kind, data, close });
+    }
+
+    get<T>(handle: number | bigint, kind: string): T | undefined {
+        const object = this.at(handle);
+        return object?.kind === kind ? object.data as T : undefined;
+    }
+
+    close(handle: number | bigint): boolean {
+        const object = this.at(handle), value = Number(handle);
+        if (!object) return false;
+        // Every open of a named object returned this one handle.
+        if (namedObjects.releaseByHandle(value) === "still-open") return true;
+        this.own.delete(value);
+        this.table.unregisterKernelObject(value);
+        object.close?.();
         return true;
     }
 
     dispose(): void {
-        for (const handle of this.objects.keys()) this.close(handle);
+        for (const handle of this.own) this.close(handle);
     }
 
-    get count() { return this.objects.size; }
+    get count() { return this.own.size; }
 }

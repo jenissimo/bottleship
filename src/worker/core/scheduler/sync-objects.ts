@@ -13,6 +13,7 @@ import {
     KernelMutexObject,
     KernelThreadObject,
     KernelObject,
+    KernelSyncObject,
     WaitDecision,
     ThreadState,
     WAIT_OBJECT_0,
@@ -93,30 +94,24 @@ export function describeSyncRing(limit = SYNC_RING_SIZE): SyncRingEntry[] {
     return ordered.slice(-limit);
 }
 
-/** A state change on an event other processes hold too (see SyncObjectManager.markShared). */
-export type SharedEventChange = 'set' | 'reset' | 'consume';
-
-/**
- * Identity of an event held from several workers: the process that created it (which relays
- * every change to the others) and its id there. Kept beside the object, not on it, so the
- * kernel-object record a savestate captures is unchanged — and a savestate covers no
- * child process, so sharing never needs to be saved.
- */
-export interface SharedEventIdentity { ownerPid: number; id: number; }
+/** Objects that other processes hold too. */
+export interface SharedSyncObjects {
+    /** Runs `step` while no other process changes an object. */
+    whole<T>(step: () => T): T;
+    /** Threads of other processes may be waiting for it. */
+    signalled(object: KernelSyncObject): void;
+}
 
 export class SyncObjectManager {
-    /**
-     * Told about every change to a SHARED event (one with `share` set) made in this process.
-     * Unshared events never reach it, and a shared one never takes the WASM fast path (its
-     * mirror is dropped when it becomes shared), so no change can bypass it.
-     */
-    onSharedEventChange: ((event: KernelEventObject, share: SharedEventIdentity, change: SharedEventChange) => void) | null = null;
-    private sharedEvents = new WeakMap<KernelEventObject, SharedEventIdentity>();
+    /** Null while this process is the only one of its session. */
+    shared: SharedSyncObjects | null = null;
     private resourceProvider = SystemResourceProvider.getInstance();
     private eventHandles = new Set<number>();
-    private eventAliasGroups = new WeakMap<KernelEventObject, Set<number>>();
     private semaphoreHandles = new Set<number>();
     private mutexHandles = new Set<number>();
+    /** The handles of an object that has more than one, or that has none of its state in the mirrors. */
+    private aliases = new WeakMap<KernelSyncObject, Set<number>>();
+    private released: KernelSyncObject | null = null;
 
     private externalSignalState(handle: number): boolean | null {
         for (const waitable of externalWaitables.values()) {
@@ -172,85 +167,95 @@ export class SyncObjectManager {
         return handle;
     }
 
-    /**
-     * Aliases share one state word. The byte-per-handle WASM fast path cannot express
-     * that sharing, so hand this particular event back to JS before publishing an alias.
-     * Events that have never been duplicated retain the WASM fast path.
-     */
-    duplicateEvent(handle: number): number | null {
-        const event = this._getEvent(handle);
-        if (!event) return null;
-        this.eventHandles.add(handle);
-        const aliases = this.eventAliasGroups.get(event) ?? new Set([handle]);
-        this.takeFromMirror(event, handle, aliases);
-        const duplicate = this.resourceProvider.registerKernelObject(event);
+    /** Another handle for an event, a mutex or a semaphore. Null when `handle` is none. */
+    duplicate(handle: number): number | null {
+        const object = this.keepInJs(handle);
+        if (!object) return null;
+        const duplicate = this.resourceProvider.registerKernelObject(object);
         if (!duplicate) return null;
-        this.eventHandles.add(duplicate); aliases.add(duplicate); this.eventAliasGroups.set(event, aliases);
-        hypercallDataManager.unregisterEventMirror(duplicate);
+        this.addAlias(object, duplicate);
         return duplicate;
     }
 
     /**
-     * Make an event shareable with other processes (the caller then names it with
-     * markShared): from now on its state lives in the JS
-     * object only, because the byte-per-handle WASM mirror is private to this worker and a
-     * SetEvent served there would never be relayed. Returns the event, or null.
+     * From now on the state is in the JS object only: a mirror of the WASM tier belongs to one
+     * handle in one process, so it cannot serve an object with several. Objects that were never
+     * duplicated or shared keep the fast path. Returns the object, or null.
      */
-    shareEvent(handle: number): KernelEventObject | null {
-        const event = this._getEvent(handle);
-        if (!event) return null;
-        this.takeFromMirror(event, handle, this.getEventAliases(handle));
-        return event;
-    }
-
-    /** From now on the event's state is in the JS object only. */
-    private takeFromMirror(event: KernelEventObject, handle: number, aliases: Iterable<number>): void {
+    keepInJs(handle: number): KernelSyncObject | null {
+        const object = this.getSyncObject(handle);
+        if (!object || this.aliases.has(object)) return object;
         const locked = lockGuestStubs();
-        const { signaled, pendingWake, manualReset } = this._getEventState(event, handle);
-        Object.assign(event, { signaled, pendingWake, manualReset });
-        for (const alias of aliases) hypercallDataManager.unregisterEventMirror(alias);
+        if (object.kind === 'event') {
+            const { signaled, pendingWake } = this._getEventState(object, handle);
+            object.signaled = signaled;
+            object.pendingWake = pendingWake;
+        } else if (object.kind === 'mutex') {
+            const live = hypercallDataManager.readMutexMirrorState(handle);
+            if (live) { object.ownerThreadId = live.owner; object.recursion = live.recursion; object.abandoned = live.abandoned; }
+        }
+        this.addAlias(object, handle);
         unlockGuestStubs(locked);
+        return object;
     }
 
-    /**
-     * Install an event at a fixed handle value (an inherited handle keeps its parent's
-     * value). Never mirrored into the WASM tier: such an event is shared by construction.
-     */
-    adoptEventAt(handle: number, event: KernelEventObject, attributes?: { grantedAccess: number; flags: number }): boolean {
-        if (!this.resourceProvider.registerKernelObjectAt(handle, event, attributes)) return false;
-        this.eventHandles.add(handle >>> 0);
+    /** Installs an object at a handle value that the parent process chose. */
+    adoptAt(handle: number, object: KernelSyncObject, attributes?: { grantedAccess: number; flags: number }): boolean {
+        if (!this.resourceProvider.registerKernelObjectAt(handle, object, attributes)) return false;
+        this.addAlias(object, handle >>> 0);
         return true;
     }
 
-    markShared(event: KernelEventObject, share: SharedEventIdentity): void { this.sharedEvents.set(event, share); }
-    shareOf(event: KernelEventObject): SharedEventIdentity | undefined { return this.sharedEvents.get(event); }
-
-    private _noteShared(event: KernelEventObject, change: SharedEventChange): void {
-        const share = this.sharedEvents.get(event);
-        if (share) this.onSharedEventChange?.(event, share, change);
+    /** A handle for an object whose state other processes change. */
+    adopt(object: KernelSyncObject): number {
+        const handle = this.resourceProvider.registerKernelObject(object);
+        if (handle) this.addAlias(object, handle);
+        return handle;
     }
 
-    /** Every live handle in this process that names `event`. */
-    handlesOfEvent(event: KernelEventObject): number[] {
-        const out: number[] = [];
-        for (const h of this.eventHandles) if (this._getEvent(h) === event) out.push(h);
-        return out;
+    private addAlias(object: KernelSyncObject, handle: number): void {
+        this.handlesOfKind(object.kind).add(handle);
+        const aliases = this.aliases.get(object) ?? new Set<number>();
+        this.aliases.set(object, aliases.add(handle));
+        hypercallDataManager.unregisterEventMirror(handle);
+        hypercallDataManager.unregisterMutexMirror(handle);
     }
 
-    getEventAliases(handle: number): number[] {
-        const event = this._getEvent(handle); if (!event) return [];
-        const group = this.eventAliasGroups.get(event); if (!group) return [handle];
-        const aliases: number[] = [];
+    private handlesOfKind(kind: KernelSyncObject['kind']): Set<number> {
+        return kind === 'event' ? this.eventHandles : kind === 'mutex' ? this.mutexHandles : this.semaphoreHandles;
+    }
+
+    /** Every handle of this process for the object that `handle` names. */
+    aliasesOf(handle: number): number[] {
+        const object = this.getSyncObject(handle);
+        if (!object) return [];
+        return this.aliases.has(object) ? this.handlesOf(object) : [handle];
+    }
+
+    /** The handles of this process for an object that has aliases or other holders. */
+    handlesOf(object: KernelSyncObject): number[] {
+        const group = this.aliases.get(object);
+        if (!group) return [];
         for (const alias of group) {
-            if (this._getEvent(alias) !== event) { group.delete(alias); this.eventHandles.delete(alias); continue; }
-            aliases.push(alias);
+            if (this.resourceProvider.getKernelObject(alias) === object) continue;
+            group.delete(alias);
+            this.handlesOfKind(object.kind).delete(alias);
         }
-        return aliases;
+        return [...group];
+    }
+
+    /**
+     * Runs `wake` as if the event were set: SetEvent of another process released every thread that
+     * waited then, even if it has reset the event since.
+     */
+    whileReleased(event: KernelEventObject, wake: () => void): void {
+        this.released = event;
+        try { wake(); } finally { this.released = null; }
     }
 
     closeEvent(handle: number): boolean {
         const event = this._getEvent(handle); if (!event) return false;
-        this.eventAliasGroups.get(event)?.delete(handle);
+        this.aliases.get(event)?.delete(handle);
         this.eventHandles.delete(handle);
         hypercallDataManager.unregisterEventMirror(handle);
         this.resourceProvider.unregisterKernelObject(handle);
@@ -265,7 +270,7 @@ export class SyncObjectManager {
             event.pendingWake = true;
         }
         hypercallDataManager.writeEventMirrorSignaled(handle, true, event.manualReset);
-        this._noteShared(event, 'set');
+        this.shared?.signalled(event);
         return true;
     }
 
@@ -275,7 +280,6 @@ export class SyncObjectManager {
         event.signaled = false;
         event.pendingWake = false;
         hypercallDataManager.writeEventMirrorSignaled(handle, false, event.manualReset);
-        this._noteShared(event, 'reset');
         return true;
     }
 
@@ -293,6 +297,10 @@ export class SyncObjectManager {
     }
 
     releaseSemaphore(handle: number, releaseCount: number): { ok: boolean; previousCount: number } {
+        return this.shared ? this.shared.whole(() => this.releaseSemaphoreHere(handle, releaseCount)) : this.releaseSemaphoreHere(handle, releaseCount);
+    }
+
+    private releaseSemaphoreHere(handle: number, releaseCount: number): { ok: boolean; previousCount: number } {
         const sem = this._getSemaphore(handle);
         if (!sem) return { ok: false, previousCount: 0 };
         const rc = releaseCount | 0;
@@ -300,6 +308,7 @@ export class SyncObjectManager {
         const prev = sem.count;
         if (sem.count + rc > sem.max) return { ok: false, previousCount: prev };
         sem.count += rc;
+        this.shared?.signalled(sem);
         return { ok: true, previousCount: prev };
     }
 
@@ -323,6 +332,10 @@ export class SyncObjectManager {
     }
 
     releaseMutex(handle: number, ownerThreadId: number): boolean {
+        return this.shared ? this.shared.whole(() => this.releaseMutexHere(handle, ownerThreadId)) : this.releaseMutexHere(handle, ownerThreadId);
+    }
+
+    private releaseMutexHere(handle: number, ownerThreadId: number): boolean {
         const locked = lockGuestStubs();
         const released = this.releaseMutexLocked(handle, ownerThreadId);
         unlockGuestStubs(locked);
@@ -354,8 +367,11 @@ export class SyncObjectManager {
         // granted it to — and a partial release would hand the mutex to that thread.
         mutex.ownerThreadId = owner;
         mutex.recursion = recursion > 0 ? recursion - 1 : 0;
-        if (mutex.recursion === 0) mutex.ownerThreadId = null;
-        hypercallDataManager.writeMutexMirror(handle, mutex.ownerThreadId, mutex.recursion);
+        if (mutex.recursion === 0) {
+            mutex.ownerThreadId = null;
+            this.shared?.signalled(mutex);
+        }
+        this.mirrorMutex(handle, mutex);
         // `rec` that does not continue the previous entry's means a WASM-tier op ran between
         // the two — the only way to see the fast path's effect from here.
         recordSyncEvent("mux-rel", handle, ownerThreadId, `rec=${recursion}->${mutex.recursion}`);
@@ -363,6 +379,10 @@ export class SyncObjectManager {
     }
 
     releaseAllMutexesForThread(ownerThreadId: number): number[] {
+        return this.shared ? this.shared.whole(() => this.releaseAllMutexesHere(ownerThreadId)) : this.releaseAllMutexesHere(ownerThreadId);
+    }
+
+    private releaseAllMutexesHere(ownerThreadId: number): number[] {
         const released: number[] = [];
         for (const handle of this.mutexHandles) {
             const mutex = this._getMutex(handle);
@@ -375,10 +395,16 @@ export class SyncObjectManager {
             // Preserve the live has-waiters bit (pass undefined, not false): an abandoned mutex
             // may still have real waiters, and clearing the bit would let a later WASM fast-path
             // ReleaseMutex skip the JS wake. syncHandleWaiters keeps the bit accurate otherwise.
-            hypercallDataManager.writeMutexMirror(handle, null, 0, undefined, true);
+            this.mirrorMutex(handle, mutex, true);
+            this.shared?.signalled(mutex);
             released.push(handle);
         }
         return released;
+    }
+
+    /** Writing a mirror would also make one, which an object with aliases must not have. */
+    private mirrorMutex(handle: number, mutex: KernelMutexObject, abandoned?: boolean): void {
+        if (!this.aliases.has(mutex)) hypercallDataManager.writeMutexMirror(handle, mutex.ownerThreadId, mutex.recursion, undefined, abandoned);
     }
 
     // ─── Wait checking ──────────────────────────────────────────────────────
@@ -426,6 +452,11 @@ export class SyncObjectManager {
      * another processor take and signal the same events and mutexes.
      */
     tryWait(handles: number[], waitAll: boolean, threadId: number, threadLookup: ThreadLookupFn): WaitDecision {
+        return this.shared ? this.shared.whole(() => this.tryWaitHere(handles, waitAll, threadId, threadLookup))
+            : this.tryWaitHere(handles, waitAll, threadId, threadLookup);
+    }
+
+    private tryWaitHere(handles: number[], waitAll: boolean, threadId: number, threadLookup: ThreadLookupFn): WaitDecision {
         const locked = lockGuestStubs();
         const decision = this.checkWait(handles, waitAll, threadId, threadLookup);
         if (decision.ready) this.consumeWait(decision, threadId);
@@ -440,7 +471,6 @@ export class SyncObjectManager {
                 recordSyncEvent("consume", h, threadId);
                 e.signaled = false;
                 hypercallDataManager.writeEventMirrorSignaled(h, false, false);
-                this._noteShared(e, 'consume');
             }
         }
         for (const h of decision.consumePendingWake ?? []) {
@@ -467,7 +497,7 @@ export class SyncObjectManager {
                 const wasRec = m.recursion;
                 if (m.ownerThreadId === null) { m.ownerThreadId = threadId; m.recursion = 1; }
                 else if (m.ownerThreadId === threadId) m.recursion++;
-                hypercallDataManager.writeMutexMirror(h, m.ownerThreadId, m.recursion, undefined, false);
+                this.mirrorMutex(h, m, false);
                 recordSyncEvent("mux-acq", h, threadId,
                     `owner=${wasOwner ?? "none"} rec=${wasRec}->${m.recursion}`);
             }
@@ -512,13 +542,15 @@ export class SyncObjectManager {
         this.eventHandles = new Set(state.events);
         this.semaphoreHandles = new Set(state.semaphores);
         this.mutexHandles = new Set(state.mutexes);
-        this.eventAliasGroups = new WeakMap();
-        for (const h of state.events) {
-            const event = this.resourceProvider.getKernelObject(h) as KernelEventObject | null;
-            if (!event) continue;
-            const group = this.eventAliasGroups.get(event) ?? new Set<number>();
-            group.add(h);
-            this.eventAliasGroups.set(event, group);
+        this.aliases = new WeakMap();
+        const first = new Map<KernelSyncObject, number>();
+        for (const h of [...state.events, ...state.semaphores, ...state.mutexes]) {
+            const object = this.getSyncObject(h);
+            if (!object) continue;
+            const known = first.get(object);
+            if (known === undefined) { first.set(object, h); continue; }
+            this.addAlias(object, known);
+            this.addAlias(object, h);
         }
     }
 
@@ -539,7 +571,8 @@ export class SyncObjectManager {
         for (const h of this.eventHandles) this.resourceProvider.unregisterKernelObject(h);
         for (const h of this.semaphoreHandles) this.resourceProvider.unregisterKernelObject(h);
         for (const h of this.mutexHandles) this.resourceProvider.unregisterKernelObject(h);
-        this.eventHandles.clear(); this.eventAliasGroups = new WeakMap();
+        this.eventHandles.clear();
+        this.aliases = new WeakMap();
         this.semaphoreHandles.clear();
         this.mutexHandles.clear();
         hypercallDataManager.clearEventMirrors();
@@ -559,6 +592,10 @@ export class SyncObjectManager {
 
     // ─── Private ────────────────────────────────────────────────────────────
 
+    private getSyncObject(h: number): KernelSyncObject | null {
+        const o = this.resourceProvider.getKernelObject(h) as KernelObject | null;
+        return o && (o.kind === 'event' || o.kind === 'mutex' || o.kind === 'semaphore') ? o : null;
+    }
     private _getEvent(h: number): KernelEventObject | null {
         const o = this.resourceProvider.getKernelObject(h) as KernelObject | null;
         return o && o.kind === 'event' ? o as KernelEventObject : null;
@@ -580,7 +617,7 @@ export class SyncObjectManager {
     private _getEventState(e: KernelEventObject, handle: number): { signaled: boolean; manualReset: boolean; pendingWake: boolean } {
         const mirrored = hypercallDataManager.readEventMirrorState(handle);
         if (mirrored) return mirrored;
-        return { signaled: e.signaled, manualReset: e.manualReset, pendingWake: !!e.pendingWake };
+        return { signaled: e.signaled || e === this.released, manualReset: e.manualReset, pendingWake: !!e.pendingWake };
     }
 
     private _eventWaitConsume(h: number, e: KernelEventObject): { consumeAutoReset: number[]; consumePendingWake?: number[] } {
