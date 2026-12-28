@@ -18,13 +18,18 @@ import { createGuestVolumeTexture } from '../d3d9/volume';
 import { createGuestCubeTexture } from '../d3d9/resources';
 import { getVolumeLevel } from '../d3d9/volume-resources';
 import { resourceToDevice } from '../d3d9/shared-state';
-import { decodeImageBytes, imageFileFormatOf, loadImageFromVfs, readDdsInfo, ImageFileFormat } from './image-decode';
+import { decodeImageBytes, imageFileFormatOf, readDdsInfo, readImageFile, ImageFileFormat } from './image-decode';
 import { isBlockCompressedFormat, isD3DFloatFormat } from '../../backends/webgpu/shared/texture-formats';
 
 const D3DPOOL_MANAGED = 1;
 const D3DRTYPE_TEXTURE = 3;
 const D3DXIFF_FORCE_DWORD = 0xffffffff;
 const D3DX_DEFAULT = 0xffffffff;
+const D3DX_FROM_FILE = 0xfffffffd;
+const D3DXERR_INVALIDDATA = 0x88760b59;
+
+/** `args`: what follows the source in the Ex form, up to and including the out pointer. */
+type ImageLoader = (devicePtr: number, data: Uint8Array, args: number[]) => number | Promise<number>;
 
 type DecodedImage = { width: number; height: number; rgba: Uint8Array; mipLevels: number };
 
@@ -102,7 +107,7 @@ function describeImageSync(data: Uint8Array): ImageDescription | null {
     return { ...dds, mipLevels: dds.claimedMipLevels, fileFormat: ImageFileFormat.Dds };
 }
 
-/** The containers whose dimensions only a decode can answer. */
+/** The containers whose dimensions only a decode can answer. Only a DDS stores more than one level. */
 async function describeImage(data: Uint8Array): Promise<ImageDescription | null> {
     const sync = describeImageSync(data);
     if (sync) return sync;
@@ -113,7 +118,7 @@ async function describeImage(data: Uint8Array): Promise<ImageDescription | null>
         width: decoded.width,
         height: decoded.height,
         depth: 1,
-        mipLevels: decoded.mipLevels,
+        mipLevels: 1,
         format: D3DFMT_A8R8G8B8,
         resourceType: D3DRTYPE_TEXTURE,
         fileFormat: fileFormat ?? D3DXIFF_FORCE_DWORD,
@@ -204,10 +209,10 @@ export function d3dxTextureCreateOutcomes(): Record<string, number> {
  * Name a blob we refused. For a DDS that means its PIXEL FORMAT — the container is obviously
  * readable, so "unrecognised DDS" on its own sends the reader to the wrong half of the parser.
  */
-function magicOf(mem: Uint8Array, ptr: number): string {
+function magicOf(data: Uint8Array): string {
     const u32 = (at: number): number =>
-        ptr + at + 4 <= mem.length
-            ? (mem[ptr + at]! | (mem[ptr + at + 1]! << 8) | (mem[ptr + at + 2]! << 16) | (mem[ptr + at + 3]! << 24)) >>> 0
+        at + 4 <= data.length
+            ? (data[at]! | (data[at + 1]! << 8) | (data[at + 2]! << 16) | (data[at + 3]! << 24)) >>> 0
             : 0;
     if (u32(0) === 0x20534444) {
         const fourCC = u32(84);
@@ -218,8 +223,8 @@ function magicOf(mem: Uint8Array, ptr: number): string {
             + `caps2=0x${u32(112).toString(16)}`;
     }
     let hex = "", ascii = "";
-    for (let i = 0; i < 8 && ptr + i < mem.length; i++) {
-        const b = mem[ptr + i]!;
+    for (let i = 0; i < 8 && i < data.length; i++) {
+        const b = data[i]!;
         hex += b.toString(16).padStart(2, "0");
         ascii += b >= 0x20 && b < 0x7f ? String.fromCharCode(b) : ".";
     }
@@ -250,18 +255,15 @@ export function createTextureExports(): Record<string, ThunkImplementation> {
      * and only creates the texture if this succeeds — so failing it silently costs every
      * texture in the game rather than one.
      */
-    const getImageInfoFromMemory: ThunkImplementation = (_ctx, mem, args) => {
-        const pSrc = args[0] >>> 0;
-        const srcLen = args[1] >>> 0;
-        const pInfo = args[2] >>> 0;
-        if (!pSrc || !srcLen || !pInfo) return D3DERR_INVALIDCALL;
-        const publish = (info: ImageDescription | null): number => {
+    const getImageInfo = (data: Uint8Array, pInfo: number, source: string): number | Promise<number> => {
+        if (!pInfo) return D3D_OK;
+        const publish = (info: ImageDescription | null, magic = ""): number => {
             if (!info) {
                 // Name the container we could not read. The engine treats a failed info query
                 // as "asset missing" and substitutes its own placeholder, so without this the
                 // only evidence is a magenta texture with nothing to identify it.
-                noteTextureCreate(`imageInfo:unrecognised:${magicOf(mem, pSrc)}`);
-                return D3DERR_INVALIDCALL;
+                noteTextureCreate(`imageInfo:unrecognised:${magic}`);
+                return D3DXERR_INVALIDDATA;
             }
             if (!writeImageInfo(pInfo, info.width, info.height, info.mipLevels, info.format,
                 info.fileFormat, info.depth, info.resourceType)) {
@@ -273,94 +275,63 @@ export function createTextureExports(): Record<string, ThunkImplementation> {
         };
         // A header read needs no await, and answering without one keeps the call the
         // straight-line one the app wrote.
-        const header = Mem.readBytes(pSrc, Math.min(srcLen, 256));
-        const sync = header ? describeImageSync(header) : null;
+        const sync = describeImageSync(data);
         if (sync) {
-            noteImageInfo(sync, "GetImageInfoFromFileInMemory");
+            noteImageInfo(sync, `GetImageInfo${source}`);
             return publish(sync);
         }
-        return (async (): Promise<number> => publish(await describeImage(mem.subarray(pSrc, pSrc + srcLen))))();
+        // Read before the await: a view of guest memory detaches when that memory grows.
+        const magic = magicOf(data);
+        return describeImage(data).then(info => publish(info, magic));
     };
 
-    exports['D3DXGetImageInfoFromFileInMemory'] = getImageInfoFromMemory;
+    exports['D3DXGetImageInfoFromFileInMemory'] = (_ctx, mem, args) => {
+        const pSrc = args[0] >>> 0;
+        const srcLen = args[1] >>> 0;
+        return pSrc && srcLen
+            ? getImageInfo(mem.subarray(pSrc, pSrc + srcLen), args[2] >>> 0, 'FromFileInMemory')
+            : D3DERR_INVALIDCALL;
+    };
 
-    exports['D3DXGetImageInfoFromFileA'] = async (_ctx, mem, args) => {
+    const getImageInfoFromFile = (wide: boolean): ThunkImplementation => async (_ctx, mem, args) => {
         const pathPtr = args[0] >>> 0;
         const pInfo = args[1] >>> 0;
-        if (!pathPtr || !pInfo) return D3DERR_INVALIDCALL;
-        const path = Marshaler.readString(mem, pathPtr);
-        const decoded = await loadImageFromVfs(path);
-        if (!decoded) return D3DERR_INVALIDCALL;
-        return writeImageInfo(pInfo, decoded.width, decoded.height, decoded.mipLevels) ? D3D_OK : D3DERR_INVALIDCALL;
+        if (!pathPtr) return D3DERR_INVALIDCALL;
+        const data = await readImageFile(wide ? Marshaler.readWideString(mem, pathPtr) : Marshaler.readString(mem, pathPtr));
+        return data ? getImageInfo(data, pInfo, 'FromFile') : D3DXERR_INVALIDDATA;
+    };
+    exports['D3DXGetImageInfoFromFileA'] = getImageInfoFromFile(false);
+    exports['D3DXGetImageInfoFromFileW'] = getImageInfoFromFile(true);
+
+    /**
+     * Declare every spelling of one D3DX loader. They differ in where the bytes come from (a
+     * pointer and a size, or a path) and in whether the arguments behind that are spelled out;
+     * `load` gets the bytes and the Ex arguments that follow the source.
+     */
+    const declareLoader = (kind: string, defaults: readonly number[], load: ImageLoader): void => {
+        const fromMemory = (ex: boolean): ThunkImplementation => (_ctx, mem, args) => {
+            const pSrc = args[1] >>> 0;
+            const srcLen = args[2] >>> 0;
+            if (!pSrc || !srcLen) return D3DERR_INVALIDCALL;
+            return load(args[0] >>> 0, mem.subarray(pSrc, pSrc + srcLen), ex ? args.slice(3) : [...defaults, args[3]!]);
+        };
+        const fromFile = (ex: boolean, wide: boolean): ThunkImplementation => async (_ctx, mem, args) => {
+            const devicePtr = args[0] >>> 0;
+            const pathPtr = args[1] >>> 0;
+            if (!pathPtr) return D3DERR_INVALIDCALL;
+            const rest = ex ? args.slice(2) : [...defaults, args[2]!];
+            const data = await readImageFile(wide ? Marshaler.readWideString(mem, pathPtr) : Marshaler.readString(mem, pathPtr));
+            return data ? load(devicePtr, data, rest) : D3DXERR_INVALIDDATA;
+        };
+        const name = `D3DXCreate${kind}FromFile`;
+        exports[`${name}InMemory`] = fromMemory(false);
+        exports[`${name}InMemoryEx`] = fromMemory(true);
+        exports[`${name}A`] = fromFile(false, false);
+        exports[`${name}W`] = fromFile(false, true);
+        exports[`${name}ExA`] = fromFile(true, false);
+        exports[`${name}ExW`] = fromFile(true, true);
     };
 
-    exports['D3DXGetImageInfoFromFileW'] = async (_ctx, mem, args) => {
-        const pathPtr = args[0] >>> 0;
-        const pInfo = args[1] >>> 0;
-        if (!pathPtr || !pInfo) return D3DERR_INVALIDCALL;
-        const path = Marshaler.readWideString(mem, pathPtr);
-        const decoded = await loadImageFromVfs(path);
-        if (!decoded) return D3DERR_INVALIDCALL;
-        return writeImageInfo(pInfo, decoded.width, decoded.height, decoded.mipLevels) ? D3D_OK : D3DERR_INVALIDCALL;
-    };
-
-    exports['D3DXCreateTextureFromFileA'] = async (_ctx, mem, args) => {
-        const devicePtr = args[0] >>> 0;
-        const pathPtr = args[1] >>> 0;
-        const ppTexture = args[2] >>> 0;
-        if (!devicePtr || !pathPtr || !ppTexture) return D3DERR_INVALIDCALL;
-        const path = Marshaler.readString(mem, pathPtr);
-        const decoded = await loadImageFromVfs(path);
-        if (!decoded) return D3DERR_INVALIDCALL;
-        return createTextureFromDecoded(devicePtr, ppTexture, decoded);
-    };
-
-    exports['D3DXCreateTextureFromFileW'] = async (_ctx, mem, args) => {
-        const devicePtr = args[0] >>> 0;
-        const pathPtr = args[1] >>> 0;
-        const ppTexture = args[2] >>> 0;
-        if (!devicePtr || !pathPtr || !ppTexture) return D3DERR_INVALIDCALL;
-        const path = Marshaler.readWideString(mem, pathPtr);
-        const decoded = await loadImageFromVfs(path);
-        if (!decoded) return D3DERR_INVALIDCALL;
-        return createTextureFromDecoded(devicePtr, ppTexture, decoded);
-    };
-
-    // ---- *Ex variants ----
-    // Many games call only the Ex forms; they previously fell through to D3DERR_INVALIDCALL (texture
-    // never created → missing textures / load-failure branches). We honor MipLevels and fill pSrcInfo;
-    // explicit Width/Height resize and Format/ColorKey override are not yet applied (the source size and
-    // RGBA8 are used — sufficient for the common D3DX_DEFAULT call pattern).
-    // D3DXCreateTextureFromFileEx(A/W): (Device, SrcFile, W, H, MipLevels, Usage, Format, Pool,
-    //   Filter, MipFilter, ColorKey, pSrcInfo, pPalette, ppTexture)
-    exports['D3DXCreateTextureFromFileExA'] = async (_ctx, mem, args) => {
-        const devicePtr = args[0] >>> 0;
-        const pathPtr = args[1] >>> 0;
-        const mipLevelsArg = args[4] >>> 0;
-        const pSrcInfo = args[11] >>> 0;
-        const ppTexture = args[13] >>> 0;
-        if (!devicePtr || !pathPtr || !ppTexture) return D3DERR_INVALIDCALL;
-        const decoded = await loadImageFromVfs(Marshaler.readString(mem, pathPtr));
-        if (!decoded) return D3DERR_INVALIDCALL;
-        if (pSrcInfo) writeImageInfo(pSrcInfo, decoded.width, decoded.height, decoded.mipLevels);
-        return createTextureFromDecoded(devicePtr, ppTexture, withMipLevels(decoded, mipLevelsArg));
-    };
-
-    exports['D3DXCreateTextureFromFileExW'] = async (_ctx, mem, args) => {
-        const devicePtr = args[0] >>> 0;
-        const pathPtr = args[1] >>> 0;
-        const mipLevelsArg = args[4] >>> 0;
-        const pSrcInfo = args[11] >>> 0;
-        const ppTexture = args[13] >>> 0;
-        if (!devicePtr || !pathPtr || !ppTexture) return D3DERR_INVALIDCALL;
-        const decoded = await loadImageFromVfs(Marshaler.readWideString(mem, pathPtr));
-        if (!decoded) return D3DERR_INVALIDCALL;
-        if (pSrcInfo) writeImageInfo(pSrcInfo, decoded.width, decoded.height, decoded.mipLevels);
-        return createTextureFromDecoded(devicePtr, ppTexture, withMipLevels(decoded, mipLevelsArg));
-    };
-
-    // D3DXCreateTextureFromFileInMemoryEx: (Device, SrcData, SrcSize, W, H, MipLevels, Usage, Format,
-    //   Pool, Filter, MipFilter, ColorKey, pSrcInfo, pPalette, ppTexture)
     /**
      * Create straight from a DDS, in the file's own format, without decoding. Returns null
      * when nothing was created and the RGBA path should run instead — never once a texture
@@ -412,29 +383,28 @@ export function createTextureExports(): Record<string, ThunkImplementation> {
     };
 
     /**
-     * D3DXCreateVolumeTextureFromFileInMemoryEx — a .dds whose caps2 says VOLUME.
+     * D3DXCreateVolumeTextureFromFile* — a .dds whose caps2 says VOLUME.
      *
      * A failure here is invisible downstream: an engine reads it as "asset missing" and
      * substitutes its own placeholder rather than reporting anything. The levels are copied
      * straight into the volume's per-level buffers in the file's own format — the same
      * no-decode path the 2D loader takes.
      */
-    exports['D3DXCreateVolumeTextureFromFileInMemoryEx'] = (_ctx, mem, args) => {
-        const devicePtr = args[0] >>> 0;
-        const pSrc = args[1] >>> 0;
-        const srcLen = args[2] >>> 0;
-        const mipLevelsArg = args[6] >>> 0;
-        const usage = args[7] >>> 0;
-        const pool = args[9] >>> 0;
-        const pSrcInfo = args[13] >>> 0;
-        const ppVolumeTexture = args[15] >>> 0;
-        if (!devicePtr || !pSrc || !srcLen || !ppVolumeTexture) return D3DERR_INVALIDCALL;
+    declareLoader('VolumeTexture', [
+        D3DX_DEFAULT, D3DX_DEFAULT, D3DX_DEFAULT, D3DX_DEFAULT, 0, 0, D3DPOOL_MANAGED, D3DX_DEFAULT, D3DX_DEFAULT, 0, 0, 0,
+    ], (devicePtr, data, args) => {
+        const mipLevelsArg = args[3]! >>> 0;
+        const usage = args[4]! >>> 0;
+        const pool = args[6]! >>> 0;
+        const pSrcInfo = args[10]! >>> 0;
+        const ppVolumeTexture = args[12]! >>> 0;
+        if (!devicePtr || !ppVolumeTexture) return D3DERR_INVALIDCALL;
+        Mem.writeUint32(ppVolumeTexture, 0);
 
-        const data = mem.subarray(pSrc, pSrc + srcLen);
         const info = readDdsInfo(data);
         if (!info) {
-            noteTextureCreate(`volume:unrecognised:${magicOf(mem, pSrc)}`);
-            return D3DERR_INVALIDCALL;
+            noteTextureCreate(`volume:unrecognised:${magicOf(data)}`);
+            return D3DXERR_INVALIDDATA;
         }
         // The header's count, not the walked one: readDdsInfo measures a 2D chain, so for a
         // volume it under-counts the bytes per level and over-counts the levels present. The
@@ -479,30 +449,29 @@ export function createTextureExports(): Record<string, ThunkImplementation> {
         }
         noteTextureCreate("volume:ok");
         return D3D_OK;
-    };
+    });
 
     /**
-     * D3DXCreateCubeTextureFromFileInMemoryEx — a .dds whose caps2 says CUBEMAP.
+     * D3DXCreateCubeTextureFromFile* — a .dds whose caps2 says CUBEMAP.
      *
      * Same contract as the volume loader. The file stores the six faces back to back, each
      * with the full mip chain, in the texture's own format — no decode.
      */
-    exports['D3DXCreateCubeTextureFromFileInMemoryEx'] = (_ctx, mem, args) => {
-        const devicePtr = args[0] >>> 0;
-        const pSrc = args[1] >>> 0;
-        const srcLen = args[2] >>> 0;
-        const mipLevelsArg = args[4] >>> 0;
-        const usage = args[5] >>> 0;
-        const pool = args[7] >>> 0;
-        const pSrcInfo = args[11] >>> 0;
-        const ppCubeTexture = args[13] >>> 0;
-        if (!devicePtr || !pSrc || !srcLen || !ppCubeTexture) return D3DERR_INVALIDCALL;
+    declareLoader('CubeTexture', [
+        D3DX_DEFAULT, D3DX_DEFAULT, 0, 0, D3DPOOL_MANAGED, D3DX_DEFAULT, D3DX_DEFAULT, 0, 0, 0,
+    ], (devicePtr, data, args) => {
+        const mipLevelsArg = args[1]! >>> 0;
+        const usage = args[2]! >>> 0;
+        const pool = args[4]! >>> 0;
+        const pSrcInfo = args[8]! >>> 0;
+        const ppCubeTexture = args[10]! >>> 0;
+        if (!devicePtr || !ppCubeTexture) return D3DERR_INVALIDCALL;
+        Mem.writeUint32(ppCubeTexture, 0);
 
-        const data = mem.subarray(pSrc, pSrc + srcLen);
         const info = readDdsInfo(data);
         if (!info) {
-            noteTextureCreate(`cube:unrecognised:${magicOf(mem, pSrc)}`);
-            return D3DERR_INVALIDCALL;
+            noteTextureCreate(`cube:unrecognised:${magicOf(data)}`);
+            return D3DXERR_INVALIDDATA;
         }
         // A cube's edge is the face dimension, and the six faces make the payload six times
         // the size readDdsInfo walked for a single chain — so the header's count is what the
@@ -535,22 +504,20 @@ export function createTextureExports(): Record<string, ThunkImplementation> {
         }
         noteTextureCreate(uploaded ? "cube:ok" : "cube:uploadFailed");
         return D3D_OK;
-    };
+    });
 
-    exports['D3DXCreateCubeTextureFromFileInMemory'] = (ctx, mem, args) => exports['D3DXCreateCubeTextureFromFileInMemoryEx']!(ctx, mem, [
-        args[0]!, args[1]!, args[2]!, D3DX_DEFAULT, D3DX_DEFAULT, 0, 0, D3DPOOL_MANAGED,
-        D3DX_DEFAULT, D3DX_DEFAULT, 0, 0, 0, args[3]!,
-    ]);
-
-    const createTextureFromMemoryEx: ThunkImplementation = (_ctx, mem, args) => {
-        const devicePtr = args[0] >>> 0;
-        const pSrc = args[1] >>> 0;
-        const srcLen = args[2] >>> 0;
-        const mipLevelsArg = args[5] >>> 0;
-        const pSrcInfo = args[12] >>> 0;
-        const ppTexture = args[14] >>> 0;
-        if (!devicePtr || !pSrc || !srcLen || !ppTexture) return D3DERR_INVALIDCALL;
-        const data = mem.subarray(pSrc, pSrc + srcLen);
+    // Width, Height, Format and ColorKey are not applied: the texture has the size and format of
+    // the file, or A8R8G8B8 where the file had to be decoded.
+    declareLoader('Texture', [
+        D3DX_DEFAULT, D3DX_DEFAULT, D3DX_DEFAULT, 0, 0, D3DPOOL_MANAGED, D3DX_DEFAULT, D3DX_DEFAULT, 0, 0, 0,
+    ], (devicePtr, data, args) => {
+        const mipLevelsArg = args[2]! >>> 0;
+        const usage = args[3]! >>> 0;
+        const pool = args[5]! >>> 0;
+        const pSrcInfo = args[9]! >>> 0;
+        const ppTexture = args[11]! >>> 0;
+        if (!devicePtr || !ppTexture) return D3DERR_INVALIDCALL;
+        Mem.writeUint32(ppTexture, 0);
 
         // A DDS needs no decode, so the whole call can answer WITHOUT awaiting. That is not
         // only faster: an async thunk parks the calling thread and lets every other guest
@@ -559,7 +526,7 @@ export function createTextureExports(): Record<string, ThunkImplementation> {
         const syncInfo = describeImageSync(data);
         if (!syncInfo) noteTextureCreate("notDds:decodePath");
         const nativeHr = syncInfo
-            ? createFromDdsNative(devicePtr, ppTexture, data, mipLevelsArg, args[6] >>> 0, args[8] >>> 0)
+            ? createFromDdsNative(devicePtr, ppTexture, data, mipLevelsArg, usage, pool)
             : null;
         if (syncInfo && nativeHr !== null) {
             if (pSrcInfo) {
@@ -568,41 +535,32 @@ export function createTextureExports(): Record<string, ThunkImplementation> {
             }
             return nativeHr;
         }
-        return createTextureFromMemoryAsync(mem, args, syncInfo);
-    };
-
-    exports['D3DXCreateTextureFromFileInMemoryEx'] = createTextureFromMemoryEx;
-    exports['D3DXCreateTextureFromFileInMemory'] = (ctx, mem, args) => createTextureFromMemoryEx(ctx, mem, [
-        args[0]!, args[1]!, args[2]!, D3DX_DEFAULT, D3DX_DEFAULT, D3DX_DEFAULT, 0, 0, D3DPOOL_MANAGED,
-        D3DX_DEFAULT, D3DX_DEFAULT, 0, 0, 0, args[3]!,
-    ]);
+        return createTextureDecoded(devicePtr, data, args, syncInfo);
+    });
 
     /** Everything a decode is needed for: PNG/JPG/BMP/TGA, and a DDS we could not hand over. */
-    const createTextureFromMemoryAsync = async (
-        mem: Uint8Array,
+    const createTextureDecoded = async (
+        devicePtr: number,
+        data: Uint8Array,
         args: number[],
         syncInfo: ImageDescription | null,
     ): Promise<number> => {
-        const devicePtr = args[0] >>> 0;
-        const pSrc = args[1] >>> 0;
-        const srcLen = args[2] >>> 0;
-        const mipLevelsArg = args[5] >>> 0;
-        const formatArg = args[7] >>> 0;
-        const pSrcInfo = args[12] >>> 0;
-        const ppTexture = args[14] >>> 0;
-        // Everything read from guest memory is read BEFORE the await: a view carved out of
+        const mipLevelsArg = args[2]! >>> 0;
+        const formatArg = args[4]! >>> 0;
+        const pSrcInfo = args[9]! >>> 0;
+        const ppTexture = args[11]! >>> 0;
+        // Everything read from `data` is read BEFORE the await: a view carved out of
         // the guest's memory detaches the moment WASM memory grows, and a decode yields.
-        const data = mem.subarray(pSrc, pSrc + srcLen);
         const fileFormat = syncInfo?.fileFormat ?? imageFileFormatOf(data) ?? D3DXIFF_FORCE_DWORD;
         const decoded = await decodeImageBytes(data);
         if (!decoded) {
             noteTextureCreate("decode:failed");
-            return D3DERR_INVALIDCALL;
+            return D3DXERR_INVALIDDATA;
         }
         noteTextureCreate("decode:ok");
         // The file's own description when we have it; otherwise what the decode produced.
         const info: ImageDescription = syncInfo ?? {
-            width: decoded.width, height: decoded.height, depth: 1, mipLevels: decoded.mipLevels,
+            width: decoded.width, height: decoded.height, depth: 1, mipLevels: 1,
             format: D3DFMT_A8R8G8B8, resourceType: D3DRTYPE_TEXTURE, fileFormat,
         };
         if (pSrcInfo) {
@@ -617,7 +575,8 @@ export function createTextureExports(): Record<string, ThunkImplementation> {
             noteFormatSubstitution(wanted);
         }
         return createTextureFromDecoded(
-            devicePtr, ppTexture, withMipLevels(decoded, mipLevelsArg), args[6] >>> 0, args[8] >>> 0,
+            devicePtr, ppTexture, withMipLevels(decoded, mipLevelsArg === D3DX_FROM_FILE ? info.mipLevels : mipLevelsArg),
+            args[3]! >>> 0, args[5]! >>> 0,
         );
     };
 
