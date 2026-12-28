@@ -138,6 +138,7 @@ export class WwtCompiler {
         this.wasm.wwt_threads_end!();
     }
 
+    /** Part of what a cached translation goes by. Recording is not: code with and without it do the same. */
     flags(guestLimit: number, guestMmio = false, codeWrites: CodeWrites = "ignore"): number {
         const fixedLimit = guestLimit % (1 << 20) === 0 ? (guestLimit / (1 << 20)) << 16 : 0;
         if (this.target === "fast") {
@@ -146,11 +147,12 @@ export class WwtCompiler {
             // writable (turning it on drops every translation and unwinds first), so
             // cpu.CODE_WRITABLE stays 0 and a code-write check could never take its branch.
             return fixedLimit | FLAG_PORT_OUT32 | (this.memTraps ? FLAG_MEM_TRAPS : 0) | (this.atomics ? FLAG_ATOMICS : 0)
-                | (this.recordCalls ? FLAG_RECORD_CALLS : 0)
                 | (codeWrites === "ignore" ? FLAG_NO_SMC_CHECKS : codeWrites === "record" ? FLAG_SMC_RECORD : FLAG_SMC_DEOPT);
         }
         return fixedLimit | FLAG_PROTECTED | (guestMmio ? FLAG_MMIO : this.target === "protected-flat" ? FLAG_FLAT : 0);
     }
+
+    private get recording(): number { return this.recordCalls ? FLAG_RECORD_CALLS : 0; }
 
     kernel(): Uint8Array<ArrayBuffer> {
         return this.take(this.wasm.wwt_kernel());
@@ -170,7 +172,7 @@ export class WwtCompiler {
     }
 
     translate(memory: Uint8Array, address: number, known: number[], guestLimit: number, guestMmio = false, optLevel = 1, codeWrites: CodeWrites = "ignore"): Uint8Array<ArrayBuffer> {
-        const flags = this.flags(guestLimit, guestMmio, codeWrites) | (this.target === "fast" ? FLAG_SOURCE_RANGES : 0);
+        const flags = this.flags(guestLimit, guestMmio, codeWrites) | this.recording | (this.target === "fast" ? FLAG_SOURCE_RANGES : 0);
         return this.translateRegion(memory, address, known, optLevel, flags);
     }
 
@@ -214,7 +216,7 @@ export class WwtCompiler {
 
     translatePe(file: Uint8Array, profile: number[], guestLimit: number, guestMmio: boolean, pageLocal = true,
         codeWrites: CodeWrites = "ignore", inlineProfile?: Uint8Array<ArrayBuffer>, usualTargets?: Uint8Array<ArrayBuffer>): Uint8Array<ArrayBuffer> {
-        const flags = this.flags(guestLimit, guestMmio, codeWrites) |
+        const flags = this.flags(guestLimit, guestMmio, codeWrites) | this.recording |
             (this.target !== "fast" && pageLocal ? FLAG_PAGE_LOCAL_PE : 0);
         return this.translateImage(file, profile, flags, inlineProfile, usualTargets);
     }

@@ -3,7 +3,7 @@ import { WwtCompiler, WwtTranslationStackOverflow, type CodeWrites } from "./tra
 import { sha256Hex } from "../savestate/chunk-store";
 import { holdsPackedCode } from "./pe-aot";
 import { PeCallRecorder } from "./pe-call-targets";
-import { getPeAotFile, missingSeeds, missingUsualTargets, notePeAotLookup, outgrewUsualTargets, peAotCacheKey, planPeAot, readPeAot, writePeAot } from "./pe-aot-cache";
+import { getPeAotFile, joinUsualTargets, missingSeeds, missingUsualTargets, notePeAotLookup, outgrewUsualTargets, peAotCacheKey, planPeAot, readPeAot, writePeAot } from "./pe-aot-cache";
 import { PeAotCompiler } from "./pe-aot-compiler";
 import type { PeAotStatus } from "./pe-aot-progress";
 import type { BundlePeAot } from "./pe-aot-layer";
@@ -908,7 +908,7 @@ export class BottleShipMachine implements WwtMachine {
         let translated = false;
         // Snapshot the exact bytes used for both the cache lookup and any deferred refresh.
         const edges = inlineProfile?.length && this.compiler.supportsInlineProfile ? inlineProfile.slice() : undefined;
-        const targets = usualTargets?.length && this.compiler.supportsUsualTargets ? usualTargets.slice() : undefined;
+        const learned = usualTargets?.length && this.compiler.supportsUsualTargets ? usualTargets.slice() : undefined;
         const digest = await sha256Hex(file);
         const keyFor = (mode: CodeWrites) => peAotCacheKey(digest,
             `${this.compiler.cacheId}/${this.guestLimit}/${this.compiler.flags(this.guestLimit, guestMmio, mode)}/${policy}-opt1`, edges);
@@ -939,6 +939,7 @@ export class BottleShipMachine implements WwtMachine {
             onStatus?.({ phase: "fallback", reason: "ineligible" });
             return;
         }
+        const targets = joinUsualTargets(joinUsualTargets(baked?.usualTargets, cached?.usualTargets), learned);
         notePeAotLookup(layerModule ? baked!.bytes : plan === "rebuild" ? null : cached!.bytes);
         const request = { module: this.compiler.module, cacheId: this.compiler.cacheId, file, profile, guestLimit: this.guestLimit, codeWrites, inlineProfile: edges, usualTargets: targets,
             atomics: this.compiler.atomics, recordCalls: this.compiler.recordCalls, loadThreaded: this.loadThreadedCompiler };
@@ -947,7 +948,7 @@ export class BottleShipMachine implements WwtMachine {
             await bundle?.record(key);
         };
         const refreshInBackground = () => {
-            const gain = missingSeeds(cached?.seeds ?? [], profile) + missingUsualTargets(cached?.usualTargets, targets);
+            const gain = missingSeeds(cached?.seeds ?? [], profile) + missingUsualTargets(cached?.usualTargets, learned);
             const refresh = this.peCompiler.refresh(request, key, store, gain);
             if (refresh) this.peAotWrites.push(refresh);
         };
@@ -988,8 +989,8 @@ export class BottleShipMachine implements WwtMachine {
             onStatus?.({ phase: "output" });
             if (!background) await store(bytes);
         }
-        const outdated = layerModule ? outgrewUsualTargets(baked!.usualTargets, targets)
-            : plan === "use-and-refresh" || outgrewUsualTargets(cached?.usualTargets, targets);
+        const outdated = (!layerModule && plan === "use-and-refresh")
+            || (this.compiler.recordCalls && outgrewUsualTargets((layerModule ? baked : cached)?.usualTargets, learned));
         if (!translated && background && outdated) refreshInBackground();
         const source = translated ? "compiler" : "cache";
         onStatus?.({ phase: "finalizing", source });

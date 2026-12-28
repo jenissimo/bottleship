@@ -12,7 +12,7 @@ import { packMappedPe, readOnlyCodePrefix } from "./pe-aot";
 import { PeAotCompileSkippedError, PeAotCompileTimeoutError } from "./pe-aot-compiler";
 import type { PeAotStatus } from "./pe-aot-progress";
 import type { BundlePeAot } from "./pe-aot-layer";
-import { peUsualTargets, type PeCallRecorder } from "./pe-call-targets";
+import { hostLearnsCalls, peUsualTargets, type PeCallRecorder } from "./pe-call-targets";
 import { PeProfileRecorder, peProfileEntries, peInlineProfile } from "./pe-profile";
 import { peAotCacheStats } from "./pe-aot-cache";
 import { sha256Hex } from "../savestate/chunk-store";
@@ -641,7 +641,10 @@ export class WwtCpu {
             __wwtPeAot?: boolean | "learn" | "auto" | string[];
             __wwtPeAotLinkage?: "page-local" | "full";
             __wwtBackgroundDllAot?: boolean;
-            /** false: indirect calls are neither recorded nor led to where the recorded ones went. */
+            /**
+             * Whether to learn where indirect calls go, whatever the host. false also keeps what was
+             * learned out of new translations, but not those in the cache.
+             */
             __wwtRecordCalls?: boolean;
             __wwtPeUsualTargets?: unknown;
         };
@@ -666,7 +669,7 @@ export class WwtCpu {
             // out of the cache key for the current image.
             const profile = defaultFast ? saved.filter(executable) : saved;
             if (this.peAotGeneration !== generation) return;
-            const learnCalls = fast && hasOpfs && options.__wwtRecordCalls !== false;
+            const learnCalls = fast && hasOpfs && (options.__wwtRecordCalls ?? hostLearnsCalls());
             this.callRecorder ??= this.machine.recordCalls?.(learnCalls);
             this.callRecorder?.watch(digest, base, base + size);
             const learnOnly = selector === "learn" || (selector === "auto" && !profile.length);
@@ -693,7 +696,8 @@ export class WwtCpu {
             } : undefined;
             const canInstall = prefix ? (pc: number) => pc < prefix.end && executable(pc) : executable;
             const inlineProfile = fast ? peInlineProfile(digest, base, size, canInstall) : undefined;
-            const usualTargets = learnCalls || (fast && options.__wwtPeUsualTargets) ? await peUsualTargets(digest, base, size, canInstall) : undefined;
+            const callsKnown = options.__wwtPeUsualTargets || (hasOpfs && options.__wwtRecordCalls !== false);
+            const usualTargets = fast && callsKnown ? await peUsualTargets(digest, base, size, canInstall) : undefined;
             if (this.peAotGeneration !== generation) return;
             // A busy background compiler can decline a DLL on every launch. Link
             // before LoadLibrary returns unless explicitly testing deferred compilation.

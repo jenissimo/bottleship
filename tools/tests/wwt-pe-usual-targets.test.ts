@@ -1,10 +1,16 @@
 import { expect, test } from "bun:test";
-import { PeCallRecorder, peUsualTargets } from "../../src/worker/wwt/pe-call-targets";
-import { peInlineProfile } from "../../src/worker/wwt/pe-profile";
-import { outgrewUsualTargets, peAotCacheKey, readPeAot, writePeAot } from "../../src/worker/wwt/pe-aot-cache";
+import { hostLearnsCalls, PeCallRecorder, peUsualTargets } from "../../src/worker/wwt/pe-call-targets";
+import { openPeProfiles, peInlineProfile } from "../../src/worker/wwt/pe-profile";
+import { joinUsualTargets, outgrewUsualTargets, peAotCacheKey, readPeAot, writePeAot, type PeAotCacheEntry } from "../../src/worker/wwt/pe-aot-cache";
+import type { PeAotCompileMessage, PeAotWorkerRequest } from "../../src/worker/wwt/pe-aot-compiler";
+import type { BundlePeAot } from "../../src/worker/wwt/pe-aot-layer";
+import { packMappedPe } from "../../src/worker/wwt/pe-aot";
+import { sha256Hex } from "../../src/worker/savestate/chunk-store";
 import { WwtCpu } from "../../src/worker/wwt/cpu";
+import { BottleShipMachine } from "../../src/worker/wwt/machine";
 import { WwtCompiler, type WwtTarget } from "../../src/worker/wwt/translator";
 import { findFakeByName, installFakeOpfs } from "./fixtures/fake-opfs";
+import { minimalPe } from "./fixtures/minimal-pe";
 
 type Bytes = Uint8Array<ArrayBuffer>;
 const BASE = 0x80000000;
@@ -40,6 +46,8 @@ test("a cached translation remembers its pairs, and is renewed once many others 
         expect(outgrewUsualTargets(undefined, await pairs(1))).toBe(true);
         // The same call, another function.
         expect(outgrewUsualTargets(await encode([[0x1000, 0x2000]]), await encode([[0x1000, 0x2010]]))).toBe(true);
+        // Made on another machine, which learned more than this one so far.
+        expect(outgrewUsualTargets(await pairs(8), await encode([[0x1100, 0x2000]]))).toBe(false);
     } finally {
         if (previous) Object.defineProperty(globalThis, "navigator", previous);
         else Reflect.deleteProperty(globalThis, "navigator");
@@ -165,3 +173,107 @@ test("the recorder learns where the calls of an image mostly go, from every proc
         else Reflect.deleteProperty(globalThis, "navigator");
     }
 });
+
+test("known and learned pairs join, and for the same call the learned one counts", async () => {
+    const known = await encode([[0x1000, 0x2000], [0x1010, 0x2000]]), learned = await encode([[0x1010, 0x2010], [0x1020, 0]]);
+    expect(words(joinUsualTargets(known, learned))).toEqual([0x80001000, 0x80002000, 0x80001010, 0x80002010, 0x80001020, 0]);
+    expect([joinUsualTargets(known, undefined), joinUsualTargets(undefined, learned), joinUsualTargets(undefined, undefined)]).toEqual([known, learned, undefined]);
+});
+
+test("a host with few processors uses known pairs without learning others, unless a flag says so", async () => {
+    expect([{}, ...[2, 3, 4, 16].map(hardwareConcurrency => ({ hardwareConcurrency }))].map(host => hostLearnsCalls(host))).toEqual([false, false, false, true, true]);
+    const previous = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    const options = globalThis as { __wwtRecordCalls?: boolean };
+    try {
+        installFakeOpfs();
+        const base = 0x10000, file = minimalPe(0x1000);
+        const writer = await (await (await openPeProfiles(true))!.getFileHandle(await sha256Hex(file) + ".calls", { create: true })).createWritable();
+        await writer.write(new Uint8Array(Uint32Array.of(0x1020, 0x2030, 3).buffer));
+        await writer.close();
+        const register = async (processors: number, flag?: boolean) => {
+            Object.assign(navigator, { hardwareConcurrency: processors });
+            options.__wwtRecordCalls = flag;
+            const seen: unknown[] = [];
+            const machine = {
+                wallClock: {}, recordCalls(on: boolean) { seen.push(on); },
+                async loadPeAot(...args: Parameters<BottleShipMachine["loadPeAot"]>) { seen.push(words(args[11])); },
+            };
+            const cpu: WwtCpu = Object.assign(Object.create(WwtCpu.prototype), {
+                machine, mem8: new Uint8Array(0x20000), peImages: [], peAotGeneration: 0,
+                moduleRanges: [{ start: base + 0x1000, end: base + 0x3000, writable: false }],
+            });
+            await cpu.registerPeImage("image.dll", base, 0x3000, file);
+            return seen;
+        };
+        const known = [base + 0x1020, base + 0x2030];
+        expect(await register(2)).toEqual([false, known]);
+        expect(await register(4)).toEqual([true, known]);
+        expect(await register(2, true)).toEqual([true, known]);
+        expect(await register(16, false)).toEqual([false, undefined]);
+    } finally {
+        Reflect.deleteProperty(options, "__wwtRecordCalls");
+        if (previous) Object.defineProperty(globalThis, "navigator", previous);
+        else Reflect.deleteProperty(globalThis, "navigator");
+    }
+});
+
+test("translations with and without recording stand for each other, in the cache and in a bundle", async () => {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, "navigator"), originalWorker = globalThis.Worker;
+    const artifact = await Bun.file(process.env.BS_WWT_TEST_COMPILER ?? new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url)).arrayBuffer();
+    const translator = await WwtCompiler.fromBytes(artifact, "fast");
+    const requests: PeAotWorkerRequest[] = [];
+    class TranslateHere {
+        onmessage: ((event: { data: PeAotCompileMessage }) => void) | null = null;
+        postMessage(request: PeAotWorkerRequest): void {
+            requests.push(request);
+            const wasm = translator.translatePe(request.file, request.profile, request.guestLimit, false, false, request.codeWrites);
+            queueMicrotask(() => this.onmessage?.({ data: { type: "done", wasm } }));
+        }
+        terminate(): void {}
+    }
+    const base = 0xa0000, entry = base + 0x1000, other = entry + 0x100, end = base + 0x3000;
+    /** Starts the program and tells what it had translated. */
+    const start = async (recordCalls: boolean, profile: number[], pairs: number[] = [], bundle?: BundlePeAot) => {
+        const compiler = Object.assign(await WwtCompiler.fromBytes(artifact, "fast"), { recordCalls });
+        Object.defineProperty(compiler, "supportsUsualTargets", { value: true });
+        const machine = new BottleShipMachine(compiler, 4 << 20, 0x40000, 0);
+        await machine.init();
+        try {
+            machine.canWriteCode = () => false;
+            const memory = new Uint8Array(machine.memory.buffer);
+            memory.set([0xb8, 42, 0, 0, 0, 0xc3], entry);
+            memory[other] = 0xc3;
+            const packed = packMappedPe(memory.subarray(base, end), minimalPe(0x1000), base);
+            await machine.loadPeAot(packed, "image.dll", pc => pc >= entry && pc < end, () => true, profile,
+                { base, end, executableRanges: [{ start: entry, end }] }, undefined, bundle, true, undefined, undefined, new Uint8Array(Uint32Array.from(pairs).buffer));
+            await machine.settlePeAotWrites();
+            expect(machine.lookup(entry)).toBeGreaterThan(0);
+            return requests.splice(0).map(request => [request.recordCalls, words(request.usualTargets)]);
+        } finally { machine.dispose(); }
+    };
+    globalThis.Worker = TranslateHere as unknown as typeof Worker;
+    try {
+        installFakeOpfs();
+        const first = [entry + 0x20, other], second = [entry + 0x40, other], made: string[] = [];
+        const layer = new Map<string, PeAotCacheEntry>();
+        const bundle: BundlePeAot = { hasLayer: true, has: key => layer.has(key), read: async key => layer.get(key), record: async key => { made.push(key); } };
+        expect(await start(true, [entry], first, bundle)).toEqual([[true, first]]);
+        expect(await start(false, [entry])).toEqual([]);
+
+        // Another host, which has only the bundle.
+        layer.set(made[0]!, (await readPeAot(made[0]!))!);
+        installFakeOpfs();
+        expect(await start(false, [entry], [], bundle)).toEqual([]);
+        expect(await start(false, [entry], second, bundle)).toEqual([]);
+        // What the bundle knows goes on into the translation that new entries need.
+        expect(await start(false, [entry, other], [], bundle)).toEqual([[false, first]]);
+
+        expect(await start(true, [entry, other], first)).toEqual([]);
+        expect(await start(true, [entry, other], second)).toEqual([[true, [...first, ...second]]]);
+        expect(await start(true, [entry, other], second)).toEqual([]);
+    } finally {
+        globalThis.Worker = originalWorker;
+        if (previous) Object.defineProperty(globalThis, "navigator", previous);
+        else Reflect.deleteProperty(globalThis, "navigator");
+    }
+}, 30_000);
