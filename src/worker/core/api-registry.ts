@@ -20,6 +20,7 @@ import { dpnetModule } from '../api/dpnet.api';
 import { dpnlobbyModule } from '../api/dpnlobby.api';
 import { d3dim700Module } from "../api/d3dim700.api";
 import { d3dxofModule } from "../api/d3dxof.api";
+import { openglIcdModule } from "../api/openglicd.api";
 import { kernel32VistaSupplement } from "../api/kernel32-vista-supplement";
 import { REFERENCE_ARG_COUNTS } from "../reference-argcounts.generated";
 import { urlmonFallbackExports } from "../api/urlmon-fallback";
@@ -116,6 +117,7 @@ export class APIRegistry {
         this.registerModule(dpnlobbyModule);
         this.registerModule(d3dim700Module);
         this.registerModule(d3dxofModule);
+        this.registerModule(openglIcdModule);
 
         try {
             const apiModules = import.meta.glob('../api/*.api.ts', { eager: true });

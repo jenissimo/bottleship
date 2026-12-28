@@ -7,6 +7,8 @@ import { gammaService } from "../../core/gamma-service";
 import { resolveHleExportAddress } from "../../core/thunking/export-resolver";
 import { guestDrawableSize } from "./drawable";
 import { adoptDrawableExtent } from "./state";
+import { DRIVER_MODULE, offersEntryPoint, plainContextOffer, wglExtensionsString, type GLContextOffer } from "./capabilities";
+import { createWglArbExports } from "./wgl-arb";
 import {
     chooseWglPixelFormat,
     describeWglPixelFormat,
@@ -22,6 +24,7 @@ export interface WGLContextBinding {
 export interface WglContextEntry {
     hdc: number;
     attached: boolean;
+    offer: GLContextOffer;
 }
 
 export interface WglState {
@@ -68,8 +71,8 @@ export function resetWglState(state: WglState): void {
  * it, and takes the garbage return as truth. So the two agree on the registry they
  * consult, and disagree — deliberately — on what an unimplemented name resolves to.
  */
-function resolveImplementedEntryPoint(dispatcher: any, name: string): number {
-    const addr = resolveHleExportAddress(dispatcher, "opengl32", name) >>> 0;
+function resolveImplementedEntryPoint(dispatcher: any, name: string, module = "opengl32"): number {
+    const addr = resolveHleExportAddress(dispatcher, module, name) >>> 0;
     if (!addr) return 0;
     const stub = dispatcher?.thunkGenerator?.getStubByAddress?.(addr);
     if (!stub || !dispatcher?.getImplementationInfo?.(stub.functionId)) {
@@ -97,14 +100,19 @@ export function createWglExports(
 ): Record<string, ThunkImplementation> {
     const exports: Record<string, ThunkImplementation> = {};
 
-    exports['wglCreateContext'] = (_c, _m, args): number => {
-        const hdc = args[0] >>> 0;
+    const createContext = (hdc: number, offer: GLContextOffer): number => {
         const hglrc = state.nextHglrc++;
-        state.contexts.set(hglrc, { hdc, attached: false });
+        state.contexts.set(hglrc, { hdc, attached: false, offer });
         if (!ctx.drawableDC) ctx.drawableDC = hdc;
-        Logger.log(LogCategory.GDI32, `wglCreateContext(hdc=0x${hdc.toString(16)}) -> 0x${hglrc.toString(16)}`);
+        Logger.log(LogCategory.GDI32, `wglCreateContext(hdc=0x${hdc.toString(16)}) -> 0x${hglrc.toString(16)}, OpenGL ${offer.set}`);
         return hglrc;
     };
+    const setLastError = (code: number): void => {
+        try { System.getInstance().scheduler?.setLastError?.(code); } catch { /* no thread */ }
+    };
+
+    exports['wglCreateContext'] = (_c, _m, args): number => createContext(args[0] >>> 0, plainContextOffer());
+    Object.assign(exports, createWglArbExports(createContext, hglrc => state.contexts.has(hglrc), setLastError));
 
     exports['wglDeleteContext'] = (_c, _m, args): number => {
         const hglrc = args[0] >>> 0;
@@ -145,6 +153,7 @@ export function createWglExports(
         }
         state.currentHglrc = hglrc;
         state.currentHdc = hdc;
+        ctx.offer = binding.offer;
         if (hdc) ctx.drawableDC = hdc;
         if (hdc && !binding.attached) {
             binding.attached = true;
@@ -195,7 +204,7 @@ export function createWglExports(
         // entry points are absent from the boot-time stub set, so this is also what
         // creates them on demand.
         const dispatcher = (ctx.process as any)?.dispatcher;
-        const addr = resolveImplementedEntryPoint(dispatcher, name);
+        const addr = resolveImplementedEntryPoint(dispatcher, name, offersEntryPoint(ctx.offer, name) ? DRIVER_MODULE : "opengl32");
         if (addr) {
             Logger.verbose(LogCategory.GDI32, `wglGetProcAddress("${name}") -> 0x${addr.toString(16)}`);
             return addr;
@@ -296,7 +305,7 @@ export function createWglExports(
     // once per process; callers query it every frame in some engines.
     const extensionsString = (): number => {
         if (state.extensionsString) return state.extensionsString;
-        const bytes = new TextEncoder().encode("WGL_ARB_extensions_string WGL_EXT_extensions_string\0");
+        const bytes = new TextEncoder().encode(wglExtensionsString() + "\0");
         const addr = ctx.process.memory.alloc(bytes.length) >>> 0;
         if (!addr) return 0;
         ctx.process.getCurrentMemory().set(bytes, addr);
@@ -315,9 +324,6 @@ export function createWglExports(
     // to the context, a call with no current context fails with ERROR_DC_NOT_FOUND, and a
     // negative interval (WGL_EXT_swap_control_tear, not offered) with ERROR_INVALID_DATA.
     const currentWindowKey = (): string => wglWindowKey(state);
-    const setLastError = (code: number): void => {
-        try { System.getInstance().scheduler?.setLastError?.(code); } catch { /* no thread */ }
-    };
     exports['wglSwapIntervalEXT'] = (_c, _m, args): number => {
         const interval = args[0] | 0;
         if (!state.currentHglrc) { setLastError(0x591); return 0; } // ERROR_DC_NOT_FOUND

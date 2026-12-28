@@ -6,6 +6,7 @@
 import { Process } from "../../core/process";
 import { WebGPUBackend } from "../../backends/webgpu/webgpu-backend";
 import { GLCvaState, createCvaState } from "./client-arrays";
+import { plainContextOffer, type GLContextOffer } from "./capabilities";
 import { GL_MODELVIEW, GL_LESS, GL_ONE, GL_ZERO, GL_ALWAYS, GL_BACK, GL_CCW, GL_SMOOTH,
          GL_FILL, GL_LINEAR, GL_MODULATE, GL_NEAREST, GL_REPEAT, GL_TEXTURE0,
          GL_EYE_LINEAR,
@@ -494,6 +495,8 @@ export interface OpenGLContext {
      *  framebuffer belongs to. Kept across an unbind, which does not change what is on
      *  screen (see wglMakeCurrent). */
     drawableDC: number;
+    /** What the context made current last offers; see capabilities.ts. */
+    offer: GLContextOffer;
 
     // Error
     error: number; // GL_NO_ERROR = 0
@@ -662,7 +665,7 @@ export interface OpenGLContext {
     frameId: number;
 
     // glGetString cache
-    stringCache: Map<number, number>; // GLenum -> guest ptr
+    stringCache: Map<string, number>; // text -> guest ptr
 
     // Hints
     hints: Map<number, number>;
@@ -817,6 +820,7 @@ export function createOpenGLContext(process: Process): OpenGLContext {
         executor: null,
         presenter: null,
         drawableDC: 0,
+        offer: plainContextOffer(),
 
         error: 0,
 

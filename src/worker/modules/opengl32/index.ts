@@ -18,10 +18,11 @@ import { createMultitextureExports } from "./multitexture";
 import { registerWriteBufferGLStateFunctions } from "./wbuf-state";
 import { GL_COMPILE, GL_TEXTURE0 } from "./constants";
 import { resetImmediateMaterials } from "./lighting";
+import { DRIVER_MODULE } from "./capabilities";
 import { savestateParticipants, savestatesEnabled } from "../../savestate/participant";
 import type { SaveValue } from "../../savestate/value-codec";
 import {
-    OPENGL32_SCHEMA, captureOpenGL, createRestoreDebt, prepareOpenGL, restoreOpenGL, settleRestoreDebt,
+    OPENGL32_SCHEMA, captureOpenGL, createRestoreDebt, migrateWithoutOffers, prepareOpenGL, restoreOpenGL, settleRestoreDebt,
     type OpenGLSavedState,
 } from "./savestate";
 
@@ -65,6 +66,7 @@ function snapshotAttributeVector(name: string, args: number[], ctx: OpenGLContex
 
 export class OpenGL32 implements IModule {
     name = "opengl32";
+    readonly aliases = [DRIVER_MODULE];
     exports: Record<string, ThunkImplementation> = {};
     private context: OpenGLContext | null = null;
     private wgl: WglState = createWglState();
@@ -72,8 +74,11 @@ export class OpenGL32 implements IModule {
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'opengl32', version: 5, order: 59, covers: ['opengl32', 'glu32'], schema: OPENGL32_SCHEMA as unknown as SaveValue,
-            migrations: { 4: { schemaHash: 'd6f14fb250731270', migrate: saved => saved } },
+            id: 'opengl32', version: 6, order: 59, covers: ['opengl32', 'glu32'], schema: OPENGL32_SCHEMA as unknown as SaveValue,
+            migrations: {
+                4: { schemaHash: 'd6f14fb250731270', migrate: migrateWithoutOffers },
+                5: { schemaHash: '2ca1f5508ce65350', migrate: migrateWithoutOffers },
+            },
             prepare: () => prepareOpenGL(this.context),
             capture: (io) => {
                 if (!this.context) throw new Error("opengl32: the module is not initialized");

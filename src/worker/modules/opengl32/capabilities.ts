@@ -1,0 +1,175 @@
+/**
+ * What a context offers: version, GLSL version, extensions and limits, in one table.
+ *
+ * The set is a property of the context. Which one a context gets is decided here, in
+ * `plainContextOffer` and `requestedContextOffer`; everything else reads the table. Drawing code
+ * asks what is bound, never what kind of context it runs in.
+ */
+
+import {
+    GL_IMPL_MAX_TEXTURE_SIZE, GL_MAX_ATTRIB_STACK_DEPTH, GL_MAX_CLIENT_ATTRIB_STACK_DEPTH, GL_MAX_CLIP_PLANES,
+    GL_MAX_ELEMENTS_INDICES, GL_MAX_ELEMENTS_VERTICES, GL_MAX_LIGHTS, GL_MAX_MODELVIEW_STACK_DEPTH,
+    GL_MAX_PROJECTION_STACK_DEPTH, GL_MAX_TEXTURE_SIZE, GL_MAX_TEXTURE_STACK_DEPTH, GL_MAX_TEXTURE_UNITS,
+    GL_MAX_VIEWPORT_DIMS, NAME_STACK_MAX_DEPTH,
+} from "./constants";
+
+const GL_MAX_LIST_NESTING = 0x0B31;
+const GL_MAX_NAME_STACK_DEPTH = 0x0D37;
+
+export interface GLCapabilities {
+    readonly version: number;
+    readonly versionString: string;
+    /** GL_SHADING_LANGUAGE_VERSION, null without GLSL. */
+    readonly shadingLanguage: string | null;
+    /** Every name here must have all of its code behind it: an engine reads this string to choose
+     *  a rendering path, and drops the fallback it would otherwise have drawn correctly. */
+    readonly extensions: readonly string[];
+    readonly limits: Readonly<Record<number, readonly number[]>>;
+}
+
+const LEGACY_LIMITS: GLCapabilities["limits"] = {
+    [GL_MAX_TEXTURE_SIZE]: [GL_IMPL_MAX_TEXTURE_SIZE],
+    [GL_MAX_TEXTURE_UNITS]: [2],
+    [GL_MAX_NAME_STACK_DEPTH]: [NAME_STACK_MAX_DEPTH],
+    [GL_MAX_LIST_NESTING]: [64],
+    [GL_MAX_MODELVIEW_STACK_DEPTH]: [32],
+    [GL_MAX_PROJECTION_STACK_DEPTH]: [32],
+    [GL_MAX_TEXTURE_STACK_DEPTH]: [32],
+    [GL_MAX_LIGHTS]: [8],
+    [GL_MAX_CLIP_PLANES]: [6],
+    [GL_MAX_VIEWPORT_DIMS]: [4096, 4096],
+    [GL_MAX_ATTRIB_STACK_DEPTH]: [16],
+    [GL_MAX_CLIENT_ATTRIB_STACK_DEPTH]: [16],
+    [GL_MAX_ELEMENTS_VERTICES]: [65536],
+    [GL_MAX_ELEMENTS_INDICES]: [65536],
+};
+
+// combine and dot3 are published in both spellings: the EXT and ARB versions share every token,
+// and Quake 3 engines look for the EXT name only. env_add is spelled both ways as well.
+const LEGACY_EXTENSIONS = [
+    "GL_ARB_multitexture",
+    "GL_EXT_compiled_vertex_array",
+    "GL_EXT_draw_range_elements",
+    "GL_ARB_texture_env_add",
+    "GL_EXT_texture_env_add",
+    "GL_ARB_texture_env_combine",
+    "GL_EXT_texture_env_combine",
+    "GL_ARB_texture_env_dot3",
+    "GL_EXT_texture_env_dot3",
+    "GL_ARB_texture_compression",
+    "GL_EXT_texture_compression_s3tc",
+    "GL_ARB_texture_compression_rgtc",
+    "GL_EXT_texture_compression_latc",
+] as const;
+
+const CAPABILITIES = {
+    "1.3": { version: 13, versionString: "1.3.0", shadingLanguage: null, extensions: LEGACY_EXTENSIONS, limits: LEGACY_LIMITS },
+    "3.2": { version: 32, versionString: "3.2.0", shadingLanguage: "1.50", extensions: LEGACY_EXTENSIONS, limits: LEGACY_LIMITS },
+} as const satisfies Record<string, GLCapabilities>;
+
+export const GL_CONTEXT_CORE_PROFILE_BIT = 1;
+export const GL_CONTEXT_COMPATIBILITY_PROFILE_BIT = 2;
+const GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT = 1;
+const GL_CONTEXT_FLAG_DEBUG_BIT = 2;
+
+/** What one context was created with. */
+export interface GLContextOffer {
+    readonly set: keyof typeof CAPABILITIES;
+    /** GL_CONTEXT_PROFILE_MASK, 0 before profiles existed. */
+    readonly profile: number;
+    /** GL_CONTEXT_FLAGS. */
+    readonly flags: number;
+}
+
+export function capabilitiesOf(offer: GLContextOffer): GLCapabilities {
+    return CAPABILITIES[offer.set];
+}
+
+export function extensionsOf(offer: GLContextOffer): readonly string[] {
+    const { extensions } = capabilitiesOf(offer);
+    return offer.profile === GL_CONTEXT_COMPATIBILITY_PROFILE_BIT ? [...extensions, "GL_ARB_compatibility"] : extensions;
+}
+
+// ---- Policy
+
+const PLAIN_OFFER: GLContextOffer = { set: "1.3", profile: 0, flags: 0 };
+
+/** Development flag `__gl32Contexts`, until the 3.2 set has everything its version promises.
+ *  Without it a program finds no way to ask for a newer context. */
+export function newerContextsEnabled(): boolean {
+    return !!(globalThis as { __gl32Contexts?: boolean }).__gl32Contexts;
+}
+
+/** The context of wglCreateContext. A driver gives its newest compatible version here; titles that
+ *  read GL_VERSION to choose a renderer would change it, so raising this needs a run of the library. */
+export function plainContextOffer(): GLContextOffer {
+    return PLAIN_OFFER;
+}
+
+export interface ContextRequest {
+    major: number;
+    minor: number;
+    /** WGL_CONTEXT_FLAGS_ARB. */
+    flags: number;
+    /** WGL_CONTEXT_PROFILE_MASK_ARB. */
+    profile: number;
+}
+
+export const WGL_CONTEXT_DEBUG_BIT = 1;
+export const WGL_CONTEXT_FORWARD_COMPATIBLE_BIT = 2;
+export const ERROR_INVALID_PARAMETER = 87;
+export const ERROR_INVALID_VERSION_ARB = 0x2095;
+export const ERROR_INVALID_PROFILE_ARB = 0x2096;
+
+/** Last minor version of each major one. */
+const LAST_MINOR = [-1, 5, 1, 3, 6];
+
+/** The context of wglCreateContextAttribsARB, or the error it fails with. */
+export function requestedContextOffer(request: ContextRequest): GLContextOffer | number {
+    const { major, minor, flags, profile } = request;
+    const wanted = major * 10 + minor;
+    const forward = (flags & WGL_CONTEXT_FORWARD_COMPATIBLE_BIT) !== 0;
+    if (flags & ~(WGL_CONTEXT_DEBUG_BIT | WGL_CONTEXT_FORWARD_COMPATIBLE_BIT)) return ERROR_INVALID_PARAMETER;
+    if (minor < 0 || minor > (LAST_MINOR[major] ?? -1) || (forward && wanted < 30)) return ERROR_INVALID_VERSION_ARB;
+    // Before 3.2 there are no profiles and the mask is ignored.
+    if (wanted >= 32 && profile !== GL_CONTEXT_CORE_PROFILE_BIT && profile !== GL_CONTEXT_COMPATIBILITY_PROFILE_BIT) return ERROR_INVALID_PROFILE_ARB;
+    if (wanted <= CAPABILITIES[PLAIN_OFFER.set].version) return PLAIN_OFFER;
+    if (!newerContextsEnabled() || wanted > CAPABILITIES["3.2"].version) return ERROR_INVALID_VERSION_ARB;
+    const core = wanted >= 32 ? profile === GL_CONTEXT_CORE_PROFILE_BIT : forward;
+    return {
+        set: "3.2",
+        profile: core ? GL_CONTEXT_CORE_PROFILE_BIT : GL_CONTEXT_COMPATIBILITY_PROFILE_BIT,
+        flags: (forward ? GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT : 0) | (flags & WGL_CONTEXT_DEBUG_BIT ? GL_CONTEXT_FLAG_DEBUG_BIT : 0),
+    };
+}
+
+// ---- Entry points
+
+/** The pseudo module of the entry points that opengl32.dll does not export: on Windows they live in
+ *  the driver, and only wglGetProcAddress knows them. */
+export const DRIVER_MODULE = "openglicd";
+
+/** Functions newer than OpenGL 1.3, by the version that brought them. */
+const FUNCTIONS_BY_VERSION: readonly (readonly [version: number, names: readonly string[]])[] = [
+    [30, ["glGetStringi"]],
+];
+
+const NEWER_CONTEXT_FUNCTIONS: readonly string[] = [
+    "wglChoosePixelFormatARB", "wglGetPixelFormatAttribivARB", "wglGetPixelFormatAttribfvARB", "wglCreateContextAttribsARB",
+];
+
+/**
+ * Whether a context hands out this function of the driver. Programs that test the pointer and not
+ * the version choose their renderer by it, so a context gives only what its version promises.
+ */
+export function offersEntryPoint(offer: GLContextOffer, name: string): boolean {
+    if (NEWER_CONTEXT_FUNCTIONS.includes(name)) return newerContextsEnabled();
+    const { version } = capabilitiesOf(offer);
+    return FUNCTIONS_BY_VERSION.some(([since, names]) => version >= since && names.includes(name));
+}
+
+export function wglExtensionsString(): string {
+    const names = ["WGL_ARB_extensions_string", "WGL_EXT_extensions_string"];
+    if (newerContextsEnabled()) names.push("WGL_ARB_pixel_format", "WGL_ARB_create_context", "WGL_ARB_create_context_profile");
+    return names.join(" ");
+}
