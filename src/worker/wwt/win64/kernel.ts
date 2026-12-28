@@ -139,10 +139,10 @@ export function installWin64Kernel(machine: Win64Machine, system: System, handle
             if (c.u32(5) & 4 || !system.requestReExec(raw.slice(first?.[0].length ?? 0))) return fail(c, 50);
             const child = { path: file, commandLine: raw };
             const process = handles.create("process", child), thread = handles.create("child-thread", child);
-            memory.set64(out, process);
-            memory.set64(out + 8n, thread);
-            memory.set32(out + 16n, Number(process));
-            memory.set32(out + 20n, Number(thread));
+            memory.set64(out, BigInt(process));
+            memory.set64(out + 8n, BigInt(thread));
+            memory.set32(out + 16n, process);
+            memory.set32(out + 20n, thread);
             return 1;
         });
     }

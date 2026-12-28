@@ -35,24 +35,6 @@ import type { SharedEventChange, SharedEventIdentity } from '../../core/schedule
 import { getVirtualProcessManager } from './process/virtual-process-manager';
 import { Mem } from '../../core/memory/mem-accessor';
 
-/**
- * SECURITY_ATTRIBUTES.bInheritHandle, as the HANDLE_FLAG_INHERIT bit for a new handle.
- * NULL means "not inheritable"; like Wine, a structure whose nLength is smaller than
- * SECURITY_ATTRIBUTES (12 bytes) is not read.
- */
-export function inheritFlagFromSecurityAttributes(lpAttributes: number): number {
-    if (!lpAttributes) return 0;
-    const length = Mem.readUint32(lpAttributes >>> 0);
-    if (length === null || length < 12) return 0;
-    return (Mem.readUint32((lpAttributes + 8) >>> 0) ?? 0) !== 0 ? 1 : 0;
-}
-
-/** Set HANDLE_FLAG_INHERIT on a handle just created from a SECURITY_ATTRIBUTES. */
-export function applyInheritFlag(handle: number, lpAttributes: number): void {
-    if (!handle || !inheritFlagFromSecurityAttributes(lpAttributes)) return;
-    System.getInstance().resourceProvider.setHandleFlags(handle >>> 0, 1, 1);
-}
-
 const TOPIC = 'kernel32.inherited-handles';
 
 type Message =

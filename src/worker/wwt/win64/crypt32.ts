@@ -390,7 +390,7 @@ export function installWin64Crypt32(machine: Win64Machine, system: Pick<System, 
         }
         if (flags & ~0x2001) return error(NOT_SUPPORTED);
         const store: Store = { handle: 0n, certificates: [], contexts: new Set() };
-        store.handle = handles.create("certStore", store, () => { store.certificates.length = 0; });
+        store.handle = BigInt(handles.create("certStore", store, () => { store.certificates.length = 0; }));
         return store.handle;
     });
     api("CertCloseStore", c => {

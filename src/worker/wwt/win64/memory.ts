@@ -1,17 +1,24 @@
+import type { GuestMemory } from "../../winapi/guest";
 import type { MappedPe64 } from "./pe64";
 
 export const PAGE = 4096;
 export const READ = 1, WRITE = 2, EXECUTE = 4;
 const GRANULARITY = 0x10000;
 
+/** Code that came with the first Win64 version still passes 64-bit registers on. New code uses numbers. */
+type Address = number | bigint;
+
 export class Win64AccessViolation extends Error {
-    constructor(readonly address: bigint, readonly length: number, readonly access: number) {
+    readonly address: bigint;
+    constructor(address: Address, readonly length: number, readonly access: number) {
         super(`Win64 access violation at 0x${address.toString(16)} (${length} bytes, permissions ${access})`);
+        this.address = BigInt(address);
     }
 }
 
 /** A private, fixed-size WWT address space. Native tables and CPU state above limit are never guest buffers. */
-export class Win64Memory {
+export class Win64Memory implements GuestMemory {
+    readonly pointerSize = 8;
     private readonly permissions: Uint8Array;
     private readonly ranges: { start: number; end: number }[] = [];
     private readonly allocations = new Set<number>();
@@ -94,28 +101,48 @@ export class Win64Memory {
         new Uint8Array(this.wasm.buffer, base, image.image.length).set(image.image);
     }
 
-    valid(ptr: bigint, length: number, access = READ): boolean {
-        if (ptr < BigInt(GRANULARITY) || !Number.isSafeInteger(length) || length < 0 || ptr >= BigInt(this.limit) ||
-            length > this.limit - Number(ptr)) return false;
-        const end = Math.ceil((Number(ptr) + length) / PAGE);
-        for (let i = Math.floor(Number(ptr) / PAGE); i < end; ++i) {
+    valid(address: Address, length: number, access = READ): boolean {
+        const ptr = Number(address);
+        if (ptr < GRANULARITY || !Number.isSafeInteger(length) || length < 0 || ptr >= this.limit || length > this.limit - ptr) return false;
+        const end = Math.ceil((ptr + length) / PAGE);
+        for (let i = Math.floor(ptr / PAGE); i < end; ++i) {
             if ((this.permissions[i] & access) !== access) return false;
         }
         return true;
     }
 
-    view(ptr: bigint, length: number, access = READ): DataView {
+    view(ptr: Address, length: number, access = READ): DataView {
         if (!this.valid(ptr, length, access)) throw new Win64AccessViolation(ptr, length, access);
         return new DataView(this.wasm.buffer, Number(ptr), length);
     }
 
-    bytes(ptr: bigint, length: number, access = READ): Uint8Array {
+    bytes(ptr: Address, length: number, access = READ): Uint8Array {
         if (!this.valid(ptr, length, access)) throw new Win64AccessViolation(ptr, length, access);
         return new Uint8Array(this.wasm.buffer, Number(ptr), length);
     }
 
-    u64(at: bigint): bigint { return this.view(at, 8).getBigUint64(0, true); }
-    u32(at: bigint): number { return this.view(at, 4).getUint32(0, true); }
-    set64(at: bigint, value: bigint): void { this.view(at, 8, WRITE).setBigUint64(0, value, true); }
-    set32(at: bigint, value: number): void { this.view(at, 4, WRITE).setUint32(0, value, true); }
+    u64(at: Address): bigint { return this.view(at, 8).getBigUint64(0, true); }
+    u32(at: Address): number { return this.view(at, 4).getUint32(0, true); }
+    set64(at: Address, value: bigint): void { this.view(at, 8, WRITE).setBigUint64(0, value, true); }
+    set32(at: Address, value: number): void { this.view(at, 4, WRITE).setUint32(0, value, true); }
+
+    readable(address: number, size: number): boolean { return this.valid(address, size); }
+    writable(address: number, size: number): boolean { return this.valid(address, size, READ | WRITE); }
+    usable(address: number, size: number): boolean {
+        this.view(address, size, READ | WRITE);
+        return true;
+    }
+    u8(address: number): number { return this.view(address, 1).getUint8(0); }
+    u16(address: number): number { return this.view(address, 2).getUint16(0, true); }
+    i32(address: number): number { return this.view(address, 4).getInt32(0, true); }
+    pointer(address: number): number {
+        const view = this.view(address, 8);
+        return view.getUint32(0, true) + view.getUint32(4, true) * 2 ** 32;
+    }
+    setU32(address: number, value: number): void { this.set32(address, value); }
+    setPointer(address: number, value: number): void {
+        const view = this.view(address, 8, WRITE);
+        view.setUint32(0, value, true);
+        view.setUint32(4, Math.floor(value / 2 ** 32), true);
+    }
 }

@@ -31,7 +31,9 @@ import { getVirtualProcessManager, VIRTUAL_CURRENT_PROCESS_ID } from './virtual-
 import { listProcesses, listThreads, type ProcessEntry, type ThreadEntry } from './process-list';
 import { hostToolsEnabled } from '../../../core/host-tool-bridge';
 import { startProcessRuntime } from './runtime-child';
-import { applyInheritFlag, collectInheritedHandles, terminateForeignProcess } from '../inherited-handles';
+import { memory32 } from '../../../winapi/guest32';
+import { applyInheritance } from '../../../winapi/kernel32/security-attributes';
+import { collectInheritedHandles, terminateForeignProcess } from '../inherited-handles';
 import { createActCtxExports } from './actctx';
 import { versionVerifyExports } from './version-verify';
 import { processorRelations, writeCacheDescriptor } from './processor-topology';
@@ -964,8 +966,8 @@ const finishVirtualProcess = (
         }
         // lpProcessAttributes/lpThreadAttributes decide whether THESE handles can be
         // inherited by the next child the caller starts.
-        applyInheritFlag(proc.processHandle, inheritance.lpProcessAttributes);
-        applyInheritFlag(proc.threadHandle, inheritance.lpThreadAttributes);
+        applyInheritance(memory32, proc.processHandle, inheritance.lpProcessAttributes);
+        applyInheritance(memory32, proc.threadHandle, inheritance.lpThreadAttributes);
     }
     const setError = (code: number): void => {
         if (system.scheduler.getCurrentThreadId() === ownerThread) system.scheduler.setLastError(code);

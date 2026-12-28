@@ -87,7 +87,7 @@ export class Win64Process {
             paused: this.paused, ended: this.ended, exitCode: this.exitCode, fault: this.fault,
             cpu: { ...this.machine.stats }, desktop: { ...this.runtime.desktop.stats },
             heap: this.runtime.heap.snapshot(), threads: this.faultResources?.threads ?? this.runtime.threads.snapshot(),
-            handles: this.faultResources?.handles ?? this.runtime.handles.count, audio: { ...this.runtime.audio.stats },
+            handles: this.faultResources?.handles ?? this.handleCount(), audio: { ...this.runtime.audio.stats },
             resolved: this.runtime.modules.resolved(), unresolved: this.runtime.modules.unresolved(),
             debug: debugOutputRing.recent(12),
             regs: Object.fromEntries(registers.map((name, i) => [name, hex(this.machine.call.reg(i))])),
@@ -101,6 +101,8 @@ export class Win64Process {
         this.tick.cancel();
         this.machine.wallClock?.setRunning(false);
     }
+
+    private handleCount(): number { return this.runtime.handles.count + this.runtime.threads.syncObjects.describeAll().length; }
 
     private stop() {
         this.pause();
@@ -167,7 +169,7 @@ export class Win64Process {
             this.trace = { frames: [], reason: String(e) };
         }
         const trace = this.trace?.frames.map(f => f.rip).join(" ← ");
-        this.faultResources = { threads: this.runtime.threads.snapshot(), handles: this.runtime.handles.count };
+        this.faultResources = { threads: this.runtime.threads.snapshot(), handles: this.handleCount() };
         this.system.reportGuestCrash({ reason: `Win64: ${this.fault}${trace ? " at " + trace : ""}`, eip: 0, threadId: this.machine.activeContext.tid });
     }
 
