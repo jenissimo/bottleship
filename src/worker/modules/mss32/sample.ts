@@ -14,7 +14,7 @@ import {
     AILSOUNDINFO_SIZE, DIG_F_16BITS_MASK, DIG_F_ADPCM_MASK, DIG_F_STEREO_MASK,
     convertToFloat, decodeAudioFile, readAilSoundInfo, syncSampleRate,
 } from "./audio-decode";
-import { playSample, updateSamplePlayback, stopRingBuffer, resumeRingBuffer, seekRingBuffer, applySample3D, setSampleFile } from "./playback-engine";
+import { playSample, updateSamplePlayback, stopRingBuffer, pauseRingBuffer, pcmRingPlayFrame, resumeRingBuffer, seekRingBuffer, applySample3D, setSampleFile } from "./playback-engine";
 import { System } from "../../core/system";
 import { armStreamingRing, releaseRingBuffer } from "./playback-engine";
 import { restartSampleBufferPlayback, updateSampleBufferPlayback } from "./sample-buffer-playback";
@@ -249,6 +249,8 @@ export function createSampleExports(ctx: MSSContext): Record<string, ThunkImplem
         if (sampleObj.bufferPlayback) return restartSampleBufferPlayback(ctx, sampleObj);
 
         if (sampleObj.isStopped) {
+            // Start plays from the beginning; only resume goes on where stop left off.
+            if (seekRingBuffer(sampleObj, 0)) sampleObj.position = 0;
             if (!resumeRingBuffer(sampleObj.id)) {
                 self.postMessage({ type: "audio_resume", payload: { id: sampleObj.id } });
             }
@@ -316,7 +318,13 @@ export function createSampleExports(ctx: MSSContext): Record<string, ThunkImplem
             if (sampleObj.bufferPlayback) {
                 updateSampleBufferPlayback(ctx, sampleObj);
                 armStreamingRing(ctx, sampleObj, false);
-            } else if (!stopRingBuffer(sampleObj.id)) {
+            } else if (pauseRingBuffer(sampleObj.id)) {
+                const frame = pcmRingPlayFrame(sampleObj.id);
+                if (frame !== null) {
+                    sampleObj.position = frame * (sampleObj.bitsPerSample >> 3 || 2) * sampleObj.channels;
+                    writeSamplePosition(ctx, sampleObj, sampleObj.position);
+                }
+            } else {
                 self.postMessage({ type: "audio_pause", payload: { id: sampleObj.id } });
             }
             sampleObj.isPlaying = false;
