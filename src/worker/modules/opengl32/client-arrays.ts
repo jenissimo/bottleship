@@ -291,6 +291,13 @@ export function decodeIndices(v: GuestViews, ptr: number, type: number, count: n
     return out;
 }
 
+/** Moves the indices of the last decode by `base`, and their range with them. */
+export function moveIndices(count: number, base: number): void {
+    for (let i = 0; i < count; i++) _indexScratch[i] += base;
+    _idxMin += base;
+    _idxMax += base;
+}
+
 /** Indices `first .. first+count-1`, for glDrawArrays / glArrayElement. */
 export function sequentialIndices(first: number, count: number): Uint32Array {
     const out = ensureIndexScratch(count);

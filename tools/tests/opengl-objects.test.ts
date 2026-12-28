@@ -607,7 +607,7 @@ describe("a saved state", () => {
         const [vertex, fragment] = r.readInts(OUT, 2);
         r.call("glShaderSource", fragment, 1, r.ints([r.writeText("later")], NAMES), 0);
         r.call("glDeleteShader", vertex);
-        const array = r.generate("VertexArrays"), reserved = r.generate("Buffers");
+        const array = r.generate("VertexArrays"), reserved = r.generate("Buffers"), fence = r.call("glFenceSync", 0x9117, 0);
         r.call("glBindVertexArray", array);
         const buffer = r.buffer(ARRAY, [1, 2, 3, 4]);
         r.call("glVertexAttribPointer", 2, 0x80E1, UBYTE, 1, 32, 20);
@@ -636,6 +636,8 @@ describe("a saved state", () => {
 
         expect(now.call("glIsBuffer", buffer)).toBe(0);
         expect(now.generate("Buffers")).not.toBe(reserved);
+        expect(now.call("glIsSync", fence)).toBe(1);
+        expect(now.call("glFenceSync", 0x9117, 0)).not.toBe(fence);
         now.call("glBindVertexArray", array);
         const held = objects.vertexArray.buffers[2]!;
         expect(now.readFloats(held.address, 4)).toEqual([1, 2, 3, 4]);

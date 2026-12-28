@@ -40,6 +40,7 @@ import {
 } from "./constants";
 import { GL_CONTEXT_CORE_PROFILE_BIT, capabilitiesOf, extensionsOf } from "./capabilities";
 import { blendStencilState } from "./blend-stencil";
+import { GL_MAX_TEXTURE_MAX_ANISOTROPY, GL_TEXTURE_MAX_ANISOTROPY } from "./extensions";
 import { boundObject } from "./objects";
 import { Logger, LogCategory } from "../../core/logger";
 import { GL_PACK_ROW_LENGTH, GL_PACK_SKIP_PIXELS, GL_PACK_SKIP_ROWS } from "./constants";
@@ -139,147 +140,123 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
         return 0;
     };
 
-    exports['glGetIntegerv'] = (_ctx, _mem, args): number => {
-        const pname = args[0] >>> 0;
-        const ptr = args[1] >>> 0;
-        if (!ptr) return 0;
-
-        const writeInt = (v: number) => Mem.writeUint32(ptr, v);
-        const writeInts = (vals: readonly number[]) => { for (let i = 0; i < vals.length; i++) Mem.writeUint32(ptr + i * 4, vals[i]); };
-
+    /** State that GL keeps as integers; null for a name that this context does not know. */
+    function integerState(pname: number): number | readonly number[] | null {
         const { version, limits } = capabilitiesOf(ctx.offer);
-        const limit = limits[pname];
-        if (limit) {
-            writeInts(limit);
-            return 0;
-        }
+        if (limits[pname]) return limits[pname];
         const known = boundObject(ctx, pname) ?? blendStencilState(ctx, pname);
-        if (known !== null) {
-            writeInt(known);
-            return 0;
-        }
+        if (known !== null) return known;
         if (version >= 30) switch (pname) {
-            case GL_MAJOR_VERSION: writeInt(Math.floor(version / 10)); return 0;
-            case GL_MINOR_VERSION: writeInt(version % 10); return 0;
-            case GL_NUM_EXTENSIONS: writeInt(extensionsOf(ctx.offer).length); return 0;
-            case GL_CONTEXT_FLAGS: writeInt(ctx.offer.flags); return 0;
-            case GL_CONTEXT_PROFILE_MASK: writeInt(ctx.offer.profile); return 0;
+            case GL_MAJOR_VERSION: return Math.floor(version / 10);
+            case GL_MINOR_VERSION: return version % 10;
+            case GL_NUM_EXTENSIONS: return extensionsOf(ctx.offer).length;
+            case GL_CONTEXT_FLAGS: return ctx.offer.flags;
+            case GL_CONTEXT_PROFILE_MASK: return ctx.offer.profile;
         }
 
         switch (pname) {
             // 0 is not a legal answer: an engine derives a rasteriser tolerance from it.
-            case GL_SUBPIXEL_BITS: writeInt(4); break;
+            case GL_SUBPIXEL_BITS: return 4;
             // Genuinely absent, and 0 is the correct way to say so.
-            case GL_AUX_BUFFERS: writeInt(0); break;
-            case GL_INDEX_BITS: writeInt(0); break;
-            case GL_STEREO: writeInt(0); break;
+            case GL_AUX_BUFFERS: return 0;
+            case GL_INDEX_BITS: return 0;
+            case GL_STEREO: return 0;
             case GL_ACCUM_RED_BITS: case GL_ACCUM_GREEN_BITS:
-            case GL_ACCUM_BLUE_BITS: case GL_ACCUM_ALPHA_BITS: writeInt(0); break;
-            case GL_RENDER_MODE: writeInt(ctx.renderMode); break;
-            case GL_VIEWPORT: writeInts([ctx.viewportX, ctx.viewportY, ctx.viewportW, ctx.viewportH]); break;
-            case GL_SCISSOR_BOX: writeInts([ctx.scissorX, ctx.scissorY, ctx.scissorW, ctx.scissorH]); break;
-            case GL_DEPTH_BITS: writeInt(24); break;
-            case GL_STENCIL_BITS: writeInt(8); break;
-            case GL_RED_BITS: writeInt(8); break;
-            case GL_GREEN_BITS: writeInt(8); break;
-            case GL_BLUE_BITS: writeInt(8); break;
-            case GL_ALPHA_BITS: writeInt(8); break;
-            case GL_DEPTH_FUNC: writeInt(ctx.depthFunc); break;
-            case GL_DEPTH_WRITEMASK: writeInt(ctx.depthMask ? 1 : 0); break;
-            case GL_ALPHA_TEST_FUNC: writeInt(ctx.alphaFunc); break;
-            case GL_CULL_FACE_MODE: writeInt(ctx.cullFace); break;
-            case GL_FRONT_FACE: writeInt(ctx.frontFace); break;
-            case GL_SHADE_MODEL: writeInt(ctx.shadeModel); break;
-            case GL_MATRIX_MODE: writeInt(ctx.matrixMode); break;
-            case GL_ACTIVE_TEXTURE: writeInt(GL_TEXTURE0 + ctx.activeTextureUnit); break;
-            case GL_CLIENT_ACTIVE_TEXTURE: writeInt(GL_TEXTURE0 + ctx.clientActiveTextureUnit); break;
-            case GL_TEXTURE_BINDING_2D: writeInt(ctx.textureUnits[ctx.activeTextureUnit].boundTexture); break;
-            case GL_MODELVIEW_STACK_DEPTH: writeInt(ctx.modelviewStack.top + 1); break;
-            case GL_PROJECTION_STACK_DEPTH: writeInt(ctx.projectionStack.top + 1); break;
-            case GL_TEXTURE_STACK_DEPTH: writeInt(ctx.textureStack.top + 1); break;
-            case GL_COLOR_WRITEMASK: writeInts([ctx.colorMaskR ? 1 : 0, ctx.colorMaskG ? 1 : 0, ctx.colorMaskB ? 1 : 0, ctx.colorMaskA ? 1 : 0]); break;
-            case GL_UNPACK_ALIGNMENT: writeInt(ctx.unpackAlignment); break;
-            case GL_PACK_ALIGNMENT: writeInt(ctx.packAlignment); break;
-            case GL_PACK_ROW_LENGTH: writeInt(ctx.packRowLength); break;
-            case GL_PACK_SKIP_PIXELS: writeInt(ctx.packSkipPixels); break;
-            case GL_PACK_SKIP_ROWS: writeInt(ctx.packSkipRows); break;
-            case GL_FOG_MODE: writeInt(ctx.fogMode); break;
-            case GL_POLYGON_MODE: writeInts([ctx.polygonModeFront, ctx.polygonModeBack]); break;
-            case GL_RGBA_MODE: writeInt(1); break;
-            case GL_DOUBLEBUFFER: writeInt(1); break;
-            case GL_NUM_COMPRESSED_TEXTURE_FORMATS: writeInt(COMPRESSED_TEXTURE_FORMATS.length); break;
-            case GL_COMPRESSED_TEXTURE_FORMATS: writeInts(COMPRESSED_TEXTURE_FORMATS); break;
-            case GL_SAMPLE_BUFFERS: writeInt(0); break;
-            case GL_SAMPLES: writeInt(0); break;
-            default:
-                // 0 is a real answer for some pnames and a wrong one for others, and the
-                // caller cannot tell which it got. Name the pname so the next one that
-                // matters gets a real entry above instead of a silent zero.
-                warnOnceQuery(`glGetIntegerv(0x${pname.toString(16)}) unhandled -> 0`);
-                writeInt(0);
-                break;
+            case GL_ACCUM_BLUE_BITS: case GL_ACCUM_ALPHA_BITS: return 0;
+            case GL_RENDER_MODE: return ctx.renderMode;
+            case GL_VIEWPORT: return [ctx.viewportX, ctx.viewportY, ctx.viewportW, ctx.viewportH];
+            case GL_SCISSOR_BOX: return [ctx.scissorX, ctx.scissorY, ctx.scissorW, ctx.scissorH];
+            case GL_DEPTH_BITS: return 24;
+            case GL_STENCIL_BITS: return 8;
+            case GL_RED_BITS: return 8;
+            case GL_GREEN_BITS: return 8;
+            case GL_BLUE_BITS: return 8;
+            case GL_ALPHA_BITS: return 8;
+            case GL_DEPTH_FUNC: return ctx.depthFunc;
+            case GL_DEPTH_WRITEMASK: return ctx.depthMask ? 1 : 0;
+            case GL_ALPHA_TEST_FUNC: return ctx.alphaFunc;
+            case GL_CULL_FACE_MODE: return ctx.cullFace;
+            case GL_FRONT_FACE: return ctx.frontFace;
+            case GL_SHADE_MODEL: return ctx.shadeModel;
+            case GL_MATRIX_MODE: return ctx.matrixMode;
+            case GL_ACTIVE_TEXTURE: return GL_TEXTURE0 + ctx.activeTextureUnit;
+            case GL_CLIENT_ACTIVE_TEXTURE: return GL_TEXTURE0 + ctx.clientActiveTextureUnit;
+            case GL_TEXTURE_BINDING_2D: return ctx.textureUnits[ctx.activeTextureUnit].boundTexture;
+            case GL_MODELVIEW_STACK_DEPTH: return ctx.modelviewStack.top + 1;
+            case GL_PROJECTION_STACK_DEPTH: return ctx.projectionStack.top + 1;
+            case GL_TEXTURE_STACK_DEPTH: return ctx.textureStack.top + 1;
+            case GL_COLOR_WRITEMASK: return [ctx.colorMaskR ? 1 : 0, ctx.colorMaskG ? 1 : 0, ctx.colorMaskB ? 1 : 0, ctx.colorMaskA ? 1 : 0];
+            case GL_UNPACK_ALIGNMENT: return ctx.unpackAlignment;
+            case GL_PACK_ALIGNMENT: return ctx.packAlignment;
+            case GL_PACK_ROW_LENGTH: return ctx.packRowLength;
+            case GL_PACK_SKIP_PIXELS: return ctx.packSkipPixels;
+            case GL_PACK_SKIP_ROWS: return ctx.packSkipRows;
+            case GL_FOG_MODE: return ctx.fogMode;
+            case GL_POLYGON_MODE: return [ctx.polygonModeFront, ctx.polygonModeBack];
+            case GL_RGBA_MODE: return 1;
+            case GL_DOUBLEBUFFER: return 1;
+            case GL_NUM_COMPRESSED_TEXTURE_FORMATS: return COMPRESSED_TEXTURE_FORMATS.length;
+            case GL_COMPRESSED_TEXTURE_FORMATS: return COMPRESSED_TEXTURE_FORMATS;
+            case GL_SAMPLE_BUFFERS: return 0;
+            case GL_SAMPLES: return 0;
+            default: return null;
         }
+    }
+
+    /** State that GL keeps as floats; null for any other name. */
+    function floatState(pname: number): number | ArrayLike<number> | null {
+        switch (pname) {
+            case GL_MODELVIEW_MATRIX: return ctx.modelviewStack.stack[ctx.modelviewStack.top];
+            case GL_PROJECTION_MATRIX: return ctx.projectionStack.stack[ctx.projectionStack.top];
+            case GL_TEXTURE_MATRIX: return ctx.textureStack.stack[ctx.textureStack.top];
+            case GL_DEPTH_RANGE: return [ctx.depthRangeNear, ctx.depthRangeFar];
+            case GL_COLOR_CLEAR_VALUE: return [ctx.clearR, ctx.clearG, ctx.clearB, ctx.clearA];
+            case GL_ALPHA_TEST_REF: return ctx.alphaRef;
+            case GL_FOG_DENSITY: return ctx.fogDensity;
+            case GL_FOG_START: return ctx.fogStart;
+            case GL_FOG_END: return ctx.fogEnd;
+            case GL_FOG_COLOR: return ctx.fogColor;
+            case GL_LINE_WIDTH: return ctx.lineWidth;
+            case GL_POINT_SIZE: return ctx.pointSize;
+            case GL_BLEND_COLOR: return ctx.blendColor;
+            default: return null;
+        }
+    }
+
+    /** Hands every value to `write`; the caller of a glGet* cannot tell a wrong 0 from a real one, so an unknown name is logged. */
+    function answer(state: number | ArrayLike<number> | null, name: string, pname: number, write: (index: number, value: number) => void): 0 {
+        if (state === null) warnOnceQuery(`${name}(0x${pname.toString(16)}) unhandled -> 0`);
+        if (state === null || typeof state === "number") write(0, state ?? 0);
+        else for (let i = 0; i < state.length; i++) write(i, state[i]);
         return 0;
+    }
+
+    exports['glGetIntegerv'] = (_ctx, _mem, args): number => {
+        const pname = args[0] >>> 0, address = args[1] >>> 0;
+        if (!address) return 0;
+        return answer(integerState(pname), "glGetIntegerv", pname, (i, value) => { Mem.writeUint32(address + i * 4, value); });
+    };
+
+    exports['glGetInteger64v'] = (_ctx, _mem, args): number => {
+        const pname = args[0] >>> 0, address = args[1] >>> 0;
+        if (!address) return 0;
+        return answer(integerState(pname), "glGetInteger64v", pname, (i, value) => {
+            Mem.writeUint32(address + i * 8, value);
+            Mem.writeUint32(address + i * 8 + 4, Math.floor(value / 2 ** 32));
+        });
     };
 
     exports['glGetFloatv'] = (_ctx, _mem, args): number => {
-        const pname = args[0] >>> 0;
-        const ptr = args[1] >>> 0;
-        if (!ptr) return 0;
-
-        const mem = ctx.process.getCurrentMemory();
-        const view = new DataView(mem.buffer, mem.byteOffset);
-        const writeF32 = (v: number) => view.setFloat32(ptr, v, true);
-        const writeF32s = (vals: ArrayLike<number>) => { for (let i = 0; i < vals.length; i++) view.setFloat32(ptr + i * 4, vals[i], true); };
-
-        switch (pname) {
-            case GL_MODELVIEW_MATRIX: writeF32s(ctx.modelviewStack.stack[ctx.modelviewStack.top]); break;
-            case GL_PROJECTION_MATRIX: writeF32s(ctx.projectionStack.stack[ctx.projectionStack.top]); break;
-            case GL_TEXTURE_MATRIX: writeF32s(ctx.textureStack.stack[ctx.textureStack.top]); break;
-            case GL_DEPTH_RANGE: writeF32s([ctx.depthRangeNear, ctx.depthRangeFar]); break;
-            case GL_COLOR_CLEAR_VALUE: writeF32s([ctx.clearR, ctx.clearG, ctx.clearB, ctx.clearA]); break;
-            case GL_ALPHA_TEST_REF: writeF32(ctx.alphaRef); break;
-            case GL_FOG_DENSITY: writeF32(ctx.fogDensity); break;
-            case GL_FOG_START: writeF32(ctx.fogStart); break;
-            case GL_FOG_END: writeF32(ctx.fogEnd); break;
-            case GL_FOG_COLOR: writeF32s(ctx.fogColor); break;
-            case GL_LINE_WIDTH: writeF32(ctx.lineWidth); break;
-            case GL_POINT_SIZE: writeF32(ctx.pointSize); break;
-            case GL_BLEND_COLOR: writeF32s(ctx.blendColor); break;
-            default: writeF32(0); break;
-        }
-        return 0;
+        const pname = args[0] >>> 0, address = args[1] >>> 0;
+        if (!address) return 0;
+        return answer(floatState(pname) ?? integerState(pname), "glGetFloatv", pname, (i, value) => { Mem.writeFloat32(address + i * 4, value); });
     };
 
     exports['glGetDoublev'] = (_ctx, _mem, args): number => {
-        const pname = args[0] >>> 0;
-        const ptr = args[1] >>> 0;
-        if (!ptr) return 0;
-
-        const mem = ctx.process.getCurrentMemory();
-        const view = new DataView(mem.buffer, mem.byteOffset);
-        const writeF64 = (v: number) => view.setFloat64(ptr, v, true);
-
-        switch (pname) {
-            case GL_MODELVIEW_MATRIX: {
-                const m = ctx.modelviewStack.stack[ctx.modelviewStack.top];
-                for (let j = 0; j < 16; j++) view.setFloat64(ptr + j * 8, m[j], true);
-                break;
-            }
-            case GL_PROJECTION_MATRIX: {
-                const m = ctx.projectionStack.stack[ctx.projectionStack.top];
-                for (let j = 0; j < 16; j++) view.setFloat64(ptr + j * 8, m[j], true);
-                break;
-            }
-            case GL_DEPTH_RANGE:
-                view.setFloat64(ptr, ctx.depthRangeNear, true);
-                view.setFloat64(ptr + 8, ctx.depthRangeFar, true);
-                break;
-            default: writeF64(0); break;
-        }
-        return 0;
+        const pname = args[0] >>> 0, address = args[1] >>> 0;
+        if (!address) return 0;
+        return answer(floatState(pname) ?? integerState(pname), "glGetDoublev", pname, (i, value) => { Mem.writeFloat64(address + i * 8, value); });
     };
-
     exports['glGetBooleanv'] = (_ctx, _mem, args): number => {
         const pname = args[0] >>> 0;
         const ptr = args[1] >>> 0;
@@ -384,6 +361,7 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
             case GL_TEXTURE_WRAP_T: return tex.wrapT;
             case GL_TEXTURE_MIN_FILTER: return tex.minFilter;
             case GL_TEXTURE_MAG_FILTER: return tex.magFilter;
+            case GL_TEXTURE_MAX_ANISOTROPY: return GL_MAX_TEXTURE_MAX_ANISOTROPY in capabilitiesOf(ctx.offer).limits ? tex.maxAnisotropy : null;
             default: return null;
         }
     }

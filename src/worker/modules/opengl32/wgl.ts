@@ -7,7 +7,7 @@ import { gammaService } from "../../core/gamma-service";
 import { resolveHleExportAddress } from "../../core/thunking/export-resolver";
 import { guestDrawableSize } from "./drawable";
 import { adoptDrawableExtent } from "./state";
-import { DRIVER_MODULE, offersEntryPoint, plainContextOffer, wglExtensionsString, type GLContextOffer } from "./capabilities";
+import { DRIVER_MODULE, driverFunction, plainContextOffer, wglExtensionsString, type GLContextOffer } from "./capabilities";
 import { createWglArbExports } from "./wgl-arb";
 import { releaseObjects } from "./buffers";
 import {
@@ -209,7 +209,8 @@ export function createWglExports(
         // entry points are absent from the boot-time stub set, so this is also what
         // creates them on demand.
         const dispatcher = (ctx.process as any)?.dispatcher;
-        const addr = resolveImplementedEntryPoint(dispatcher, name, offersEntryPoint(ctx.offer, name) ? DRIVER_MODULE : "opengl32");
+        const driver = driverFunction(ctx.offer, name);
+        const addr = resolveImplementedEntryPoint(dispatcher, driver ?? name, driver ? DRIVER_MODULE : "opengl32");
         if (addr) {
             Logger.verbose(LogCategory.GDI32, `wglGetProcAddress("${name}") -> 0x${addr.toString(16)}`);
             return addr;

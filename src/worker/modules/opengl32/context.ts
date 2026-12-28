@@ -264,6 +264,7 @@ export interface GLTextureObject {
     wrapT: number;
     minFilter: number;
     magFilter: number;
+    maxAnisotropy: number;
     dirty: boolean;
     gpuVersion: number;
 }

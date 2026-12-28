@@ -615,6 +615,8 @@ describe("opengl32 savestate participant", () => {
         const old = structuredClone(saved) as unknown as { context: Record<string, SaveValue> & { textureUnits: SaveValue[] } };
         for (const name of ["blendSrcAlpha", "blendDstAlpha", "blendEquationRgb", "blendEquationAlpha", "blendColor", "stencilBack"]) delete old.context[name];
         old.context.textureUnits.length = 2;
+        (old.context.objects as unknown as { reserved: number[][] }).reserved.length = 3;
+        for (const [, texture] of old.context.textures as unknown as [number, Record<string, SaveValue>][]) delete texture.maxAnisotropy;
         const migration = savestateParticipants.migrationFor("opengl32", { version: 8, schemaHash: "db466857e009e4d3" })!;
         const restored = makeRig();
         restoreInto(restored, migration.migrate(old as unknown as SaveValue), graph);
@@ -625,7 +627,7 @@ describe("opengl32 savestate participant", () => {
     test("the schema is version 9 with a pinned hash", () => {
         const r = makeRig();
         expect(r.participant.version).toBe(9);
-        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 9, schemaHash: "e420cfaa3f5e66a0" });
+        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 9, schemaHash: "e1272934aea649c6" });
     });
 });
 

@@ -20,6 +20,7 @@ import { createMultitextureExports } from "./multitexture";
 import { createBufferExports } from "./buffers";
 import { createVertexArrayExports } from "./vertex-arrays";
 import { createProgramExports } from "./programs";
+import { createSyncExports } from "./sync";
 import { registerWriteBufferGLStateFunctions } from "./wbuf-state";
 import { GL_COMPILE } from "./constants";
 import { resetImmediateMaterials } from "./lighting";
@@ -82,6 +83,7 @@ export class OpenGL32 implements IModule {
         Object.assign(this.exports, createMultitextureExports(this.context));
         const objectExports = {
             ...createBufferExports(this.context), ...createVertexArrayExports(this.context), ...createProgramExports(this.context),
+            ...createSyncExports(this.context),
         };
         Object.assign(this.exports, objectExports);
 

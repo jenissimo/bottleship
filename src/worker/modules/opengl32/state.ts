@@ -855,7 +855,7 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
                 tex = {
                     id: DRAWPIXELS_TEX_ID, width: 0, height: 0, internalFormat: GL_RGBA,
                     data: null, wrapS: 0x812F, wrapT: 0x812F, // GL_CLAMP_TO_EDGE
-                    minFilter: 0x2601, magFilter: 0x2601, // GL_LINEAR
+                    minFilter: 0x2601, magFilter: 0x2601, maxAnisotropy: 1, // GL_LINEAR
                     dirty: false, gpuVersion: 0,
                 };
                 ctx.textures.set(DRAWPIXELS_TEX_ID, tex);

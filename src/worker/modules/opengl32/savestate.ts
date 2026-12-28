@@ -193,6 +193,7 @@ export const GL_TEXTURE_FIELDS = {
     wrapT: "save",
     minFilter: "save",
     magFilter: "save",
+    maxAnisotropy: "save",
     dirty: "derive",
     gpuVersion: "save",
 } as const satisfies Record<keyof GLTextureObject, FieldPolicy>;
@@ -353,15 +354,19 @@ export function migrateBakedLists(state: SaveValue): SaveValue {
     return migrateSharedSides({ ...saved, context: { ...saved.context, listScratch: { address: 0, size: 0 } } } as unknown as SaveValue);
 }
 
-/** Version 8 had one blending for colour and alpha, one stencil for both faces, and two texture units. */
+/** Version 8 had one blending for colour and alpha, one stencil for both faces, two texture units, and
+ *  neither fences nor anisotropic textures. */
 export function migrateSharedSides(state: SaveValue): SaveValue {
     const saved = state as unknown as OpenGLSavedState;
     const { context } = saved;
     const units = context.textureUnits as SaveValue[];
+    const objects = context.objects as Record<string, SaveValue>;
     return {
         ...saved,
         context: {
             ...context,
+            objects: { ...objects, reserved: [...objects.reserved as SaveValue[], []] },
+            textures: (context.textures as [number, Record<string, SaveValue>][]).map(([id, texture]) => [id, { ...texture, maxAnisotropy: 1 }]),
             textureUnits: [...units, ...Array.from({ length: TEXTURE_UNITS - units.length }, createTextureUnit)],
             blendSrcAlpha: context.blendSrc, blendDstAlpha: context.blendDst,
             blendEquationRgb: GL_FUNC_ADD, blendEquationAlpha: GL_FUNC_ADD, blendColor: new Float32Array(4),
@@ -616,6 +621,7 @@ function restoreTexture(saved: SaveValue, blob: RestoreContext["blob"]): GLTextu
         wrapT: s.wrapT as number,
         minFilter: s.minFilter as number,
         magFilter: s.magFilter as number,
+        maxAnisotropy: s.maxAnisotropy as number,
         dirty: true,
         gpuVersion: s.gpuVersion as number,
     };

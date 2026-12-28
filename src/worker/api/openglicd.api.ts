@@ -8,13 +8,15 @@ import type { FunctionDescriptor, ModuleDescriptor, ParameterDescriptor } from "
 
 /**
  * OpenGL functions by the version that brought them, then by their parameters: u and i are 32-bit
- * integers, f a float, d a double, p a pointer; "=" stands for a result.
+ * integers, w a 64-bit one, f a float, d a double, p a pointer; "=" stands for a result.
  */
 export const OPENGL_FUNCTIONS: Readonly<Record<number, Readonly<Record<string, string>>>> = {
     14: {
         "u": "glBlendEquation",
         "uuuu": "glBlendFuncSeparate",
         "ffff": "glBlendColor",
+        "uppi": "glMultiDrawArrays",
+        "upupi": "glMultiDrawElements",
     },
     15: {
         "uu": "glBindBuffer",
@@ -80,6 +82,21 @@ export const OPENGL_FUNCTIONS: Readonly<Record<number, Readonly<Record<string, s
         "uipp": "glGetUniformIndices",
         "uipup": "glGetActiveUniformsiv",
         "uuiii": "glCopyBufferSubData",
+        "uiii": "glDrawArraysInstanced",
+        "uiupi": "glDrawElementsInstanced",
+    },
+    32: {
+        "uiupi": "glDrawElementsBaseVertex",
+        "uuuiupi": "glDrawRangeElementsBaseVertex",
+        "uiupii": "glDrawElementsInstancedBaseVertex",
+        "upupip": "glMultiDrawElementsBaseVertex",
+        "uu=": "glFenceSync",
+        "u=": "glIsSync",
+        "u": "glDeleteSync",
+        "uuw=": "glClientWaitSync",
+        "uuw": "glWaitSync",
+        "uuipp": "glGetSynciv",
+        "up": "glGetInteger64v",
     },
 };
 
@@ -90,7 +107,7 @@ const WGL_FUNCTIONS: Readonly<Record<string, string>> = {
     "uup=": "wglCreateContextAttribsARB",
 };
 
-const TYPES: Readonly<Record<string, ParameterDescriptor["type"]>> = { u: "u32", i: "i32", f: "f32", d: "f64", p: "ptr" };
+const TYPES: Readonly<Record<string, ParameterDescriptor["type"]>> = { u: "u32", i: "i32", w: "u64", f: "f32", d: "f64", p: "ptr" };
 
 const describe = (functions: Readonly<Record<string, string>>): FunctionDescriptor[] =>
     Object.entries(functions).flatMap(([signature, names]) => names.split(" ").map(name => ({
