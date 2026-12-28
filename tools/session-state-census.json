@@ -899,12 +899,6 @@
     "infoAnswersLogged",
     "substitutedFormats"
   ],
-  "src/worker/modules/dpnet/executor.ts": [
-    "executors"
-  ],
-  "src/worker/modules/dpnet/send-operations.ts": [
-    "pools"
-  ],
   "src/worker/modules/dpnlobby/broker.ts": [
     "brokers"
   ],

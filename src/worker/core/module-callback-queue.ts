@@ -2,6 +2,7 @@ import type { Process } from './process';
 import { System } from './system';
 import { writeGuestCode } from './memory/guest-code';
 import type { X86Context, ThunkResult } from './thunking/thunk-dispatcher';
+import { markRestartable } from './thunking/restartable';
 
 export interface ModuleCallbackInvocation {
     routine: number;
@@ -19,6 +20,10 @@ export interface ModuleCallbackTask {
 }
 let nextQueue = 1;
 
+export interface SavedModuleCallbackQueue { name: string; handle: number; entry: number }
+
+export function raiseModuleCallbackQueueCounter(next: number): void { if (next > nextQueue) nextQueue = next; }
+
 /**
  * A bounded, lossless host-to-guest callback queue with its own guest worker thread.
  * enqueue() never invokes guest code or changes the current thread's CPU state.
@@ -27,7 +32,7 @@ let nextQueue = 1;
 export class ModuleCallbackQueue {
     private readonly pending: ModuleCallbackTask[] = [];
     private readonly generation: number;
-    private readonly name = 'ModuleCallbackPump' + nextQueue++;
+    private name = 'ModuleCallbackPump' + nextQueue++;
     private readonly scheduler = System.getInstance().scheduler;
     private readonly removeResetListener: () => void;
     private handle = 0;
@@ -43,6 +48,22 @@ export class ModuleCallbackQueue {
     }
     get threadId(): number { return this.scheduler.getThreadIdByHandle(this.handle) ?? 0; }
     get size(): number { return this.pending.length + (this.active ? 1 : 0); }
+    captureSavestate(): SavedModuleCallbackQueue {
+        if (this.closed) throw new Error(`${this.name} is closed`);
+        if (this.size) throw new Error(`${this.name} holds ${this.size} callback(s)`);
+        if (this.handle && !this.wake) throw new Error(`${this.name} is not parked`);
+        return { name: this.name, handle: this.handle, entry: this.entry };
+    }
+    restoreSavestate(saved: SavedModuleCallbackQueue): void {
+        if (this.closed || this.handle || this.size) throw new Error(`${this.name} is already in use`);
+        raiseModuleCallbackQueueCounter(Number(/\d+$/.exec(saved.name)?.[0] ?? 0) + 1);
+        this.name = saved.name;
+        this.entry = saved.entry;
+        if (!saved.handle) return;
+        if (!this.process.thunkGenerator.findStubsByName('bottleship.runtime', saved.name).length) throw new Error(`${saved.name} has no stub`);
+        this.handle = saved.handle;
+        this.process.dispatcher.register('bottleship.runtime', this.name, ctx => this.pump(ctx));
+    }
     enqueue(task: ModuleCallbackTask): boolean {
         if (this.closed || this.process.resetGeneration !== this.generation || this.size >= this.capacity) return false;
         try { if (!this.handle && !this.startThread()) return false; }
@@ -98,10 +119,12 @@ export class ModuleCallbackQueue {
         if (this.pending.length) return this.dispatch(ctx) ?? 1;
         // The dispatcher parks THIS thread, then starts the chain on it when ready.
         const saved = { ...ctx };
-        return new Promise<void>(resolve => { this.wake = resolve; }).then(() => ({
+        let wake!: () => void;
+        const parked = new Promise<void>(resolve => { wake = resolve; this.wake = resolve; });
+        return markRestartable(parked.then<ThunkResult>(() => ({
             value: this.closed ? 0 : 1,
             startCallbackChain: frame => this.dispatch({ ...saved, esp: frame.esp, returnAddr: frame.returnAddr }) !== null,
-        }));
+        })), () => this.wake === wake && !this.closed && !this.pending.length);
     }
     private dispatch(ctx: X86Context & { returnAddr?: number }): ThunkResult | null {
         if (this.closed || this.process.resetGeneration !== this.generation) return null;

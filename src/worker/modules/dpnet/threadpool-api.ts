@@ -16,6 +16,11 @@ export class DirectPlayThreadPoolApi {
     constructor(readonly process: Process, readonly tables: () => Record<string, VTableInfo>) { this.guest = new DirectPlayGuestMemory(process); }
     get executor(): DirectPlayCallbackExecutor { return DirectPlayCallbackExecutor.forProcess(this.process); }
     reset(): void { this.unknown.clear(); this.executor.reset(); }
+    captureSavestate(): Array<[number, number]> { return [...this.unknown]; }
+    restoreSavestate(saved: Array<[number, number]>): void {
+        if (this.unknown.size) throw new Error('dpnet: the fresh session already holds DirectPlay8 thread pool views');
+        this.unknown = new Map(saved);
+    }
     install(exports: Record<string, ThunkImplementation>): void {
         const methods: Record<string, (ctx: X86Context, args: number[]) => ReturnType<ThunkImplementation>> = {};
         methods.QueryInterface = (_ctx, args) => {
