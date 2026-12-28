@@ -5,7 +5,7 @@ import { dispatchThreadApcs } from "../core/scheduler/apc-dispatch";
 import { WAIT_BLOCKED_NO_SWITCH } from "../core/scheduler/types";
 import { System } from "../core/system";
 import type { ThunkImplementation, ThunkResult, X86Context } from "../core/thunking/thunk-dispatcher";
-import { invokeShared, PARKED, type Guest, type GuestMemory, type SharedExport, type SharedExports } from "./guest";
+import { invokeShared, PARKED, parametersOf, type Guest, type GuestMemory, type SharedExport, type SharedExports } from "./guest";
 
 // @transient(empty, and nobody writes to it)
 const NOTHING = new Uint8Array(0);
@@ -93,10 +93,15 @@ export class Guest32 implements Guest {
 export const guest32 = new Guest32();
 
 function bind<G extends Guest32>([signature, run]: SharedExport<G>, guest: G): ThunkImplementation {
-    const letters = signature.slice(0, signature.indexOf(":")), count = letters.length;
-    const signed = [...letters].map(letter => letter === "i");
-    const at = (args: number[], i: number) => signed[i] ? args[i]! | 0 : args[i]! >>> 0;
-    return (call, _mem, args) => guest.at(call, 4 * count).answer(invokeShared(run, guest, count, at, args));
+    const { letters, places, args: slots } = parametersOf(signature), count = letters.length;
+    const at = (args: number[], i: number) => {
+        switch (letters[i]) {
+            case "i": return args[places[i]!]! | 0;
+            case "M": return 0;
+            default: return args[places[i]!]! >>> 0;
+        }
+    };
+    return (call, _mem, args) => guest.at(call, 4 * slots).answer(invokeShared(run, guest, count, at, args));
 }
 
 /** Handlers of an i386 module for shared functions. */

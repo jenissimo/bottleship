@@ -2,7 +2,7 @@
 import { Logger, LogCategory } from '../../core/logger';
 import { System } from '../../core/system';
 import { MessageQueue } from './message-queue';
-import type { Message, MessageQueueState, QuitSource } from './message-queue';
+import type { Message, MessageQueueState, QuitSource, UpperHalves } from './message-queue';
 import { pickSaved, type FieldPolicy } from '../../savestate/participant';
 import { hypercallDataManager } from '../../core/cpu/hypercall-data';
 
@@ -942,14 +942,15 @@ export class WindowManager {
         extraInfo = 0,
         synthesizedTimer = true,
         timerEpoch = 0,
-        hardware = false
+        hardware = false,
+        upper?: UpperHalves,
     ): void {
         // Auto-resolve thread targeting from window ownership (matches Windows behavior:
         // PostMessage routes to the thread that created the window)
         if (targetThreadId === 0 && hwnd > 0) {
             targetThreadId = this.getWindowOwnerThread(hwnd);
         }
-        const discrete = this.messageQueue.enqueue(hwnd, msg, wParam, lParam, ptX, ptY, targetThreadId, keyStatePacked, extraInfo, synthesizedTimer, timerEpoch, hardware);
+        const discrete = this.messageQueue.enqueue(hwnd, msg, wParam, lParam, ptX, ptY, targetThreadId, keyStatePacked, extraInfo, synthesizedTimer, timerEpoch, hardware, upper);
         if (discrete && !System.getInstance().guests.amd64) {
             // Eagerly update shared flag so WASM PeekMessage sees new messages immediately.
             // Coalesced WM_MOUSEMOVE does NOT set the flag (starvation / spin avoidance).

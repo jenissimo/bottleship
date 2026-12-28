@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, test } from 'bun:test';
+import { afterAll, beforeEach, describe, expect, test } from 'bun:test';
 import { getChildWindowExclusions, windows, type WindowInfo } from '../../src/worker/modules/user32/shared-state';
 
 const WS_CHILD = 0x40000000;
@@ -30,6 +30,7 @@ const restampsEverything = () => true;
 
 describe('getChildWindowExclusions', () => {
     beforeEach(() => windows.clear());
+    afterAll(() => windows.clear());
 
     test('a parent WITHOUT WS_CLIPCHILDREN paints under a child the caller restamps', () => {
         windows.set(PARENT, win(PARENT, { style: 0, children: [CHILD] }));

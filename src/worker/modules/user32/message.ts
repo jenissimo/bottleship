@@ -46,6 +46,9 @@ import { WAIT_FAILED, WAIT_BLOCKED_NO_SWITCH } from '../../core/scheduler/types'
 import { handleGdiMenuMessage } from './menu-bar';
 import { isValidUserAddress } from '../../core/memory/address-guard';
 import { deliverPendingApcs } from '../kernel32/sync';
+import { exports32 } from '../../winapi/guest32';
+import { POST_EXPORTS } from '../../winapi/user32/messages';
+import { userGuest32 } from '../../winapi/user32/user-guest32';
 
 // Input message ranges (GetInputState).
 const WM_KEYFIRST = 0x0100;
@@ -484,7 +487,7 @@ export interface User32TimerState {
 }
 
 export function createMessageExports(): Record<string, ThunkImplementation> {
-    const exports: Record<string, ThunkImplementation> = {};
+    const exports: Record<string, ThunkImplementation> = exports32(POST_EXPORTS, userGuest32);
 
     const WM_QUIT = 0x0012;
     const WM_NULL = 0x0000;
@@ -2259,39 +2262,6 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
         Logger.verbose(LogCategory.USER32, 'InSendMessage() -> FALSE');
         return 0;
     };
-
-    // PostMessage - posts a message to a window's message queue
-    exports['PostMessageW'] = (ctx, mem, args) => {
-        const hWnd = args[0];
-        const msg = args[1];
-        const wParam = args[2];
-        const lParam = args[3];
-        Logger.log(LogCategory.USER32, `PostMessageW(hwnd=0x${hWnd.toString(16)}, msg=0x${msg.toString(16)}, wParam=0x${wParam.toString(16)}, lParam=0x${lParam.toString(16)})`);
-        const system = System.getInstance();
-        system.windowManager.postMessage(hWnd, msg, wParam, lParam, 0, 0, 0, undefined, 0, false);
-        // Wake any threads blocked in GetMessage/WaitMessage
-        system.scheduler.wakeMessageWaiters();
-        return 1; // TRUE
-    };
-    exports['PostMessageA'] = exports['PostMessageW'];
-
-    exports['PostThreadMessageA'] = (ctx, mem, args) => {
-        const threadId = args[0];
-        const msg = args[1];
-        const wParam = args[2];
-        const lParam = args[3];
-        const system = System.getInstance();
-        Logger.verbose(LogCategory.USER32, `PostThreadMessageA(tid=${threadId}, msg=0x${msg.toString(16)}, wParam=0x${wParam.toString(16)}, lParam=0x${lParam.toString(16)})`);
-        // Tag message with target thread ID so only that thread's GetMessage dequeues it
-        system.windowManager.postMessage(0, msg, wParam, lParam, 0, 0, threadId, undefined, 0, false);
-        if (threadId !== 0) {
-            system.scheduler.wakeMessageWaiters(threadId);
-        } else {
-            system.scheduler.wakeMessageWaiters();
-        }
-        return 1;
-    };
-    exports['PostThreadMessageW'] = exports['PostThreadMessageA'];
 
     exports['SendMessageTimeoutA'] = (ctx, mem, args) => {
         const hWnd = args[0];

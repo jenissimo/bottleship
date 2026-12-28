@@ -58,6 +58,7 @@ export class Win64Call {
 
     u32(index: number): number { return this.half(index, 0); }
     i32(index: number): number { return this.half(index, 0) | 0; }
+    upper(index: number): number { return this.half(index, 4); }
     /** A pointer or SIZE_T. Exact below 2^53, and guest memory ends long before. */
     ptr(index: number): number { return this.half(index, 0) + this.half(index, 4) * 2 ** 32; }
     handle(index: number): number { return handleValue(this.half(index, 0), this.half(index, 4)); }

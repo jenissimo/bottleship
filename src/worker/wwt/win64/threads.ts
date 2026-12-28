@@ -140,6 +140,8 @@ export class Win64Threads implements GuestKernel {
         });
     }
 
+    /** Who waits for a message waits for the queue, not here. */
+    wakeMessageWaiters(): void {}
     get handsSectionsOver(): boolean { return true; }
     setLastError(code: number): void { this.machine.memory.set32(this.machine.call.teb + 0x68n, code); }
     getCurrentThreadId(): number { return this.machine.activeContext.tid; }
