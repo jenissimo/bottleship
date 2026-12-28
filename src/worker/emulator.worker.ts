@@ -5,7 +5,7 @@ import { WwtEmulator } from "./wwt/emulator";
 import type { PeAotProgress } from "./wwt/pe-aot-progress";
 import { bundlePeAot } from "./wwt/pe-aot-layer";
 import { offerDesktopMode } from "./core/desktop-mode";
-import { guestProcessorCount } from "./core/guest-cpu-identity";
+import { guestProcessorCount, setGuestCpuMhz, V86_CPU_MHZ } from "./core/guest-cpu-identity";
 import { ThunkGenerator } from "./core/thunking/thunk-generator";
 import { adoptFreshGuestMemory } from "./core/memory/guest-page-dirty";
 import { noteBootError, noteBootIdentity, restorePendingAtEntry, savestatesEnabled, type BundleEntryKey } from "./savestate/host";
@@ -2721,6 +2721,7 @@ const createV86Runtime = async (canvas: OffscreenCanvas, ramSize: number) => {
   };
 
   const v86 = new V86(settings);
+  setGuestCpuMhz(V86_CPU_MHZ);
   // v86 sets `wasm_source` itself only on its own loading path; with a custom wasm_fn it
   // stays undefined. Restore it so the zstd helper-worker path keeps working.
   wasmLoader.sourceBytes.then(bytes => { if (bytes) (v86 as unknown as { wasm_source?: ArrayBuffer }).wasm_source = bytes; });

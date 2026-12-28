@@ -1,6 +1,7 @@
 import { RegistryPersistence, RegistryAccessLogEntry, PersistedRegistryState } from "./registry-persistence";
 import { Logger, LogCategory } from "../../core/logger";
 import { EmulatorConfig } from "../../core/emulator-config-manager";
+import { GUEST_CPU_VENDOR, GUEST_PROCESSOR_IDENTIFIER, guestCpuMhz, guestProcessorCount } from "../../core/guest-cpu-identity";
 import { SHELL_FOLDERS_VALUES, specialFolderPath } from "./special-folders";
 import { redirectsForImage, validateRedirects, type ExeRegistryRedirect, type RegistryRedirect } from "@bottleship/formats/sdb";
 
@@ -169,6 +170,16 @@ function buildSystemDefaults(osVersion: {
             root: "HKCU", path: "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders",
             values: SHELL_FOLDERS_VALUES.map(([name, csidl]) => sz(name, specialFolderPath(csidl)!)),
         },
+        // One key per logical processor, as the kernel writes them at every start. Without the
+        // brand string of CPUID there is no ProcessorNameString either.
+        ...Array.from({ length: guestProcessorCount() }, (_, processor): RegistrySeed => ({
+            root: "HKLM", path: `HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\${processor}`,
+            values: [
+                sz("Identifier", GUEST_PROCESSOR_IDENTIFIER.split(",")[0]!),
+                sz("VendorIdentifier", GUEST_CPU_VENDOR),
+                { name: "~MHz", type: "REG_DWORD", data: guestCpuMhz() },
+            ],
+        })),
     ];
     if (!isWin9x) {
         seeds.push({
