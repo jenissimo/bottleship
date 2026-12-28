@@ -74,7 +74,7 @@ function draw(device: GPUDevice, name: string, change: Record<string, unknown> =
 const settle = async (): Promise<void> => { for (let i = 0; i < 40; i++) await new Promise<void>((r) => setImmediate(r)); };
 
 async function session(store: LibraryStore, options: Parameters<typeof fakeDevice>[0] = {}) {
-    const library = new PipelineLibrary(), fake = fakeDevice(options);
+    const library = new PipelineLibrary(24), fake = fakeDevice(options);
     library.attach(fake.device);
     await library.open("title", "render", store);
     await settle();

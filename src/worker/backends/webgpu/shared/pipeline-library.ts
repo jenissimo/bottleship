@@ -120,7 +120,7 @@ export class PipelineLibrary {
 
     private device: DeviceCalls | null = null;
     private next = 0;
-    private width = new BuildWidth(globalThis.navigator?.hardwareConcurrency ?? 0);
+    private readonly width: BuildWidth;
     /** The shaders of the builds in flight. The driver knows them only when a build has ended, so another
      *  pipeline of the same ones, with other fixed state, waits here and then costs next to nothing. */
     private building = new Set<string>();
@@ -146,6 +146,10 @@ export class PipelineLibrary {
     private sessionWritten = false;
     private timer: ReturnType<typeof setTimeout> | undefined;
     private writes: Promise<void> = Promise.resolve();
+
+    constructor(processors = globalThis.navigator?.hardwareConcurrency ?? 0) {
+        this.width = new BuildWidth(processors);
+    }
 
     /** Route `device`'s pipeline creation through the library. A replacement device starts over. */
     attach(device: GPUDevice): void {
