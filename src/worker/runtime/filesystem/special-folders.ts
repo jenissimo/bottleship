@@ -6,13 +6,14 @@
  *
  * Grown when a title needs a folder, not ahead of time. The next candidates, by what
  * installers and games are known to read: Desktop, Programs, Start Menu, Startup,
- * Favorites, Fonts, Templates, Recent, SendTo, Cache (more per-user Shell Folders values);
+ * Favorites, Templates, Recent, SendTo, Cache (more per-user Shell Folders values);
  * Common AppData and Common Documents under HKLM\...\Explorer\Shell Folders; and the
  * REG_EXPAND_SZ forms under User Shell Folders.
  */
 import { EmulatorConfig } from "../../core/emulator-config-manager";
 
 export const CSIDL_PERSONAL = 0x05;
+export const CSIDL_FONTS = 0x14;
 export const CSIDL_APPDATA = 0x1a;
 export const CSIDL_LOCAL_APPDATA = 0x1c;
 export const CSIDL_WINDOWS = 0x24;
@@ -29,6 +30,7 @@ export function systemDirectory(): string {
 export function specialFolderPath(csidl: number): string | undefined {
     switch (csidl & 0xff) {
         case CSIDL_PERSONAL: return "C:\\My Documents";
+        case CSIDL_FONTS: return "C:\\Windows\\Fonts";
         case CSIDL_APPDATA: return "C:\\Windows\\Application Data";
         case CSIDL_LOCAL_APPDATA: return "C:\\Windows\\Local Settings\\Application Data";
         case CSIDL_WINDOWS: return "C:\\Windows";
