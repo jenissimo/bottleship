@@ -8,6 +8,7 @@ import { BufferSource } from "@bottleship/formats/unpack/source";
 import { probeAudio, sniffAudioContainer } from "@bottleship/formats/audio";
 import { MSSContext, SMP_DONE, SMP_FREE, SMP_PLAYING } from "./context";
 import { MSSSample, MSSStream } from "./types";
+import { panGain } from "./volume-levels";
 
 // ==================== Memory helpers ====================
 
@@ -347,14 +348,15 @@ export function computeSampleVolumes(view: DataView, sampleBase: number, driverH
     const masterVol = Math.max(0, Math.min(127, view.getInt32(driverHandle + 0x10, true)));
 
     const effectiveVol = Math.floor((masterVol * vol) / 127);
-    // Pan: 0=full left, 64=center, 127=full right
-    // volL = (127-pan) * eff * 2 / 127, volR = pan * eff * 2 / 127
-    let volL = Math.floor(((127 - pan) * effectiveVol * 2) / 127);
-    let volR = Math.floor((pan * effectiveVol * 2) / 127);
-    // Clamp to 0x7FF (2047) — MSS32 internal 11-bit volume
-    volL = Math.min(volL, 0x7FF);
-    volR = Math.min(volR, 0x7FF);
-    const eff16 = Math.min(effectiveVol * 16, 0x7FF);
+    // Pan: 0=full left, 64=center, 127=full right. The internal volume has 11 bits; what
+    // reaches 127 * 16 is raised to the full 0x7FF.
+    const internal = (gain: number): number => {
+        const level = Math.floor(gain * effectiveVol * 16);
+        return level >= 0x7F0 ? 0x7FF : level;
+    };
+    const volL = internal(panGain(127 - pan));
+    const volR = internal(panGain(pan));
+    const eff16 = internal(1);
 
     view.setInt32(sampleBase + 0x64, volL, true);
     view.setInt32(sampleBase + 0x68, volR, true);
