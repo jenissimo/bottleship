@@ -67,8 +67,9 @@ const CURRENT_THREAD_PSEUDO_HANDLE = 0xFFFFFFFE;
 const THREAD_MODE_BACKGROUND_BEGIN = 0x00010000;
 const THREAD_MODE_BACKGROUND_END = 0x00020000;
 const STILL_ACTIVE = 259;
-const DEFAULT_MIN_WORKING_SET_BYTES = 0x00020000; // 128 KB
-const DEFAULT_MAX_WORKING_SET_BYTES = 0x01000000; // 16 MB
+const PAGE_SIZE = 0x1000;
+const DEFAULT_WORKING_SET: readonly [number, number] = [50 * PAGE_SIZE, 345 * PAGE_SIZE];
+const SMALLEST_WORKING_SET = 20 * PAGE_SIZE;
 const IDLE_PRIORITY_CLASS = 0x00000040;
 const BELOW_NORMAL_PRIORITY_CLASS = 0x00004000;
 const NORMAL_PRIORITY_CLASS = 0x00000020;
@@ -92,6 +93,10 @@ let currentPriorityClass = NORMAL_PRIORITY_CLASS;
 
 /** Shared with native thread-information queries; no duplicate priority-class state. */
 export function getCurrentProcessPriorityClass(): number { return currentPriorityClass; }
+
+/** Minimum and maximum, in bytes. Only told to the program: guest memory is always resident. */
+// @participant(kernel32)
+let workingSet = DEFAULT_WORKING_SET;
 
 // Tracks the last ES_CONTINUOUS SetThreadExecutionState value.
 // Initial state: ES_CONTINUOUS only (no active power-management request).
@@ -119,22 +124,26 @@ export function resetProcessApiState(): void {
     currentPriorityClass = NORMAL_PRIORITY_CLASS;
     System.getInstance().scheduler?.setProcessPriorityClass(NORMAL_PRIORITY_CLASS);
     threadExecutionState = 0x80000000;
+    workingSet = DEFAULT_WORKING_SET;
     toolhelpSnapshots.clear();
     virtualProcessMemoryByPid.clear();
     childImageByPid.clear();
     childImagePathsByPid.clear();
 }
 
-export function captureProcessApiState(): { priorityClass: number; executionState: number } {
+interface ProcessApiState { priorityClass: number; executionState: number; /** Older states have none. */ workingSet?: [number, number] }
+
+export function captureProcessApiState(): ProcessApiState {
     if (toolhelpSnapshots.size > 0) throw new Error('kernel32: open toolhelp snapshots are not part of a v1 savestate');
     if (childImageByPid.size > 0 || childImagePathsByPid.size > 0 || virtualProcessMemoryByPid.size > 0) throw new Error('kernel32: child process images are not part of a v1 savestate');
-    return { priorityClass: currentPriorityClass, executionState: threadExecutionState };
+    return { priorityClass: currentPriorityClass, executionState: threadExecutionState, workingSet: [...workingSet] };
 }
 
-export function restoreProcessApiState(state: { priorityClass: number; executionState: number }): void {
+export function restoreProcessApiState(state: ProcessApiState): void {
     currentPriorityClass = state.priorityClass;
     System.getInstance().scheduler.setProcessPriorityClass(currentPriorityClass);
     threadExecutionState = state.executionState;
+    workingSet = state.workingSet ?? DEFAULT_WORKING_SET;
 }
 
 function getSnapshot(handle: number): ToolhelpSnapshot | null {
@@ -1592,8 +1601,8 @@ export const exports: Record<string, ThunkImplementation> = {
             return { value: 0, stackCleanup: 12 }; // FALSE
         }
 
-        const minOk = Mem.writeUint32(lpMinimumWorkingSetSize, DEFAULT_MIN_WORKING_SET_BYTES);
-        const maxOk = Mem.writeUint32(lpMaximumWorkingSetSize, DEFAULT_MAX_WORKING_SET_BYTES);
+        const minOk = Mem.writeUint32(lpMinimumWorkingSetSize, workingSet[0]);
+        const maxOk = Mem.writeUint32(lpMaximumWorkingSetSize, workingSet[1]);
 
         if (!minOk || !maxOk) {
             Logger.warn(
@@ -1606,9 +1615,26 @@ export const exports: Record<string, ThunkImplementation> = {
 
         Logger.verbose(
             LogCategory.KERNEL32,
-            `GetProcessWorkingSetSize(current process) -> min=${DEFAULT_MIN_WORKING_SET_BYTES}, max=${DEFAULT_MAX_WORKING_SET_BYTES}`
+            `GetProcessWorkingSetSize(current process) -> min=${workingSet[0]}, max=${workingSet[1]}`
         );
         return { value: 1, stackCleanup: 12 }; // TRUE
+    },
+
+    'SetProcessWorkingSetSize': (_ctx, _mem, args) => {
+        const min = args[1]! >>> 0, max = args[2]! >>> 0;
+        if (!isCurrentProcessHandle(args[0]! >>> 0)) {
+            System.getInstance().scheduler.setLastError(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        if (min === 0 || max === 0 || min > max) {
+            System.getInstance().scheduler.setLastError(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        // Both -1: put the pages of the process out of memory once, the limits stay.
+        if (min === 0xffffffff) return 1;
+        const least = Math.max(SMALLEST_WORKING_SET, min - min % PAGE_SIZE);
+        workingSet = [least, Math.max(least, max - max % PAGE_SIZE)];
+        return 1;
     },
 
     'IsDebuggerPresent': (ctx, mem, args) => {
