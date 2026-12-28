@@ -3267,7 +3267,8 @@ export default function App() {
       };
       void orientation?.lock?.("landscape").catch(() => {});
     } catch (err) {
-      setErrorMessage(`Fullscreen failed: ${err instanceof Error ? err.message : String(err)}`);
+      // The game goes on in the window: an error message would cover it and count it as stopped.
+      console.warn("BottleShip: the browser refused fullscreen:", err);
     }
   }, []);
   toggleFullscreenRef.current = () => {
