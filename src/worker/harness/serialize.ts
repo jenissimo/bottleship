@@ -20,6 +20,7 @@ import {
 } from "../modules/user32/shared-state";
 import { getWindowClass, getWindowClassByName } from "../modules/user32/class";
 import { getActiveDeviceCursor, isDeviceCursorVisible } from "../core/device-cursor";
+import { gammaService } from "../core/gamma-service";
 import { describePointerPolicy } from "../core/pointer-policy";
 import { leaseRegistry } from "../core/memory/lease-registry";
 import { memoryEventBuffer } from "../core/memory/memory-event-buffer";
@@ -563,7 +564,18 @@ export function serializeScreen(): unknown {
         canvasHeight: canvas?.height ?? 0,
         presenter: render?.getLastPresenterKind?.() ?? null,
         presentSerial: render?.getPresentSerial?.() ?? 0,
+        gamma: serializeGamma(),
     };
+}
+
+/** The gamma ramp in use, as what 0, 16, ... 240, 255 become on the screen. A wrong one changes every
+ *  colour of the game and shows in no surface or texture. */
+function serializeGamma(): unknown {
+    const ramp = gammaService.captureRamp();
+    const sets = gammaService.getGeneration();
+    if (!ramp || ramp.isIdentity) return { ramp: "identity", sets };
+    const sample = (channel: Float32Array) => Array.from({ length: 17 }, (_, i) => Math.round(channel[Math.min(i * 16, 255)]! * 255));
+    return { ramp: { red: sample(ramp.red), green: sample(ramp.green), blue: sample(ramp.blue) }, sets };
 }
 
 /**
