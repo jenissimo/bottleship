@@ -19,12 +19,19 @@ export class WindowView implements FramedWindow {
     sizeMovePending?: boolean;
     pendingDestroy?: boolean;
     readonly hMenu?: number;
-    readonly controlId?: number;
+    controlId?: number;
+    userDataUpper?: number;
+    unicode?: boolean;
+    readonly cbWndExtra: number;
+    readonly extraBytes: Uint32Array;
     private layout: WindowFrame;
 
     /** `menu` is what CreateWindowEx gets as hMenu: the id of a child, the menu of any other window. */
-    constructor(private readonly window: WindowObject, windowClass: User32ClassInfo, menu: number) {
+    constructor(private readonly window: WindowObject, windowClass: User32ClassInfo, menu: number, public hInstance: number, wide: boolean) {
         this.classId = windowClass.atom;
+        if (!windowClass.appRegistered) this.unicode = wide;
+        this.cbWndExtra = windowClass.cbWndExtra;
+        this.extraBytes = new Uint32Array(Math.ceil(this.cbWndExtra / 4));
         this.wndProc = windowClass.appRegistered ? windowClass.lpfnWndProc : 0;
         if ((window.style & WS_CHILD) !== 0) this.controlId = menu;
         else this.hMenu = menu || undefined;

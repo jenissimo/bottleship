@@ -199,6 +199,14 @@ describe("window classes on both ABIs", () => {
             expect([first, window("Listening")].map(hwnd => windowTable.get(hwnd)!.wndProc)).toEqual([procedure, 0]);
         });
 
+        if (abi === "i386") test("FindWindow does not find a window whose class we do not know", () => {
+            const hwnd = window("Static"), buffer = rig.data(16);
+            expect(rig.call("FindWindowA", text("static"), 0)).toBe(hwnd);
+            Object.assign(windowTable.get(hwnd)!, { classId: undefined, nativeClassName: undefined, systemControlClass: undefined });
+            expect(rig.call("FindWindowA", text("static"), 0)).toBe(0);
+            expect(rig.call("GetClassNameA", hwnd, buffer, 16)).toBe(6);
+        });
+
         test("GetClassName tells the registered name and cuts it to the buffer", () => {
             register("Täfel");
             const hwnd = window("TÄFEL"), buffer = rig.data(new Uint8Array(32).fill(0xee));

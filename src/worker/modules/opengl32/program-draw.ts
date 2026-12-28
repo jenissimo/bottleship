@@ -15,6 +15,7 @@ import {
 import {
     boundTextureStorageId, CF_ALPHA_REF, CF_DEPTH_RANGE_FAR, CF_DEPTH_RANGE_NEAR, CF_PROGRAM_BLEND_COLOR, CI_FLAGS, CI_PROGRAM_BASE,
     CI_PROGRAM_COUNT, CI_PROGRAM_FIRST, CI_PROGRAM_INDEX_BUFFER, CI_PROGRAM_INDEX_SIZE, CI_PROGRAM_INSTANCES, CI_PROGRAM_LINKS,
+    CI_PROGRAM_TEXTURE_COUNT, CI_PROGRAM_TEXTURES,
     CI_PROGRAM_PIPELINE, CI_PROGRAM_UNIFORMS, CI_SCISSOR_H, CI_SCISSOR_W, CI_SCISSOR_X, CI_SCISSOR_Y, CI_STENCIL_REF, CI_VP_H, CI_VP_W,
     CI_VP_X, CI_VP_Y, CMD_F32, CMD_I32, DF_ALPHA_TEST, DF_SCISSOR, DF_STENCIL_TEST, GLDrawCommandType, type OpenGLContext,
 } from "./context";
@@ -59,7 +60,7 @@ function feedOf(executable: GLExecutable): ProgramFeed {
 /** The draw in work: what its record holds next to the state, and the vertices its arrays are read from and to.
  *  @transient(filled and read inside one draw) */
 const draw = {
-    first: 0, count: 0, base: 0, instances: 0, indexBuffer: 0, indexSize: 0, links: 0, uniforms: 0,
+    first: 0, count: 0, base: 0, instances: 0, indexBuffer: 0, indexSize: 0, links: 0, textures: 0, uniforms: 0,
     firstVertex: 0, lastVertex: 0,
     /** Vertex that is number 0 of every stream. */
     start: 0,
@@ -295,6 +296,7 @@ function linkResources(ctx: OpenGLContext, views: GuestViews, executable: GLExec
         frame.link(streams.last);
     }
     linkBlocks(ctx, views, executable);
+    draw.textures = frame.linkCount;
     for (let slot = 0; slot < executable.units.length; slot++) {
         const unit = ctx.textureUnits[executable.units[slot]];
         frame.link(unit && executable.program.textures[slot].type.dim === "2d" ? boundTextureStorageId(unit) : 0);
@@ -379,6 +381,8 @@ function record(ctx: OpenGLContext, length: number, stencilReference: number): v
     I[i + CI_PROGRAM_INDEX_BUFFER] = draw.indexBuffer;
     I[i + CI_PROGRAM_INDEX_SIZE] = draw.indexSize;
     I[i + CI_PROGRAM_LINKS] = draw.links;
+    I[i + CI_PROGRAM_TEXTURES] = draw.textures;
+    I[i + CI_PROGRAM_TEXTURE_COUNT] = ctx.frame.linkCount - draw.textures;
     I[i + CI_PROGRAM_UNIFORMS] = draw.uniforms;
     I[i + CI_STENCIL_REF] = Math.min(255, Math.max(0, stencilReference));
     I[i + CI_SCISSOR_X] = ctx.scissorX;

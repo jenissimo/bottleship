@@ -57,7 +57,7 @@ import { registerCrtBoundedFormatExports } from "./crt-bounded-format";
 import { registerCrtIntegerTextExports } from "./crt-integer-text";
 import { captureCrtConvStatics, registerCrtConvExports, resetCrtConvStatics, restoreCrtConvStatics } from "./crt-conv";
 import { registerCrtCheckedPathExports } from "./crt-checked-path";
-import { registerCrtPathExports } from "./crt-path";
+import { commitClosedFile, registerCrtPathExports } from "./crt-path";
 import { registerCrtSeh3Exports } from "./crt-seh3";
 import { registerCrtCheckedCopyExports } from "./crt-checked-copy";
 import { registerCrtNumberTextExports } from "./crt-number-text";
@@ -2227,9 +2227,13 @@ export class Msvcrt implements IModule {
      * (GetStdHandle's 0/1/2) have no resource behind them, so they count as closed.
      */
     private dropFd(fd: number): boolean {
+        const file = this.fds.get(fd);
         this.fds.delete(fd);
         const h = this.fdHandles.get(fd);
-        if (h === undefined) return true;
+        if (h === undefined) {
+            if (file && !this.temporaryFiles.has(file.path)) commitClosedFile(file);
+            return true;
+        }
         this.fdHandles.delete(fd);
         if (this.handleFds.get(h) === fd) this.handleFds.delete(h);
         const closed = fileIo.CloseHandle!(null as never, null as never, [h]) !== 0;

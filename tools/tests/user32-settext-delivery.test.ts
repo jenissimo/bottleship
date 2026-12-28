@@ -9,7 +9,6 @@
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { createWindowExports } from '../../src/worker/modules/user32/window';
-import { createDialogExports } from '../../src/worker/modules/user32/dialog';
 import { windows, type WindowInfo } from '../../src/worker/modules/user32/shared-state';
 import { System } from '../../src/worker/core/system';
 import { Mem } from '../../src/worker/core/memory/mem-accessor';
@@ -23,8 +22,9 @@ const EDIT = 0x10011;
 const PLAIN = 0x10012;
 const EDIT_ID = 1011;
 const GUEST_WNDPROC = 0x005feb1f;
-const STRING_PTR = 0x2000;
-const OUT_BUF = 0x2100;
+// A lower address would be the number of a resource.
+const STRING_PTR = 0x12000;
+const OUT_BUF = 0x12100;
 const ESP = 0x800;
 
 interface Invocation { wndProc: number; args: number[] }
@@ -32,7 +32,6 @@ interface Invocation { wndProc: number; args: number[] }
 let invocations: Invocation[];
 let mem: Uint8Array;
 let windowApi: Record<string, any>;
-let dialogApi: Record<string, any>;
 
 function control(handle: number, wndProc: number, subclassed: boolean): WindowInfo {
     return {
@@ -59,7 +58,7 @@ const sentSetText = (hwnd: number): Invocation | undefined =>
 describe('WM_SETTEXT reaches the window procedure', () => {
     beforeEach(() => {
         invocations = [];
-        mem = new Uint8Array(0x4000);
+        mem = new Uint8Array(0x14000);
         mem.set(new TextEncoder().encode('El Capitan\0'), STRING_PTR);
         windows.clear();
         windows.set(DLG, {
@@ -89,7 +88,6 @@ describe('WM_SETTEXT reaches the window procedure', () => {
         };
         Mem.bind(() => mem);
         windowApi = createWindowExports();
-        dialogApi = createDialogExports();
     });
 
     afterEach(() => {
@@ -111,7 +109,7 @@ describe('WM_SETTEXT reaches the window procedure', () => {
 
     test('SetDlgItemText on a subclassed control sends WM_SETTEXT to the guest proc', () => {
         windows.set(EDIT, control(EDIT, GUEST_WNDPROC, true));
-        dialogApi['SetDlgItemTextA'](ctx(), mem, [DLG, EDIT_ID, STRING_PTR]);
+        windowApi['SetDlgItemTextA'](ctx(), mem, [DLG, EDIT_ID, STRING_PTR]);
         expect(sentSetText(EDIT)?.args[3]).toBe(STRING_PTR);
     });
 

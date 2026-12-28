@@ -3,32 +3,17 @@ import { ERROR_ACCESS_DENIED, ERROR_INVALID_WINDOW_HANDLE } from "../../core/thu
 import { windows, type WindowInfo } from "../../modules/user32/shared-state";
 import { fail } from "../guest";
 import { activate, nextActiveWindow } from "./activation";
+import { childrenOf, entriesOf, give, isChild, popupsOf } from "./family";
 import type { Sending, SendingExports } from "./sending";
 import { showWindow } from "./show-window";
 import type { WindowGuest } from "./user-guest";
 import { setWindowPos, SWP } from "./window-pos";
 
-const WS_CHILD = 0x40000000, WS_VISIBLE = 0x10000000, WS_EX_NOPARENTNOTIFY = 4;
+const WS_VISIBLE = 0x10000000, WS_EX_NOPARENTNOTIFY = 4;
 const WM_DESTROY = 2, WM_NCDESTROY = 0x82, WM_PARENTNOTIFY = 0x210;
 const SW_HIDE = 0;
 
-const isChild = (window: WindowInfo): boolean => (window.style & WS_CHILD) !== 0;
 const exists = (window: WindowInfo): boolean => windows.get(window.handle) === window;
-
-/** `children` holds the popups that a window owns as well. */
-const entriesOf = (window: WindowInfo): WindowInfo[] => window.children.flatMap(hwnd => windows.get(hwnd) ?? []);
-const childrenOf = (window: WindowInfo): WindowInfo[] => entriesOf(window).filter(isChild);
-
-/** A popup that was created for a child belongs to the top-level window. */
-const popupsOf = (window: WindowInfo): WindowInfo[] => entriesOf(window).flatMap(entry => isChild(entry) ? popupsOf(entry) : [entry]);
-
-function give(guest: WindowGuest, popup: WindowInfo, owner: number): void {
-    const siblings = windows.get(popup.parent ?? 0)?.children, object = guest.windows.getWindow(popup.handle);
-    if (siblings?.includes(popup.handle)) siblings.splice(siblings.indexOf(popup.handle), 1);
-    windows.get(owner)?.children.push(popup.handle);
-    popup.parent = owner || undefined;
-    if (object) object.parent = owner;
-}
 
 /** Whether DestroyWindow may be called for it: only the thread of a window can end it. */
 function isOurs(guest: WindowGuest, window: WindowInfo): boolean {

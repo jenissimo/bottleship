@@ -14,6 +14,8 @@ export interface Sent {
     readonly lParam: number;
     /** As SendNotifyMessage: a window of another thread gets it through its queue, and nobody waits. */
     readonly notify?: boolean;
+    /** Whether the text that lParam points to is UTF-16. */
+    readonly wide?: boolean;
 }
 
 /** A yield gives the lower 32 bits of the LRESULT, 0 for a window without a procedure of the program. */
