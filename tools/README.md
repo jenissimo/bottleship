@@ -48,6 +48,7 @@ supported surface.
 - **load-guids.ts** — dump IID GUIDs from constants.ts vs reference headers for manual comparison.
 - **parse-metadata.ts** / **import-metadata.ts** — parse and import game metadata.
 - **reference/** — Win32/DirectX/mss32 `.sig.json` signature data consumed by the validators (headers are gitignored, re-fetchable via `fetch-reference-headers.ts`).
+- **glsl-differential/run.ts** — runs small shaders on the browser's WebGL2 and, translated by `src/worker/modules/opengl32/glsl`, on its WebGPU, and compares the pixels and the std140 offsets. Run it after a change of the translator; naga only says that the WGSL is valid. `cases.ts` holds the shaders.
 - **tests/** — unit tests (`bun test`).
 
 ## Builds
