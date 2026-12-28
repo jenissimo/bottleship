@@ -190,8 +190,6 @@ class Parser {
             this.layout(result);
             return true;
         }
-        // The rest are ordinary names in old shaders, and a qualifier always has another word after it.
-        if (this.peek(1).kind !== "ident") return false;
         switch (name) {
             case "const": result.constant = true; break;
             case "in": case "out":
@@ -201,6 +199,8 @@ class Parser {
             case "centroid": result.centroid = true; break;
             case "invariant": case "precise": result.invariant = true; break;
             default:
+                // Ordinary names in old shaders; as qualifiers they always have another word after them.
+                if (this.peek(1).kind !== "ident") return false;
                 if (INTERPOLATIONS.has(name)) result.interpolation = name as Interpolation;
                 else if (!PRECISIONS.has(name)) return false;
         }
@@ -423,8 +423,9 @@ class Parser {
         }
         variable.init = this.convertTo(value, variable.type, line);
         const constant = this.constantOf(variable.init);
-        if (variable.readOnly && constant) variable.constant = constant;
-        if (variable.storage === "uniform" && !constant) throw this.error(`the initializer of "${variable.name}" is not constant`, line);
+        if (variable.storage === "uniform") {
+            if (!constant) throw this.error(`the initializer of "${variable.name}" is not constant`, line);
+        } else if (variable.readOnly && constant) variable.constant = constant;
     }
 
     private interfaceBlock(qualifiers: Qualifiers): void {
@@ -1058,8 +1059,12 @@ class Parser {
             const count = type.kind === "array" ? type.length : expected.length;
             if (args.length !== count) throw this.error(`${typeName(type)} takes ${count} values, not ${args.length}`, line);
             converted = args.map((arg, i) => this.convertTo(arg, expected[i], line));
-        } else if (isNumeric(type)) this.checkComponents(type, args, line);
-        else throw this.error(`${typeName(type)} cannot be constructed`, line);
+        } else if (isNumeric(type)) {
+            this.checkComponents(type, args, line);
+            const scalar = scalarOf(type)!;
+            converted = args.map(arg => isConstant(arg) && arg.type.kind !== "matrix"
+                ? this.convert(arg, vectorType(scalar, componentCount(arg.type))) : arg);
+        } else throw this.error(`${typeName(type)} cannot be constructed`, line);
         if (converted.every(isConstant)) return this.constant(type, foldConstruct(type, converted), line);
         if (converted.length === 1 && converted[0].type === type) return converted[0];
         return { op: "construct", args: converted, type, line };
@@ -1102,6 +1107,10 @@ class Parser {
     }
 
     private builtinCall(name: string, overload: Overload, args: readonly Expr[], line: number): Expr {
+        if (name === "ftransform") {
+            const [matrix, vertex] = ["gl_ModelViewProjectionMatrix", "gl_Vertex"].map(part => this.variableExpr(this.builtin(part)!, line));
+            return this.binary("*", matrix, vertex, line);
+        }
         if (overload.out >= 0) this.markWritten(args[overload.out], line);
         const converted = args.map((arg, i) => this.convertTo(arg, overload.params[i], line));
         const { returns: type, texture } = overload;
