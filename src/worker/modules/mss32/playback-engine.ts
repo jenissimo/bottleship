@@ -32,6 +32,7 @@ import {
     CTRL_BLOCK_ALIGN,
     STATE_PLAYING,
     STATE_STOPPED,
+    STATE_PAUSED,
     CTRL_BLOCK_BYTES,
     CTRL_STOP_REQUESTED,
     CTRL_RESERVED,
@@ -497,10 +498,10 @@ export function playSample(ctx: MSSContext, sample: MSSSample): void {
     if (ring?.copied !== sample.decodedData) {
         const dst = new Uint8Array(sab, CTRL_BLOCK_BYTES, dataBytes);
         dst.set(new Uint8Array(sample.decodedData.buffer, sample.decodedData.byteOffset, dataBytes));
-        // The worklet's reset takes its starting frame from the existing byte cursor.
-        setCtrl(sab, CTRL_PLAY_CURSOR, 0);
         if (ring) ring.copied = sample.decodedData;
     }
+    // The worklet's reset takes its starting frame from the existing byte cursor.
+    setCtrl(sab, CTRL_PLAY_CURSOR, 0);
 
     // Set control fields
     setCtrl(sab, CTRL_DATA_LENGTH, dataBytes);
@@ -604,6 +605,14 @@ export function stopRingBuffer(id: number): boolean {
     return true;
 }
 
+/** Hold playback where it is; a stop request would rewind the ring. Returns true if handled. */
+export function pauseRingBuffer(id: number): boolean {
+    const entry = ringBuffers.get(id);
+    if (!entry) return false;
+    if (getCtrl(entry.sab, CTRL_STATE) === STATE_PLAYING) setCtrl(entry.sab, CTRL_STATE, STATE_PAUSED);
+    return true;
+}
+
 /**
  * Seek a PCM voice to a guest byte offset. The SAB holds Float32 frames, so the guest
  * offset is converted through the sample's own block align; the worklet applies
@@ -656,7 +665,7 @@ export function restorePcmRing(ctx: MSSContext, voice: MSSSample | MSSStream, fr
         if (voice.is3D) applySample3D(voice);
     }
     const frames = Math.floor(dataBytes / Math.max(1, getCtrl(sab, CTRL_BLOCK_ALIGN)));
-    setCtrl(sab, CTRL_PLAY_CURSOR, (playing && frame < frames ? Math.max(0, frame) : 0) * Math.max(1, getCtrl(sab, CTRL_BLOCK_ALIGN)));
+    setCtrl(sab, CTRL_PLAY_CURSOR, (frame < frames ? Math.max(0, frame) : 0) * Math.max(1, getCtrl(sab, CTRL_BLOCK_ALIGN)));
     setCtrl(sab, CTRL_RESERVED, 1);
     setCtrl(sab, CTRL_STATE, playing ? STATE_PLAYING : STATE_STOPPED);
     return true;

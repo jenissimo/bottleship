@@ -237,7 +237,7 @@ function captureSample(s: MSSSample, mem: Uint8Array): MssSampleState {
         if (decode === 'saved') decoded = s.decodedData;
     }
     const ended = s.isPlaying && pcmRingEnded(s.id);
-    return { fields: pickDefined(s, MSS_SAMPLE_FIELDS), image, decode, decoded, playFrame: s.isPlaying && !ended ? pcmRingPlayFrame(s.id) ?? 0 : 0, ended };
+    return { fields: pickDefined(s, MSS_SAMPLE_FIELDS), image, decode, decoded, playFrame: active && !ended ? pcmRingPlayFrame(s.id) ?? 0 : 0, ended };
 }
 
 function restoreSample(ctx: MSSContext, st: MssSampleState, mem: Uint8Array, migrateUserData: boolean): MSSSample {
@@ -292,7 +292,7 @@ function captureStream(ctx: MSSContext, s: MSSStream, blob?: (bytes: Uint8Array)
     if (!src) {
         const running = s.isPlaying && !s.isPaused;
         const ended = running && pcmRingEnded(s.id);
-        return { fields, loaded: !!s.fileData, source: null, playFrame: running && !ended ? pcmRingPlayFrame(s.id) ?? 0 : 0, ended };
+        return { fields, loaded: !!s.fileData, source: null, playFrame: s.isPlaying && !ended ? pcmRingPlayFrame(s.id) ?? 0 : 0, ended };
     }
 
     const source = pickDefined(src, MSS_STREAM_SOURCE_FIELDS);

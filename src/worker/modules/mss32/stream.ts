@@ -12,7 +12,7 @@ import {
     syncStreamRate, isEncodedFormat,
 } from "./helpers";
 import {
-    playStream, updateStreamPlayback, stopRingBuffer, resumeRingBuffer,
+    playStream, updateStreamPlayback, stopRingBuffer, pauseRingBuffer, resumeRingBuffer,
     incrementalStreamPosition, releaseStreamRing, seekRingBuffer,
     voiceOrigin,
 } from "./playback-engine";
@@ -734,7 +734,7 @@ function pauseStream(ctx: MSSContext, stream: MSSStream): void {
         return;
     }
     if (!stream.isPlaying || stream.isPaused) return;
-    if (!stopRingBuffer(stream.id)) {
+    if (!pauseRingBuffer(stream.id)) {
         self.postMessage({ type: "audio_pause", payload: { id: stream.id } });
     }
     stream.isPaused = true;
