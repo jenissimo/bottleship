@@ -1102,7 +1102,7 @@ export class BottleShipMachine implements WwtMachine {
         }
         const base = this.wallClock ? this.reserveUpstreamTableSlots(map[0]) : this.table.grow(map[0]);
         const cellsSection = this.abi.cells_section && WebAssembly.Module.customSections(module, this.abi.cells_section)[0];
-        const cells = cellsSection && { address: this.nativeAlloc(cellsSection.byteLength), targets: new Uint32Array(cellsSection) };
+        const cells = cellsSection ? { address: this.nativeAlloc(cellsSection.byteLength), targets: new Uint32Array(cellsSection) } : undefined;
         if (cells) this.callCells.add(cells, pc => this.lookup(pc));
         const instance = new WebAssembly.Instance(module, {env: {
             memory: this.memory, table: this.table, table_base: base, lookup_l1: this.lookupL1,
