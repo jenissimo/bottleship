@@ -48,8 +48,8 @@ import {
     type BinkPlaneTarget,
 } from "./bink-frame-buffers";
 import {
-    BINK_HEADER_BYTES, BINK_OPEN_ALPHA, BINKREALTIME_SIZE, BRT, BinkRealtimeRing,
-    binkOpenFlags, findBinkKeyFrame, parseBinkHeader, readBinkFrameIndex,
+    BINK_HEADER_BYTES, BINK_OPEN_ALPHA, BINK_OPEN_WILL_LOOP, BINKREALTIME_SIZE, BRT, BinkRealtimeRing,
+    binkOpenFlags, findBinkKeyFrame, parseBinkHeader, readBinkFrameIndex, readBinkOpenOptions, type BinkOpenOptions,
 } from "./bink-header";
 import { reportSoundFailure } from "../core/audio/host-audio";
 
@@ -470,24 +470,29 @@ interface BinkBufferSession {
     destY: number;
 }
 
+/** bink.h: BinkStartAsyncThread takes 0 to 7. */
+const BINK_ASYNC_THREADS = 8;
+
 /** Size of the string BinkGetError points at. */
 const BINK_ERROR_BYTES = 256;
 
 export const BINKW32_FIELDS = {
     name: 'transient', exports: 'host', process: 'host', sessions: 'transient', lastSurfaceBpp: 'save', layout: 'derive',
     buildResolution: 'derive', binkBuffers: 'transient', ddPrimary: 'save', pendingIoSize: 'save', apiCallLog: 'transient',
-    errorPtr: 'derive',
+    errorPtr: 'derive', asyncThreads: 'save', asyncStops: 'save',
 } as const satisfies Record<string, FieldPolicy>;
 
 export interface BinkW32State {
     lastSurfaceBpp: number;
     ddPrimary: number;
     pendingIoSize: number;
+    asyncThreads: number;
+    asyncStops: number;
 }
 
 export const BINKW32_SCHEMA = {
     module: BINKW32_FIELDS,
-    state: stateKeys<BinkW32State>({ lastSurfaceBpp: true, ddPrimary: true, pendingIoSize: true }),
+    state: stateKeys<BinkW32State>({ lastSurfaceBpp: true, ddPrimary: true, pendingIoSize: true, asyncThreads: true, asyncStops: true }),
 };
 
 export class BinkW32 implements IModule {
@@ -521,6 +526,11 @@ export class BinkW32 implements IModule {
      * for ABI faithfulness but don't use it to actually size any buffer.
      */
     private pendingIoSize: number = 0;
+
+    /** Which of Bink's decode threads the program has started, by bit; and which it has asked to stop. There are none:
+     *  the engine decodes a frame within the call that asks for it. */
+    private asyncThreads = 0;
+    private asyncStops = 0;
 
     /** Diagnostic: log first N API calls per session to trace game's video loop pattern */
     private apiCallLog: Map<number, number> = new Map();
@@ -1029,10 +1039,34 @@ export class BinkW32 implements IModule {
         }
     }
 
-    /**
-     * Read the first `count` bytes of a VFS file — enough for a container header, without
-     * pulling a 100 MB clip into memory to learn its dimensions.
-     */
+    /** A Bink stream inside a file: its header says how long it is. */
+    private async readStreamAt(path: string, start: number, label: string): Promise<Uint8Array | null> {
+        const vfs = System.getInstance().fileSystem;
+        // A handle of our own, because a prefetch or a buffer of the program's may stand somewhere else.
+        const handle = await vfs.open(path, 0x80000000 /* GENERIC_READ */, 3 /* OPEN_EXISTING */);
+        if (!handle) {
+            Logger.warn(LogCategory.SYSTEM, `BinkOpen(${label}): failed to open fresh handle`);
+            return null;
+        }
+        vfs.setPosition(handle, start, 0);
+        const header = await vfs.read(handle, 8);
+        const sig = String.fromCharCode(...header.subarray(0, 3));
+        if (header.length < 8 || sig !== "BIK") {
+            Logger.warn(LogCategory.SYSTEM, `BinkOpen(${label}): bad signature "${sig}" at offset ${start}`);
+            return null;
+        }
+        const size = (header[4]! | header[5]! << 8 | header[6]! << 16 | header[7]! << 24) >>> 0;
+        const rest = await vfs.read(handle, size);
+        if (!rest || rest.length === 0) {
+            Logger.warn(LogCategory.SYSTEM, `BinkOpen(${label}): read stalled at 8/${size + 8} bytes`);
+            return null;
+        }
+        const bytes = new Uint8Array(size + 8);
+        bytes.set(header);
+        bytes.set(rest, 8);
+        return bytes;
+    }
+
     private usesFileHandle(nameOrHandle: number, flags: number): boolean {
         // Older SDKs used a different bit for BINKFILEHANDLE. The bit was reused by
         // later SDKs, so require a live file handle before treating it as the old ABI.
@@ -1041,12 +1075,17 @@ export class BinkW32 implements IModule {
                 !!System.getInstance().resourceProvider.getFileHandle(nameOrHandle)?.vfsHandle);
     }
 
-    private async readVfsHeader(path: string, count: number): Promise<Uint8Array | null> {
+    /**
+     * Read `count` bytes of a VFS file — enough for a container header, without
+     * pulling a 100 MB clip into memory to learn its dimensions.
+     */
+    private async readVfsHeader(path: string, count: number, start: number): Promise<Uint8Array | null> {
         try {
             const vfs = System.getInstance().fileSystem;
-            if (vfs.getFileSize(path) < count) return null;
+            if (vfs.getFileSize(path) < start + count) return null;
             const handle = await vfs.open(path, 0x80000000 /* GENERIC_READ */, 3 /* OPEN_EXISTING */);
             if (!handle) return null;
+            if (start) vfs.setPosition(handle, start, 0);
             const data = await vfs.read(handle, count);
             return data.length >= count ? data : null;
         } catch (e) {
@@ -1069,7 +1108,7 @@ export class BinkW32 implements IModule {
      * Dimensions come from the 44-byte Bink header rather than being invented: a guest
      * sizes its video panel from HBINK before the first frame.
      */
-    private async openSkippedBink(mem: Uint8Array, namePtr: number, flags: number): Promise<number> {
+    private async openSkippedBink(mem: Uint8Array, namePtr: number, flags: number, options: BinkOpenOptions): Promise<number> {
         await this.ensureLayout();
         const isFileHandle = this.usesFileHandle(namePtr, flags);
 
@@ -1085,14 +1124,14 @@ export class BinkW32 implements IModule {
             // resolve to a different overlay/archive member after the guest has advanced the
             // original handle, while Win32 DuplicateHandle preserves the backing object and
             // starts the duplicate at the requested cursor.
-            const temp = vfs.duplicateHandle(wrapper.vfsHandle, wrapper.position);
+            const temp = vfs.duplicateHandle(wrapper.vfsHandle, options.fileOffset ?? wrapper.position);
             const data = await vfs.read(temp, BINK_HEADER_BYTES);
             header = data.length >= BINK_HEADER_BYTES ? data : null;
         } else {
             const rawName = this.readCString(mem, namePtr);
             if (!rawName) return 0;
             label = `"${rawName}"`;
-            header = await this.readVfsHeader(rawName, BINK_HEADER_BYTES);
+            header = await this.readVfsHeader(rawName, BINK_HEADER_BYTES, options.fileOffset ?? 0);
         }
 
         const parsed = header && parseBinkHeader(header);
@@ -1138,7 +1177,7 @@ export class BinkW32 implements IModule {
             lastCopyAtMs: 0,
             hasBufferApiHint: false, hasPointerFault: false,
             videoOn: false,
-            ioSize: this.pendingIoSize,
+            ioSize: options.ioSize,
             frameRate, frameRateDiv, openFlags,
             frameBuffers: 0, frameBuffersFault: false, frameIndex: null, ioSuspended: 0,
             realtime: new BinkRealtimeRing(fps > 0 ? 1000 / fps : 1, fps),
@@ -1255,7 +1294,10 @@ export class BinkW32 implements IModule {
     captureSavestate(): BinkW32State {
         if (this.sessions.size > 0) throw new Error(`binkw32: ${this.sessions.size} open Bink file(s) are not part of a v1 savestate`);
         if (this.binkBuffers.size > 0) throw new Error(`binkw32: ${this.binkBuffers.size} open BinkBuffer(s) are not part of a v1 savestate`);
-        return { lastSurfaceBpp: this.lastSurfaceBpp, ddPrimary: this.ddPrimary, pendingIoSize: this.pendingIoSize };
+        return {
+            lastSurfaceBpp: this.lastSurfaceBpp, ddPrimary: this.ddPrimary, pendingIoSize: this.pendingIoSize,
+            asyncThreads: this.asyncThreads, asyncStops: this.asyncStops,
+        };
     }
 
     restoreSavestate(s: BinkW32State): void {
@@ -1268,12 +1310,18 @@ export class BinkW32 implements IModule {
         this.lastSurfaceBpp = s.lastSurfaceBpp;
         this.ddPrimary = s.ddPrimary;
         this.pendingIoSize = s.pendingIoSize;
+        this.asyncThreads = s.asyncThreads;
+        this.asyncStops = s.asyncStops;
     }
 
     registerSavestate(): () => void {
+        const withoutThreads = (saved: SaveValue): SaveValue => ({ ...saved as Record<string, SaveValue>, asyncThreads: 0, asyncStops: 0 });
         return savestateParticipants.add({
-            id: 'binkw32', version: 2, order: 73, covers: ['binkw32'], schema: BINKW32_SCHEMA as unknown as SaveValue,
-            migrations: { 1: { schemaHash: 'c59f0330c1e29a8c', migrate: saved => saved } },
+            id: 'binkw32', version: 3, order: 73, covers: ['binkw32'], schema: BINKW32_SCHEMA as unknown as SaveValue,
+            migrations: {
+                1: { schemaHash: 'c59f0330c1e29a8c', migrate: withoutThreads },
+                2: { schemaHash: '9634e147729ad3c9', migrate: withoutThreads },
+            },
             capture: () => {
                 try {
                     return this.captureSavestate() as unknown as SaveValue;
@@ -1435,15 +1483,12 @@ export class BinkW32 implements IModule {
         };
 
         // в”Ђв”Ђ BinkOpen(const char* name, DWORD flags) → HBINK в”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђ
-        const openBink: ThunkImplementation = async (_ctx, mem, args) => {
-            const namePtr = args[0];
-            const flags   = args[1];
-
+        const openBink = async (mem: Uint8Array, namePtr: number, flags: number, options: BinkOpenOptions): Promise<number> => {
             // skipVideo must preserve the successful-open contract: a NULL HBINK would route
             // the guest through an error path, while an already-complete stream lets normal
             // completion handling run without exposing a decodable video frame.
             if (EmulatorConfig.getInstance().skipVideo) {
-                return await this.openSkippedBink(mem, namePtr, flags);
+                return await this.openSkippedBink(mem, namePtr, flags, options);
             }
 
             await this.ensureLayout();
@@ -1465,54 +1510,15 @@ export class BinkW32 implements IModule {
                     return 0;
                 }
                 const filePath = wrapper.vfsHandle.path;
-                const startPos = wrapper.position;
+                const startPos = options.fileOffset ?? wrapper.position;
                 label = `HANDLE=0x${namePtr.toString(16)} (${filePath}@${startPos})`;
                 soundName = `${filePath}@${startPos}`;
 
-                // Open a FRESH VFS handle to avoid shared buffer/prefetch state issues
-                // with the game's handle. The game seeked to the Bink offset; we read from there.
-                const vfs = sys.fileSystem;
-                const GENERIC_READ = 0x80000000;
-                const OPEN_EXISTING = 3;
-                const tempHandle = await vfs.open(filePath, GENERIC_READ, OPEN_EXISTING);
-                if (!tempHandle) {
-                    Logger.warn(LogCategory.SYSTEM, `BinkOpen(${label}): failed to open fresh handle`);
-                    return 0;
-                }
-
-                // Seek to the Bink stream position and read the 8-byte header
-                vfs.setPosition(tempHandle, startPos, 0);
-                const header = await vfs.read(tempHandle, 8);
-                if (header.length < 8) {
-                    Logger.warn(LogCategory.SYSTEM, `BinkOpen(${label}): couldn't read 8-byte header`);
-                    return 0;
-                }
-                const sig = String.fromCharCode(header[0], header[1], header[2]);
-                if (sig !== "BIK") {
-                    Logger.warn(LogCategory.SYSTEM,
-                        `BinkOpen(${label}): bad signature "${sig}" at offset ${startPos}`);
-                    return 0;
-                }
-                const dataSize = header[4] | (header[5] << 8) | (header[6] << 16) | ((header[7] << 24) >>> 0);
-                const totalSize = dataSize + 8;
-                Logger.log(LogCategory.SYSTEM,
-                    `BinkOpen(${label}): sig=${sig}${String.fromCharCode(header[3])} dataSize=${dataSize} totalSize=${totalSize}`);
-
-                // Read the remaining bytes
-                console.log(`[BINK] BinkOpen: header OK, reading remaining ${totalSize - 8} bytes...`);
-                bytes = new Uint8Array(totalSize);
-                bytes.set(header, 0);
-                const remaining = await vfs.read(tempHandle, totalSize - 8);
-                console.log(`[BINK] BinkOpen: read returned ${remaining?.length ?? 'null'} bytes`);
-                if (!remaining || remaining.length === 0) {
-                    Logger.warn(LogCategory.SYSTEM,
-                        `BinkOpen(${label}): read stalled at 8/${totalSize} bytes`);
-                    return 0;
-                }
-                bytes.set(remaining, 8);
+                bytes = await this.readStreamAt(filePath, startPos, label);
+                if (!bytes) return 0;
 
                 // Advance the game's handle past the Bink data (real Bink library does this)
-                wrapper.seek(startPos + totalSize);
+                wrapper.seek(startPos + bytes.length);
             } else {
                 const namePreview = namePtr ? this.readCString(mem, namePtr) : "(null)";
                 console.log(`[BINK] BinkOpen("${namePreview}", flags=0x${flags.toString(16)})`);
@@ -1528,7 +1534,7 @@ export class BinkW32 implements IModule {
 
                 Logger.log(LogCategory.SYSTEM,
                     `BinkOpen("${rawName}", flags=0x${flags.toString(16)}) …`);
-                bytes = await this.readVfsFile(rawName);
+                bytes = options.fileOffset ? await this.readStreamAt(rawName, options.fileOffset, label) : await this.readVfsFile(rawName);
                 if (!bytes) {
                     Logger.warn(LogCategory.SYSTEM,
                         `BinkOpen("${rawName}"): file not found, skipping video`);
@@ -1548,9 +1554,10 @@ export class BinkW32 implements IModule {
                 if (!info) { videoEngine.close(engineHandle); return 0; }
                 const header = parseBinkHeader(bytes);
                 // A file without a rate still needs one: the guest divides by these.
-                const stated = !!header?.frameRate;
-                const frameRate = stated ? header!.frameRate : Math.round(info.fps) || 15;
-                const frameRateDiv = stated ? header!.frameRateDiv : 1;
+                const stated = options.frameRate ?? (header?.frameRate ? { rate: header.frameRate, div: header.frameRateDiv } : null);
+                const frameRate = stated?.rate || Math.round(info.fps) || 15;
+                const frameRateDiv = stated?.div ?? 1;
+                const fps = options.frameRate ? frameRate / frameRateDiv : info.fps;
                 const openFlags = binkOpenFlags(flags, header?.videoFlags ?? 0);
 
                 /* Allocate guest BinkHandle struct */
@@ -1573,7 +1580,7 @@ export class BinkW32 implements IModule {
                 const session: BinkSession = {
                     guestPtr, engineHandle,
                     width:  info.width, height: info.height,
-                    frameCount: info.frameCount, fps: info.fps,
+                    frameCount: info.frameCount, fps,
                     lastFrameMs: 0, paused: false, loggedCopy: false, eof: false,
                     audioCtrl: null, lastPlayCursor: 0,
                     audioWrapCount: 0, audioBaselineMs: -1,
@@ -1596,7 +1603,7 @@ export class BinkW32 implements IModule {
                     hasBufferApiHint: false,
                     hasPointerFault: false,
                     videoOn: true,
-                    ioSize:  this.pendingIoSize,
+                    ioSize:  options.ioSize,
                     frameRate, frameRateDiv, openFlags,
                     frameBuffers: 0, frameBuffersFault: false, ioSuspended: 0,
                     frameIndex: header ? readBinkFrameIndex(bytes, header) : null,
@@ -1616,7 +1623,7 @@ export class BinkW32 implements IModule {
                     guestHandle: guestPtr,
                     width: info.width,
                     height: info.height,
-                    fps: info.fps,
+                    fps,
                 });
                 console.log(`[BINK] BinkOpen → 0x${guestPtr.toString(16)} ${info.width}×${info.height} ${info.fps.toFixed(1)}fps ${info.frameCount}f audio=${!!sab}`);
 
@@ -1632,11 +1639,18 @@ export class BinkW32 implements IModule {
             }
         };
 
-        this.exports["_BinkOpen@8"] = (async (ctx, mem, args) => {
-            const result = await openBink(ctx, mem, args);
-            if (result === 0) this.setError("Error opening file.");
-            else if (typeof result === "number") this.setError("");
+        const opened = (result: number): number => {
+            this.setError(result === 0 ? "Error opening file." : "");
             return result;
+        };
+        this.exports["_BinkOpen@8"] = (async (_ctx, mem, args) =>
+            opened(await openBink(mem, args[0]!, args[1]!, { fileOffset: null, frameRate: null, ioSize: this.pendingIoSize }))) as ThunkImplementation;
+
+        this.exports["_BinkOpenWithOptions@12"] = (async (_ctx, mem, args) => {
+            const at = args[1]! >>> 0, flags = args[2]! >>> 0;
+            const options = readBinkOpenOptions(flags, offset => (at ? Mem.readUint32(at + offset) : null) ?? 0xffffffff);
+            if (options.ownIo) Logger.warn(LogCategory.SYSTEM, "[BinkW32] BinkOpenWithOptions: the program's own file functions are not called, the name is opened as a file");
+            return opened(await openBink(mem, args[0]!, flags, options));
         }) as ThunkImplementation;
 
         // в”Ђв”Ђ BinkDoFrame(HBINK) в”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђ
@@ -1668,6 +1682,37 @@ export class BinkW32 implements IModule {
                 });
             }
             return 0;
+        };
+
+        // ── Frames on Bink's own threads ─────────────────────────────────────────
+        // The engine decodes within BinkDoFrame, so a frame is done when it has been asked for and no wait is long.
+        const isAsyncThread = (mask: number, thread: number): boolean => thread >>> 0 < BINK_ASYNC_THREADS && (mask >> thread & 1) !== 0;
+        this.exports["_BinkStartAsyncThread@8"] = (_ctx, _mem, args) => {
+            const thread = args[0]! >>> 0;
+            if (thread >= BINK_ASYNC_THREADS || isAsyncThread(this.asyncThreads, thread)) return 0;
+            this.asyncThreads |= 1 << thread;
+            return 1;
+        };
+        // Two threads share the work: one that does not run is an error, but the other decodes.
+        this.exports["_BinkDoFrameAsync@12"] = (ctx, mem, args) => {
+            if (!args[0]) return 0;
+            const first = isAsyncThread(this.asyncThreads, args[1]!);
+            if (!first) this.setError("Invalid thread number.");
+            if (!first && !isAsyncThread(this.asyncThreads, args[2]!)) return 0;
+            this.exports["_BinkDoFrame@4"]!(ctx, mem, args);
+            return 1;
+        };
+        this.exports["_BinkDoFrameAsyncWait@8"] = () => 1;
+        this.exports["_BinkRequestStopAsyncThread@4"] = (_ctx, _mem, args) => {
+            if (!isAsyncThread(this.asyncThreads, args[0]!)) return 0;
+            this.asyncThreads &= ~(1 << args[0]!);
+            this.asyncStops |= 1 << args[0]!;
+            return 1;
+        };
+        this.exports["_BinkWaitStopAsyncThread@4"] = (_ctx, _mem, args) => {
+            if (!isAsyncThread(this.asyncStops, args[0]!)) return 0;
+            this.asyncStops &= ~(1 << args[0]!);
+            return 1;
         };
 
         // ── BinkGetFrameBuffersInfo(HBINK, BINKFRAMEBUFFERS*) ───────────────────
@@ -1789,6 +1834,16 @@ export class BinkW32 implements IModule {
         // succeeds with nothing to do — but it must say so, because 0 means "no sound
         // system" and the guest then plays the movie mute.
         this.exports["_BinkOpenDirectSound@4"] = (_ctx, _mem, _args) => 1;
+        this.exports["_BinkOpenXAudio2@4"] = (_ctx, _mem, _args) => 1;
+
+        // BinkSetWillLoop(HBINK, onoff): lets Bink read the start again ahead of the end. The program sees the open flag.
+        this.exports["_BinkSetWillLoop@8"] = (_ctx, _mem, args) => {
+            const bink = args[0]!, s = this.sessions.get(bink);
+            if (!s) return 0;
+            const at = bink + this.layout.openFlags, m = this.getMemory(), flags = this.readU32(m, at) & ~BINK_OPEN_WILL_LOOP;
+            this.writeU32(m, at, args[1] ? flags | BINK_OPEN_WILL_LOOP : flags);
+            return 0;
+        };
 
         // в”Ђв”Ђ BinkCopyToBuffer(HBINK, void* buf, pitch, h, x, y, flags) в”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђ
         this.exports["_BinkCopyToBuffer@28"] = (_ctx, _mem, args) => {
@@ -2319,5 +2374,7 @@ export class BinkW32 implements IModule {
         this.layout = BINK_LAYOUT_DEFAULT;
         this.buildResolution = null;
         this.pendingIoSize = 0;
+        this.asyncThreads = 0;
+        this.asyncStops = 0;
     }
 }

@@ -203,6 +203,8 @@ export const GL_ONE_MINUS_DST_ALPHA = 0x0305;
 export const GL_DST_COLOR = 0x0306;
 export const GL_ONE_MINUS_DST_COLOR = 0x0307;
 export const GL_SRC_ALPHA_SATURATE = 0x0308;
+export const GL_CONSTANT_COLOR = 0x8001;
+export const GL_CONSTANT_ALPHA = 0x8003;
 export const GL_FUNC_ADD = 0x8006;
 export const GL_FUNC_REVERSE_SUBTRACT = 0x800B;
 

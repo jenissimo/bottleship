@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { GLCommandStream, GLVertexArena, type OpenGLContext } from "../../src/worker/modules/opengl32/context";
+import { GLFrameData } from "../../src/worker/modules/opengl32/frame-data";
 import { OpenGLPresenter } from "../../src/worker/modules/opengl32/presenter";
 import { framePacer } from "../../src/worker/core/frame-pacer";
 import { System } from "../../src/worker/core/system";
@@ -10,7 +11,7 @@ let rafCallbacks: FrameRequestCallback[] = [];
 
 function context(): OpenGLContext {
     return {
-        frameId: 0, commands: new GLCommandStream(), vertArena: new GLVertexArena(16), textures: new Map(),
+        frameId: 0, commands: new GLCommandStream(), vertArena: new GLVertexArena(16), frame: new GLFrameData(), textures: new Map(),
         frameSnapshot: { frameId: 0, presents: 0, drawCalls: 0, clearCalls: 0, texUploads: 0, vertexCount: 0 },
     } as unknown as OpenGLContext;
 }

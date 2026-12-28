@@ -650,10 +650,10 @@ describe("opengl32 savestate participant", () => {
         expect(restored.ctx.compilingCommands).toEqual(r.ctx.compilingCommands);
     });
 
-    test("the schema is version 9 with a pinned hash", () => {
+    test("the schema is version 10 with a pinned hash", () => {
         const r = makeRig();
-        expect(r.participant.version).toBe(9);
-        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 9, schemaHash: "e1272934aea649c6" });
+        expect(r.participant.version).toBe(10);
+        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 10, schemaHash: "fb415f824edae212" });
     });
 });
 

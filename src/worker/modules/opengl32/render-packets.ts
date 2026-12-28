@@ -2,13 +2,15 @@ import type { WebGPUBackend } from "../../backends/webgpu/webgpu-backend";
 import { OpenGLBackendExecutor } from "../../backends/webgpu/opengl/opengl-backend-executor";
 import { GLCommandStream, type GLTextureObject } from "./context";
 import type { GLWorkExecutorAudit } from "./work-digest";
+import type { GLFramePacket } from "./frame-data";
 import type { RenderPacketReply } from "../../render/split/render-packets";
 import { getPresentRect, type PublishedPresentRect } from "../../backends/webgpu/shared/present-geometry";
 
 export type OpenGLPacket =
     | { type: "frame"; width: number; height: number; present: boolean; audit: boolean;
         count: number; i32: Int32Array; f32: Float32Array; vertices: Float32Array;
-        changed: GLTextureObject[]; removed: number[]; resetTextures?: boolean; redefinitions?: GLCommandStream["redefinitions"] }
+        changed: GLTextureObject[]; removed: number[]; resetTextures?: boolean; redefinitions?: GLCommandStream["redefinitions"];
+        programs?: GLFramePacket | null }
     | { type: "texture-read"; id: number }
     | { type: "read"; x: number; y: number; width: number; height: number }
     | { type: "seed"; rgba: Uint8Array; width: number; height: number }
@@ -20,6 +22,8 @@ export interface OpenGLFrameReply {
     audit?: GLWorkExecutorAudit;
     space: ReturnType<OpenGLBackendExecutor["getRenderSpace"]>;
     rect: PublishedPresentRect | null;
+    /** Buffers or programs that the frame counted on were not there. */
+    objectsLost?: boolean;
 }
 
 type Renderer = { executor: OpenGLBackendExecutor; commands: GLCommandStream; textures: Map<number, GLTextureObject> };
@@ -64,8 +68,10 @@ export async function replayOpenGLPacket(
         ? { encodedDraws: 0, encodedVertices: 0, submissions: 0, fallback: false }
         : undefined;
     if (canvas && packet.present) backend.ensureCanvasConfigured();
-    const submitted = executor.executeFrame({ commands, vertArena: packet.vertices, textures }, audit, packet.present);
+    let objectsLost = false;
+    executor.onObjectsLost = () => { objectsLost = true; };
+    const submitted = executor.executeFrame({ commands, vertArena: packet.vertices, textures, programs: packet.programs }, audit, packet.present);
     const bitmap = submitted && packet.present ? canvas?.transferToImageBitmap() ?? null : null;
-    const value: OpenGLFrameReply = { submitted, bitmap, audit, space: executor.getRenderSpace(), rect: bitmap ? getPresentRect() : null };
+    const value: OpenGLFrameReply = { submitted, bitmap, audit, space: executor.getRenderSpace(), rect: bitmap ? getPresentRect() : null, objectsLost };
     return { value, transfer: bitmap ? [bitmap] : [] };
 }

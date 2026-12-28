@@ -12,7 +12,7 @@
 
 import {
     createAudioRingBuffer, getCtrl, setCtrl, CTRL_BLOCK_BYTES, CTRL_DATA_LENGTH, CTRL_FLAGS, CTRL_FREQUENCY, CTRL_PLAY_CURSOR,
-    CTRL_STATE, CTRL_WRITE_CURSOR, FLAG_CIRCULAR, FLAG_STREAMING, MIX_HISTORY_FRAMES, STATE_PAUSED, STATE_PLAYING,
+    CTRL_RESERVED, CTRL_STATE, CTRL_WRITE_CURSOR, FLAG_CIRCULAR, FLAG_STREAMING, MIX_HISTORY_FRAMES, STATE_PAUSED, STATE_PLAYING,
     type AudioRingFormat,
 } from "../../../audio/audio-ring-buffer";
 import { registerHostRing, unregisterHostRing, type SoundOrigin } from "./host-audio";
@@ -77,6 +77,8 @@ export class SoundQueue<S extends QueuedSound> {
     private skipped = 0;
     private running = false;
     private announced = false;
+    /** Part of a frame that playUnheard() has left over. */
+    private unheard = 0;
 
     constructor(readonly id: number, format: AudioRingFormat, origin: SoundOrigin, private readonly events: SoundQueueEvents<S> = {}, aheadMs = 400) {
         this.frameBytes = format.channels * (format.bitsPerSample >> 3);
@@ -98,6 +100,14 @@ export class SoundQueue<S extends QueuedSound> {
 
     /** Source frames that have played since the queue was made. */
     get framesPlayed(): number { return this.head - this.skipped; }
+
+    /** What plays from here on if nothing else is submitted. */
+    get framesToCome(): number {
+        const [run] = this.runs, turns = (sound: S, loops: number): number => loops > 0 ? sound.end - sound.loopEnd + loops * (sound.loopEnd - sound.loopBegin) : 0;
+        let frames = run ? run.to - this.head + missing(run) + turns(run.entry.sound, run.loops) : 0;
+        for (const { sound, loops } of run ? this.entries.slice(1) : this.entries) frames += (loops > 0 ? sound.loopEnd : sound.end) - sound.begin + turns(sound, loops);
+        return Math.max(0, frames);
+    }
 
     submit(sound: S): void {
         this.entries.push({ sound, loops: sound.loopEnd > sound.loopBegin ? sound.loops : 0 });
@@ -123,6 +133,15 @@ export class SoundQueue<S extends QueuedSound> {
         if (this.running && this.written - this.position() <= this.ahead * REFILL_BELOW) this.fill();
         this.announce();
         setCtrl(this.ring, CTRL_STATE, this.written > this.position() ? STATE_PLAYING : STATE_PAUSED);
+    }
+
+    /** While the host's sound output does not run: the mixer's position goes on by `ms` without it. Then call pump(). */
+    playUnheard(ms: number): void {
+        if (getCtrl(this.ring, CTRL_STATE) !== STATE_PLAYING) return;
+        const exact = this.unheard + ms * getCtrl(this.ring, CTRL_FREQUENCY) / 1000, frames = Math.floor(exact);
+        this.unheard = exact - frames;
+        setCtrl(this.ring, CTRL_PLAY_CURSOR, Math.min(this.written, this.position() + frames) % this.capacity * this.frameBytes);
+        setCtrl(this.ring, CTRL_RESERVED, 1);
     }
 
     /** Ends all sounds, or all but the first. */

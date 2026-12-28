@@ -68,6 +68,9 @@ export interface GLFrameCapture {
     i32: Int32Array;
     f32: Float32Array;
     verts: Float32Array;
+    /** Descriptions of the pipelines by number (pipeline-key.ts), and what the program draws link to. */
+    pipelines: Map<number, Int32Array>;
+    links: Int32Array;
     drawEmissions: GLDrawEmissionCapture[];
     emissionCoverage: { enabled: boolean; limit: number; dropped: number; commandsBeforeArm: number | null };
 }
@@ -127,6 +130,8 @@ export function captureGLFrameIfArmed(ctx: OpenGLContext, drawableW: number, dra
         i32: new Int32Array(ctx.commands.i32.subarray(0, n * CMD_I32)),
         f32: new Float32Array(ctx.commands.f32.subarray(0, n * CMD_F32)),
         verts: new Float32Array(ctx.vertArena.data.subarray(0, ctx.vertArena.used)),
+        pipelines: ctx.frame.pipelineKeys(),
+        links: ctx.frame.links.slice(0, ctx.frame.linkCount),
         drawEmissions: emissions ?? [],
         emissionCoverage: { enabled: emissions !== null, limit: emissionLimit, dropped, commandsBeforeArm },
     };
