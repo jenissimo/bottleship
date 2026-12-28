@@ -442,6 +442,7 @@ export const enum TimerKind {
     MSS_HEARTBEAT = 14,
     MIDI_SYNTH = 15,
     REGISTERED_WAIT = 16,
+    XAUDIO2_PASS = 17,
 }
 
 // ─── Scheduler Configuration ────────────────────────────────────────────────────
