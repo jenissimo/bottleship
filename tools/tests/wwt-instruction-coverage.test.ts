@@ -415,6 +415,26 @@ for (const [dst, src] of [[0x0010, 0x0023], [0x002b, 0x0008], [0x1233, 0x0001]])
     });
 }
 
+// 0x67 on loop/loope/loopne in 32-bit code counts in cx and leaves the upper half of ecx alone.
+for (const [name, opcode, count, iterations, left] of [
+    ["loop", 0xe2, 3, 3, 0],
+    ["loop from cx = 0 wraps within cx", 0xe2, 0, 0x10000, 0],
+    ["loope stops when ZF is clear", 0xe1, 3, 1, 2],
+    ["loopne runs while ZF is clear", 0xe0, 3, 3, 0],
+] as const) {
+    cases.push({
+        name: `addr16 ${name}`, input: [], output: 8,
+        body: [
+            0xb9, ...le32(0x12340000 | count),              // mov ecx, 0x1234nnnn
+            0x31, 0xc0,                                     // xor eax, eax
+            0x40,                                           // inc eax (leaves ZF clear)
+            0x67, opcode, 0xfc,                             // loop cx, back to inc
+            0x89, 0x07, 0x89, 0x4f, 0x04,                   // mov [edi], eax; mov [edi+4], ecx
+        ],
+        expect: () => [...le32(iterations), ...le32((0x12340000 | left) >>> 0)],
+    });
+}
+
 // maskmovq / maskmovdqu: only bytes whose mask byte has bit 7 set are written at ds:[edi].
 const MASK = [0x80, 0x00, 0xff, 0x7f, 0x81, 0x01, 0xc0, 0x40, 0x00, 0x80, 0x7f, 0xfe, 0x01, 0x80, 0x00, 0xff];
 const DATA = Array.from({ length: 16 }, (_, i) => 0x10 + i);
