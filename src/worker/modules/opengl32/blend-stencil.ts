@@ -8,7 +8,7 @@ import {
 } from "./constants";
 import { capabilitiesOf } from "./capabilities";
 import type { OpenGLContext } from "./context";
-import { bitsToF32 } from "./immediate";
+import { bitsToF32 } from "./by-value";
 import { fail } from "./objects";
 
 const GL_BLEND_EQUATION = 0x8009;
