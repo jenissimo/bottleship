@@ -43,22 +43,23 @@ export default function SettingsGraphicsSection({
         </select>
       </SettingsRow>
 
-      <SettingsRow title="Lock fullscreen aspect" hint="Letterbox to a fixed aspect ratio in fullscreen.">
+      <SettingsRow title="Lock fullscreen aspect" hint="Keep the shape of the picture in fullscreen, with bars beside it. Off: stretch it over the screen.">
         <Toggle
           checked={uiSettings.lockFullscreenAspect}
           onChange={(v) => onUiChange({ lockFullscreenAspect: v })}
         />
       </SettingsRow>
 
-      <SettingsRow title="Fullscreen aspect" hint="Target ratio when the aspect lock is on.">
+      <SettingsRow title="Fullscreen aspect" hint="Shape of the picture when the aspect lock is on.">
         <select
           style={{ width: 120, padding: 8 }}
-          value={uiSettings.fullscreenAspectPreset}
+          value={uiSettings.fullscreenAspect}
           disabled={!uiSettings.lockFullscreenAspect}
           onChange={(e) =>
-            onUiChange({ fullscreenAspectPreset: e.target.value as UiSettings["fullscreenAspectPreset"] })
+            onUiChange({ fullscreenAspect: e.target.value as UiSettings["fullscreenAspect"] })
           }
         >
+          <option value="game">As the game</option>
           <option value="4:3">4:3</option>
           <option value="16:9">16:9</option>
           <option value="16:10">16:10</option>

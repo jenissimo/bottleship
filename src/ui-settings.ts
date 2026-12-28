@@ -3,7 +3,9 @@
 // wired settings — distinct from the per-game manifest and from QualityConfig (the
 // HLE→WebGPU quality knobs, persisted separately under its own key).
 
-export type FullscreenAspectPreset = "4:3" | "16:9" | "16:10";
+/** Shape of the picture in fullscreen; `game`: the shape of the resolution that the game has set. */
+export type FullscreenAspect = "game" | "4:3" | "16:9" | "16:10";
+export const FULLSCREEN_ASPECTS: FullscreenAspect[] = ["game", "4:3", "16:9", "16:10"];
 export type CanvasFilteringMode = "smooth" | "pixelated";
 
 // Display pacing policy for sub-refresh guests (D2 ~25 fps on a 60 Hz screen).
@@ -26,7 +28,7 @@ export const TOUCH_MODES: TouchMode[] = ["auto", "direct", "trackpad", "off"];
 
 export type UiSettings = {
   lockFullscreenAspect: boolean;
-  fullscreenAspectPreset: FullscreenAspectPreset;
+  fullscreenAspect: FullscreenAspect;
   integerScaling: boolean;
   canvasFiltering: CanvasFilteringMode;
   presentMode: PresentMode;
@@ -53,7 +55,7 @@ export const UI_SETTINGS_STORAGE_KEY = "bottleship_ui_settings_v1";
 
 export const DEFAULT_UI_SETTINGS: UiSettings = {
   lockFullscreenAspect: true,
-  fullscreenAspectPreset: "4:3",
+  fullscreenAspect: "game",
   integerScaling: false,
   canvasFiltering: "smooth",
   presentMode: "off",
@@ -68,6 +70,22 @@ export const DEFAULT_UI_SETTINGS: UiSettings = {
   savestates: false,
 };
 
+/**
+ * Older versions stored `fullscreenAspectPreset`, whose default was 4:3 and which was written with
+ * every other setting: only its other values were somebody's choice.
+ */
+export function storedFullscreenAspect(stored: { fullscreenAspect?: unknown; fullscreenAspectPreset?: unknown }): FullscreenAspect {
+  const known = (value: unknown) => FULLSCREEN_ASPECTS.find((aspect) => aspect === value);
+  const old = known(stored.fullscreenAspectPreset);
+  return known(stored.fullscreenAspect) ?? (old && old !== "4:3" ? old : DEFAULT_UI_SETTINGS.fullscreenAspect);
+}
+
+export function fullscreenAspectSize(aspect: FullscreenAspect, guest: { width: number; height: number }): { w: number; h: number } {
+  if (aspect === "game") return { w: Math.max(1, guest.width), h: Math.max(1, guest.height) };
+  const [w, h] = aspect.split(":").map(Number) as [number, number];
+  return { w, h };
+}
+
 const clamp01 = (n: number): number => (Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : 1);
 
 export function loadUiSettings(): UiSettings {
@@ -79,10 +97,7 @@ export function loadUiSettings(): UiSettings {
     const parsed = JSON.parse(raw) as Partial<UiSettings>;
 
     const lockFullscreenAspect = parsed.lockFullscreenAspect ?? DEFAULT_UI_SETTINGS.lockFullscreenAspect;
-    const fullscreenAspectPreset: FullscreenAspectPreset =
-      parsed.fullscreenAspectPreset === "16:9" || parsed.fullscreenAspectPreset === "16:10" || parsed.fullscreenAspectPreset === "4:3"
-        ? parsed.fullscreenAspectPreset
-        : DEFAULT_UI_SETTINGS.fullscreenAspectPreset;
+    const fullscreenAspect = storedFullscreenAspect(parsed);
     const integerScaling = parsed.integerScaling ?? DEFAULT_UI_SETTINGS.integerScaling;
     const canvasFiltering: CanvasFilteringMode =
       parsed.canvasFiltering === "pixelated" || parsed.canvasFiltering === "smooth"
@@ -109,7 +124,7 @@ export function loadUiSettings(): UiSettings {
 
     return {
       lockFullscreenAspect,
-      fullscreenAspectPreset,
+      fullscreenAspect,
       integerScaling,
       canvasFiltering,
       presentMode,
