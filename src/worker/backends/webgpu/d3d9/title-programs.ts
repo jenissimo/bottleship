@@ -14,7 +14,7 @@ import { RecentModules, withShader, type PipelineRecipe } from "../shared/shader
 import { dxSrgbViewFormat, type SamplerSpec } from "../shared/dx-sampler";
 import { applyStepModes, D3DSTREAMSOURCE_INSTANCEDATA } from "../shared/vertex-streams";
 import {
-    compilePixelShader, compileVertexShader, linkProgram, shaderBytecode,
+    compilePixelShader, compileVertexShader, linkProgram, sampledStages, shaderBytecode,
     type CompiledPs, type CompiledVs, type LinkOptions, type LinkResult,
 } from "./shader";
 import type { ConstantPacking } from "./shader/passes/pack-constants";
@@ -49,8 +49,22 @@ export function linkTitleProgram(program: ProgramLink, vs: CompiledVs, ps: Compi
     // The instance-storage variant takes whole registers out of its slots.
     const packs = program.vsConstantMode !== "instance-storage";
     return linkProgram({
-        ...program, vs, ps, packedConstants: packs ? packing(vs) : null, packedPixelConstants: packs && ps ? packing(ps) : null,
+        ...asSampled(program, vs, ps), vs, ps, packedConstants: packs ? packing(vs) : null, packedPixelConstants: packs && ps ? packing(ps) : null,
     });
+}
+
+/** A source can also name what was bound in stages that its shaders do not sample. The draw that asks
+ *  for the pipeline leaves that out, so its layout must not depend on it. */
+function asSampled(program: ProgramLink, vs: CompiledVs, ps: CompiledPs | null): ProgramLink {
+    const stages = sampledStages(vs, ps, program.ffpStageCount), { cubeMask, volumeMask, vertexVolumeMask, comparisonSamplers } = program;
+    return {
+        ...program,
+        cubeMask: cubeMask === undefined ? undefined : cubeMask & stages.pixel,
+        volumeMask: volumeMask === undefined ? undefined : volumeMask & stages.pixel,
+        vertexVolumeMask: vertexVolumeMask === undefined ? undefined : vertexVolumeMask & stages.vertex,
+        comparisonSamplers: comparisonSamplers instanceof Map
+            ? new Map([...comparisonSamplers as ReadonlyMap<number, { clampDref?: boolean }>].filter(([stage]) => (stages.pixel >> stage) & 1)) : comparisonSamplers,
+    };
 }
 
 /** One layout per stream the declaration spans. A declaration addresses its elements as (stream,
