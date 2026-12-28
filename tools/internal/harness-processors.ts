@@ -3,6 +3,7 @@ import type { HarnessChain } from "../../src/harness/dsl";
 import { processorVerdict, type ProcessorRun } from "../../src/harness/processor-verdict";
 import { sessionArtifactPath } from "../../src/harness/session";
 import { cdpSession } from "../cdp-core";
+import { usualProcessors } from "./processor-advice";
 
 const USAGE = `usage: bun tools/harness.ts processors <bundle.wgb> [--args "<command line>"] [--play <script.ts>] [--warmup <sec>] [--window <sec>] [--pairs <n>]
   --args    command line that takes the game straight into a scene
@@ -31,7 +32,7 @@ function parse(args: string[]) {
     };
 }
 
-/** Runs a bundle with one and with two guest processors in turns, and says whether it has to ask for one. */
+/** Runs a bundle with one and with two guest processors in turns, and says whether it has to ask for a number. */
 export async function compareProcessors(argv: string[], harness: () => HarnessChain): Promise<void> {
     const options = parse(argv);
     if (!options.bundle) throw new Error(USAGE);
@@ -70,7 +71,7 @@ export async function compareProcessors(argv: string[], harness: () => HarnessCh
     } finally {
         await harness().setWorkerFlag("__guestProcessors", null).run();
     }
-    const { needsOne, text } = processorVerdict(runs, sceneHeld);
+    const { ask, text } = processorVerdict(runs, sceneHeld, await usualProcessors(options.bundle));
     console.log(text);
-    if (needsOne) console.log(`  bun tools/wgb.ts patch-manifest "${options.bundle}" emulator.processors 1`);
+    if (ask) console.log(`  bun tools/wgb.ts patch-manifest "${options.bundle}" emulator.processors ${ask}`);
 }

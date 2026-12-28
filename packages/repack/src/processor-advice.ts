@@ -3,11 +3,11 @@
  * on processors of its choice was. One that only creates threads says nothing: a sound library does
  * that too, and a game that binds the whole process to one processor asks for the opposite.
  *
- * The answer is never written into a bundle. A large host gives every game two processors, and only
- * playing shows whether a game cannot stand them.
+ * The answer is never written into a bundle. A large host gives a game two processors, unless its
+ * program is older than PCs with two, and only playing shows whether a game cannot stand them.
  */
 
-import { parsePeImports, readPeHeaders } from "@bottleship/formats/pe";
+import { parsePeImports, predatesTwoProcessors, readPeHeaders } from "@bottleship/formats/pe";
 import type { ZipArchive } from "@bottleship/formats/zip";
 
 const PLACES_A_THREAD = new Set(["SetThreadIdealProcessor", "SetThreadAffinityMask"]);
@@ -39,14 +39,29 @@ export async function imagesThatPlaceThreads(files: Iterable<GameFile>): Promise
     return [...found].sort();
 }
 
+/** Whether the program that the bundle starts is too old to get two processors without being asked for. */
+export async function bundlePredatesTwoProcessors(archive: ZipArchive): Promise<boolean> {
+    const plain = (path: string) => path.replace(/\\/g, "/").replace(/^\/+/, "").toLowerCase();
+    try {
+        const manifest = JSON.parse(new TextDecoder().decode(await archive.readEntry(archive.getEntry("manifest.json")!))) as { entrypoint: string };
+        const program = archive.listEntries().find(entry => plain(entry.name) === plain(manifest.entrypoint));
+        return !!program && program.uncompressedSize <= LARGEST_IMAGE && predatesTwoProcessors(await archive.readEntry(program));
+    } catch {
+        return false;
+    }
+}
+
 export async function bundleProcessorAdvice(archive: ZipArchive): Promise<{ images: string[]; text: string }> {
     const images = await imagesThatPlaceThreads(archive.listEntries().map(entry =>
         ({ name: entry.name, size: entry.uncompressedSize, read: () => archive.readEntry(entry) })));
-    return { images, text: processorAdvice(images) };
+    return { images, text: processorAdvice(images, await bundlePredatesTwoProcessors(archive)) };
 }
 
-export function processorAdvice(images: readonly string[]): string {
-    if (images.length === 0) return "No file of the game places its threads on processors. On a large PC it gets two all the same: if it crashes or hangs there, try it with 1.";
+export function processorAdvice(images: readonly string[], old = false): string {
+    if (images.length === 0) return old
+        ? "The program is older than PCs with two processors, so it gets one. Keep the default."
+        : "No file of the game places its threads on processors. On a large PC it gets two all the same: if it crashes or hangs there, try it with 1.";
     const shown = images.slice(0, 3).join(", ") + (images.length > 3 ? ` and ${images.length - 3} more` : "");
-    return `${shown} ${images.length === 1 ? "places its" : "place their"} threads on processors: made for several. Keep the default.`;
+    const made = `${shown} ${images.length === 1 ? "places its" : "place their"} threads on processors: made for several.`;
+    return old ? `${made} But the program was built with tools from before PCs had two, so it gets one: try it with 2.` : `${made} Keep the default.`;
 }

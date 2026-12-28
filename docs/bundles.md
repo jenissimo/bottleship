@@ -174,7 +174,8 @@ With no override, an omitted `emulator.wwtMode` selects WWT Fast (ABI 11). `wwtM
 A 32-bit game finds two processors, and one of its busy threads runs in a worker of its own. That
 helps games whose threads work at the same time, such as those with a render thread. It needs WWT
 Fast, a Chromium browser on an x86 PC, and at least six processors in that PC. Elsewhere the game
-gets one, and so do Win64 programs.
+gets one, and so do Win64 programs and programs built with tools from before Visual Studio 2005.
+When those were made, PCs had one processor, and nobody could see whether they run on two.
 
 Leave `emulator.processors` out: the emulator decides. The packers never write it. They print
 whether the game's files show that it was made for several processors, and so does
@@ -199,7 +200,8 @@ bun tools/wgb.ts patch-manifest game.wgb emulator.processors 1
 
 After a crash with two processors the emulator tries one at the next start by itself. It goes back to
 two if the game crashes with one as well, and with every new version. `2` in the bundle asks for two
-on smaller PCs too, and after a crash.
+on smaller PCs too, for older programs, and after a crash. Half-Life 2 is an old game that gains from
+it: compare as above, and play for a while before you write `2` into the bundle of another one.
 
 [Performance measurement](performance.md#a-second-guest-processor) has the details, and what to do
 if the game breaks. In the browser the same setting is **Processors** in the import wizard and in

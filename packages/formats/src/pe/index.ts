@@ -44,6 +44,7 @@ export interface PeHeaders {
     peOff: number;
     machine: number;
     is64: boolean;
+    linkerMajor: number;
     imageBase: number;
     sizeOfImage: number;
     entryPointRva: number;
@@ -52,6 +53,17 @@ export interface PeHeaders {
     isDll: boolean;
     sections: PeSection[];
     dataDirectories: PeDataDirectory[];
+}
+
+/**
+ * Whether the program is older than PCs with two processors, which came in the summer of 2005: Visual
+ * Studio has numbered its linker 8 and up since that autumn. TimeDateStamp would say it more directly,
+ * but patches, copy protections and reproducible builds write anything there. The linkers of GNU and
+ * Borland stay below 8 at any age.
+ */
+export function predatesTwoProcessors(image: Uint8Array): boolean {
+    const headers = readPeHeaders(image);
+    return headers !== null && headers.linkerMajor < 8;
 }
 
 /** Cheap magic check — true when the buffer starts a PE image (MZ + valid e_lfanew + PE\0\0). */
@@ -84,6 +96,7 @@ export function readPeHeaders(image: Uint8Array): PeHeaders | null {
     const is64 = magic === PE32PLUS_MAGIC;
     if (optOff + (is64 ? 112 : 96) > image.length) return null;
 
+    const linkerMajor = view.getUint8(optOff + 2);
     const entryPointRva = view.getUint32(optOff + 16, true);
     // PE32+ widens ImageBase to 8 bytes and drops BaseOfData, shifting everything after.
     const imageBase = is64 ? Number(view.getBigUint64(optOff + 24, true)) : view.getUint32(optOff + 28, true);
@@ -125,6 +138,7 @@ export function readPeHeaders(image: Uint8Array): PeHeaders | null {
         peOff,
         machine,
         is64,
+        linkerMajor,
         imageBase,
         sizeOfImage,
         entryPointRva,

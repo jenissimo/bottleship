@@ -1,3 +1,4 @@
+import { predatesTwoProcessors } from "@bottleship/formats/pe";
 import { Logger, LogCategory } from "../../core/logger";
 import type { WwtMode } from "../mode";
 import { secondProcessorIsSuspect } from "./processor-crashes";
@@ -44,12 +45,20 @@ const conditionsHere = (): ProcessorConditions => ({
     isSuspect: secondProcessorIsSuspect,
 });
 
+/** What the default goes by: the image that the process starts with, and whose crashes count. */
+export interface ProcessorGame {
+    id?: string;
+    program?: Uint8Array;
+}
+
 /**
- * How many processors the guest gets: two, unless the bundle says one, the host is too small for them
- * or the game crashed with them. A bundle that asks for two gets them on a small host as well. The
- * worker flag overrides everything but the mode.
+ * How many processors the guest gets: two, unless the bundle says one, the host is too small for them,
+ * the program is older than PCs with two or the game crashed with them. Nobody could try an older one
+ * with two, and races between its threads that hardly ever happened on one processor do there. A bundle
+ * that asks for two gets them all the same, on a small host as well. The worker flag overrides
+ * everything but the mode.
  */
-export async function resolveWwtProcessors(mode: WwtMode, manifest: unknown, gameId?: string, conditions = conditionsHere()): Promise<number> {
+export async function resolveWwtProcessors(mode: WwtMode, manifest: unknown, { id, program }: ProcessorGame = {}, conditions = conditionsHere()): Promise<number> {
     const flag = flagged();
     if (mode !== "fast") return 1;
     if (flag !== undefined) return flag === 2 ? 2 : 1;
@@ -57,7 +66,8 @@ export async function resolveWwtProcessors(mode: WwtMode, manifest: unknown, gam
     if (manifest !== 2) {
         const { hostProcessors } = conditions;
         if (typeof hostProcessors !== "number" || hostProcessors < FEWEST_HOST_PROCESSORS) return 1;
-        if (gameId !== undefined && await conditions.isSuspect(gameId)) {
+        if (program && predatesTwoProcessors(program)) return 1;
+        if (id !== undefined && await conditions.isSuspect(id)) {
             Logger.warn(LogCategory.SYSTEM, "One guest processor: the game crashed with two");
             return 1;
         }

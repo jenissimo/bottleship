@@ -31,7 +31,9 @@ Many games from 2005 on have two busy threads, usually the game itself and its r
 guest in WWT Fast has two processors, and one of these threads runs in a worker of its own:
 Half-Life 2 went from 24 to about 14 ms per frame. The worker starts when the scheduler first finds
 a thread for it, so a game with one busy thread does not pay for it. A host with fewer than six
-processors gives the guest one, unless the bundle says `emulator.processors: 2`.
+processors gives the guest one, unless the bundle says `emulator.processors: 2`. The same goes for a
+program whose linker is older than version 8, that of Visual Studio 2005: races between its threads
+that hardly ever happened on the PCs of its time do happen on two.
 
 **Was the game made for it?** `bun tools/wgb.ts processors game.wgb` looks for programs and libraries
 that place their threads on processors. Games without that sign rarely gain, and may rely on their
@@ -65,7 +67,7 @@ await harness().guestProcessors().run(); // { count: 2, secondRuns: [<thread ids
 ```
 
 `count: 1` with the flag at 2 means that the bundle does not run in the fast CPU mode. The flag overrides
-the bundle, earlier crashes and the look at the host: without it a guest gets two processors only in
+the bundle, the age of the program, earlier crashes and the look at the host: without it a guest gets two processors only in
 Chrome, Edge and other Chromium browsers on an x86 PC.
 An x86 program expects its threads to see each other's stores in order. ARM processors and Safari
 reorder the plain memory accesses that translated code makes. `secondRuns` has one thread if
