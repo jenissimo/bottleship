@@ -3,11 +3,7 @@ import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { Mem } from "../../core/memory/mem-accessor";
 import { OpenGLContext, boundTextureStorageId } from "./context";
 import {
-    GL_NO_ERROR, GL_INVALID_OPERATION, GL_VENDOR, GL_RENDERER, GL_VERSION, GL_EXTENSIONS,
-    GL_MAX_TEXTURE_SIZE, GL_MAX_TEXTURE_UNITS, GL_MAX_MODELVIEW_STACK_DEPTH,
-    GL_MAX_PROJECTION_STACK_DEPTH, GL_MAX_TEXTURE_STACK_DEPTH, GL_MAX_LIGHTS,
-    GL_MAX_CLIP_PLANES, GL_MAX_VIEWPORT_DIMS, GL_MAX_ATTRIB_STACK_DEPTH,
-    GL_MAX_CLIENT_ATTRIB_STACK_DEPTH, GL_MAX_ELEMENTS_VERTICES, GL_MAX_ELEMENTS_INDICES,
+    GL_NO_ERROR, GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE, GL_VENDOR, GL_RENDERER, GL_VERSION, GL_EXTENSIONS,
     GL_VIEWPORT, GL_DEPTH_BITS, GL_STENCIL_BITS,
     GL_DEPTH_RANGE, GL_DEPTH_TEST, GL_BLEND, GL_ALPHA_TEST, GL_CULL_FACE,
     GL_DEPTH_FUNC, GL_DEPTH_WRITEMASK, GL_BLEND_SRC, GL_BLEND_DST, GL_ALPHA_TEST_FUNC,
@@ -29,7 +25,7 @@ import {
     GL_COMPRESSED_LUMINANCE_ALPHA_LATC2_EXT, GL_COMPRESSED_SIGNED_LUMINANCE_ALPHA_LATC2_EXT,
     GL_SAMPLE_BUFFERS, GL_SAMPLES,
     GL_TEXTURE0, GL_TRUE, GL_FALSE,
-    GL_IMPL_MAX_TEXTURE_SIZE, GL_PROXY_TEXTURE_2D,
+    GL_PROXY_TEXTURE_2D,
     GL_TEXTURE_ENV_MODE, GL_TEXTURE_ENV_COLOR,
     GL_COMBINE_RGB, GL_COMBINE_ALPHA, GL_RGB_SCALE, GL_ALPHA_SCALE,
     GL_SOURCE0_RGB, GL_SOURCE1_RGB, GL_SOURCE2_RGB,
@@ -41,8 +37,8 @@ import {
     GL_TEXTURE_BORDER, GL_TEXTURE_RED_SIZE, GL_TEXTURE_GREEN_SIZE, GL_TEXTURE_BLUE_SIZE,
     GL_TEXTURE_ALPHA_SIZE, GL_TEXTURE_LUMINANCE_SIZE, GL_TEXTURE_INTENSITY_SIZE,
     GL_TEXTURE_COMPRESSED, GL_TEXTURE_COMPRESSED_IMAGE_SIZE,
-    NAME_STACK_MAX_DEPTH,
 } from "./constants";
+import { GL_CONTEXT_CORE_PROFILE_BIT, capabilitiesOf, extensionsOf } from "./capabilities";
 import { Logger, LogCategory } from "../../core/logger";
 import { GL_PACK_ROW_LENGTH, GL_PACK_SKIP_PIXELS, GL_PACK_SKIP_ROWS } from "./constants";
 
@@ -52,8 +48,6 @@ const GL_BLUE_BITS = 0x0D54;
 const GL_ALPHA_BITS = 0x0D55;
 const GL_SUBPIXEL_BITS = 0x0D50;
 const GL_INDEX_BITS = 0x0D51;
-const GL_MAX_NAME_STACK_DEPTH = 0x0D37;
-const GL_MAX_LIST_NESTING = 0x0B31;
 const GL_AUX_BUFFERS = 0x0C00;
 const GL_STEREO = 0x0C33;
 const GL_RENDER_MODE = 0x0C40;
@@ -61,6 +55,12 @@ const GL_ACCUM_RED_BITS = 0x0D58;
 const GL_ACCUM_GREEN_BITS = 0x0D59;
 const GL_ACCUM_BLUE_BITS = 0x0D5A;
 const GL_ACCUM_ALPHA_BITS = 0x0D5B;
+const GL_SHADING_LANGUAGE_VERSION = 0x8B8C;
+const GL_MAJOR_VERSION = 0x821B;
+const GL_MINOR_VERSION = 0x821C;
+const GL_NUM_EXTENSIONS = 0x821D;
+const GL_CONTEXT_FLAGS = 0x821E;
+const GL_CONTEXT_PROFILE_MASK = 0x9126;
 
 /** @transient(log-once memo, not guest state) */
 const queryWarned = new Set<string>();
@@ -87,16 +87,17 @@ const COMPRESSED_TEXTURE_FORMATS = [
 export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImplementation> {
     const exports: Record<string, ThunkImplementation> = {};
 
-    function allocGuestString(str: string): number {
-        const bytes = new TextEncoder().encode(str + "\0");
-        const addr = ctx.process.memory.alloc(bytes.length);
-        if (addr) {
-            const mem = ctx.process.getCurrentMemory();
-            for (let i = 0; i < bytes.length; i++) {
-                mem[addr + i] = bytes[i];
-            }
+    /** GL strings are static: the same text keeps its address for as long as the process lives. */
+    function guestString(text: string): number {
+        const cached = ctx.stringCache.get(text);
+        if (cached) return cached;
+        const bytes = new TextEncoder().encode(text + "\0");
+        const address = ctx.process.memory.alloc(bytes.length);
+        if (address) {
+            Mem.writeBytes(address, bytes);
+            ctx.stringCache.set(text, address);
         }
-        return addr;
+        return address;
     }
 
     exports['glGetError'] = (): number => {
@@ -107,45 +108,32 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
 
     exports['glGetString'] = (_ctx, _mem, args): number => {
         const name = args[0] >>> 0;
-        const cached = ctx.stringCache.get(name);
-        if (cached) return cached;
-
-        let str: string;
         switch (name) {
-            case GL_VENDOR: str = "BottleShip"; break;
-            case GL_RENDERER: str = "BottleShip WebGPU"; break;
-            case GL_VERSION: str = "1.3.0"; break;
+            case GL_VENDOR: return guestString("BottleShip");
+            case GL_RENDERER: return guestString("BottleShip WebGPU");
+            case GL_VERSION: return guestString(capabilitiesOf(ctx.offer).versionString);
+            case GL_SHADING_LANGUAGE_VERSION: {
+                const { shadingLanguage } = capabilitiesOf(ctx.offer);
+                return shadingLanguage ? guestString(shadingLanguage) : 0;
+            }
             case GL_EXTENSIONS:
-                // Every name here must have code behind it — an engine reads this string
-                // to CHOOSE A RENDERING PATH, and one it believes in makes it discard the
-                // fallback it would otherwise have drawn correctly.
-                //
-                // combine/dot3 are published in both spellings deliberately: EXT_ and
-                // ARB_texture_env_combine share every token value, and Quake3-lineage
-                // engines only ever look for the EXT name. env_add is the GL_ADD texture
-                // env mode (applyTexEnv), also spelled both ways by different engines.
-                str = [
-                    "GL_ARB_multitexture",
-                    "GL_EXT_compiled_vertex_array",
-                    "GL_EXT_draw_range_elements",
-                    "GL_ARB_texture_env_add",
-                    "GL_EXT_texture_env_add",
-                    "GL_ARB_texture_env_combine",
-                    "GL_EXT_texture_env_combine",
-                    "GL_ARB_texture_env_dot3",
-                    "GL_EXT_texture_env_dot3",
-                    "GL_ARB_texture_compression",
-                    "GL_EXT_texture_compression_s3tc",
-                    "GL_ARB_texture_compression_rgtc",
-                    "GL_EXT_texture_compression_latc",
-                ].join(" ");
-                break;
+                // The core profile has the indexed query only.
+                if (ctx.offer.profile === GL_CONTEXT_CORE_PROFILE_BIT) {
+                    if (ctx.error === GL_NO_ERROR) ctx.error = GL_INVALID_ENUM;
+                    return 0;
+                }
+                return guestString(extensionsOf(ctx.offer).join(" "));
             default: return 0;
         }
+    };
 
-        const addr = allocGuestString(str);
-        ctx.stringCache.set(name, addr);
-        return addr;
+    exports['glGetStringi'] = (_ctx, _mem, args): number => {
+        const extensions = extensionsOf(ctx.offer);
+        const known = args[0] >>> 0 === GL_EXTENSIONS;
+        const index = args[1] >>> 0;
+        if (known && index < extensions.length) return guestString(extensions[index]);
+        if (ctx.error === GL_NO_ERROR) ctx.error = known ? GL_INVALID_VALUE : GL_INVALID_ENUM;
+        return 0;
     };
 
     exports['glGetIntegerv'] = (_ctx, _mem, args): number => {
@@ -154,17 +142,25 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
         if (!ptr) return 0;
 
         const writeInt = (v: number) => Mem.writeUint32(ptr, v);
-        const writeInts = (vals: number[]) => { for (let i = 0; i < vals.length; i++) Mem.writeUint32(ptr + i * 4, vals[i]); };
+        const writeInts = (vals: readonly number[]) => { for (let i = 0; i < vals.length; i++) Mem.writeUint32(ptr + i * 4, vals[i]); };
+
+        const { version, limits } = capabilitiesOf(ctx.offer);
+        const limit = limits[pname];
+        if (limit) {
+            writeInts(limit);
+            return 0;
+        }
+        if (version >= 30) switch (pname) {
+            case GL_MAJOR_VERSION: writeInt(Math.floor(version / 10)); return 0;
+            case GL_MINOR_VERSION: writeInt(version % 10); return 0;
+            case GL_NUM_EXTENSIONS: writeInt(extensionsOf(ctx.offer).length); return 0;
+            case GL_CONTEXT_FLAGS: writeInt(ctx.offer.flags); return 0;
+            case GL_CONTEXT_PROFILE_MASK: writeInt(ctx.offer.profile); return 0;
+        }
 
         switch (pname) {
-            case GL_MAX_TEXTURE_SIZE: writeInt(GL_IMPL_MAX_TEXTURE_SIZE); break;
-            case GL_MAX_TEXTURE_UNITS: writeInt(2); break;
-            // GL 1.3 mandates a floor for these; 0 is not a legal answer and an engine
-            // that sizes a stack or a rasteriser tolerance from it gets a value no
-            // conformant driver could return.
+            // 0 is not a legal answer: an engine derives a rasteriser tolerance from it.
             case GL_SUBPIXEL_BITS: writeInt(4); break;
-            case GL_MAX_NAME_STACK_DEPTH: writeInt(NAME_STACK_MAX_DEPTH); break;
-            case GL_MAX_LIST_NESTING: writeInt(64); break;
             // Genuinely absent, and 0 is the correct way to say so.
             case GL_AUX_BUFFERS: writeInt(0); break;
             case GL_INDEX_BITS: writeInt(0); break;
@@ -172,16 +168,6 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
             case GL_ACCUM_RED_BITS: case GL_ACCUM_GREEN_BITS:
             case GL_ACCUM_BLUE_BITS: case GL_ACCUM_ALPHA_BITS: writeInt(0); break;
             case GL_RENDER_MODE: writeInt(ctx.renderMode); break;
-            case GL_MAX_MODELVIEW_STACK_DEPTH: writeInt(32); break;
-            case GL_MAX_PROJECTION_STACK_DEPTH: writeInt(32); break;
-            case GL_MAX_TEXTURE_STACK_DEPTH: writeInt(32); break;
-            case GL_MAX_LIGHTS: writeInt(8); break;
-            case GL_MAX_CLIP_PLANES: writeInt(6); break;
-            case GL_MAX_VIEWPORT_DIMS: writeInts([4096, 4096]); break;
-            case GL_MAX_ATTRIB_STACK_DEPTH: writeInt(16); break;
-            case GL_MAX_CLIENT_ATTRIB_STACK_DEPTH: writeInt(16); break;
-            case GL_MAX_ELEMENTS_VERTICES: writeInt(65536); break;
-            case GL_MAX_ELEMENTS_INDICES: writeInt(65536); break;
             case GL_VIEWPORT: writeInts([ctx.viewportX, ctx.viewportY, ctx.viewportW, ctx.viewportH]); break;
             case GL_SCISSOR_BOX: writeInts([ctx.scissorX, ctx.scissorY, ctx.scissorW, ctx.scissorH]); break;
             case GL_DEPTH_BITS: writeInt(24); break;
