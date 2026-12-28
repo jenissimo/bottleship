@@ -48,6 +48,7 @@ function makeCtx(memBytes = 1 << 16) {
         ],
         currentColor: new Float32Array([0.25, 0.5, 0.75, 1]),
         currentNormal: new Float32Array([0, 0, 1]),
+        currentTexCoord: [new Float32Array([0, 0, 0, 1]), new Float32Array([0, 0, 0, 1])],
         clientActiveTextureUnit: 0,
         enableFlags: new Set<number>(),
         cva: createCvaState(),

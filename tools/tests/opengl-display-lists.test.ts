@@ -144,6 +144,27 @@ describe("data behind the pointers of a list", () => {
         expect([...r.context().compilingCommands[0].data!]).toEqual([0b10110100, 0b01001010]);
     });
 
+    test("the scratch grows with the data, and the old one is freed", () => {
+        const r = openGLRig();
+        floats(r, DATA, .5, .5, .5, 1);
+        compile(r, 1, () => { r.call("glFogfv", 0x0B66, DATA); });
+        compile(r, 2, () => { r.call("glTexImage2D", GL_TEXTURE_2D, 0, GL_RGBA, 64, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, DATA); });
+        r.call("glCallList", 1);
+        const { address } = r.context().listScratch;
+        r.call("glCallList", 1);
+        expect(r.context().listScratch).toEqual({ address, size: 4096 });
+        r.call("glCallList", 2);
+        expect(r.context().listScratch.size).toBe(1 << 14);
+        expect(r.freed).toEqual([address]);
+    });
+
+    test("glFogfv has the mode as a float", () => {
+        const r = openGLRig();
+        floats(r, DATA, 0x0800);
+        r.call("glFogfv", 0x0B65, DATA);
+        expect(r.context().fogMode).toBe(0x0800);
+    });
+
     test("without memory for the data the call is dropped with GL_OUT_OF_MEMORY", () => {
         const r = openGLRig();
         floats(r, DATA, .5, .5, .5, 1);
@@ -202,8 +223,20 @@ describe("draws from arrays in a list", () => {
         r.call("glNormalPointer", GL_FLOAT, 0, OTHER - 3 * 12); r.call("glEnableClientState", GL_NORMAL_ARRAY);
         compile(r, 1, () => { r.call("glBegin", GL_POINTS); r.call("glArrayElement", 3); r.call("glEnd"); });
         r.mem.fill(0, DATA, DATA + 256); r.mem.fill(0, OTHER, OTHER + 16);
+        r.call("glMultiTexCoord2f", GL_TEXTURE0, bits(.125), bits(1));
         r.call("glCallList", 1);
-        expect(drawn(r).slice(0, 11)).toEqual([1, 1, 0, 1, 1, 1, 0, 1, 0, 1, 0]);
+        expect(drawn(r).slice(0, 13)).toEqual([1, 1, 0, 1, 1, 1, 0, 1, 0, 1, 0, .125, 1]);
+    });
+
+    test("locked arrays are kept before their transformation", () => {
+        const r = openGLRig();
+        arrays(r);
+        r.call("glLockArraysEXT", 0, 4);
+        r.call("glTranslatef", bits(1), 0, 0);
+        compile(r, 1, () => r.call("glDrawArrays", GL_POINTS, 0, 1));
+        r.call("glTranslatef", bits(1), 0, 0);
+        r.call("glCallList", 1);
+        expect(drawn(r)[0]).toBe(2);
     });
 
     test("arrays out of memory are an error of the compilation", () => {

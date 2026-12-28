@@ -15,7 +15,8 @@ import { VERT_FLOATS, type GLListCommand, type OpenGLContext } from "./context";
 export type ListRecorder = (ctx: OpenGLContext, args: number[]) => void;
 
 /** Calls that are executed even while a list is being compiled, besides everything that asks,
- *  names or deletes. */
+ *  names or deletes.
+ *  @transient(constant) */
 const AT_ONCE: ReadonlySet<string> = new Set([
     "glNewList", "glEndList",
     "glVertexPointer", "glNormalPointer", "glColorPointer", "glTexCoordPointer", "glIndexPointer", "glEdgeFlagPointer", "glInterleavedArrays",
@@ -150,7 +151,8 @@ const IMAGES: Readonly<Record<string, readonly number[]>> = {
     glTexSubImage1D: [6, 4, 5, 3], glTexSubImage2D: [8, 6, 7, 4, 5], glTexSubImage3D: [10, 8, 9, 5, 6, 7],
     glDrawPixels: [4, 2, 3, 0, 1],
 };
-/** The proxies of GL_TEXTURE_1D, 2D and 3D. */
+/** The proxies of GL_TEXTURE_1D, 2D and 3D.
+ *  @transient(constant) */
 const PROXY_TARGETS: ReadonlySet<number> = new Set([0x8063, 0x8064, 0x8070]);
 
 const PACKED_PIXEL_SIZE: Readonly<Record<number, number>> = {

@@ -61,7 +61,6 @@ export function prebakeDisplayList(commands: readonly GLListCommand[]): GLPrebak
         const attribute = ATTRIBUTE.exec(fn);
         if (mode < 0 && (!attribute || attribute[1] === "Vertex")) {
             if (fn === "glBegin") {
-                if (known !== InheritedAttribute.ALL) settle();
                 mode = args[0] >>> 0;
                 continue;
             }
@@ -103,6 +102,7 @@ const PACKED = { unpackAlignment: 1, unpackRowLength: 0, unpackSkipPixels: 0, un
 
 export function createListExports(ctx: OpenGLContext): Record<string, ThunkImplementation> {
     const exports: Record<string, ThunkImplementation> = {};
+    /** @transient(nesting of the call in flight, zero between guest calls) */
     let depth = 0;
 
     /** Puts the data of a command where its handler, which takes guest addresses, finds it. */
