@@ -102,17 +102,21 @@ import { statsOverlay } from "../../../core/stats-overlay";
 
 type OpenGLTopology = "triangle-list" | "line-list" | "line-strip" | "point-list";
 
-interface CachedTexture {
+/** What a sampler is made from. */
+type SamplerState = Pick<GLTextureObject, "wrapS" | "wrapT" | "minFilter" | "magFilter" | "maxAnisotropy">;
+const NEW_SAMPLER: SamplerState = { wrapS: GL_REPEAT, wrapT: GL_REPEAT, minFilter: GL_LINEAR, magFilter: GL_LINEAR, maxAnisotropy: 1 };
+
+function samplerStateOf({ wrapS, wrapT, minFilter, magFilter, maxAnisotropy }: SamplerState): SamplerState {
+    return { wrapS, wrapT, minFilter, magFilter, maxAnisotropy };
+}
+
+interface CachedTexture extends SamplerState {
     id: number;
     texture: GPUTexture;
     view: GPUTextureView;
     width: number;
     height: number;
     version: number;
-    wrapS: number;
-    wrapT: number;
-    minFilter: number;
-    magFilter: number;
     internalFormat: number;
 }
 
@@ -465,10 +469,10 @@ export class OpenGLBackendExecutor {
                     const useTex1 = !!tex1;
 
                     const sampler0 = tex0
-                        ? this.getOrCreateSampler(device, tex0.wrapS, tex0.wrapT, tex0.minFilter, tex0.magFilter)
+                        ? this.getOrCreateSampler(device, tex0)
                         : this.getDefaultSampler(device);
                     const sampler1 = tex1
-                        ? this.getOrCreateSampler(device, tex1.wrapS, tex1.wrapT, tex1.minFilter, tex1.magFilter)
+                        ? this.getOrCreateSampler(device, tex1)
                         : this.getDefaultSampler(device);
 
                     const view0 = tex0?.view ?? this.getWhiteTextureView(device, queue);
@@ -1148,10 +1152,7 @@ export class OpenGLBackendExecutor {
         let cached = this.textureCache.get(texId);
         if (!src.data) {
             if (cached && cached.width === src.width && cached.height === src.height) {
-                cached.wrapS = src.wrapS;
-                cached.wrapT = src.wrapT;
-                cached.minFilter = src.minFilter;
-                cached.magFilter = src.magFilter;
+                this.takeSamplerState(cached, src);
                 cached.internalFormat = src.internalFormat;
                 return cached;
             }
@@ -1178,10 +1179,7 @@ export class OpenGLBackendExecutor {
                 width: src.width,
                 height: src.height,
                 version: -1,
-                wrapS: src.wrapS,
-                wrapT: src.wrapT,
-                minFilter: src.minFilter,
-                magFilter: src.magFilter,
+                ...samplerStateOf(src),
                 internalFormat: src.internalFormat,
             };
             this.textureCache.set(texId, cached);
@@ -1200,12 +1198,17 @@ export class OpenGLBackendExecutor {
             src.dirty = false;
         }
 
+        this.takeSamplerState(cached, src);
+        cached.internalFormat = src.internalFormat;
+        return cached;
+    }
+
+    private takeSamplerState(cached: CachedTexture, src: SamplerState): void {
         cached.wrapS = src.wrapS;
         cached.wrapT = src.wrapT;
         cached.minFilter = src.minFilter;
         cached.magFilter = src.magFilter;
-        cached.internalFormat = src.internalFormat;
-        return cached;
+        cached.maxAnisotropy = src.maxAnisotropy;
     }
 
     private ensureCopyTexResources(device: GPUDevice): void {
@@ -1313,10 +1316,7 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
                 width: texW,
                 height: texH,
                 version: src?.gpuVersion ?? 0,
-                wrapS: src?.wrapS ?? GL_REPEAT,
-                wrapT: src?.wrapT ?? GL_REPEAT,
-                minFilter: src?.minFilter ?? GL_LINEAR,
-                magFilter: src?.magFilter ?? GL_LINEAR,
+                ...samplerStateOf(src ?? NEW_SAMPLER),
                 internalFormat,
             };
             this.textureCache.set(texId, cached);
@@ -1443,7 +1443,7 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         return this.defaultSampler;
     }
 
-    private getOrCreateSampler(device: GPUDevice, wrapS: number, wrapT: number, minFilter: number, magFilter: number): GPUSampler {
+    private getOrCreateSampler(device: GPUDevice, { wrapS, wrapT, minFilter, magFilter, maxAnisotropy }: SamplerState): GPUSampler {
         const addrU = this.mapAddressMode(wrapS);
         const addrV = this.mapAddressMode(wrapT);
         let wMin = this.mapMinMagFilter(minFilter);
@@ -1454,8 +1454,7 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         // upgrade point-sampled textures; maxAnisotropy>1 forces all-linear filters.
         const q = EmulatorConfig.getInstance().quality;
         const usesPoint = wMin === "nearest" || wMag === "nearest";
-        let aniso = 1;
-        if (q.anisotropy > 1 && !usesPoint) aniso = Math.min(16, q.anisotropy);
+        const aniso = usesPoint ? 1 : Math.min(16, Math.max(1, q.anisotropy, Math.floor(maxAnisotropy)));
         if (q.forceTrilinear && !usesPoint) wMip = "linear";
         if (aniso > 1) { wMin = "linear"; wMag = "linear"; wMip = "linear"; }
 

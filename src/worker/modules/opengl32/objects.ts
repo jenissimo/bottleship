@@ -133,6 +133,8 @@ export interface GLObjects {
     /** Shaders and programs share their names. */
     readonly shaders: GLNames<GLShader | GLProgram>;
     program: GLProgram | null;
+    /** Nothing but names: a fence is signalled from the start. */
+    readonly fences: GLNames<never>;
 }
 
 const fixedArray = (): GLArrayPointer => ({ size: 4, type: GL_FLOAT, stride: 0, pointer: 0, buffer: null, address: 0, enabled: false });
@@ -166,6 +168,7 @@ export function createGLObjects(): GLObjects {
         attributeClasses: new Uint8Array(MAX_VERTEX_ATTRIBS),
         shaders: new GLNames(),
         program: null,
+        fences: new GLNames(),
     };
 }
 
@@ -182,15 +185,16 @@ export const ARRAY_BUFFER_SLOT = 0;
 export const UNIFORM_BUFFER_SLOT = BUFFER_TARGETS.indexOf(GL_UNIFORM_BUFFER);
 
 /** glGetIntegerv for what is bound; null for a name this file does not know. */
-export function boundObject({ objects }: OpenGLContext, pname: number): number | null {
+export function boundObject({ objects, clientActiveTextureUnit }: OpenGLContext, pname: number): number | null {
     const { boundBuffers, vertexArray, program } = objects;
-    const { vertex, normal, color } = vertexArray.fixed;
+    const { vertex, normal, color, texCoords } = vertexArray.fixed;
     switch (pname) {
         case 0x8894: return boundBuffers[ARRAY_BUFFER_SLOT]?.name ?? 0;
         case 0x8895: return vertexArray.elementBuffer?.name ?? 0;
         case 0x8896: return vertex.buffer?.name ?? 0;
         case 0x8897: return normal.buffer?.name ?? 0;
         case 0x8898: return color.buffer?.name ?? 0;
+        case 0x889A: return texCoords[clientActiveTextureUnit]?.buffer?.name ?? 0;
         case 0x8A28: return boundBuffers[UNIFORM_BUFFER_SLOT]?.name ?? 0;
         case 0x88ED: return boundBuffers[BUFFER_TARGETS.indexOf(GL_PIXEL_PACK_BUFFER)]?.name ?? 0;
         case 0x88EF: return boundBuffers[BUFFER_TARGETS.indexOf(GL_PIXEL_UNPACK_BUFFER)]?.name ?? 0;

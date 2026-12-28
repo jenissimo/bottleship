@@ -311,7 +311,7 @@ export class Glu32 implements IModule {
                 tex = {
                     id: texId, width: 0, height: 0, internalFormat: GL_RGBA,
                     data: null, wrapS: 0x2901, wrapT: 0x2901,
-                    minFilter: 0x2601, magFilter: 0x2601,
+                    minFilter: 0x2601, magFilter: 0x2601, maxAnisotropy: 1,
                     dirty: false, gpuVersion: 0,
                 };
                 ctx.textures.set(texId, tex);

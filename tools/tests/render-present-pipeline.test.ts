@@ -212,6 +212,12 @@ describe("OpenGL remote executor", () => {
         await settle();
         expect(sent[2]!.command.resetTextures).toBe(false);
         expect(sent[2]!.command.changed).toHaveLength(0);
+        sent[2]!.reply.resolve(frameReply);
+        await settle();
+        ctx.textures.get(5)!.maxAnisotropy = 8;
+        void executor.executeFrame(input());
+        await settle();
+        expect(sent[3]!.command.changed).toHaveLength(1);
     });
 });
 

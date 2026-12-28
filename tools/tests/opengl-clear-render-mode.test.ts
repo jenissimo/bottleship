@@ -5,6 +5,7 @@ import {
     CI_STENCIL_REF, CI_STENCIL_ZPASS, CI_STENCIL_WRITE_MASK, DF_SCISSOR, DF_STENCIL_TEST,
     DF_COLOR_MASK_R, DF_COLOR_MASK_G, DF_COLOR_MASK_B, DF_COLOR_MASK_A,
 } from "../../src/worker/modules/opengl32/context";
+import { createBlendStencilExports } from "../../src/worker/modules/opengl32/blend-stencil";
 import { createStateExports } from "../../src/worker/modules/opengl32/state";
 import * as GL from "../../src/worker/modules/opengl32/constants";
 
@@ -14,7 +15,7 @@ describe("glClear outside rendering", () => {
             test(`mode ${mode}, scissor ${scissored}: preserves the rendered frame and resumes clearing`, () => {
                 const mem = new Uint8Array(4096);
                 const ctx = createOpenGLContext({ getCurrentMemory: () => mem } as never);
-                const api = createStateExports(ctx);
+                const api = { ...createStateExports(ctx), ...createBlendStencilExports(ctx) };
                 const call = (name: string, ...args: number[]) => api[name]!(null as never, mem, args);
                 const mask = GL.GL_COLOR_BUFFER_BIT | GL.GL_DEPTH_BUFFER_BIT | GL.GL_STENCIL_BUFFER_BIT;
 
@@ -52,7 +53,7 @@ describe("glClear outside rendering", () => {
 test("a scissored stencil clear replaces only selected bits inside the rectangle", () => {
     const mem = new Uint8Array(4096);
     const ctx = createOpenGLContext({ getCurrentMemory: () => mem } as never);
-    const api = createStateExports(ctx);
+    const api = { ...createStateExports(ctx), ...createBlendStencilExports(ctx) };
     const call = (name: string, ...args: number[]) => api[name]!(null as never, mem, args);
 
     call("glScissor", 17, 29, 160, 90);
@@ -80,7 +81,7 @@ test("a scissored stencil clear replaces only selected bits inside the rectangle
 function setup() {
     const mem = new Uint8Array(4096);
     const ctx = createOpenGLContext({ getCurrentMemory: () => mem } as never);
-    const api = createStateExports(ctx);
+    const api = { ...createStateExports(ctx), ...createBlendStencilExports(ctx) };
     const call = (name: string, ...args: number[]) => api[name]!(null as never, mem, args);
     return { ctx, call };
 }

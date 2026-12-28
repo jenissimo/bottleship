@@ -2,11 +2,11 @@
 
 import type { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { Mem } from "../../core/memory/mem-accessor";
-import { freeIfUnused } from "./buffers";
+import { freeIfUnused, letGoOf } from "./buffers";
 import { GL_CONTEXT_CORE_PROFILE_BIT } from "./capabilities";
 import { elemSize, guestViews, normScale } from "./client-arrays";
 import {
-    GL_BYTE, GL_DOUBLE, GL_FLOAT, GL_INT, GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE, GL_SHORT, GL_UNSIGNED_BYTE,
+    GL_BYTE, GL_DOUBLE, GL_FLOAT, GL_HALF_FLOAT, GL_INT, GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE, GL_SHORT, GL_UNSIGNED_BYTE,
     GL_UNSIGNED_INT, GL_UNSIGNED_SHORT,
 } from "./constants";
 import type { OpenGLContext } from "./context";
@@ -15,7 +15,6 @@ import {
     ARRAY_BUFFER_SLOT, AttributeClass, createVertexArray, fail, MAX_VERTEX_ATTRIBS, useVertexArray, writeInts, type GLVertexArray,
 } from "./objects";
 
-const GL_HALF_FLOAT = 0x140B;
 export const GL_BGRA = 0x80E1;
 const GL_CURRENT_VERTEX_ATTRIB = 0x8626;
 const GL_VERTEX_ATTRIB_ARRAY_POINTER = 0x8645;
@@ -167,10 +166,7 @@ export function createVertexArrayExports(ctx: OpenGLContext): Record<string, Thu
                 const array = ctx.objects.vertexArrays.delete(Mem.readUint32(args[1] + i * 4) ?? 0);
                 if (!array) continue;
                 if (ctx.objects.vertexArray === array) useVertexArray(ctx, ctx.objects.defaultVertexArray);
-                const { vertex, normal, color, texCoords } = array.fixed;
-                for (const buffer of [array.elementBuffer, ...array.buffers, ...[vertex, normal, color, ...texCoords].map(({ buffer }) => buffer)]) {
-                    freeIfUnused(ctx, buffer);
-                }
+                letGoOf(ctx, array);
             }
             return 0;
         },

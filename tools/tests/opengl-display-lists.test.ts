@@ -394,6 +394,18 @@ describe("baked lists", () => {
     });
 });
 
+test("a form with fewer coordinates sets the others to 0, 0, 1", () => {
+    const r = openGLRig();
+    floats(r, DATA, .5, .25);
+    for (const [name, ...args] of [["glTexCoord2f", bits(.5), bits(.25)], ["glTexCoord2fv", DATA], ["glMultiTexCoord2fv", GL_TEXTURE0, DATA]] as [string, ...number[]][]) {
+        r.call("glTexCoord4f", bits(9), bits(9), bits(9), bits(9));
+        r.call(name, ...args);
+        expect([...r.context().currentTexCoord[0]], name).toEqual([.5, .25, 0, 1]);
+    }
+    r.call("glTexCoord1iv", DATA + 8);
+    expect([...r.context().currentTexCoord[0]]).toEqual([0, 0, 0, 1]);
+});
+
 test("texture coordinates: glTexCoord is unit 0 whatever unit is active, and every glMultiTexCoord works", () => {
     const r = openGLRig();
     r.call("glActiveTexture", GL_TEXTURE0 + 1);

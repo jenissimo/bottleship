@@ -41,7 +41,8 @@ const integer = (r: ReturnType<typeof rig>, name: number) => {
 };
 
 describe("a plain context", () => {
-    // The fixture was recorded from the module before it knew any newer context.
+    // The fixture was recorded from the module before it knew any newer context; since then only the stencil
+    // state of OpenGL 1.0 was added, which used to answer 0.
     test("without the flag answers exactly what it always answered", () => {
         expect(describePlainContext(rig())).toEqual(plainContext);
     });
