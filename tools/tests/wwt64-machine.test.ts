@@ -25,6 +25,37 @@ for (const memory64 of hasMemory64() ? [false, true] : [false]) {
             return m;
         }
 
+        test("SSE3 duplication resumes WWT with live flags, XMM8 and aliasing intact", () => {
+            const m = machine();
+            m.imports.define("d3d11.dll", "D3D11CreateDevice", () => 0);
+            m.load(program([
+                0x66, 0x48, 0x0f, 0x6e, 0xc9, // movq xmm1,rcx
+                0x31, 0xc0, 0x39, 0xc0,
+                0xf2, 0x44, 0x0f, 0x12, 0xc1, // movddup xmm8,xmm1
+                0x75, 0x0a,
+                0xf3, 0x45, 0x0f, 0x16, 0xc0, // movshdup xmm8,xmm8
+                0x66, 0x4c, 0x0f, 0x7e, 0xc0, 0xc3,
+            ]));
+            expect(m.invoke([0x7fc0_abcd_ffeeddccn])).toBe(0x7fc0_abcd_7fc0_abcdn);
+            expect(m.call.vectorView(8).getBigUint64(8, true)).toBe(0x7fc0_abcd_7fc0_abcdn);
+            expect(m.stats.sse3).toBe(2);
+        });
+
+        test("SSE3 reads exactly eight bytes at a page end and computes RIP-relative addresses", () => {
+            const m = machine();
+            m.imports.define("d3d11.dll", "D3D11CreateDevice", () => 0);
+            const p = m.memory.allocate(4096) + 4088n;
+            m.memory.set64(p, 0xf0f1f2f3f4f5f6f7n);
+            m.load(program([
+                0xf2, 0x0f, 0x12, 0x01,
+                0xf3, 0x0f, 0x12, 0x15, 0xe4, 0x20, 0, 0, // movsldup xmm2,[rip+0x20e4]
+                0x66, 0x48, 0x0f, 0x7e, 0xc0, 0xc3,
+            ]));
+            m.memory.set64(low + 0x3100n, 0x11223344_55667788n);
+            expect(m.invoke([p])).toBe(0xf0f1f2f3f4f5f6f7n);
+            expect(m.call.vectorView(2).getBigUint64(0, true)).toBe(0x55667788_55667788n);
+        });
+
         test("a parked Win64 import resumes after CALL with its return register and caller stack intact", () => {
             const m = machine();
             const top = m.imports.define("D3D11.dll", "D3D11CreateDevice", () => {
@@ -86,6 +117,26 @@ for (const memory64 of hasMemory64() ? [false, true] : [false]) {
             }
             expect(preemptions).toBeGreaterThan(0);
             expect(next).toEqual({ kind: "exit", exitCode: 4096 });
+        });
+
+        test("a second native WWT register block has private GS, caller stack and return state", () => {
+            const m = machine();
+            m.imports.define("d3d11.dll", "D3D11CreateDevice", () => {
+                m.suspend({ kind: "sleep", milliseconds: 2 });
+                return 5;
+            });
+            const bytes = program([0x48, 0x83, 0xec, 0x28, 0xff, 0x15, 0x46, 0x20, 0, 0,
+                0x48, 0x83, 0xc4, 0x28, 0xc3]);
+            bytes.set([0x65, 0x8b, 0x04, 0x25, 0x48, 0, 0, 0, 0x01, 0xc8, 0xc3], TEXT + 0x60);
+            m.load(bytes);
+            const parent = m.activeContext;
+            expect(m.runSlice()).toEqual({ kind: "sleep", milliseconds: 2 });
+            const child = m.createThread(24, low + 0x1060n, 18n, 0, false);
+            expect(child.call.teb).not.toBe(parent.call.teb);
+            expect(m.runSlice(child)).toEqual({ kind: "thread-exit", exitCode: 42 });
+            expect(m.runSlice(parent)).toEqual({ kind: "exit", exitCode: 5 });
+            m.releaseThread(child);
+            expect(m.memory.valid(child.stack, 1)).toBe(false);
         });
 
         test("relocates a movabs and protects HLE reads and writes", () => {
@@ -150,6 +201,15 @@ for (const memory64 of hasMemory64() ? [false, true] : [false]) {
             expect(m.memory.u32(low + 0x3148n)).toBe(0);
             expect(m.memory.u32(low + 0x314cn)).toBe(1);
             expect(m.memory.u64(m.invoke())).toBe(0xabcdef01n);
+            const other = m.memory.allocate(32);
+            const child = m.createThread(24, low + 0x1010n, 0n, 0, false);
+            const slot = m.memory.u64(child.call.teb + 0x58n);
+            const block = m.memory.u64(slot);
+            expect(m.memory.u64(block)).toBe(0xabcdef01n);
+            m.memory.set64(slot, other);
+            m.releaseThread(child);
+            expect(m.memory.valid(block, 8)).toBe(false);
+            expect(m.memory.valid(other, 32)).toBe(true);
         });
 
         test("tail call to an imported Win64 function with a real fifth and sixth argument", () => {

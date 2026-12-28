@@ -21,6 +21,15 @@ interface Module {
     symbols: Exports;
 }
 
+export interface Win64LoadedModule {
+    name: string;
+    path: string;
+    handle: bigint;
+    size: number;
+    metadataSize: number;
+    symbols: ReadonlyMap<string | number, bigint>;
+}
+
 function basename(path: string): string {
     return path.slice(Math.max(path.lastIndexOf("\\"), path.lastIndexOf("/")) + 1).toLowerCase();
 }
@@ -32,7 +41,7 @@ function libraryName(path: string): string {
     return name.includes(".") ? name : name + ".dll";
 }
 
-function readString(memory: Win64Memory, ptr: bigint, wide: boolean): string | undefined {
+export function readString(memory: Win64Memory, ptr: bigint, wide: boolean): string | undefined {
     if (!ptr) return;
     let result = "";
     for (let i = 0; i < 32768; ++i) {
@@ -173,6 +182,8 @@ function createModule(memory: Win64Memory, name: string, available: ReadonlyMap<
 
 /** Install after registering HLE exports and before binding the executable's IAT and running TLS callbacks. */
 export function installWin64Modules(machine: Win64Machine, image: Uint8Array, path: string) {
+    const missing = new Set<string>();
+    const resolved = new Set<string>();
     const { memory, imports } = machine;
     const exePath = path.replaceAll("/", "\\");
     const exeName = basename(exePath);
@@ -205,25 +216,34 @@ export function installWin64Modules(machine: Win64Machine, image: Uint8Array, pa
         memory.bytes(module.handle, module.metadata.length, WRITE).set(module.metadata);
         active.set(module.handle, module);
     }
+    function materialize(name: string): Module | undefined {
+        let module = byName.get(name);
+        if (!module) {
+            const exports = imports.exportsOf(name);
+            if (!exports) return;
+            module = createModule(memory, name, exports);
+            if (!module) return;
+            byName.set(name, module);
+            if (startup.has(name)) {
+                module.refs = 1;
+                publish(module);
+            }
+        }
+        return module;
+    }
     function find(c: Win64Call, wide: boolean, load: boolean): bigint | number {
         if (!c.arg(0)) return load ? fail(c, INVALID_PARAMETER) : main(c);
         const requested = readString(memory, c.arg(0), wide);
         if (!requested) return fail(c, MOD_NOT_FOUND);
         const name = libraryName(requested);
         if (name === exeName) return main(c);
-        let module = byName.get(name);
+        // Lazy publication avoids occupying the image's preferred VA before the loader chooses a base.
+        if (!load && !startup.has(name) && !byName.has(name)) return fail(c, MOD_NOT_FOUND);
+        const module = materialize(name);
         if (!module) {
-            // Lazy publication avoids occupying the image's preferred VA before the loader chooses a base.
-            if (!load && !startup.has(name)) return fail(c, MOD_NOT_FOUND);
-            const exports = imports.exportsOf(name);
-            if (!exports) return fail(c, MOD_NOT_FOUND);
-            module = createModule(memory, name, exports);
-            if (!module) return fail(c, NOT_ENOUGH_MEMORY);
-            byName.set(name, module);
-            if (startup.has(name)) {
-                module.refs = 1;
-                publish(module);
-            }
+            if (imports.hasModule(name)) return fail(c, NOT_ENOUGH_MEMORY);
+            if (missing.size < 128) missing.add(name);
+            return fail(c, MOD_NOT_FOUND);
         }
         if (load) {
             if (!module.refs) publish(module);
@@ -264,7 +284,12 @@ export function installWin64Modules(machine: Win64Machine, image: Uint8Array, pa
         if (!module && handle !== main(c)) return fail(c, MOD_NOT_FOUND);
         const symbol = ptr <= 0xffffn ? Number(ptr) : readString(memory, ptr, false);
         if (symbol === undefined) return fail(c, PROC_NOT_FOUND);
-        if (module) return module.symbols.get(symbol) ?? fail(c, PROC_NOT_FOUND);
+        if (module) {
+            const entry = module.symbols.get(symbol);
+            if (entry && resolved.size < 512) resolved.add(module.name + "!" + symbol);
+            if (!entry && missing.size < 128) missing.add(module.name + "!" + symbol);
+            return entry ?? fail(c, PROC_NOT_FOUND);
+        }
         const rva = mainExports.get(symbol);
         return rva === undefined ? fail(c, PROC_NOT_FOUND) : handle + rva;
     });
@@ -282,6 +307,16 @@ export function installWin64Modules(machine: Win64Machine, image: Uint8Array, pa
         return 1;
     });
     return {
+        loaded(): Win64LoadedModule[] {
+            for (const name of startup) {
+                if (imports.hasModule(name) && !materialize(name)) throw new RangeError("Win64 module address space exhausted");
+            }
+            return Array.from(active.values(), ({ name, path, handle, symbols, metadata }) => ({
+                name, path, handle, symbols, metadataSize: metadata.length, size: memory.limit - Number(handle),
+            }));
+        },
+        unresolved: () => Array.from(missing),
+        resolved: () => Array.from(resolved),
         snapshot: () => [
             ...[...active.values()].map(({ name, path, handle, refs, metadata }) =>
                 ({ name, path, handle: "0x" + handle.toString(16), refs, metadataSize: metadata.length })),

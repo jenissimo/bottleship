@@ -12,16 +12,22 @@ export type Win64Handler = (call: Win64Call) => Win64Result;
 
 /** Arguments keep their original position, including this and hidden return-buffer pointers. */
 export class Win64Call {
+    readonly frames: { rsp: bigint; after: bigint; complete: Win64Callback["complete"] }[] = [];
     private readonly gpr: number;
     private readonly xmm: number;
     private readonly state: DataView;
+    private readonly xmmViews: DataView[];
     readonly gsBase: number;
-    constructor(readonly memory: Win64Memory, readonly cpu: number, abi: Pick<WwtAbi, "cpu" | "cpu64">) {
+    constructor(readonly memory: Win64Memory, readonly cpu: number, private readonly abi: Pick<WwtAbi, "cpu" | "cpu64">) {
         if (!abi.cpu64) throw new Error("Missing Win64 register layout");
         this.gpr = abi.cpu64.GPR;
         this.gsBase = abi.cpu64.GS_BASE;
         this.xmm = abi.cpu.XMM;
         this.state = new DataView(memory.wasm.buffer, cpu, abi.cpu64.SIZE);
+        this.xmmViews = Array.from({ length: 16 }, (_, index) => {
+            const slot = this.vector(index);
+            return new DataView(slot.buffer, slot.byteOffset, 16);
+        });
     }
 
     reg(index: number): bigint { return this.state.getBigUint64(this.gpr + 8 * index, true); }
@@ -29,6 +35,15 @@ export class Win64Call {
     setGs(teb: bigint): void { this.state.setBigUint64(this.gsBase, teb, true); }
     get teb(): bigint { return this.state.getBigUint64(this.gsBase, true); }
     get rsp(): bigint { return this.reg(4); }
+    get mxcsr() { return this.state.getUint32(this.abi.cpu.MXCSR, true); }
+    set mxcsr(n: number) { this.state.setUint32(this.abi.cpu.MXCSR, n, true); }
+    get controlWord() { return this.state.getUint16(this.abi.cpu.FPU_CW, true); }
+    set controlWord(n: number) { this.state.setUint16(this.abi.cpu.FPU_CW, n, true); }
+    vector(index: number) {
+        const offset = index < 8 ? this.xmm + index * 16 : this.abi.cpu64!.XMM8 + (index - 8) * 16;
+        return new Uint8Array(this.state.buffer, this.cpu + offset, 16);
+    }
+    vectorView(index: number): DataView { return this.xmmViews[index]; }
 
     arg(index: number): bigint {
         return index < 4 ? this.reg(ARG_GPR[index]) : this.memory.u64(this.rsp + BigInt(8 + index * 8));
@@ -81,7 +96,6 @@ export class Win64Imports {
     private readonly history = new BigUint64Array(32);
     private calls = 0;
     private readonly modules = new Map<string, Map<string | number, bigint>>();
-    private readonly frames: { rsp: bigint; after: bigint; complete: Win64Callback["complete"] }[] = [];
     private returnThunk = 0n;
     constructor(private readonly memory: Win64Memory) {}
 
@@ -114,7 +128,7 @@ export class Win64Imports {
     private readonly redirect = (call: Win64Call, cb: Win64Callback): bigint => {
         if (!call.memory.valid(cb.address, 1, EXECUTE)) throw new Error("Invalid Win64 callback address");
         if (!this.returnThunk) this.returnThunk = this.thunk(c => {
-            const frame = this.frames.pop();
+            const frame = c.frames.pop();
             if (!frame || c.rsp !== frame.after) throw new Error("Unbalanced Win64 callback return");
             c.setReg(4, frame.rsp);
             return frame.complete(c.reg(0));
@@ -124,7 +138,7 @@ export class Win64Imports {
         const bytes = Math.max(4, cb.args.length) * 8 + 23;
         if (!call.memory.valid(rsp - BigInt(bytes), bytes, WRITE)) throw new RangeError("Win64 callback stack exhausted");
         call.enter(this.returnThunk, rsp, cb.args);
-        this.frames.push({ rsp, after: call.rsp + 8n, complete: cb.complete });
+        call.frames.push({ rsp, after: call.rsp + 8n, complete: cb.complete });
         return cb.address;
     };
 

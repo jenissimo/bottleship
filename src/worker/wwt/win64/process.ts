@@ -6,20 +6,18 @@ import type { System } from "../../core/system";
 import type { RenderActive, RenderService } from "../../runtime/runtime-services";
 import { WWT_ABI11_SHA256 } from "../cpu-provider";
 import { WwtCompiler } from "../translator";
-import { installD3D1x } from "./d3d";
-import { installWin64Desktop } from "./desktop";
+import { debugOutputRing } from "../../core/diagnostics/debug-output-ring";
 import { Win64Machine } from "./machine";
-import { installWin64Modules } from "./modules";
+import { installWin64Runtime } from "./runtime";
 
 const DXGI_ERROR_DEVICE_REMOVED = 0x887a0005;
 const hex = (n: bigint) => "0x" + n.toString(16);
 
 class Win64Presenter extends D3D1xWebGpu implements RenderActive {
     readonly suppressGdiOverlay = true;
-    private last?: GPUTexture;
-    private source?: GPUTextureView;
     private lastDraws = 0;
     private submitted = 0;
+    onPresented?: (interval: number) => void;
     api = 0;
     constructor(private readonly backend: WebGPUBackend, private readonly render: RenderService,
         private readonly gpu: GPUDevice, compiler: DxbcTranslator) {
@@ -30,32 +28,29 @@ class Win64Presenter extends D3D1xWebGpu implements RenderActive {
         if (this.gpu !== this.backend.getDevice() || !this.backend.isDeviceUsable()) return DXGI_ERROR_DEVICE_REMOVED;
         const result = super.present(target, interval, flags);
         if (result || (flags & 1)) return result;
-        const texture = this.currentTexture;
-        if (!texture) return DXGI_ERROR_DEVICE_REMOVED;
-        if (this.last !== texture) {
-            this.last = texture;
-            this.source = texture.createView();
-        }
+        if (!this.presented) return DXGI_ERROR_DEVICE_REMOVED;
         this.api = target.api;
         this.lastDraws = this.stats.submittedDraws - this.submitted;
         this.submitted = this.stats.submittedDraws;
         this.render.setActive(this);
         if (!this.blit()) return DXGI_ERROR_DEVICE_REMOVED;
         this.render.notifyPresent(target.api === 110 ? "d3d11" : target.api === 101 ? "d3d10_1" : "d3d10");
+        this.onPresented?.(interval);
         return 0;
     }
 
     private blit(): boolean {
-        if (!this.source || !this.last || this.last !== this.currentTexture || !this.backend.isDeviceUsable()) return false;
+        if (!this.presented || !this.backend.isDeviceUsable()) return false;
+        const { texture, view } = this.presented;
         this.backend.ensureCanvasConfigured();
         const context = this.backend.getContext();
         if (!context) return false;
         const target = context.getCurrentTexture();
         const { width, height } = target;
         const encoder = this.gpu.createCommandEncoder();
-        this.backend.drawTexture(this.source, target.createView(), encoder, true, width, height,
+        this.backend.drawTexture(view, target.createView(), encoder, true, width, height,
             { r: 0, g: 0, b: 0, a: 1 }, undefined,
-            { srcW: this.last.width, srcH: this.last.height, outW: width, outH: height, toCanvas: true, clientPlane: true });
+            { srcW: texture.width, srcH: texture.height, outW: width, outH: height, toCanvas: true, clientPlane: true });
         this.gpu.queue.submit([encoder.finish()]);
         return true;
     }
@@ -73,7 +68,7 @@ class Win64Presenter extends D3D1xWebGpu implements RenderActive {
     }
 
     async capturePresentedLayer() {
-        const texture = this.currentTexture;
+        const texture = this.presented?.texture;
         if (!texture) return null;
         const { width, height } = texture;
         const data = await this.readback();
@@ -87,7 +82,6 @@ class Win64Presenter extends D3D1xWebGpu implements RenderActive {
 
     override dispose() {
         if (this.render.getActive() === this) this.render.setActive(null);
-        this.last = this.source = undefined;
         super.dispose();
     }
 }
@@ -102,10 +96,9 @@ export class Win64Process {
     private waitUntil = 0;
     private exitCode: number | null = null;
     private fault: string | null = null;
+    private faultResources?: { threads: ReturnType<Win64Process["runtime"]["threads"]["snapshot"]>; handles: number };
     private trace?: { frames: { rip: string; rsp: string }[]; reason?: string };
-    private readonly modules: ReturnType<typeof installWin64Modules>;
-    private readonly desktop: ReturnType<typeof installWin64Desktop>;
-    private readonly com: ReturnType<typeof installD3D1x>;
+    private readonly runtime: ReturnType<typeof installWin64Runtime>;
     private readonly entry: bigint;
     private slices = 0;
 
@@ -138,16 +131,17 @@ export class Win64Process {
 
     private constructor(private readonly system: System, private readonly machine: Win64Machine,
         private readonly screen: Win64Presenter, file: Uint8Array) {
-        this.com = installD3D1x(machine.imports, machine.memory, screen, hwnd => {
-            const w = system.windowManager.getWindow(Number(hwnd));
-            return w && { width: w.rect.w, height: w.rect.h };
-        });
-        this.desktop = installWin64Desktop(machine, system);
+        this.runtime = installWin64Runtime(machine, system, screen, file, system.executablePath, this.wake);
         try {
-            this.modules = installWin64Modules(machine, file, system.executablePath);
             this.entry = machine.load(file);
+            let last = 0;
+            screen.onPresented = interval => {
+                const now = performance.now();
+                last = interval ? Math.max(now, last + interval * 1000 / 60) : now;
+                machine.suspend({ kind: "sleep", milliseconds: last - now });
+            };
         } catch (error) {
-            this.desktop.dispose();
+            this.runtime.dispose();
             throw error;
         }
     }
@@ -159,10 +153,14 @@ export class Win64Process {
             architecture: "amd64", memory64: this.machine.memory64, entry: hex(this.entry),
             resume: hex(this.machine.resumeAddress), rsp: hex(this.machine.call.rsp), slices: this.slices,
             paused: this.paused, ended: this.ended, exitCode: this.exitCode, fault: this.fault,
-            cpu: { ...this.machine.stats }, desktop: { ...this.desktop.stats },
+            cpu: { ...this.machine.stats }, desktop: { ...this.runtime.desktop.stats },
+            heap: this.runtime.heap.snapshot(), threads: this.faultResources?.threads ?? this.runtime.threads.snapshot(),
+            handles: this.faultResources?.handles ?? this.runtime.handles.count, audio: { ...this.runtime.audio.stats },
+            resolved: this.runtime.modules.resolved(), unresolved: this.runtime.modules.unresolved(),
+            debug: debugOutputRing.recent(12),
             regs: Object.fromEntries(registers.map((name, i) => [name, hex(this.machine.call.reg(i))])),
             teb: hex(this.machine.call.teb), lastThunks: this.machine.imports.recent(),
-            com: { ...this.com }, gpu: this.screen.getCounters(), modules: this.modules.snapshot(), trace: this.trace,
+            com: { ...this.runtime.com }, gpu: this.screen.getCounters(), modules: this.runtime.modules.snapshot(), trace: this.trace,
         };
     }
 
@@ -178,6 +176,14 @@ export class Win64Process {
         this.schedule();
     }
 
+    private readonly wake = () => {
+        if (this.disposed || this.ended || this.exiting) return;
+        if (this.timer !== undefined) clearTimeout(this.timer);
+        this.timer = undefined;
+        this.waitUntil = 0;
+        this.schedule();
+    };
+
     private schedule() {
         if (this.paused || this.ended || this.disposed || this.waitUntil === Infinity) return;
         const delay = Math.min(0x7fffffff, Math.max(0, Math.ceil(this.waitUntil - performance.now())));
@@ -190,7 +196,7 @@ export class Win64Process {
         if (this.waitUntil > performance.now()) return this.schedule();
         try {
             ++this.slices;
-            const edge = this.screen.withValidation(() => this.machine.runSlice());
+            const edge = this.screen.withValidation(() => this.runtime.threads.run());
             if (edge.kind === "exit") {
                 this.exiting = true;
                 this.pause();
@@ -198,14 +204,12 @@ export class Win64Process {
                 if (this.disposed || this.ended) return;
                 this.ended = true;
                 this.exitCode = edge.exitCode;
-                this.desktop.dispose();
+                this.runtime.dispose();
                 this.system.isExiting = true;
                 this.system.postProcessExitWhenDurable({ exitCode: edge.exitCode, crashed: false });
                 return;
             }
-            this.waitUntil = edge.kind === "sleep"
-                ? (edge.milliseconds === 0xffffffff ? Infinity : performance.now() + edge.milliseconds)
-                : 0;
+            this.waitUntil = edge.milliseconds === 0xffffffff ? Infinity : performance.now() + edge.milliseconds;
             this.schedule();
         } catch (error) {
             this.fail(error);
@@ -226,13 +230,15 @@ export class Win64Process {
             this.trace = { frames: [], reason: String(e) };
         }
         const trace = this.trace?.frames.map(f => f.rip).join(" ← ");
-        this.system.reportGuestCrash({ reason: `Win64: ${this.fault}${trace ? " at " + trace : ""}`, eip: 0, threadId: 0x14 });
+        this.faultResources = { threads: this.runtime.threads.snapshot(), handles: this.runtime.handles.count };
+        this.runtime.dispose();
+        this.system.reportGuestCrash({ reason: `Win64: ${this.fault}${trace ? " at " + trace : ""}`, eip: 0, threadId: this.machine.activeContext.tid });
     }
 
     dispose() {
         this.disposed = true;
         this.pause();
-        this.desktop.dispose();
+        this.runtime.dispose();
         this.screen.dispose();
     }
 }

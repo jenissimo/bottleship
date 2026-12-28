@@ -4,11 +4,13 @@ import type {
 import { DxbcError, parseDxbc, parseDxbcShader } from "../../backends/d3d1x/dxbc";
 import { dxgiIndexSize, dxgiTargetFormat, dxgiVertexSize, indexedVertexCount } from "../../backends/d3d1x/formats";
 import type { Win64Call, Win64Imports } from "./abi";
-import { type ComMethods, type ComObject, type ComType, E_INVALIDARG, E_POINTER, Win64Com } from "./com";
+import { type ComMethods, type ComObject, type ComType, E_INVALIDARG, E_POINTER, IUnknown, Win64Com } from "./com";
 import {
-    CONSTANT_BUFFER, INDEX_BUFFER, readBuffer, readSampler, readTexture, UNSUPPORTED, VERTEX_BUFFER, viewDescriptor,
+    CONSTANT_BUFFER, DEFAULT, DYNAMIC, INDEX_BUFFER, readBuffer, readSampler, readTexture, UNSUPPORTED, updateTexture,
+    VERTEX_BUFFER, viewDescriptor,
     type ViewKind,
 } from "./d3d-resources";
+import { readBlend, readDepthState, readRaster } from "./d3d-states";
 import { Win64AccessViolation, Win64Memory, WRITE } from "./memory";
 
 const INVALID_CALL = 0x887a0001;
@@ -16,15 +18,23 @@ const FL10 = 0xa000, FL10_1 = 0xa100, FL11 = 0xb000;
 type Api = D3D1xTarget["api"];
 type ClientSize = (hwnd: bigint) => { width: number; height: number } | undefined;
 type ObjectRef = ComObject<Payload>;
-const bindings = ["vs", "ps", "layout", "buffer", "view", "index", "depthView"] as const;
+const bindings = ["vs", "ps", "layout", "buffer", "view", "index", "depthView", "blend", "depthState", "raster"] as const;
 type Binding = typeof bindings[number];
 const limits = { vsConstants: 14, psConstants: 14, psTextures: 128, psSamplers: 16 };
 type Slot = keyof typeof limits;
 const slots = Object.keys(limits) as Slot[];
 
+/** @transient(Win64 back-buffer ownership follows the lifetime of the process's presentation sink) */
+const backBuffers = new WeakMap<D3D1xSink, D3D1xTarget>();
+
+function isMapped(obj?: ObjectRef): boolean { return !!obj?.data.mapped; }
+
 interface State {
     owner: ObjectRef;
     immediate?: ObjectRef;
+    dxgi?: ObjectRef;
+    factory?: ObjectRef;
+    textureType: ComType;
     api: Api;
     featureLevel: number;
     flags: number;
@@ -32,6 +42,10 @@ interface State {
     slots: Partial<Record<Slot, (ObjectRef | undefined)[]>>;
     inputs: Pick<D3D1xDraw, Slot>;
     samplers: Map<string, ObjectRef>;
+    states: Map<string, ObjectRef>;
+    blendFactor?: D3D1xDraw["blendFactor"];
+    sampleMask?: number;
+    scissor?: D3D1xDraw["scissor"];
     indexFormat: number;
     indexOffset: number;
     viewport?: D3D1xDraw["viewport"];
@@ -42,10 +56,23 @@ interface State {
 
 interface Payload {
     state: State;
+    adapter?: ObjectRef;
     target?: D3D1xTarget;
     texture?: ObjectRef;
     sampled?: D3D1xTexture;
     depth?: D3D1xDepth;
+    staging?: D3D1xDepth;
+    copy?: Promise<Uint8Array | undefined>;
+    mapped?: boolean;
+    mapping?: boolean;
+    mapAddress?: bigint;
+    usage?: number;
+    raster?: D3D1xDraw["raster"];
+    depthState?: D3D1xDraw["depthState"];
+    blend?: D3D1xDraw["blend"];
+    stateKey?: string;
+    signature?: ReturnType<typeof parseDxbc>["inputSignature"];
+    layouts?: WeakMap<D3D1xElement[], D3D1xElement[]>;
     sampler?: D3D1xSampler;
     samplerKey?: string;
     bindFlags?: number;
@@ -157,12 +184,14 @@ function featureLevel(call: Win64Call, api: Api): number {
     return UNSUPPORTED;
 }
 
-export function installD3D1x(imports: Win64Imports, memory: Win64Memory, sink: D3D1xSink, clientSize?: ClientSize) {
+export function installD3D1x(imports: Win64Imports, memory: Win64Memory, sink: D3D1xSink, clientSize?: ClientSize,
+    park?: (work: Promise<number | bigint | void>) => void) {
     const stats = {
         get liveObjects(): number { return com.liveObjects; },
         get created(): number { return com.created; },
         get released(): number { return com.released; },
         draws: 0, indexedDraws: 0, clears: 0, depthClears: 0, presents: 0, resizes: 0, resizeFailures: 0,
+        maps: 0, unmaps: 0, bufferUpdates: 0, textureUpdates: 0, readbacks: 0,
         invalidCalls: 0, lastError: "",
     };
     function invalid(message: string): void {
@@ -188,6 +217,7 @@ export function installD3D1x(imports: Win64Imports, memory: Win64Memory, sink: D
             delete state.inputs[key];
         }
         state.viewport = undefined;
+        state.blendFactor = state.scissor = state.sampleMask = undefined;
         state.indexFormat = state.indexOffset = 0;
         state.stride = state.offset = state.topology = 0;
     }
@@ -196,6 +226,8 @@ export function installD3D1x(imports: Win64Imports, memory: Win64Memory, sink: D
         if (obj === state.owner) {
             clearState(state);
             if (state.immediate) com.drop(state.immediate);
+            if (state.dxgi) com.drop(state.dxgi);
+            if (state.factory) com.drop(state.factory);
         } else if (state.api !== 110) {
             for (const key of bindings) if (state.bindings[key] === obj) bind(state, key);
             for (const key of slots) {
@@ -206,11 +238,25 @@ export function installD3D1x(imports: Win64Imports, memory: Win64Memory, sink: D
             }
         }
         if (texture) com.drop(texture);
+        // A GetBuffer reference or a bound RTV may keep the texture alive after the chain is released.
+        if (obj.type === state.textureType && obj.data.target && backBuffers.get(sink) === obj.data.target) {
+            backBuffers.delete(sink);
+        }
+        if (obj.data.adapter) com.drop(obj.data.adapter);
+        if (obj.data.mapAddress) memory.free(obj.data.mapAddress);
+        if (obj.data.stateKey) state.states.delete(obj.data.stateKey);
         if (obj.data.samplerKey) state.samplers.delete(obj.data.samplerKey);
         const resource = obj.data.sampled ?? obj.data.depth;
         if (resource) sink.releaseResource?.(resource);
     }
-    const com = new Win64Com<Payload>(imports, memory, destroy, invalid);
+    const com: Win64Com<Payload> = new Win64Com<Payload>(imports, memory, destroy, invalid, (obj, iid) => {
+        const { state } = obj.data;
+        // The DXGI device has its own vtable but shares the D3D device's IUnknown identity.
+        if (obj === state.dxgi && (iid === IUnknown || state.owner.type.iids.includes(iid))) return state.owner;
+        if (obj === state.owner && dxgiDevice.iids.includes(iid)) {
+            return state.dxgi ??= com.create(dxgiDevice, { state }, state.owner, true);
+        }
+    });
     function output(out: bigint, object: ObjectRef): void {
         memory.set64(out, object.address);
         com.addRef(object);
@@ -251,6 +297,7 @@ export function installD3D1x(imports: Win64Imports, memory: Win64Memory, sink: D
             chain.texture = replacement;
             chain.descriptor = descriptor;
             chain.target = target;
+            backBuffers.set(sink, target);
             if (implicit) bind(state, "view");
             com.drop(back);
             return hr;
@@ -258,10 +305,72 @@ export function installD3D1x(imports: Win64Imports, memory: Win64Memory, sink: D
             if (chain.texture !== replacement) com.drop(replacement);
         }
     }
+    function prepareSwap(descriptor: Uint8Array, api: Api): D3D1xTarget | number {
+        const target = readTarget(new DataView(descriptor.buffer, descriptor.byteOffset, descriptor.byteLength), api, clientSize);
+        if (typeof target === "number") return target;
+        if (backBuffers.has(sink)) return UNSUPPORTED;
+        const hr = sink.beginSwapChain?.(target) ?? 0;
+        return hr & 0x80000000 ? hr : target;
+    }
+    function publishSwap(state: State, target: D3D1xTarget, descriptor: Uint8Array, out: bigint): void {
+        const back = com.create(state.textureType, { state, target }, state.owner, true);
+        const chain = com.create(swap, { state, target, texture: back, descriptor }, state.owner);
+        backBuffers.set(sink, target);
+        memory.set64(out, chain.address);
+    }
+    function factoryFor(state: State): ObjectRef {
+        if (!state.factory) {
+            const parent = state.factory = com.create(factory, { state }, undefined, true);
+            parent.data.adapter = com.create(adapter, { state }, parent, true);
+        }
+        return state.factory;
+    }
+    const dxgiObject = "aec22fb8-76f3-4639-9be0-28eb43a67a2e";
+    const factory = com.define("IDXGIFactory", ["7b7166ec-21c7-44ae-b21a-c9ae321ae369", dxgiObject], 12, {
+        7: (c, self) => {
+            const out = argument(c, 2);
+            if (!out) return E_POINTER;
+            if (c.u32(1)) return 0x887a0002; // DXGI_ERROR_NOT_FOUND
+            output(out, self.data.adapter!);
+            return 0;
+        },
+        10: c => {
+            const out = argument(c, 3), obj = com.get(c.arg(1));
+            if (!out || !c.arg(2)) return E_POINTER;
+            if (!obj?.refs || obj !== obj.data.state.owner && obj !== obj.data.state.dxgi) return INVALID_CALL;
+            const { state } = obj.data;
+            const descriptor = memory.bytes(c.arg(2), 72).slice();
+            const target = prepareSwap(descriptor, state.api);
+            if (typeof target === "number") return target;
+            publishSwap(state, target, descriptor, out);
+            return 0;
+        },
+    });
+    const adapter = com.define("IDXGIAdapter", ["2411e7e1-12ac-4ccf-bd14-9798e8534dc0", dxgiObject], 10, {
+        6: (c, self) => com.query(self.parent!, c.arg(1), c.arg(2)),
+        8: c => {
+            const name = "BottleShip WebGPU";
+            memory.bytes(c.arg(1), 304, WRITE).fill(0);
+            const desc = memory.view(c.arg(1), 304, WRITE);
+            for (let i = 0; i < name.length; ++i) desc.setUint16(i * 2, name.charCodeAt(i), true);
+            desc.setBigUint64(296, 1n, true); // Locally unique ID of the virtual adapter.
+            return 0;
+        },
+    });
+    const dxgiDevice = com.define("IDXGIDevice", ["54ec77fa-1377-44e6-8c32-88fd5f44c84c", dxgiObject], 12, {
+        6: (c, self) => com.query(factoryFor(self.data.state).data.adapter!, c.arg(1), c.arg(2)),
+        7: (c, self) => {
+            const out = argument(c, 1);
+            if (!out) return E_POINTER;
+            output(out, factoryFor(self.data.state).data.adapter!);
+            return 0;
+        },
+    });
     const swap = com.define("IDXGISwapChain", [
         "310d36a0-d2e7-4c0a-aa04-6a9d23b8886a", "3d3e0379-f9de-4d58-bb6c-18d62992f1a6",
-        "aec22fb8-76f3-4639-9be0-28eb43a67a2e",
+        dxgiObject,
     ], 18, {
+        6: (c, self) => com.query(factoryFor(self.data.state), c.arg(1), c.arg(2)),
         7: (c, self) => com.query(self.data.state.owner, c.arg(1), c.arg(2)),
         8: (c, self) => {
             const interval = c.u32(1), flags = c.u32(2);
@@ -340,7 +449,16 @@ export function installD3D1x(imports: Win64Imports, memory: Win64Memory, sink: D
         const vs = defineChild("VertexShader", 7, [d11 ? "3b301d64-d678-4289-8897-22f8928b72f3" : iid10("0a")]);
         const ps = defineChild("PixelShader", 7, [d11 ? "ea82e40d-51dc-4f33-93d4-db7c9125ae8c" : "4968b601-9d00-4cde-8346-8e7f675819b6"]);
         const layout = defineChild("InputLayout", 7, [d11 ? "e4819ddc-4cf0-4025-bd26-5de82a3e07b7" : iid10("0b")]);
-        const types = { vs, ps, layout, buffer, view, index: buffer, depthView };
+        const blend = defineChild("BlendState", 8, [
+            d11 ? "75b68faa-347d-4159-8f45-a0640f01cd9a" : "edad8d19-8a35-4d6d-8566-2ea276cde161",
+        ], { 7: getDesc });
+        const depthState = defineChild("DepthStencilState", 8, [
+            d11 ? "03823efb-8d8f-4e1c-9aa2-f64bb2cbfdf1" : "2b4b1cc8-a4ad-41f8-8322-ca86fc3ec675",
+        ], { 7: getDesc });
+        const raster = defineChild("RasterizerState", 8, [
+            d11 ? "9bb4ab81-ab1a-4d8f-b506-fc04200b6ee7" : "a2a07292-89af-4345-be2e-c53d9fbb6e9f",
+        ], { 7: getDesc });
+        const types = { vs, ps, layout, buffer, view, index: buffer, depthView, blend, depthState, raster };
         const slotTypes = { psSamplers: sampler, psTextures: srv, vsConstants: buffer, psConstants: buffer };
 
         function lookup(state: State, ptr: bigint, type: ComType): ObjectRef | undefined {
@@ -351,6 +469,27 @@ export function installD3D1x(imports: Win64Imports, memory: Win64Memory, sink: D
             const obj = ptr ? lookup(state, ptr, types[key]) : undefined;
             if (ptr && !obj) return invalid("Invalid " + types[key].name);
             bind(state, key, obj);
+        }
+        function createState(key: "blend" | "depthState" | "raster", size: number,
+            decode: typeof readBlend | typeof readDepthState | typeof readRaster) {
+            return (c: Win64Call, self: ObjectRef) => {
+                const out = argument(c, 2);
+                if (!out) return E_POINTER;
+                const { state } = self.data;
+                const descriptor = memory.bytes(c.arg(1), size).slice();
+                const stateKey = key + String.fromCharCode(...descriptor);
+                const existing = state.states.get(stateKey);
+                if (existing) {
+                    output(out, existing);
+                    return 0;
+                }
+                const value = decode(new DataView(descriptor.buffer));
+                if (typeof value === "number") return value;
+                const obj = com.create(types[key], { state, descriptor, stateKey, [key]: value }, state.owner);
+                state.states.set(stateKey, obj);
+                memory.set64(out, obj.address);
+                return 0;
+            };
         }
         function setSlots(key: Slot) {
             const type = slotTypes[key];
@@ -390,7 +529,8 @@ export function installD3D1x(imports: Win64Imports, memory: Win64Memory, sink: D
                 const resource = lookup(state, c.arg(1), texture);
                 const source = resource?.data[kind];
                 if (!resource || !source) return E_INVALIDARG;
-                const descriptor = viewDescriptor(c, d11, kind, source.format);
+                const descriptor = viewDescriptor(c, d11, kind, source.format,
+                    1 + (resource.data.sampled?.mips?.length ?? 0));
                 if (typeof descriptor === "number") return descriptor;
                 return child(out, type, { state, texture: resource, descriptor, target: resource.data.target });
             };
@@ -407,10 +547,11 @@ export function installD3D1x(imports: Win64Imports, memory: Win64Memory, sink: D
                 const { state } = self.data;
                 if (d11 && c.arg(3)) return UNSUPPORTED;
                 try {
-                    const { bytes, shader } = parseDxbcShader(memory.bytes(c.arg(1), Number(c.arg(2))), stage);
+                    const { bytes, shader, inputSignature } = parseDxbcShader(memory.bytes(c.arg(1), Number(c.arg(2))), stage);
                     if (shader.major === 5 && state.featureLevel < FL11 ||
                         shader.major === 4 && shader.minor === 1 && state.featureLevel < FL10_1) return E_INVALIDARG;
-                    return child(out, stage === "vertex" ? vs : ps, { state, bytes });
+                    if (stage === "pixel") return child(out, ps, { state, bytes });
+                    return child(out, vs, { state, bytes, signature: inputSignature, layouts: new WeakMap() });
                 } catch (error) {
                     if (error instanceof DxbcError) return E_INVALIDARG;
                     throw error;
@@ -425,12 +566,24 @@ export function installD3D1x(imports: Win64Imports, memory: Win64Memory, sink: D
                 const { bindings: b, stride, offset, topology, viewport: vp, inputs, indexFormat, indexOffset } = self.data.state;
                 const target = b.view?.data.target;
                 const depth = b.depthView?.data.texture?.data.depth;
-                const vertices = b.buffer?.data.bytes, elements = b.layout?.data.elements;
+                const vertices = b.buffer?.data.bytes, layout = b.layout?.data.elements;
                 const vertexShader = b.vs?.data.bytes, pixelShader = b.ps?.data.bytes;
-                if (!target || !vertexShader || !pixelShader || !vertices || !elements || !vp || !topology) {
+                if (!target || !vertexShader || !pixelShader || !vertices || !layout || !vp || !topology) {
                     return invalid("Incomplete Draw state");
                 }
                 if (!vp[2] || !vp[3]) return;
+                const { vsConstants, psConstants } = self.data.state.slots;
+                if (isMapped(b.buffer) || indexed && isMapped(b.index) || vsConstants?.some(isMapped) || psConstants?.some(isMapped)) {
+                    return invalid("Draw from mapped buffer");
+                }
+                // Only attributes consumed by this VS participate in the fetch. A shared layout may have extra fields.
+                const { signature, layouts } = b.vs!.data;
+                let elements = layouts!.get(layout);
+                if (!elements) {
+                    elements = layout.filter(e => signature!.some(s => s.semanticIndex === e.semanticIndex &&
+                        s.semanticName.toUpperCase() === e.semanticName.toUpperCase()));
+                    layouts!.set(layout, elements);
+                }
                 let index: D3D1xIndex | undefined;
                 let endVertex = count + first;
                 if (indexed) {
@@ -448,11 +601,121 @@ export function installD3D1x(imports: Win64Imports, memory: Win64Memory, sink: D
                         return invalid("Invalid vertex fetch range");
                     }
                 }
+                const { scissor, blendFactor, sampleMask } = self.data.state;
                 sink.draw(target, { vertexShader, pixelShader, vertices, elements, viewport: vp, stride, offset,
+                    raster: b.raster?.data.raster, depthState: b.depthState?.data.depthState, blend: b.blend?.data.blend,
+                    scissor, blendFactor, sampleMask,
                     topology, firstVertex: indexed ? 0 : first, vertexCount: indexed ? 0 : count, index, depth, ...inputs });
                 ++stats.draws;
                 if (indexed) ++stats.indexedDraws;
             };
+        }
+
+        function replaceBuffer(obj: ObjectRef, bytes: Uint8Array): void {
+            const { state } = obj.data;
+            obj.data.bytes = bytes;
+            if (state.slots.vsConstants?.includes(obj)) refreshInputs(state, "vsConstants");
+            if (state.slots.psConstants?.includes(obj)) refreshInputs(state, "psConstants");
+        }
+
+        function update(c: Win64Call, self: ObjectRef): void {
+            const { state } = self.data, ptr = c.arg(1);
+            const obj = lookup(state, ptr, buffer) ?? lookup(state, ptr, texture);
+            if (!obj || obj.data.usage !== DEFAULT) return invalid("Invalid UpdateSubresource destination");
+            const { bytes, sampled } = obj.data;
+            if (bytes) {
+                if (c.u32(2) || c.arg(3) && obj.data.bindFlags === CONSTANT_BUFFER) return invalid("Invalid buffer update");
+                const box = c.arg(3) ? memory.view(c.arg(3), 24) : undefined;
+                const left = box?.getUint32(0, true) ?? 0, right = box?.getUint32(12, true) ?? bytes.length;
+                if (left >= right || box && (box.getUint32(4, true) >= box.getUint32(16, true) ||
+                    box.getUint32(8, true) >= box.getUint32(20, true))) return;
+                if (right > bytes.length || box && (box.getUint32(16, true) !== 1 || box.getUint32(20, true) !== 1)) {
+                    return invalid("Invalid buffer update box");
+                }
+                const data = memory.bytes(c.arg(4), right - left);
+                if (data.length === bytes.length) replaceBuffer(obj, data.slice());
+                else {
+                    const next = bytes.slice();
+                    next.set(data, left);
+                    replaceBuffer(obj, next);
+                }
+                ++stats.bufferUpdates;
+            } else if (sampled) {
+                const next = updateTexture(c, sampled);
+                if (!next) return invalid("Invalid texture update");
+                if (next === sampled) return;
+                obj.data.sampled = next;
+                if (state.slots.psTextures?.some(view => view?.data.texture === obj)) refreshInputs(state, "psTextures");
+                sink.releaseResource?.(sampled);
+                ++stats.textureUpdates;
+            } else invalid("Unsupported UpdateSubresource destination");
+        }
+
+        function copyResource(c: Win64Call, self: ObjectRef): void {
+            const { state } = self.data;
+            const dest = lookup(state, c.arg(1), texture)?.data, src = lookup(state, c.arg(2), texture)?.data;
+            const t = dest?.staging, source = src?.target;
+            if (!dest || !t || !source || dest.mapped || dest.mapping || !sink.copyBackBuffer || t.width !== source.width ||
+                t.height !== source.height || t.format !== source.format) return invalid("Unsupported CopyResource");
+            // Encode the copy immediately. Map may come after a later render or present.
+            dest.copy = sink.copyBackBuffer(source).catch(() => undefined);
+        }
+
+        function mapped(obj: ObjectRef, out: bigint, size: number, pitch: number, src?: Uint8Array): number {
+            if (!memory.valid(out, 16, WRITE)) return E_POINTER;
+            if (!obj.data.mapAddress) {
+                try {
+                    obj.data.mapAddress = memory.allocate(size);
+                } catch (error) {
+                    if (error instanceof RangeError) return 0x8007000e; // E_OUTOFMEMORY
+                    throw error;
+                }
+            }
+            const ptr = obj.data.mapAddress;
+            if (src) memory.bytes(ptr, size, WRITE).set(src);
+            memory.set64(out, ptr);
+            memory.set32(out + 8n, pitch);
+            memory.set32(out + 12n, size);
+            obj.data.mapped = true;
+            ++stats.maps;
+            return 0;
+        }
+
+        function map(c: Win64Call, self: ObjectRef): number | void {
+            const { state } = self.data;
+            const ptr = c.arg(1), mode = c.u32(3), out = c.arg(5);
+            if (!out) return E_POINTER;
+            memory.bytes(out, 16, WRITE).fill(0);
+            const obj = lookup(state, ptr, buffer) ?? lookup(state, ptr, texture);
+            if (!obj || obj.data.mapped || obj.data.mapping || c.u32(2) || c.u32(4)) return E_INVALIDARG;
+            const { usage, bytes, staging, copy } = obj.data;
+            if (bytes && usage === DYNAMIC && (mode === 4 || mode === 5 && obj.data.bindFlags !== CONSTANT_BUFFER)) {
+                return mapped(obj, out, bytes.length, bytes.length, mode === 5 ? bytes : undefined);
+            }
+            if (mode !== 1 || !staging) return E_INVALIDARG;
+            if (!copy || !park) return UNSUPPORTED;
+            const pitch = staging.width * 4, size = pitch * staging.height;
+            com.hold(obj);
+            obj.data.mapping = true;
+            park(copy.then(data => {
+                if (!data || data.length !== size) return 0x887a0005; // DXGI_ERROR_DEVICE_REMOVED
+                const hr = mapped(obj, out, size, pitch, data);
+                if (!hr) ++stats.readbacks;
+                return hr;
+            }).finally(() => {
+                obj.data.mapping = false;
+                com.drop(obj);
+            }));
+        }
+
+        function unmap(c: Win64Call, self: ObjectRef): void {
+            const { state } = self.data, ptr = c.arg(1);
+            const obj = lookup(state, ptr, buffer) ?? lookup(state, ptr, texture);
+            if (!obj?.data.mapped || c.u32(2)) return invalid("Resource not mapped");
+            const { mapAddress, bytes } = obj.data;
+            if (bytes) replaceBuffer(obj, memory.bytes(mapAddress!, bytes.length).slice());
+            obj.data.mapped = false;
+            ++stats.unmaps;
         }
 
         const commands: ComMethods<Payload> = {
@@ -552,6 +815,31 @@ export function installD3D1x(imports: Win64Imports, memory: Win64Memory, sink: D
             [d11 ? 110 : 69]: (_, self) => clearState(self.data.state),
         };
 
+        if (d11) {
+            commands[14] = map;
+            commands[15] = unmap;
+            commands[35] = (c, self) => {
+                const { state } = self.data;
+                const f = c.arg(2) ? memory.view(c.arg(2), 16) : undefined;
+                state.blendFactor = f ? [f.getFloat32(0, true), f.getFloat32(4, true),
+                    f.getFloat32(8, true), f.getFloat32(12, true)] : undefined;
+                state.sampleMask = c.u32(3);
+                set(state, "blend", c.arg(1));
+            };
+            commands[36] = (c, self) => set(self.data.state, "depthState", c.arg(1));
+            commands[43] = (c, self) => set(self.data.state, "raster", c.arg(1));
+            commands[45] = (c, self) => {
+                const count = c.u32(1);
+                if (count > 1) return invalid("Multiple scissor rectangles are unsupported");
+                const r = count ? memory.view(c.arg(2), 16) : undefined;
+                self.data.state.scissor = r ? [r.getInt32(0, true), r.getInt32(4, true),
+                    r.getInt32(8, true), r.getInt32(12, true)] : undefined;
+            };
+            commands[47] = copyResource;
+            commands[48] = update;
+            commands[111] = () => sink.flush?.();
+        }
+
         const context = d11 ? defineChild("DeviceContext", 115, ["c0bfa96c-e089-44fb-8eaf-26f8796190da"], commands) : undefined;
         const deviceIds = d11 ? ["db6f6ddb-ac77-4e88-8253-819df9bbf140"] : [iid10("0f")];
         const deviceMethods: ComMethods<Payload> = d11 ? {} : { ...commands };
@@ -560,6 +848,9 @@ export function installD3D1x(imports: Win64Imports, memory: Win64Memory, sink: D
             deviceMethods[98] = createView("sampled", srv);
             deviceMethods[100] = (_, self) => self.data.state.featureLevel;
         } else if (d11) {
+            deviceMethods[20] = createState("blend", 264, readBlend);
+            deviceMethods[21] = createState("depthState", 52, readDepthState);
+            deviceMethods[22] = createState("raster", 40, readRaster);
             deviceMethods[37] = (_, self) => self.data.state.featureLevel;
             deviceMethods[40] = (c, self) => output(c.arg(1), self.data.state.immediate!);
         }
@@ -573,7 +864,7 @@ export function installD3D1x(imports: Win64Imports, memory: Win64Memory, sink: D
                 },
                 [d11 ? 5 : 73]: (c, self) => {
                     const out = argument(c, 3);
-                    const resource = readTexture(c, !out);
+                    const resource = readTexture(c, !out, d11);
                     return typeof resource === "number" ? resource : child(out, texture, { state: self.data.state, ...resource });
                 },
                 [d11 ? 7 : 75]: createView("sampled", srv),
@@ -644,25 +935,21 @@ export function installD3D1x(imports: Win64Imports, memory: Win64Memory, sink: D
             const level = featureLevel(c, api);
             if (level & 0x80000000) return level;
             const descriptor = swapOut ? memory.bytes(swapDesc, 72).slice() : undefined;
-            const target = descriptor ? readTarget(new DataView(descriptor.buffer), api, clientSize) : undefined;
+            const target = descriptor ? prepareSwap(descriptor, api) : undefined;
             if (typeof target === "number") return target;
             if (levelOut) memory.set32(levelOut, level);
             if (!swapOut && !deviceOut && !contextOut) return 1;
             const state: State = {
                 api, flags, featureLevel: level, bindings: {}, topology: 0, stride: 0, offset: 0,
                 indexFormat: 0, indexOffset: 0, slots: {}, inputs: {}, samplers: new Map(),
-                owner: undefined!,
+                owner: undefined!, textureType: texture, states: new Map(),
             };
             state.owner = com.create(device, { state });
             if (context) {
                 state.immediate = com.create(context, { state }, state.owner, true);
                 if (contextOut) output(contextOut, state.immediate);
             }
-            if (target) {
-                const back = com.create(texture, { state, target }, state.owner, true);
-                const chain = com.create(swap, { state, target, texture: back, descriptor }, state.owner);
-                memory.set64(swapOut, chain.address);
-            }
+            if (target) publishSwap(state, target, descriptor!, swapOut);
             if (deviceOut) memory.set64(deviceOut, state.owner.address);
             else com.release(state.owner);
             return 0;

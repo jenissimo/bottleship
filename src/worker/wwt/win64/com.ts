@@ -3,7 +3,7 @@ import { Win64AccessViolation, Win64Memory, WRITE } from "./memory";
 
 export const E_NOINTERFACE = 0x80004002, E_POINTER = 0x80004003, E_NOTIMPL = 0x80004001;
 export const E_INVALIDARG = 0x80070057;
-const IUnknown = "00000000-0000-0000-c000-000000000046";
+export const IUnknown = "00000000-0000-0000-c000-000000000046";
 
 export interface ComType {
     readonly name: string;
@@ -45,6 +45,7 @@ export class Win64Com<T> {
         private readonly memory: Win64Memory,
         private readonly destroy: (obj: ComObject<T>) => void,
         private readonly unsupported: (message: string) => void,
+        private readonly resolveInterface?: (obj: ComObject<T>, iid: string) => ComObject<T> | undefined,
     ) {}
 
     get liveObjects(): number { return this.objects.size; }
@@ -104,6 +105,7 @@ export class Win64Com<T> {
         if (!this.memory.valid(out, 8, WRITE)) return E_POINTER;
         this.memory.set64(out, 0n);
         const id = guid(this.memory, iid);
+        object = this.resolveInterface?.(object, id) ?? object;
         if (id !== IUnknown && !object.type.iids.includes(id)) return E_NOINTERFACE;
         this.addRef(object);
         this.memory.set64(out, object.address);

@@ -29,9 +29,34 @@ export interface D3D1xDepth {
     format: number;
 }
 
-export interface D3D1xTexture extends D3D1xDepth {
+export interface D3D1xMip {
     rowPitch: number;
     bytes: Uint8Array;
+}
+
+export interface D3D1xTexture extends D3D1xDepth, D3D1xMip {
+    /** Levels 1..N. Level zero is stored inline. */
+    mips?: readonly D3D1xMip[];
+}
+
+export interface D3D1xRasterState {
+    frontFace: GPUFrontFace;
+    cullMode: GPUCullMode;
+    scissor: boolean;
+    depthBias: number;
+    depthBiasClamp: number;
+    depthBiasSlopeScale: number;
+}
+
+export interface D3D1xBlendState {
+    writeMask: number;
+    blend?: GPUBlendState;
+    usesFactor?: boolean;
+}
+
+export interface D3D1xDepthState {
+    depthWriteEnabled: boolean;
+    depthCompare: GPUCompareFunction;
 }
 
 export interface D3D1xSampler {
@@ -63,14 +88,25 @@ export interface D3D1xDraw {
     psTextures?: Slots<D3D1xTexture>;
     psSamplers?: Slots<D3D1xSampler>;
     depth?: D3D1xDepth;
+    raster?: D3D1xRasterState;
+    blend?: D3D1xBlendState;
+    depthState?: D3D1xDepthState;
+    blendFactor?: readonly [number, number, number, number];
+    sampleMask?: number;
+    scissor?: readonly [number, number, number, number];
     viewport: readonly [number, number, number, number, number, number];
 }
 
 export interface D3D1xSink {
+    /** Called once when DXGI has exclusive use of the sink for a new chain. */
+    beginSwapChain?(target: D3D1xTarget): number;
     clear(target: D3D1xTarget, color: readonly [number, number, number, number]): void;
     resizeBuffers?(old: D3D1xTarget, next: D3D1xTarget): number;
     clearDepthStencil?(depth: D3D1xDepth, flags: number, value: number, stencil: number): void;
     releaseResource?(resource: D3D1xTexture | D3D1xDepth): void;
+    flush?(): void;
+    /** Snapshot the swap chain in its native DXGI channel order. */
+    copyBackBuffer?(target: D3D1xTarget): Promise<Uint8Array>;
     draw(target: D3D1xTarget, draw: D3D1xDraw): void;
     present(target: D3D1xTarget, interval: number, flags: number): number;
 }

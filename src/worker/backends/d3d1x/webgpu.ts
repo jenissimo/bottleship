@@ -33,6 +33,10 @@ interface StageGroup {
 }
 
 interface Pipeline {
+    raster: D3D1xDraw["raster"];
+    depthState: D3D1xDraw["depthState"];
+    blend: D3D1xDraw["blend"];
+    sampleMask: number;
     vertexShader: Uint8Array;
     pixelShader: Uint8Array;
     elements: readonly D3D1xElement[];
@@ -90,11 +94,13 @@ export class D3D1xWebGpu implements D3D1xSink {
     private driver = new Uint8Array(32);
     private baseVertex = 0;
     private target?: D3D1xTarget;
-    private texture?: GPUTexture;
-    private view?: GPUTextureView;
+    private back?: Texture;
+    private other?: Texture;
+    protected presented?: Texture;
     private encoder?: GPUCommandEncoder;
     private pass?: GPURenderPassEncoder;
     private passDepth?: D3D1xDepth;
+    private scissored = false;
     private pendingDraws = 0;
     private pendingIndexed = 0;
     private pendingIndices = 0;
@@ -169,8 +175,16 @@ export class D3D1xWebGpu implements D3D1xSink {
         if (this.disposed) throw new Error("D3D WebGPU sink disposed");
     }
 
-    /** Borrow after Present. Submit the consumer before the next frame, resize or dispose. */
-    get currentTexture(): GPUTexture | undefined { return this.texture; }
+    /** Borrow the host-visible texture until the next Present, resize or dispose. */
+    get currentTexture(): GPUTexture | undefined { return (this.presented ?? this.back)?.texture; }
+
+    beginSwapChain(target: D3D1xTarget): number {
+        if (this.failure) return DXGI_ERROR_DEVICE_REMOVED;
+        if (this.disposed || !this.validTarget(target)) return DXGI_ERROR_INVALID_CALL;
+        // Keep the last presented frame available for host capture after Release, until the next chain takes over.
+        this.ensureTarget(target, true);
+        return 0;
+    }
 
     clear(target: D3D1xTarget, color: readonly [number, number, number, number]): void {
         this.ensureTarget(target);
@@ -250,6 +264,19 @@ export class D3D1xWebGpu implements D3D1xSink {
         const pass = this.pass ??= this.beginPass(undefined, depth);
         pass.setPipeline(state.pipeline);
         pass.setViewport(x, y, width, height, min, max);
+        if (draw.raster?.scissor) {
+            const rect = draw.scissor;
+            const left = Math.min(texture.width, Math.max(0, rect?.[0] ?? 0));
+            const top = Math.min(texture.height, Math.max(0, rect?.[1] ?? 0));
+            const right = Math.min(texture.width, rect?.[2] ?? 0);
+            const bottom = Math.min(texture.height, rect?.[3] ?? 0);
+            pass.setScissorRect(left, top, Math.max(0, right - left), Math.max(0, bottom - top));
+            this.scissored = true;
+        } else if (this.scissored) {
+            pass.setScissorRect(0, 0, texture.width, texture.height);
+            this.scissored = false;
+        }
+        if (draw.blend?.usesFactor) pass.setBlendConstant(draw.blendFactor ?? [1, 1, 1, 1]);
         if (vs) pass.setBindGroup(0, vs);
         if (ps) pass.setBindGroup(1, ps);
         if (driver) pass.setBindGroup(2, driver);
@@ -276,14 +303,28 @@ export class D3D1xWebGpu implements D3D1xSink {
         if (flags & DXGI_PRESENT_TEST) return 0;
         this.ensureTarget(target);
         this.submit();
+        this.presented = this.back;
         this.counters.presents++;
         return 0;
     }
 
-    /** Capture before a subsequent discard/resize. Padding and native BGRA order never escape. */
-    async readback(): Promise<Uint8Array> {
+    flush(): void {
         this.checkActive();
-        const texture = this.texture;
+        this.submit();
+    }
+
+    copyBackBuffer(target: D3D1xTarget): Promise<Uint8Array> {
+        this.ensureTarget(target);
+        return this.readPixels(false);
+    }
+
+    /** The host capture surface always returns RGBA. Guest staging textures keep native channel order. */
+    readback(): Promise<Uint8Array> { return this.readPixels(true); }
+
+    private async readPixels(rgba: boolean): Promise<Uint8Array> {
+        this.checkActive();
+        const front = rgba ? this.presented : undefined;
+        const texture = (front ?? this.back)?.texture;
         if (!texture) throw new Error("No D3D back buffer to read");
         const { width, height, format } = texture;
         const row = width * 4, pitch = Math.ceil(row / 256) * 256;
@@ -291,7 +332,8 @@ export class D3D1xWebGpu implements D3D1xSink {
         let staging: GPUBuffer | undefined;
         try {
             const pending = this.withValidation(() => {
-                this.submit();
+                // Inspecting a present must not flush an unfinished guest frame.
+                if (!front) this.submit();
                 staging = this.device.createBuffer({
                     size: pitch * height, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
                 });
@@ -309,7 +351,7 @@ export class D3D1xWebGpu implements D3D1xSink {
                 pixels.set(mapped.subarray(y * pitch, y * pitch + row), y * row);
             }
             staging!.unmap();
-            if (format.startsWith("bgra")) {
+            if (rgba && format.startsWith("bgra")) {
                 for (let i = 0; i < pixels.length; i += 4) {
                     const blue = pixels[i];
                     pixels[i] = pixels[i + 2];
@@ -335,9 +377,10 @@ export class D3D1xWebGpu implements D3D1xSink {
         for (const staging of this.readbacks) staging.destroy();
         this.readbacks.clear();
         this.validations.clear();
-        this.texture?.destroy();
+        this.back?.texture.destroy();
+        this.other?.texture.destroy();
         this.target = undefined;
-        this.texture = this.view = undefined;
+        this.back = this.other = this.presented = undefined;
         for (const { texture } of this.resources.values()) texture.destroy();
         this.resources.clear();
         for (const buffer of this.buffers) buffer.destroy();
@@ -358,26 +401,31 @@ export class D3D1xWebGpu implements D3D1xSink {
             throw new RangeError(`Invalid DXGI back buffer ${width}x${height}, format ${format}`);
         }
         const gpuFormat = dxgiTargetFormat(format)!;
-        const old = this.texture;
-        if (!replace && old && old.width === width && old.height === height && old.format === gpuFormat) {
-            this.target = target;
+        const old = this.back?.texture;
+        if (!replace && this.target === target && old && old.width === width && old.height === height && old.format === gpuFormat) {
             return old;
         }
         this.submit();
-        const next = this.device.createTexture({
-            label: "DXGI back buffer", format: gpuFormat, size: { width, height },
-            usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC | GPUTextureUsage.TEXTURE_BINDING,
-        });
-        try {
-            this.view = next.createView();
-        } catch (error) {
-            next.destroy();
-            throw error;
-        }
-        this.texture = next;
+        this.back = this.createBackBuffer(width, height, gpuFormat);
         this.target = target;
         old?.destroy();
-        return next;
+        this.other?.texture.destroy();
+        this.other = this.presented = undefined;
+        return this.back.texture;
+    }
+
+    private createBackBuffer(width: number, height: number, format: GPUTextureFormat): Texture {
+        const texture = this.device.createTexture({
+            label: "DXGI back buffer", format, size: { width, height },
+            usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST
+                | GPUTextureUsage.TEXTURE_BINDING,
+        });
+        try {
+            return { texture, view: texture.createView() };
+        } catch (error) {
+            texture.destroy();
+            throw error;
+        }
     }
 
     private textureView(resource: D3D1xTexture | D3D1xDepth): GPUTextureView {
@@ -391,20 +439,27 @@ export class D3D1xWebGpu implements D3D1xSink {
         if (!format || !uint32(width) || !uint32(height) || !width || !height || width > limit || height > limit) {
             throw new RangeError("Invalid D3D texture dimensions or format");
         }
-        if (sampled && (!uint32(resource.rowPitch) || resource.rowPitch < width * 4 || resource.rowPitch % 4
-            || resource.rowPitch * (height - 1) + width * 4 > resource.bytes.length)) {
-            throw new RangeError("Invalid D3D texture pitch or data extent");
+        const mipLevelCount = sampled ? 1 + (resource.mips?.length ?? 0) : 1;
+        if (mipLevelCount > 1 + Math.floor(Math.log2(Math.max(width, height)))) throw new RangeError("Too many D3D mips");
+        if (sampled) for (let i = 0; i < mipLevelCount; ++i) {
+            const mip = i ? resource.mips![i - 1] : resource;
+            const w = Math.max(width >> i, 1), h = Math.max(height >> i, 1);
+            if (!mip || !uint32(mip.rowPitch) || mip.rowPitch < w * 4 || mip.rowPitch % 4
+                || mip.rowPitch * (h - 1) + w * 4 > mip.bytes.length) {
+                throw new RangeError("Invalid D3D texture pitch or data extent");
+            }
         }
         const size = { width, height };
         const texture = this.device.createTexture({
-            size, format, usage: sampled ? GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
+            size, format, mipLevelCount, usage: sampled ? GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
                 : GPUTextureUsage.RENDER_ATTACHMENT,
         });
         try {
-            if (sampled) {
-                const { bytes, rowPitch } = resource;
-                this.device.queue.writeTexture({ texture }, bytes.buffer,
-                    { offset: bytes.byteOffset, bytesPerRow: rowPitch }, size);
+            if (sampled) for (let mipLevel = 0; mipLevel < mipLevelCount; ++mipLevel) {
+                const { bytes, rowPitch } = mipLevel ? resource.mips![mipLevel - 1] : resource;
+                this.device.queue.writeTexture({ texture, mipLevel }, bytes.buffer,
+                    { offset: bytes.byteOffset, bytesPerRow: rowPitch },
+                    { width: Math.max(1, width >> mipLevel), height: Math.max(1, height >> mipLevel) });
             }
             const view = texture.createView();
             this.resources.set(resource, { texture, view });
@@ -436,14 +491,25 @@ export class D3D1xWebGpu implements D3D1xSink {
 
     private beginPass(clear?: readonly [number, number, number, number], depth?: D3D1xDepth): GPURenderPassEncoder {
         const encoder = this.encoder ??= this.device.createCommandEncoder();
+        // A flush or texture release can submit a partial frame. Keep the front immutable
+        // until Present, preserving guest contents only when the first pass loads them.
+        if (this.presented && this.presented === this.back) {
+            const { texture } = this.presented;
+            const { width, height, format } = texture;
+            const next = this.other ?? this.createBackBuffer(width, height, format);
+            if (!clear) encoder.copyTextureToTexture({ texture }, { texture: next.texture }, { width, height });
+            this.other = this.presented;
+            this.back = next;
+        }
         const pass = encoder.beginRenderPass({
             colorAttachments: [{
-                view: this.view!, loadOp: clear ? "clear" : "load", storeOp: "store",
+                view: this.back!.view, loadOp: clear ? "clear" : "load", storeOp: "store",
                 clearValue: clear && { r: clear[0], g: clear[1], b: clear[2], a: clear[3] },
             }],
             depthStencilAttachment: depth && this.depthAttachment(depth),
         });
         this.passDepth = depth;
+        this.scissored = false;
         return pass;
     }
 
@@ -554,13 +620,15 @@ export class D3D1xWebGpu implements D3D1xSink {
     }
 
     private pipelineFor(draw: D3D1xDraw, format: GPUTextureFormat): Pipeline {
-        const { stride, elements, vertexShader, pixelShader, topology } = draw;
+        const { stride, elements, vertexShader, pixelShader, topology, raster, depthState, blend } = draw;
+        const sampleMask = draw.sampleMask ?? 0xffffffff;
         const depthFormat = draw.depth && dxgiDepthFormat(draw.depth.format);
         const stripIndexFormat = draw.index && (topology === 3 || topology === 5)
             ? dxgiIndexFormat(draw.index.format) : undefined;
         for (let i = 0; i < this.pipelines.length; ++i) {
             const p = this.pipelines[i];
             if (p.format !== format || p.stride !== stride || p.topology !== topology
+                || p.raster !== raster || p.blend !== blend || p.depthState !== depthState || p.sampleMask !== sampleMask
                 || p.depthFormat !== depthFormat || p.stripIndexFormat !== stripIndexFormat
                 || !sameLayout(p.elements, elements) || !sameBytes(p.vertexShader, vertexShader)
                 || !sameBytes(p.pixelShader, pixelShader)) continue;
@@ -601,14 +669,22 @@ export class D3D1xWebGpu implements D3D1xSink {
             },
             fragment: {
                 module: this.device.createShaderModule({ code: pixel.wgsl }), entryPoint: pixel.entryPoint,
-                targets: [{ format }],
+                targets: [{ format, blend: blend?.blend, writeMask: blend?.writeMask ?? 15 }],
             },
-            primitive: { topology: primitive, frontFace: "cw", cullMode: "back", stripIndexFormat },
-            depthStencil: depthFormat ? { format: depthFormat, depthWriteEnabled: true, depthCompare: "less" } : undefined,
+            primitive: { topology: primitive, frontFace: raster?.frontFace ?? "cw",
+                cullMode: raster?.cullMode ?? "back", stripIndexFormat },
+            depthStencil: depthFormat ? {
+                format: depthFormat, depthWriteEnabled: depthState?.depthWriteEnabled ?? true,
+                depthCompare: depthState?.depthCompare ?? "less",
+                depthBias: topology >= 4 ? raster?.depthBias : 0,
+                depthBiasClamp: topology >= 4 ? raster?.depthBiasClamp : 0,
+                depthBiasSlopeScale: topology >= 4 ? raster?.depthBiasSlopeScale : 0,
+            } : undefined,
+            multisample: { mask: sampleMask },
         });
         const entry: Pipeline = {
             vertexShader, pixelShader, stride, topology, elements, format, pipeline, attributeEnd,
-            depthFormat, stripIndexFormat,
+            depthFormat, stripIndexFormat, raster, depthState, blend, sampleMask,
             vertex: stageGroup(pipeline, vertex.bindings), pixel: stageGroup(pipeline, pixel.bindings),
             driver: vertex.usesDriver || pixel.usesDriver ? stageGroup(pipeline, [
                 { group: 2, binding: 0, slot: 0, kind: "constant-buffer", size: 32 },

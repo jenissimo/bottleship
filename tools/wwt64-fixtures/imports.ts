@@ -2,9 +2,8 @@ import { basename } from "node:path";
 import { createHash } from "node:crypto";
 import { WwtCompiler } from "../../src/worker/wwt/translator";
 import { Win64Machine } from "../../src/worker/wwt/win64/machine";
-import { installD3D1x } from "../../src/worker/wwt/win64/d3d";
-import { installWin64Desktop } from "../../src/worker/wwt/win64/desktop";
-import { installWin64Modules } from "../../src/worker/wwt/win64/modules";
+import { installWin64Runtime } from "../../src/worker/wwt/win64/runtime";
+import type { System } from "../../src/worker/core/system";
 import { mapPe64 } from "../../src/worker/wwt/win64/pe64";
 
 // Resolve the real export tables without executing the guest or touching host services.
@@ -18,9 +17,8 @@ for (const path of process.argv.slice(2)) {
     const file = await Bun.file(path).bytes();
     const mapped = mapPe64(file);
     const machine = new Win64Machine(compiler, { memory64: false, guestMiB: 16 });
-    installD3D1x(machine.imports, machine.memory, unavailable());
-    installWin64Desktop(machine, { windowManager: unavailable(), inputManager: unavailable() });
-    installWin64Modules(machine, file, path);
+    const system = new Proxy({} as System, { get: () => unavailable() });
+    const runtime = installWin64Runtime(machine, system, unavailable(), file, path, () => {});
     const missing = new Map<string, (string | number)[]>();
     let resolved = 0;
     for (const { dll, symbol } of mapped.imports) {
@@ -37,4 +35,5 @@ for (const path of process.argv.slice(2)) {
         total: mapped.imports.length, resolved, missing: Object.fromEntries(missing),
     }));
     if (missing.size) process.exitCode = 1;
+    runtime.dispose();
 }

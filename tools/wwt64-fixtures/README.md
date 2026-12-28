@@ -194,3 +194,8 @@ To audit external AMD64 programs without running their code, use
 the image hash, preferred base, entry, counts and missing normal imports by DLL.
 Exit status 1 indicates unresolved symbols. A clean result only covers static
 linkage. It cannot validate dynamic imports, unsupported COM slots or guest behavior.
+
+For the independent game, follow the [ClassiCube build and local test](../../docs/wwt64-classicube.md).
+It uses an external working directory and a separate container. The full run
+places and removes blocks, moves, saves a new world, restarts the client, checks
+relative input and stability, takes a screenshot inside the game and quits.

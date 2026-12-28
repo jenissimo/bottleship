@@ -97,14 +97,15 @@ function decodeOperations(view: DataView, count: number, prolog: number, fp: num
 }
 
 /** A private register copy for one diagnostic. No exception or termination handler is invoked. */
-class Unwinder {
+export class Unwinder {
     private readonly regs: bigint[];
     private readonly low: bigint;
     private readonly high: bigint;
     private readonly table?: DataView;
 
-    constructor(private readonly memory: Win64Memory, call: Win64Call,
-        private readonly headers: Pe64Headers, private readonly base: bigint) {
+    constructor(private readonly memory: Win64Memory, call: Pick<Win64Call, "reg" | "teb" | "rsp">,
+        private readonly headers: Pe64Headers, private readonly base: bigint,
+        private readonly readStack?: (at: bigint, size: number) => DataView) {
         this.regs = Array.from({ length: 16 }, (_, i) => call.reg(i));
         const teb = call.teb;
         this.low = teb ? memory.u64(teb + 16n) : this.rsp;
@@ -128,6 +129,7 @@ class Unwinder {
 
     get rsp(): bigint { return this.regs[RSP]; }
     private set rsp(value: bigint) { this.regs[RSP] = value; }
+    reg(index: number): bigint { return this.regs[index]; }
 
     private inSection(rva: number, size: number, execute = false): boolean {
         return rva > 0 && rva + size <= this.headers.sizeOfImage && this.headers.sections.some(s =>
@@ -146,7 +148,7 @@ class Unwinder {
             && this.inSection(Number(rva), 1, true) && this.memory.valid(pc, 1, EXECUTE);
     }
 
-    private lookup(rva: number): RuntimeFunction | undefined {
+    lookupEntry(rva: number): bigint | undefined {
         if (!this.table) return;
         let low = 0, high = this.table.byteLength / ENTRY_SIZE;
         while (low < high) {
@@ -154,7 +156,7 @@ class Unwinder {
             const fn = runtimeFunction(this.table, mid * ENTRY_SIZE);
             if (rva < fn.begin) high = mid;
             else if (rva >= fn.end) low = mid + 1;
-            else return fn;
+            else return this.base + BigInt(this.headers.dataDirectories[EXCEPTION_DIRECTORY].rva + mid * ENTRY_SIZE);
         }
     }
 
@@ -182,7 +184,7 @@ class Unwinder {
 
     private stack(at: bigint, size: number): DataView {
         if (at < this.low || at + BigInt(size) > this.high || at % 8n) throw new Error("Invalid Win64 stack bounds or alignment");
-        return this.memory.view(at, size);
+        return this.readStack ? this.readStack(at, size) : this.memory.view(at, size);
     }
 
     pop(): bigint {
@@ -255,10 +257,12 @@ class Unwinder {
         }
     }
 
-    caller(pc: bigint): bigint {
+    caller(pc: bigint, entry?: bigint): bigint {
         const rva = Number(pc - this.base);
-        let fn = this.lookup(rva);
-        if (!fn) return this.pop();
+        entry ??= this.lookupEntry(rva);
+        if (!entry) return this.pop();
+        let fn = runtimeFunction(this.memory.view(entry, ENTRY_SIZE), 0);
+        if (rva < fn.begin || rva >= fn.end) throw new Error("Invalid function table entry for PC");
         let info = this.readInfo(fn);
         let offset = rva - fn.begin;
         if (offset >= info.prolog) {

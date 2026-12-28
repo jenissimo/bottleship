@@ -971,12 +971,30 @@ function parentNeedsGuestSend(win: WindowInfo): boolean {
     return !(win.isSystemControl && !win.wndProcSubclassed);
 }
 
-/**
- * DefWindowProc's WM_SETCURSOR. Returns the LRESULT, or the parent send the CALLER must
- * perform — the caller owns its own stdcall cleanup, so the suspend cannot live here.
- */
-export function defWindowProcSetCursor(
-    hWnd: number, wParam: number, lParam: number, depth = 0,
+/** A Win64 WNDPROC cannot be stored in the i386 window record. */
+type CursorWindow = Pick<WindowInfo, "style" | "parent">;
+export interface WindowCursorSource<T extends CursorWindow> {
+    getWindow(hwnd: number): T | undefined;
+    classCursor(win: T): number;
+    needsGuestSend(win: T): boolean;
+}
+
+const user32CursorSource: WindowCursorSource<WindowInfo> = Object.freeze({
+    getWindow: (hwnd: number) => windows.get(hwnd),
+    classCursor: classCursorOf,
+    needsGuestSend: parentNeedsGuestSend,
+});
+
+/** Each ABI owns its callback and return sequence. The cursor decision is shared. */
+export function defWindowProcSetCursor<T extends CursorWindow>(
+    hWnd: number, wParam: number, lParam: number, source?: WindowCursorSource<T>,
+): number | SetCursorParentForward {
+    return source ? planCursor(source, hWnd, wParam, lParam, 0)
+        : planCursor(user32CursorSource, hWnd, wParam, lParam, 0);
+}
+
+function planCursor<T extends CursorWindow>(
+    source: WindowCursorSource<T>, hWnd: number, wParam: number, lParam: number, depth: number,
 ): number | SetCursorParentForward {
     const codeHT = (lParam << 16) >> 16;      // signed LOWORD (HTERROR/HTNOWHERE are < 0)
     const trigger = (lParam >>> 16) & 0xFFFF;
@@ -994,10 +1012,10 @@ export function defWindowProcSetCursor(
             installCursorAndUpdateHostVisibility(getSystemCursorHandle(IDC_ARROW));
             return 0;
         }
-        const hit = windows.get(hwndHit);
+        const hit = source.getWindow(hwndHit);
         if (!hit) return 0;
         if (codeHT === HTCLIENT_DWP) {
-            const classCursor = classCursorOf(hit);
+            const classCursor = source.classCursor(hit);
             // A NULL class cursor is not an instruction to hide: DefWindowProc leaves the
             // pointer exactly as it found it (WNDCLASS.hCursor docs: with a NULL class
             // cursor the application must set the shape itself).
@@ -1009,23 +1027,23 @@ export function defWindowProcSetCursor(
         return 0;
     };
 
-    const win = windows.get(hWnd >>> 0);
+    const win = source.getWindow(hWnd >>> 0);
     const WS_CHILD_DWP = 0x40000000;
     const parentHwnd = (win && (win.style & WS_CHILD_DWP) !== 0) ? ((win.parent ?? 0) >>> 0) : 0;
     // GetChildParent is NULL for a non-child and the desktop is excluded by name; a
     // self-parented window would spin the walk, and so would a tree cycle a SetParent
     // built, which is what the depth bound is for.
     if (!parentHwnd || parentHwnd === (hWnd >>> 0) || depth >= 32) return applyDefault();
-    const parentWin = windows.get(parentHwnd);
+    const parentWin = source.getWindow(parentHwnd);
     if (!parentWin) return applyDefault();
 
     /** The parent claimed it (any nonzero) → TRUE and no class cursor. */
     const afterParent = (lResult: number): number => (lResult !== 0 ? 1 : applyDefault());
 
-    if (parentNeedsGuestSend(parentWin)) {
+    if (source.needsGuestSend(parentWin)) {
         return { forwardTo: parentHwnd, onParentResult: afterParent };
     }
-    const inner = defWindowProcSetCursor(parentHwnd, wParam, lParam, depth + 1);
+    const inner = planCursor(source, parentHwnd, wParam, lParam, depth + 1);
     if (typeof inner === 'number') return afterParent(inner);
     return {
         forwardTo: inner.forwardTo,

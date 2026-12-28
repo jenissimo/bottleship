@@ -4,6 +4,7 @@ import { Win64Call, Win64Imports } from "./abi";
 import { EXECUTE, PAGE, Win64AccessViolation, Win64Memory, WRITE } from "./memory";
 import { mapPe64, packMappedPe64, parsePe64, type MappedPe64 } from "./pe64";
 import { walkWin64Stack } from "./unwind";
+import { decodeSse3, type Sse3Instruction } from "./sse3";
 
 const MIB = 1024 * 1024;
 const L2_BYTES = PAGE * 4;
@@ -38,18 +39,36 @@ export interface Win64Options {
 
 export type Win64Boundary =
     | { kind: "sleep"; milliseconds: number }
+    | { kind: "async"; work: Promise<number | bigint | void> }
+    | { kind: "thread-exit"; exitCode: number }
     | { kind: "preempt" }
     | { kind: "exit"; exitCode: number };
+
+export interface Win64Context {
+    readonly call: Win64Call;
+    readonly tid: number;
+    readonly stack: bigint;
+    readonly tlsBlock: bigint;
+    expected: bigint;
+    pc: bigint;
+}
 
 /** One PE process on the ABI 11 fast kernel. The native tables never overlap its VA range. */
 export class Win64Machine {
     readonly memory: Win64Memory;
     readonly memory64: boolean;
     readonly imports: Win64Imports;
-    readonly call: Win64Call;
+    call: Win64Call;
+    private context?: Win64Context;
+    private readonly spareCpus: number[] = [];
+    private readonly initialState: Uint8Array;
+    private threadStart = 0n;
+    private readonly starters = new WeakMap<Win64Call, { start: bigint; param: bigint; callbacks: bigint[] }>();
     readonly stop: bigint;
     private readonly yieldPc: bigint;
-    readonly stats = { entries: 0, misses: 0, hostCalls: 0, polls: 0 };
+    readonly stats = { entries: 0, misses: 0, hostCalls: 0, polls: 0, sse3: 0 };
+    private readonly sse3 = new Map<bigint, Sse3Instruction>();
+    private readonly unsupported = Symbol("WWT unsupported instruction");
     private readonly table = new WebAssembly.Table({ element: "anyfunc", initial: 2 });
     private readonly l1: Uint32Array | BigUint64Array;
     private readonly zeroL2: number;
@@ -108,6 +127,7 @@ export class Win64Machine {
         state.setUint32(abi.cpu.CODE_WRITABLE, 1, true);
         [0x2b, 0x33, 0x2b, 0x2b, 0x53, 0x2b].forEach((selector, i) =>
             state.setUint16(abi.cpu.SEG_SEL + 2 * i, selector, true));
+        this.initialState = new Uint8Array(memory.buffer, cpu, abi.cpu64!.SIZE).slice();
         this.tick = this.take(16);
         const { exports } = new WebAssembly.Instance(kernel, { env: {
             memory, table: this.table, lookup_l1: this.constant(l1),
@@ -195,6 +215,7 @@ export class Win64Machine {
             },
             fault: (_cpu: Word, code: number, pc: Word, info: Word) => {
                 this.faultPc = unsigned(pc);
+                if ((code >>> 0) === (abi.fault.UNSUPPORTED >>> 0)) throw this.unsupported;
                 throw new Error(`WWT fault ${code} at RIP 0x${unsigned(pc).toString(16)}, info 0x${unsigned(info).toString(16)}`);
             },
         } });
@@ -260,8 +281,9 @@ export class Win64Machine {
         this.call.setGs(teb);
         this.call.setReg(4, this.stackTop);
         this.install(code);
-        const callbacks = this.setupTls(image, tls);
+        const { callbacks, block: tlsBlock } = this.setupTls(image, tls);
         this.entry = image.entryPoint;
+        this.context = { call: this.call, tid: 0x14, stack: bottom, tlsBlock, pc: this.entry, expected: 0n };
         try {
             for (const callback of callbacks) this.invoke([image.baseAddress, 1n, 0n], callback);
         } catch (error) {
@@ -271,10 +293,10 @@ export class Win64Machine {
         return this.entry;
     }
 
-    /** Single process image, one initial thread. The static TLS slot is independent of TEB.TlsSlots. */
-    private setupTls(image: MappedPe64, tls: bigint): bigint[] {
+    /** The static TLS slot is independent of TEB.TlsSlots. */
+    private setupTls(image: Pick<MappedPe64, "headers" | "baseAddress">, tls: bigint) {
         const dir = image.headers.dataDirectories[9];
-        if (!dir || (!dir.rva && !dir.size)) return [];
+        if (!dir || (!dir.rva && !dir.size)) return { callbacks: [], block: 0n };
         const start = image.baseAddress, end = start + BigInt(image.headers.sizeOfImage);
         if (dir.size < 40 || !dir.rva || dir.rva + dir.size > image.headers.sizeOfImage) {
             throw new Error("Invalid Win64 TLS directory");
@@ -299,10 +321,15 @@ export class Win64Machine {
         }
         const bytes = Number(to - from);
         const block = this.memory.allocate(Math.max(1, bytes + d.getUint32(32, true)));
-        if (bytes) this.memory.bytes(block, bytes, WRITE).set(this.memory.bytes(from, bytes));
-        this.memory.set64(tls, block);
-        this.memory.set32(index, 0);
-        return callbacks;
+        try {
+            if (bytes) this.memory.bytes(block, bytes, WRITE).set(this.memory.bytes(from, bytes));
+            this.memory.set64(tls, block);
+            this.memory.set32(index, 0);
+            return { callbacks, block };
+        } catch (error) {
+            this.memory.free(block);
+            throw error;
+        }
     }
 
     suspend(boundary: Win64Boundary): void {
@@ -310,12 +337,93 @@ export class Win64Machine {
         this.boundary = boundary;
     }
 
+    suspendAsync(work: Promise<number | bigint | void>): void {
+        this.suspend({ kind: "async", work });
+    }
+
+    get activeContext(): Win64Context {
+        if (!this.context) throw new Error("No Win64 thread");
+        return this.context;
+    }
+
+    createThread(tid: number, start: bigint, param: bigint, requested: number, reserve: boolean): Win64Context {
+        const image = this.image!;
+        const size = Math.ceil(Math.max(WASM_PAGE, requested,
+            reserve && requested ? 0 : Number(image.headers.sizeOfStackReserve)) / WASM_PAGE) * WASM_PAGE;
+        const memory = this.memory;
+        const stack = memory.allocate(size);
+        const top = stack + BigInt(size);
+        let teb = 0n, tlsBlock = 0n, cpu: number | undefined;
+        try {
+            teb = memory.allocate(3 * PAGE);
+            const tls = teb + 2n * BigInt(PAGE);
+            memory.set64(teb + 8n, top);
+            memory.set64(teb + 16n, stack);
+            memory.set64(teb + 0x30n, teb);
+            memory.set64(teb + 0x40n, 0x10n);
+            memory.set64(teb + 0x48n, BigInt(tid));
+            memory.set64(teb + 0x58n, tls);
+            memory.set64(teb + 0x60n, memory.u64(this.call.teb + 0x60n));
+            const { callbacks, block } = this.setupTls(image, tls);
+            tlsBlock = block;
+            cpu = this.spareCpus.pop() ?? this.take(this.initialState.length);
+            new Uint8Array(memory.wasm.buffer, cpu, this.initialState.length).set(this.initialState);
+            const call = new Win64Call(memory, cpu, this.compiler.abi);
+            call.setGs(teb);
+            if (!this.threadStart) this.threadStart = this.imports.thunk(c => {
+                const boot = this.starters.get(c)!;
+                this.starters.delete(c);
+                let index = 0;
+                const invoke = (reason: number, code: bigint): import("./abi").Win64Result => {
+                    if (index < boot.callbacks.length) return {
+                        address: boot.callbacks[index++], args: [image.baseAddress, BigInt(reason), 0n],
+                        complete: () => invoke(reason, code),
+                    };
+                    if (reason === 3) return code;
+                    index = 0;
+                    return { address: boot.start, args: [boot.param], complete: value => invoke(3, value) };
+                };
+                return invoke(2, 0n);
+            }, "thread entry");
+            this.starters.set(call, { start, param, callbacks });
+            call.enter(this.stop, top, []);
+            return { call, tid, stack, tlsBlock, pc: this.threadStart, expected: call.rsp + 8n };
+        } catch (error) {
+            if (cpu !== undefined) this.spareCpus.push(cpu);
+            if (tlsBlock) memory.free(tlsBlock);
+            if (teb) memory.free(teb);
+            memory.free(stack);
+            throw error;
+        }
+    }
+
+    releaseThread(thread: Win64Context): void {
+        if (thread.tid === 0x14) return;
+        // The guest can overwrite its TLS vector. Only release allocations owned by this context.
+        if (thread.tlsBlock) this.memory.free(thread.tlsBlock);
+        this.memory.free(thread.call.teb);
+        this.memory.free(thread.stack);
+        this.spareCpus.push(thread.call.cpu);
+    }
+
+    private selectThread(next: Win64Context): void {
+        if (this.context === next) return;
+        if (!this.started || !this.context) throw new Error("Win64 process has not started");
+        this.context.pc = this.nextPc;
+        this.context = next;
+        this.call = next.call;
+        this.nextPc = next.pc;
+        this.expectedReturn = next.expected;
+    }
+
     /** No extra call frame on resume. WWT unwinds its Wasm frames while the Windows stack remains live. */
-    runSlice(): Win64Boundary {
+    runSlice(thread?: Win64Context): Win64Boundary {
         if (!this.entry || this.running || this.terminated) throw new Error("Win64 process is not ready");
+        if (thread) this.selectThread(thread);
         if (!this.started) {
             this.call.enter(this.stop, this.stackTop, []);
             this.expectedReturn = this.call.rsp + 8n;
+            this.activeContext.expected = this.expectedReturn;
             this.started = true;
             this.nextPc = this.entry;
         }
@@ -328,6 +436,9 @@ export class Win64Machine {
                 return result;
             }
             if (exit !== this.stop || this.call.rsp !== this.expectedReturn) throw new Error("Invalid Win64 process return");
+            if (this.activeContext.tid !== 0x14) {
+                return { kind: "thread-exit", exitCode: Number(this.call.reg(0) & 0xffffffffn) };
+            }
             this.terminated = true;
             return { kind: "exit", exitCode: Number(this.call.reg(0) & 0xffffffffn) };
         } catch (error) {
@@ -356,7 +467,24 @@ export class Win64Machine {
         this.pollsRemaining = this.maxPolls;
         this.running = true;
         try {
-            return unsigned(this.run(this.word(this.call.cpu), this.word(pc)));
+            for (;;) {
+                try {
+                    return unsigned(this.run(this.word(this.call.cpu), this.word(pc)));
+                } catch (e) {
+                    if (e !== this.unsupported || this.faultPc === undefined) throw e;
+                    depth.setUint32(0, saved, true);
+                    const at = this.faultPc;
+                    let op = this.sse3.get(at);
+                    if (!op) {
+                        op = decodeSse3(this.memory, at);
+                        if (!op) throw new Error("Unsupported AMD64 instruction at RIP 0x" + at.toString(16));
+                        this.sse3.set(at, op);
+                    }
+                    pc = op(this.call);
+                    ++this.stats.sse3;
+                    this.faultPc = undefined;
+                }
+            }
         } finally {
             depth.setUint32(0, saved, true);
             this.running = false;

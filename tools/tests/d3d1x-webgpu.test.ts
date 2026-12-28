@@ -92,6 +92,8 @@ function recorder(withResources = false, monitor: DeviceEvents = {}) {
     const bindings: GPUBindGroupEntry[][] = [];
     const samplers: GPUSamplerDescriptor[] = [];
     const textureWrites: number[][] = [];
+    const reads: GPUTexture[] = [];
+    const copies: [GPUTexture, GPUTexture][] = [];
     const events: string[] = [];
     let translations = 0;
     let submissions = 0;
@@ -148,8 +150,12 @@ function recorder(withResources = false, monitor: DeviceEvents = {}) {
                         },
                     };
                 },
-                copyTextureToBuffer(_: unknown, dst: { buffer: BufferStub; bytesPerRow: number }) {
+                copyTextureToTexture(src: { texture: GPUTexture }, dst: { texture: GPUTexture }) {
+                    pending.push(() => copies.push([src.texture, dst.texture]));
+                },
+                copyTextureToBuffer(src: { texture: GPUTexture }, dst: { buffer: BufferStub; bytesPerRow: number }) {
                     pending.push(() => {
+                        reads.push(src.texture);
                         dst.buffer.data.fill(0xcd);
                         dst.buffer.data.set([3, 2, 1, 4], 0);
                         dst.buffer.data.set([7, 6, 5, 8], dst.bytesPerRow);
@@ -190,7 +196,7 @@ function recorder(withResources = false, monitor: DeviceEvents = {}) {
         },
     };
     const sink = new D3D1xWebGpu(device as unknown as GPUDevice, translator as unknown as DxbcTranslator);
-    return { sink, pipelines, buffers, commands, indexed, passes, groups, bindings, samplers, textureWrites, events,
+    return { sink, pipelines, buffers, commands, indexed, passes, groups, bindings, samplers, textureWrites, events, reads, copies,
         counts: () => ({ translations, submissions }) };
 }
 
@@ -347,6 +353,36 @@ describe("D3D10/11 WebGPU command encoding", () => {
         expect(() => sink.draw(target, { ...draw, viewport: [0, 0, 64, 65, 0, 1] })).toThrow(/Viewport/);
         expect(sink.stats.draws).toBe(0);
         sink.dispose();
+    });
+
+    test("host capture sees the last Present across a partial flush while guest copies see the back buffer", async () => {
+        const { sink, reads, copies, commands, events } = recorder();
+        sink.clear(target, clear);
+        sink.draw(target, command(1));
+        sink.present(target, 0, 0);
+        const first = sink.currentTexture!;
+        sink.clear(target, [1, 0, 0, 1]);
+        sink.flush();
+        sink.draw(target, command(2));
+        sink.present(target, 0, 1); // DXGI_PRESENT_TEST
+        await sink.readback();
+        expect(reads[0]).toBe(first);
+        expect(sink.stats).toMatchObject({ presents: 1, draws: 2, submittedDraws: 1 });
+        await sink.copyBackBuffer(target);
+        expect(reads[1]).not.toBe(first);
+        expect(copies).toHaveLength(0);
+        sink.present(target, 0, 0);
+        expect(sink.currentTexture).toBe(reads[1]);
+        sink.draw(target, command(3));
+        sink.present(target, 0, 0);
+        expect(copies).toHaveLength(1);
+        expect(copies[0][0]).toBe(reads[1]);
+        expect(copies[0][1]).toBe(first);
+        expect(sink.currentTexture).toBe(first);
+        expect(commands.map(c => c[4])).toEqual([1, 2, 3]);
+        expect(sink.stats).toMatchObject({ presents: 3, draws: 3, submittedDraws: 3 });
+        sink.dispose();
+        expect(events.filter(e => e.startsWith("destroy"))).toEqual(["destroy rgba8unorm", "destroy rgba8unorm"]);
     });
 
     test("returns tight RGBA with alpha intact across a 256-byte row boundary", async () => {

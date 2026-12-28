@@ -6,7 +6,7 @@ Use the pinned WebWindows compiler `821e6deb` and its shared memory ABI 11.
 
 ## Executable path
 
-The [Win64 machine](../src/worker/wwt/win64/machine.ts) hosts an isolated, single-threaded
+The [Win64 machine](../src/worker/wwt/win64/machine.ts) hosts an isolated
 PE32+ process. `memory64` selects the Wasm address width. Both modes execute x86-64 code,
 with QWORD GPRs, Win64 stack arguments, XMM slots and GS pointing at a private TEB.
 The Memory64 check rebases an executable to `0x100400000` and places its host thunks,
@@ -16,16 +16,19 @@ The [Direct3D handlers](../src/worker/wwt/win64/d3d.ts) implement COM dispatch a
 the appropriate native vtables, including separate D3D11 device and immediate context.
 The [renderer](../src/worker/backends/d3d1x/webgpu.ts) links the two shader stages
 through [the DXBC translator](../tools/build-wwt-dxbc/README.md). The worker composites
-the offscreen back buffer directly into the shared WebGPU canvas. Readback is explicit
+the last presented texture into the shared WebGPU canvas. Readback is explicit
 in the harness. The [fixtures](../tools/wwt64-fixtures/README.md)
 run the same triangle and C++ arcade game through each API. The native build adds a
 staging texture and captures just before Present. Only a successful call emits a record.
 
-Use trusted, freestanding fixtures. The flat fast kernel
+Use trusted executables. The flat fast kernel
 checks guest bounds. HLE accessors additionally check region permissions, which the
 kernel cannot enforce as Windows page tables. Writable executable sections are declined.
-This is a single guest thread. A host call may yield after returning to the guest, or
-the fast ABI can yield at an emitted poll. These are worker responsiveness boundaries.
+The [Win64 scheduler](../src/worker/wwt/win64/threads.ts) runs one guest thread at
+a time. Each thread keeps its WWT register block, GS base, stack, TLS and callback
+chain. A parked import has already popped its return address when the scheduler
+receives control. Async completion updates the owning register block and wakes
+the worker. The fast ABI can also yield at an emitted poll.
 Poll counts vary with the translated code and cannot measure retired instructions.
 The i386 scheduler keeps its instruction-based quantum unchanged.
 
@@ -36,8 +39,10 @@ and PE32+ header after the existing bundle, overlay and registry setup. It stops
 i386 CPU before starting a [Win64 process](../src/worker/wwt/win64/process.ts).
 Pause, resume, first present, durable exit and game switching use the regular worker
 interface. Switching cancels the previous process timer and retires its GPU resources.
-The normal i386 boot and savestate paths are separate. AMD64 savestates and child
-startup fail explicitly. There is no ABI switch based on the bundle name.
+The normal i386 boot and savestate paths are separate. AMD64 savestates and
+independent child processes are unsupported. A request to launch the same
+image can use the host's re-execution path. There is no ABI switch based on
+the bundle name.
 
 The initial thread has image TLS and process-attach callbacks. The
 [loader](../src/worker/wwt/win64/modules.ts) exposes the executable and registered
@@ -68,6 +73,12 @@ two-byte R16 index offset, start index 1, base vertex −1, a vertex constant an
 keeps the nearer quad over the second quad in a single indexed draw.
 The 64 × 64 pixel oracle expects 2,304 background, 896 cyan and 896 orange pixels
 at individually checked coordinates.
+
+The presenter holds the most recent frame for host capture and repaint. A
+guest flush can submit work in the middle of the next frame. On the first
+color pass after Present, the renderer switches to a second texture. A clear
+initializes it directly. A load copies the previous contents before drawing.
+Subsequent frames reuse these two textures until resize or disposal.
 
 The [ResizeBuffers contract](https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgiswapchain-resizebuffers)
 advises callers to release all references and unbind views first. On the tested
@@ -184,8 +195,9 @@ Built `cc-w64-d3d11.exe` from the pinned commit. LLVM identified AMD64, GUI
 subsystem, preferred image base `0x140000000` and entry `0x1400645f0`.
 SHA-256 of this build was `5e00b9a314a79351a302cc2b4fb80117fca319596d51d61f1fb0c13731c63b1a`.
 Both LLVM and the BottleShip mapper found 140 normal imports. The HLE resolved
-26 and lacked 114. This blocks execution before the first guest instruction.
-The client has not been launched. Symbols are listed once per DLL in this build.
+26 and lacked 114 at the initial baseline. The shared [runtime](../src/worker/wwt/win64/runtime.ts)
+now resolves all 140. The table records the original gaps. For dynamic requests
+and gameplay checks see [ClassiCube on Win64](wwt64-classicube.md).
 
 | DLL | Missing | Imports |
 |---|---:|---|
@@ -197,13 +209,7 @@ The client has not been launched. Symbols are listed once per DLL in this build.
 | `comdlg32.dll` | 5 | `CommDlgExtendedError`, `GetOpenFileNameA`, `GetOpenFileNameW`, `GetSaveFileNameA`, `GetSaveFileNameW` |
 | `SHELL32.dll` | 2 | `ShellExecuteA`, `ShellExecuteW` |
 
-Start with the process heap, command line, clocks, strings and per-handle VFS
-operations. Then cover synchronization, windows, clipboard, GDI and audio with
-small independent native probes. Loading all symbols cannot by itself establish
-that the implementations satisfy the application. Retest the dynamic
-`IDXGIDevice` → adapter → factory path separately from the static audit.
-
-For offline replay, pass the absolute path of a small custom 32³ [ClassicWorld map](https://github.com/ClassiCube/ClassiCube/blob/master/src/Formats.c)
+For offline replay, pass the path of a small custom 32³ [ClassicWorld map](https://github.com/ClassiCube/ClassiCube/blob/master/src/Formats.c)
 as the only argument. Its Spawn data fixes position, yaw and pitch. This uses the
 [single-player map path](https://github.com/ClassiCube/ClassiCube/blob/master/src/Server.c)
 before procedural generation. Record the client revision, map and texture hashes,

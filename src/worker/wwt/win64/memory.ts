@@ -14,6 +14,7 @@ export class Win64AccessViolation extends Error {
 export class Win64Memory {
     private readonly permissions: Uint8Array;
     private readonly ranges: { start: number; end: number }[] = [];
+    private readonly allocations = new Set<number>();
     readonly thunkBase: number;
 
     constructor(readonly wasm: WebAssembly.Memory, readonly limit: number) {
@@ -62,8 +63,21 @@ export class Win64Memory {
         if (!this.canMap(address, reserved)) throw new RangeError("Unavailable Win64 allocation");
         const base = Number(address);
         this.reserve(base, reserved);
+        this.allocations.add(base);
         this.permissions.fill(READ | WRITE, base / PAGE, (base + reserved) / PAGE);
         return BigInt(base);
+    }
+
+    /** Only data allocations can be recycled. The PE and host thunk ranges stay pinned. */
+    free(address: bigint): boolean {
+        const base = Number(address);
+        if (!this.allocations.delete(base)) return false;
+        const index = this.ranges.findIndex(r => r.start === base);
+        const end = this.ranges[index].end;
+        this.permissions.fill(0, base / PAGE, end / PAGE);
+        new Uint8Array(this.wasm.buffer, base, end - base).fill(0);
+        this.ranges.splice(index, 1);
+        return true;
     }
 
     /** Only fresh ranges are published. No cached translation can refer to a previous occupant. */
