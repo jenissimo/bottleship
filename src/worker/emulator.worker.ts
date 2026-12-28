@@ -1695,7 +1695,8 @@ async function importInstallerBundle(source: BuildSource) {
 /** Pause the scheduler before replacing guest state. */
 const prepareFullGameSwitch = async (preserveBundleSource = false): Promise<void> => {
   const system = System.getInstance();
-  isPaused = system.isPaused = true;
+  system.setGuestPaused(true);
+  isPaused = true;
   await system.guests.close();
   execHealth.reset();
   statsOverlay.reset();
@@ -3794,8 +3795,8 @@ function announceGuestPauseState(paused: boolean): void {
 function pauseEmulator(): void {
   const system = System.getInstance();
   if (!system.guests.amd64 && !system.process?.v86) return;
+  system.setGuestPaused(true);
   isPaused = true;
-  system.isPaused = true;
   system.guests.active.pause();
   announceGuestPauseState(true);
   if (gdiPresentRafId !== null) { cancelAnimationFrame(gdiPresentRafId); gdiPresentRafId = null; }
@@ -3804,7 +3805,6 @@ function pauseEmulator(): void {
 function pauseI386(): void {
   const system = System.getInstance();
   if (!system.process?.v86) return;
-  system.scheduler?.accumThreadCpu();
   const v86 = system.process.v86;
   if (v86.is_running?.() ?? false) {
     const stop: Promise<void> = v86.stop()
@@ -3818,8 +3818,8 @@ function resumeEmulator(): void {
   if (childStartupGate && !childStartupGate.canRun) return;
   const system = System.getInstance();
   if (!system.guests.amd64 && !system.process?.v86) return;
+  system.setGuestPaused(false);
   isPaused = false;
-  system.isPaused = false;
   announceGuestPauseState(false);
   if (gdiPresentRafId === null) gdiPresentRafId = requestAnimationFrame(gdiPresentLoop);
   system.guests.active.resume();
@@ -3827,7 +3827,6 @@ function resumeEmulator(): void {
 function resumeI386(): void {
   const system = System.getInstance();
   if (!system.process?.v86) return;
-  system.scheduler?.accumThreadCpu();
   TimeService.getInstance().notifyPauseResume();
   hypercallDataManager.resetInsnBaseline();
   const v86 = system.process.v86;

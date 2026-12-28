@@ -178,6 +178,7 @@ export class System {
     public isReExecPending: boolean = false;
     public isCleaningUp: boolean = false;  // Set when game is in cleanup mode
     public isPaused: boolean = false;  // Set when emulator is paused
+
     private _releaseCount: number = 0;
     private _releaseResetTimeout: any = null;
     /** Set once reportGuestCrash has fired — drops storming traps after teardown. */
@@ -186,6 +187,12 @@ export class System {
     // GPU Resource Manager for deferred destruction of GPU textures
     // Prevents race condition where textures are destroyed before GPU finishes reading them
     public gpuResourceManager: GpuResourceManager | null = null;
+
+    setGuestPaused(paused: boolean): void {
+        // Charge the interval under its old state, including the final interval before a pause.
+        if (!this.guests.amd64) this.scheduler?.accumThreadCpu();
+        this.isPaused = paused;
+    }
 
     /**
      * Called when a COM object is released. Tracks release frequency to detect cleanup mode.

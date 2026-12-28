@@ -94,7 +94,13 @@ describe("scheduler/thread worker time", () => {
 
     test("a pause belongs to no thread, also one taken during a yield", () => {
         const { s, any, cpu } = scene();
-        const pause = (on: boolean) => { s.accumThreadCpu(); System.getInstance().isPaused = on; };
+        const system = System.getInstance();
+        const pause = (on: boolean) => {
+            const previous = system.scheduler;
+            system.scheduler = s;
+            try { system.setGuestPaused(on); }
+            finally { system.scheduler = previous; }
+        };
         clock += 4;
         pause(true);
         clock += 500;
@@ -112,6 +118,12 @@ describe("scheduler/thread worker time", () => {
         clock += 300;
         pause(false);
         expect(s.getThreadCpuMs()[1]).toBe(5);
+
+        clock += 3;
+        pause(true);
+        clock += 3000;
+        pause(false);
+        expect(s.getThreadCpuMs()[1]).toBe(8);
     });
 
     test("instructions retired before the engine stops are kept", () => {
