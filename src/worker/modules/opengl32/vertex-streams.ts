@@ -189,12 +189,13 @@ export function writeLastStream(ctx: OpenGLContext, views: GuestViews, wanted: r
         const bytes = elemSize(type), base = (buffer?.address ?? 0) + pointer + first * stride;
         if (!buffer && !isValidAddress(views.u8, base, (count - 1) * stride + size * bytes, "r")) return -1;
         const readable = buffer ? elementsInBuffer(buffer) - first : count;
-        const scale = array.normalized ? normScale(type) : 1;
+        // The lowest integer of a type is a little below -1, which is where its range ends.
+        const scale = array.normalized ? normScale(type) : 1, least = array.normalized ? -1 : -Infinity;
         const target = integer ? frame.words : frame.floats;
         for (let v = 0; v < count; v++) {
             const at = start + v * vertexBytes >>> 2, from = base + v * stride;
             for (let k = 0; k < 4; k++) {
-                target[at + k] = k >= size || v >= readable ? +(k === 3) : readComp(views, from + (bgra && k < 3 ? 2 - k : k) * bytes, type) * scale;
+                target[at + k] = k >= size || v >= readable ? +(k === 3) : Math.max(least, readComp(views, from + (bgra && k < 3 ? 2 - k : k) * bytes, type) * scale);
             }
         }
     }

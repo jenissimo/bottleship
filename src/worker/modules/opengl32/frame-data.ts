@@ -243,7 +243,6 @@ export class GLFrameData {
             if (kept.length) this.knownPipelines.set(hash, kept);
             else this.knownPipelines.delete(hash);
         }
-        this.lastPipeline = null;
     }
 
     /** The number of the pipeline that the first `length` words describe; word 0 is its program. */

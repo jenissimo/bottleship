@@ -1,0 +1,127 @@
+/** Times a frame of draws with programs: the calls themselves, then the renderer. */
+
+import type { WebGPUBackend } from "../../src/worker/backends/webgpu/webgpu-backend";
+import { compileShader, linkProgram } from "../../src/worker/modules/opengl32/glsl";
+import { guestGL, SIZE } from "./guest-gl";
+
+const DRAWS = 2000, FRAMES = 60, WARM_UP = 20, PROGRAMS = 8, MESHES = 60, MESH_VERTICES = 60, INDICES = 180;
+const ARRAY = 0x8892, ELEMENT = 0x8893, UNIFORM = 0x8A11, FLOAT = 0x1406, UBYTE = 0x1401, HALF = 0x140B, USHORT = 0x1403, TRIANGLES = 4;
+const VERTEX_BYTES = 32, BLOCK_BYTES = 6528, BLOCK_STEP = 6656;
+
+const VERTEX = `in vec4 position; in vec2 at; in vec4 normal; in vec4 tangent; in vec4 color; in vec4 color2;
+uniform vec4 va[20]; layout(std140) uniform matrices { vec4 bones[408]; };
+out vec4 result0; out vec4 result1; out vec2 coordinates;
+void main() {
+    vec4 local = position + bones[int(color.x * 3.0)] * 0.0;
+    gl_Position = vec4(dot(local, va[0]), dot(local, va[1]), dot(local, va[2]), dot(local, va[3]));
+    result0 = normal * va[4] + color2; result1 = tangent * va[5]; coordinates = at * va[6].xy;
+}`;
+const FRAGMENT = (i: number) => `in vec4 result0; in vec4 result1; in vec2 coordinates; uniform vec4 fa[8];
+uniform sampler2D bump; uniform sampler2D light; uniform sampler2D diffuse; out vec4 result;
+void main() { result = texture(bump, coordinates) * fa[0] + texture(light, coordinates.yx) * fa[1] + texture(diffuse, coordinates) * (result0 + result1) * ${i}.5; }`;
+
+interface Kind { name: string; /** Writes every mesh of the frame anew, through a mapping of the whole buffer. */ dynamic: boolean; /** Sets every array for every draw. */ pointers: boolean }
+const KINDS: readonly Kind[] = [
+    { name: "static meshes", dynamic: false, pointers: false },
+    { name: "static meshes, arrays set for every draw", dynamic: false, pointers: true },
+    { name: "every mesh written anew", dynamic: true, pointers: false },
+];
+
+const median = (values: number[]): number => values.sort((a, b) => a - b)[values.length >> 1];
+
+async function measure(device: GPUDevice, backend: WebGPUBackend, { dynamic, pointers }: Kind): Promise<{ calls: number; renderer: number; bytes: number }> {
+    const guest = guestGL(backend, "direct"), { gl, call, store } = guest;
+    const programs = Array.from({ length: PROGRAMS }, (_, i) => gl.program(VERTEX, FRAGMENT(i), { position: 0, at: 1, normal: 2, tangent: 3, color: 4, color2: 5 }) as unknown as number);
+    const locations = programs.map(program => [gl.getUniformLocation(program as never, "va"), gl.getUniformLocation(program as never, "fa")] as unknown as number[]);
+    programs.forEach(program => { gl.useProgram(program as never); ["bump", "light", "diffuse"].forEach((name, unit) => gl.uniform1i(gl.getUniformLocation(program as never, name), unit)); });
+    const textures = Array.from({ length: 12 }, (_, i) => {
+        const texture = gl.createTexture()!;
+        gl.bindTexture(gl.TEXTURE_2D, texture);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 2, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(16).fill(i * 20));
+        return texture as unknown as number;
+    });
+    const buffer = (target: number, size: number): void => { gl.bindBuffer(target, gl.createBuffer()); gl.bufferData(target, size, gl.STATIC_DRAW); };
+    buffer(ARRAY, MESHES * MESH_VERTICES * VERTEX_BYTES);
+    buffer(ELEMENT, MESHES * INDICES * 2);
+    buffer(UNIFORM, 4 * BLOCK_STEP);
+    const uniforms = call("glGetError") || 3;
+    const vertices = new Float32Array(MESH_VERTICES * VERTEX_BYTES / 4).fill(0.01), indices = Uint16Array.from({ length: INDICES }, (_, i) => i * 7 % MESH_VERTICES);
+    const write = (): void => {
+        for (let mesh = 0; mesh < MESHES; mesh++) {
+            gl.write(ARRAY, mesh * vertices.byteLength, vertices);
+            gl.write(ELEMENT, mesh * indices.byteLength, indices);
+        }
+    };
+    write();
+    const arrays = (): void => {
+        call("glVertexAttribPointer", 0, 3, FLOAT, 0, VERTEX_BYTES, 0);
+        call("glVertexAttribPointer", 1, 2, HALF, 0, VERTEX_BYTES, 12);
+        for (let i = 0; i < 4; i++) call("glVertexAttribPointer", 2 + i, 4, UBYTE, 1, VERTEX_BYTES, 16 + i * 4);
+    };
+    arrays();
+    for (let i = 0; i < 6; i++) call("glEnableVertexAttribArray", i);
+    const parameters = store(new Float32Array(20 * 4).fill(0.5));
+
+    const calls: number[] = [], renderer: number[] = [];
+    let bytes = 0;
+    for (let frame = 0; frame < WARM_UP + FRAMES; frame++) {
+        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+        const start = performance.now();
+        if (dynamic) write();
+        for (let i = 0; i < DRAWS; i++) {
+            const program = (i >> 5) % PROGRAMS, mesh = i % MESHES;
+            if (!(i & 31)) call("glUseProgram", programs[program]);
+            call("glUniform4fv", locations[program][0], 20, parameters);
+            call("glUniform4fv", locations[program][1], 8, parameters);
+            if (!(i & 7)) call("glBindBufferRange", UNIFORM, 0, uniforms, (i >> 3 & 3) * BLOCK_STEP, BLOCK_BYTES);
+            for (let unit = 0; unit < 3; unit++) { call("glActiveTexture", 0x84C0 + unit); call("glBindTexture", 0xDE1, textures[(mesh + unit * 4) % 12]); }
+            if (pointers) arrays();
+            call("glDrawElementsBaseVertex", TRIANGLES, INDICES, USHORT, mesh * INDICES * 2, mesh * MESH_VERTICES);
+        }
+        const drawn = performance.now();
+        bytes = guest.batchBytes();
+        gl.submit();
+        const submitted = performance.now();
+        await device.queue.onSubmittedWorkDone();
+        if (frame < WARM_UP) continue;
+        calls.push(drawn - start);
+        renderer.push(submitted - drawn);
+    }
+    const error = call("glGetError");
+    const { draws, encoded } = await guest.finish();
+    if (error || draws !== encoded || draws !== DRAWS * (WARM_UP + FRAMES)) throw new Error(`error ${error}, ${encoded} of ${draws} draws`);
+    return { calls: median(calls), renderer: median(renderer), bytes };
+}
+
+/** Compiling and linking on their own, with every text a new one. */
+function compileTimes(): string {
+    const once = (i: number): number => {
+        const start = performance.now();
+        const vertex = compileShader("vertex", `#version 150\n${VERTEX}// ${i}`, new Set());
+        const fragment = compileShader("fragment", `#version 150\n${FRAGMENT(i)}`, new Set());
+        linkProgram({ vertex: vertex as never, fragment: fragment as never, bindings: new Map() } as never);
+        return performance.now() - start;
+    };
+    const times = Array.from({ length: 200 }, (_, i) => once(i));
+    return `compile and link: the first program ${times[0].toFixed(1)} ms, the first 34 ${times.slice(0, 34).reduce((a, b) => a + b).toFixed(1)} ms, later ones ${median(times.slice(100)).toFixed(2)} ms each`;
+}
+
+async function run(): Promise<string[]> {
+    const device = await (await navigator.gpu.requestAdapter())!.requestDevice();
+    const context = new OffscreenCanvas(SIZE, SIZE).getContext("webgpu")!;
+    context.configure({ device, format: "bgra8unorm" });
+    const backend = { getDevice: () => device, getContext: () => context, getQueue: () => device.queue, getFormat: () => "bgra8unorm" } as unknown as WebGPUBackend;
+    device.pushErrorScope("validation");
+    const lines: string[] = [];
+    for (const kind of KINDS) {
+        const { calls, renderer, bytes } = await measure(device, backend, kind);
+        const each = (ms: number): string => `${(ms * 1000 / DRAWS).toFixed(2)} us`;
+        lines.push(`${kind.name}: calls ${each(calls)}, renderer ${each(renderer)} per draw (${(bytes / 1024).toFixed(0)} KB per frame of ${DRAWS} draws)`);
+    }
+    const error = await device.popErrorScope();
+    if (error) throw new Error(error.message);
+    return [...lines, compileTimes()];
+}
+
+const answer = await run().then(lines => ({ lines }), error => ({ error: String(error?.stack ?? error) }));
+await fetch("/result", { method: "POST", body: JSON.stringify(answer) });

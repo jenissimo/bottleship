@@ -85,7 +85,7 @@ const cornerCount = (mode: number, count: number): number =>
 
 /** How many indices `assembleIndices` writes. */
 export function assembledCount(mode: number, outlines: boolean, count: number): number {
-    if (mode === GL_LINE_LOOP) return count + 1;
+    if (mode === GL_LINE_LOOP) return count > 1 ? count + 1 : 0;
     const corners = cornerCount(mode, count);
     return Math.max(0, faceCount(mode, count)) * (outlines ? corners * 2 : (corners - 2) * 3);
 }
