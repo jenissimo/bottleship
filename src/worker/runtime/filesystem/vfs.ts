@@ -2610,6 +2610,7 @@ interface FileCreateBatch {
 interface HeldFile {
     path: string;
     reopened: boolean;
+    bytes: number;
 }
 
 interface JournaledFile {
@@ -2663,6 +2664,7 @@ class OpfsOverlay {
     writeProgress = 0;
     private failedCommits = new Map<string, string>();
     private readonly held = new Map<string, HeldFile>();
+    private heldBytes = 0;
     private heldSince = 0;
     private lastHeld = 0;
     private widestGap = 0;
@@ -3727,7 +3729,7 @@ class OpfsOverlay {
     async flushFile(path: string): Promise<void> {
         const key = toKey(path);
         if (this.ephemeralFiles.has(key)) return;  // ephemeral — nothing to persist
-        this.held.delete(key);
+        this.dropHeld(key);
         const cacheEntry = this.writerCache.get(key);
         if (!cacheEntry) {
             // Nothing buffered, but a previous flush may still be committing — let readers
@@ -3886,10 +3888,25 @@ class OpfsOverlay {
                 this.widestGap = Math.max(this.widestGap, now - this.lastHeld);
             }
             this.lastHeld = now;
-            this.held.set(key, { path, reopened: false });
+            this.held.set(key, { path, reopened: false, bytes: 0 });
             if (this.container && this.held.size > 1) void this.journal.prepare(this.container);
         }
-        this.scheduleRelease();
+        this.countHeld(this.held.get(key)!, (this.contentCache.get(key) ?? entry.memoryBuffer).length);
+        // The journal does not take a burst above its limit, so waiting would only pile up memory.
+        if (this.heldBytes > OverlayJournal.MAX_BYTES) void this.releaseHeld(false);
+        else this.scheduleRelease();
+    }
+
+    private countHeld(file: HeldFile, bytes: number): void {
+        this.heldBytes += bytes - file.bytes;
+        file.bytes = bytes;
+    }
+
+    private dropHeld(key: string): void {
+        const file = this.held.get(key);
+        if (!file) return;
+        this.countHeld(file, 0);
+        this.held.delete(key);
     }
 
     setHidden(hidden: boolean): void {
@@ -3917,28 +3934,35 @@ class OpfsOverlay {
             clearTimeout(this.heldTimer);
             this.heldTimer = null;
         }
-        if (this.held.size > 1 && this.container && !this.journal.ready) await this.journal.prepare(this.container);
-        const burst: string[] = [];
+        if (this.held.size > 1 && this.heldBytes <= OverlayJournal.MAX_BYTES && this.container && !this.journal.ready) {
+            await this.journal.prepare(this.container);
+        }
+        let burst: string[] = [];
         for (const [key, file] of this.held) {
             if (file.reopened && !everything) continue;
-            this.held.delete(key);
+            this.dropHeld(key);
             if (this.writerCache.has(key)) burst.push(key);
         }
         if (this.held.size > 0) this.heldSince = performance.now();
         if (burst.length === 0) return;
-        if (burst.length > 1) this.journalBurst(burst);
+        if (burst.length > 1) burst = this.journalBurst(burst);
         this.queuedCommits += burst.length;
         this.commitQueue = this.commitQueue.then(() => this.commitBurst(burst));
     }
 
-    private journalBurst(burst: string[]): void {
+    /** Returns the commit order: files the journal cannot hold go first, so that only they are unprotected. */
+    private journalBurst(burst: string[]): string[] {
         const files: JournalFile[] = [];
         const keys: string[] = [];
+        const unprotected: string[] = [];
         let total = 0;
         for (const key of burst) {
             const entry = this.writerCache.get(key)!;
             const whole = this.contentCache.get(key);
-            if (!whole && (entry.writer || entry.flushInFlight)) continue;
+            if (!whole && (entry.writer || entry.flushInFlight)) {
+                unprotected.push(key);
+                continue;
+            }
             const bytes = whole ?? entry.memoryBuffer;
             files.push({
                 path: this.entries.get(key)?.path ?? entry.path,
@@ -3950,9 +3974,10 @@ class OpfsOverlay {
             keys.push(key);
             total += bytes.length;
         }
-        if (files.length === 0 || !this.journal.fits(total)) return;
-        if (!this.journal.append({ time: Date.now(), files })) return;
+        if (files.length === 0 || !this.journal.fits(total)) return burst;
+        if (!this.journal.append({ time: Date.now(), files })) return burst;
         for (const key of keys) this.journaled.set(key, { committed: false, stale: false });
+        return [...unprotected, ...keys];
     }
 
     private async commitBurst(burst: string[]): Promise<void> {
@@ -3983,7 +4008,10 @@ class OpfsOverlay {
 
     private markWritten(key: string): void {
         const held = this.held.get(key);
-        if (held) held.reopened = true;
+        if (held) {
+            held.reopened = true;
+            this.countHeld(held, 0);
+        }
         const journaled = this.journaled.get(key);
         if (journaled) journaled.stale = true;
     }

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import type { ZipArchive } from "@bottleship/formats/zip";
-import { decodeRecords, encodeRecord, OVERLAY_JOURNAL_FILE } from "../../src/worker/runtime/filesystem/overlay-journal";
+import { decodeRecords, encodeRecord, OverlayJournal, OVERLAY_JOURNAL_FILE } from "../../src/worker/runtime/filesystem/overlay-journal";
 import { VirtualFileSystem } from "../../src/worker/runtime/filesystem/vfs";
 import { FakeDirHandle, FakeFileHandle, findFakeByName, installFakeOpfs } from "./fixtures/fake-opfs";
 
@@ -170,6 +170,64 @@ test("a file closed again and again is still committed", async () => {
         landed = (findFakeByName(root, "log.dat")?.data.length ?? 0) > 0;
     }
     expect(landed).toBe(true);
+});
+
+const MB = 1024 * 1024;
+const saveBytes = (vfs: VirtualFileSystem, name: string, bytes: number, byte: number) => {
+    const handle = vfs.openSync(`C:\\${name}`, 0x40000000, 2)!;
+    vfs.writeSync(handle, new Uint8Array(bytes).fill(byte));
+    vfs.holdFlush(`C:\\${name}`);
+};
+const landedBytes = (name: string) => findFakeByName(root, name)?.data.length ?? 0;
+
+test("a long run of closed files is not held beyond what the journal takes", async () => {
+    const vfs = await mount();
+    const names = Array.from({ length: 80 }, (_, i) => `unpacked${i}.dat`);
+    let peak = 0;
+    for (const [i, name] of names.entries()) {
+        saveBytes(vfs, name, MB / 2, 5);
+        await settle(1);
+        const landed = names.reduce((sum, n) => sum + landedBytes(n), 0);
+        peak = Math.max(peak, (i + 1) * MB / 2 - landed);
+    }
+    expect(peak).toBeGreaterThan(MB);
+    expect(peak).toBeLessThanOrEqual(OverlayJournal.MAX_BYTES);
+    await vfs.flushAll();
+    expect(names.every(n => landedBytes(n) === MB / 2)).toBe(true);
+});
+
+test("a file closed again counts once toward the held bytes", async () => {
+    const vfs = await mount();
+    for (let i = 0; i < 40; i++) {
+        saveBytes(vfs, "slot0.dat", MB / 2, i);
+        saveBytes(vfs, "slot1.dat", MB / 2, i);
+    }
+    await settle(20);
+    expect(landedBytes("slot0.dat") + landedBytes("slot1.dat")).toBe(0);
+    await vfs.flushAll();
+    expect(findFakeByName(root, "slot1.dat")!.data[0]).toBe(39);
+});
+
+test("a file too large for the journal is committed before the journaled ones", async () => {
+    const vfs = await mount();
+    const large = async (byte: number) => {
+        const handle = vfs.openSync("C:\\large.dat", 0x40000000, 2)!;
+        for (let i = 0; i < 3; i++) vfs.writeSync(handle, new Uint8Array(3 * MB).fill(byte));
+        await settle(1);
+        vfs.holdFlush("C:\\large.dat");
+    };
+    for (const name of NAMES) save(vfs, name, 1);
+    await large(1);
+    await vfs.flushAll();
+    budget = 1;
+    for (const name of NAMES) save(vfs, name, 2);
+    await large(2);
+    await settle(450);
+    closeTab();
+    await mount();
+    expect([...states()]).toEqual([2]);
+    const data = findFakeByName(root, "large.dat")!.data;
+    expect([data.length, data[0], data[data.length - 1]]).toEqual([9 * MB, 2, 2]);
 });
 
 async function plantJournal(data: Uint8Array): Promise<void> {
