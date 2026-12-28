@@ -137,6 +137,7 @@ export const kernel32Module: ModuleDescriptor = {
         makeFunc("OpenMutexA", 3),
         makeFunc("ReleaseMutex", 1),
         makeFunc("OpenSemaphoreA", 3),
+        makeFunc("OpenSemaphoreW", 3),
         makeFunc("ReleaseSemaphore", 3),
         makeFunc("TlsAlloc", 0),
         makeFunc("TlsFree", 1),

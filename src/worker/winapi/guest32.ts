@@ -1,0 +1,105 @@
+import { guestProcessorCount } from "../core/guest-cpu-identity";
+import { isValidUserAddress } from "../core/memory/address-guard";
+import { Mem } from "../core/memory/mem-accessor";
+import { dispatchThreadApcs } from "../core/scheduler/apc-dispatch";
+import { WAIT_BLOCKED_NO_SWITCH } from "../core/scheduler/types";
+import { System } from "../core/system";
+import type { ThunkImplementation, ThunkResult, X86Context } from "../core/thunking/thunk-dispatcher";
+import { invokeShared, PARKED, type Guest, type GuestMemory, type SharedExport, type SharedExports } from "./guest";
+
+// @transient(empty, and nobody writes to it)
+const NOTHING = new Uint8Array(0);
+
+/** Without a region map (unit tests) every address but NULL belongs to the program. */
+const admitted = (address: number, size: number, perms: "r" | "rw"): boolean =>
+    System.getInstance().process?.addressSpace ? isValidUserAddress(address, size, perms) : address !== 0;
+
+/**
+ * Whether the CPU would let the program write there itself. The region map can refuse more, and what
+ * guest code uses without asking us (a section taken by an inline stub) must not be refused here.
+ */
+function usable(address: number, size: number): boolean {
+    const process = System.getInstance().process, length = process?.getCurrentMemory?.().length;
+    return address !== 0 && (length === undefined || address + size <= length) &&
+        process?.pageTableManager?.isRangeAccessible(address, size, true) !== false;
+}
+
+export const memory32: GuestMemory = {
+    pointerSize: 4,
+    readable: (address, size) => admitted(address, size, "r"),
+    writable: (address, size) => admitted(address, size, "rw"),
+    usable,
+    u8: address => Mem.readUint8(address) ?? 0,
+    u16: address => Mem.readUint16(address) ?? 0,
+    u32: address => Mem.readUint32(address) ?? 0,
+    i32: address => Mem.readInt32(address) ?? 0,
+    pointer: address => Mem.readUint32(address) ?? 0,
+    setU32: (address, value) => { Mem.writeUint32(address, value); },
+    setPointer: (address, value) => { Mem.writeUint32(address, value); },
+    bytes: (address, size) => Mem.readBytes(address, size) ?? NOTHING,
+};
+
+class Guest32 implements Guest {
+    readonly memory = memory32;
+    private call!: X86Context;
+    private cleanup = 0;
+    private deferred: ThunkResult | null = null;
+
+    get kernel() { return System.getInstance().scheduler; }
+    get processors() { return guestProcessorCount(); }
+
+    /** The guest during one stdcall call with `cleanup` bytes of arguments. */
+    at(call: X86Context, cleanup: number): this {
+        this.call = call;
+        this.cleanup = cleanup;
+        return this;
+    }
+
+    /** What the dispatcher gets for the value that a shared function returned. */
+    answer(value: number): number | ThunkResult {
+        return value === PARKED ? this.deferred! : value;
+    }
+
+    private defer(result: ThunkResult): number {
+        this.deferred = result;
+        return PARKED;
+    }
+
+    private park(): number {
+        return this.defer({ value: 0, blockedNoSwitch: true, stackCleanup: this.cleanup });
+    }
+
+    wait(handles: number[], all: boolean, timeoutMs: number, alertable: boolean): number {
+        const { call, cleanup, kernel } = this;
+        if (alertable) {
+            // WAIT_IO_COMPLETION without the routines having run would make the program wait again for ever.
+            const apcs = dispatchThreadApcs(kernel, System.getInstance().process?.dispatcher?.callbackManager, call, "alertable wait", cleanup);
+            if (apcs) return this.defer(apcs);
+        }
+        const result = kernel.waitForObjectsWithContext(
+            handles, all, timeoutMs, this.memory.u32(call.esp), call.esp + 4 + cleanup, call, alertable);
+        return result === WAIT_BLOCKED_NO_SWITCH ? this.park() : result;
+    }
+
+    waitForSection(section: number, event: number): number {
+        const { call, cleanup, kernel } = this, returnAddress = this.memory.u32(call.esp);
+        if (kernel.handsSectionsOver) kernel.enterCriticalSectionWithContext(section, event, returnAddress, call.esp + 4 + cleanup, call);
+        else kernel.waitForCriticalSection(event, returnAddress, call);
+        return this.park();
+    }
+}
+
+// @transient(holds the call being answered, and only until it is answered)
+export const guest32 = new Guest32();
+
+function bind([signature, run]: SharedExport): ThunkImplementation {
+    const letters = signature.slice(0, signature.indexOf(":")), count = letters.length;
+    const signed = [...letters].map(letter => letter === "i");
+    const at = (args: number[], i: number) => signed[i] ? args[i]! | 0 : args[i]! >>> 0;
+    return (call, _mem, args) => guest32.at(call, 4 * count).answer(invokeShared(run, guest32, count, at, args));
+}
+
+/** Handlers of an i386 module for shared functions. */
+export function exports32(table: SharedExports): Record<string, ThunkImplementation> {
+    return Object.fromEntries(Object.entries(table).map(([name, shared]) => [name, bind(shared)]));
+}

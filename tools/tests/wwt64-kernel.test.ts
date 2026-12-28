@@ -227,15 +227,15 @@ describe("AMD64 process services", () => {
             expect(threads.run()).toEqual({ kind: "sleep", milliseconds: 1 });
             if (mode === "dispose") {
                 threads.dispose();
-                expect(threads.signal(event)).toBe(false);
+                expect(threads.setEvent(Number(event))).toBe(false);
                 await Promise.resolve();
                 expect(wakes()).toBe(0);
                 continue;
             }
-            if (mode === "signal") expect(threads.signal(event)).toBe(true);
+            if (mode === "signal") expect(threads.setEvent(Number(event))).toBe(true);
             clock.advanceByMs(1);
             if (mode === "timeout") expect(threads.run()).toEqual({ kind: "sleep", milliseconds: 0xffffffff });
-            expect(threads.signal(event)).toBe(true);
+            expect(threads.setEvent(Number(event))).toBe(true);
             await Promise.resolve();
             expect(wakes()).toBe(1);
             expect(threads.run()).toEqual({ kind: "exit", exitCode: mode === "signal" ? 0 : 258 });

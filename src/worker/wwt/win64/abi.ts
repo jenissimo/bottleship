@@ -1,4 +1,5 @@
 import type { WwtAbi } from "../cpu-provider";
+import { handleValue } from "../../winapi/guest";
 import { EXECUTE, WRITE, type Win64Memory } from "./memory";
 
 const ARG_GPR = [1, 2, 8, 9] as const;
@@ -50,8 +51,16 @@ export class Win64Call {
         return index < 4 ? this.reg(ARG_GPR[index]) : this.memory.u64(this.rsp + BigInt(8 + index * 8));
     }
 
-    u32(index: number): number { return Number(BigInt.asUintN(32, this.arg(index))); }
-    i32(index: number): number { return Number(BigInt.asIntN(32, this.arg(index))); }
+    private half(index: number, offset: 0 | 4): number {
+        return index < 4 ? this.state.getUint32(this.gpr + 8 * ARG_GPR[index] + offset, true)
+            : this.memory.u32(Number(this.rsp) + 8 + index * 8 + offset);
+    }
+
+    u32(index: number): number { return this.half(index, 0); }
+    i32(index: number): number { return this.half(index, 0) | 0; }
+    /** A pointer or SIZE_T. Exact below 2^53, and guest memory ends long before. */
+    ptr(index: number): number { return this.half(index, 0) + this.half(index, 4) * 2 ** 32; }
+    handle(index: number): number { return handleValue(this.half(index, 0), this.half(index, 4)); }
     f32(index: number): number {
         return index < 4 ? this.state.getFloat32(this.xmm + 16 * index, true)
             : this.memory.view(this.rsp + BigInt(8 + 8 * index), 4).getFloat32(0, true);
