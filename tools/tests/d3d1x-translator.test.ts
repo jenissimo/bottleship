@@ -1,10 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { parseDxbcShader } from "../../src/worker/backends/d3d1x/dxbc";
 import { DxbcError, DxbcTranslator } from "../../src/worker/backends/d3d1x/translator";
 
 const wasm = new URL("../../public/wwt-dxbc.wasm", import.meta.url);
-const corpus = new URL("../../vendor/webwindows/crates/d3dgpu-dxbc/tests/fixtures/", import.meta.url);
+const corpus = new URL("./fixtures/d3d1x/", import.meta.url);
 const fixture = (name: string) => readFileSync(new URL(`${name}.dxbc`, corpus));
 const translator = new DxbcTranslator(new WebAssembly.Module(readFileSync(wasm)));
 
@@ -27,7 +27,7 @@ test("rejects invalid extents, unbounded declarations and unsupported opcodes, t
     validate(0x0100003e);
 });
 
-describe.skipIf(!existsSync(corpus))("WebWindows DXBC fixtures", () => {
+describe("WebWindows DXBC fixtures", () => {
     for (const model of ["4_0", "5_0"]) {
         test(`SM${model} links flat and float varyings and reflects only IA inputs`, () => {
             const vs = fixture(`basic.vs.vs_${model}`);
@@ -91,17 +91,13 @@ describe.skipIf(!existsSync(corpus))("WebWindows DXBC fixtures", () => {
     });
 });
 
-// tools/wwt64-fixtures/build.ps1 embeds both FXC blobs into each PE32+ image.
-for (const api of ["d3d10", "d3d10_1", "d3d11"]) {
-    const exe = new URL(`../wwt64-fixtures/out/${api}.exe`, import.meta.url);
-    test.skipIf(!existsSync(exe))(`${api} translates both original FXC shaders from PE32+`, () => {
-        const image = readFileSync(exe);
-        const stages = new Map<string, Uint8Array>();
-        for (let p = image.indexOf("DXBC"); p >= 0; p = image.indexOf("DXBC", p + 4)) {
-            const dxbc = parseDxbcShader(image.subarray(p));
-            stages.set(dxbc.shader.stage, dxbc.bytes);
-        }
-        const { vertex, pixel, inputs } = translator.translate(stages.get("vertex")!, stages.get("pixel")!);
+for (const [api, major, minor] of [["d3d10", 4, 0], ["d3d10_1", 4, 1], ["d3d11", 5, 0]] as const) {
+    test(`${api} translates both FXC shaders extracted from the triangle PE32+ fixture`, () => {
+        const vs = fixture(`${api}.vertex`);
+        const ps = fixture(`${api}.pixel`);
+        expect(parseDxbcShader(vs, "vertex").shader).toMatchObject({ major, minor });
+        expect(parseDxbcShader(ps, "pixel").shader).toMatchObject({ major, minor });
+        const { vertex, pixel, inputs } = translator.translate(vs, ps);
         expect(inputs.map(i => i.semanticName.toUpperCase())).toEqual(["POSITION", "COLOR"]);
         for (const stage of [vertex, pixel]) {
             expect(stage.bindings).toEqual([]);

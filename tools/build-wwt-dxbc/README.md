@@ -10,9 +10,21 @@ bun test tools/tests/d3d1x-dxbc.test.ts tools/tests/d3d1x-translator.test.ts
 ```
 
 The Cargo build uses the checked-out `d3dgpu-dxbc` crate by path, with network access
-disabled. The tests use that crate's compiled shader corpus. On Windows, run
-`./tools/wwt64-fixtures/build.ps1` before testing to also exercise the FXC shader
-pairs embedded in the D3D10, D3D10.1 and D3D11 executables.
+disabled. The tests read [checked-in shader inputs](../tests/fixtures/d3d1x/)
+on every platform. They require only the shipped Wasm and these fixtures.
+
+The `basic`, `outputs`, `textures` and `compute` inputs are unmodified DXBC from
+[WebWindows](https://github.com/jenissimo/WebWindows/tree/ecf57280d27a2bf3718fd569f6bda18f986d24f1/crates/d3dgpu-dxbc/tests)
+under its [Apache-2.0](../../LICENSE) option. The remaining pairs come from
+BottleShip's [triangle.hlsl](../wwt64-fixtures/triangle.hlsl) compiled by FXC
+for shader models 4.0, 4.1 and 5.0. To refresh them on Windows, initialize the
+submodule and run these commands from the repository root.
+
+```powershell
+./tools/wwt64-fixtures/build.ps1
+bun tools/tests/fixtures/d3d1x/refresh.ts
+bun test tools/tests/d3d1x-translator.test.ts
+```
 
 Use `new DxbcTranslator(module).translate(vsBytes, psBytes)` from
 `src/worker/backends/d3d1x/translator.ts`. Match the returned inputs to layout
