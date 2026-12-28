@@ -58,7 +58,7 @@ function setup() {
         return { draws: [...draws], calls: { ...calls } };
     };
     const buffer = (name: string): Any => ({ name, size: 65536, usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.VERTEX });
-    return { run, buffer };
+    return { run, buffer, executor };
 }
 
 type Draw = { pipeline: number; vertices: [string, number, number][]; indices?: [string, "uint16" | "uint32"]; count?: number };
@@ -119,6 +119,26 @@ test("the draw after a padded one finds the buffer it names", () => {
         { pipeline: 0, vertices: [["v", 0, 64]], count: 3 },
     ];
     expectBindings(play(setup(), list).draws, list);
+});
+
+test("a slot that steps per instance is sized by the instances, also in an indexed draw", () => {
+    const s = setup();
+    Object.assign(s.executor.pipelineInfo[1], { strides: [STRIDE, STRIDE], attrEnds: [STRIDE, STRIDE], instanceSlots: 0b10 });
+    const play = (indexed: boolean, vertices: number, instances: number) => {
+        const frame = new RenderFrame();
+        frame.pushSetPipeline(1);
+        frame.pushSetVertexBuffer(s.buffer("v"), 0, 4 * STRIDE, 0);
+        frame.pushSetVertexBuffer(s.buffer("w"), 0, 4 * STRIDE, 1);
+        frame.pushSetIndexBuffer(s.buffer("i"), "uint16");
+        if (indexed) frame.pushDrawIndexed(vertices, 0, 0, instances);
+        else frame.pushDraw(vertices, 0, 0, instances);
+        return s.run(frame).draws[0]!.vertices.map(name => name.split("+")[0]);
+    };
+    expect(play(false, 4, 4)).toEqual(["v", "w"]);
+    expect(play(false, 4, 5)).toEqual(["v", "d3d9-vertex-pad"]);
+    expect(play(false, 6, 1)).toEqual(["d3d9-vertex-pad", "w"]);
+    expect(play(true, 6, 4)).toEqual(["v", "w"]);
+    expect(play(true, 6, 5)).toEqual(["v", "d3d9-vertex-pad"]);
 });
 
 test("any order of draws finds its own bindings", () => {
