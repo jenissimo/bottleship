@@ -80,6 +80,9 @@ export interface LinkedProgram {
 
 const DRIVER_HEADER_SIZE = 32;
 
+/** A pipeline of a pass with a colour target needs a fragment stage, even for depth and stencil alone. */
+const NO_FRAGMENT_SHADER = "@fragment fn fragmentMain() {}";
+
 /** A varying or attribute split into what one location holds. */
 interface Leaf { readonly path: string; readonly type: GlslType }
 
@@ -115,20 +118,20 @@ class Linker {
         this.vertexUnits = units.filter(unit => unit.stage === "vertex");
         this.fragmentUnits = units.filter(unit => unit.stage === "fragment");
         if (!this.vertexUnits.length) throw new GlslError(0, "the program has no vertex shader");
-        if (!this.fragmentUnits.length) throw new GlslError(0, "the program has no fragment shader");
         this.vertex = new StageEmitter(this.vertexUnits, "vertex", this.shared);
         this.fragment = new StageEmitter(this.fragmentUnits, "fragment", this.shared);
         this.warnings = warnings;
     }
 
     link(): LinkedProgram {
-        const fragmentMain = this.fragment.emitMain();
+        const hasFragment = this.fragmentUnits.length > 0;
+        const fragmentMain = hasFragment ? this.fragment.emitMain() : "";
         const fragmentStart = this.fragment.emitInitializers();
         const vertexMain = this.vertex.emitMain();
         const vertexStart = this.vertex.emitInitializers();
         this.linkVaryings();
         const attributes = this.linkAttributes();
-        const fragmentEntry = this.fragmentEntry(fragmentMain, fragmentStart);
+        const fragmentEntry = hasFragment ? this.fragmentEntry(fragmentMain, fragmentStart) : { text: NO_FRAGMENT_SHADER, outputs: [] };
         const vertexEntry = this.vertexEntry(vertexMain, vertexStart, attributes);
         this.checkTextures();
         this.reportUnsupported();
@@ -455,7 +458,7 @@ const mark = (input: number, part: "type" | "open" | "close", standard: string):
  * The vertex module for the arrays that feed it. WebGPU converts normalized integers only, so an
  * attribute of plain integers read as float arrives as integers and is converted in the shader.
  */
-export function vertexModuleText(program: LinkedProgram, classes: readonly ComponentClass[]): string {
+export function vertexModuleText(program: Pick<LinkedProgram, "vertex" | "vertexInputs">, classes: readonly ComponentClass[]): string {
     return program.vertex.text.replace(/\/\*(type|open|close)(\d+)\*\/(.*?)\/\*end\*\//g, (_, part: string, at: string, standard: string) => {
         const { scalar, components } = program.vertexInputs[Number(at)];
         const given = classes[Number(at)] ?? scalar;

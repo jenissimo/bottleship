@@ -42,13 +42,15 @@ export class OpenGL32 implements IModule {
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'opengl32', version: 9, order: 59, covers: ['opengl32', 'glu32'], schema: OPENGL32_SCHEMA as unknown as SaveValue,
+            id: 'opengl32', version: 10, order: 59, covers: ['opengl32', 'glu32'], schema: OPENGL32_SCHEMA as unknown as SaveValue,
             migrations: {
                 4: { schemaHash: 'd6f14fb250731270', migrate: migrateWithoutOffers },
                 5: { schemaHash: '2ca1f5508ce65350', migrate: migrateWithoutOffers },
                 6: { schemaHash: '7d0494a4dff2a740', migrate: migrateWithoutObjects },
                 7: { schemaHash: 'ee465be233d41992', migrate: migrateBakedLists },
                 8: { schemaHash: 'db466857e009e4d3', migrate: migrateSharedSides },
+                // Only what a state leaves out has changed.
+                9: { schemaHash: 'e1272934aea649c6', migrate: state => state },
             },
             prepare: () => prepareOpenGL(this.context),
             capture: (io) => {

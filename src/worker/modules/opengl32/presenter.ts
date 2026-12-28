@@ -1,5 +1,6 @@
 import { RenderActive } from "../../runtime/runtime-services";
 import { OpenGLContext } from "./context";
+import type { OpenGLFrameInput } from "../../backends/webgpu/opengl/opengl-types";
 import { System } from "../../core/system";
 import { Logger, LogCategory } from "../../core/logger";
 import { frameProfiler } from "../../core/frame-profiler";
@@ -20,6 +21,19 @@ export class OpenGLPresenter implements RenderActive {
         this.ctx = ctx;
     }
 
+    /** Everything drawn since the last submit. */
+    private batch(): OpenGLFrameInput {
+        const { commands, vertArena, textures, frame } = this.ctx;
+        return { commands, vertArena: vertArena.data, usedVertices: vertArena.used, textures, programs: frame.packet() };
+    }
+
+    /** Commands and the memory they point into are reused: nothing may keep them past this. */
+    private beginBatch(): void {
+        this.ctx.commands.reset();
+        this.ctx.vertArena.reset();
+        this.ctx.frame.next();
+    }
+
     /** Submit earlier GL commands before a synchronous guest read, without a swap. */
     flushForReadback(): void {
         const ctx = this.ctx;
@@ -27,19 +41,11 @@ export class OpenGLPresenter implements RenderActive {
         if (!executor || ctx.commands.count === 0) return;
         const size = guestDrawableSize(ctx.drawableDC);
         executor.setDrawableSize(size.width, size.height);
-        const submitted = executor.executeFrame({
-            commands: ctx.commands,
-            vertArena: ctx.vertArena.data,
-            usedVertices: ctx.vertArena.used,
-            textures: ctx.textures,
-        }, undefined, false);
+        const submitted = executor.executeFrame(this.batch(), undefined, false);
         if (submitted instanceof Promise) {
             void submitted.catch((error) => Logger.warn(LogCategory.SYSTEM, `OpenGL readback flush: ${String(error)}`));
         }
-        if (submitted) {
-            ctx.commands.reset();
-            ctx.vertArena.reset();
-        }
+        if (submitted) this.beginBatch();
     }
 
     present(): void | Promise<void> {
@@ -90,24 +96,15 @@ export class OpenGLPresenter implements RenderActive {
             captureGLFrameIfArmed(ctx, dw, dh);
             if (work) work.executorCalled = true;
             try {
-                const submitted = ctx.executor.executeFrame({
-                    commands: ctx.commands,
-                    vertArena: ctx.vertArena.data,
-                    usedVertices: ctx.vertArena.used,
-                    textures: ctx.textures,
-                }, work);
+                const submitted = ctx.executor.executeFrame(this.batch(), work);
                 if (submitted instanceof Promise) pending = submitted;
                 else if (work) work.returned = true;
             } catch (e) {
                 failGLWorkPresent(work, e);
                 throw e;
             }
-        }
-
-        // Commands and the vertex arena they point into are frame-scoped: reuse the
-        // storage, never hand a command or an arena slice past this point.
-        ctx.commands.reset();
-        ctx.vertArena.reset();
+        } else ctx.frame.forget();
+        this.beginBatch();
 
         if (pending) render.notifyGuestPresent();
         else {

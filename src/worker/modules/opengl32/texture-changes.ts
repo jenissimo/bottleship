@@ -8,8 +8,10 @@
  */
 
 import {
-    CI_COPY_TEX_ID, CI_TEX_ID0, CI_TEX_ID1, CI_TYPE, CMD_I32, GLDrawCommandType, type GLCommandStream, type GLTextureObject,
+    CI_COPY_TEX_ID, CI_PROGRAM_TEXTURE_COUNT, CI_PROGRAM_TEXTURES, CI_TEX_ID0, CI_TEX_ID1, CI_TYPE, CMD_I32, GLDrawCommandType,
+    type GLCommandStream, type GLTextureObject,
 } from "./context";
+import type { GLFrameData } from "./frame-data";
 
 /** The object from here on, null once it is deleted. Without `image` only its parameters are new. */
 export type GLTextureDefinition = { at: number; id: number; object: GLTextureObject | null; image: boolean };
@@ -29,6 +31,8 @@ export class GLTextureChanges {
     /** The newest command that uses a texture, for the first `indexed` commands. */
     private readonly lastUse = new Map<number, number>();
     private indexed = 0;
+    /** Where draws with programs name their textures. */
+    frame: Pick<GLFrameData, "links"> | null = null;
 
     constructor(private readonly stream: GLCommandStream) {}
 
@@ -114,6 +118,9 @@ export class GLTextureChanges {
             if (type === GLDrawCommandType.DRAW) {
                 this.lastUse.set(i32[i + CI_TEX_ID0], this.indexed);
                 this.lastUse.set(i32[i + CI_TEX_ID1], this.indexed);
+            } else if (type === GLDrawCommandType.PROGRAM_DRAW) {
+                const { links } = this.frame!, start = i32[i + CI_PROGRAM_TEXTURES], end = start + i32[i + CI_PROGRAM_TEXTURE_COUNT];
+                for (let link = start; link < end; link++) this.lastUse.set(links[link], this.indexed);
             } else if (type === GLDrawCommandType.COPY_TEX_IMAGE) this.lastUse.set(i32[i + CI_COPY_TEX_ID], this.indexed);
         }
         return (this.lastUse.get(id) ?? -1) >= first;

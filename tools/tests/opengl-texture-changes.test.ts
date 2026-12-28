@@ -1,12 +1,15 @@
 /**
  * A texture that changes between the draws of a frame. The guest records the whole frame before
  * the renderer runs it, so each draw has to find the texture as it was at that draw.
- * tools/opengl-texture-order checks the same with real pixels.
+ * tools/opengl-scenes checks the same with real pixels.
  */
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { OpenGLBackendExecutor } from "../../src/worker/backends/webgpu/opengl/opengl-backend-executor";
-import { createOpenGLContext, GLDrawCommandType, CI_COPY_TEX_ID, CI_TEX_ID0, CMD_I32, type GLTextureObject } from "../../src/worker/modules/opengl32/context";
+import {
+    CI_COPY_TEX_ID, CI_PROGRAM_TEXTURE_COUNT, CI_PROGRAM_TEXTURES, CI_TEX_ID0, CMD_I32, createOpenGLContext, GLDrawCommandType, type GLTextureObject,
+} from "../../src/worker/modules/opengl32/context";
+import { countGLPasses } from "../../src/worker/harness/cmds/gl";
 import { createImmediateExports } from "../../src/worker/modules/opengl32/immediate";
 import { createStateExports } from "../../src/worker/modules/opengl32/state";
 import { createTextureExports } from "../../src/worker/modules/opengl32/texture";
@@ -124,6 +127,27 @@ describe("the list of changes", () => {
         patch(0, 0, 2, 1, 3);
         expect(changes.list[1]).toMatchObject({ at: 2, image: true });
         expect([...latestImages(changes)].map(([id, data]) => [id, texels(data)])).toEqual([[1, [3, 3]]]);
+    });
+
+    test("counts the textures of a draw with a program as used", () => {
+        const { bind, changes, ctx, draw, image, patch } = guest();
+        for (const id of [1, 2, 3]) {
+            bind(id);
+            image(2, 1, id);
+        }
+        // Two links of buffers, then two textures.
+        for (const link of [3, 3, 1, 2]) ctx.frame.link(link);
+        const i = ctx.commands.alloc(GLDrawCommandType.PROGRAM_DRAW) * CMD_I32;
+        ctx.commands.i32[i + CI_PROGRAM_TEXTURES] = 2;
+        ctx.commands.i32[i + CI_PROGRAM_TEXTURE_COUNT] = 2;
+        for (const id of [1, 2, 3]) {
+            bind(id);
+            patch(0, 0, 1, 1, 9);
+        }
+        draw(1);
+        expect(changes.list.map(({ id, at }) => [id, at])).toEqual([[1, 1], [2, 1]]);
+        expect(countGLPasses({ count: ctx.commands.count, i32: ctx.commands.i32, textureChanges: [{ at: 1, id: 1, rectangle: true }] }))
+            .toEqual({ all: 2, afterRectangles: 1 });
     });
 
     test("separates draws that would otherwise become one", () => {

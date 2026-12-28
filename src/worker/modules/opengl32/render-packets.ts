@@ -3,6 +3,7 @@ import { OpenGLBackendExecutor } from "../../backends/webgpu/opengl/opengl-backe
 import { GLCommandStream, type GLTextureObject } from "./context";
 import { latestImages, type GLTextureChange } from "./texture-changes";
 import type { GLWorkExecutorAudit } from "./work-digest";
+import type { GLFramePacket } from "./frame-data";
 import type { RenderPacketReply } from "../../render/split/render-packets";
 import { getPresentRect, type PublishedPresentRect } from "../../backends/webgpu/shared/present-geometry";
 
@@ -12,7 +13,8 @@ export type OpenGLPacket =
         changed: GLTextureObject[]; removed: number[]; resetTextures?: boolean;
         /** See GLTextureChanges. An image that is null in `changed` follows from the first image and the changes,
          *  one that is null in `bases` is still here from the last batch. */
-        textureChanges?: { list: GLTextureChange[]; bases: Map<number, GLTextureObject> } }
+        textureChanges?: { list: GLTextureChange[]; bases: Map<number, GLTextureObject> };
+        programs?: GLFramePacket | null }
     | { type: "texture-read"; id: number }
     | { type: "read"; x: number; y: number; width: number; height: number }
     | { type: "seed"; rgba: Uint8Array; width: number; height: number }
@@ -24,6 +26,8 @@ export interface OpenGLFrameReply {
     audit?: GLWorkExecutorAudit;
     space: ReturnType<OpenGLBackendExecutor["getRenderSpace"]>;
     rect: PublishedPresentRect | null;
+    /** Buffers or programs that the frame counted on were not there. */
+    objectsLost?: boolean;
 }
 
 type Renderer = { executor: OpenGLBackendExecutor; commands: GLCommandStream; textures: Map<number, GLTextureObject> };
@@ -70,12 +74,14 @@ export async function replayOpenGLPacket(
         ? { encodedDraws: 0, encodedVertices: 0, submissions: 0, fallback: false }
         : undefined;
     if (canvas && packet.present) backend.ensureCanvasConfigured();
-    const submitted = executor.executeFrame({ commands, vertArena: packet.vertices, textures }, audit, packet.present);
+    let objectsLost = false;
+    executor.onObjectsLost = () => { objectsLost = true; };
+    const submitted = executor.executeFrame({ commands, vertArena: packet.vertices, textures, programs: packet.programs }, audit, packet.present);
     if (textureChanges) for (const [id, data] of latestImages(textureChanges)) {
         const texture = textures.get(id);
         if (texture) texture.data ??= data;
     }
     const bitmap = submitted && packet.present ? canvas?.transferToImageBitmap() ?? null : null;
-    const value: OpenGLFrameReply = { submitted, bitmap, audit, space: executor.getRenderSpace(), rect: bitmap ? getPresentRect() : null };
+    const value: OpenGLFrameReply = { submitted, bitmap, audit, space: executor.getRenderSpace(), rect: bitmap ? getPresentRect() : null, objectsLost };
     return { value, transfer: bitmap ? [bitmap] : [] };
 }

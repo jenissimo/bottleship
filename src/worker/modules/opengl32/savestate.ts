@@ -152,6 +152,8 @@ export const OPENGL_CONTEXT_FIELDS = {
     replayingList: "save",
     commands: "save",
     vertArena: "save",
+    // Submitted before a state is taken.
+    frame: "derive",
     frameSnapshot: "save",
     frameId: "save",
     stringCache: "save",
@@ -781,7 +783,7 @@ export async function prepareOpenGL(ctx: OpenGLContext | null): Promise<void> {
     const executor = ctx?.executor as ReturnType<typeof createOpenGLExecutor> | null | undefined;
     if (!executor || !ctx) return;
     try {
-        if (ctx.commands.textureChanges.list.length) ctx.presenter?.flushForReadback();
+        if (ctx.commands.textureChanges.list.length || ctx.frame.packet()) ctx.presenter?.flushForReadback();
         for (const tex of ctx.textures.values()) {
             if (!executor.gpuCopies?.has(tex)) continue;
             ctx.presenter?.flushForReadback();

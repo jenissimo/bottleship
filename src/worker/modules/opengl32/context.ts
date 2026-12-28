@@ -9,6 +9,7 @@ import { GLCvaState, createCvaState } from "./client-arrays";
 import { plainContextOffer, type GLContextOffer } from "./capabilities";
 import { DEFAULT_LIMITS } from "./glsl/builtins";
 import { createGLObjects, type GLBuffer, type GLObjects } from "./objects";
+import { GLFrameData } from "./frame-data";
 import { GLTextureChanges } from "./texture-changes";
 import { GL_MODELVIEW, GL_LESS, GL_ONE, GL_ZERO, GL_FUNC_ADD, GL_ALWAYS, GL_BACK, GL_CCW, GL_SMOOTH,
          GL_FILL, GL_LINEAR, GL_MODULATE, GL_NEAREST, GL_REPEAT, GL_TEXTURE0,
@@ -45,6 +46,8 @@ export const enum GLDrawCommandType {
     VIEWPORT = 2,
     SCISSOR = 3,
     COPY_TEX_IMAGE = 4,
+    /** With a program; what the record points at is in GLFrameData. */
+    PROGRAM_DRAW = 5,
 }
 
 // ---- Flat (SoA) command stream ----
@@ -121,6 +124,28 @@ export const CI_COPY_TEX_DST_X = 8;
 export const CI_COPY_TEX_DST_Y = 9;
 export const CI_COPY_TEX_TEX_W = 10;
 export const CI_COPY_TEX_TEX_H = 11;
+
+// PROGRAM_DRAW; flags, stencil reference, scissor and viewport lie where DRAW has them
+/** Number of its description (pipeline-key.ts). */
+export const CI_PROGRAM_PIPELINE = 1;
+/** First index, or first vertex without indices. */
+export const CI_PROGRAM_FIRST = 2;
+export const CI_PROGRAM_COUNT = 3;
+export const CI_PROGRAM_BASE = 5;
+export const CI_PROGRAM_INSTANCES = 6;
+/** A buffer of the renderer, FRAME_BYTES, or -1 without indices. */
+export const CI_PROGRAM_INDEX_BUFFER = 7;
+export const CI_PROGRAM_INDEX_SIZE = 8;
+/** Where buffers and textures of the draw begin in the links of the batch. */
+export const CI_PROGRAM_LINKS = 10;
+/** Where its textures begin in the links. */
+export const CI_PROGRAM_TEXTURES = 11;
+/** Where the default uniform block is in the bytes of the batch. */
+export const CI_PROGRAM_UNIFORMS = 12;
+export const CI_PROGRAM_TEXTURE_COUNT = 13;
+
+// PROGRAM_DRAW — float state next to CF_ALPHA_REF and the depth range
+export const CF_PROGRAM_BLEND_COLOR = 1; // ..4
 
 // DRAW — float state
 export const CF_ALPHA_REF = 0;
@@ -702,6 +727,8 @@ export interface OpenGLContext {
     // Command stream for backend + the vertex arena its DRAW records point into
     commands: GLCommandStream;
     vertArena: GLVertexArena;
+    /** What PROGRAM_DRAW records point at. */
+    frame: GLFrameData;
 
     // Frame stats
     frameSnapshot: GLFrameSnapshot;
@@ -855,6 +882,8 @@ export function createOpenGLContext(process: Process): OpenGLContext {
     const textureStack = createMatrixStack(32);
     const objects = createGLObjects();
     const { fixed } = objects.vertexArray;
+    const commands = new GLCommandStream(), frame = new GLFrameData();
+    commands.textureChanges.frame = frame;
 
     const ctx: OpenGLContext = {
         process,
@@ -1000,8 +1029,9 @@ export function createOpenGLContext(process: Process): OpenGLContext {
         listScratch: { address: 0, size: 0 },
         replayingList: false,
 
-        commands: new GLCommandStream(),
+        commands,
         vertArena: new GLVertexArena(),
+        frame,
 
         frameSnapshot: { frameId: 0, drawCalls: 0, presents: 0, texUploads: 0, clearCalls: 0, vertexCount: 0 },
         frameId: 0,

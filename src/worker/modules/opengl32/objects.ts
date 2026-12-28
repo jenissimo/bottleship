@@ -6,6 +6,7 @@ import { guestViews } from "./client-arrays";
 import { GL_FLOAT, GL_NO_ERROR, MAX_UNIFORM_BUFFER_BINDINGS } from "./constants";
 import type { GLExecutable } from "./uniforms";
 import { DEFAULT_LIMITS, type ShaderUnit } from "./glsl";
+import type { GLBufferCopy } from "./frame-data";
 
 export const MAX_VERTEX_ATTRIBS = DEFAULT_LIMITS.MaxVertexAttribs;
 
@@ -24,6 +25,8 @@ export interface GLBuffer {
     mapLength: number;
     /** Deleted while a vertex array still holds it. */
     deleted: boolean;
+    /** What the renderer has of it, null before the first draw with a program. */
+    copy: GLBufferCopy | null;
 }
 
 /** The fixed-function arrays of one vertex array object; the context points at those in use. */

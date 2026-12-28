@@ -10,7 +10,9 @@
 
 import { OpenGLFrameInput } from "./opengl-types";
 import type { GLWorkExecutorAudit } from "../../../modules/opengl32/work-digest";
+import { mapBlendFactor, mapCompareFunc, mapStencilOp } from "./gl-state-map";
 import { OpenGLPipelineConfig, pipelineConfigKey, polygonOffsetDepthBias } from "./opengl-pipeline-factory";
+import { ProgramRenderer, type TextureSource } from "./program-renderer";
 import { EmulatorConfig } from "../../../core/emulator-config-manager";
 import { registerBackendQualitySupport } from "../shared/quality-capabilities";
 import { resolveInternalScaleFactor } from "../shared/internal-resolution";
@@ -26,7 +28,7 @@ import {
     CI_FOG_MODE, CI_POLYGON_MODE, CI_STENCIL_FUNC, CI_STENCIL_REF, CI_STENCIL_MASK,
     CI_STENCIL_FAIL, CI_STENCIL_ZFAIL, CI_STENCIL_ZPASS, CI_STENCIL_WRITE_MASK,
     CI_SCISSOR_X, CI_SCISSOR_Y, CI_SCISSOR_W, CI_SCISSOR_H, CI_VP_X, CI_VP_Y, CI_VP_W, CI_VP_H,
-    CI_CLEAR_MASK, CI_CLEAR_STENCIL,
+    CI_CLEAR_MASK, CI_CLEAR_STENCIL, CI_PROGRAM_COUNT, CI_PROGRAM_INSTANCES,
     CI_COPY_TEX_ID, CI_COPY_TEX_REPLACING, CI_COPY_TEX_FORMAT, CI_COPY_TEX_X, CI_COPY_TEX_Y,
     CI_COPY_TEX_W, CI_COPY_TEX_H, CI_COPY_TEX_DST_X, CI_COPY_TEX_DST_Y, CI_COPY_TEX_TEX_W, CI_COPY_TEX_TEX_H,
     CF_ALPHA_REF, CF_FOG_R, CF_FOG_G, CF_FOG_B, CF_FOG_A, CF_FOG_DENSITY, CF_FOG_START, CF_FOG_END,
@@ -51,20 +53,14 @@ import {
     GL_COLOR_BUFFER_BIT,
     GL_COMBINE,
     GL_DECAL,
-    GL_DECR,
     GL_DEPTH_BUFFER_BIT,
-    GL_DST_ALPHA,
-    GL_DST_COLOR,
     GL_EQUAL,
     GL_EXP,
     GL_EXP2,
-    GL_FILL,
     GL_FRONT,
     GL_FRONT_AND_BACK,
     GL_GEQUAL,
     GL_GREATER,
-    GL_INCR,
-    GL_KEEP,
     GL_LEQUAL,
     GL_LESS,
     GL_LINEAR,
@@ -80,20 +76,11 @@ import {
     GL_NEAREST_MIPMAP_NEAREST,
     GL_NEVER,
     GL_NOTEQUAL,
-    GL_ONE,
-    GL_ONE_MINUS_DST_ALPHA,
-    GL_ONE_MINUS_DST_COLOR,
-    GL_ONE_MINUS_SRC_ALPHA,
-    GL_ONE_MINUS_SRC_COLOR,
     GL_POINT,
     GL_POINTS,
     GL_REPLACE,
     GL_REPEAT,
-    GL_SRC_ALPHA,
-    GL_SRC_ALPHA_SATURATE,
-    GL_SRC_COLOR,
     GL_STENCIL_BUFFER_BIT,
-    GL_ZERO,
 } from "../../../modules/opengl32/constants";
 import { baseInternalFormat, BaseFormat } from "../../../modules/opengl32/texture";
 import { isPatch, type GLTextureChange, type GLTextureDefinition, type GLTexturePatch } from "../../../modules/opengl32/texture-changes";
@@ -143,10 +130,14 @@ interface SelectedVertices {
 const VERTEX_FLOAT_STRIDE = 16; // clip.xyzw + color.rgba + uv0.xy + uv1.xy + fog distance + secondary.rgb
 const VERTEX_BYTE_STRIDE = VERTEX_FLOAT_STRIDE * 4;
 const UNIFORM_BLOCK_SIZE = 144;
+const DEPTH_FORMAT: GPUTextureFormat = "depth24plus-stencil8";
 
 export class OpenGLBackendExecutor {
     readonly gpuCopies = new WeakSet<GLTextureObject>();
+    /** Called when a frame with program draws was not drawn, or not as a whole: the front has to send the objects again. */
+    onObjectsLost: (() => void) | null = null;
     private readonly backend: WebGPUBackend;
+    private programs: ProgramRenderer | null = null;
 
     private offscreenTexture: GPUTexture | null = null;
     private offscreenView: GPUTextureView | null = null;
@@ -245,6 +236,7 @@ export class OpenGLBackendExecutor {
                 this.shaderModule = null;
                 this.bindGroupLayout = null;
                 this.pipelineLayout = null;
+                this.programs = null;
                 this.pipelineCache.clear();
                 this.textureCache.clear();
                 this.replacedTextures.length = 0;
@@ -316,6 +308,13 @@ export class OpenGLBackendExecutor {
     }
 
     executeFrame(input: OpenGLFrameInput, audit?: GLWorkExecutorAudit, presentToCanvas = true): boolean {
+        const submitted = this.encodeFrame(input, audit, presentToCanvas);
+        if (input.programs && (!submitted || this.programs?.missing)) this.onObjectsLost?.();
+        this.programs?.end();
+        return submitted;
+    }
+
+    private encodeFrame(input: OpenGLFrameInput, audit: GLWorkExecutorAudit | undefined, presentToCanvas: boolean): boolean {
         const device = this.backend.getDevice();
         const queue = this.backend.getQueue();
         const context = this.backend.getContext();
@@ -360,7 +359,7 @@ export class OpenGLBackendExecutor {
         this.ensureTargets(device, renderW, renderH, format);
         if (this.replacedTextures.length) {
             for (const texture of this.replacedTextures.splice(0)) texture.destroy();
-            this.bindGroupCache.clear();
+            this.dropTextureGroups();
         }
         const { list: changes, bases } = input.commands.textureChanges;
         const textures = changes.length ? new Map([...input.textures, ...bases]) : input.textures;
@@ -382,6 +381,10 @@ export class OpenGLBackendExecutor {
         this.vertexUploadCursor = 0;
 
         this.applyColorSeed(queue, renderW, renderH);
+        if (input.programs) {
+            if (this.programs?.device !== device) this.programs = new ProgramRenderer(device);
+            this.programs.begin(input.programs, input.commands, { format, depthFormat: DEPTH_FORMAT, scale, guestHeight: guestH });
+        }
 
         const encoder = device.createCommandEncoder();
         let renderPass: GPURenderPassEncoder | null = null;
@@ -415,6 +418,7 @@ export class OpenGLBackendExecutor {
                 },
             });
             // Viewport is set per-draw in the DRAW handler (OpenGL Y-flip).
+            this.programs?.newPass();
             colorHasContent = true;
             depthStencilHasContent = true;
             return renderPass;
@@ -424,6 +428,10 @@ export class OpenGLBackendExecutor {
         const I = stream.i32;
         const F = stream.f32;
 
+        const programTextures: TextureSource = id => {
+            const texture = this.resolveTexture(device, queue, textures, id);
+            return texture && { view: texture.view, sampler: this.getOrCreateSampler(device, texture) };
+        };
         let change = 0, patchOffset = 0;
         for (let c = 0; c <= stream.count; c++) {
             for (; change < changes.length && changes[change].at === c; change++) {
@@ -532,19 +540,9 @@ export class OpenGLBackendExecutor {
                     const bindGroup = this.getOrCreateBindGroup(device, sampler0, view0, sampler1, view1);
                     const pass = beginDrawPass();
                     if (!this.applyScissor(pass, I, i, flags, guestW, guestH, scale, renderW, renderH)) break;
+                    if (!this.applyViewport(pass, I, i, guestW, guestH, scale, renderW, renderH)) break;
 
-                    // OpenGL Y-up → WebGPU Y-down, in the guest's own drawable, then scaled
-                    // into the render target. The shader normalises by the GUEST viewport
-                    // dims (writeUniforms), so the geometry needs no change — only the rect.
-                    const cmdVpW = I[i + CI_VP_W];
-                    const cmdVpH = I[i + CI_VP_H];
-                    const vpW = cmdVpW > 0 ? cmdVpW : guestW;
-                    const vpH = cmdVpH > 0 ? cmdVpH : guestH;
-                    const vp = viewportRect(
-                        I[i + CI_VP_X], I[i + CI_VP_Y], vpW, vpH, guestW, guestH, scale, renderW, renderH);
-                    if (!vp) break;
-                    pass.setViewport(vp.x, vp.y, vp.w, vp.h, this.depthRangeMin, this.depthRangeMax);
-
+                    this.programs?.newPass();
                     pass.setPipeline(pipeline);
                     if (stencilTest) {
                         pass.setStencilReference(I[i + CI_STENCIL_REF] >>> 0);
@@ -553,6 +551,16 @@ export class OpenGLBackendExecutor {
                     pass.setVertexBuffer(0, this.vertexBuffer!, vertexOffset, prepared.byteLength);
                     pass.draw(prepared.vertexCount, 1, 0, 0);
                     if (audit) { audit.encodedDraws++; audit.encodedVertices += prepared.vertexCount; }
+                    drawsIssued++;
+                    break;
+                }
+                case GLDrawCommandType.PROGRAM_DRAW: {
+                    this.readDepthRange(F, f);
+                    const pass = beginDrawPass();
+                    if (!this.applyScissor(pass, I, i, I[i + CI_FLAGS], guestW, guestH, scale, renderW, renderH)) break;
+                    if (!this.applyViewport(pass, I, i, guestW, guestH, scale, renderW, renderH)) break;
+                    if (!this.programs?.draw(pass, stream, c, programTextures)) break;
+                    if (audit) { audit.encodedDraws++; audit.encodedVertices += I[i + CI_PROGRAM_COUNT] * I[i + CI_PROGRAM_INSTANCES]; }
                     drawsIssued++;
                     break;
                 }
@@ -723,6 +731,8 @@ export class OpenGLBackendExecutor {
     }
 
     destroy(): void {
+        this.programs?.destroy();
+        this.programs = null;
         this.resetCopyTexResources();
         releaseReadbackStaging(this);
         for (const tex of this.textureCache.values()) {
@@ -839,7 +849,7 @@ export class OpenGLBackendExecutor {
 
         this.depthTexture = device.createTexture({
             size: { width, height, depthOrArrayLayers: 1 },
-            format: "depth24plus-stencil8",
+            format: DEPTH_FORMAT,
             usage: GPUTextureUsage.RENDER_ATTACHMENT,
         });
         this.depthView = this.depthTexture.createView();
@@ -931,9 +941,13 @@ export class OpenGLBackendExecutor {
             this.textureCache.delete(id);
             removed = true;
         }
-        if (removed) {
-            this.bindGroupCache.clear();
-        }
+        if (removed) this.dropTextureGroups();
+    }
+
+    /** Bind groups hold views of the textures they were made with. */
+    private dropTextureGroups(): void {
+        this.bindGroupCache.clear();
+        this.programs?.texturesChanged();
     }
 
     private countDrawCommands(stream: GLCommandStream): number {
@@ -1200,7 +1214,7 @@ export class OpenGLBackendExecutor {
                 internalFormat: src.internalFormat,
             };
             this.textureCache.set(texId, cached);
-            this.bindGroupCache.clear();
+            this.dropTextureGroups();
         }
         if (!cached) return null;
 
@@ -1253,6 +1267,7 @@ export class OpenGLBackendExecutor {
 
     /** Draws before this one keep the texture they were recorded with. */
     private redefineTexture(textures: Map<number, GLTextureObject>, { id, object, image }: GLTextureDefinition): void {
+        this.programs?.forgetBoundTextures();
         if (!image) {
             const current = textures.get(id);
             if (current && object) textures.set(id, { ...current, ...samplerStateOf(object) });
@@ -1383,7 +1398,7 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
                 internalFormat,
             };
             this.textureCache.set(texId, cached);
-            this.bindGroupCache.clear();
+            this.dropTextureGroups();
         } else if (replacing) {
             cached.version = src?.gpuVersion ?? cached.version;
             cached.internalFormat = internalFormat;
@@ -1589,25 +1604,25 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         const blend: GPUBlendState | undefined = cfg.blendEnabled
             ? {
                 color: {
-                    srcFactor: this.mapBlendFactor(cfg.blendSrc),
-                    dstFactor: this.mapBlendFactor(cfg.blendDst),
+                    srcFactor: mapBlendFactor(cfg.blendSrc),
+                    dstFactor: mapBlendFactor(cfg.blendDst),
                     operation: "add",
                 },
                 alpha: {
-                    srcFactor: this.mapBlendFactor(cfg.blendSrc),
-                    dstFactor: this.mapBlendFactor(cfg.blendDst),
+                    srcFactor: mapBlendFactor(cfg.blendSrc),
+                    dstFactor: mapBlendFactor(cfg.blendDst),
                     operation: "add",
                 },
             }
             : undefined;
 
-        const depthCompare = cfg.depthTest ? this.mapCompareFunc(cfg.depthFunc) : "always";
-        const stencilCompare = cfg.stencilTest ? this.mapCompareFunc(cfg.stencilFunc) : "always";
+        const depthCompare = cfg.depthTest ? mapCompareFunc(cfg.depthFunc) : "always";
+        const stencilCompare = cfg.stencilTest ? mapCompareFunc(cfg.stencilFunc) : "always";
         const stencilFront: GPUStencilFaceState = {
             compare: stencilCompare,
-            failOp: cfg.stencilTest ? this.mapStencilOp(cfg.stencilFail) : "keep",
-            depthFailOp: cfg.stencilTest ? this.mapStencilOp(cfg.stencilZFail) : "keep",
-            passOp: cfg.stencilTest ? this.mapStencilOp(cfg.stencilZPass) : "keep",
+            failOp: cfg.stencilTest ? mapStencilOp(cfg.stencilFail) : "keep",
+            depthFailOp: cfg.stencilTest ? mapStencilOp(cfg.stencilZFail) : "keep",
+            passOp: cfg.stencilTest ? mapStencilOp(cfg.stencilZPass) : "keep",
         };
 
         const pipeline = device.createRenderPipeline({
@@ -1642,7 +1657,7 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
                 cullMode,
             },
             depthStencil: {
-                format: "depth24plus-stencil8",
+                format: DEPTH_FORMAT,
                 // In OpenGL depth writes happen only when depth test is enabled.
                 depthWriteEnabled: cfg.depthTest && cfg.depthWrite,
                 depthCompare,
@@ -1759,6 +1774,19 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
     }
 
     /**
+     * OpenGL Y-up to WebGPU Y-down, in the guest's own drawable, then scaled into the render target. The
+     * shaders work in the GUEST viewport, so the geometry needs no change, only the rectangle.
+     */
+    private applyViewport(
+        pass: GPURenderPassEncoder, I: Int32Array, i: number, guestW: number, guestH: number, scale: number, renderW: number, renderH: number,
+    ): boolean {
+        const width = I[i + CI_VP_W] > 0 ? I[i + CI_VP_W] : guestW, height = I[i + CI_VP_H] > 0 ? I[i + CI_VP_H] : guestH;
+        const vp = viewportRect(I[i + CI_VP_X], I[i + CI_VP_Y], width, height, guestW, guestH, scale, renderW, renderH);
+        if (vp) pass.setViewport(vp.x, vp.y, vp.w, vp.h, this.depthRangeMin, this.depthRangeMax);
+        return vp !== null;
+    }
+
+    /**
      * glDepthRange(near, far) as WebGPU can express it.
      *
      * GL clamps both to [0,1] and explicitly ALLOWS near > far (a reversed mapping);
@@ -1818,48 +1846,6 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         });
         pass.end();
         return true;
-    }
-
-    private mapBlendFactor(factor: number): GPUBlendFactor {
-        switch (factor >>> 0) {
-            case GL_ZERO: return "zero";
-            case GL_ONE: return "one";
-            case GL_SRC_COLOR: return "src";
-            case GL_ONE_MINUS_SRC_COLOR: return "one-minus-src";
-            case GL_DST_COLOR: return "dst";
-            case GL_ONE_MINUS_DST_COLOR: return "one-minus-dst";
-            case GL_SRC_ALPHA: return "src-alpha";
-            case GL_ONE_MINUS_SRC_ALPHA: return "one-minus-src-alpha";
-            case GL_DST_ALPHA: return "dst-alpha";
-            case GL_ONE_MINUS_DST_ALPHA: return "one-minus-dst-alpha";
-            case GL_SRC_ALPHA_SATURATE: return "src-alpha-saturated";
-            default: return "one";
-        }
-    }
-
-    private mapCompareFunc(func: number): GPUCompareFunction {
-        switch (func >>> 0) {
-            case GL_NEVER: return "never";
-            case GL_LESS: return "less";
-            case GL_EQUAL: return "equal";
-            case GL_LEQUAL: return "less-equal";
-            case GL_GREATER: return "greater";
-            case GL_NOTEQUAL: return "not-equal";
-            case GL_GEQUAL: return "greater-equal";
-            case GL_ALWAYS: return "always";
-            default: return "always";
-        }
-    }
-
-    private mapStencilOp(op: number): GPUStencilOperation {
-        switch (op >>> 0) {
-            case GL_ZERO: return "zero";
-            case GL_KEEP: return "keep";
-            case GL_REPLACE: return "replace";
-            case GL_INCR: return "increment-clamp";
-            case GL_DECR: return "decrement-clamp";
-            default: return "keep";
-        }
     }
 
     private mapAddressMode(wrap: number): GPUAddressMode {
