@@ -1,12 +1,12 @@
 import { EmulatorConfig, encodeAnsiString } from "../../core/emulator-config-manager";
-import { getVirtualScreenRect } from "../../modules/user32/shared-state";
-import { getWindowFrameMetrics } from "../../modules/user32/window-geometry";
+import { getVirtualScreenRect, windows as views } from "../../modules/user32/shared-state";
+import { getWindowFrameMetrics, windowRectFromClientRect } from "../../modules/user32/window-geometry";
 import type { WindowObject } from "../../runtime/windowing/window-manager";
-import { managedClientOrigin } from "../../runtime/windowing/client-origin";
 import type { Win64Call, Win64Handler, Win64Result } from "./abi";
 import type { Desktop } from "./desktop";
 import type { Win64Machine } from "./machine";
 import { WRITE } from "./memory";
+import { WindowView } from "./window-view";
 
 const WS_CHILD = 0x40000000, WS_VISIBLE = 0x10000000, WS_MINIMIZE = 0x20000000, WS_MAXIMIZE = 0x01000000;
 const WM_MOVE = 3, WM_SIZE = 5, WM_ACTIVATE = 6, WM_SETFOCUS = 7, WM_KILLFOCUS = 8, WM_PAINT = 15;
@@ -21,11 +21,15 @@ export function installWindowState(machine: Win64Machine, desktop: Desktop, send
     const user = (name: string, fn: Win64Handler) => machine.imports.define("user32.dll", name, fn);
     const fail = (c: Win64Call, error = 1400) => { memory.set32(c.teb + 0x68n, error); return 0; };
     const normal = new Map<number, Box>();
-    const outer = new Map<number, Box>();
-    const menus = new Set<number>();
 
+    /** The window rectangle, relative to the parent for a child. */
+    function outer(win: WindowObject): Box {
+        const { left, top, right, bottom } = windowRectFromClientRect(views.get(win.hwnd)!, win.rect.x, win.rect.y);
+        return { x: left, y: top, w: right - left, h: bottom - top };
+    }
     function layout(win: WindowObject, box: Box) {
-        const frame = getWindowFrameMetrics(win.style, win.exStyle, menus.has(win.hwnd));
+        const view = views.get(win.hwnd) as WindowView;
+        const frame = view.frame = getWindowFrameMetrics(win.style, win.exStyle, !!view.hMenu);
         const child = win.style & WS_CHILD;
         win.clientOffsetX = child ? 0 : frame.padSide;
         win.clientOffsetY = child ? 0 : frame.padTop;
@@ -33,16 +37,21 @@ export function installWindowState(machine: Win64Machine, desktop: Desktop, send
         win.rect.y = box.y + win.clientOffsetY;
         win.rect.w = Math.max(0, box.w - win.clientOffsetX * 2);
         win.rect.h = Math.max(0, box.h - win.clientOffsetY - (child ? 0 : frame.padBottom));
-        outer.set(win.hwnd, box);
     }
-    function create(hwnd: number, box: Box, menu: boolean) {
-        if (menu) menus.add(hwnd);
-        const win = windows.getWindow(hwnd)!;
+    function create(hwnd: number, box: Box, atom: number, menu: number) {
+        const win = windows.getWindow(hwnd)!, view = new WindowView(win, atom, win.style & WS_CHILD ? undefined : menu || undefined);
+        views.set(hwnd, view);
+        if (view.parent) views.get(view.parent)?.children.push(hwnd);
         layout(win, box);
         desktop.refreshHostView?.();
         if (win.title && !(win.style & WS_CHILD)) desktop.notifyWindowTitle?.(win.title, "CreateWindowEx", win.visible);
     }
-    function drop(hwnd: number) { menus.delete(hwnd); normal.delete(hwnd); outer.delete(hwnd); }
+    function drop(hwnd: number) {
+        normal.delete(hwnd);
+        const siblings = views.get(views.get(hwnd)?.parent ?? 0)?.children;
+        if (siblings?.includes(hwnd)) siblings.splice(siblings.indexOf(hwnd), 1);
+        views.delete(hwnd);
+    }
     function notify(events: Event[], result: number): Win64Result {
         let i = 0;
         const next = (): Win64Result => {
@@ -88,35 +97,6 @@ export function installWindowState(machine: Win64Machine, desktop: Desktop, send
         view.setInt32(0, box.x, true); view.setInt32(4, box.y, true);
         view.setInt32(8, box.x + box.w, true); view.setInt32(12, box.y + box.h, true);
     }
-    const pointOrigin = { x: 0, y: 0 };
-    const origin = (win: WindowObject) => managedClientOrigin(windows, win, pointOrigin);
-    for (const ex of ["", "Ex"]) user("AdjustWindowRect" + ex, c => {
-        if (!memory.valid(c.arg(0), 16, WRITE)) return fail(c, 998);
-        const r = memory.view(c.arg(0), 16, WRITE);
-        const { padTop, padSide, padBottom } = getWindowFrameMetrics(c.u32(1), ex ? c.u32(3) : 0, !!c.u32(2));
-        r.setInt32(0, r.getInt32(0, true) - padSide, true);
-        r.setInt32(4, r.getInt32(4, true) - padTop, true);
-        r.setInt32(8, r.getInt32(8, true) + padSide, true);
-        r.setInt32(12, r.getInt32(12, true) + padBottom, true);
-        return 1;
-    });
-    for (const forward of [true, false]) user(forward ? "ClientToScreen" : "ScreenToClient", c => {
-        const win = windows.getWindow(c.u32(0));
-        if (!win) return fail(c);
-        if (!memory.valid(c.arg(1), 8, WRITE)) return fail(c, 998);
-        const point = memory.view(c.arg(1), 8, WRITE);
-        const { x, y } = origin(win), sign = forward ? 1 : -1;
-        point.setInt32(0, point.getInt32(0, true) + x * sign, true);
-        point.setInt32(4, point.getInt32(4, true) + y * sign, true);
-        return 1;
-    });
-    user("GetWindowRect", c => {
-        const win = windows.getWindow(c.u32(0));
-        if (!win) return fail(c);
-        if (!memory.valid(c.arg(1), 16, WRITE)) return fail(c, 998);
-        writeBox(c.arg(1), (win.style & WS_CHILD) ? { ...win.rect, ...origin(win) } : outer.get(win.hwnd) ?? win.rect);
-        return 1;
-    });
     user("GetWindowPlacement", c => {
         const win = windows.getWindow(c.u32(0)), ptr = c.arg(1);
         if (!win) return fail(c);
@@ -124,13 +104,9 @@ export function installWindowState(machine: Win64Machine, desktop: Desktop, send
         memory.set32(ptr + 4n, 0);
         memory.set32(ptr + 8n, win.style & WS_MINIMIZE ? 2 : win.style & WS_MAXIMIZE ? 3 : 1);
         memory.set64(ptr + 12n, -1n); memory.set64(ptr + 20n, -1n);
-        writeBox(ptr + 28n, normal.get(win.hwnd) ?? outer.get(win.hwnd) ?? win.rect);
+        writeBox(ptr + 28n, normal.get(win.hwnd) ?? outer(win));
         return 1;
     });
-    user("GetForegroundWindow", () => windows.getForegroundHwnd());
-    user("GetFocus", () => windows.getFocusHwnd());
-    user("GetActiveWindow", () => windows.getActiveHwnd());
-    user("IsWindowVisible", c => +!!windows.getWindow(c.u32(0))?.visible);
     for (const name of ["SetForegroundWindow", "BringWindowToTop"]) user(name, c => {
         const win = windows.getWindow(c.u32(0));
         if (!win) return fail(c);
@@ -146,7 +122,7 @@ export function installWindowState(machine: Win64Machine, desktop: Desktop, send
         const events: Event[] = [];
         visibility(win, cmd !== 0, events);
         if (cmd === 3 || cmd === 2 || cmd === 6 || cmd === 7 || cmd === 11) {
-            if (!normal.has(win.hwnd)) normal.set(win.hwnd, outer.get(win.hwnd) ?? before);
+            if (!normal.has(win.hwnd)) normal.set(win.hwnd, outer(win));
             win.style = (win.style & ~(WS_MAXIMIZE | WS_MINIMIZE)) | (cmd === 3 ? WS_MAXIMIZE : WS_MINIMIZE);
             if (cmd === 3) {
                 const screen = getVirtualScreenRect();
@@ -168,7 +144,7 @@ export function installWindowState(machine: Win64Machine, desktop: Desktop, send
         const win = windows.getWindow(c.u32(0)), flags = c.u32(6);
         if (!win) return fail(c);
         const before = { ...win.rect }, visible = win.visible;
-        const box = { ...(outer.get(win.hwnd) ?? win.rect) };
+        const box = outer(win);
         const events: Event[] = [];
         if (!(flags & 2)) { box.x = c.i32(2); box.y = c.i32(3); }
         if (!(flags & 1)) { box.w = Math.max(0, c.i32(4)); box.h = Math.max(0, c.i32(5)); }

@@ -19,6 +19,7 @@ export class Win64AccessViolation extends Error {
 /** A private, fixed-size WWT address space. Native tables and CPU state above limit are never guest buffers. */
 export class Win64Memory implements GuestMemory {
     readonly pointerSize = 8;
+    private everything: DataView;
     private readonly permissions: Uint8Array;
     private readonly ranges: { start: number; end: number }[] = [];
     private readonly allocations = new Set<number>();
@@ -29,6 +30,7 @@ export class Win64Memory implements GuestMemory {
             throw new RangeError("Invalid Win64 address space");
         }
         this.permissions = new Uint8Array(limit / PAGE);
+        this.everything = new DataView(wasm.buffer);
         this.thunkBase = limit - GRANULARITY;
         this.reserve(0, GRANULARITY);
         this.reserve(this.thunkBase, GRANULARITY);
@@ -138,6 +140,10 @@ export class Win64Memory implements GuestMemory {
     pointer(address: number): number {
         const view = this.view(address, 8);
         return view.getUint32(0, true) + view.getUint32(4, true) * 2 ** 32;
+    }
+    data(): DataView {
+        if (this.everything.buffer !== this.wasm.buffer) this.everything = new DataView(this.wasm.buffer);
+        return this.everything;
     }
     setU32(address: number, value: number): void { this.set32(address, value); }
     setPointer(address: number, value: number): void {

@@ -1,5 +1,5 @@
 import { getCurrentScreenMode } from "../../modules/user32/system";
-import { managedClientOrigin } from "../../runtime/windowing/client-origin";
+import { clientOrigin, windows } from "../../modules/user32/shared-state";
 import type { Win64Call, Win64Handler } from "./abi";
 import type { Desktop } from "./desktop";
 import type { Win64Machine } from "./machine";
@@ -158,7 +158,7 @@ export function installWindowGdi(machine: Win64Machine, desktop: Desktop) {
         const context = overlay.getOverlayCtx();
         if (!context) return false;
         if (win) {
-            managedClientOrigin(desktop.windowManager, win, origin);
+            clientOrigin(windows.get(win.hwnd)!, origin);
             x += origin.x;
             y += origin.y;
         }

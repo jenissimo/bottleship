@@ -476,6 +476,8 @@ export class AddressSpace {
                 (!requiredPerms.includes("w") || region.perms.includes("w")) &&
                 (!requiredPerms.includes("x") || region.perms.includes("x"));
         }
+        const sole = this.soleRegion(address, end);
+        if (sole !== AddressSpace.SEVERAL) return sole !== undefined && AddressSpace.permits(sole, requiredPerms);
         const regions = this.intersectingRegions(address, end);
         // Even a range that fits a coarse bucket may cross a narrower protected span.
         // Check each effective segment; no bucket can hide a RO/NOACCESS sub-page.
@@ -494,12 +496,43 @@ export class AddressSpace {
                 if (point < region.base || point >= region.base + region.size) continue;
                 if (!best || this.preferRegion(region, best)) best = region;
             }
-            if (!best || best.perms === "noaccess" ||
-                (requiredPerms.includes("r") && !best.perms.includes("r")) ||
-                (requiredPerms.includes("w") && !best.perms.includes("w")) ||
-                (requiredPerms.includes("x") && !best.perms.includes("x"))) return false;
+            if (!best || !AddressSpace.permits(best, requiredPerms)) return false;
         }
         return regions.length > 0;
+    }
+
+    private static permits({ perms }: RegionEntry, required: string): boolean {
+        if (perms === "rw" && required === "rw") return true;
+        return perms !== "noaccess" && (!required.includes("r") || perms.includes("r")) &&
+            (!required.includes("w") || perms.includes("w")) && (!required.includes("x") || perms.includes("x"));
+    }
+
+    private static readonly SEVERAL = {} as RegionEntry;
+
+    /** The one region whose permissions hold for all of a range, or SEVERAL when one begins or ends inside of it. */
+    private soleRegion(start: number, end: number): RegionEntry | undefined {
+        if (!this.idxBuilt) this.rebuildRegionIndex();
+        const { SEVERAL } = AddressSpace, { idxBuckets: buckets, idxRecent: recent, idxSorted: sorted, idxMaxEnd: maxEnd, idxRemoved: removed } = this;
+        let best: RegionEntry | undefined;
+        for (let i = 0; i < buckets.length; i++) if ((best = this.narrower(best, buckets[i]!, start, end)) === SEVERAL) return best;
+        for (let i = 0; i < recent.length; i++) if ((best = this.narrower(best, recent[i]!, start, end)) === SEVERAL) return best;
+        let lo = 0, hi = sorted.length - 1, last = -1;
+        while (lo <= hi) {
+            const mid = (lo + hi) >> 1;
+            if (sorted[mid]!.base < end) { last = mid; lo = mid + 1; } else hi = mid - 1;
+        }
+        for (let i = last; i >= 0 && maxEnd[i]! > start; i--) {
+            if (removed.size !== 0 && removed.has(sorted[i]!.id)) continue;
+            if ((best = this.narrower(best, sorted[i]!, start, end)) === SEVERAL) return best;
+        }
+        return best;
+    }
+
+    private narrower(best: RegionEntry | undefined, region: RegionEntry, start: number, end: number): RegionEntry | undefined {
+        const stop = region.base + region.size;
+        if (region.base >= end || stop <= start) return best;
+        if (region.base > start || stop < end) return AddressSpace.SEVERAL;
+        return !best || this.preferRegion(region, best) ? region : best;
     }
 
     private preferRegion(candidate: RegionEntry, current: RegionEntry): boolean {

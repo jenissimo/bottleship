@@ -1,8 +1,3 @@
-import {
-    clampToCursorClip, getCurrentCursorHandle, getVirtualScreenRect,
-    isGuestCursorVisible, setCursorClipRect, syncHostCursorToGuestState, updateCursorDisplayCount, warpGuestCursorTo,
-} from "../../modules/user32/shared-state";
-import { setGuestCursor } from "../../modules/user32/system";
 import { WRITE } from "./memory";
 import type { Win64Call } from "./abi";
 import type { Win64Machine } from "./machine";
@@ -26,47 +21,6 @@ export function installWindowInput(machine: Win64Machine, desktop: Desktop) {
     const packets = new Map<number, MousePacket>();
     const stats = { posted: 0, read: 0, dx: 0, dy: 0 };
 
-    user("GetCursorPos", c => {
-        if (!memory.valid(c.arg(0), 8, WRITE)) return fail(c, 998);
-        input.poll();
-        const { x, y } = input.getMouseState();
-        memory.set32(c.arg(0), x);
-        memory.set32(c.arg(0) + 4n, y);
-        return 1;
-    });
-    user("SetCursorPos", c => {
-        warpGuestCursorTo(c.i32(0), c.i32(1));
-        return 1;
-    });
-    user("ClipCursor", c => {
-        if (!c.arg(0)) { setCursorClipRect(null); return 1; }
-        if (!memory.valid(c.arg(0), 16)) return fail(c, 998);
-        const v = memory.view(c.arg(0), 16);
-        const bounds = getVirtualScreenRect();
-        const rect = {
-            left: Math.max(v.getInt32(0, true), bounds.left),
-            top: Math.max(v.getInt32(4, true), bounds.top),
-            right: Math.min(v.getInt32(8, true), bounds.right),
-            bottom: Math.min(v.getInt32(12, true), bounds.bottom),
-        };
-        if (v.getInt32(0, true) > v.getInt32(8, true) || v.getInt32(4, true) > v.getInt32(12, true)) {
-            return fail(c, 87);
-        }
-        setCursorClipRect(rect.left > rect.right || rect.top > rect.bottom ? bounds : rect);
-        const { x, y } = input.getMouseState();
-        const pos = clampToCursorClip(x, y);
-        if (x !== pos.x || y !== pos.y) warpGuestCursorTo(pos.x, pos.y);
-        return 1;
-    });
-    user("ShowCursor", c => {
-        const before = isGuestCursorVisible();
-        const n = updateCursorDisplayCount(c.u32(0) ? 1 : -1);
-        if (before !== isGuestCursorVisible()) syncHostCursorToGuestState();
-        return n;
-    });
-    user("GetCursor", () => getCurrentCursorHandle());
-    user("SetCursor", c => setGuestCursor(c.u32(0)));
-    user("GetCapture", () => windows.getCaptureHwnd());
     user("SetCapture", c => windows.getWindow(c.u32(0)) ? windows.setCapture(c.u32(0)) : fail(c, 1400));
     user("ReleaseCapture", () => { windows.releaseCapture(); return 1; });
 

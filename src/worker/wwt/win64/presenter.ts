@@ -6,7 +6,7 @@ import { registerGpuDeviceObserver } from "../../core/gpu/gpu-device-lifecycle";
 import { Logger, LogCategory } from "../../core/logger";
 import type { System } from "../../core/system";
 import type { RenderActive } from "../../runtime/runtime-services";
-import { publishManagedClient, publishPresentedClient } from "../../runtime/windowing/fullscreen-window";
+import { publishPresentedClient } from "../../runtime/windowing/fullscreen-window";
 import { UNSUPPORTED } from "./d3d-resources";
 
 const DEVICE_REMOVED = 0x887a0005;
@@ -96,7 +96,6 @@ class Win64Surface extends D3D1xWebGpu implements RenderActive {
     private lastDraws = 0;
     private submitted: number;
     private hwnd = 0;
-    private readonly origin = { x: 0, y: 0 };
     onPresented?: (interval: number) => void;
     api = 0;
 
@@ -130,7 +129,7 @@ class Win64Surface extends D3D1xWebGpu implements RenderActive {
     private blit(): boolean {
         if (!this.presented || !this.backend.isDeviceUsable()) return false;
         const { texture, view } = this.presented;
-        publishManagedClient(this.system.windowManager, this.hwnd, this.origin);
+        publishPresentedClient(this.hwnd);
         this.backend.ensureCanvasConfigured();
         const context = this.backend.getContext();
         if (!context) return false;

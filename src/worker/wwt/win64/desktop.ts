@@ -7,10 +7,12 @@ import type { QuitSource } from "../../runtime/windowing/message-queue";
 import type { WindowObject } from "../../runtime/windowing/window-manager";
 import type { Guest } from "../../winapi/guest";
 import { CLIPBOARD_EXPORTS, resetClipboard } from "../../winapi/user32/clipboard";
+import { CURSOR_EXPORTS } from "../../winapi/user32/cursor";
 import { MSG, POST_EXPORTS, writeMessage } from "../../winapi/user32/messages";
 import { DPI_AWARENESS_EXPORTS, METRIC_EXPORTS } from "../../winapi/user32/metrics";
 import { USER_ATOM_EXPORTS, resetUserAtoms } from "../../winapi/user32/user-atoms";
 import type { UserGuest } from "../../winapi/user32/user-guest";
+import { WINDOW_EXPORTS } from "../../winapi/user32/windows";
 import type { Win64Call, Win64Handler, Win64Result } from "./abi";
 import type { Win64Machine } from "./machine";
 import { EXECUTE, WRITE } from "./memory";
@@ -35,7 +37,7 @@ type Procedure = (result: bigint) => Win64Result;
 export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, program: Guest, heap: { freeGlobal(handle: bigint): boolean }) {
     const { imports, memory } = machine;
     const { windowManager: windows, inputManager: input } = desktop;
-    const classes = new Map<string, { proc: bigint; wide: boolean; cursor: number }>();
+    const classes = new Map<string, { proc: bigint; wide: boolean; cursor: number; atom: number }>();
     const atoms = new Map<number, string>();
     const procedures = new Map<number, bigint>();
     const handles = new Set<number>();
@@ -114,16 +116,6 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, pro
         return 0;
     }
 
-    user("IsWindow", c => +!!windows.getWindow(c.u32(0)));
-    user("GetClientRect", c => {
-        const w = windows.getWindow(c.u32(0));
-        if (!w) return fail(c, ERROR_INVALID_WINDOW_HANDLE);
-        const rect = memory.view(c.arg(1), 16, WRITE);
-        rect.setBigUint64(0, 0n, true);
-        rect.setInt32(8, w.rect.w, true);
-        rect.setInt32(12, w.rect.h, true);
-        return 1;
-    });
     user("DestroyWindow", c => handles.has(c.u32(0)) ? destroy(c.u32(0)) : fail(c, ERROR_INVALID_WINDOW_HANDLE));
     const exits = new Map<number, { exitCode: number }>();
     const quit: QuitSource = {
@@ -134,11 +126,12 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, pro
         exits.set(memory.u32(c.teb + 0x48n), { exitCode: c.u32(0) });
     });
     const guest: UserGuest = Object.assign(Object.create(program) as Guest, {
-        windows, isWindow: (hwnd: number) => windows.getWindow(hwnd) !== undefined,
+        windows, input,
         freeGlobal: (handle: number) => { heap.freeGlobal(BigInt(handle)); },
     });
     defineShared(imports, "user32.dll", guest, {
         ...CLIPBOARD_EXPORTS, ...METRIC_EXPORTS, ...DPI_AWARENESS_EXPORTS, ...USER_ATOM_EXPORTS, ...POST_EXPORTS,
+        ...WINDOW_EXPORTS, ...CURSOR_EXPORTS,
     });
     user("GetKeyState", c => input.getKeyState(c.u32(0)));
     user("TranslateMessage", c => {
@@ -205,7 +198,7 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, pro
             if (!name || windows.getClass(name)) return fail(c, 1410);
             const atom = windows.registerClass({ name, style: v.getUint32(ex ? 4 : 0, true), wndProc: 0,
                 hInstance: Number(v.getBigUint64(24, true)), hbrBackground: v.getUint32(48, true) });
-            classes.set(name.toLowerCase(), { proc, wide, cursor: v.getUint32(40, true) });
+            classes.set(name.toLowerCase(), { proc, wide, cursor: v.getUint32(40, true), atom });
             atoms.set(atom, name);
             return atom;
         });
@@ -224,7 +217,7 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, pro
             const hwnd = windows.createWindow(name, title, c.u32(3), c.u32(0), x, y, size.width, size.height,
                 c.u32(8), c.u32(9), Number(c.arg(10)), 0, memory.u32(c.teb + 0x48n));
             if (!hwnd) return 0;
-            state.create(hwnd, { x, y, w: width, h: height }, !!c.arg(9) && !(c.u32(3) & 0x40000000));
+            state.create(hwnd, { x, y, w: width, h: height }, classes.get(name.toLowerCase())?.atom ?? 0, c.u32(9));
             handles.add(hwnd);
             ++stats.windowsCreated;
             if (!proc) return hwnd;

@@ -1,6 +1,11 @@
 import { describe, expect, test } from 'bun:test';
-import { registerWindowGeometryExports, clientSizeFromWindowSize } from '../../src/worker/modules/user32/window-geometry';
+import { Mem } from '../../src/worker/core/memory/mem-accessor';
+import { clientSizeFromWindowSize } from '../../src/worker/modules/user32/window-geometry';
 import { clientSizeFromCreateWindow } from '../../src/worker/modules/user32/window';
+import { exports32 } from '../../src/worker/winapi/guest32';
+import { userGuest32 } from '../../src/worker/winapi/user32/user-guest32';
+import { WINDOW_EXPORTS } from '../../src/worker/winapi/user32/windows';
+import { preserveMemBinding } from './helpers/scoped-process-state';
 
 const WS_OVERLAPPED = 0x00000000;
 const WS_CAPTION = 0x00C00000;
@@ -27,6 +32,7 @@ function adjust(
     height: number,
 ): { width: number; height: number } {
     const mem = new Uint8Array(0x200);
+    Mem.bind(() => mem);
     const view = new DataView(mem.buffer);
     view.setInt32(RECT_PTR + 0, 0, true);
     view.setInt32(RECT_PTR + 4, 0, true);
@@ -41,8 +47,8 @@ function adjust(
 }
 
 describe('window client size', () => {
-    const api: Record<string, any> = {};
-    registerWindowGeometryExports(api);
+    preserveMemBinding();
+    const api = exports32(WINDOW_EXPORTS, userGuest32);
 
     // The shape every windowed D3D app uses: expand an exact client rect, create the window
     // with that outer size, then read GetClientRect back for the backbuffer and the projection
