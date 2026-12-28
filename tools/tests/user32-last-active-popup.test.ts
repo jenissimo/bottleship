@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, test } from 'bun:test';
+import { afterAll, beforeEach, describe, expect, test } from 'bun:test';
 import { recordLastActive } from '../../src/worker/modules/user32/activation-messages';
 import { createWindowExports } from '../../src/worker/modules/user32/window';
 import { windows, type WindowInfo } from '../../src/worker/modules/user32/shared-state';
@@ -37,6 +37,8 @@ describe('GetLastActivePopup', () => {
         windows.set(NESTED, win(NESTED, WS_POPUP, DIALOG));
         windows.set(CHILD, win(CHILD, WS_CHILD, FRAME));
     });
+
+    afterAll(() => windows.clear());
 
     const get = (hwnd: number) => api.GetLastActivePopup({} as any, new Uint8Array(), [hwnd]);
 
