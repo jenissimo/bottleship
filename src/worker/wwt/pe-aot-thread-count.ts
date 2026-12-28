@@ -22,6 +22,8 @@ const MOST_RUNNING = 3;
 
 /** A machine where a translation in the background takes its processor from the program, the renderer or the browser. */
 const FEW_PROCESSORS = 4;
+/** With fewer, the program needs the processor more than the next start does. */
+const FEWEST_TO_IMPROVE = 4;
 
 const processorCount = (reported: unknown) => Number.isInteger(reported) ? reported as number : 1;
 const hasLittleMemory = (reported: unknown) => typeof reported === "number" && reported < FEWEST_GB;
@@ -44,6 +46,11 @@ export function peAotHost(navigator: HostNavigator = globalThis.navigator ?? {})
         // Safari does not report it, and iOS closes a page that takes too much.
         memoryGB: deviceMemory ?? (/iPhone|iPad|iPod/.test(userAgent) ? 1 : undefined),
     };
+}
+
+/** Whether this host translates again what a bundle brought, or what only gets faster by it. Entries that its own translation lacks are added on any host. */
+export function hostImprovesPeAot({ processors }: PeAotHost = peAotHost()): boolean {
+    return processorCount(processors) >= FEWEST_TO_IMPROVE;
 }
 
 export function peAotRefreshPace({ processors, memoryGB }: PeAotHost): PeAotRefreshPace {

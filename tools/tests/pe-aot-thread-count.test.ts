@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { peAotHost, peAotRefreshPace, peAotThreadCounts, type PeAotHost } from "../../src/worker/wwt/pe-aot-thread-count";
+import { hostImprovesPeAot, peAotHost, peAotRefreshPace, peAotThreadCounts, type PeAotHost } from "../../src/worker/wwt/pe-aot-thread-count";
 
 const LARGE = 4 << 20;
 const counts = (host: Partial<PeAotHost>, bytes = LARGE) => {
@@ -27,6 +27,11 @@ describe("threads of a PE translation", () => {
         const iPhone = peAotHost({ hardwareConcurrency: 6, userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15" });
         expect(peAotRefreshPace(iPhone)).toEqual(little);
         expect(peAotRefreshPace(peAotHost({ hardwareConcurrency: 8, userAgent: "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0" }))).toEqual(all);
+    });
+
+    test("what a bundle brought is translated again from four processors on", () => {
+        const improves = (processors: unknown) => hostImprovesPeAot({ sharedMemory: true, processors, memoryGB: 8 });
+        expect([undefined, "8", 1, 2, 3, 4, 24].map(improves)).toEqual([false, false, false, false, false, true, true]);
     });
 
     test("threads need shared memory", () => {

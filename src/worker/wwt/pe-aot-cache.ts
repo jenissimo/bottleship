@@ -2,6 +2,7 @@ import { sha256Hex } from "../savestate/chunk-store";
 
 const HEADER_BYTES = 32;
 const DISK_BUDGET = 1024 * 1024 * 1024;
+const MOST_SEEDS = 65_536;
 /** Marks the usual targets, which older entries go without: their Wasm follows the seeds. */
 const USUAL_TARGETS = 0x4c4c4143;
 const stats = { hits: 0, misses: 0, writes: 0, writeErrors: 0, bytesRead: 0, bytesWritten: 0 };
@@ -37,7 +38,7 @@ export async function decodePeAotFile(raw: Uint8Array<ArrayBuffer>): Promise<PeA
     const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
     const count = view.getUint32(0, true);
     const wasmStart = 4 + count * 4;
-    if (count > 65_536 || wasmStart >= payload.length) return;
+    if (count > MOST_SEEDS || wasmStart >= payload.length) return;
     const seeds = Array.from({ length: count }, (_, i) => view.getUint32(4 + i * 4, true));
     if (wasmStart + 8 > payload.length || view.getUint32(wasmStart, true) !== USUAL_TARGETS) return { bytes: payload.subarray(wasmStart), seeds };
     const targetsStart = wasmStart + 8, targetsEnd = targetsStart + view.getUint32(wasmStart + 4, true);
@@ -118,6 +119,11 @@ export type PeAotPlan = "use" | "use-and-refresh" | "rebuild";
 export function missingSeeds(cachedSeeds: readonly number[], profile: readonly number[]): number {
     const known = new Set(cachedSeeds);
     return profile.filter(address => !known.has(address)).length;
+}
+
+/** For a new translation: a bundle's one knows entries that this host did not come across. */
+export function joinSeeds(cached: readonly number[], profile: readonly number[]): number[] {
+    return [...new Set([...profile, ...cached])].slice(0, MOST_SEEDS).sort((a, b) => a - b);
 }
 
 export function planPeAot(cachedSeeds: readonly number[] | null, profile: readonly number[], refreshInBackground: boolean): PeAotPlan {
