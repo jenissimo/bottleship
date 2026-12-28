@@ -3662,9 +3662,10 @@ export class Msvcrt implements IModule {
         try {
             const written = vfs.writeSync(stream.handle, bytes);
             if (written >= 0) return finish(written);
-            // The overlay is not ready for a sync write.
+            // The overlay is not ready for a sync write. The bytes may be guest memory, which does not wait for it.
+            const held = bytes.slice();
             return (async (): Promise<ThunkResult> => {
-                try { return { value: finish(await vfs.write(stream.handle, bytes)), stackCleanup: 0 }; }
+                try { return { value: finish(await vfs.write(stream.handle, held)), stackCleanup: 0 }; }
                 catch { return { value: finish(-1), stackCleanup: 0 }; }
             })();
         } catch { return finish(-1); }
