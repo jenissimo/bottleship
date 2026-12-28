@@ -464,10 +464,6 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
             return 0;
         },
 
-        glIsEnabled: (_c, _m, args) => {
-            return ctx.enableFlags.has(args[0] >>> 0) ? 1 : 0;
-        },
-
         // Depth
         glDepthFunc: (_c, _m, args) => { ctx.depthFunc = args[0] >>> 0; return 0; },
         glDepthMask: (_c, _m, args) => { ctx.depthMask = (args[0] & 0xff) !== 0; return 0; },
