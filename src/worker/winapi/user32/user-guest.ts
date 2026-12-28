@@ -25,7 +25,7 @@ export interface WindowScreen {
     refresh(): void;
 }
 
-/** For functions that move, show and hide windows. */
+/** For functions that move, show, hide and destroy windows. */
 export interface WindowGuest extends UserGuest {
     readonly screen: WindowScreen;
     /** Whether a procedure of the program gets the messages of the window. */
@@ -33,4 +33,10 @@ export interface WindowGuest extends UserGuest {
     /** Memory that the program can read, or 0. */
     allocate(size: number): number;
     release(address: number): void;
+    /** PostMessage of what a window hears only because its thread is another one. */
+    post(hwnd: number, message: number, wParam: number, lParam: number): void;
+    /** The window is about to go: what works for it by itself stops, such as timers. */
+    retire(window: WindowInfo): void;
+    /** Takes the window out of every table. */
+    forget(hwnd: number): void;
 }

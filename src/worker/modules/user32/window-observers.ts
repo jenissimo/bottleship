@@ -8,9 +8,15 @@
  */
 import { getGdiMenuMouseWindow } from './menu-bar';
 import type { WindowManager } from '../../runtime/windowing/window-manager';
+import { endThreadWindows } from '../../winapi/user32/destroy';
 import { recordLastActive } from './activation-messages';
 import { getChildZOrder, getWindowHitTestState, releaseCursorClipOnForegroundSwitch } from './shared-state';
+import { windowGuest32 } from './window-screen';
 import { installHostViewPolicy } from '../../runtime/windowing/host-view-policy';
+
+function endThread(tid: number): void {
+    endThreadWindows(windowGuest32, tid);
+}
 
 export function installUser32WindowObservers(wm: WindowManager): void {
     // WindowFromPoint hit-tests siblings in Z-order, and user32 owns that list.
@@ -27,5 +33,6 @@ export function installUser32WindowObservers(wm: WindowManager): void {
     wm.registerForegroundQueueObserver(releaseCursorClipOnForegroundSwitch);
     // The host view frames the foreground window, so it is re-derived when that changes.
     installHostViewPolicy(wm);
+    wm.registerThreadEndObserver(endThread);
     wm.registerNonClientMouseTargetResolver(getGdiMenuMouseWindow);
 }

@@ -15,10 +15,16 @@ export class WindowView implements FramedWindow {
     activationDelivered?: boolean;
     createInProgress?: boolean;
     sizeMovePending?: boolean;
+    pendingDestroy?: boolean;
+    readonly hMenu?: number;
+    readonly controlId?: number;
     private layout: WindowFrame;
 
-    constructor(private readonly window: WindowObject, readonly classId: number, readonly hMenu?: number) {
-        this.layout = this.frame = getWindowFrameMetrics(window.style, window.exStyle, !!hMenu);
+    /** `menu` is what CreateWindowEx gets as hMenu: the id of a child, the menu of any other window. */
+    constructor(private readonly window: WindowObject, readonly classId: number, menu: number) {
+        if ((window.style & WS_CHILD) !== 0) this.controlId = menu;
+        else this.hMenu = menu || undefined;
+        this.layout = this.frame = getWindowFrameMetrics(window.style, window.exStyle, !!this.hMenu);
     }
 
     /** The frame of the last layout. Another style changes it only with SWP_FRAMECHANGED. */
@@ -33,6 +39,7 @@ export class WindowView implements FramedWindow {
     get handle() { return this.window.hwnd; }
     get nativeClassName() { return this.window.wndClass.name; }
     get parent() { return this.window.parent || undefined; }
+    set parent(value) { this.window.parent = value ?? 0; }
     get title() { return this.window.title; }
     set title(value) { this.window.title = value; }
     get style() { return this.window.style; }
