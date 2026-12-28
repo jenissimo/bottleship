@@ -14,7 +14,7 @@ import { getWindowClass, getWindowClassByName, getWindowClassId } from './class'
 import { Marshaler } from '../../core/memory/marshaler';
 import { Mem } from '../../core/memory/mem-accessor';
 import { hasPendingStartupShowWindow, takeStartupShowWindow } from '../../core/process-startup-info';
-import { WindowInfo, windows, getWindowByHandle, getCursorDisplayCount, updateCursorDisplayCount, isGuestCursorVisible, syncHostCursorToGuestState, installCursorAndUpdateHostVisibility, getAbsoluteWindowPosition, markGuestCustomPaint, markWindowPaintCycleRan, killWindowTimers, registerWindowDestroyFinalizer, reorderChildInParent, isWindowPosZOrderRequestValid, shouldSeedPaintFromParent, tryLockWindowUpdate, isWindowUpdateLocked, hasSystemControlChildren, getChildWindowExclusions, isEffectivelyVisible, getAncestorClipRect, getVirtualScreenRect } from './shared-state';
+import { WindowInfo, windows, getWindowByHandle, updateCursorDisplayCount, isGuestCursorVisible, syncHostCursorToGuestState, installCursorAndUpdateHostVisibility, getAbsoluteWindowPosition, markGuestCustomPaint, markWindowPaintCycleRan, killWindowTimers, registerWindowDestroyFinalizer, reorderChildInParent, isWindowPosZOrderRequestValid, shouldSeedPaintFromParent, tryLockWindowUpdate, isWindowUpdateLocked, hasSystemControlChildren, getChildWindowExclusions, isEffectivelyVisible, getAncestorClipRect, getVirtualScreenRect } from './shared-state';
 import {
     invalidateWindow,
     validateWindow,
@@ -33,6 +33,10 @@ import { registerWindowDrawingExports, eraseWindowBackgroundWithClassBrush } fro
 import { registerDrawStateExports } from './draw-state';
 import { registerWindowGeometryExports, removeWindowPlacement, clientSizeFromWindowSize, clientRectFromWindowPos, windowRectFromClientRect, defWindowProcNcHitTest } from './window-geometry';
 import { registerWindowQueryExports } from './window-query';
+import { exports32 } from '../../winapi/guest32';
+import { CURSOR_EXPORTS } from '../../winapi/user32/cursor';
+import { userGuest32 } from '../../winapi/user32/user-guest32';
+import { WINDOW_EXPORTS } from '../../winapi/user32/windows';
 import { registerWindowPropExports } from './window-props';
 import { GDIContext } from '../gdi32/context';
 import { makeClipRegion, normalizeClipRegion, clipRegionType } from '../gdi32/dc-clip';
@@ -2467,20 +2471,6 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
         ], 6 * 4);
     };
 
-    exports['ShowCursor'] = (ctx, mem, args) => {
-        const bShow = args[0] !== 0;
-        const prevCount = getCursorDisplayCount();
-        const wasVisible = isGuestCursorVisible();
-        const nextCount = updateCursorDisplayCount(bShow ? 1 : -1);
-        // ShowCursor is a COUNTER; visibility is only its sign. Apps drive it in loops
-        // (`while (ShowCursor(FALSE) >= 0);` is the idiomatic force-hide), so most calls
-        // move the count without changing what the host should show — and the host sync
-        // costs a cursor-resource lookup each time. Sync on the transition only.
-        if (isGuestCursorVisible() !== wasVisible) syncHostCursorToGuestState();
-        Logger.verbose(LogCategory.USER32, `ShowCursor(${bShow ? 1 : 0}) -> ${nextCount} (prev=${prevCount}), visible=${isGuestCursorVisible()}`);
-        return nextCount;
-    };
-
     // BOOL OpenIcon(HWND hWnd) — restores a minimized window
     // We never minimize, so just return TRUE (success)
     exports['OpenIcon'] = (ctx, mem, args) => {
@@ -2825,12 +2815,6 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
         return activateTopLevelWindow(hWnd);
     };
 
-    exports['GetActiveWindow'] = (ctx, mem, args) => {
-        const hwnd = System.getInstance().windowManager.getActiveHwnd();
-        Logger.verbose(LogCategory.USER32, `GetActiveWindow() -> 0x${hwnd.toString(16)}`);
-        return hwnd;
-    };
-
     exports['SetForegroundWindow'] = (ctx, mem, args) => {
         const hWnd = args[0];
         Logger.log(LogCategory.USER32, `SetForegroundWindow(0x${hWnd.toString(16)})`);
@@ -2841,12 +2825,6 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
         }
         setForegroundWithFocus(topLevel, focusHwnd);
         return 1; // TRUE
-    };
-
-    exports['GetForegroundWindow'] = (ctx, mem, args) => {
-        const hwnd = System.getInstance().windowManager.getForegroundHwnd();
-        Logger.verbose(LogCategory.USER32, `GetForegroundWindow() -> 0x${hwnd.toString(16)}`);
-        return hwnd;
     };
 
     // GetDesktopWindow: UT99 WinDrv uses this; returning 0x1 pseudo-handle may confuse
@@ -2870,12 +2848,6 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
             if (topLevel && topLevel !== wm.getActiveHwnd()) activateTopLevelWindow(topLevel);
         }
         return wm.setFocus(hWnd);
-    };
-
-    exports['GetFocus'] = (ctx, mem, args) => {
-        const hwnd = System.getInstance().windowManager.getFocusHwnd();
-        Logger.verbose(LogCategory.USER32, `GetFocus() -> 0x${hwnd.toString(16)}`);
-        return hwnd;
     };
 
     // GetLastActivePopup — returns the most recently active owned popup of hWnd,
@@ -3328,6 +3300,7 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
     };
 
     registerWindowQueryExports(exports);
+    Object.assign(exports, exports32({ ...WINDOW_EXPORTS, ...CURSOR_EXPORTS }, userGuest32));
     registerWindowPropExports(exports);
     registerWindowGeometryExports(exports, {
         repaintParentDialogIfSystemControlGeometryChanged,

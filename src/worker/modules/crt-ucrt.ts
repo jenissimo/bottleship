@@ -20,6 +20,8 @@ import { VaListReader, encodeAnsi, formatCLazy } from "./crt-format";
 import type { PrintfDialect } from "./crt-format-number";
 import { countScanfSlots, scanfCore, scanfText } from "./crt-scanf";
 import { invokeGuestVoidChain } from "./crt-callback-chain";
+import { enterGuestLock, leaveGuestLock } from "./crt-guest-lock";
+import { runGuestRoutine } from "../core/thunking/guest-routine";
 import type { ThunkImplementation, ThunkResult } from "../core/thunking/thunk-dispatcher";
 import type { Process } from "../core/process";
 
@@ -43,7 +45,11 @@ export interface UcrtHost {
     stdioFile(index: number): number;
     /** Which of the three standard streams `filePtr` is, or -1. */
     stdStreamIndex(filePtr: number): number;
-    vfprintf(filePtr: number, fmtPtr: number, vaListPtr: number, dialect: PrintfDialect): number;
+    /** The lock of a FILE, 0 for a pointer that is none. */
+    fileLock(filePtr: number): number;
+    /** Where a FILE keeps the start of its buffer, the next byte and the count of bytes left. */
+    bufferFields: { base: number; next: number; count: number };
+    vfprintf(filePtr: number, fmtPtr: number, vaListPtr: number, dialect: PrintfDialect): number | Promise<ThunkResult>;
     /** Guest address of the CRT's `int _fmode`. */
     fmodeAddr(): number;
     /** Guest address of the CRT's copy of the command line (`_acmdln`). */
@@ -233,6 +239,25 @@ export function registerUcrtExports(exports: Record<string, ThunkImplementation>
     // The `_iob` array is opaque in the UCRT: a FILE* is only ever obtained through
     // this accessor, which is why the array's stride stopped being part of the ABI.
     exports["__acrt_iob_func"] = (_ctx, _mem, args) => host.stdioFile((args[0] ?? 0) >>> 0);
+
+    // std::filebuf takes these three and then uses the buffer of the FILE as its own.
+    exports["_get_stream_buffer_pointers"] = (_ctx, _mem, args) => {
+        const [file, base, next, count] = args.map(arg => arg >>> 0) as [number, number, number, number];
+        if (!file) { host.setErrno(EINVAL); return EINVAL; }
+        if (base) Mem.writeUint32(base, file + host.bufferFields.base);
+        if (next) Mem.writeUint32(next, file + host.bufferFields.next);
+        if (count) Mem.writeUint32(count, file + host.bufferFields.count);
+        return 0;
+    };
+    exports["_lock_file"] = (ctx, mem, args) => {
+        const lock = host.fileLock((args[0] ?? 0) >>> 0);
+        return lock ? runGuestRoutine(ctx, mem, (function* () { yield* enterGuestLock(lock); return 0; })(), 0, "_lock_file") : 0;
+    };
+    exports["_unlock_file"] = (_ctx, _mem, args) => {
+        const lock = host.fileLock((args[0] ?? 0) >>> 0);
+        if (lock) leaveGuestLock(lock);
+        return 0;
+    };
 
     exports["_set_fmode"] = (_ctx, _mem, args) => {
         const mode = (args[0] ?? 0) | 0;

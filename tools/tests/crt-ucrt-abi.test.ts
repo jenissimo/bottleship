@@ -35,6 +35,7 @@ const LEGACY_WIDE_SPECIFIERS = 0x0004;
 
 const MSVC_FILE_SIZE = 32;
 const IOB_BASE = 0x3000;
+const FILE_LOCK = 0x3100;
 
 describe("UCRT ABI surface", () => {
     let mem: Uint8Array;
@@ -103,6 +104,8 @@ describe("UCRT ABI surface", () => {
                 return offset >= 0 && offset < 3 * MSVC_FILE_SIZE && offset % MSVC_FILE_SIZE === 0
                     ? offset / MSVC_FILE_SIZE : -1;
             },
+            fileLock: (p) => (p === IOB_BASE ? FILE_LOCK : 0),
+            bufferFields: { base: 8, next: 0, count: 4 },
             vfprintf: () => -1,
             fmodeAddr: () => 0x10,
             commandLineAddr: () => 0x200,
@@ -110,6 +113,16 @@ describe("UCRT ABI surface", () => {
             setNewMode: () => 0,
         };
         registerUcrtExports(exports, host);
+    });
+
+    test("_get_stream_buffer_pointers names the fields of the FILE itself, and skips what is not asked for", () => {
+        const call = (...args: number[]) => exports["_get_stream_buffer_pointers"]!(null as never, mem, args);
+        const read = (at: number) => new DataView(mem.buffer).getUint32(at, true);
+        expect(call(IOB_BASE, 0x100, 0x104, 0x108)).toBe(0);
+        expect([0x100, 0x104, 0x108].map(read)).toEqual([IOB_BASE + 8, IOB_BASE, IOB_BASE + 4]);
+        expect(call(IOB_BASE, 0, 0x110, 0)).toBe(0);
+        expect([read(0), read(0x110)]).toEqual([0, IOB_BASE]);
+        expect(call(0, 0x100, 0x104, 0x108)).toBe(22);
     });
 
     // ---- the 64-bit options word --------------------------------------------------

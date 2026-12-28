@@ -30,6 +30,11 @@ export interface GuestMemory {
     setPointer(address: number, value: number): void;
     /** For reading, and for this turn only: the view goes stale when memory grows. */
     bytes(address: number, size: number): Uint8Array;
+    /**
+     * All of memory for work that must not look at every access: an address is an offset. Only for what
+     * `readable` or `writable` admitted, and only for this turn, as `bytes`.
+     */
+    data(): DataView;
 }
 
 /** What WinAPI behaviour asks of the scheduler that runs the calling thread. */

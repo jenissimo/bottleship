@@ -8,17 +8,28 @@
  * be entered again from inside one of its own guest calls (a loader that loads another
  * object from within GetObject) without the two sharing any frame.
  */
+import { cpuViews } from "../cpu/cpu-views";
 import { Logger, LogCategory } from "../logger";
 import { System } from "../system";
 import { isValidAddress } from "../memory/address-guard";
 import { Mem } from "../memory/mem-accessor";
+import { getCPU } from "./thunk-utils";
 import type { ThunkResult, X86Context } from "./thunk-dispatcher";
 
 export interface GuestCall {
-    /** Address of the stdcall guest function. */
+    /** Address of the guest function; it may clean its arguments or leave them. */
     fn: number;
     args: number[];
     tag: string;
+    /** `this` of a __thiscall function, passed in ECX. */
+    thisPtr?: number;
+    /** Bytes right below the thunk's entry ESP that hold the routine's own data: the call's frame starts under them. */
+    scratch?: number;
+    /**
+     * `fn` never comes back, as a C++ throw does not. It is entered as if the thunk's caller had
+     * called it, and the routine ends here.
+     */
+    noReturn?: boolean;
 }
 
 export type GuestRoutine = Generator<GuestCall, number, number>;
@@ -70,6 +81,19 @@ export function runGuestRoutine(
             Logger.warn(LogCategory.SYSTEM, `${tag}: cleanup threw: ${e}`);
         }
     };
+    const enterForGood = (call: GuestCall): boolean => {
+        const cpu = getCPU(process?.v86);
+        const frame = [returnAddr, ...call.args], esp = entryEsp - (call.scratch ?? 0) - frame.length * 4;
+        if (!cpu || !isValidAddress(esp, frame.length * 4, "rw")) return false;
+        frame.forEach((word, i) => Mem.writeUint32(esp + i * 4, word));
+        const { reg32, instructionPointer } = cpuViews(cpu);
+        reg32[4] = esp;
+        if (call.thisPtr !== undefined) reg32[1] = call.thisPtr;
+        if (cpu.is_jumping !== undefined) cpu.is_jumping = true;
+        instructionPointer[0] = call.fn;
+        return true;
+    };
+
     const advance = (input: number): number | null => {
         for (;;) {
             if (finished) return E_FAIL;
@@ -93,11 +117,16 @@ export function runGuestRoutine(
                 input = E_FAIL;
                 continue;
             }
+            if (call.noReturn) {
+                if (!enterForGood(call)) { input = E_FAIL; continue; }
+                cancel();
+                return null;
+            }
             let invoked: { callbackId: number };
             try {
                 invoked = callbackManager.invokeCallback(
                     call.fn, call.args, 0, undefined, false, call.tag, undefined,
-                    { directThunkReturn: { returnAddr, postEsp, entryEsp, cancel,
+                    { thisPtr: call.thisPtr, directThunkReturn: { returnAddr, postEsp, entryEsp: entryEsp - (call.scratch ?? 0), cancel,
                         complete: (ret: number): number | null => {
                             if (finished || !isLive()) { cancel(); return null; }
                             const result = advance(ret);

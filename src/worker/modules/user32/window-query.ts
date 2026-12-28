@@ -326,25 +326,6 @@ export function registerWindowQueryExports(exports: Record<string, ThunkImplemen
         return 0;
     };
 
-    exports['IsWindow'] = (ctx, mem, args) => {
-        const hWnd = args[0];
-        // Check if window handle exists in our window map. A window mid deferred-destroy
-        // (WM_NCDESTROY not yet dispatched) counts as already gone — Win32 IsWindow is
-        // FALSE once DestroyWindow returns.
-        const wi = hWnd !== 0 ? windows.get(hWnd) : undefined;
-        const exists = !!wi && !wi.pendingDestroy;
-        Logger.verbose(LogCategory.USER32, `IsWindow(0x${hWnd.toString(16)}) -> ${exists ? 1 : 0}`);
-        return exists ? 1 : 0;
-    };
-
-    exports['IsWindowVisible'] = (ctx, mem, args) => {
-        const hWnd = args[0];
-        const window = windows.get(hWnd);
-        const visible = window ? window.visible : false;
-        Logger.verbose(LogCategory.USER32, `IsWindowVisible(0x${hWnd.toString(16)}) -> ${visible ? 1 : 0}`);
-        return visible ? 1 : 0;
-    };
-
     exports['IsWindowEnabled'] = (ctx, mem, args) => {
         const hWnd = args[0];
         const window = windows.get(hWnd);

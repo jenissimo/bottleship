@@ -113,6 +113,12 @@ export class Mem {
         return this.getMemory();
     }
 
+    /** getView() for whole numbers: an address is an offset. No allocation unless memory changed. */
+    static getDataView(): DataView | null {
+        const mem = this.getView();
+        return mem && this.floatView(mem);
+    }
+
     /**
      * Get fresh memory. Always returns the current v86 memory view.
      *

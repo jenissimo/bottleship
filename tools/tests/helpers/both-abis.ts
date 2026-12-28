@@ -13,12 +13,13 @@ import { exports as heap32 } from "../../../src/worker/modules/kernel32/memory";
 import { exports as sync } from "../../../src/worker/modules/kernel32/sync";
 import { resetDpiAwareness } from "../../../src/worker/modules/user32/dpi-awareness";
 import { createMessageExports } from "../../../src/worker/modules/user32/message";
-import { windows as windows32, type WindowInfo } from "../../../src/worker/modules/user32/shared-state";
+import { resetUser32SharedState, windows as windowTable } from "../../../src/worker/modules/user32/shared-state";
+import { createWindowExports } from "../../../src/worker/modules/user32/window";
 import { InputManager } from "../../../src/worker/runtime/input/input-manager";
 import { WindowManager } from "../../../src/worker/runtime/windowing/window-manager";
 import type { GuestKernel, GuestMemory } from "../../../src/worker/winapi/guest";
 import { exports32, memory32 } from "../../../src/worker/winapi/guest32";
-import { CLIPBOARD_EXPORTS, resetClipboard } from "../../../src/worker/winapi/user32/clipboard";
+import { CLIPBOARD_EXPORTS } from "../../../src/worker/winapi/user32/clipboard";
 import { DPI_AWARENESS_EXPORTS, METRIC_EXPORTS } from "../../../src/worker/winapi/user32/metrics";
 import { USER_ATOM_EXPORTS, resetUserAtoms } from "../../../src/worker/winapi/user32/user-atoms";
 import { userGuest32 } from "../../../src/worker/winapi/user32/user-guest32";
@@ -38,6 +39,11 @@ export interface Peer {
     result(): Promise<number | undefined>;
 }
 
+export interface WindowOptions {
+    readonly style?: number; readonly exStyle?: number; readonly parent?: number;
+    readonly x?: number; readonly y?: number; readonly width?: number; readonly height?: number;
+}
+
 export interface GuestRig {
     readonly memory: GuestMemory;
     readonly kernel: GuestKernel;
@@ -48,7 +54,8 @@ export interface GuestRig {
     lastError(): number;
     /** Zeroed memory, or a copy of `bytes`. */
     data(bytes: number | ArrayLike<number>): number;
-    window(): number;
+    /** A window made by CreateWindowEx: 10 by 10 at the origin without a frame, unless told otherwise. */
+    window(options?: WindowOptions): number;
     closeWindow(hwnd: number): void;
     peer(name: string, ...args: number[]): Promise<Peer>;
     dispose(): void;
@@ -59,13 +66,20 @@ const HANDLERS32: Record<string, ThunkImplementation> = {
     ...exports32({ ...METRIC_EXPORTS, ...DPI_AWARENESS_EXPORTS, ...USER_ATOM_EXPORTS }),
 };
 
-/** One window class without a procedure, and all of the input of the host. */
 function desktop(threadId: () => number) {
     const windowManager = new WindowManager();
-    windowManager.registerClass({ name: "Test", wndProc: 0, hInstance: 0, style: 0, hbrBackground: 0 });
     return { windowManager, inputManager: new InputManager(windowManager, threadId) };
 }
-const newWindow = (windows: WindowManager, thread: number) => windows.createWindow("Test", "", 0, 0, 0, 0, 10, 10, 0, 0, 0, 0, thread);
+
+const WS_POPUP = 0x80000000;
+
+/** `Static` needs no procedure and no registration on either ABI. */
+function createWindow(rig: GuestRig, { style = WS_POPUP, exStyle = 0, parent = 0, x = 0, y = 0, width = 10, height = 10 }: WindowOptions = {}): number {
+    const name = rig.data([...new TextEncoder().encode("Static"), 0]);
+    const hwnd = rig.call("CreateWindowExA", exStyle, name, 0, style, x, y, width, height, parent, 0, 0, 0);
+    if (hwnd === 0) throw new Error("CreateWindowEx");
+    return hwnd;
+}
 
 function i386(): GuestRig {
     const mem = new Uint8Array(0x20000), system = System.getInstance() as any;
@@ -90,7 +104,7 @@ function i386(): GuestRig {
     };
     system.process = { getCurrentMemory: () => mem, memory, v86: { cpu } };
     const { windowManager: windows } = Object.assign(system, desktop(() => (sched as any).currentThreadId));
-    const handlers = { ...HANDLERS32, ...createMessageExports() };
+    const handlers = { ...HANDLERS32, ...createMessageExports(), ...createWindowExports() };
     const espOf = (id: number) => 0x1000 + id * 0x100;
     const add = (id: number, state: ThreadState) => {
         threads.set(id, {
@@ -138,18 +152,12 @@ function i386(): GuestRig {
             (sched as any).currentThreadId = 1;
             return { id, result: async () => value ?? (thread.state === ThreadState.READY ? thread.context!.eax >>> 0 : undefined) };
         },
-        window() {
-            const hwnd = newWindow(windows, 1);
-            windows32.set(hwnd, {
-                handle: hwnd, title: "", style: 0, x: 0, y: 0, width: 10, height: 10, children: [], visible: true, wndProc: 0,
-            } satisfies WindowInfo);
-            return hwnd;
-        },
+        window(options) { return createWindow(this, options); },
         closeWindow(hwnd) {
-            windows32.delete(hwnd);
+            windowTable.delete(hwnd);
             windows.destroyWindow(hwnd);
         },
-        dispose() { windows32.clear(); },
+        dispose() {},
     };
 }
 
@@ -161,7 +169,8 @@ function amd64(): GuestRig {
     const handles = new Win64Handles();
     const heap = installWin64Kernel(machine, {} as System, handles);
     const threads = new Win64Threads(machine, handles, () => {});
-    const screen = desktop(() => machine.activeContext.tid), windows = screen.windowManager;
+    // The pointer belongs to the emulator, whatever ABI the program has.
+    const screen = Object.assign(System.getInstance() as any, desktop(() => machine.activeContext.tid)), windows: WindowManager = screen.windowManager;
     const user = installWin64Desktop(machine, screen, threads.guest, heap);
     const { imports, memory } = machine;
     const words = (value: bigint) => new Uint8Array(new BigUint64Array([value]).buffer);
@@ -227,8 +236,8 @@ function amd64(): GuestRig {
             await settle();
             return { id: memory.u32(id), result: async () => { await settle(); return job.result; } };
         },
-        window: () => newWindow(windows, main.tid),
-        closeWindow: hwnd => { windows.destroyWindow(hwnd); },
+        window(options) { return createWindow(this, options); },
+        closeWindow(hwnd) { this.call("DestroyWindow", hwnd); },
         dispose() {
             user.dispose();
             threads.dispose();
@@ -247,7 +256,7 @@ export function guestRigs(): readonly (readonly [string, () => GuestRig])[] {
     });
     return ([["i386", i386], ["AMD64", amd64]] as const).map(([name, create]) => [name, () => {
         // One worker runs one program, so these are the state of the module.
-        resetClipboard();
+        resetUser32SharedState();
         resetUserAtoms();
         resetDpiAwareness();
         const rig = create();

@@ -86,6 +86,9 @@ const ucrtFunctions: FunctionDescriptor[] = [
 
     // --- api-ms-win-crt-stdio ---
     makeFunc("__acrt_iob_func", 1),
+    makeFunc("_get_stream_buffer_pointers", 4),
+    makeFunc("_lock_file", 1, { returnType: "void" }),
+    makeFunc("_unlock_file", 1, { returnType: "void" }),
     makeFunc("_set_fmode", 1),
     makeFunc("__stdio_common_vsprintf", 0, {
         params: [

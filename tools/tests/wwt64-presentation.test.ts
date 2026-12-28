@@ -1,10 +1,11 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
 import type { DxbcTranslator } from "../../src/worker/backends/d3d1x/translator";
 import { WebGPUBackend } from "../../src/worker/backends/webgpu/webgpu-backend";
 import { presentedClientPlacement, setGuestView } from "../../src/worker/backends/webgpu/shared/present-geometry";
 import { gpuDeviceLifecycle } from "../../src/worker/core/gpu/gpu-device-lifecycle";
 import type { System } from "../../src/worker/core/system";
 import { RuntimeServices } from "../../src/worker/runtime/runtime-services";
+import { windows } from "../../src/worker/modules/user32/shared-state";
 import { presentingDeviceWindow } from "../../src/worker/runtime/windowing/fullscreen-window";
 import { WindowManager, type WindowObject } from "../../src/worker/runtime/windowing/window-manager";
 import { Win64Call, Win64Imports } from "../../src/worker/wwt/win64/abi";
@@ -12,6 +13,7 @@ import { installWindowGdi } from "../../src/worker/wwt/win64/gdi";
 import type { Win64Machine } from "../../src/worker/wwt/win64/machine";
 import { Win64Memory } from "../../src/worker/wwt/win64/memory";
 import { Win64Presenter } from "../../src/worker/wwt/win64/presenter";
+import { WindowView } from "../../src/worker/wwt/win64/window-view";
 
 function setup() {
     const root = { hwnd: 3, visible: true, rect: { x: 32, y: 16, w: 256, h: 128 }, style: 0 } as WindowObject;
@@ -19,6 +21,7 @@ function setup() {
         parent: 3, wndClass: { style: 0 } } as WindowObject;
     const windowManager = new WindowManager();
     windowManager.getWindow = h => h === 3 ? root : h === 4 ? child : undefined;
+    for (const window of [root, child]) windows.set(window.hwnd, new WindowView(window, 0));
     const services = new RuntimeServices();
     let loads = 0, failures = 0;
     const presenter = new Win64Presenter({ services, windowManager }, async () => {
@@ -69,6 +72,8 @@ function paint(services: RuntimeServices, windowManager: WindowManager) {
 }
 
 describe("Win64 graphics session", () => {
+    afterAll(() => { windows.clear(); });
+
     test("CPU and GDI startup can continue without WebGPU or a DXBC compiler", async () => {
         const { presenter, counts } = setup();
         try {

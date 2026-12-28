@@ -33,9 +33,6 @@ import {
     getAbsoluteWindowPosition,
     installCursorAndUpdateHostVisibility,
     getCurrentCursorHandle,
-    isGuestCursorVisible,
-    warpGuestCursorTo,
-    getCursorClipRect,
     getVirtualScreenRect,
 } from './shared-state';
 import * as Classic from './classic-theme';
@@ -490,26 +487,6 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
             LogCategory.USER32,
             `AttachThreadInput(${idAttach}, ${idAttachTo}, ${fAttach ? 'attach' : 'detach'}) -> TRUE`,
         );
-        return 1;
-    };
-
-    exports['GetCursorPos'] = (ctx, mem, args) => {
-        const lpPoint = args[0];
-        if (lpPoint && lpPoint + 8 <= mem.length) {
-            const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-            // Get actual mouse position from InputManager
-            const mouseState = System.getInstance().inputManager.getMouseState();
-            view.setInt32(lpPoint, mouseState.x, true);
-            view.setInt32(lpPoint + 4, mouseState.y, true);
-        }
-        return 1;
-    };
-
-    exports['SetCursorPos'] = (ctx, mem, args) => {
-        const x = args[0] | 0;
-        const y = args[1] | 0;
-        warpGuestCursorTo(x, y);
-        Logger.verbose(LogCategory.USER32, `SetCursorPos(${x}, ${y})`);
         return 1;
     };
 
@@ -1652,7 +1629,6 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
     // LoadImageW - load image, cursor, or icon (wide)
     exports["LoadImageW"] = async (ctx, mem, args) => markSharedImage(await loadImageCommon(ctx, mem, args, true), args[5] >>> 0);
 
-    exports['SetCursor'] = (_ctx, _mem, args) => setGuestCursor(args[0] >>> 0);
 
     // ==================== SystemParametersInfo ====================
 
@@ -2818,27 +2794,7 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
     };
     exports['DisableProcessWindowsGhosting'] = () => 0;
 
-    exports['GetCursorInfo'] = (ctx, mem, args) => {
-        const pci = args[0] >>> 0;
-        if (pci && pci + 20 <= mem.length) {
-            const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-            const mouseState = System.getInstance().inputManager.getMouseState();
-            view.setUint32(pci + 0, 20, true); // cbSize
-            // CURSOR_SHOWING and hCursor are the GUEST's own pointer state — the same
-            // display count ShowCursor returns and the handle GetCursor reports. Host-side
-            // pointer suppression (core/pointer-policy) must not be visible here.
-            view.setUint32(pci + 4, isGuestCursorVisible() ? 1 : 0, true);
-            view.setUint32(pci + 8, getCurrentCursorHandle(), true);
-            view.setInt32(pci + 12, mouseState.x, true);
-            view.setInt32(pci + 16, mouseState.y, true);
-        }
-        return 1;
-    };
-
     exports['CreateCursor'] = () => 0x100;
-    // The save-and-restore idiom (`old = SetCursor(wait); …; SetCursor(old)`) and the
-    // GetCursor()==NULL visibility test both need the real installed handle.
-    exports['GetCursor'] = () => getCurrentCursorHandle();
     exports['DestroyCursor'] = () => 1;
 
     // BOOL DestroyIcon(HICON) — NtUserDestroyCursor semantics: a shared icon (LoadIcon,
@@ -2857,21 +2813,6 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
         if (obj.shared || obj.systemCursorId !== undefined) return 1;
         if (hIcon === getCurrentCursorHandle()) return 0;
         provider.unregisterUserObject(hIcon);
-        return 1;
-    };
-
-    // The confinement rect an app can save and restore; unconfined reads back as the
-    // whole screen (wineserver seeds desktop cursor.clip with the virtual screen rect).
-    exports['GetClipCursor'] = (ctx, mem, args) => {
-        const lpRect = args[0] >>> 0;
-        if (lpRect && lpRect + 16 <= mem.length) {
-            const rect = getCursorClipRect() ?? getVirtualScreenRect();
-            const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-            view.setInt32(lpRect + 0, rect.left, true);
-            view.setInt32(lpRect + 4, rect.top, true);
-            view.setInt32(lpRect + 8, rect.right, true);
-            view.setInt32(lpRect + 12, rect.bottom, true);
-        }
         return 1;
     };
 
