@@ -40,15 +40,23 @@ function harness(cursorReply = 0n) {
         if (!address) throw new Error("Unresolved import " + name);
         call.enter(machine.stop, stack, args);
         let next = imports.dispatch(call, address);
-        while (next === proc) {
+        while (next !== machine.stop) {
+            if (next !== proc) {
+                next = imports.dispatch(call, next);
+                continue;
+            }
             const msg = call.u32(1), lp = call.arg(3);
             events.push({ hwnd: call.arg(0), msg, wp: call.arg(2), lp });
+            // WM_SIZE and WM_MOVE come from the default procedure.
+            if (msg === 0x47) {
+                next = imports.dispatch(call, imports.resolve("user32.dll", "DefWindowProcA")!);
+                continue;
+            }
             const ret = memory.u64(call.rsp);
-            call.setReg(0, msg === 0x81 || msg === 0x84 ? 1n : msg === 0x20 ? cursorReply : 0n);
+            call.setReg(0, msg === 0x81 || msg === 0x84 || msg === 0x13 ? 1n : msg === 0x20 ? cursorReply : 0n);
             call.setReg(4, call.rsp + 8n);
             next = imports.dispatch(call, ret);
         }
-        expect(next).toBe(machine.stop);
         expect(call.frames.length).toBe(0);
         call.setReg(4, stack);
         return call.reg(0);
@@ -198,6 +206,25 @@ describe("WWT Win64 desktop", () => {
         expect(desktop.stats.mouseUps).toBe(0);
         expect(api("PeekMessageA", msg, 0n, 0x201n, 0x202n, 1n)).toBe(1n);
         expect(desktop.stats.mouseUps).toBe(1);
+        desktop.dispose();
+    });
+
+    test("a click beside all windows opens the minimized one, which hears nothing of the click", () => {
+        const { input, api, memory, create, data, desktop, windows } = harness();
+        const hwnd = create(), msg = data + 64n;
+        api("ShowWindow", hwnd, 5n);
+        api("CloseWindow", hwnd);
+        expect(windows.getMouseTargetWindow(50, 90)).toBeUndefined();
+        input.setInputBuffer(new SharedArrayBuffer(INPUT_BUFFER_SIZE));
+        expect(input.injectButtonAtScreen(50, 90, 0, true)).toBe(true);
+        expect(api("PeekMessageA", msg, 0n, 0n, 0n, 1n)).toBe(1n);
+        expect(memory.u64(msg)).toBe(hwnd);
+        expect(memory.u32(msg + 8n)).toBe(0x112);
+        expect(memory.u64(msg + 16n)).toBe(0xf120n);
+        expect(api("PeekMessageA", msg, 0n, 0x201n, 0x20en, 1n)).toBe(0n);
+        api("DefWindowProcA", hwnd, 0x112n, 0xf120n, 0n);
+        expect(api("IsIconic", hwnd)).toBe(0n);
+        expect(api("GetForegroundWindow")).toBe(hwnd);
         desktop.dispose();
     });
 

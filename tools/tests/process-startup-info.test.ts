@@ -227,6 +227,8 @@ describe('the launcher state a ShowWindow spends', () => {
         });
     }
 
+    const WM_QUERYOPEN = 0x13;
+
     beforeEach(() => {
         pendingReturns.length = 0;
         mem = new Uint8Array(0x10000);
@@ -242,8 +244,9 @@ describe('the launcher state a ShowWindow spends', () => {
                 callbackManager: {
                     saveSuspendedThunkContext: () => 1,
                     getStubPoolRange: () => ({ base: 0xf0000000, end: 0xf0001000 }),
-                    invokeCallback: (_p: number, _args: number[], _f: number, complete?: (ret: number) => unknown) => {
-                        pendingReturns.push(complete);
+                    invokeCallback: (_p: number, args: number[], _f: number, complete?: (ret: number) => unknown) => {
+                        // As DefWindowProc, which lets a minimized window open.
+                        pendingReturns.push(() => complete?.(args[1] === WM_QUERYOPEN ? 1 : 0));
                         return { callbackId: 1 };
                     },
                 },

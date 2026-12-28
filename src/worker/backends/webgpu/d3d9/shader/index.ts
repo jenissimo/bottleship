@@ -8,6 +8,7 @@ export {
     computeVolumeMask,
     computeVertexVolumeMask,
     linkProgram,
+    sampledStages,
     shaderBytecode,
     hybridTexcoordSetForStage,
 } from "./link/index";

@@ -48,6 +48,7 @@ const HLE_DLL_VERSION: Record<string, { major: number; minor: number; build: num
     d3d9: { major: 4, minor: 9, build: 0, revision: 904 },
     d3dx9: { major: 9, minor: 29, build: 952, revision: 3111 },
     x3daudio1_7: { major: 9, minor: 28, build: 1886, revision: 0 },
+    xaudio2_7: { major: 9, minor: 29, build: 1962, revision: 0 },
     // Shipped with Windows but versioned independently of it: the common-controls
     // generation decides which control classes and message set exist.
     comctl32: { major: 5, minor: 80, build: 2614, revision: 3600 },

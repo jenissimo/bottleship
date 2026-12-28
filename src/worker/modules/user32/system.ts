@@ -2431,7 +2431,11 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
         Logger.log(LogCategory.USER32,
             `${apiName}: request fields=0x${dmFields.toString(16)} ${reqWidth}x${reqHeight}x${reqBpp} ${reqHz}Hz`);
 
-        // Fall back to the current mode for any unspecified dimension so validation is sane.
+        // What dmFields leaves out comes from the current mode. A field it names has to hold a
+        // mode's value, and no mode has a zero there; only for the refresh rate 0 is the default.
+        if (((dmFields & DM_PELSWIDTH) && !reqWidth) || ((dmFields & DM_PELSHEIGHT) && !reqHeight) || ((dmFields & DM_BITSPERPEL) && !reqBpp)) {
+            return DISP_CHANGE_BADMODE;
+        }
         const cur = getCurrentScreenMode();
         const effWidth  = reqWidth  || cur.width;
         const effHeight = reqHeight || cur.height;

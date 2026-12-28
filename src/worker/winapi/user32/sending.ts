@@ -22,3 +22,9 @@ export type Sending<Result = number> = Generator<Sent, Result, number>;
 /** As SharedExport. A call that sends nothing answers at once and needs no generator. */
 export type SendingExport<G extends UserGuest = UserGuest> = readonly [signature: string, run: (guest: G, ...args: number[]) => number | Sending];
 export type SendingExports<G extends UserGuest = UserGuest> = Readonly<Record<string, SendingExport<G>>>;
+
+/** Lets `conversation` run and gives another answer. */
+export function* answering(conversation: number | Sending, answer: number): Sending {
+    if (typeof conversation !== "number") yield* conversation;
+    return answer;
+}

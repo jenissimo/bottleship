@@ -2,7 +2,8 @@ import type { System } from "../../core/system";
 import { CONTROL_NONE, controlChar, keyDownChar, vkToChar } from "../../modules/user32/translate-message";
 import { recordLastActive } from "../../modules/user32/activation-messages";
 import { defWindowProcSetCursor, type WindowCursorSource } from "../../modules/user32/window";
-import { clientSizeFromWindowSize } from "../../modules/user32/window-geometry";
+import { clearWindowUpdate, hasPendingUpdate } from "../../modules/user32/paint-region";
+import { windows as views } from "../../modules/user32/shared-state";
 import { resetDpiAwareness } from "../../modules/user32/dpi-awareness";
 import type { QuitSource } from "../../runtime/windowing/message-queue";
 import type { WindowObject } from "../../runtime/windowing/window-manager";
@@ -10,28 +11,34 @@ import type { Guest } from "../../winapi/guest";
 import { ACTIVATION_EXPORTS } from "../../winapi/user32/activation";
 import { CLIPBOARD_EXPORTS, resetClipboard } from "../../winapi/user32/clipboard";
 import { CURSOR_EXPORTS } from "../../winapi/user32/cursor";
+import { defaultProcedure } from "../../winapi/user32/default-procedure";
 import { MSG, POST_EXPORTS, writeMessage } from "../../winapi/user32/messages";
 import { DPI_AWARENESS_EXPORTS, METRIC_EXPORTS } from "../../winapi/user32/metrics";
 import type { Sending } from "../../winapi/user32/sending";
+import { positionOf, showWindow, SHOW_WINDOW_EXPORTS, sizeOf } from "../../winapi/user32/show-window";
 import { USER_ATOM_EXPORTS, resetUserAtoms } from "../../winapi/user32/user-atoms";
-import type { UserGuest } from "../../winapi/user32/user-guest";
+import type { WindowGuest, WindowScreen } from "../../winapi/user32/user-guest";
+import { restoreDeferredPositions, WINDOW_POS_EXPORTS } from "../../winapi/user32/window-pos";
 import { WINDOW_EXPORTS } from "../../winapi/user32/windows";
 import type { Win64Call, Win64Handler, Win64Result } from "./abi";
 import type { Win64Machine } from "./machine";
 import { EXECUTE, WRITE } from "./memory";
 import { installWindowInput } from "./window-input";
 import { installWindowState } from "./window-state";
+import type { WindowView } from "./window-view";
 import { installWindowGdi } from "./gdi";
 import { installWindowDialogs } from "./dialogs";
 import { installWindowResources } from "./window-resources";
 import { readString } from "./modules";
 import { defineSending, defineShared } from "./shared";
 
-const WM_CREATE = 1, WM_DESTROY = 2, WM_PAINT = 15, WM_CLOSE = 16;
+const WM_CREATE = 1, WM_DESTROY = 2, WM_MOVE = 3, WM_SIZE = 5, WM_PAINT = 15, WM_CLOSE = 16;
 const WM_SETCURSOR = 0x20;
 const WM_NCCREATE = 0x81, WM_NCDESTROY = 0x82, WM_KEYDOWN = 0x100, WM_CHAR = 0x102;
 const ERROR_INVALID_WINDOW_HANDLE = 1400, ERROR_CANNOT_FIND_WND_CLASS = 1407;
 const CW_USEDEFAULT = -2147483648;
+const WS_POPUP = 0x80000000, WS_CHILD = 0x40000000, WS_MINIMIZE = 0x20000000, WS_VISIBLE = 0x10000000, WS_MAXIMIZE = 0x01000000;
+const SW_SHOWMINIMIZED = 2, SW_SHOWMAXIMIZED = 3, SW_SHOW = 5;
 export type Desktop = Pick<System, "windowManager" | "inputManager"> &
     Partial<Pick<System, "services" | "gdiContext" | "refreshHostView" | "fileSystem" | "requestReExec" | "isSelfImage" | "notifyWindowTitle" | "resourceProvider">>;
 type Procedure = (result: bigint) => Win64Result;
@@ -116,6 +123,18 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, pro
             return closing ? 0 : destroyed;
         }));
     }
+    /** The end of CreateWindowEx: the window hears of its size and becomes visible. False if a procedure has destroyed it. */
+    function* appear(view: WindowView, command: number | undefined): Sending<boolean> {
+        const hwnd = view.handle, exists = () => views.get(hwnd) === view;
+        if ((view.style & (WS_CHILD | WS_POPUP)) !== 0) {
+            const [size, extent] = sizeOf(view);
+            yield { hwnd, message: WM_SIZE, wParam: size, lParam: extent };
+            if (exists()) yield { hwnd, message: WM_MOVE, wParam: 0, lParam: positionOf(view) };
+        } else view.sizeMovePending = true;
+        const shown = command !== undefined && exists() ? showWindow(guest, hwnd, command) : 0;
+        if (typeof shown !== "number") yield* shown;
+        return exists();
+    }
     function setCursorMessage(hwnd: number, wp: bigint, lp: bigint, complete: Procedure): Win64Result {
         const plan = defWindowProcSetCursor(hwnd, Number(wp & 0xffffffffn), Number(lp & 0xffffffffn), cursorSource);
         if (typeof plan === "number") return complete(BigInt(plan));
@@ -133,7 +152,8 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, pro
         if (message === WM_SETCURSOR) return setCursorMessage(hwnd, wp, lp, result => result);
         if (message === WM_PAINT) windows.clearPaintMessage(hwnd);
         if (message === WM_CLOSE && handles.has(hwnd)) return destroy(hwnd, true);
-        return 0;
+        const answer = defaultProcedure(guest, hwnd, message, Number(BigInt.asUintN(32, wp)), Number(lp)) ?? 0;
+        return typeof answer === "number" ? answer : converse(answer, result => result);
     }
 
     user("DestroyWindow", c => handles.has(c.u32(0)) ? destroy(c.u32(0)) : fail(c, ERROR_INVALID_WINDOW_HANDLE));
@@ -145,15 +165,35 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, pro
     user("PostQuitMessage", c => {
         exits.set(memory.u32(c.teb + 0x48n), { exitCode: c.u32(0) });
     });
-    const guest: UserGuest = Object.assign(Object.create(program) as Guest, {
-        windows, input,
+    const screen: WindowScreen = {
+        // The program presents all of its pixels itself.
+        uncover() {},
+        placed(window, { shown, hidden }) {
+            if ((shown || hidden) && window.title && !(window.style & WS_CHILD)) desktop.notifyWindowTitle?.(window.title, "ShowWindow", shown);
+        },
+        // BeginPaint knows no update region yet: a window is painted as a whole.
+        paint(window) {
+            if (!hasPendingUpdate(window.handle)) return;
+            clearWindowUpdate(window.handle);
+            windows.postMessage(window.handle, WM_PAINT, 0, 0);
+        },
+        refresh: () => desktop.refreshHostView?.(),
+    };
+    const guest: WindowGuest = Object.assign(Object.create(program) as Guest, {
+        windows, input, screen,
         freeGlobal: (handle: number) => { heap.freeGlobal(BigInt(handle)); },
+        receives: (hwnd: number) => procedures.has(hwnd),
+        allocate: (size: number) => {
+            try { return Number(memory.allocate(size)); }
+            catch { return 0; }
+        },
+        release: (address: number) => { memory.free(BigInt(address)); },
     });
     defineShared(imports, "user32.dll", guest, {
         ...CLIPBOARD_EXPORTS, ...METRIC_EXPORTS, ...DPI_AWARENESS_EXPORTS, ...USER_ATOM_EXPORTS, ...POST_EXPORTS,
         ...WINDOW_EXPORTS, ...CURSOR_EXPORTS,
     });
-    defineSending(imports, "user32.dll", guest, ACTIVATION_EXPORTS, converse);
+    defineSending(imports, "user32.dll", guest, { ...ACTIVATION_EXPORTS, ...WINDOW_POS_EXPORTS, ...SHOW_WINDOW_EXPORTS }, converse);
     windows.registerActivationObserver(recordLastActive);
     user("GetKeyState", c => input.getKeyState(c.u32(0)));
     user("TranslateMessage", c => {
@@ -234,29 +274,33 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, pro
             const y = c.i32(4) === CW_USEDEFAULT ? 0 : c.i32(5);
             const width = c.i32(6) === CW_USEDEFAULT ? 640 : c.i32(6);
             const height = c.i32(6) === CW_USEDEFAULT ? 480 : c.i32(7);
-            const size = c.u32(3) & 0x40000000 ? { width, height }
-                : clientSizeFromWindowSize(c.u32(3), c.u32(0), !!c.arg(9), width, height);
-            const hwnd = windows.createWindow(name, title, c.u32(3), c.u32(0), x, y, size.width, size.height,
+            const asked = c.u32(3), appears = (asked & WS_VISIBLE) !== 0;
+            // The program creates the window before anybody sees it.
+            const style = appears ? asked & ~(WS_VISIBLE | WS_MINIMIZE | WS_MAXIMIZE) : asked;
+            const hwnd = windows.createWindow(name, title, style >>> 0, c.u32(0), x, y, width, height,
                 c.u32(8), c.u32(9), Number(c.arg(10)), 0, memory.u32(c.teb + 0x48n));
             if (!hwnd) return 0;
-            state.create(hwnd, { x, y, w: width, h: height }, classes.get(name.toLowerCase())?.atom ?? 0, c.u32(9));
+            const view = state.create(hwnd, x, y, width, height, classes.get(name.toLowerCase())?.atom ?? 0, c.u32(9));
+            const command = !appears ? undefined : asked & WS_MINIMIZE ? SW_SHOWMINIMIZED : asked & WS_MAXIMIZE ? SW_SHOWMAXIMIZED : SW_SHOW;
             handles.add(hwnd);
             ++stats.windowsCreated;
-            if (!proc) return hwnd;
+            if (!proc) return converse(appear(view, command), () => hwnd);
             procedures.set(hwnd, proc);
+            view.createInProgress = true;
             const address = creating.pop() ?? memory.allocate(80);
             const v = memory.view(address, 80, WRITE);
             for (const [offset, arg] of [[0, 11], [8, 10], [16, 9], [24, 8], [56, 2], [64, 1]]) {
                 v.setBigUint64(offset, c.arg(arg), true);
             }
-            [height, width, y, x, c.u32(3)].forEach((n, i) => v.setInt32(32 + i * 4, n, true));
+            [height, width, y, x, asked].forEach((n, i) => v.setInt32(32 + i * 4, n, true));
             v.setUint32(72, c.u32(0), true);
             return send(hwnd, WM_NCCREATE, 0n, address, accepted => {
                 if (!accepted) { creating.push(address); drop(hwnd); return 0; }
                 return send(hwnd, WM_CREATE, 0n, address, result => {
                     creating.push(address);
                     if (BigInt.asIntN(32, result) === -1n) { drop(hwnd); return 0; }
-                    return hwnd;
+                    view.createInProgress = false;
+                    return converse(appear(view, command), exists => exists ? hwnd : 0);
                 });
             });
         });
@@ -287,6 +331,7 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, pro
             resetClipboard();
             resetUserAtoms();
             resetDpiAwareness();
+            restoreDeferredPositions();
             for (const hwnd of handles) drop(hwnd);
             for (const address of creating) memory.free(address);
             creating.length = 0;

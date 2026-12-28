@@ -318,11 +318,11 @@ function amd64(): GuestRig {
 /** Call inside describe(): the i386 guest replaces singletons of the emulator. */
 export function guestRigs(): readonly (readonly [string, () => GuestRig])[] {
     preserveMemBinding();
-    const system = System.getInstance() as any, { scheduler, process, windowManager, inputManager } = system;
+    const system = System.getInstance() as any, { scheduler, process, windowManager, inputManager, hostViewSelector, hostViewRect } = system;
     const live: GuestRig[] = [];
     afterAll(() => {
         for (const rig of live) rig.dispose();
-        Object.assign(system, { scheduler, process, windowManager, inputManager });
+        Object.assign(system, { scheduler, process, windowManager, inputManager, hostViewSelector, hostViewRect });
     });
     return ([["i386", i386], ["AMD64", amd64]] as const).map(([name, create]) => [name, () => {
         // One worker runs one program, so these are the state of the module.
