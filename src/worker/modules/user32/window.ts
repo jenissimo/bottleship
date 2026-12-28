@@ -5,16 +5,14 @@
  */
 
 import { type HleDispatcher, FastPathImplementation, ThunkImplementation, ThunkResult, X86Context } from '../../core/thunking/thunk-dispatcher';
-import { syncWindowDCsToGeometry } from './window-dc-geometry';
 import { Logger, LogCategory } from '../../core/logger';
 import { System } from '../../core/system';
-import { EmulatorConfig } from '../../core/emulator-config-manager';
 import { DESKTOP_HWND } from '../../runtime/windowing/window-manager';
 import { getWindowClass, getWindowClassByName, getWindowClassId } from './class';
 import { Marshaler } from '../../core/memory/marshaler';
 import { Mem } from '../../core/memory/mem-accessor';
-import { hasPendingStartupShowWindow, takeStartupShowWindow } from '../../core/process-startup-info';
-import { WindowInfo, windows, getWindowByHandle, updateCursorDisplayCount, isGuestCursorVisible, syncHostCursorToGuestState, installCursorAndUpdateHostVisibility, getAbsoluteWindowPosition, markGuestCustomPaint, markWindowPaintCycleRan, killWindowTimers, registerWindowDestroyFinalizer, reorderChildInParent, isWindowPosZOrderRequestValid, shouldSeedPaintFromParent, tryLockWindowUpdate, isWindowUpdateLocked, hasSystemControlChildren, getChildWindowExclusions, isEffectivelyVisible, getAncestorClipRect, getVirtualScreenRect } from './shared-state';
+import { hasPendingStartupShowWindow } from '../../core/process-startup-info';
+import { WindowInfo, windows, getWindowByHandle, updateCursorDisplayCount, isGuestCursorVisible, syncHostCursorToGuestState, installCursorAndUpdateHostVisibility, getAbsoluteWindowPosition, markGuestCustomPaint, markWindowPaintCycleRan, killWindowTimers, registerWindowDestroyFinalizer, shouldSeedPaintFromParent, tryLockWindowUpdate, isWindowUpdateLocked, hasSystemControlChildren, getChildWindowExclusions, isEffectivelyVisible, getAncestorClipRect } from './shared-state';
 import {
     invalidateWindow,
     validateWindow,
@@ -31,18 +29,21 @@ import {
 import { WH_CBT, HCBT_CREATEWND, getHooksOfType } from './hooks';
 import { registerWindowDrawingExports, eraseWindowBackgroundWithClassBrush } from './window-drawing';
 import { registerDrawStateExports } from './draw-state';
-import { registerWindowGeometryExports, removeWindowPlacement, clientSizeFromWindowSize, clientRectFromWindowPos, windowRectFromClientRect, defWindowProcNcHitTest } from './window-geometry';
+import { removeWindowPlacement, clientSizeFromWindowSize, defWindowProcNcHitTest } from './window-geometry';
 import { registerWindowQueryExports } from './window-query';
 import { exports32 } from '../../winapi/guest32';
 import { ACTIVATION_EXPORTS } from '../../winapi/user32/activation';
 import { CURSOR_EXPORTS } from '../../winapi/user32/cursor';
+import { defaultProcedure } from '../../winapi/user32/default-procedure';
+import { SHOW_WINDOW_EXPORTS } from '../../winapi/user32/show-window';
 import { userGuest32 } from '../../winapi/user32/user-guest32';
+import { captureDeferredPositions, restoreDeferredPositions, WINDOW_POS_EXPORTS } from '../../winapi/user32/window-pos';
 import { WINDOW_EXPORTS } from '../../winapi/user32/windows';
 import { registerWindowPropExports } from './window-props';
 import { GDIContext } from '../gdi32/context';
 import { makeClipRegion, normalizeClipRegion, clipRegionType } from '../gdi32/dc-clip';
 import { setRegionContents } from '../gdi32/painting-dc-state';
-import { ensureAnimateControlClasses, clearAnimateState, onAnimateShowWindow, isAnimateControlWindow } from './animate-control';
+import { ensureAnimateControlClasses, clearAnimateState } from './animate-control';
 import { clearMciWndState } from '../msvfw32-mciwnd';
 import { getBuiltinSystemClass, getDefDlgProcAddress, getDefWindowProcAddress } from './system-classes';
 import {
@@ -60,13 +61,14 @@ import {
     setScrollPos as setScrollBarPos,
 } from './scroll-state';
 import { isSentinelWndProc } from './dialog';
-import { sendingExports32, trySuspendForSyncWindowMessage } from './window-guest';
+import { converse, sendingExports32, trySuspendForSyncWindowMessage } from './window-guest';
+import { windowGuest32 } from './window-screen';
 import { applyDefaultSetText, handleSystemControlMessage, isContentChangingMessage } from './dialog-control-messages';
 import { encodeAnsi, readAnsiOrWideFromGuest } from '../codepage-utils';
 
 const ERROR_CANNOT_FIND_WND_CLASS = 1407;
 import { noteDialogOverlayCandidate, eraseDialogOverlay, isWindowFullyCoveredByHigherTopLevel, isOverlayForm } from './dialog-overlay';
-import { eraseControlOverlayRect, eraseHiddenWindowPixels, repaintDialogOverlayIfVisible, repaintDialogAfterContentChange, requestGuestDialogPaint } from './dialog-paint';
+import { eraseControlOverlayRect, repaintDialogOverlayIfVisible, repaintDialogAfterContentChange, requestGuestDialogPaint } from './dialog-paint';
 import {
     resetControlInteractionState,
     handleSystemControlClassMouse,
@@ -96,7 +98,6 @@ import {
     deactivateWithoutSuccessor,
     buildPendingActivationSteps,
     buildInitialActivationSteps,
-    markPendingActivation,
     markActivationDelivered,
     needsActivationDelivery,
     type ActivationStep,
@@ -109,30 +110,6 @@ function isDialogLikeWindow(window: WindowInfo): boolean {
     return !!window.guestCustomPaint
         || (window.nativeClassName ?? '').toLowerCase() === '#32770';
 }
-
-/** Repaint the parent's overlay when a system child (static/logo) moves or resizes.
- *  The parent needn't be a dialog — repaintDialogAfterContentChange handles any
- *  window hosting system controls (plain launcher/menu windows included). */
-function repaintParentDialogIfSystemControlGeometryChanged(
-    window: WindowInfo,
-    moved: boolean,
-    resized: boolean,
-): void {
-    if (!window.isSystemControl || !window.parent || (!moved && !resized)) return;
-    const parentHwnd = window.parent;
-    const parent = windows.get(parentHwnd);
-    if (!parent) return;
-    Logger.verbose(LogCategory.USER32,
-        `repaint parent dialog 0x${parentHwnd.toString(16)} after child ` +
-        `0x${window.handle.toString(16)} id=${window.controlId ?? '?'} ` +
-        `${window.systemControlClass ?? '?'} geom → (${window.x},${window.y}) ${window.width}x${window.height}`);
-    repaintDialogAfterContentChange(parentHwnd);
-}
-
-const WM_SIZE_GEO = 0x0005;
-const WM_MOVE_GEO = 0x0003;
-const SWP_NOMOVE_GEO = 0x0002;
-const SWP_NOSIZE_GEO = 0x0001;
 
 /**
  * Win32 stores CreateWindowEx's hMenu argument as GWLP_ID for every WS_CHILD
@@ -157,192 +134,6 @@ export function clientSizeFromCreateWindow(
 ): { width: number; height: number } {
     if ((style & 0x40000000) !== 0) return { width, height };
     return clientSizeFromWindowSize(style, exStyle, (hMenu >>> 0) !== 0, width, height);
-}
-
-const makeGeometryLParam = (lo: number, hi: number): number =>
-    (((lo & 0xFFFF) | ((hi & 0xFFFF) << 16)) >>> 0);
-
-export interface DeferredWindowPosEntry {
-    hWnd: number;
-    hWndInsertAfter: number;
-    x: number;
-    y: number;
-    cx: number;
-    cy: number;
-    uFlags: number;
-}
-
-// @participant(user32)
-const deferWindowPosBatches = new Map<number, DeferredWindowPosEntry[]>();
-// @participant(user32)
-let nextDeferWindowPosHandle = 1;
-
-interface ApplyWindowPosOptions {
-    /** Batch EndDeferWindowPos repaints once after all entries apply. */
-    skipDialogOverlayRepaint?: boolean;
-}
-
-const WM_PAINT_GEO = 0x000F;
-
-function finishWindowPosRepaint(hWnd: number): void {
-    const win = windows.get(hWnd);
-    if (!win || !isEffectivelyVisible(win) || !hasPendingUpdate(hWnd)) return;
-    if (win.guestCustomPaint) {
-        requestGuestDialogPaint(hWnd);
-        return;
-    }
-    if (win.nativeClassName === '#32770' || win.isSystemControl || hasSystemControlChildren(win)) {
-        repaintDialogOverlayIfVisible(win.isSystemControl && win.parent ? win.parent : hWnd);
-        return;
-    }
-    System.getInstance().windowManager.postMessage(hWnd, WM_PAINT_GEO, 0, 0);
-}
-
-interface SyncActivationPlan {
-    steps: ActivationStep[];
-    previous: number;
-    target: number;
-}
-
-/** Plan without changing the active slot: the outgoing WndProc must still see itself
- * active until its WM_NCACTIVATE/WM_ACTIVATE have returned. Other input queues retain
- * their existing asynchronous delivery rather than executing on this guest stack. */
-function planSyncActivation(target: number): SyncActivationPlan | undefined {
-    const system = System.getInstance(), wm = system.windowManager;
-    const previous = wm.getActiveHwnd(), win = windows.get(target);
-    if (!win || (win.style & 0x40000000)) return;
-    if (isWindowInitInProgress(target)) {
-        // ShowWindow and SetWindowPos have already ruled out no-activate requests.
-        // Defer the messages until the dialog procedure returns from WM_INITDIALOG.
-        if (win.dialogInitInProgress === 'modeless' && win.visible && previous !== target) win.dialogInitInProgress = 'activate';
-        return;
-    }
-    if (previous === target && !needsActivationDelivery(target)) return;
-    const currentThread = system.scheduler.getCurrentThreadId();
-    if ([target, previous].some(hwnd => hwnd && wm.getWindowOwnerThread(hwnd)
-        && wm.getWindowOwnerThread(hwnd) !== currentThread)) {
-        activateTopLevelWindow(target);
-        return;
-    }
-    return { previous, target, steps: buildPendingActivationSteps(target, win.wndProc, previous) };
-}
-
-/** Reuse the ShowWindow/SetWindowPos suspended frame (or nested direct return) for
- * the sent activation chain, and abandon stale steps after guest reentry. */
-function createSyncActivationDelivery(
-    ctx: any, plan: SyncActivationPlan | undefined, label: string, stackCleanup: number,
-    frame: { id: number; direct?: { returnAddr: number; postEsp: number } },
-) {
-    let suspension: ReturnType<typeof trySuspendForSyncWindowMessage> | undefined;
-    const identities = new Map(plan?.steps.map(s => [s.hwnd, windows.get(s.hwnd)]));
-    const targetInfo = plan ? windows.get(plan.target) : undefined;
-    let index = 0, committed = false;
-    let focusAfterCommit = 0;
-    const run = (complete: () => number | null): number | null => {
-        if (!plan) return complete();
-        const wm = System.getInstance().windowManager;
-        while (index < plan.steps.length) {
-            const step = plan.steps[index]!;
-            const outgoing = step.hwnd === plan.previous && (step.msg === 0x86 || step.msg === 6)
-                && step.wParam === 0 && plan.previous !== plan.target;
-            if (wm.getActiveHwnd() !== (committed ? plan.target : plan.previous)) return complete();
-            if (!committed && !outgoing) {
-                if (plan.target && (windows.get(plan.target) !== targetInfo
-                    || !targetInfo?.visible || targetInfo.pendingDestroy || isWindowInitInProgress(plan.target))) return complete();
-                if (plan.target) wm.setActiveWindow(plan.target);
-                else wm.clearActiveWindow(plan.previous);
-                if (plan.previous !== plan.target) markPendingActivation(plan.previous);
-                if (plan.target) markActivationDelivered(plan.target); // Before the first incoming guest callback.
-                committed = true;
-                focusAfterCommit = wm.getFocusHwnd();
-            }
-            index++;
-            const live = windows.get(step.hwnd);
-            if (!live || live !== identities.get(step.hwnd) || live.pendingDestroy) continue;
-            if (committed && plan.target && (!targetInfo?.visible || targetInfo.pendingDestroy)) return complete();
-            if (step.msg === 7 && wm.getFocusHwnd() !== focusAfterCommit) continue;
-            const owner = wm.getWindowOwnerThread(step.hwnd);
-            if (owner && owner !== System.getInstance().scheduler.getCurrentThreadId()) {
-                wm.postMessage(step.hwnd, step.msg, step.wParam, step.lParam);
-                continue;
-            }
-            const sent = trySuspendForSyncWindowMessage(ctx, step.hwnd, step.msg, step.wParam, step.lParam,
-                label, stackCleanup, () => run(complete), frame.id || undefined, frame.direct);
-            if (sent.suspended) {
-                suspension = sent;
-                frame.id = sent.frameId;
-                frame.direct = sent.directThunkReturn;
-                return null;
-            }
-        }
-        return complete();
-    };
-    return { run, get suspension() { return suspension; } };
-}
-
-/** Shared SetWindowPos / DeferWindowPos geometry apply; the rectangle is the CLIENT one. */
-function applyWindowPosGeometry(
-    hWnd: number,
-    x: number,
-    y: number,
-    cx: number,
-    cy: number,
-    uFlags: number,
-    options?: ApplyWindowPosOptions,
-): { moved: boolean; resized: boolean } | null {
-    const window = windows.get(hWnd);
-    if (!window) return null;
-
-    const moving = !(uFlags & SWP_NOMOVE_GEO) && (x !== window.x || y !== window.y);
-    const resizing = !(uFlags & SWP_NOSIZE_GEO)
-        && (cx !== window.width || cy !== window.height);
-
-    if (window.isSystemControl && resizing) {
-        Logger.log(LogCategory.USER32,
-            `SetWindowPos: system control 0x${hWnd.toString(16)} id=${window.controlId ?? '?'} ` +
-            `→ ${cx}x${cy} (was ${window.width}x${window.height})`);
-    }
-
-    if ((moving || resizing) && !(uFlags & 0x0008 /* SWP_NOREDRAW */)
-        && isEffectivelyVisible(window)) {
-        eraseHiddenWindowPixels(window, true);
-    }
-    if (!(uFlags & SWP_NOMOVE_GEO)) {
-        window.x = x;
-        window.y = y;
-    }
-    if (!(uFlags & SWP_NOSIZE_GEO)) {
-        window.width = cx;
-        window.height = cy;
-    }
-
-    const wmWin = System.getInstance().windowManager.getWindow(hWnd);
-    if (wmWin) {
-        if (!(uFlags & SWP_NOMOVE_GEO)) {
-            wmWin.rect.x = window.x;
-            wmWin.rect.y = window.y;
-        }
-        if (!(uFlags & SWP_NOSIZE_GEO)) {
-            wmWin.rect.w = window.width;
-            wmWin.rect.h = window.height;
-        }
-    }
-
-    if (!(uFlags & 0x0008 /* SWP_NOREDRAW */)) {
-        repaintParentDialogIfSystemControlGeometryChanged(window, moving, resizing);
-    }
-
-    if (moving || resizing) {
-        syncWindowDCsToGeometry(hWnd);
-    }
-
-    if (!options?.skipDialogOverlayRepaint && !(uFlags & 0x0008 /* SWP_NOREDRAW */)
-        && window.visible && window.nativeClassName === '#32770'
-        && (moving || resizing)) {
-        finishWindowPosRepaint(hWnd);
-    }
-
-    return { moved: moving, resized: resizing };
 }
 
 function shouldSuppressWindowOverlay(hWnd: number, window: WindowInfo): boolean {
@@ -1622,7 +1413,7 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
     registerWindowDestroyFinalizer(finalizeDestroy);
 
     const defWindowProc = (
-        ctx: X86Context, mem: Uint8Array, args: number[], textWidth?: 'ansi' | 'wide',
+        ctx: X86Context, mem: Uint8Array, args: number[], textWidth?: 'ansi' | 'wide', stackCleanup = 16,
     ): number | ThunkResult => {
         const hWnd = args[0];
         const Msg = args[1];
@@ -1638,57 +1429,14 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
         const WM_DESTROY = 0x0002;
         const WM_SETCURSOR = 0x0020;
         const WM_NCHITTEST = 0x0084;
-        const WM_NCACTIVATE_MSG = 0x0086;
-        const WM_WINDOWPOSCHANGED = 0x0047;
 
         const win = windows.get(hWnd);
         if (Msg === WM_NCHITTEST) {
             return defWindowProcNcHitTest(win, lParam);
         }
-        if (win && Msg === WM_WINDOWPOSCHANGED && lParam) {
-            const flags = Mem.readUint32(lParam + 24) ?? 0;
-            const sendMove = (flags & 0x1000 /* SWP_NOCLIENTMOVE */) === 0;
-            const sendSize = (flags & 0x0800 /* SWP_NOCLIENTSIZE */) === 0
-                || (flags & 0x8000 /* SWP_STATECHANGED */) !== 0;
-            if (!sendMove && !sendSize) return 0;
-            let frameId = 0;
-            let directThunkReturn: { returnAddr: number; postEsp: number } | undefined;
-            const completeSize = (): number | null => 0;
-            const sendSizeMessage = (): number | null => {
-                if (!sendSize) return 0;
-                const sizeType = (win.style & 0x20000000) !== 0 ? 1
-                    : ((win.style & 0x01000000) !== 0 ? 2 : 0);
-                const sync = trySuspendForSyncWindowMessage(
-                    ctx, hWnd, WM_SIZE_GEO, sizeType,
-                    makeGeometryLParam(win.width, win.height),
-                    'DefWindowProc:WM_WINDOWPOSCHANGED', 16, completeSize, frameId || undefined,
-                    directThunkReturn,
-                );
-                return sync.suspended ? null : 0;
-            };
-            const sync = trySuspendForSyncWindowMessage(
-                ctx, hWnd,
-                sendMove ? WM_MOVE_GEO : WM_SIZE_GEO,
-                sendMove ? 0 : ((win.style & 0x20000000) !== 0 ? 1 : ((win.style & 0x01000000) !== 0 ? 2 : 0)),
-                sendMove
-                    ? makeGeometryLParam(win.x, win.y)
-                    : makeGeometryLParam(win.width, win.height),
-                'DefWindowProc:WM_WINDOWPOSCHANGED', 16,
-                sendMove ? sendSizeMessage : completeSize,
-            );
-            if (sync.suspended) {
-                frameId = sync.frameId;
-                directThunkReturn = sync.directThunkReturn;
-                return {
-                    value: 0,
-                    suspendedForCallback: true,
-                    callbackId: sync.callbackId,
-                    stackCleanup: 16,
-                    skipStackCheck: true,
-                    preserveCallbackReturnAddress: sync.reusedFrame,
-                };
-            }
-            return 0;
+        const shared = defaultProcedure(windowGuest32, hWnd, Msg, wParam, lParam);
+        if (shared !== undefined) {
+            return typeof shared === 'number' ? shared : converse(ctx, shared, 'DefWindowProc', stackCleanup);
         }
 
         // Ahead of the control branch below: no control class procedure implements
@@ -1704,7 +1452,7 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
             setCursorForwardInFlight.add(hWnd);
             const sync = trySuspendForSyncWindowMessage(
                 ctx, plan.forwardTo, WM_SETCURSOR, wParam, lParam,
-                'DefWindowProc:WM_SETCURSOR', 16,
+                'DefWindowProc:WM_SETCURSOR', stackCleanup,
                 (parentResult: number) => {
                     setCursorForwardInFlight.delete(hWnd);
                     return plan.onParentResult(parentResult >>> 0) >>> 0;
@@ -1718,7 +1466,7 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
                 value: 0,
                 suspendedForCallback: true,
                 callbackId: sync.callbackId,
-                stackCleanup: 16,
+                stackCleanup,
                 skipStackCheck: true,
                 preserveCallbackReturnAddress: sync.reusedFrame,
             };
@@ -1740,14 +1488,14 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
                     const sync = trySuspendForSyncWindowMessage(
                         ctx, notification.hwnd, notification.msg,
                         notification.wParam, notification.lParam,
-                        'DefWindowProc:control-notify', 16, () => 0,
+                        'DefWindowProc:control-notify', stackCleanup, () => 0,
                     );
                     if (sync.suspended) {
                         return {
                             value: 0,
                             suspendedForCallback: true,
                             callbackId: sync.callbackId,
-                            stackCleanup: 16,
+                            stackCleanup,
                             skipStackCheck: true,
                             preserveCallbackReturnAddress: sync.reusedFrame,
                         };
@@ -1776,8 +1524,8 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
             return defaultWindowText(win, Msg, wParam, lParam, mem, false);
         }
 
-        if (Msg === WM_PAINT_GEO) {
-            const paint = runDefaultWindowPaint(ctx, mem, hWnd, 'DefWindowProc', 16);
+        if (Msg === WM_PAINT) {
+            const paint = runDefaultWindowPaint(ctx, mem, hWnd, 'DefWindowProc', stackCleanup);
             return paint ?? 0;
         }
 
@@ -1799,12 +1547,6 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
             // DefWindowProc does NOT call PostQuitMessage — that's the app's responsibility.
             // Only return 0 to indicate "processed".
             return 0;
-        }
-
-        if (Msg === WM_NCACTIVATE_MSG) {
-            // Repaint the caption in the active/inactive colours and answer TRUE
-            // (Wine defwnd.c:2452). FALSE would mean "refuse the activation change".
-            return 1;
         }
 
         return 0; // 0 = processed
@@ -1830,282 +1572,8 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
     exports['DefMDIChildProcA'] = exports['DefWindowProcA'];
     exports['DefMDIChildProcW'] = exports['DefWindowProcA'];
     exports['DefFrameProcA'] = (ctx, mem, args) =>
-        exports['DefWindowProcA'](ctx, mem, [args[0], args[2], args[3], args[4]]);
+        defWindowProc(ctx, mem, [args[0], args[2], args[3], args[4]], undefined, 20);
     exports['DefFrameProcW'] = exports['DefFrameProcA'];
-
-    const showWindowImpl = (
-        ctx: any,
-        hWnd: number,
-        nCmdShow: number,
-        stackCleanup: number,
-        forcedResult?: number,
-        existingFrameId = 0,
-    ): any => {
-
-        Logger.verbose(LogCategory.USER32, `ShowWindow(0x${hWnd.toString(16)}, ${nCmdShow})`);
-
-        const window = windows.get(hWnd);
-        if (!window || nCmdShow < 0 || nCmdShow > 11) return 0;
-
-        const WS_VISIBLE = 0x10000000;
-        const WS_CHILD = 0x40000000;
-        const WS_POPUP = 0x80000000;
-        const WS_CAPTION = 0x00c00000;
-        const WS_MINIMIZE = 0x20000000;
-        const WS_MAXIMIZE = 0x01000000;
-
-        // The launcher's wShowWindow is spent by the first ShowWindow of a top-level
-        // window — Wine's show_window uses the same test: no WS_CHILD, no owner, and a
-        // popup only when it also carries a caption. It is spent whatever command that
-        // call uses, because the whole point is that the launcher decided how the first
-        // window appears. Only the three "whatever the launcher said" commands take the
-        // value; an explicit SW_HIDE or SW_SHOWMAXIMIZED still wins, and later calls are
-        // ordinary shows, which is why an application can still hide its own window.
-        const spendsStartupShow = (window.style & WS_CHILD) === 0
-            && (window.parent ?? 0) === 0
-            && ((window.style & WS_POPUP) === 0
-                || (window.style & (WS_POPUP | WS_CAPTION)) === (WS_POPUP | WS_CAPTION));
-        if (spendsStartupShow) {
-            const fromStartup = takeStartupShowWindow();
-            if (fromStartup !== null && fromStartup >= 0 && fromStartup <= 11
-                && (nCmdShow === 1 /* SW_SHOWNORMAL */ || nCmdShow === 5 /* SW_SHOW */
-                    || nCmdShow === 10 /* SW_SHOWDEFAULT */)) {
-                nCmdShow = fromStartup;
-            }
-        }
-
-        const wasVisible = (window.style & WS_VISIBLE) !== 0;
-        const resultValue = forcedResult ?? (wasVisible ? 1 : 0);
-        const show = nCmdShow !== 0;
-        const visibilityChanged = show !== wasVisible;
-        const isChild = (window.style & WS_CHILD) !== 0;
-        const noActivate = isChild || nCmdShow === 4 || nCmdShow === 6
-            || nCmdShow === 7 || nCmdShow === 8 || nCmdShow === 11;
-        const noZOrder = isChild || nCmdShow === 4 || nCmdShow === 6 || nCmdShow === 7
-            || (!show && System.getInstance().windowManager.getActiveHwnd() !== hWnd);
-
-        if ((nCmdShow === 0 && !wasVisible) || (nCmdShow === 5 && wasVisible)) {
-            return resultValue;
-        }
-
-        let skipZOrder = noZOrder;
-        let insertAfter = 0;
-        let activationPlan: SyncActivationPlan | undefined;
-        const applyShowState = (): number => {
-            const live = windows.get(hWnd);
-            if (live !== window || live.pendingDestroy) return resultValue;
-
-            if (nCmdShow === 2 || nCmdShow === 6 || nCmdShow === 7 || nCmdShow === 11) {
-                live.style = (live.style | WS_MINIMIZE) & ~WS_MAXIMIZE;
-            } else if (nCmdShow === 3) {
-                live.style = (live.style | WS_MAXIMIZE) & ~WS_MINIMIZE;
-            } else if (nCmdShow === 1 || nCmdShow === 4 || nCmdShow === 9 || nCmdShow === 10) {
-                live.style &= ~(WS_MINIMIZE | WS_MAXIMIZE);
-            }
-
-            if (visibilityChanged) {
-                live.visible = show;
-                if (show && !live.parent) System.getInstance().notifyWindowTitle(live.title, 'ShowWindow', true);
-                if (show) live.style |= WS_VISIBLE;
-                else live.style &= ~WS_VISIBLE;
-
-                const wm = System.getInstance().windowManager;
-                const wmWin = wm.getWindow(hWnd);
-                if (wmWin) wmWin.visible = show;
-
-                if (!show) {
-                    if (live.dialogInitInProgress === 'activate') live.dialogInitInProgress = 'modeless';
-                    eraseHiddenWindowPixels(live);
-                    if (!isChild && wm.getActiveHwnd() === hWnd) {
-                        const successor = wm.getZOrder().find(candidate => {
-                            if (candidate === hWnd) return false;
-                            const next = wm.getWindow(candidate);
-                            // A disabled top-level window cannot become active. This matters
-                            // for nested modal dialogs: MFC disables the main window while the
-                            // intermediate dialog remains enabled, so choosing the disabled
-                            // owner here would route the next click through the window beneath
-                            // the still-visible modal dialog.
-                            return !!next?.visible
-                                && (next.style & WS_CHILD) === 0
-                                && (next.style & 0x08000000 /* WS_DISABLED */) === 0;
-                        }) ?? 0;
-                        if (successor) activationPlan = planSyncActivation(successor);
-                        else {
-                            const owner = wm.getWindowOwnerThread(hWnd);
-                            const sync = !owner || owner === System.getInstance().scheduler.getCurrentThreadId();
-                            const steps = deactivateWithoutSuccessor(hWnd, sync);
-                            if (sync) activationPlan = { previous: hWnd, target: 0, steps };
-                            else for (const s of steps) wm.postMessage(s.hwnd, s.msg, s.wParam, s.lParam);
-                        }
-                    }
-                } else if (isEffectivelyVisible(live)) {
-                    if (!skipZOrder && !isChild) wm.setWindowZOrder(hWnd, insertAfter | 0);
-                    noteDialogOverlayCandidate(live);
-                    invalidateWindow(hWnd, null, true);
-                    if (live.isSystemControl && live.parent) {
-                        repaintDialogAfterContentChange(live.parent);
-                    }
-                    // Showing invalidates the window; WM_PAINT is still dispatched even
-                    // when our flat-overlay fallback supplied an immediate default face.
-                    // The guest may handle it (and owner-draw its controls), replacing the
-                    // fallback exactly as the native paint lifecycle would.
-                    if (!live.createInProgress) {
-                        if (live.guestCustomPaint) requestGuestDialogPaint(hWnd);
-                        else System.getInstance().windowManager.postMessage(hWnd, WM_PAINT, 0, 0);
-                    }
-                }
-            }
-
-            if (show && !noActivate && !isChild) {
-                const wm = System.getInstance().windowManager;
-                if (wm.getActiveHwnd() !== hWnd || needsActivationDelivery(hWnd)) {
-                    activationPlan = planSyncActivation(hWnd);
-                }
-            }
-
-            if (!isChild) refreshHostView();
-            if (isAnimateControlWindow(live)) onAnimateShowWindow(hWnd, nCmdShow);
-            return resultValue;
-        };
-
-        let chainFrameId = existingFrameId;
-        let chainDirect: { returnAddr: number; postEsp: number } | undefined;
-        let pendingSizeMoveSuspension: { callbackId: number; reusedFrame: boolean } | null = null;
-        const minMaxBefore = window.style & (WS_MINIMIZE | WS_MAXIMIZE);
-        const process = System.getInstance().process;
-        let windowPosPtr = 0;
-        let positionGeometryChanged = false;
-        const finishPosition = (): number | null => {
-            if (windowPosPtr && process) {
-                const ptr = windowPosPtr;
-                windowPosPtr = 0;
-                process.memory.free(ptr);
-            }
-            return sendPendingSizeMove();
-        };
-        const sendPositionMessage = (message: number, complete: () => number | null): number | null => {
-            if (windows.get(hWnd) !== window || window.pendingDestroy
-                || (message === 0x0047 && window.visible !== show)) return finishPosition();
-            const sync = trySuspendForSyncWindowMessage(
-                ctx, hWnd, message, 0, windowPosPtr, 'ShowWindow', stackCleanup,
-                complete, chainFrameId || undefined, chainDirect,
-            );
-            if (!sync.suspended) return complete();
-            pendingSizeMoveSuspension = sync;
-            chainFrameId = sync.frameId || chainFrameId;
-            chainDirect = sync.directThunkReturn;
-            return null;
-        };
-        const sendPendingSizeMove = (): number | null => {
-            const live = windows.get(hWnd);
-            if (live !== window || live.pendingDestroy || !show || !live.sizeMovePending) return resultValue;
-            if (!visibilityChanged && (live.style & (WS_MINIMIZE | WS_MAXIMIZE)) === minMaxBefore) return resultValue;
-            live.sizeMovePending = false;
-            if (positionGeometryChanged) return resultValue;
-            const sizeType = (live.style & WS_MAXIMIZE) !== 0 ? 2 : ((live.style & WS_MINIMIZE) !== 0 ? 1 : 0);
-            const sizeLParam = sizeType === 1 ? 0 : makeGeometryLParam(live.width, live.height);
-            const sendMove = (): number | null => {
-                const move = trySuspendForSyncWindowMessage(
-                    ctx, hWnd, WM_MOVE_GEO, 0, makeGeometryLParam(live.x, live.y),
-                    'ShowWindow', stackCleanup, () => resultValue, chainFrameId || undefined, chainDirect,
-                );
-                return move.suspended ? null : resultValue;
-            };
-            const size = trySuspendForSyncWindowMessage(
-                ctx, hWnd, WM_SIZE_GEO, sizeType, sizeLParam,
-                'ShowWindow', stackCleanup, sendMove, chainFrameId || undefined, chainDirect,
-            );
-            if (!size.suspended) return resultValue;
-            pendingSizeMoveSuspension = size;
-            if (!chainFrameId && !chainDirect) {
-                chainFrameId = size.frameId;
-                chainDirect = size.directThunkReturn;
-            }
-            return null;
-        };
-        const showThenSizeMove = (): number | null => {
-            if (windows.get(hWnd) !== window || window.pendingDestroy) return finishPosition();
-            if (windowPosPtr) {
-                const flags = Mem.readUint32(windowPosPtr + 24) ?? 3;
-                insertAfter = Mem.readUint32(windowPosPtr + 4) ?? 0;
-                skipZOrder = (flags & 0x0004) !== 0 || !isWindowPosZOrderRequestValid(window, insertAfter, flags);
-                const pos = clientRectFromWindowPos(window,
-                    Mem.readInt32(windowPosPtr + 8) ?? window.x,
-                    Mem.readInt32(windowPosPtr + 12) ?? window.y,
-                    Mem.readInt32(windowPosPtr + 16) ?? window.width,
-                    Mem.readInt32(windowPosPtr + 20) ?? window.height);
-                const geometry = applyWindowPosGeometry(hWnd, pos.x, pos.y, pos.width, pos.height, flags);
-                positionGeometryChanged = !!(geometry?.moved || geometry?.resized);
-                const finalFlags = (flags & ~(0x40 | 0x80 | 0x800 | 0x1000))
-                    | (show ? 0x40 : 0x80)
-                    | (geometry?.moved ? 0 : 0x1000) | (geometry?.resized ? 0 : 0x800);
-                Mem.writeUint32(windowPosPtr + 24, finalFlags);
-            }
-            applyShowState();
-            const frame = { id: chainFrameId, direct: chainDirect };
-            const activation = createSyncActivationDelivery(ctx, activationPlan, 'ShowWindow', stackCleanup, frame);
-            const result = activation.run(() => {
-                chainFrameId = frame.id;
-                chainDirect = frame.direct;
-                return windowPosPtr ? sendPositionMessage(0x0047, finishPosition)
-                    : sendPendingSizeMove();
-            });
-            if (activation.suspension?.suspended) pendingSizeMoveSuspension = activation.suspension;
-            return result;
-        };
-        const beginPositionChange = (): number | null => {
-            if (windows.get(hWnd) !== window || window.pendingDestroy) return resultValue;
-            const wndProc = window.wndProc ?? 0;
-            if (visibilityChanged && wndProc && !isSentinelWndProc(wndProc)
-                && (!window.isSystemControl || window.wndProcSubclassed) && process?.memory?.alloc) {
-                windowPosPtr = process.memory.alloc(28, 'HEAP', 'rw');
-                if (windowPosPtr) {
-                    const rect = windowRectFromClientRect(window, window.x, window.y);
-                    const flags = 3 | (show ? 0x40 : 0x80)
-                        | (noActivate ? 0x10 : 0) | (noZOrder ? 4 : 0);
-                    [hWnd, 0, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, flags]
-                        .forEach((value, i) => Mem.writeUint32(windowPosPtr + i * 4, value >>> 0));
-                    return sendPositionMessage(0x0046, showThenSizeMove);
-                }
-            }
-            return showThenSizeMove();
-        };
-
-        // USER sends WM_SHOWWINDOW synchronously before SetWindowPos changes WS_VISIBLE.
-        if (visibilityChanged || nCmdShow === 8 /* SW_SHOWNA */) {
-            const sync = trySuspendForSyncWindowMessage(
-                ctx, hWnd, 0x0018 /* WM_SHOWWINDOW */, show ? 1 : 0, 0,
-                'ShowWindow', stackCleanup, beginPositionChange, existingFrameId || undefined,
-            );
-            if (sync.suspended) {
-                chainFrameId = sync.frameId || existingFrameId;
-                chainDirect = sync.directThunkReturn;
-                return {
-                    value: resultValue,
-                    suspendedForCallback: true,
-                    callbackId: sync.callbackId,
-                    stackCleanup,
-                    skipStackCheck: true,
-                    preserveCallbackReturnAddress: sync.reusedFrame,
-                };
-            }
-        }
-        if (beginPositionChange() === null && pendingSizeMoveSuspension) {
-            const s: { callbackId: number; reusedFrame: boolean } = pendingSizeMoveSuspension;
-            return {
-                value: resultValue,
-                suspendedForCallback: true,
-                callbackId: s.callbackId,
-                stackCleanup,
-                skipStackCheck: true,
-                preserveCallbackReturnAddress: s.reusedFrame,
-            };
-        }
-        return resultValue;
-    };
-
-    exports['ShowWindow'] = (ctx, mem, args) =>
-        showWindowImpl(ctx, args[0] >>> 0, args[1] | 0, 8);
 
     exports['UpdateWindow'] = (ctx, mem, args) => {
         const hWnd = args[0];
@@ -2130,257 +1598,6 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
         }
         System.getInstance().scheduler.wakeMessageWaiters();
         return 1; // TRUE
-    };
-
-    const setWindowPosImpl = (
-        ctx: any,
-        mem: Uint8Array,
-        args: number[],
-        stackCleanup: number,
-        existingFrameId = 0,
-        onComplete?: () => number | null,
-        onFrame?: (frameId: number) => void,
-    ): any => {
-        const hWnd = args[0] >>> 0;
-        const hWndInsertAfter = args[1] >>> 0;
-        const x = Math.max(-32768, Math.min(32767, args[2] | 0));
-        const y = Math.max(-32768, Math.min(32767, args[3] | 0));
-        const cx = Math.max(0, Math.min(32767, args[4] | 0));
-        const cy = Math.max(0, Math.min(32767, args[5] | 0));
-        const uFlags = args[6] >>> 0;
-
-        Logger.verbose(LogCategory.USER32,
-            `SetWindowPos(0x${hWnd.toString(16)}, insertAfter=0x${hWndInsertAfter.toString(16)}, x=${x}, y=${y}, cx=${cx}, cy=${cy}, flags=0x${uFlags.toString(16)})`);
-
-        const window = windows.get(hWnd);
-        if (!window) return 0;
-        // An invalid child Z-order target suppresses only the Z-order portion. USER
-        // still applies move/size/show flags (native launchers commonly pass
-        // HWND_TOPMOST while positioning a child page).
-
-        const SWP_NOSIZE = 0x0001;
-        const SWP_NOMOVE = 0x0002;
-        const SWP_NOZORDER = 0x0004;
-        const SWP_NOREDRAW = 0x0008;
-        const SWP_NOACTIVATE = 0x0010;
-        const SWP_FRAMECHANGED = 0x0020;
-        const SWP_SHOWWINDOW = 0x0040;
-        const SWP_HIDEWINDOW = 0x0080;
-        const SWP_NOSENDCHANGING = 0x0400;
-        const SWP_NOCLIENTSIZE = 0x0800;
-        const SWP_NOCLIENTMOVE = 0x1000;
-        const WS_VISIBLE = 0x10000000;
-        const WS_CHILD = 0x40000000;
-        const process = System.getInstance().process;
-
-        type WindowPosValue = {
-            insertAfter: number; x: number; y: number; cx: number; cy: number; flags: number;
-        };
-
-        const writeWindowPos = (ptr: number, pos: WindowPosValue): void => {
-            Mem.writeUint32(ptr, hWnd);
-            Mem.writeUint32(ptr + 4, pos.insertAfter);
-            Mem.writeUint32(ptr + 8, pos.x >>> 0);
-            Mem.writeUint32(ptr + 12, pos.y >>> 0);
-            Mem.writeUint32(ptr + 16, pos.cx >>> 0);
-            Mem.writeUint32(ptr + 20, pos.cy >>> 0);
-            Mem.writeUint32(ptr + 24, pos.flags >>> 0);
-        };
-        const readWindowPos = (ptr: number): WindowPosValue => ({
-            insertAfter: Mem.readUint32(ptr + 4) ?? hWndInsertAfter,
-            x: Math.max(-32768, Math.min(32767, Mem.readInt32(ptr + 8) ?? x)),
-            y: Math.max(-32768, Math.min(32767, Mem.readInt32(ptr + 12) ?? y)),
-            cx: Math.max(0, Math.min(32767, Mem.readInt32(ptr + 16) ?? cx)),
-            cy: Math.max(0, Math.min(32767, Mem.readInt32(ptr + 20) ?? cy)),
-            flags: Mem.readUint32(ptr + 24) ?? uFlags,
-        });
-
-        let activationPlan: SyncActivationPlan | undefined;
-        const applyWindowPos = (pos: WindowPosValue, ptr: number): boolean => {
-            const live = windows.get(hWnd);
-            if (!live) return false;
-
-            let flags = pos.flags >>> 0;
-            if (!isWindowPosZOrderRequestValid(live, pos.insertAfter, flags)) {
-                // HWND_TOPMOST/NOTOPMOST belong to the desktop Z-order domain. Some
-                // legacy callers nevertheless use that pair for a WS_CHILD page while
-                // supplying desktop coordinates. Downgrade the invalid Z request to
-                // ordinary child Z-order and map the accompanying point into the
-                // parent's client space. This is style/coordinate-domain compatibility,
-                // independent of dialog class, resource ids, or application identity.
-                if ((live.style & WS_CHILD) && !(flags & SWP_NOMOVE)
-                    && (pos.insertAfter === 0xffffffff || pos.insertAfter === 0xfffffffe)
-                    && live.parent) {
-                    const parent = windows.get(live.parent);
-                    if (parent) {
-                        const origin = getAbsoluteWindowPosition(parent);
-                        pos.x -= origin.x;
-                        pos.y -= origin.y;
-                    }
-                }
-                flags |= SWP_NOZORDER;
-            }
-            const wasVisible = (live.style & WS_VISIBLE) !== 0;
-            if (wasVisible) flags &= ~SWP_SHOWWINDOW;
-            else {
-                flags &= ~SWP_HIDEWINDOW;
-                if (!(flags & SWP_SHOWWINDOW)) flags |= SWP_NOREDRAW;
-            }
-            const client = clientRectFromWindowPos(live, pos.x, pos.y, pos.cx, pos.cy);
-            if (!(flags & SWP_NOSIZE) && client.width === live.width && client.height === live.height) flags |= SWP_NOSIZE;
-            if (!(flags & SWP_NOMOVE) && client.x === live.x && client.y === live.y) flags |= SWP_NOMOVE;
-
-            const oldRect = { x: live.x, y: live.y, w: live.width, h: live.height };
-            const showing = (flags & SWP_SHOWWINDOW) !== 0;
-            const hiding = !showing && (flags & SWP_HIDEWINDOW) !== 0;
-
-            if (hiding) eraseHiddenWindowPixels(live);
-
-            if (!(flags & SWP_NOZORDER)) {
-                if (live.style & WS_CHILD) reorderChildInParent(hWnd, pos.insertAfter | 0);
-                else System.getInstance().windowManager.setWindowZOrder(hWnd, pos.insertAfter | 0);
-            }
-
-            const geom = applyWindowPosGeometry(
-                hWnd, client.x, client.y, client.width, client.height, flags,
-                { skipDialogOverlayRepaint: true },
-            );
-            const moved = !!geom?.moved;
-            const resized = !!geom?.resized;
-            if (showing) {
-                live.visible = true;
-                live.style |= WS_VISIBLE;
-                if (!live.parent) System.getInstance().notifyWindowTitle(live.title, 'SetWindowPos', true);
-            } else if (hiding) {
-                live.visible = false;
-                live.style &= ~WS_VISIBLE;
-                if (live.dialogInitInProgress === 'activate') live.dialogInitInProgress = 'modeless';
-            }
-            if (!moved) flags |= SWP_NOCLIENTMOVE;
-            if (!resized) flags |= SWP_NOCLIENTSIZE;
-            pos.flags = flags;
-            if (ptr) writeWindowPos(ptr, pos);
-
-            const wmWin = System.getInstance().windowManager.getWindow(hWnd);
-            if (wmWin) wmWin.visible = live.visible;
-            if (!(live.style & WS_CHILD) && (moved || resized || showing || hiding)) refreshHostView();
-
-            if (!(flags & SWP_NOREDRAW) && live.parent && wasVisible
-                && (hiding || moved || resized || !(flags & SWP_NOZORDER))) {
-                invalidateWindow(live.parent, {
-                    left: oldRect.x,
-                    top: oldRect.y,
-                    right: oldRect.x + oldRect.w,
-                    bottom: oldRect.y + oldRect.h,
-                }, true);
-            }
-            if (!(flags & SWP_NOREDRAW) && live.visible
-                && (showing || moved || resized || (flags & SWP_FRAMECHANGED))) {
-                invalidateWindow(hWnd, null, true);
-                noteDialogOverlayCandidate(live);
-            }
-            if (!(flags & SWP_NOACTIVATE) && !(live.style & WS_CHILD) && !hiding) {
-                activationPlan = planSyncActivation(hWnd);
-            }
-            Logger.verbose(LogCategory.USER32,
-                `SetWindowPos result: win.x=${live.x} win.y=${live.y} win.w=${live.width} win.h=${live.height} flags=0x${flags.toString(16)}`);
-            return moved || resized || showing || hiding || !(flags & SWP_NOZORDER) || !!(flags & SWP_FRAMECHANGED);
-        };
-
-        const wndProc = window.wndProc ?? 0;
-        const hasGuestWndProc = !!wndProc && !isSentinelWndProc(wndProc)
-            && (!window.isSystemControl || !!window.wndProcSubclassed);
-        if (!hasGuestWndProc || !process) {
-            const pos = { insertAfter: hWndInsertAfter, x, y, cx, cy, flags: uFlags };
-            const changed = applyWindowPos(pos, 0);
-            // Built-in/sentinel windows have no guest callback stack to suspend.
-            if (activationPlan) activateTopLevelWindow(activationPlan.target);
-            if (changed) finishWindowPosRepaint(hWnd);
-            return onComplete ? onComplete() : 1;
-        }
-
-        const callbackManager = process.dispatcher?.callbackManager;
-        if (!callbackManager) return 0;
-        const windowPosPtr = process.memory.alloc(28, 'HEAP', 'rw');
-        if (!windowPosPtr) return 0;
-        writeWindowPos(windowPosPtr, { insertAfter: hWndInsertAfter, x, y, cx, cy, flags: uFlags });
-        const frame = { id: existingFrameId, direct: undefined as { returnAddr: number; postEsp: number } | undefined };
-        let suspension: ReturnType<typeof trySuspendForSyncWindowMessage> | undefined;
-        let freed = false;
-        const finish = (): number | null => {
-            if (!freed) { process.memory.free(windowPosPtr); freed = true; }
-            if (windows.get(hWnd) === window) finishWindowPosRepaint(hWnd);
-            return onComplete ? onComplete() : 1;
-        };
-        const send = (message: number, complete: () => number | null): number | null => {
-            if (windows.get(hWnd) !== window || window.pendingDestroy) return finish();
-            const call = trySuspendForSyncWindowMessage(ctx, hWnd, message, 0, windowPosPtr,
-                'SetWindowPos', stackCleanup, complete, frame.id || undefined, frame.direct);
-            if (!call.suspended) return complete();
-            suspension = call;
-            frame.id = call.frameId;
-            frame.direct = call.directThunkReturn;
-            if (frame.id) onFrame?.(frame.id);
-            return null;
-        };
-        const afterChanging = (): number | null => {
-            if (windows.get(hWnd) !== window || window.pendingDestroy) return finish();
-            const changed = applyWindowPos(readWindowPos(windowPosPtr), windowPosPtr);
-            const activation = createSyncActivationDelivery(ctx, activationPlan, 'SetWindowPos', stackCleanup, frame);
-            const result = activation.run(() => changed ? send(0x0047 /* WM_WINDOWPOSCHANGED */, finish) : finish());
-            if (activation.suspension?.suspended) suspension = activation.suspension;
-            return result;
-        };
-        const result = uFlags & SWP_NOSENDCHANGING
-            ? afterChanging() : send(0x0046 /* WM_WINDOWPOSCHANGING */, afterChanging);
-        if (result !== null || !suspension?.suspended) return result ?? finish();
-        return {
-            value: 1,
-            suspendedForCallback: true,
-            callbackId: suspension.callbackId,
-            stackCleanup,
-            skipStackCheck: true,
-            preserveCallbackReturnAddress: suspension.reusedFrame,
-        };
-    };
-
-    exports['SetWindowPos'] = (ctx, mem, args) =>
-        setWindowPosImpl(ctx, mem, args, 7 * 4);
-
-    exports['MoveWindow'] = (ctx, mem, args) => {
-        const hWnd = args[0] >>> 0;
-        const X = args[1] | 0;
-        const Y = args[2] | 0;
-        const nWidth = args[3] | 0;
-        const nHeight = args[4] | 0;
-        const bRepaint = args[5] !== 0;
-
-        Logger.verbose(LogCategory.USER32,
-            `MoveWindow(0x${hWnd.toString(16)}, x=${X}, y=${Y}, w=${nWidth}, h=${nHeight}, repaint=${bRepaint})`);
-
-        const flags = 0x0004 /* SWP_NOZORDER */ | 0x0010 /* SWP_NOACTIVATE */
-            | (bRepaint ? 0 : 0x0008 /* SWP_NOREDRAW */);
-        return setWindowPosImpl(ctx, mem, [
-            hWnd, 0, X, Y, nWidth, nHeight, flags,
-        ], 6 * 4);
-    };
-
-    // BOOL OpenIcon(HWND hWnd) — restores a minimized window
-    // We never minimize, so just return TRUE (success)
-    exports['OpenIcon'] = (ctx, mem, args) => {
-        const hWnd = args[0] >>> 0;
-        Logger.verbose(LogCategory.USER32, `OpenIcon(0x${hWnd.toString(16)})`);
-        if (!windows.has(hWnd)) return 0;
-        return showWindowImpl(ctx, hWnd, 9 /* SW_RESTORE */, 4, 1);
-    };
-
-    // BOOL CloseWindow(HWND hWnd) — minimizes the specified window (does NOT destroy it)
-    // We don't support minimizing in emulator, return TRUE
-    exports['CloseWindow'] = (ctx, mem, args) => {
-        const hWnd = args[0] >>> 0;
-        Logger.verbose(LogCategory.USER32, `CloseWindow(0x${hWnd.toString(16)})`);
-        if (!windows.has(hWnd)) return 0;
-        return showWindowImpl(ctx, hWnd, 6 /* SW_MINIMIZE */, 4, 1);
     };
 
     exports['InvalidateRect'] = (ctx, mem, args) => {
@@ -2710,13 +1927,6 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
         return System.getInstance().windowManager.getActiveHwnd() || DESKTOP_HWND;
     };
 
-    exports['BringWindowToTop'] = (ctx, mem, args) => {
-        const hWnd = args[0];
-        Logger.verbose(LogCategory.USER32, `BringWindowToTop(0x${hWnd.toString(16)})`);
-        System.getInstance().windowManager.bringWindowToTop(hWnd);
-        return 1; // TRUE
-    };
-
     exports['LockWindowUpdate'] = (ctx, mem, args) => {
         const hWnd = args[0] >>> 0;
         Logger.verbose(LogCategory.USER32, `LockWindowUpdate(0x${hWnd.toString(16)})`);
@@ -2776,75 +1986,6 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
             invalidateWindow(hWnd, null, false);
         }
         return prevPos;
-    };
-
-    exports['BeginDeferWindowPos'] = (ctx, mem, args) => {
-        const nNumWindows = args[0];
-        const handle = nextDeferWindowPosHandle++;
-        deferWindowPosBatches.set(handle, []);
-        Logger.verbose(LogCategory.USER32, `BeginDeferWindowPos(${nNumWindows}) -> 0x${handle.toString(16)}`);
-        return handle;
-    };
-
-    exports['DeferWindowPos'] = (ctx, mem, args) => {
-        const hWinPosInfo = args[0];
-        const hWnd = args[1];
-        const hWndInsertAfter = args[2];
-        const x = args[3] | 0;
-        const y = args[4] | 0;
-        const cx = args[5];
-        const cy = args[6];
-        const uFlags = args[7];
-
-        const batch = deferWindowPosBatches.get(hWinPosInfo);
-        if (!batch) {
-            Logger.warn(LogCategory.USER32, `DeferWindowPos: invalid hdwp=0x${hWinPosInfo.toString(16)}`);
-            return 0;
-        }
-        batch.push({ hWnd, hWndInsertAfter, x, y, cx, cy, uFlags });
-
-        Logger.verbose(LogCategory.USER32,
-            `DeferWindowPos(0x${hWinPosInfo.toString(16)}, 0x${hWnd.toString(16)}, ...)`);
-        return hWinPosInfo;
-    };
-
-    exports['EndDeferWindowPos'] = (ctx, mem, args) => {
-        const hWinPosInfo = args[0];
-        const batch = deferWindowPosBatches.get(hWinPosInfo);
-        if (!batch) {
-            Logger.warn(LogCategory.USER32, `EndDeferWindowPos: invalid hdwp=0x${hWinPosInfo.toString(16)}`);
-            return 0;
-        }
-        deferWindowPosBatches.delete(hWinPosInfo);
-
-        // EndDeferWindowPos is one synchronous USER transaction, but every member
-        // still receives the normal mutable WM_WINDOWPOSCHANGING -> apply ->
-        // WM_WINDOWPOSCHANGED protocol. Reuse one suspended frame and append each
-        // callback to it; bypassing this path made deferred layouts observably
-        // different from SetWindowPos.
-        let index = 0;
-        let sharedFrameId = 0;
-        let firstSuspension: any = null;
-        const advance = (): number | null => {
-            while (index < batch.length) {
-                const entry = batch[index++]!;
-                const result = setWindowPosImpl(ctx, mem, [
-                    entry.hWnd, entry.hWndInsertAfter, entry.x, entry.y,
-                    entry.cx, entry.cy, entry.uFlags,
-                ], 4, sharedFrameId, advance, frameId => { sharedFrameId = frameId; });
-                if (result && typeof result === 'object' && result.suspendedForCallback) {
-                    if (!firstSuspension) firstSuspension = result;
-                    return null;
-                }
-                if (result === null) return null;
-            }
-            Logger.verbose(LogCategory.USER32,
-                `EndDeferWindowPos(0x${hWinPosInfo.toString(16)}) -> TRUE`);
-            return 1;
-        };
-
-        const immediate = advance();
-        return firstSuspension ?? immediate ?? 1;
     };
 
     /**
@@ -3144,36 +2285,9 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
     };
 
     registerWindowQueryExports(exports);
-    Object.assign(exports, exports32({ ...WINDOW_EXPORTS, ...CURSOR_EXPORTS }, userGuest32), sendingExports32(ACTIVATION_EXPORTS, userGuest32));
+    Object.assign(exports, exports32({ ...WINDOW_EXPORTS, ...CURSOR_EXPORTS }, userGuest32), sendingExports32(ACTIVATION_EXPORTS, userGuest32),
+        sendingExports32({ ...WINDOW_POS_EXPORTS, ...SHOW_WINDOW_EXPORTS }, windowGuest32));
     registerWindowPropExports(exports);
-    registerWindowGeometryExports(exports, {
-        repaintParentDialogIfSystemControlGeometryChanged,
-        applyWindowPlacement: (ctx, mem, hWnd, showCmd, normalRect) => {
-            let placementFrameId = 0;
-            const showPlacement = (): number | null => {
-                const shown = showWindowImpl(ctx, hWnd, showCmd, 8, 1, placementFrameId);
-                return shown && typeof shown === 'object' && shown.suspendedForCallback
-                    ? null
-                    : 1;
-            };
-            if (!normalRect) return showWindowImpl(ctx, hWnd, showCmd, 8, 1);
-            const win = windows.get(hWnd);
-            if (!win) return 0;
-            const placementParent = win.parent ? windows.get(win.parent) : undefined;
-            const parentOrigin = placementParent
-                ? getAbsoluteWindowPosition(placementParent)
-                : { x: 0, y: 0 };
-            return setWindowPosImpl(ctx, mem, [
-                hWnd,
-                0,
-                normalRect.left - parentOrigin.x,
-                normalRect.top - parentOrigin.y,
-                Math.max(0, normalRect.right - normalRect.left),
-                Math.max(0, normalRect.bottom - normalRect.top),
-                0x0004 /* SWP_NOZORDER */ | 0x0010 /* SWP_NOACTIVATE */,
-            ], 8, 0, showPlacement, frameId => { placementFrameId = frameId; });
-        },
-    });
     registerWindowDrawingExports(exports);
     registerDrawStateExports(exports);
 
@@ -3214,23 +2328,27 @@ export function registerFastPathWindowFunctions(dispatcher: HleDispatcher): void
         return null;
     };
 
+    const isIconic: FastPathImplementation = (esp: number, view: DataView) => {
+        const win = windows.get(view.getUint32(esp + 4, true));
+        return win ? +((win.style & 0x20000000) !== 0) : null;
+    };
+
+    dispatcher.registerFastPath('user32', 'IsIconic', isIconic, { trivial: true });
     dispatcher.registerFastPath('user32', 'GetForegroundWindow', getForeground, { trivial: true });
     dispatcher.registerFastPath('user32', 'ShowCursor', showCursor, { trivial: true });
     dispatcher.registerFastPath('user32', 'ShowWindow', showWindowNoop, { trivial: true });
 }
 
-export interface WindowPosState { deferBatches: Array<[number, DeferredWindowPosEntry[]]>; nextDeferHandle: number }
+export type WindowPosState = ReturnType<typeof captureDeferredPositions>;
 
 export function captureWindowPosState(): WindowPosState {
     if (setCursorForwardInFlight.size > 0) throw new Error('user32: a WM_SETCURSOR forward to a parent window is in flight');
     if (pendingEraseRects.size > 0) throw new Error('user32: a WM_ERASEBKGND is in flight');
-    return { deferBatches: [...deferWindowPosBatches].map(([h, b]) => [h, b.map(e => ({ ...e }))]), nextDeferHandle: nextDeferWindowPosHandle };
+    return captureDeferredPositions();
 }
 
 export function restoreWindowPosState(s: WindowPosState): void {
-    deferWindowPosBatches.clear();
-    for (const [h, b] of s.deferBatches) deferWindowPosBatches.set(h, b.map(e => ({ ...e })));
-    nextDeferWindowPosHandle = s.nextDeferHandle;
+    restoreDeferredPositions(s.deferBatches, s.nextDeferHandle);
     setCursorForwardInFlight.clear();
     pendingEraseRects.clear();
 }

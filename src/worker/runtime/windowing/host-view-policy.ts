@@ -88,7 +88,7 @@ export function selectHostView(out: HostView): void {
     if (!fullClient && x0 <= screen.left && y0 <= screen.top && x1 >= screen.right && y1 >= screen.bottom) return;
 
     for (const win of windows.values()) {
-        if (!win.visible || !isTopLevel(win)) continue;
+        if (!win.visible || !isTopLevel(win) || (win.style & WS_MINIMIZE) !== 0) continue;
         if (win.width <= 0 || win.height <= 0) continue;
         if (win.x >= x0 && win.y >= y0 && win.x + win.width <= x1 && win.y + win.height <= y1) continue;
         if (inOwnerChain(root, win)) continue;

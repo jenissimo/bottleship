@@ -649,20 +649,30 @@ export function isFullyCoveredByGuestChild(hwnd: number): boolean {
     return isCoveredByGuestChild(hwnd, 0);
 }
 
-/**
- * Win32 IsWindowVisible: a window is on screen only if it AND every WS_CHILD ancestor
- * carry WS_VISIBLE. Hiding a parent does NOT clear the children's bit — Windows just
- * stops drawing them — so a painter that consults only `win.visible` happily draws the
- * children of a hidden page. On the flat overlay that resurrects a page that was switched
- * away, which is why erasing a hidden window's pixels was unsafe without this.
- */
-export function isEffectivelyVisible(win: WindowInfo | undefined): boolean {
+/** Whether the window and its WS_CHILD ancestors all are visible, and have none of the styles in `without`. */
+function isVisibleChain(win: WindowInfo | undefined, without: number): boolean {
     for (let depth = 0; win && depth < MAX_PARENTS; ++depth) {
-        if (!win.visible) return false;
+        if (!win.visible || (win.style & without) !== 0) return false;
         if ((win.style & 0x40000000) === 0 || win.parent === undefined) return true;
         win = windows.get(win.parent);
     }
     return true;
+}
+
+/** Win32 IsWindowVisible, which is also true for a minimized window. */
+export function hasVisibleStyle(win: WindowInfo | undefined): boolean {
+    return isVisibleChain(win, 0);
+}
+
+/**
+ * Whether anything of the window can be on the screen. Hiding or minimizing a parent does NOT
+ * clear the children's WS_VISIBLE — Windows just stops drawing them — so a painter that consults
+ * only `win.visible` happily draws the children of a hidden page. On the flat overlay that
+ * resurrects a page that was switched away, which is why erasing a hidden window's pixels was
+ * unsafe without this.
+ */
+export function isEffectivelyVisible(win: WindowInfo | undefined): boolean {
+    return isVisibleChain(win, 0x20000000 /* WS_MINIMIZE */);
 }
 
 // @participant(user32)

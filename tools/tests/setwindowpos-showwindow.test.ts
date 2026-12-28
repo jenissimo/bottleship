@@ -304,7 +304,7 @@ test('redundant ShowWindow leaves allocator untouched',()=>{
     expect(received()).toEqual([]);
 });
 
-test('ShowWindow keeps the Z order when WINDOWPOSCHANGING sets SWP_NOZORDER, with a second window above', () => {
+test('WINDOWPOSCHANGING chooses the Z order of a window that ShowWindow does not activate', () => {
     const OTHER = 0x44450;
     const zOrder: number[][] = [];
     (System.getInstance().windowManager as unknown as Record<string, unknown>).setWindowZOrder =
@@ -318,7 +318,7 @@ test('ShowWindow keeps the Z order when WINDOWPOSCHANGING sets SWP_NOZORDER, wit
         ] as const) {
             invoked = []; posted = []; zOrder.length = 0;
             windows.set(HWND, makeWindow(false));
-            showWindow(SW_SHOW);
+            showWindow(SW_SHOWNA);
             invoked[0].complete?.(0);
             expect(received()).toEqual([WM_SHOWWINDOW, WM_WINDOWPOSCHANGING]);
             expect(Mem.readUint32(SCRATCH + 24)! & SWP_NOZORDER).toBe(0);

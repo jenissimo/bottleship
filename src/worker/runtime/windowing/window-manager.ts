@@ -87,6 +87,7 @@ const WS_BORDER = 0x00800000;
 const WS_CHILD = 0x40000000;
 const WS_THICKFRAME = 0x00040000;
 const WS_DISABLED = 0x08000000;
+const WS_MINIMIZE = 0x20000000;
 const WS_EX_TOPMOST = 0x00000008;
 
 // SetWindowPos / SetWindowZOrder special hWndInsertAfter values
@@ -329,7 +330,7 @@ export class WindowManager {
     windowFromPoint(screenX: number, screenY: number): number {
         for (const hwnd of this.zOrder) {
             const win = this.windows.get(hwnd);
-            if (!win || !this.isHitTestable(win)) continue;
+            if (!win || !this.isHitTestable(win) || (win.style & WS_MINIMIZE) !== 0) continue;
             if (!this.rectContains(win, screenX, screenY)) continue;
             // A disabled top-level still owns the point, but none of its children do.
             if (this.isDisabled(win)) return hwnd;
@@ -751,9 +752,17 @@ export class WindowManager {
     private topVisibleTopLevel(): number {
         for (const hwnd of this.zOrder) {
             const win = this.windows.get(hwnd);
-            if (win && win.visible && (win.style & WS_DISABLED) === 0) return hwnd;
+            if (win && win.visible && (win.style & (WS_DISABLED | WS_MINIMIZE)) === 0) return hwnd;
         }
         return 0;
+    }
+
+    /** The topmost window that the program has minimized, or 0. */
+    topmostMinimized(): number {
+        return this.zOrder.find(hwnd => {
+            const win = this.windows.get(hwnd);
+            return win !== undefined && win.visible && (win.style & (WS_DISABLED | WS_MINIMIZE)) === WS_MINIMIZE;
+        }) ?? 0;
     }
 
     private isTopmost(hwnd: number): boolean {

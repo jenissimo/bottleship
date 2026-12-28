@@ -88,6 +88,8 @@ function create(style: number, parent = 0, exStyle = 0): number {
 function drain(): void {
     for (let i = 0; i < invoked.length && i < 64; i++) {
         const c = invoked[i];
+        // The procedure leaves WM_WINDOWPOSCHANGED to DefWindowProc, which tells the size.
+        if (c.args[1] === 0x47 && c.complete) createWindowExports()['DefWindowProcA']!({ esp: ESP } as never, mem, c.args as never);
         c.complete = c.complete ? (c.complete(0), undefined) : undefined;
     }
 }

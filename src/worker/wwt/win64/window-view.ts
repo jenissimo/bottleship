@@ -1,5 +1,7 @@
-import type { FramedWindow, WindowFrame } from "../../modules/user32/window-geometry";
+import { getWindowFrameMetrics, type FramedWindow, type WindowFrame } from "../../modules/user32/window-geometry";
 import type { WindowObject } from "../../runtime/windowing/window-manager";
+
+const WS_CHILD = 0x40000000;
 
 /**
  * A window of an AMD64 program in the window table of user32. All of it that both have lives in the
@@ -9,12 +11,24 @@ export class WindowView implements FramedWindow {
     readonly children: number[] = [];
     /** Guest procedures are called by their 64-bit address, which only the desktop knows. */
     readonly wndProc = 0;
-    /** The frame of the last layout. Another style changes it only with SWP_FRAMECHANGED. */
-    frame?: WindowFrame;
     lastActivePopupHwnd?: number;
     activationDelivered?: boolean;
+    createInProgress?: boolean;
+    sizeMovePending?: boolean;
+    private layout: WindowFrame;
 
-    constructor(private readonly window: WindowObject, readonly classId: number, readonly hMenu?: number) {}
+    constructor(private readonly window: WindowObject, readonly classId: number, readonly hMenu?: number) {
+        this.layout = this.frame = getWindowFrameMetrics(window.style, window.exStyle, !!hMenu);
+    }
+
+    /** The frame of the last layout. Another style changes it only with SWP_FRAMECHANGED. */
+    get frame() { return this.layout; }
+    set frame(frame) {
+        const child = (this.window.style & WS_CHILD) !== 0;
+        this.layout = frame;
+        this.window.clientOffsetX = child ? 0 : frame.padSide;
+        this.window.clientOffsetY = child ? 0 : frame.padTop;
+    }
 
     get handle() { return this.window.hwnd; }
     get nativeClassName() { return this.window.wndClass.name; }

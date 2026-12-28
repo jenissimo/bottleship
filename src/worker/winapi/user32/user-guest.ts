@@ -1,4 +1,5 @@
 import type { InputManager } from "../../runtime/input/input-manager";
+import type { WindowInfo } from "../../modules/user32/shared-state";
 import type { WindowManager } from "../../runtime/windowing/window-manager";
 import type { Guest } from "../guest";
 
@@ -8,4 +9,28 @@ export interface UserGuest extends Guest {
     readonly input: InputManager;
     /** GlobalFree of the program's own heap. */
     freeGlobal(handle: number): void;
+}
+
+export interface WindowChange { moved: boolean; resized: boolean; shown: boolean; hidden: boolean; redraw: boolean }
+
+/** Who draws the windows of the program. */
+export interface WindowScreen {
+    /** The window is about to give up its pixels. `moves`: to appear in another place. */
+    uncover(window: WindowInfo, moves: boolean): void;
+    /** The window has its new place, and the program does not know yet. */
+    placed(window: WindowInfo, change: WindowChange): void;
+    /** The program has heard of the change. The update region is owed a WM_PAINT. */
+    paint(window: WindowInfo, appears: boolean): void;
+    /** What the host shows of the desktop may have changed. */
+    refresh(): void;
+}
+
+/** For functions that move, show and hide windows. */
+export interface WindowGuest extends UserGuest {
+    readonly screen: WindowScreen;
+    /** Whether a procedure of the program gets the messages of the window. */
+    receives(hwnd: number): boolean;
+    /** Memory that the program can read, or 0. */
+    allocate(size: number): number;
+    release(address: number): void;
 }

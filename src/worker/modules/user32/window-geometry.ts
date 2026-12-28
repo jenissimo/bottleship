@@ -1,45 +1,12 @@
 /**
  * User32 window geometry: frame-metric math, hit testing and the WINDOWPLACEMENT store. The
- * rect and coordinate queries are in winapi/user32/windows.ts.
- * Z-order / focus / capture / SetWindowPos core stays in window.ts.
+ * rect and coordinate queries are in winapi/user32/windows.ts, what changes a window is in
+ * window-pos.ts and show-window.ts next to it.
  */
 import { MENU_BAR_HEIGHT } from './menu';
-import { ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
-import { Logger, LogCategory } from '../../core/logger';
-import { System } from '../../core/system';
-import { Mem } from '../../core/memory/mem-accessor';
-import { WindowInfo, windows, getAbsoluteWindowPosition } from './shared-state';
-import { invalidateWindow } from './paint-region';
-import { syncWindowDCsToGeometry } from './window-dc-geometry';
-import { repaintDialogOverlayIfVisible } from './dialog-paint';
-import { applyComboBoxClosedHeight } from './controls';
+import { WindowInfo, getAbsoluteWindowPosition } from './shared-state';
 import { USER_DEFAULT_SCREEN_DPI } from './monitor';
 import { systemMetricForDpi, SM_CXFRAME_INDEX, SM_CYCAPTION_INDEX, SM_CYMENU_INDEX } from './dpi-metrics';
-
-/** Callbacks back into window.ts (avoids an import cycle). */
-export interface WindowGeometryHost {
-    /** Repaint dialog overlay when a system child (static/logo) moves or resizes. */
-    repaintParentDialogIfSystemControlGeometryChanged(
-        window: WindowInfo,
-        moved: boolean,
-        resized: boolean,
-    ): void;
-    applyWindowPlacement(
-        ctx: any,
-        mem: Uint8Array,
-        hWnd: number,
-        showCmd: number,
-        normalRect: { left: number; top: number; right: number; bottom: number } | null,
-    ): any;
-}
-
-const WM_PAINT = 0x000F;
-
-const SIZEOF_WINDOWPLACEMENT = 44;
-const SW_HIDE = 0;
-const SW_SHOWNORMAL = 1;
-const SW_SHOW = 5;
-const SW_RESTORE = 9;
 
 export interface StoredWindowPlacement {
     flags: number;
@@ -54,24 +21,11 @@ export interface StoredWindowPlacement {
     normalBottom: number;
 }
 // @participant(user32)
-const windowPlacements = new Map<number, StoredWindowPlacement>();
+export const windowPlacements = new Map<number, StoredWindowPlacement>();
 
-/** Drop a window's stored placement (called from window.ts finalizeDestroy). */
+/** For the end of a window. */
 export function removeWindowPlacement(hWnd: number): void {
     windowPlacements.delete(hWnd);
-}
-
-function writeInt32(address: number, value: number): boolean {
-    return Mem.writeUint32(address, value >>> 0);
-}
-
-function writeRect(address: number, left: number, top: number, right: number, bottom: number): boolean {
-    return (
-        writeInt32(address + 0, left) &&
-        writeInt32(address + 4, top) &&
-        writeInt32(address + 8, right) &&
-        writeInt32(address + 12, bottom)
-    );
 }
 
 /** What a window has around its client area. `padSide` is on the left and on the right. */
@@ -286,233 +240,6 @@ export function defWindowProcNcHitTest(win: WindowInfo | undefined, lParam: numb
         return HTCAPTION;
     }
     return HTBORDER;
-}
-
-function windowRectOnScreen(window: WindowInfo): { left: number; top: number; right: number; bottom: number } {
-    const { x, y } = getAbsoluteWindowPosition(window);
-    return windowRectFromClientRect(window, x, y);
-}
-
-function writeWindowPlacement(
-    lpwndpl: number,
-    length: number,
-    flags: number,
-    showCmd: number,
-    ptMinX: number,
-    ptMinY: number,
-    ptMaxX: number,
-    ptMaxY: number,
-    normalLeft: number,
-    normalTop: number,
-    normalRight: number,
-    normalBottom: number,
-): boolean {
-    return (
-        Mem.writeUint32(lpwndpl + 0, length) &&
-        Mem.writeUint32(lpwndpl + 4, flags >>> 0) &&
-        Mem.writeUint32(lpwndpl + 8, showCmd >>> 0) &&
-        Mem.writeUint32(lpwndpl + 12, ptMinX >>> 0) &&
-        Mem.writeUint32(lpwndpl + 16, ptMinY >>> 0) &&
-        Mem.writeUint32(lpwndpl + 20, ptMaxX >>> 0) &&
-        Mem.writeUint32(lpwndpl + 24, ptMaxY >>> 0) &&
-        writeRect(lpwndpl + 28, normalLeft, normalTop, normalRight, normalBottom)
-    );
-}
-
-export function registerWindowGeometryExports(
-    exports: Record<string, ThunkImplementation>,
-    host: WindowGeometryHost,
-): void {
-    const ERROR_INVALID_PARAMETER = 87;
-    const ERROR_INVALID_WINDOW_HANDLE = 1400;
-
-    function applyOuterRectScreenToWindow(
-        hWnd: number,
-        window: WindowInfo,
-        outerLeft: number,
-        outerTop: number,
-        outerRight: number,
-        outerBottom: number,
-        bRepaint: boolean,
-    ): void {
-        const style = window.style >>> 0;
-        const exStyle = (window.exStyle ?? 0) >>> 0;
-        const hasMenu = ((style & 0x40000000) === 0) && !!window.hMenu;
-        const frame = getWindowFrameMetrics(style, exStyle, hasMenu);
-        const clientW = Math.max(1, (outerRight - outerLeft) - frame.padSide * 2);
-        const clientH = Math.max(1, (outerBottom - outerTop) - frame.padTop - frame.padBottom);
-        const clientScreenX = outerLeft + frame.padSide;
-        const clientScreenY = outerTop + frame.padTop;
-
-        const oldOrigin = getAbsoluteWindowPosition(window);
-        const moving = clientScreenX !== oldOrigin.x || clientScreenY !== oldOrigin.y;
-        const resizing = clientW !== window.width || clientH !== window.height;
-
-        const WS_CHILD = 0x40000000;
-        if ((style & WS_CHILD) !== 0 && window.parent) {
-            const parentOrigin = getAbsoluteWindowPosition(windows.get(window.parent)!);
-            window.x = clientScreenX - parentOrigin.x;
-            window.y = clientScreenY - parentOrigin.y;
-        } else {
-            window.x = clientScreenX;
-            window.y = clientScreenY;
-        }
-        window.width = clientW;
-        window.height = clientH;
-        // The combobox class proc answers a size change by shrinking back to its closed
-        // height, so a MoveWindow that budgets room for the dropped list must not leave
-        // a full-height sunken box behind (see applyComboBoxClosedHeight).
-        applyComboBoxClosedHeight(window);
-
-        const wmWin = System.getInstance().windowManager.getWindow(hWnd);
-        if (wmWin) {
-            wmWin.rect.x = window.x;
-            wmWin.rect.y = window.y;
-            wmWin.rect.w = window.width;
-            wmWin.rect.h = window.height;
-        }
-
-        if (moving || resizing) syncWindowDCsToGeometry(hWnd);
-
-        if (bRepaint && window.visible) {
-            invalidateWindow(hWnd, null, true);
-            System.getInstance().windowManager.postMessage(hWnd, WM_PAINT, 0, 0);
-        }
-
-        if (moving || resizing) {
-            host.repaintParentDialogIfSystemControlGeometryChanged(window, moving, resizing);
-            if (window.visible && window.nativeClassName === '#32770') {
-                repaintDialogOverlayIfVisible(hWnd);
-            }
-        }
-    }
-
-    exports['GetWindowPlacement'] = (ctx, mem, args) => {
-        const hWnd = args[0] >>> 0;
-        const lpwndpl = args[1] >>> 0;
-        const system = System.getInstance();
-
-        Logger.verbose(LogCategory.USER32, `GetWindowPlacement(0x${hWnd.toString(16)}, 0x${lpwndpl.toString(16)})`);
-
-        if (!lpwndpl) {
-            system.scheduler.setLastError(ERROR_INVALID_PARAMETER);
-            return 0;
-        }
-
-        const length = Mem.readUint32(lpwndpl);
-        if (length === null || length < SIZEOF_WINDOWPLACEMENT) {
-            system.scheduler.setLastError(ERROR_INVALID_PARAMETER);
-            return 0;
-        }
-
-        const window = windows.get(hWnd);
-        if (!window) {
-            system.scheduler.setLastError(ERROR_INVALID_WINDOW_HANDLE);
-            return 0;
-        }
-
-        const stored = windowPlacements.get(hWnd);
-        const outer = stored
-            ? {
-                left: stored.normalLeft,
-                top: stored.normalTop,
-                right: stored.normalRight,
-                bottom: stored.normalBottom,
-            }
-            : windowRectOnScreen(window);
-
-        const showCmd = stored?.showCmd ?? (window.visible ? SW_SHOWNORMAL : SW_HIDE);
-        const flags = stored?.flags ?? 0;
-        const ptMinX = stored?.ptMinX ?? -1;
-        const ptMinY = stored?.ptMinY ?? -1;
-        const ptMaxX = stored?.ptMaxX ?? -1;
-        const ptMaxY = stored?.ptMaxY ?? -1;
-
-        const ok = writeWindowPlacement(
-            lpwndpl,
-            SIZEOF_WINDOWPLACEMENT,
-            flags,
-            showCmd,
-            ptMinX,
-            ptMinY,
-            ptMaxX,
-            ptMaxY,
-            outer.left,
-            outer.top,
-            outer.right,
-            outer.bottom,
-        );
-        system.scheduler.setLastError(ok ? 0 : ERROR_INVALID_PARAMETER);
-        return ok ? 1 : 0;
-    };
-
-    exports['SetWindowPlacement'] = (ctx, mem, args) => {
-        const hWnd = args[0] >>> 0;
-        const lpwndpl = args[1] >>> 0;
-        const system = System.getInstance();
-
-        Logger.verbose(LogCategory.USER32, `SetWindowPlacement(0x${hWnd.toString(16)}, 0x${lpwndpl.toString(16)})`);
-
-        if (!lpwndpl) {
-            system.scheduler.setLastError(ERROR_INVALID_PARAMETER);
-            return 0;
-        }
-
-        const length = Mem.readUint32(lpwndpl);
-        if (length === null || length < SIZEOF_WINDOWPLACEMENT) {
-            system.scheduler.setLastError(ERROR_INVALID_PARAMETER);
-            return 0;
-        }
-
-        const window = windows.get(hWnd);
-        if (!window) {
-            system.scheduler.setLastError(ERROR_INVALID_WINDOW_HANDLE);
-            return 0;
-        }
-
-        const flags = Mem.readUint32(lpwndpl + 4) ?? 0;
-        const showCmd = Mem.readUint32(lpwndpl + 8) ?? SW_SHOWNORMAL;
-        const ptMinX = Mem.readInt32(lpwndpl + 12) ?? -1;
-        const ptMinY = Mem.readInt32(lpwndpl + 16) ?? -1;
-        const ptMaxX = Mem.readInt32(lpwndpl + 20) ?? -1;
-        const ptMaxY = Mem.readInt32(lpwndpl + 24) ?? -1;
-        const normalLeft = Mem.readInt32(lpwndpl + 28);
-        const normalTop = Mem.readInt32(lpwndpl + 32);
-        const normalRight = Mem.readInt32(lpwndpl + 36);
-        const normalBottom = Mem.readInt32(lpwndpl + 40);
-        if (normalLeft === null || normalTop === null || normalRight === null || normalBottom === null) {
-            system.scheduler.setLastError(ERROR_INVALID_PARAMETER);
-            return 0;
-        }
-
-        windowPlacements.set(hWnd, {
-            flags,
-            showCmd,
-            ptMinX,
-            ptMinY,
-            ptMaxX,
-            ptMaxY,
-            normalLeft,
-            normalTop,
-            normalRight,
-            normalBottom,
-        });
-
-        const applyNormalPosition =
-            showCmd === SW_SHOWNORMAL ||
-            showCmd === SW_RESTORE ||
-            showCmd === SW_SHOW;
-
-        return host.applyWindowPlacement(
-            ctx,
-            mem,
-            hWnd,
-            showCmd,
-            applyNormalPosition
-                ? { left: normalLeft, top: normalTop, right: normalRight, bottom: normalBottom }
-                : null,
-        );
-    };
 }
 
 export type SavedWindowPlacement = [hwnd: number, placement: StoredWindowPlacement];

@@ -8,7 +8,7 @@ const A = 0x74440, B = A + 4, ESP = 0x2000;
 const APP = 0x1c, NC = 0x86, ACT = 6, FOCUS = 7, KILL = 8;
 const activation = [APP, NC, ACT, FOCUS, KILL];
 type Call = { proc: number; args: number[]; complete?: (r: number) => unknown; options?: any };
-let calls: Call[], posts: number[], active: number, mem: Uint8Array, saved: Record<string, unknown>;
+let calls: Call[], posts: number[], active: number, focus: number | undefined, mem: Uint8Array, saved: Record<string, unknown>;
 let savedProcess: unknown, savedMem: unknown;
 function win(h: number, visible = false): WindowInfo {
     return { handle: h, title: 'generic', style: 0x80000000 | (visible ? 0x10000000 : 0),
@@ -18,22 +18,27 @@ function win(h: number, visible = false): WindowInfo {
 function drain() { for (let i = 0; i < calls.length; i++) calls[i]!.complete?.(0); }
 function messages() { return calls.filter(c => activation.includes(c.args[1]!)).map(c => [c.args[0], c.args[1], c.args[2]]); }
 beforeEach(() => {
-    calls = []; posts = []; active = 0; mem = new Uint8Array(0x10000);
+    calls = []; posts = []; active = 0; focus = undefined; mem = new Uint8Array(0x10000);
     new DataView(mem.buffer).setUint32(ESP, 0x402000, true);
     savedMem = (Mem as any).memoryGetter; Mem.bind(() => mem);
     const system = System.getInstance(), wm = system.windowManager as any;
     saved = {};
     for (const key of ['getWindow', 'postMessage', 'removePostedMessages', 'setWindowZOrder', 'getActiveHwnd',
-        'setActiveWindow', 'getZOrder', 'getFocusHwnd', 'clearActiveWindow', 'getWindowOwnerThread', 'forEachTopLevel']) saved[key] = wm[key];
+        'setActiveWindow', 'getZOrder', 'getFocusHwnd', 'focusWindow', 'clearActiveWindow', 'getWindowOwnerThread', 'forEachTopLevel']) saved[key] = wm[key];
     wm.getWindow = (h: number) => { const w = windows.get(h); return w ? { ...w, hwnd: h, rect: {x:0,y:0,w:320,h:200} } : null; };
     wm.postMessage = (_h: number, msg: number) => { posts.push(msg); };
     wm.removePostedMessages = () => {};
     wm.setWindowZOrder = () => {};
     wm.getActiveHwnd = () => active;
-    wm.setActiveWindow = (h: number) => { const prior = active; active = h; return prior; };
+    wm.setActiveWindow = (h: number, moveFocus = true) => { const prior = active; focus = moveFocus ? h : focus ?? active; active = h; return prior; };
+    wm.focusWindow = (h: number) => { focus = h; };
     wm.getZOrder = () => [B, A].filter(h => windows.has(h));
-    wm.getFocusHwnd = () => active;
-    wm.clearActiveWindow = (h: number) => { if (active === h) active = 0; };
+    wm.getFocusHwnd = () => focus ?? active;
+    wm.clearActiveWindow = (h: number, moveFocus = true) => {
+        if (active !== h) return;
+        focus = moveFocus ? 0 : focus ?? active;
+        active = 0;
+    };
     wm.getWindowOwnerThread = () => 1;
     wm.forEachTopLevel = (cb: (w: any) => void) => { for (const h of [A, B]) if (windows.has(h)) cb({ hwnd: h, creatorThreadId: 1 }); };
     savedProcess = system.process;
@@ -125,13 +130,8 @@ test('incoming handler hiding its target cancels remaining stale steps', () => {
     windows.set(A, win(A)); show(); calls[0]!.complete?.(0); calls[1]!.complete?.(0);
     windows.get(A)!.visible = false; calls[2]!.complete?.(0);
     expect(messages().map(x => x[1])).toEqual([APP]);
-    expect(calls.some(c => c.args[1] === 0x47)).toBe(false);
 });
 test('a KILLFOCUS handler moving focus elsewhere is not overwritten by a stale SETFOCUS', () => {
-    const wm = System.getInstance().windowManager as any;
-    let focus = A;
-    wm.getFocusHwnd = () => focus;
-    wm.setActiveWindow = (h: number) => { const old = active; active = h; focus = h; return old; };
     windows.set(A, win(A, true)); active = A; windows.set(B, win(B));
     show(B);
     for (let i = 0; i < calls.length; i++) {
