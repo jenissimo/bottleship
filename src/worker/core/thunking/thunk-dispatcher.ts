@@ -52,7 +52,7 @@ import { cpuViews, cpuViewsForBuffer, readEip, readRetiredInsns, PROXY_BASELINE 
 import { PF_HALT_TARGET, TRAP_MARKER_VECTOR } from '../bootloader';
 import { divideErrorStatus } from '../cpu/divide-error';
 import { apiTranscript, type ApiTranscriptEntry } from './api-transcript';
-import { faultRecorder, cr2RegisterCandidates, isFaultEipConsistent, analyzeIndirectCallFault, classifyWildTransfer } from '../memory/fault-recorder';
+import { faultRecorder, cr2RegisterCandidates, isFaultEipConsistent, analyzeIndirectCallFault, classifyWildTransfer, missingImportReason } from '../memory/fault-recorder';
 import { stubRegistry } from '../diagnostics/stub-registry';
 import { apiCensus, isHresultThunk } from '../diagnostics/api-census';
 import { MEM_THUNK_CODE_BASE, MEM_THUNK_DATA_BASE, MEM_THUNK_DATA_SIZE } from '../cpu/emulator-config';
@@ -7755,6 +7755,13 @@ export class ThunkDispatcher {
 
         const moduleRegistry = System.getInstance().process?.moduleRegistry;
         const mod = moduleRegistry?.getModuleContainingAddress(faultingEip);
+        const missing = vector === 0x06 ? this.thunkGenerator.getUnboundImport(faultingEip) : undefined;
+        const missingImport = missing && `${missing.dllName}:${missing.functionName}`;
+        if (missing) {
+            const caller = esp + 28 <= this.memLength ? view.getUint32(esp + 24, true) >>> 0 : 0;
+            Logger.error(LogCategory.SYSTEM, `UNIMPLEMENTED: ${missingImport} called from 0x${caller.toString(16)}: no handler and no known stack cleanup`);
+            stubRegistry.record(missing.dllName, missing.functionName, 0, caller);
+        }
         Logger.error(LogCategory.SYSTEM,
             `${vecName} at EIP=0x${faultingEip.toString(16)}` +
             `${mod ? ` (${mod.name}+0x${(faultingEip - mod.baseAddress).toString(16)})` : ''} ` +
@@ -7793,6 +7800,7 @@ export class ThunkDispatcher {
             recentCalls: this.winApiRing?.getCrashTraceLines?.(48) ?? [],
             gameEsp,
             stackDump,
+            missingImport,
         });
 
         if (!this._sehFaultDispatchGuard(esp, faultingEip, faultAddr, view)) return;
@@ -7821,7 +7829,7 @@ export class ThunkDispatcher {
             `${vecName}: unhandled on worker T${currentThread.id} — terminating thread ` +
             `with 0x${exceptionCode.toString(16)}, VM continues (fault EIP=0x${faultingEip.toString(16)})`);
         sys.reportGuestThreadFault({
-            reason: `Unhandled ${vecName} (${VECTOR_DESCRIPTION[vector] ?? 'cpu exception'}) on worker thread — thread terminated`,
+            reason: `${missingImport ? missingImportReason(missingImport) : `Unhandled ${vecName} (${VECTOR_DESCRIPTION[vector] ?? 'cpu exception'})`} on worker thread — thread terminated`,
             eip: faultingEip,
             threadId: currentThread.id,
             exceptionCode,

@@ -26,6 +26,8 @@ export interface ThunkStub {
      * on `functionId`, so anything naming the BODY must say so.
      */
     redirectedTo?: number;
+    /** An import nothing answers: the bytes at `address` are UD2 and no function id traps there. */
+    unbound?: boolean;
 }
 
 /** Size of the shared "missing import" trap stub (UD2) – must be 16-byte aligned like other stubs */
@@ -194,6 +196,27 @@ export class ThunkGenerator {
         const addr = this.getTrapStubAddress();
         if (addr <= 0 || addr + TRAP_STUB_SIZE > mem.length) return false;
         return writeGuestCode(mem, this.getTrapStubCode(), addr);
+    }
+
+    /**
+     * A trap of its own for one import nothing answers, so that a call to it can be named.
+     * GetProcAddress keeps answering NULL for it: only the importer's slot holds this address.
+     */
+    bindUnboundImport(mem: Uint8Array, dllName: string, functionName: string): number {
+        const key = buildQualifiedThunkKey(dllName, functionName);
+        for (const stub of this.addressToStub.values()) {
+            if (stub.unbound && buildQualifiedThunkKey(stub.dllName, stub.functionName) === key) return stub.address;
+        }
+        const address = this.bumpCode(TRAP_STUB_SIZE);
+        if (!writeGuestCode(mem, this.getTrapStubCode(), address)) return this.getTrapStubAddress();
+        this.addressToStub.set(address, { address, dllName, functionName, functionId: 0, unbound: true });
+        return address;
+    }
+
+    /** The import whose trap is at `address`. */
+    getUnboundImport(address: number): ThunkStub | undefined {
+        const stub = this.addressToStub.get(address >>> 0);
+        return stub?.unbound ? stub : undefined;
     }
 
     generateStubDll(dllName: string, exports: { name: string, argCount?: number, stackCleanupBytes?: number, callingConvention?: string }[], opts?: { absentDll?: boolean }): {

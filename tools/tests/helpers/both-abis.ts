@@ -12,9 +12,11 @@ import type { ThunkImplementation } from "../../../src/worker/core/thunking/thun
 import { exports as heap32 } from "../../../src/worker/modules/kernel32/memory";
 import { exports as sync } from "../../../src/worker/modules/kernel32/sync";
 import { resetDpiAwareness } from "../../../src/worker/modules/user32/dpi-awareness";
+import { createClassExports } from "../../../src/worker/modules/user32/class";
 import { createMessageExports } from "../../../src/worker/modules/user32/message";
 import { resetUser32SharedState, windows as windowTable } from "../../../src/worker/modules/user32/shared-state";
 import { createWindowExports } from "../../../src/worker/modules/user32/window";
+import { installUser32WindowObservers } from "../../../src/worker/modules/user32/window-observers";
 import { InputManager } from "../../../src/worker/runtime/input/input-manager";
 import { WindowManager } from "../../../src/worker/runtime/windowing/window-manager";
 import type { GuestKernel, GuestMemory } from "../../../src/worker/winapi/guest";
@@ -39,7 +41,13 @@ export interface Peer {
     result(): Promise<number | undefined>;
 }
 
+export interface Heard { readonly hwnd: number; readonly message: number; readonly wParam: number; readonly lParam: number }
+/** A window procedure. Without an answer DefWindowProc gives it. */
+export type Procedure = (heard: Heard) => number | void;
+
 export interface WindowOptions {
+    /** Without one the window is a control of the system. */
+    readonly procedure?: Procedure;
     readonly style?: number; readonly exStyle?: number; readonly parent?: number;
     readonly x?: number; readonly y?: number; readonly width?: number; readonly height?: number;
 }
@@ -54,7 +62,7 @@ export interface GuestRig {
     lastError(): number;
     /** Zeroed memory, or a copy of `bytes`. */
     data(bytes: number | ArrayLike<number>): number;
-    /** A window made by CreateWindowEx: 10 by 10 at the origin without a frame, unless told otherwise. */
+    /** A window made by CreateWindowEx: 10 by 10 at the origin without a frame, unless told otherwise. It must be closed. */
     window(options?: WindowOptions): number;
     closeWindow(hwnd: number): void;
     peer(name: string, ...args: number[]): Promise<Peer>;
@@ -73,16 +81,43 @@ function desktop(threadId: () => number) {
 
 const WS_POPUP = 0x80000000;
 
-/** `Static` needs no procedure and no registration on either ABI. */
-function createWindow(rig: GuestRig, { style = WS_POPUP, exStyle = 0, parent = 0, x = 0, y = 0, width = 10, height = 10 }: WindowOptions = {}): number {
-    const name = rig.data([...new TextEncoder().encode("Static"), 0]);
-    const hwnd = rig.call("CreateWindowExA", exStyle, name, 0, style, x, y, width, height, parent, 0, 0, 0);
-    if (hwnd === 0) throw new Error("CreateWindowEx");
-    return hwnd;
+/** The procedures of the windows of one guest, all behind one guest address. */
+class Procedures {
+    private readonly ofWindow = new Map<number, Procedure>();
+    private creating: Procedure | undefined;
+    private registered = false;
+
+    constructor(private readonly address: number, private readonly pointerSize: 4 | 8) {}
+
+    answer(rig: GuestRig, heard: Heard): number {
+        const answer = (this.ofWindow.get(heard.hwnd) ?? this.creating)?.(heard);
+        return typeof answer === "number" ? answer : rig.call("DefWindowProcA", heard.hwnd, heard.message, heard.wParam, heard.lParam);
+    }
+
+    /** `Static` needs no procedure and no registration on either ABI. */
+    create(rig: GuestRig, { procedure, style = WS_POPUP, exStyle = 0, parent = 0, x = 0, y = 0, width = 10, height = 10 }: WindowOptions = {}): number {
+        const name = rig.data([...new TextEncoder().encode(procedure ? "Listening" : "Static"), 0]);
+        if (procedure && !this.registered) {
+            const { memory } = rig, windowClass = rig.data(72);
+            memory.setPointer(windowClass + this.pointerSize, this.address);
+            memory.setPointer(windowClass + (this.pointerSize === 4 ? 36 : 64), name);
+            rig.call("RegisterClassA", windowClass);
+            this.registered = true;
+        }
+        this.creating = procedure;
+        const hwnd = rig.call("CreateWindowExA", exStyle, name, 0, style, x, y, width, height, parent, 0, 0, 0);
+        this.creating = undefined;
+        if (hwnd === 0) throw new Error("CreateWindowEx");
+        if (procedure) this.ofWindow.set(hwnd, procedure);
+        return hwnd;
+    }
 }
 
+/** Where the i386 stubs are that callbacks return to. */
+const STUBS = 0xf0000000;
+
 function i386(): GuestRig {
-    const mem = new Uint8Array(0x20000), system = System.getInstance() as any;
+    const mem = new Uint8Array(0x30000), system = System.getInstance() as any;
     const view = new DataView(mem.buffer);
     Mem.bind(() => mem);
     const sched = system.scheduler = new Scheduler();
@@ -102,10 +137,26 @@ function i386(): GuestRig {
     const memory = {
         alloc, allocHeapBlock: alloc, getSize: (at: number) => blocks.get(at), free: (at: number) => blocks.delete(at),
     };
-    system.process = { getCurrentMemory: () => mem, memory, v86: { cpu } };
+    // The procedures that run inside the current call, the innermost one last.
+    const sent: { heard: Heard; complete(answer: number): number | null }[] = [];
+    let depth = 0;
+    const callbackManager = {
+        getStubPoolRange: () => ({ base: STUBS, end: STUBS + 0x1000 }),
+        saveSuspendedThunkContext: () => 1,
+        invokeCallback(
+            _procedure: number, [hwnd, message, wParam, lParam]: number[], _bytes: number, complete: typeof sent[number]["complete"],
+            _async?: boolean, _label?: string, _frame?: number, options?: { directThunkReturn?: { complete: typeof complete } },
+        ) {
+            sent.push({ heard: { hwnd: hwnd!, message: message!, wParam: wParam!, lParam: lParam! }, complete: options?.directThunkReturn?.complete ?? complete });
+            return { callbackId: 1 };
+        },
+    };
+    system.process = { getCurrentMemory: () => mem, memory, v86: { cpu, mem8: mem }, dispatcher: { callbackManager }, getModule: () => undefined };
     const { windowManager: windows } = Object.assign(system, desktop(() => (sched as any).currentThreadId));
-    const handlers = { ...HANDLERS32, ...createMessageExports(), ...createWindowExports() };
-    const espOf = (id: number) => 0x1000 + id * 0x100;
+    installUser32WindowObservers(windows);
+    const handlers = { ...HANDLERS32, ...createMessageExports(), ...createClassExports(), ...createWindowExports() };
+    const procedures = new Procedures(0x00405000, 4);
+    const espOf = (id: number) => 0x1000 + id * 0x100 - depth * 0x10;
     const add = (id: number, state: ThreadState) => {
         threads.set(id, {
             id, handle: SystemResourceProvider.getInstance().registerKernelObject({ kind: "thread", threadId: id }), state, context: null,
@@ -117,21 +168,32 @@ function i386(): GuestRig {
         } satisfies Partial<Thread> as Thread);
         view.setUint32(espOf(id), 0x00401000, true);
     };
-    const as = (id: number, name: string, args: number[]): number | undefined => {
+    const as = (rig: GuestRig, id: number, name: string, args: number[]): number | undefined => {
         (sched as any).currentThreadId = id;
+        if (depth > 0) view.setUint32(espOf(id), STUBS + 0x10, true);
         const context = { eax: 0, ecx: 0, edx: 0, ebx: 0, esp: espOf(id), ebp: 0, esi: 0, edi: 0, eip: 0, eflags: 0x202 };
         const result = handlers[name]!(context, mem, args.map(arg => arg >>> 0));
         if (typeof result === "number") return result >>> 0;
-        const thunk = result as { blockedNoSwitch?: boolean; value: number };
-        return thunk.blockedNoSwitch ? undefined : thunk.value >>> 0;
+        const thunk = result as { blockedNoSwitch?: boolean; suspendedForCallback?: boolean; value: number };
+        if (!thunk.suspendedForCallback) return thunk.blockedNoSwitch ? undefined : thunk.value >>> 0;
+        let value: number | null = null;
+        while (value === null) {
+            const { heard, complete } = sent.pop()!;
+            ++depth;
+            const answer = procedures.answer(rig, heard);
+            --depth;
+            value = complete(answer);
+        }
+        return value >>> 0;
     };
-    let next = 0x8000, peers = 1;
+    // Above 64 KiB, because a lower address in place of a name is an atom.
+    let next = 0x20000, peers = 1;
     add(1, ThreadState.RUNNING);
     (sched as any).currentThreadId = 1;
     return {
         memory: memory32, kernel: sched, me: 1, windows,
         call(name, ...args) {
-            const result = as(1, name, args);
+            const result = as(this, 1, name, args);
             if (result === undefined) throw new Error(`${name} parked the first thread`);
             return result;
         },
@@ -146,13 +208,13 @@ function i386(): GuestRig {
             const id = ++peers;
             add(id, ThreadState.RUNNING);
             threads.get(1)!.state = ThreadState.READY;
-            const value = as(id, name, args), thread = threads.get(id)!;
+            const value = as(this, id, name, args), thread = threads.get(id)!;
             if (value !== undefined) thread.state = ThreadState.READY;
             threads.get(1)!.state = ThreadState.RUNNING;
             (sched as any).currentThreadId = 1;
             return { id, result: async () => value ?? (thread.state === ThreadState.READY ? thread.context!.eax >>> 0 : undefined) };
         },
-        window(options) { return createWindow(this, options); },
+        window(options) { return procedures.create(this, options); },
         closeWindow(hwnd) {
             windowTable.delete(hwnd);
             windows.destroyWindow(hwnd);
@@ -162,7 +224,7 @@ function i386(): GuestRig {
 }
 
 const compiler = await WwtCompiler.fromBytes(await Bun.file("public/wwt-provider/wwt_abi11.wasm").arrayBuffer(), "fast");
-const BASE = 0x400000n, PEER = 0x40, JUMP = 0x50;
+const BASE = 0x400000n, PEER = 0x40, JUMP = 0x50, PROCEDURE = BASE + 0x1060n;
 
 function amd64(): GuestRig {
     const machine = new Win64Machine(compiler, { memory64: false, guestMiB: 16, nativeMiB: 8 });
@@ -209,11 +271,19 @@ function amd64(): GuestRig {
             await Promise.resolve();
         }
     };
-    const invoke = (name: string, args: bigint[]) => {
+    const procedures = new Procedures(Number(PROCEDURE), 8);
+    const invoke = (rig: GuestRig, name: string, args: bigint[]) => {
         const saved = Array.from({ length: 16 }, (_, i) => call.reg(i));
         call.enter(BASE + 0x1010n, call.rsp - 0x400n, args);
         try {
-            imports.dispatch(call, find(name));
+            let next = imports.dispatch(call, find(name));
+            while (next === PROCEDURE) {
+                const back = memory.u64(call.rsp);
+                const answer = procedures.answer(rig, { hwnd: call.u32(0), message: call.u32(1), wParam: call.ptr(2), lParam: call.ptr(3) });
+                call.setReg(0, word(answer));
+                call.setReg(4, call.rsp + 8n);
+                next = imports.dispatch(call, back);
+            }
             return call.reg(0);
         } finally {
             saved.forEach((value, i) => call.setReg(i, value));
@@ -222,7 +292,7 @@ function amd64(): GuestRig {
     threads.run();
     return {
         memory, kernel: threads, me: main.tid, windows,
-        call: (name, ...args) => Number(BigInt.asUintN(32, invoke(name, args.map(word)))),
+        call(name, ...args) { return Number(BigInt.asUintN(32, invoke(this, name, args.map(word)))); },
         lastError: () => memory.u32(call.teb + 0x68n),
         data(bytes) {
             const at = memory.allocate(typeof bytes === "number" ? bytes : bytes.length);
@@ -232,11 +302,11 @@ function amd64(): GuestRig {
         async peer(name, ...args) {
             const id = this.data(4), job: typeof jobs[number] = { name, args };
             jobs.push(job);
-            if (!invoke("CreateThread", [0n, 0n, BASE + 0x1000n + BigInt(PEER), BigInt(jobs.length - 1), 0n, BigInt(id)])) throw new Error("CreateThread");
+            if (!invoke(this, "CreateThread", [0n, 0n, BASE + 0x1000n + BigInt(PEER), BigInt(jobs.length - 1), 0n, BigInt(id)])) throw new Error("CreateThread");
             await settle();
             return { id: memory.u32(id), result: async () => { await settle(); return job.result; } };
         },
-        window(options) { return createWindow(this, options); },
+        window(options) { return procedures.create(this, options); },
         closeWindow(hwnd) { this.call("DestroyWindow", hwnd); },
         dispose() {
             user.dispose();

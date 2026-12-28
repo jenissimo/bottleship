@@ -1,15 +1,18 @@
 import type { System } from "../../core/system";
 import { CONTROL_NONE, controlChar, keyDownChar, vkToChar } from "../../modules/user32/translate-message";
+import { recordLastActive } from "../../modules/user32/activation-messages";
 import { defWindowProcSetCursor, type WindowCursorSource } from "../../modules/user32/window";
 import { clientSizeFromWindowSize } from "../../modules/user32/window-geometry";
 import { resetDpiAwareness } from "../../modules/user32/dpi-awareness";
 import type { QuitSource } from "../../runtime/windowing/message-queue";
 import type { WindowObject } from "../../runtime/windowing/window-manager";
 import type { Guest } from "../../winapi/guest";
+import { ACTIVATION_EXPORTS } from "../../winapi/user32/activation";
 import { CLIPBOARD_EXPORTS, resetClipboard } from "../../winapi/user32/clipboard";
 import { CURSOR_EXPORTS } from "../../winapi/user32/cursor";
 import { MSG, POST_EXPORTS, writeMessage } from "../../winapi/user32/messages";
 import { DPI_AWARENESS_EXPORTS, METRIC_EXPORTS } from "../../winapi/user32/metrics";
+import type { Sending } from "../../winapi/user32/sending";
 import { USER_ATOM_EXPORTS, resetUserAtoms } from "../../winapi/user32/user-atoms";
 import type { UserGuest } from "../../winapi/user32/user-guest";
 import { WINDOW_EXPORTS } from "../../winapi/user32/windows";
@@ -22,7 +25,7 @@ import { installWindowGdi } from "./gdi";
 import { installWindowDialogs } from "./dialogs";
 import { installWindowResources } from "./window-resources";
 import { readString } from "./modules";
-import { defineShared } from "./shared";
+import { defineSending, defineShared } from "./shared";
 
 const WM_CREATE = 1, WM_DESTROY = 2, WM_PAINT = 15, WM_CLOSE = 16;
 const WM_SETCURSOR = 0x20;
@@ -90,6 +93,23 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, pro
         ++stats.callbacks;
         return { address, args: [BigInt(hwnd), BigInt(message), wp, lp], complete };
     }
+    function converse<Result>(conversation: Sending<Result>, finish: (result: Result) => Win64Result): Win64Result {
+        const advance = (answer: bigint): Win64Result => {
+            let step = conversation.next(Number(BigInt.asUintN(32, answer)));
+            while (!step.done) {
+                const { hwnd, message, wParam, lParam, notify } = step.value;
+                if (procedures.has(hwnd)) {
+                    if (!notify || windows.getWindowOwnerThread(hwnd) === machine.activeContext.tid) {
+                        return send(hwnd, message, BigInt(wParam), BigInt(lParam), advance);
+                    }
+                    windows.postMessage(hwnd, message, wParam, lParam);
+                }
+                step = conversation.next(0);
+            }
+            return finish(step.value);
+        };
+        return advance(0n);
+    }
     function destroy(hwnd: number, closing = false): Win64Result {
         return send(hwnd, WM_DESTROY, 0n, 0n, () => send(hwnd, WM_NCDESTROY, 0n, 0n, () => {
             const destroyed = drop(hwnd);
@@ -133,6 +153,8 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, pro
         ...CLIPBOARD_EXPORTS, ...METRIC_EXPORTS, ...DPI_AWARENESS_EXPORTS, ...USER_ATOM_EXPORTS, ...POST_EXPORTS,
         ...WINDOW_EXPORTS, ...CURSOR_EXPORTS,
     });
+    defineSending(imports, "user32.dll", guest, ACTIVATION_EXPORTS, converse);
+    windows.registerActivationObserver(recordLastActive);
     user("GetKeyState", c => input.getKeyState(c.u32(0)));
     user("TranslateMessage", c => {
         const m = memory.view(c.arg(0), MSG[8].size);

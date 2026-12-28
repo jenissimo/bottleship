@@ -243,6 +243,8 @@ export interface HarnessReport {
         transfer?: unknown;
         previousEip?: string; previousEipSym?: string | null;
         badCall?: { callSite: number; slotAddr: number; slotValue: number; operand: string };
+        /** A call to an import nothing answers: "dll:name". */
+        missingImport?: string;
         lastThunk: string; threadId: number | null; outcome?: string;
         /** Registers AT THE FAULT. The post-mortem dump in a crash report is taken at
          *  ExitProcess — frames later — so reading a register value from there and calling
@@ -454,6 +456,7 @@ export function buildHarnessReport(esp?: number): HarnessReport {
             faultAddr: hx(f.faultAddr),
             cr2Candidates: f.cr2Candidates,
             badCall: f.badCall,
+            missingImport: f.missingImport,
             lastThunk: f.lastThunk,
             threadId: f.threadId,
             outcome: f.outcome,

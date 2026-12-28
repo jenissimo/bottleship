@@ -1,8 +1,11 @@
 import { invokeShared, PARKED, parametersOf, type Guest, type SharedExport, type SharedExports } from "../../winapi/guest";
-import type { Win64Call, Win64Handler, Win64Imports } from "./abi";
+import type { Sending, SendingExports } from "../../winapi/user32/sending";
+import type { UserGuest } from "../../winapi/user32/user-guest";
+import type { Win64Call, Win64Handler, Win64Imports, Win64Result } from "./abi";
 
-function bind<G extends Guest>([signature, run]: SharedExport<G>, guest: G): Win64Handler {
-    const { letters, places, result } = parametersOf(signature), count = letters.length;
+/** How the parameters of a shared function are read from registers and stack, and how it returns its result. */
+function conventionOf(signature: string) {
+    const { letters, places, result } = parametersOf(signature);
     const at = (call: Win64Call, i: number) => {
         const place = places[i]!;
         switch (letters[i]) {
@@ -13,14 +16,33 @@ function bind<G extends Guest>([signature, run]: SharedExport<G>, guest: G): Win
             default: return call.u32(place);
         }
     };
+    const answer = (value: number) => result === "h" ? BigInt(value | 0) : result === "p" ? BigInt(value) : value;
+    return { count: letters.length, at, answer };
+}
+
+function bind<G extends Guest>([signature, run]: SharedExport<G>, guest: G): Win64Handler {
+    const { count, at, answer } = conventionOf(signature);
     return call => {
         const value = invokeShared(run, guest, count, at, call);
-        if (value === PARKED) return;
-        return result === "h" ? BigInt(value | 0) : result === "p" ? BigInt(value) : value;
+        return value === PARKED ? undefined : answer(value);
     };
 }
 
 /** Exports shared functions to an AMD64 program. */
 export function defineShared<G extends Guest>(imports: Win64Imports, dll: string, guest: G, table: SharedExports<G>): void {
     for (const [name, shared] of Object.entries(table)) imports.define(dll, name, bind(shared, guest));
+}
+
+/** Lets the window procedures answer what `conversation` sends, and returns what `finish` makes of its result. */
+export type Converse = <Result>(conversation: Sending<Result>, finish: (result: Result) => Win64Result) => Win64Result;
+
+/** Exports shared functions that send messages to an AMD64 program. */
+export function defineSending<G extends UserGuest>(imports: Win64Imports, dll: string, guest: G, table: SendingExports<G>, converse: Converse): void {
+    for (const [name, [signature, run]] of Object.entries(table)) {
+        const { count, at, answer } = conventionOf(signature);
+        imports.define(dll, name, call => {
+            const value = invokeShared(run, guest, count, at, call);
+            return typeof value === "number" ? answer(value) : converse(value, answer);
+        });
+    }
 }

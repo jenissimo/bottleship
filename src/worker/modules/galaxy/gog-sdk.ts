@@ -44,6 +44,24 @@
  *     In..." (0x442a2b), slot 10 then IListenerRegistrar slot 1 with two (twelve sites,
  *     0x443da6..0x444e5d), slot 12 with none in the per-frame pump (0x441e90).
  *
+ * THE FACTORY GENERATION CHANGES TOO. The layouts above are those of a DLL of the first
+ * releases; 1.100.2 (DOOM 3 BFG Edition, image base 0x10000000) is measured apart:
+ *   - `GalaxyTranslator` vftable 0x103608bc has 19 slots. `Init(const InitOptions&)` is new at
+ *     slot 1, so the overload with four arguments moved from slot 2 to 3, and slot 2 takes three:
+ *     a stub that pops four there leaves the caller's stack one word off.
+ *   - Init (0x10043280) stores the interfaces to the fields that slots 5..14 read: User +0x30,
+ *     Friends, Matchmaking, Networking twice, Stats, Utils, Apps, Storage, CustomNetworking
+ *     +0x54. Slot 15 logs "GetListenerRegistrar"; 16 is the registrar of the game server.
+ *   - Without the Galaxy client Init takes the DLL's own offline classes (`DummyUser`,
+ *     `DummyFriends`, … built at 0x1004398a..0x10043c11). Their tables have the arities of the
+ *     online ones, and their bodies are what our slots answer: 0, -1, "", 0.0 or a zeroed struct.
+ *   - `DummyUser` slots 3..8 are the sign-in requests: each posts a call of IAuthListener slot 2
+ *     (0x10004bfb) with 6, GALAXY_NOT_INITIALIZED, for the listeners of type 7.
+ *   - Cross-checked against the caller (GalaxyWrp.dll, base 0x10000000): IGalaxy slot 2 with
+ *     three pushed args (0x1000eb6b), IUser slot 6 with one (0x1000eb97), IMatchmaking slot 6
+ *     with two (0x1000dde7), INetworking slot 2 with five (0x1000df39, 0x1000e107), IStats slot
+ *     25 with four (0x1000db78), IListenerRegistrar slots 1 and 2 with two (0x10009dbf, 0x1000b0a1).
+ *
  * TWO SDK GENERATIONS, TWO SETS OF LAYOUTS. A later SDK drops `GalaxyFactory` for
  * namespace-level free functions (`galaxy::api::Init/User/Apps/Stats/Utils/…`). Its
  * interfaces are NOT the factory generation's with methods appended — `IUser` agrees for
@@ -110,7 +128,10 @@
  * KNOWN GAP: the other requests (stats, leaderboards, friends, tickets) get no answer. The
  * measured titles do not send them once signing in has failed.
  *
- * KNOWN GAP: the factory generation's sub-interfaces above carry arity only. The same
+ * KNOWN GAP: `Init` reports success and the slots clear the error. The offline classes of
+ * 1.100.2 leave an error behind every call, and their storage keeps files on the disk.
+ *
+ * KNOWN GAP: the sub-interfaces of the first factory releases carry arity only. The same
  * "0 is not a pointer" hazard applies to them, and it is unmeasured here because the
  * binary that defines them is a different build (Worms World Party's), not the one in
  * this bundle. Measure it against that DLL before trusting those slots' returns.
@@ -126,6 +147,8 @@ import { ThunkImplementation, ThunkResult } from '../../core/thunking/thunk-disp
 import { createVTablesFromDescriptor, VTableInfo } from '../../api/adapters/module-adapter';
 import { InterfaceDescriptor, ModuleDescriptor } from '../../api/types';
 import { createComObject } from '../d3d9/shared-state';
+import { fpuPush } from '../../core/fpu-helper';
+import { returnInt64 } from '../crt-int64';
 
 /**
  * `galaxy::api::InitOptions` — the by-reference argument of `Init`. Not a layout we
@@ -173,13 +196,18 @@ function iface(name: string, argCounts: readonly number[]): InterfaceDescriptor 
  */
 type SlotReturn =
     | { readonly kind: 'str'; readonly text: string }
-    | { readonly kind: 'sret'; readonly bytes: number };
+    | { readonly kind: 'sret'; readonly bytes: number }
+    | { readonly kind: 'value'; readonly value: number }
+    /** A 64-bit zero in EDX:EAX. */
+    | { readonly kind: 'int64' }
+    /** 0.0 in ST0, which the caller pops. */
+    | { readonly kind: 'float' };
 
 const str = (text: string): SlotReturn => ({ kind: 'str', text });
 const sret = (bytes: number): SlotReturn => ({ kind: 'sret', bytes });
 
 /** args, the name the shipped facade logs for itself, and the return kind when 0 is wrong. */
-type SlotSpec = readonly [args: number, name: string, returns?: SlotReturn];
+type SlotSpec = readonly [args: number, name: string, returns?: SlotReturn | undefined];
 
 /** `${interface}_${method}` -> the value the slot must answer. */
 const slotReturns = new Map<string, SlotReturn>();
@@ -281,6 +309,66 @@ const IGalaxy: InterfaceDescriptor = {
         method('GetError', 0),
     ],
 };
+
+/** An interface of 1.100.2: the arities of its vftable and the answers of the DLL's offline class. */
+function offlineIface(name: string, args: readonly number[], returns: Readonly<Record<number, SlotReturn>> = {},
+    names: Readonly<Record<number, string>> = {}): InterfaceDescriptor {
+    return facadeIface(name, args.map((n, i) => [n, i === 0 ? 'Destructor' : names[i] ?? `Slot${i}`, returns[i]] as const));
+}
+
+const GALAXY_ID = sret(8), EMPTY = str(''), INT64: SlotReturn = { kind: 'int64' };
+
+/** DummyUser vftable 0x1035e5ec. */
+const IUser1100 = offlineIface('IUser1100', [1, 0, 1, 1, 1, 4, 1, 3, 2, 2, 3, 5, 2, 2, 7, 1, 0, 2, 3, 0, 0, 2, 1],
+    { 2: GALAXY_ID, 10: EMPTY, 19: INT64, 20: EMPTY },
+    { 3: 'SignIn3', 4: 'SignIn4', 5: 'SignIn5', 6: 'SignIn6', 7: 'SignIn7', 8: 'SignIn8' });
+/** DummyFriends vftable 0x1035dd54. */
+const IFriends1100 = offlineIface('IFriends1100', [
+    1, 3, 0, 2, 0, 2, 4, 2, 3, 5, 3, 5, 3, 0, 2, 0, 2, 2, 1, 0, 2, 3, 5, 2, 7, 1, 3,
+], { 2: EMPTY, 5: EMPTY, 8: EMPTY, 16: GALAXY_ID, 21: EMPTY });
+/** DummyMatchmaking vftable 0x1035de9c. */
+const IMatchmaking1100 = offlineIface('IMatchmaking1100', [
+    1, 4, 1, 3, 3, 2, 2, 2, 2, 3, 2, 2, 4, 3, 2, 3, 2, 2, 3, 5, 4, 2, 7, 3, 5, 7, 4, 4, 9, 3, 3, 4, 6,
+], { 6: GALAXY_ID, 12: GALAXY_ID, 18: EMPTY, 24: EMPTY, 30: GALAXY_ID });
+/** DummyNetworking vftable 0x1035df80. */
+const INetworking1100 = offlineIface('INetworking1100', [1, 6, 5, 2, 5, 1, 2], { 6: { kind: 'value', value: -1 } });
+/** DummyStats vftable 0x1035e084. */
+const IStats1100 = offlineIface('IStats1100', [
+    1, 2, 3, 3, 2, 2, 4, 5, 1, 1, 0, 0, 1, 3, 1, 3, 1, 0, 1, 3, 1, 1, 3, 5, 3, 4, 7, 3, 5, 1, 1, 4, 2, 2,
+], { 3: { kind: 'float' }, 12: EMPTY, 14: EMPTY, 18: EMPTY });
+/** DummyUtils vftable 0x1035e900. */
+const IUtils1100 = offlineIface('IUtils1100', [1, 3, 3, 1, 6, 1]);
+/** DummyStorage vftable 0x1035e1ac. Slot 8 hands out a file name. */
+const IStorage1100 = offlineIface('IStorage1100', [1, 3, 3, 1, 1, 1, 1, 0, 1, 3, 1, 2, 2, 4, 2, 3, 5, 2, 0, 1, 1],
+    { 8: EMPTY, 12: EMPTY, 15: GALAXY_ID, 19: INT64 });
+/** DummyCustomNetworking vftable 0x1035dc64. */
+const ICustomNetworking1100 = offlineIface('ICustomNetworking1100', [1, 1, 2, 4, 2, 4, 4, 3]);
+/** The game server's FacadeListenerRegistrar. Nothing here answers a game server. */
+const IServerListenerRegistrar = facadeIface('IServerListenerRegistrar', [[1, 'Destructor'], [2, 'Register'], [2, 'Unregister']]);
+
+/** galaxy::api::IGalaxy of 1.100.2 — GalaxyTranslator vftable 0x103608bc, 19 slots. */
+const IGalaxy1100 = facadeIface('IGalaxy1100', [
+    [1, 'Destructor'], [1, 'Init'], [3, 'InitOverload3'], [4, 'InitOverload4'], [0, 'Shutdown'],
+    [0, 'GetUser'], [0, 'GetFriends'], [0, 'GetMatchmaking'], [0, 'GetNetworking'], [0, 'GetServerNetworking'],
+    [0, 'GetStats'], [0, 'GetUtils'], [0, 'GetApps'], [0, 'GetStorage'], [0, 'GetCustomNetworking'],
+    [0, 'GetListenerRegistrar'], [0, 'GetServerListenerRegistrar'], [0, 'ProcessData'], [0, 'GetError'],
+]);
+
+const IGALAXY_1100_GETTERS: ReadonlyArray<readonly [string, string]> = [
+    ['GetUser', 'IUser1100'],
+    ['GetFriends', 'IFriends1100'],
+    ['GetMatchmaking', 'IMatchmaking1100'],
+    ['GetNetworking', 'INetworking1100'],
+    ['GetServerNetworking', 'INetworking1100'],
+    ['GetStats', 'IStats1100'],
+    ['GetUtils', 'IUtils1100'],
+    // AppsFacade vftable 0x1035e94c has the arities and the answers of 1.139.
+    ['GetApps', 'IAppsFacade139'],
+    ['GetStorage', 'IStorage1100'],
+    ['GetCustomNetworking', 'ICustomNetworking1100'],
+    ['GetListenerRegistrar', 'IListenerRegistrar'],
+    ['GetServerListenerRegistrar', 'IServerListenerRegistrar'],
+];
 
 /** IGalaxy slot name -> the interface whose object that getter must hand back. */
 const IGALAXY_GETTERS: ReadonlyArray<readonly [string, string]> = [
@@ -529,19 +617,38 @@ const NEWEST_RELEASE = GOG_GALAXY_RELEASES[GOG_GALAXY_RELEASES.length - 1]!;
  * The measured release for a shipped Galaxy.dll: its own, else the newest one before it —
  * slots move only when a release changes the interface — else the oldest we have.
  */
-export function gogGalaxyReleaseFor(version: PeFileVersion | null): GogGalaxyRelease {
-    if (!version) return NEWEST_RELEASE;
+function newestUpTo<T extends { readonly major: number; readonly minor: number }>(releases: readonly T[], version: PeFileVersion): T {
     const rank = (v: { major: number; minor: number }) => v.major * 0x10000 + v.minor;
-    let found = GOG_GALAXY_RELEASES[0]!;
-    for (const release of GOG_GALAXY_RELEASES) if (rank(release) <= rank(version)) found = release;
+    let found = releases[0]!;
+    for (const release of releases) if (rank(release) <= rank(version)) found = release;
     return found;
 }
+
+export function gogGalaxyReleaseFor(version: PeFileVersion | null): GogGalaxyRelease {
+    return version ? newestUpTo(GOG_GALAXY_RELEASES, version) : NEWEST_RELEASE;
+}
+
+/** The factory generation's IGalaxy, oldest release first. The first DLL we measured has no number here. */
+const FACTORY_RELEASES: readonly { major: number; minor: number; galaxy: string }[] = [
+    { major: 0, minor: 0, galaxy: 'IGalaxy' },
+    { major: 1, minor: 100, galaxy: 'IGalaxy1100' },
+];
+
+/** The IGalaxy layout that GalaxyFactory hands out for a shipped Galaxy.dll. */
+export function gogGalaxyFactoryFor(version: PeFileVersion | null): string {
+    return (version ? newestUpTo(FACTORY_RELEASES, version) : FACTORY_RELEASES[0]!).galaxy;
+}
+
+/** Which interface every getter hands out, in either generation. */
+const layoutsFor = (version: PeFileVersion | null) => ({ ...gogGalaxyReleaseFor(version), galaxy: gogGalaxyFactoryFor(version) });
 
 const INTERFACES: readonly InterfaceDescriptor[] = [
     IGalaxy, IErrorManager, IError,
     IUser, IFriends, IMatchmaking, INetworking, IStats, IListenerRegistrar, IGalaxyUnknown,
     IUserFacade, IStatsFacade, IUtilsFacade, IAppsFacade, IFriendsFacade,
     IUserFacade139, IAppsFacade139, IFriendsFacade139,
+    IGalaxy1100, IUser1100, IFriends1100, IMatchmaking1100, INetworking1100, IStats1100, IUtils1100, IStorage1100,
+    ICustomNetworking1100, IServerListenerRegistrar,
 ];
 
 const gogGalaxyDescriptor: ModuleDescriptor = {
@@ -581,7 +688,7 @@ let lastCallFailed = false;
 /** The free-function generation's "the singletons exist" state — set by Init, cleared by Shutdown. */
 let apiInitialized = false;
 /** The facade layouts of the Galaxy.dll this bundle ships. */
-let release = NEWEST_RELEASE;
+let release = layoutsFor(null);
 /** IListenerRegistrar's table: listener type -> guest IGalaxyListener objects. */
 const listeners = new Map<number, Set<number>>();
 /** Answers the next ProcessData delivers, oldest first. */
@@ -593,6 +700,7 @@ const ZERO_SRET = new Uint8Array(16);
 const LISTENER_TYPE_AUTH = 7;
 const AUTH_LISTENER_ON_FAILURE = 2;
 const AUTH_FAILURE_GALAXY_SERVICE_NOT_AVAILABLE = 1;
+const AUTH_FAILURE_GALAXY_NOT_INITIALIZED = 6;
 
 /** One virtual call on every listener of a type, and on the one its request named. */
 interface ListenerCall {
@@ -625,7 +733,7 @@ export function resetGogGalaxyState(): void {
     singletons.clear();
     lastCallFailed = false;
     apiInitialized = false;
-    release = NEWEST_RELEASE;
+    release = layoutsFor(null);
     listeners.clear();
     pendingAnswers.length = 0;
     stringPool.clear();
@@ -633,10 +741,10 @@ export function resetGogGalaxyState(): void {
 
 /** Settle the facade layouts for a bundle; `version` is the shipped Galaxy.dll's, if it has one. */
 export function selectGogGalaxyRelease(version: PeFileVersion | null, path: string): void {
-    release = gogGalaxyReleaseFor(version);
+    release = layoutsFor(version);
     const shipped = version ? `${version.major}.${version.minor}.${version.build}` : 'no version';
-    const measured = `${release.major}.${release.minor}`;
-    if (version && version.major === release.major && version.minor === release.minor) {
+    const measured = `${release.major}.${release.minor} (free functions) and ${release.galaxy} (GalaxyFactory)`;
+    if (version && [...GOG_GALAXY_RELEASES, ...FACTORY_RELEASES].some((r) => r.major === version.major && r.minor === version.minor)) {
         Logger.log(LogCategory.SYSTEM, `[Galaxy] ${path}: GOG SDK ${shipped}`);
     } else {
         Logger.warn(LogCategory.SYSTEM,
@@ -644,6 +752,9 @@ export function selectGogGalaxyRelease(version: PeFileVersion | null, path: stri
             `A slot that moved in between pops the wrong number of arguments.`);
     }
 }
+
+/** The layouts in force. */
+export const selectedGogGalaxyLayouts = (): Readonly<ReturnType<typeof layoutsFor>> => release;
 
 /** Run the listeners' methods as guest code, one after another, inside the suspended ProcessData. */
 function deliverAnswers(process: Process, ctx: unknown, answers: readonly ListenerCall[]): ThunkResult | number {
@@ -696,7 +807,7 @@ export function createGogGalaxyExports(process: Process): Record<string, ThunkIm
     };
 
     exports[GOG_GALAXY_EXPORTS.createInstance] = () =>
-        (galaxyInstance = objectFor('IGalaxy'));
+        (galaxyInstance = objectFor(release.galaxy));
     // GetInstance is a plain read of the SDK's static (Galaxy.dll 0x1002bd10: `mov eax,
     // [globals]; ret`), so it answers NULL before CreateInstance and after ResetInstance —
     // which is what the one call site that checks (`if (GetInstance()) ProcessData()`) is
@@ -728,6 +839,9 @@ export function createGogGalaxyExports(process: Process): Record<string, ThunkIm
     for (const [slot, target] of IGALAXY_GETTERS) {
         exports[`IGalaxy_${slot}`] = () => { lastCallFailed = false; return objectFor(target); };
     }
+    for (const [slot, target] of IGALAXY_1100_GETTERS) {
+        exports[`IGalaxy1100_${slot}`] = () => { lastCallFailed = false; return objectFor(target); };
+    }
 
     // Init SUCCEEDS. The SDK initialises locally — the Galaxy client is needed for the
     // online features, not to construct the interfaces — so reporting a failure here sends
@@ -745,6 +859,7 @@ export function createGogGalaxyExports(process: Process): Record<string, ThunkIm
     const getError = () => (lastCallFailed ? objectFor('IError') : 0);
     exports['IErrorManager_GetError'] = getError;
     exports['IGalaxy_GetError'] = getError;
+    exports['IGalaxy1100_GetError'] = getError;
     exports['IError_GetType'] = () => GALAXY_ERROR_TYPE;
 
     // ── The free-function facade ────────────────────────────────────────────────────
@@ -790,15 +905,22 @@ export function createGogGalaxyExports(process: Process): Record<string, ThunkIm
         lastCallFailed = false;
         return 0;
     };
+    const authFailure = (requestListener: number, reason: number): ListenerCall =>
+        ({ type: LISTENER_TYPE_AUTH, requestListener, slot: AUTH_LISTENER_ON_FAILURE, args: [reason] });
+    for (const m of IUser1100.methods) {
+        if (!m.name.startsWith('SignIn')) continue;
+        exports[`IUser1100_${m.name}`] = () => {
+            pendingAnswers.push(authFailure(0, AUTH_FAILURE_GALAXY_NOT_INITIALIZED));
+            lastCallFailed = false;
+            return 0;
+        };
+    }
     for (const { user } of GOG_GALAXY_RELEASES) {
         for (const m of GOG_GALAXY_INTERFACES.find((d) => d.name === user)!.methods) {
             if (!m.name.startsWith('SignIn')) continue;
             const last = m.params.length - 1;
             exports[`${user}_${m.name}`] = (_ctx, _mem, args) => {
-                pendingAnswers.push({
-                    type: LISTENER_TYPE_AUTH, requestListener: last < 0 ? 0 : args[last] >>> 0,
-                    slot: AUTH_LISTENER_ON_FAILURE, args: [AUTH_FAILURE_GALAXY_SERVICE_NOT_AVAILABLE],
-                });
+                pendingAnswers.push(authFailure(last < 0 ? 0 : args[last] >>> 0, AUTH_FAILURE_GALAXY_SERVICE_NOT_AVAILABLE));
                 lastCallFailed = false;
                 return 0;
             };
@@ -809,6 +931,8 @@ export function createGogGalaxyExports(process: Process): Record<string, ThunkIm
     // subsystem per frame.
     exports[GOG_GALAXY_API_EXPORTS.processData] = (ctx) =>
         (pendingAnswers.length === 0 ? 0 : deliverAnswers(process, ctx, pendingAnswers.splice(0)));
+    exports['IGalaxy1100_ProcessData'] = exports[GOG_GALAXY_API_EXPORTS.processData]!;
+    exports['IGalaxy1100_Shutdown'] = () => { pendingAnswers.length = 0; lastCallFailed = false; return 0; };
 
     // The getters are a read of the singleton with a NULL check, not a throwing accessor:
     // `mov eax,[g]; test eax,eax; je -> xor eax,eax`. So NULL before Init and after
@@ -833,6 +957,12 @@ export function createGogGalaxyExports(process: Process): Record<string, ThunkIm
     for (const [key, ret] of slotReturns) {
         if (ret.kind === 'str') {
             exports[key] = () => { lastCallFailed = false; return guestString(process, ret.text); };
+        } else if (ret.kind === 'value') {
+            exports[key] = () => { lastCallFailed = false; return ret.value >>> 0; };
+        } else if (ret.kind === 'int64') {
+            exports[key] = () => { lastCallFailed = false; return returnInt64(process.v86, 0); };
+        } else if (ret.kind === 'float') {
+            exports[key] = () => { lastCallFailed = false; fpuPush(process.v86, 0); return 0; };
         } else {
             exports[key] = (_ctx, mem, args) => {
                 const out = args[0] >>> 0;

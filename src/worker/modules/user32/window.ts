@@ -34,6 +34,7 @@ import { registerDrawStateExports } from './draw-state';
 import { registerWindowGeometryExports, removeWindowPlacement, clientSizeFromWindowSize, clientRectFromWindowPos, windowRectFromClientRect, defWindowProcNcHitTest } from './window-geometry';
 import { registerWindowQueryExports } from './window-query';
 import { exports32 } from '../../winapi/guest32';
+import { ACTIVATION_EXPORTS } from '../../winapi/user32/activation';
 import { CURSOR_EXPORTS } from '../../winapi/user32/cursor';
 import { userGuest32 } from '../../winapi/user32/user-guest32';
 import { WINDOW_EXPORTS } from '../../winapi/user32/windows';
@@ -59,6 +60,7 @@ import {
     setScrollPos as setScrollBarPos,
 } from './scroll-state';
 import { isSentinelWndProc } from './dialog';
+import { sendingExports32, trySuspendForSyncWindowMessage } from './window-guest';
 import { applyDefaultSetText, handleSystemControlMessage, isContentChangingMessage } from './dialog-control-messages';
 import { encodeAnsi, readAnsiOrWideFromGuest } from '../codepage-utils';
 
@@ -90,8 +92,6 @@ import { refreshHostView } from "../../runtime/windowing/host-view-policy";
 import {
     postInitialActivationMessages,
     activateTopLevelWindow,
-    setForegroundWithFocus,
-    resolveForegroundTargets,
     reactivateOwnerIfNeeded,
     deactivateWithoutSuccessor,
     buildPendingActivationSteps,
@@ -180,14 +180,6 @@ let nextDeferWindowPosHandle = 1;
 interface ApplyWindowPosOptions {
     /** Batch EndDeferWindowPos repaints once after all entries apply. */
     skipDialogOverlayRepaint?: boolean;
-}
-
-function resolveGuestWndProc(win: WindowInfo): number {
-    // The dialog/window procedure lives in win.wndProc. extraBytes is the guest-owned
-    // Win32 DWL/DWLP area (DWLP_MSGRESULT=0, DWLP_DLGPROC=4, DWLP_USER=8) addressed by
-    // SetWindowLong/GetWindowLong (idx>>2); it must NOT be aliased to the proc, or a
-    // guest SetWindowLong(hDlg, DWLP_MSGRESULT, ...) would clobber it.
-    return win.wndProc ?? 0;
 }
 
 const WM_PAINT_GEO = 0x000F;
@@ -286,104 +278,6 @@ function createSyncActivationDelivery(
         return complete();
     };
     return { run, get suspension() { return suspension; } };
-}
-
-function trySuspendForSyncWindowMessage(
-    ctx: any,
-    hWnd: number,
-    msg: number,
-    wParam: number,
-    lParam: number,
-    label: string,
-    stackCleanup: number,
-    /** Receives the target WndProc's LRESULT; returns this thunk's value (null = chained). */
-    onComplete: (wndProcResult: number) => number | null,
-    existingFrameId?: number,
-    existingDirectReturn?: { returnAddr: number; postEsp: number },
-): {
-    suspended: true;
-    callbackId: number;
-    frameId: number;
-    reusedFrame: boolean;
-    directThunkReturn?: { returnAddr: number; postEsp: number };
-} | { suspended: false } {
-    const win = windows.get(hWnd);
-    // A subclassed system control's wndproc IS the guest's — sync messages must reach it.
-    if (!win || (win.isSystemControl && !win.wndProcSubclassed)) return { suspended: false };
-
-    // Win32 does not re-enter WM_PAINT while WM_CREATE / WM_INITDIALOG is running.
-    if (msg === WM_PAINT_GEO && isWindowInitInProgress(hWnd)) {
-        return { suspended: false };
-    }
-
-    const wndProc = resolveGuestWndProc(win);
-    if (!wndProc || isSentinelWndProc(wndProc)) return { suspended: false };
-
-    const system = System.getInstance();
-    const callbackManager = system.process?.dispatcher?.callbackManager;
-    const mem = system.process?.v86?.mem8 ?? system.process?.v86?.v86?.cpu?.mem8;
-    if (!callbackManager || !mem) return { suspended: false };
-
-    let frameId = existingFrameId ?? 0;
-    let reusedFrame = !!existingFrameId;
-    if (!frameId) {
-        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        const thunkReturnAddr = existingDirectReturn?.returnAddr
-            ?? (view.getUint32(ctx.esp, true) >>> 0);
-        const stubRange = callbackManager.getStubPoolRange();
-        if (existingDirectReturn
-            || (thunkReturnAddr >= stubRange.base && thunkReturnAddr < stubRange.end)) {
-            // This API thunk itself was called from a guest callback. Complete only
-            // this nested thunk and return to its callback stub; consuming the outer
-            // suspended frame would abandon the rest of the current WndProc.
-            const directThunkReturn = existingDirectReturn ?? {
-                returnAddr: thunkReturnAddr,
-                postEsp: (ctx.esp + 4 + stackCleanup) >>> 0,
-            };
-            const nested = callbackManager.invokeCallback(
-                wndProc,
-                [hWnd, msg, wParam, lParam],
-                0,
-                undefined,
-                false,
-                `${label}:sync0x${msg.toString(16)}`,
-                undefined,
-                {
-                    directThunkReturn: {
-                        ...directThunkReturn,
-                        complete: onComplete,
-                    },
-                },
-            );
-            if (!nested.callbackId) return { suspended: false };
-            return {
-                suspended: true,
-                callbackId: nested.callbackId,
-                frameId: 0,
-                reusedFrame: true,
-                directThunkReturn,
-            };
-        } else {
-            frameId = callbackManager.saveSuspendedThunkContext(
-                { ...ctx, returnAddr: thunkReturnAddr },
-                stackCleanup,
-                label,
-            );
-        }
-        if (!frameId) return { suspended: false };
-    }
-
-    const first = callbackManager.invokeCallback(
-        wndProc,
-        [hWnd, msg, wParam, lParam],
-        0,
-        onComplete,
-        false,
-        `${label}:sync0x${msg.toString(16)}`,
-        frameId,
-    );
-    if (first.callbackId === 0) return { suspended: false };
-    return { suspended: true, callbackId: first.callbackId, frameId, reusedFrame };
 }
 
 /** Shared SetWindowPos / DeferWindowPos geometry apply; the rectangle is the CLIENT one. */
@@ -681,7 +575,7 @@ function eraseWindowBackground(hWnd: number, hdc: number): number {
  */
 function beginWindowErase(hWnd: number, window: WindowInfo, hdc: number, bounds: ClientRect | null): boolean {
     pendingEraseRects.set(hWnd, bounds ?? windowClientRect(window));
-    if (resolveGuestWndProc(window)) return true;
+    if (window.wndProc ?? 0) return true;
     eraseWindowBackground(hWnd, hdc);
     pendingEraseRects.delete(hWnd);
     return false;
@@ -2161,7 +2055,7 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
         };
         const beginPositionChange = (): number | null => {
             if (windows.get(hWnd) !== window || window.pendingDestroy) return resultValue;
-            const wndProc = resolveGuestWndProc(window);
+            const wndProc = window.wndProc ?? 0;
             if (visibilityChanged && wndProc && !isSentinelWndProc(wndProc)
                 && (!window.isSystemControl || window.wndProcSubclassed) && process?.memory?.alloc) {
                 windowPosPtr = process.memory.alloc(28, 'HEAP', 'rw');
@@ -2393,7 +2287,7 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
             return moved || resized || showing || hiding || !(flags & SWP_NOZORDER) || !!(flags & SWP_FRAMECHANGED);
         };
 
-        const wndProc = resolveGuestWndProc(window);
+        const wndProc = window.wndProc ?? 0;
         const hasGuestWndProc = !!wndProc && !isSentinelWndProc(wndProc)
             && (!window.isSystemControl || !!window.wndProcSubclassed);
         if (!hasGuestWndProc || !process) {
@@ -2809,61 +2703,11 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
 
     // Focus / Active window management
 
-    exports['SetActiveWindow'] = (ctx, mem, args) => {
-        const hWnd = args[0];
-        Logger.log(LogCategory.USER32, `SetActiveWindow(0x${hWnd.toString(16)})`);
-        return activateTopLevelWindow(hWnd);
-    };
-
-    exports['SetForegroundWindow'] = (ctx, mem, args) => {
-        const hWnd = args[0];
-        Logger.log(LogCategory.USER32, `SetForegroundWindow(0x${hWnd.toString(16)})`);
-        const { topLevel, focusHwnd } = resolveForegroundTargets(hWnd);
-        const wm = System.getInstance().windowManager;
-        if (topLevel && wm.getActiveHwnd() === topLevel && needsActivationDelivery(focusHwnd)) {
-            markPendingActivation(focusHwnd);
-        }
-        setForegroundWithFocus(topLevel, focusHwnd);
-        return 1; // TRUE
-    };
-
     // GetDesktopWindow: UT99 WinDrv uses this; returning 0x1 pseudo-handle may confuse
     // games that pass the result to other APIs expecting a real window handle.
     // Revert to returning the active window (fallback to 0x10000 shell desktop).
     exports['GetDesktopWindow'] = () => {
         return System.getInstance().windowManager.getActiveHwnd() || DESKTOP_HWND;
-    };
-
-    exports['SetFocus'] = (ctx, mem, args) => {
-        const hWnd = args[0];
-        Logger.log(LogCategory.USER32, `SetFocus(0x${hWnd.toString(16)})`);
-        // Faithful Win32: SetFocus sets the focus window (a CHILD is allowed) and sends
-        // WM_KILLFOCUS/WM_SETFOCUS. It does not choose a different top-level window —
-        // but it DOES activate the one it focuses into when that is not already the
-        // active window (Wine input.c:2189, "activate hwndTop if needed"), which is how
-        // a game that only ever calls SetFocus on its main window is told it is active.
-        const wm = System.getInstance().windowManager;
-        if (hWnd) {
-            const { topLevel } = resolveForegroundTargets(hWnd);
-            if (topLevel && topLevel !== wm.getActiveHwnd()) activateTopLevelWindow(topLevel);
-        }
-        return wm.setFocus(hWnd);
-    };
-
-    // GetLastActivePopup — returns the most recently active owned popup of hWnd,
-    // or hWnd itself if no owned popup was ever activated.
-    exports['GetLastActivePopup'] = (ctx, mem, args) => {
-        const hWnd = args[0];
-        const wnd = windows.get(hWnd);
-        if (!wnd) {
-            Logger.warn(LogCategory.USER32, `GetLastActivePopup(0x${hWnd.toString(16)}): unknown hwnd`);
-            return hWnd;
-        }
-        // If a tracked popup is still alive, return it; otherwise fall back to hWnd.
-        const popup = wnd.lastActivePopupHwnd;
-        const result = (popup && windows.has(popup)) ? popup : hWnd;
-        Logger.verbose(LogCategory.USER32, `GetLastActivePopup(0x${hWnd.toString(16)}) -> 0x${result.toString(16)}`);
-        return result;
     };
 
     exports['BringWindowToTop'] = (ctx, mem, args) => {
@@ -3300,7 +3144,7 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
     };
 
     registerWindowQueryExports(exports);
-    Object.assign(exports, exports32({ ...WINDOW_EXPORTS, ...CURSOR_EXPORTS }, userGuest32));
+    Object.assign(exports, exports32({ ...WINDOW_EXPORTS, ...CURSOR_EXPORTS }, userGuest32), sendingExports32(ACTIVATION_EXPORTS, userGuest32));
     registerWindowPropExports(exports);
     registerWindowGeometryExports(exports, {
         repaintParentDialogIfSystemControlGeometryChanged,

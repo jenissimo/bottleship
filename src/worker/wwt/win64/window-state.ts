@@ -107,7 +107,7 @@ export function installWindowState(machine: Win64Machine, desktop: Desktop, send
         writeBox(ptr + 28n, normal.get(win.hwnd) ?? outer(win));
         return 1;
     });
-    for (const name of ["SetForegroundWindow", "BringWindowToTop"]) user(name, c => {
+    user("BringWindowToTop", c => {
         const win = windows.getWindow(c.u32(0));
         if (!win) return fail(c);
         const events: Event[] = [];

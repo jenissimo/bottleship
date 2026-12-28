@@ -15,6 +15,7 @@ import { expect, test, beforeAll } from "bun:test";
 
 let harness: any;
 let lastRpc: { cmd: string; args: unknown[] } | null = null;
+let fromWorker: (message: unknown) => void;
 
 beforeAll(async () => {
     const store = new Map<string, string>();
@@ -30,6 +31,7 @@ beforeAll(async () => {
 
     // A worker that answers every harness_rpc with a minimal report.
     const listeners: Array<(e: any) => void> = [];
+    fromWorker = (message) => { for (const fn of [...listeners]) fn({ data: message }); };
     const worker = {
         addEventListener: (_t: string, fn: (e: any) => void) => { listeners.push(fn); },
         removeEventListener: () => { },
@@ -98,6 +100,21 @@ test("openWgb REFUSES behind a host modal instead of stalling on it", async () =
         // It must fail BEFORE attempting the load, not after a 120s stall.
         expect((e as Error & { code?: string }).code).toBe("UNSUPPORTED");
     } finally { harness.setHostModal("wgbWizard", null); }
+});
+
+const crash = { reason: "PE load failed: MSVCP140.dll has the variable x, which BottleShip does not provide" };
+test.each([
+    { type: "harness_event", event: "fault", data: { ...crash, fatal: true } },
+    { type: "process_exit", crashed: true, fault: crash },
+])("openWgb fails at once with the reason of a crash ($type)", async (message) => {
+    const g = globalThis as any, saved = g.window.loadApp;
+    g.window.loadApp = async () => {
+        fromWorker({ type: "harness_event", event: "fault", data: { reason: "a thread ended, the program goes on" } });
+        fromWorker(message);
+    };
+    try {
+        await expect(harness.openWgb("demo")).rejects.toMatchObject({ code: "CRASHED", message: expect.stringContaining(crash.reason) });
+    } finally { g.window.loadApp = saved; }
 });
 
 test("report forwards its own args to the worker untouched", async () => {

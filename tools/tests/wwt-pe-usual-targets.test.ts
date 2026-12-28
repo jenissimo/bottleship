@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { hostLearnsCalls, PeCallRecorder, peUsualTargets } from "../../src/worker/wwt/pe-call-targets";
+import { PeCallRecorder, peUsualTargets } from "../../src/worker/wwt/pe-call-targets";
 import { openPeProfiles, peInlineProfile } from "../../src/worker/wwt/pe-profile";
 import { joinUsualTargets, outgrewUsualTargets, peAotCacheKey, readPeAot, writePeAot, type PeAotCacheEntry } from "../../src/worker/wwt/pe-aot-cache";
 import type { PeAotCompileMessage, PeAotWorkerRequest } from "../../src/worker/wwt/pe-aot-compiler";
@@ -14,6 +14,7 @@ import { minimalPe } from "./fixtures/minimal-pe";
 
 type Bytes = Uint8Array<ArrayBuffer>;
 const BASE = 0x80000000;
+const IMAGE = 0xa0000, IMAGE_END = IMAGE + 0x3000;
 const executable = (pc: number) => pc >= BASE + 0x1000 && pc < BASE + 0x3000;
 const encode = (pairs: unknown) => peUsualTargets("image", BASE, 0x4000, executable, { images: { image: pairs } });
 const words = (bytes: Bytes | undefined) => bytes && [...new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.length / 4)];
@@ -181,7 +182,6 @@ test("known and learned pairs join, and for the same call the learned one counts
 });
 
 test("a host with few processors uses known pairs without learning others, unless a flag says so", async () => {
-    expect([{}, ...[2, 3, 4, 16].map(hardwareConcurrency => ({ hardwareConcurrency }))].map(host => hostLearnsCalls(host))).toEqual([false, false, false, true, true]);
     const previous = Object.getOwnPropertyDescriptor(globalThis, "navigator");
     const options = globalThis as { __wwtRecordCalls?: boolean };
     try {
@@ -206,7 +206,7 @@ test("a host with few processors uses known pairs without learning others, unles
             return seen;
         };
         const known = [base + 0x1020, base + 0x2030];
-        expect(await register(2)).toEqual([false, known]);
+        expect(await register(3)).toEqual([false, known]);
         expect(await register(4)).toEqual([true, known]);
         expect(await register(2, true)).toEqual([true, known]);
         expect(await register(16, false)).toEqual([false, undefined]);
@@ -217,7 +217,10 @@ test("a host with few processors uses known pairs without learning others, unles
     }
 });
 
-test("translations with and without recording stand for each other, in the cache and in a bundle", async () => {
+type Start = (recordCalls: boolean, profile: number[], pairs?: number[], bundle?: BundlePeAot) => Promise<{ source?: string; translated: unknown[]; lacks: number[] }>;
+
+/** Starts of a program with code at `entries`, each with a new machine and what the hosts keep between them. */
+async function withStarts(entries: readonly number[], run: (start: Start) => Promise<void>): Promise<void> {
     const previous = Object.getOwnPropertyDescriptor(globalThis, "navigator"), originalWorker = globalThis.Worker;
     const artifact = await Bun.file(process.env.BS_WWT_TEST_COMPILER ?? new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url)).arrayBuffer();
     const translator = await WwtCompiler.fromBytes(artifact, "fast");
@@ -231,9 +234,7 @@ test("translations with and without recording stand for each other, in the cache
         }
         terminate(): void {}
     }
-    const base = 0xa0000, entry = base + 0x1000, other = entry + 0x100, end = base + 0x3000;
-    /** Starts the program and tells what it had translated. */
-    const start = async (recordCalls: boolean, profile: number[], pairs: number[] = [], bundle?: BundlePeAot) => {
+    const start: Start = async (recordCalls, profile, pairs = [], bundle) => {
         const compiler = Object.assign(await WwtCompiler.fromBytes(artifact, "fast"), { recordCalls });
         Object.defineProperty(compiler, "supportsUsualTargets", { value: true });
         const machine = new BottleShipMachine(compiler, 4 << 20, 0x40000, 0);
@@ -241,39 +242,75 @@ test("translations with and without recording stand for each other, in the cache
         try {
             machine.canWriteCode = () => false;
             const memory = new Uint8Array(machine.memory.buffer);
-            memory.set([0xb8, 42, 0, 0, 0, 0xc3], entry);
-            memory[other] = 0xc3;
-            const packed = packMappedPe(memory.subarray(base, end), minimalPe(0x1000), base);
-            await machine.loadPeAot(packed, "image.dll", pc => pc >= entry && pc < end, () => true, profile,
-                { base, end, executableRanges: [{ start: entry, end }] }, undefined, bundle, true, undefined, undefined, new Uint8Array(Uint32Array.from(pairs).buffer));
+            for (const entry of entries) memory.set([0xb8, 42, 0, 0, 0, 0xc3], entry);
+            const packed = packMappedPe(memory.subarray(IMAGE, IMAGE_END), minimalPe(0x1000), IMAGE);
+            let source: string | undefined;
+            await machine.loadPeAot(packed, "image.dll", pc => pc >= IMAGE + 0x1000 && pc < IMAGE_END, () => true, profile,
+                { base: IMAGE, end: IMAGE_END, executableRanges: [{ start: IMAGE + 0x1000, end: IMAGE_END }] }, status => { if (status.phase === "ready") source = status.source; },
+                bundle, true, undefined, undefined, new Uint8Array(Uint32Array.from(pairs).buffer));
             await machine.settlePeAotWrites();
-            expect(machine.lookup(entry)).toBeGreaterThan(0);
-            return requests.splice(0).map(request => [request.recordCalls, words(request.usualTargets)]);
+            const translated = requests.splice(0).map(request => [request.recordCalls, words(request.usualTargets), request.profile]);
+            return { source, translated, lacks: entries.filter(entry => !machine.lookup(entry)) };
         } finally { machine.dispose(); }
     };
     globalThis.Worker = TranslateHere as unknown as typeof Worker;
     try {
         installFakeOpfs();
-        const first = [entry + 0x20, other], second = [entry + 0x40, other], made: string[] = [];
-        const layer = new Map<string, PeAotCacheEntry>();
-        const bundle: BundlePeAot = { hasLayer: true, has: key => layer.has(key), read: async key => layer.get(key), record: async key => { made.push(key); } };
-        expect(await start(true, [entry], first, bundle)).toEqual([[true, first]]);
-        expect(await start(false, [entry])).toEqual([]);
-
-        // Another host, which has only the bundle.
-        layer.set(made[0]!, (await readPeAot(made[0]!))!);
-        installFakeOpfs();
-        expect(await start(false, [entry], [], bundle)).toEqual([]);
-        expect(await start(false, [entry], second, bundle)).toEqual([]);
-        // What the bundle knows goes on into the translation that new entries need.
-        expect(await start(false, [entry, other], [], bundle)).toEqual([[false, first]]);
-
-        expect(await start(true, [entry, other], first)).toEqual([]);
-        expect(await start(true, [entry, other], second)).toEqual([[true, [...first, ...second]]]);
-        expect(await start(true, [entry, other], second)).toEqual([]);
+        await run(start);
     } finally {
         globalThis.Worker = originalWorker;
         if (previous) Object.defineProperty(globalThis, "navigator", previous);
         else Reflect.deleteProperty(globalThis, "navigator");
     }
+}
+
+/** What a host has translated, put into a bundle for others. */
+function layerOf() {
+    const layer = new Map<string, PeAotCacheEntry>(), made = new Set<string>();
+    const bundle: BundlePeAot = { hasLayer: true, has: key => layer.has(key), read: async key => layer.get(key), record: async key => { made.add(key); } };
+    return { bundle, async bake() { for (const key of made) layer.set(key, (await readPeAot(key))!); } };
+}
+
+test("translations with and without recording stand for each other, in the cache and in a bundle", async () => {
+    const entry = IMAGE + 0x1000, other = entry + 0x100, first = [entry + 0x20, other], second = [entry + 0x40, other];
+    await withStarts([entry, other], async start => {
+        const { bundle, bake } = layerOf(), ready = { source: "cache", lacks: [] as number[], translated: [] as unknown[] }, both = [entry, other];
+        expect(await start(true, both, first, bundle)).toEqual({ ...ready, source: "compiler", translated: [[true, first, both]] });
+        expect(await start(false, both)).toEqual(ready);
+
+        // Another host, which has only the bundle.
+        await bake();
+        installFakeOpfs();
+        expect(await start(false, both, [], bundle)).toEqual(ready);
+        expect(await start(false, both, second, bundle)).toEqual(ready);
+
+        // Made without recording.
+        installFakeOpfs();
+        await start(false, both, first);
+        expect(await start(true, both, first)).toEqual(ready);
+        expect(await start(true, both, second)).toEqual({ ...ready, translated: [[true, [...first, ...second], both]] });
+        expect(await start(true, both, second)).toEqual(ready);
+    });
+}, 30_000);
+
+test("a host starts from the bundle's translation although it knows entries that this one lacks", async () => {
+    const entries = Array.from({ length: 11 }, (_, i) => IMAGE + 0x1000 + i * 0x20), known = entries.slice(0, 8), pairs = [entries[0]! + 8, entries[1]!];
+    await withStarts(entries, async start => {
+        const { bundle, bake } = layerOf();
+        await start(true, known, pairs, bundle);
+        await bake();
+
+        const own = [entries[0]!, entries[8]!], lacks = entries.slice(8);
+        installFakeOpfs();
+        Object.assign(navigator, { hardwareConcurrency: 3 });
+        expect(await start(false, own, [], bundle)).toEqual({ source: "cache", lacks, translated: [] });
+
+        // Enough processors to translate again for the next start, with all that both know.
+        installFakeOpfs();
+        const all = entries.slice(0, 9);
+        expect(await start(false, own, [], bundle)).toEqual({ source: "cache", lacks, translated: [[false, pairs, all]] });
+        expect(await start(false, own, [], bundle)).toEqual({ source: "cache", lacks: entries.slice(9), translated: [] });
+        // Both lack entries now, its own fewer.
+        expect(await start(false, lacks, [], bundle)).toEqual({ source: "cache", lacks: entries.slice(9), translated: [[false, pairs, entries]] });
+    });
 }, 30_000);

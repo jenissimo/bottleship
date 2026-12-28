@@ -148,15 +148,15 @@ test('a template without WS_VISIBLE stays hidden and gets no WM_SHOWWINDOW', () 
     expect(showMessages()).toHaveLength(0);
 });
 
-function activationMessages(): number[] {
-    return invoked.map(c => c.args[1]!).filter(msg => activation.includes(msg));
+function activationMessages(from = 0): number[] {
+    return invoked.slice(from).map(c => c.args[1]!).filter(msg => activation.includes(msg));
 }
 
 function duringInit(hwnd: number, name: 'ShowWindow' | 'DestroyWindow' | 'RedrawWindow' | 'SetWindowPos', ...args: number[]): void {
     const start = invoked.length;
     createWindowExports()[name]!({ esp: 0x800 } as never, mem, [hwnd, ...args]);
     for (let i = start; i < invoked.length; i++) invoked[i]!.complete(0);
-    expect(activationMessages()).toEqual([]);
+    expect(activationMessages(start)).toEqual([]);
     expect(posted.some(m => m.msg === WM_ACTIVATEAPP)).toBe(false);
 }
 
@@ -203,7 +203,9 @@ test('SetActiveWindow from a nested dialog defers activation of its hidden owner
 
     // Only the return to the owner is under test, after the nested dialog gained activation.
     posted.length = 0;
-    const previous = createWindowExports()['SetActiveWindow']!({ esp: 0x800 } as never, mem, [owner]);
+    const start = invoked.length;
+    let previous: unknown = createWindowExports()['SetActiveWindow']!({ esp: 0x800 } as never, mem, [owner]);
+    for (let i = start; i < invoked.length; i++) previous = invoked[i]!.complete(0);
     expect(previous).toBe(nested);
     expect(wm.getActiveHwnd()).toBe(owner);
     duringInit(nested, 'DestroyWindow');

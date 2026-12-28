@@ -26,8 +26,6 @@ import { loadIconFromPeResource } from '../kernel32/icon-extractor';
 import {
     getDoubleClickTimeMs,
     setDoubleClickTimeMs,
-    setCapture as setCaptureState,
-    releaseCapture as releaseCaptureState,
     getCapture as getCaptureState,
     windows,
     getAbsoluteWindowPosition,
@@ -38,7 +36,7 @@ import {
 import * as Classic from './classic-theme';
 import { getSystemCursorHandle } from './system-cursors';
 import { registerDeviceNotification, unregisterDeviceNotification } from './device-notify';
-import { invokeWindowMessageSync, sendDisplayChange } from './message';
+import { sendDisplayChange } from './message';
 import { PRIMARY_HMONITOR, monitorFromRect, monitorFallback } from './monitor';
 import { DESKTOP_HWND } from '../../runtime/windowing/window-manager';
 import { exports32 } from '../../winapi/guest32';
@@ -778,39 +776,6 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
             off += 2;
         }
         return lpStr;
-    };
-
-    // ReleaseCapture - release mouse capture
-    exports['ReleaseCapture'] = (ctx, mem, args) => {
-        const prev = releaseCaptureState();
-        // Win32: the window losing capture receives WM_CAPTURECHANGED (lParam = hwnd gaining
-        // capture, here NULL). Faithful capture transfer — UE1 SetMouseCapture gates on this.
-        if (prev) {
-            const sync = invokeWindowMessageSync(
-                ctx, mem, prev, 0x0215 /* WM_CAPTURECHANGED */, 0, 0,
-                0, 'ReleaseCapture:WM_CAPTURECHANGED', () => 1,
-            );
-            if (sync) return sync;
-        }
-        Logger.verbose(LogCategory.USER32, `ReleaseCapture() prev=0x${prev.toString(16)}`);
-        return { value: 1, stackCleanup: 0 };
-    };
-
-    // SetCapture - set mouse capture to window
-    exports['SetCapture'] = (ctx, mem, args) => {
-        const hWnd = args[0];
-        const prev = setCaptureState(hWnd);
-        // The previously-capturing window (if any, and different) loses capture →
-        // WM_CAPTURECHANGED with lParam = the window gaining capture (hWnd).
-        if (prev && prev !== (hWnd >>> 0)) {
-            const sync = invokeWindowMessageSync(
-                ctx, mem, prev, 0x0215 /* WM_CAPTURECHANGED */, 0, hWnd >>> 0,
-                4, 'SetCapture:WM_CAPTURECHANGED', () => prev,
-            );
-            if (sync) return sync;
-        }
-        Logger.verbose(LogCategory.USER32, `SetCapture(0x${hWnd.toString(16)}) prev=0x${prev.toString(16)}`);
-        return { value: prev, stackCleanup: 4 };
     };
 
     const loadCursorCommon = (apiName: string, hInstance: number, lpCursorName: number, mem?: Uint8Array, isWide = false): number => {
