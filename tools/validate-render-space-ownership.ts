@@ -95,7 +95,7 @@ const ALLOWED = new Set<string>([
     "src/worker/backends/webgpu/glide/glide-backend-executor.ts#resolveOffscreenScale",
     // OpenGL: drawable sizing + the two present routes.
     "src/worker/backends/webgpu/opengl/opengl-backend-executor.ts#getDrawableSize",
-    "src/worker/backends/webgpu/opengl/opengl-backend-executor.ts#executeFrame",
+    "src/worker/backends/webgpu/opengl/opengl-backend-executor.ts#encodeFrame",
     "src/worker/backends/webgpu/opengl/opengl-backend-executor.ts#repaintLastFrame",
 ]);
 

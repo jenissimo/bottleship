@@ -46,8 +46,10 @@ function isUsage(usage: number): boolean {
 }
 
 /** The one place that tells a change of contents to whoever copied them before. */
-function wrote(buffer: GLBuffer, length: number): void {
-    if (length > 0) buffer.version++;
+function wrote(buffer: GLBuffer, offset: number, length: number): void {
+    if (length <= 0) return;
+    buffer.version++;
+    buffer.copy?.changed(offset, length);
 }
 
 function unmap(buffer: GLBuffer): void {
@@ -56,6 +58,7 @@ function unmap(buffer: GLBuffer): void {
 
 function freeStorage(ctx: OpenGLContext, buffer: GLBuffer): void {
     if (buffer.address) ctx.process.memory.free(buffer.address);
+    ctx.frame.drop(buffer);
     buffer.address = buffer.size = buffer.capacity = 0;
 }
 
@@ -106,6 +109,7 @@ export function releaseObjects(ctx: OpenGLContext): void {
     if (ctx.listScratch.address) ctx.process.memory.free(ctx.listScratch.address);
     ctx.listScratch = { address: 0, size: 0 };
     ctx.objects = createGLObjects();
+    ctx.frame.forget();
     useVertexArray(ctx, ctx.objects.defaultVertexArray);
 }
 
@@ -126,7 +130,7 @@ function named({ buffers }: GLObjects, name: number): GLBuffer | null {
     if (!name) return null;
     let buffer = buffers.get(name);
     if (!buffer) {
-        buffer = { name, usage: 0x88E4, address: 0, size: 0, capacity: 0, version: 0, mapAccess: 0, mapOffset: 0, mapLength: 0, deleted: false };
+        buffer = { name, usage: 0x88E4, address: 0, size: 0, capacity: 0, version: 0, mapAccess: 0, mapOffset: 0, mapLength: 0, deleted: false, copy: null };
         buffers.set(name, buffer);
     }
     return buffer;
@@ -212,7 +216,7 @@ export function createBufferExports(ctx: OpenGLContext): Record<string, ThunkImp
             if (!resize(ctx, buffer, size)) return fail(ctx, GL_OUT_OF_MEMORY);
             buffer.usage = usage;
             if (data && size) Mem.memcpy(buffer.address, data, size);
-            wrote(buffer, size);
+            wrote(buffer, 0, size);
             return 0;
         },
         glBufferSubData: (_c, _m, args) => {
@@ -220,7 +224,7 @@ export function createBufferExports(ctx: OpenGLContext): Record<string, ThunkImp
             const buffer = rangeAt(args[0] >>> 0, offset, size);
             if (!buffer || !size) return 0;
             Mem.memcpy(buffer.address + offset, args[3] >>> 0, size);
-            wrote(buffer, size);
+            wrote(buffer, offset, size);
             return 0;
         },
         glGetBufferSubData: (_c, _m, args) => {
@@ -235,7 +239,7 @@ export function createBufferExports(ctx: OpenGLContext): Record<string, ThunkImp
             if (!source || !target || !size) return 0;
             if (source === target && Math.abs(from - to) < size) return fail(ctx, GL_INVALID_VALUE);
             Mem.memcpy(target.address + to, source.address + from, size);
-            wrote(target, size);
+            wrote(target, to, size);
             return 0;
         },
 
@@ -265,7 +269,7 @@ export function createBufferExports(ctx: OpenGLContext): Record<string, ThunkImp
             if (!buffer) return 0;
             if (!(buffer.mapAccess & GL_MAP_FLUSH_EXPLICIT_BIT)) return fail(ctx, GL_INVALID_OPERATION);
             if (offset < 0 || length < 0 || offset + length > buffer.mapLength) return fail(ctx, GL_INVALID_VALUE);
-            wrote(buffer, length);
+            wrote(buffer, buffer.mapOffset + offset, length);
             return 0;
         },
         glUnmapBuffer: (_c, _m, args) => {
@@ -273,7 +277,7 @@ export function createBufferExports(ctx: OpenGLContext): Record<string, ThunkImp
             if (!buffer) return 0;
             if (!buffer.mapAccess) return fail(ctx, GL_INVALID_OPERATION);
             const changed = buffer.mapAccess & GL_MAP_WRITE_BIT && !(buffer.mapAccess & GL_MAP_FLUSH_EXPLICIT_BIT);
-            if (changed) wrote(buffer, buffer.mapLength);
+            if (changed) wrote(buffer, buffer.mapOffset, buffer.mapLength);
             unmap(buffer);
             return 1;
         },

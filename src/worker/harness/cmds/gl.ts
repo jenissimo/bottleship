@@ -30,7 +30,10 @@ import {
     CI_STENCIL_ZFAIL, CI_STENCIL_ZPASS, CI_STENCIL_WRITE_MASK, CF_ALPHA_REF,
     DF_BLEND, DF_ALPHA_TEST, DF_STENCIL_TEST, DF_DEPTH_TEST, DF_DEPTH_MASK, DF_FOG,
     DF_COLOR_MASK_R, DF_COLOR_MASK_G, DF_COLOR_MASK_B, DF_COLOR_MASK_A,
+    CI_PROGRAM_PIPELINE, CI_PROGRAM_FIRST, CI_PROGRAM_COUNT, CI_PROGRAM_BASE, CI_PROGRAM_INSTANCES, CI_PROGRAM_INDEX_BUFFER,
+    CI_PROGRAM_INDEX_SIZE, CI_PROGRAM_LINKS,
 } from "../../modules/opengl32/context";
+import { PipelineWord, TOPOLOGIES } from "../../modules/opengl32/pipeline-key";
 import { armGLFrameCapture, cancelGLFrameCapture, takeGLFrameCapture, summarizeGLComponents, type GLFrameCaptureOptions } from "../../modules/opengl32/frame-capture";
 import type { OpenGLContext, GLTextureObject } from "../../modules/opengl32/context";
 import { armGLWorkDigest, readGLWorkDigest, offGLWorkDigest, type GLWorkOptions } from "../../modules/opengl32/work-digest";
@@ -139,6 +142,21 @@ export function registerGlCommands(svc: HarnessService): void {
             if (type === GLDrawCommandType.VIEWPORT) { commands.push({ k, cmd: "VIEWPORT", vp }); continue; }
             if (type === GLDrawCommandType.SCISSOR) {
                 commands.push({ k, cmd: "SCISSOR", scissor: [I[i + CI_SCISSOR_X], I[i + CI_SCISSOR_Y], I[i + CI_SCISSOR_W], I[i + CI_SCISSOR_H]] });
+                continue;
+            }
+            if (type === GLDrawCommandType.PROGRAM_DRAW) {
+                const pipeline = cap.pipelines.get(I[i + CI_PROGRAM_PIPELINE]);
+                const at = I[i + CI_PROGRAM_LINKS];
+                const next = I.subarray(i + CMD_I32).findIndex((value, n) => n % CMD_I32 === CI_PROGRAM_LINKS && I[i + CMD_I32 + n - CI_PROGRAM_LINKS] === type && value > at);
+                commands.push({
+                    k, cmd: "PROGRAM_DRAW", program: pipeline?.[PipelineWord.PROGRAM], topology: TOPOLOGIES[pipeline?.[PipelineWord.TOPOLOGY] ?? -1],
+                    first: I[i + CI_PROGRAM_FIRST], count: I[i + CI_PROGRAM_COUNT], baseVertex: I[i + CI_PROGRAM_BASE], instances: I[i + CI_PROGRAM_INSTANCES],
+                    indexBuffer: I[i + CI_PROGRAM_INDEX_BUFFER], indexSize: I[i + CI_PROGRAM_INDEX_SIZE], flags: "0x" + (I[i + CI_FLAGS] >>> 0).toString(16),
+                    pipeline: pipeline && [...pipeline],
+                    // Buffer and offset of every vertex stream and uniform block, then the textures.
+                    links: [...cap.links.subarray(at, next < 0 ? undefined : I[i + CMD_I32 + next])],
+                    vp, scissor: [I[i + CI_SCISSOR_X], I[i + CI_SCISSOR_Y], I[i + CI_SCISSOR_W], I[i + CI_SCISSOR_H]],
+                });
                 continue;
             }
             if (type === GLDrawCommandType.COPY_TEX_IMAGE) { commands.push({ k, cmd: "COPY_TEX_IMAGE", texId: I[i + CI_COPY_TEX_ID] }); continue; }

@@ -7,6 +7,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { PresentPipeline } from "../../src/worker/render/split/present-pipeline";
 import { GLCommandStream, GLDrawCommandType, GLVertexArena, VERT_FLOATS,
     CI_MODE, CI_VERT_COUNT, CI_VERT_OFFSET, CI_VP_H, CI_VP_W, type OpenGLContext } from "../../src/worker/modules/opengl32/context";
+import { GLFrameData } from "../../src/worker/modules/opengl32/frame-data";
 import { GL_TRIANGLES } from "../../src/worker/modules/opengl32/constants";
 import { OpenGLPresenter } from "../../src/worker/modules/opengl32/presenter";
 import { OpenGLRemoteExecutor } from "../../src/worker/modules/opengl32/remote-executor";
@@ -60,7 +61,7 @@ describe("PresentPipeline", () => {
 });
 
 function glContext(): OpenGLContext {
-    const ctx = { frameId: 10, commands: new GLCommandStream(), vertArena: new GLVertexArena(16),
+    const ctx = { frameId: 10, commands: new GLCommandStream(), vertArena: new GLVertexArena(16), frame: new GLFrameData(),
         textures: new Map(), drawableDC: 0,
         frameSnapshot: { presents: 0, drawCalls: 1, clearCalls: 0, texUploads: 0, vertexCount: 3 } } as unknown as OpenGLContext;
     return ctx;

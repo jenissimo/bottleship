@@ -1,4 +1,5 @@
 import { GLCommandStream, GLTextureObject } from "../../../modules/opengl32/context";
+import type { GLFramePacket } from "../../../modules/opengl32/frame-data";
 
 export interface OpenGLFrameInput {
     commands: GLCommandStream;
@@ -7,4 +8,6 @@ export interface OpenGLFrameInput {
     /** Live prefix to transfer when the backing arena is reused by the front. */
     usedVertices?: number;
     textures: Map<number, GLTextureObject>;
+    /** What the PROGRAM_DRAW records point at. */
+    programs?: GLFramePacket | null;
 }

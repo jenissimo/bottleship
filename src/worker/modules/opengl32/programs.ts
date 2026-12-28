@@ -1,6 +1,7 @@
 /** Shader and program objects over the GLSL translator. */
 
 import type { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
+import { Logger, LogCategory } from "../../core/logger";
 import { Mem } from "../../core/memory/mem-accessor";
 import { extensionsOf } from "./capabilities";
 import { GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE } from "./constants";
@@ -70,7 +71,7 @@ export function link(
     return { executable, log };
 }
 
-function relink(program: GLProgram): void {
+function relink(ctx: OpenGLContext, program: GLProgram): void {
     const shaders = program.shaders.flatMap(({ unit, type, compiledSource }) =>
         unit ? [{ unit, stage: SHADER_STAGES[type], source: compiledSource }] : []);
     program.validated = false;
@@ -82,10 +83,20 @@ function relink(program: GLProgram): void {
     const { executable, log } = link(shaders, program.attributeLocations, program.outputLocations);
     program.log = log;
     program.linked = executable !== null;
-    if (executable) program.executable = executable;
+    if (!executable) return;
+    if (program.executable) ctx.frame.dropProgram(program.executable);
+    program.executable = executable;
 }
 
 export function createProgramExports(ctx: OpenGLContext): Record<string, ThunkImplementation> {
+    /** @transient(log once, not guest state) */
+    let missingStageNamed = false;
+    /** The compatibility profile runs the fixed-function texturing here, the core profile leaves the colour open. */
+    const nameMissingStage = (program: GLProgram): void => {
+        if (missingStageNamed || !program.linked || program.shaders.some(({ type }) => SHADER_STAGES[type] === "fragment")) return;
+        missingStageNamed = true;
+        Logger.warn(LogCategory.SYSTEM, `opengl32: program ${program.name} has no fragment shader and draws only depth and stencil, like any later one without`);
+    };
     type Kinds = { shader: GLShader; program: GLProgram };
     /** The shader or program of a name; otherwise the error is set and the answer null. */
     const find = <K extends keyof Kinds>(name: number, kind: K): Kinds[K] | null => {
@@ -105,6 +116,7 @@ export function createProgramExports(ctx: OpenGLContext): Record<string, ThunkIm
     };
     const dropProgram = (program: GLProgram): void => {
         ctx.objects.shaders.delete(program.name);
+        if (program.executable) ctx.frame.dropProgram(program.executable);
         for (const shader of program.shaders.splice(0)) if (shader.deleted) dropShader(shader);
     };
     const parameterQuery = <K extends keyof Kinds>(kind: K, parameters: Readonly<Record<number, (object: Kinds[K]) => number>>): ThunkImplementation =>
@@ -201,7 +213,9 @@ export function createProgramExports(ctx: OpenGLContext): Record<string, ThunkIm
         },
         glLinkProgram: (_c, _m, args) => {
             const program = find(args[0], "program");
-            if (program) relink(program);
+            if (!program) return 0;
+            relink(ctx, program);
+            nameMissingStage(program);
             return 0;
         },
         glUseProgram: (_c, _m, args) => {

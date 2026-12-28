@@ -1,0 +1,87 @@
+/** Draws every scene on WebGL2 and through opengl32 on WebGPU, in both executors, and compares the pixels. */
+
+import type { WebGPUBackend } from "../../src/worker/backends/webgpu/webgpu-backend";
+import { guestGL, referenceGL, SIZE, type ExecutorKind } from "./guest-gl";
+import { SCENES, type Scene } from "./scenes";
+
+const FORMAT: GPUTextureFormat = "bgra8unorm";
+const SIMILAR = 12;
+
+/** More than one sample per pixel changes the edges, so there only pixels among similar ones are compared. */
+function amongSimilar(want: Uint8Array, pixel: number): boolean {
+    const x = pixel % SIZE, y = Math.floor(pixel / SIZE);
+    for (let ny = Math.max(0, y - 1); ny <= Math.min(SIZE - 1, y + 1); ny++) {
+        for (let nx = Math.max(0, x - 1); nx <= Math.min(SIZE - 1, x + 1); nx++) {
+            for (let k = 0; k < 4; k++) if (Math.abs(want[(ny * SIZE + nx) * 4 + k] - want[pixel * 4 + k]) > SIMILAR) return false;
+        }
+    }
+    return true;
+}
+
+function difference(got: Uint8Array, want: Uint8Array, tolerance: number, scaled: boolean): string | null {
+    let wrong = 0, first = "";
+    for (let i = 0; i < want.length; i += 4) {
+        if ([0, 1, 2, 3].every(k => Math.abs(got[i + k] - want[i + k]) <= tolerance) || (scaled && !amongSimilar(want, i / 4))) continue;
+        if (!wrong++) first = `pixel ${(i / 4) % SIZE},${Math.floor(i / 4 / SIZE)}: got ${[...got.subarray(i, i + 4)]}, want ${[...want.subarray(i, i + 4)]}`;
+    }
+    return wrong ? `${wrong} pixels differ; ${first}` : null;
+}
+
+function reference(scene: Scene): Uint8Array {
+    const gl = referenceGL();
+    scene.draw(gl);
+    const pixels = new Uint8Array(SIZE * SIZE * 4);
+    gl.readPixels(0, 0, SIZE, SIZE, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    const error = gl.getError();
+    gl.getExtension("WEBGL_lose_context")?.loseContext();
+    if (error) throw new Error(`WebGL2 error 0x${error.toString(16)}`);
+    if (new Set(new Uint32Array(pixels.buffer)).size === 1) throw new Error("the reference has one colour, so the scene shows nothing");
+    return pixels;
+}
+
+async function ours(device: GPUDevice, backend: WebGPUBackend, scene: Scene, kind: ExecutorKind, want: Uint8Array): Promise<string | null> {
+    device.pushErrorScope("validation");
+    let problem: string | null = null;
+    try {
+        const guest = guestGL(backend, kind);
+        if (scene.guest) await scene.guest(guest);
+        else scene.draw(guest.gl);
+        const error = guest.call("glGetError");
+        const { pixels, lost, draws, encoded } = await guest.finish();
+        problem = error ? `GL error 0x${error.toString(16)}` : difference(pixels, want, (scene.tolerance ?? 1) + (kind === "scaled" ? 1 : 0), kind === "scaled");
+        const expectedLoss = scene.lost ?? 0;
+        if (!problem && lost !== expectedLoss) problem = `${lost} frames asked for their objects, want ${expectedLoss}`;
+        if (!problem && encoded !== draws - expectedLoss) problem = `${encoded} of ${draws} draws were encoded`;
+    } catch (error) {
+        problem = String((error as Error)?.stack ?? error);
+    }
+    const invalid = await device.popErrorScope();
+    return invalid ? invalid.message : problem;
+}
+
+async function run(): Promise<unknown> {
+    const adapter = await navigator.gpu?.requestAdapter();
+    if (!adapter) throw new Error("no WebGPU adapter");
+    const device = await adapter.requestDevice();
+    const context = new OffscreenCanvas(SIZE, SIZE).getContext("webgpu")!;
+    context.configure({ device, format: FORMAT });
+    const backend = { getDevice: () => device, getContext: () => context, getQueue: () => device.queue, getFormat: () => FORMAT } as unknown as WebGPUBackend;
+    const results: { name: string; problems: string[] }[] = [];
+    for (const scene of SCENES) {
+        const problems: string[] = [];
+        try {
+            const want = reference(scene);
+            for (const kind of ["direct", "packet", "scaled"] as const) {
+                const problem = await ours(device, backend, scene, kind, want);
+                if (problem) problems.push(`${kind}: ${problem}`);
+            }
+        } catch (error) {
+            problems.push(String(error));
+        }
+        results.push({ name: scene.name, problems });
+    }
+    return { adapter: `${adapter.info.vendor} ${adapter.info.architecture}`, results };
+}
+
+const answer = await run().catch(error => ({ error: String(error?.stack ?? error) }));
+await fetch("/result", { method: "POST", body: JSON.stringify(answer) });
