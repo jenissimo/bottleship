@@ -5,6 +5,7 @@ import { createImmediateExports } from "../../src/worker/modules/opengl32/immedi
 import { createArrayExports } from "../../src/worker/modules/opengl32/arrays";
 import { createListExports } from "../../src/worker/modules/opengl32/lists";
 import * as G from "../../src/worker/modules/opengl32/constants";
+import { doubleWords } from "./helpers/stack-words";
 
 function setup(size = 64) {
     let mem = new Uint8Array(8192);
@@ -13,7 +14,7 @@ function setup(size = 64) {
     const call = (fn: string, ...args: number[]) => api[fn]!(null as never, mem, args) as number;
     const draw = (mode: number, points: number[][]) => {
         call("glBegin", mode);
-        for (const p of points) call("glVertex4d", p[0], p[1], p[2] ?? 0, p[3] ?? 1);
+        for (const p of points) call("glVertex4d", ...doubleWords(p[0], p[1], p[2] ?? 0, p[3] ?? 1));
         call("glEnd");
     };
     const words = (count: number) => Array.from(new Uint32Array(mem.buffer, mem.byteOffset + 256, count));
@@ -98,8 +99,8 @@ describe("OpenGL selection records", () => {
         s.draw(G.GL_LINES,[[-1,0,-1],[1,0,1]]); expect(s.end()).toBe(1); expect(s.words(3)).toEqual([0,depth(.75),0xffffffff]);
     });
     test("RasterPos hits; DrawPixels does not render or create extra selection hits", () => {
-        const s=setup(); s.begin(); s.call("glRasterPos3d",0,0,.5); s.call("glDrawPixels",1,1,G.GL_RGBA,G.GL_UNSIGNED_BYTE,1024);
-        s.call("glRasterPos3d",2,0,0); expect(s.end()).toBe(1); expect(s.words(3)).toEqual([0,depth(.75),depth(.75)]);
+        const s=setup(); s.begin(); s.call("glRasterPos3d",...doubleWords(0,0,.5)); s.call("glDrawPixels",1,1,G.GL_RGBA,G.GL_UNSIGNED_BYTE,1024);
+        s.call("glRasterPos3d",...doubleWords(2,0,0)); expect(s.end()).toBe(1); expect(s.words(3)).toEqual([0,depth(.75),depth(.75)]);
         expect(s.ctx.commands.count).toBe(0);
     });
     for (const mode of [G.GL_POINTS,G.GL_LINES,G.GL_LINE_STRIP,G.GL_LINE_LOOP,G.GL_TRIANGLES,G.GL_TRIANGLE_STRIP,G.GL_TRIANGLE_FAN,G.GL_QUADS,G.GL_QUAD_STRIP,G.GL_POLYGON]) {
@@ -122,7 +123,7 @@ describe("OpenGL selection records", () => {
         const s=setup();
         // This matches the recorded command representation, including cached geometry.
         s.ctx.displayLists.set(1,{commands:[{fn:"glLoadName",args:[23]},{fn:"glBegin",args:[G.GL_TRIANGLES]},
-            ...[[-.5,-.5,0],[.5,-.5,0],[0,.5,0]].map(args=>({fn:"glVertex3d",args})),{fn:"glEnd",args:[]}],
+            ...[[-.5,-.5,0],[.5,-.5,0],[0,.5,0]].map(point=>({fn:"glVertex3d",args:doubleWords(...point)})),{fn:"glEnd",args:[]}],
             prebaked:[{kind:"verts",mode:G.GL_TRIANGLES,flatVerts:new Float32Array(3*VERT_FLOATS),count:3,inherited:0}]});
         s.begin();s.call("glPushName",0);s.call("glCallList",1);expect(s.end()).toBe(1);expect(s.words(4)[3]).toBe(23);
     });

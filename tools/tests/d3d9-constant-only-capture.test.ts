@@ -187,7 +187,7 @@ describe('textures that the shader does not sample', () => {
         delete d.fragmentStageInputsUnchanged;
         Object.assign(d, {
             stateTracker: { ...d.stateTracker, getTexture: (stage: number) => bound[stage < 16 ? stage : stage - 241] ?? null },
-            textures: { getView: (i: number) => views[i], isDirty: () => false },
+            textures: { getView: (i: number) => views[i], isDirty: () => false, isCubeMap: () => false, getFormat: () => 21 },
             getActivePsShader: () => ({ ...ps, analysis: { ...ps.analysis, samplers: new Set(shaders[d.activePixelShader]) } }),
             resolveFragmentStageView: (stage: number) => { resolved.push(stage); return bound[stage] === null ? null : views[bound[stage]!]; },
         });

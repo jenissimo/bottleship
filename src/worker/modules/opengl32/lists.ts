@@ -1,11 +1,12 @@
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { Mem } from "../../core/memory/mem-accessor";
+import { bitsToF32, bitsToF64 } from "./by-value";
 import { InheritedAttribute, ensureGatherScratch, fillInherited } from "./client-arrays";
 import { OpenGLContext, GLListCommand, GLPrebakedItem, VERT_FLOATS } from "./context";
 import { GL_COMPILE, GL_COMPILE_AND_EXECUTE, GL_INVALID_VALUE, GL_INVALID_OPERATION, GL_OUT_OF_MEMORY, GL_TEXTURE0,
          GL_2_BYTES, GL_3_BYTES, GL_4_BYTES, GL_UNSIGNED_BYTE, GL_SHORT, GL_UNSIGNED_SHORT,
          GL_INT, GL_UNSIGNED_INT, GL_BYTE, GL_FLOAT } from "./constants";
-import { assembledVertCount, assembleFlatVerts, bitsToF32, emitDrawCommandFlat, emitDrawCommandFromPrebaked } from "./immediate";
+import { assembledVertCount, assembleFlatVerts, emitDrawCommandFlat, emitDrawCommandFromPrebaked } from "./immediate";
 
 const GL_SELECT = 0x1C02;
 const GL_LIGHTING = 0x0B50;
@@ -18,8 +19,10 @@ const ATTRIBUTE = /^gl(Vertex|Color|Normal|TexCoord|MultiTexCoord)([1-4])(ub|us|
 /** What a normalized component of a type divides by. */
 const COMPONENT_MAX: Readonly<Record<string, number>> = { b: 127, ub: 255, s: 32767, us: 65535, i: 2147483647, ui: 4294967295 };
 
-function componentValue(arg: number, suffix: string, normalized: boolean): number {
-    if (suffix === "d") return arg;
+/** `before` is how many other arguments there are in front of the first component. */
+function componentValue(args: readonly number[], before: number, component: number, suffix: string, normalized: boolean): number {
+    if (suffix === "d") return bitsToF64(args[before + 2 * component], args[before + 2 * component + 1]);
+    const arg = args[before + component];
     if (suffix === "f") return bitsToF32(arg);
     const value = suffix === "b" ? (arg << 24) >> 24 : suffix === "s" ? (arg << 16) >> 16
         : suffix === "ub" ? arg & 0xff : suffix === "us" ? arg & 0xffff : suffix === "ui" ? arg >>> 0 : arg | 0;
@@ -75,7 +78,7 @@ export function prebakeDisplayList(commands: readonly GLListCommand[]): GLPrebak
         const multi = family === "MultiTexCoord", unit = multi ? args[0] - GL_TEXTURE0 : 0;
         const normalized = family === "Color" || family === "Normal";
         const value = (i: number, absent: number): number =>
-            i < Number(size) ? componentValue(args[multi ? i + 1 : i], suffix, normalized) : absent;
+            i < Number(size) ? componentValue(args, multi ? 1 : 0, i, suffix, normalized) : absent;
         if (family === "Vertex") {
             for (let i = 0; i < 4; i++) vertex[i] = value(i, i === 3 ? 1 : 0);
             vertices.push(...vertex);

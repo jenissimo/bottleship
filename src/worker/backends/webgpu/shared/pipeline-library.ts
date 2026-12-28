@@ -135,6 +135,8 @@ export class PipelineLibrary {
     private requested = new Set<string>();
     /** The source each descriptor was first made of. Others lead to it too: they differ in what its shaders ignore. */
     private sourceOf = new Map<string, string>();
+    /** Those others, each with that first one. */
+    private echoes = new Map<string, string>();
     private asked = 0;
     private modulesByKey = new RecentModules<Promise<GPUShaderModule>>();
     private layoutsByKey = new Map<string, Promise<GPUPipelineLayout>>();
@@ -210,6 +212,7 @@ export class PipelineLibrary {
         this.built.clear();
         this.requested.clear();
         this.sourceOf.clear();
+        this.echoes.clear();
         this.asked = 0;
         this.modulesByKey.clear();
         this.layoutsByKey.clear();
@@ -234,15 +237,17 @@ export class PipelineLibrary {
         this.pump();
     }
 
-    /** The log a bundle can carry: every source known here. */
+    /** The log a bundle can carry: every source known here, one for each pipeline as far as they were made. Null from a
+     *  library that made none: it only holds what earlier sessions and the bundle knew, and the drawing one has that too. */
     async exportSources(): Promise<{ log: Uint8Array; pipelines: number } | null> {
+        if (this.asked === 0 && this.sourceOf.size === 0) return null;
         const texts = new Map<string, Uint8Array>();
         for (const [key, text] of this.texts) texts.set(key, typeof text === "string" ? await deflate(new TextEncoder().encode(text)) : text);
         // Asked for in this session first, then as they were read.
         const pipelines = new Map<string, LibraryPipeline>();
         for (const key of [...this.recorded, ...this.pipelines.keys()]) {
-            const spec = this.pipelines.get(key)?.spec;
-            if (spec && !pipelines.has(key)) pipelines.set(key, { spec, session: 1, order: pipelines.size });
+            const spec = this.pipelines.get(key)?.spec, first = this.echoes.get(key);
+            if (spec && !pipelines.has(key) && !(first !== undefined && this.pipelines.has(first))) pipelines.set(key, { spec, session: 1, order: pipelines.size });
         }
         return bundleLog([{ session: 1, texts, pipelines, damaged: false }]);
     }
@@ -297,6 +302,7 @@ export class PipelineLibrary {
         this.built.clear();
         this.requested.clear();
         this.sourceOf.clear();
+        this.echoes.clear();
         this.asked = 0;
         this.queue = [];
         this.passedOver = [];
@@ -458,7 +464,12 @@ export class PipelineLibrary {
                 stages = stagesOf(texts[1].key, texts[2]?.key);
                 const source = key;
                 key = contentKey(pipelineSpec(desc, texts));
-                if (!this.sourceOf.has(key)) this.sourceOf.set(key, source);
+                const first = this.sourceOf.get(key);
+                if (first === undefined) this.sourceOf.set(key, source);
+                else if (first !== source) {
+                    this.echoes.set(source, first);
+                    return; // built, asked for by the title, or in flight
+                }
                 if (this.requested.has(key) || this.built.has(key)) return;
             } else stages = stagesOf(spec.vertex, spec.fragment);
             const unknown = stages.filter((stage) => !this.compiled.has(stage)).length;
