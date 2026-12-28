@@ -11,6 +11,8 @@ export class WindowView implements FramedWindow {
     readonly wndProc = 0;
     /** The frame of the last layout. Another style changes it only with SWP_FRAMECHANGED. */
     frame?: WindowFrame;
+    lastActivePopupHwnd?: number;
+    activationDelivered?: boolean;
 
     constructor(private readonly window: WindowObject, readonly classId: number, readonly hMenu?: number) {}
 

@@ -96,8 +96,9 @@ export class Guest32 implements Guest {
 // @transient(holds the call being answered, and only until it is answered)
 export const guest32 = new Guest32();
 
-function bind<G extends Guest32>([signature, run]: SharedExport<G>, guest: G): ThunkImplementation {
-    const { letters, places, args: slots } = parametersOf(signature), count = letters.length;
+/** How the parameters of a shared function are read from the arguments of a stdcall. */
+export function argumentsOf32(signature: string) {
+    const { letters, places, args: slots } = parametersOf(signature);
     const at = (args: number[], i: number) => {
         switch (letters[i]) {
             case "i": return args[places[i]!]! | 0;
@@ -105,7 +106,12 @@ function bind<G extends Guest32>([signature, run]: SharedExport<G>, guest: G): T
             default: return args[places[i]!]! >>> 0;
         }
     };
-    return (call, _mem, args) => guest.at(call, 4 * slots).answer(invokeShared(run, guest, count, at, args));
+    return { count: letters.length, at, cleanup: 4 * slots };
+}
+
+function bind<G extends Guest32>([signature, run]: SharedExport<G>, guest: G): ThunkImplementation {
+    const { count, at, cleanup } = argumentsOf32(signature);
+    return (call, _mem, args) => guest.at(call, cleanup).answer(invokeShared(run, guest, count, at, args));
 }
 
 /** Handlers of an i386 module for shared functions. */
