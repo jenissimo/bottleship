@@ -1,6 +1,7 @@
 /** Posting messages, and the MSG structure. */
 import { ERROR_INVALID_THREAD_ID, ERROR_INVALID_WINDOW_HANDLE } from "../../core/thunking/thunk-errors";
 import type { Message, UpperHalves } from "../../runtime/windowing/message-queue";
+import { DESKTOP_HWND } from "../../runtime/windowing/window-manager";
 import { fail, type GuestMemory, type SharedExports } from "../guest";
 import { struct } from "../struct";
 import type { UserGuest } from "./user-guest";
@@ -45,6 +46,9 @@ function postMessage(guest: UserGuest, hwnd: number, message: number,
         guest.windows.forEachTopLevel(window => post(guest, window.hwnd, 0, message, wParam, wUpper, lParam, lUpper));
         return 1;
     }
+    // It belongs to another process, which would read the message.
+    if (hwnd === DESKTOP_HWND) return 1;
+    // Not isWindow: a window still takes messages while it handles WM_DESTROY.
     if (!guest.windows.getWindow(hwnd)) return fail(guest, ERROR_INVALID_WINDOW_HANDLE);
     post(guest, hwnd, 0, message, wParam, wUpper, lParam, lUpper);
     return 1;

@@ -1,6 +1,10 @@
 /** Messages, clipboard, metrics, registered names and DPI awareness: one behaviour, called through both ABIs. */
 import { describe, expect, test } from "bun:test";
-import { getVirtualScreenRect } from "../../src/worker/modules/user32/shared-state";
+import type { Process } from "../../src/worker/core/process";
+import type { X86Context } from "../../src/worker/core/thunking/thunk-dispatcher";
+import { Imm32 } from "../../src/worker/modules/imm32";
+import { getVirtualScreenRect, windows as windowInfos } from "../../src/worker/modules/user32/shared-state";
+import { DESKTOP_HWND } from "../../src/worker/runtime/windowing/window-manager";
 import { MSG } from "../../src/worker/winapi/user32/messages";
 import { guestRigs, type GuestRig } from "./helpers/both-abis";
 
@@ -10,7 +14,7 @@ const WM_USER = 0x400;
 const ansi = (text: string) => [...new TextEncoder().encode(text), 0];
 const wide = (text: string) => [...new Uint8Array(Uint16Array.from([...text, "\0"], c => c.charCodeAt(0)).buffer)];
 
-describe.each(guestRigs())("%s", (_abi, create) => {
+describe.each(guestRigs())("%s", (abi, create) => {
     const refused = (rig: GuestRig, error: number, name: string, ...args: number[]) => {
         expect(rig.call(name, ...args)).toBe(0);
         expect(rig.lastError()).toBe(error);
@@ -78,6 +82,26 @@ describe.each(guestRigs())("%s", (_abi, create) => {
             refused(rig, INVALID_WINDOW, "PostMessageA", 0x7777, WM_USER, 0, 0);
             refused(rig, INVALID_THREAD, "PostThreadMessageW", 0x7777, WM_USER, 0, 0);
             expect(next(rig)).toBeNull();
+        });
+
+        test("the desktop takes a message that nobody here reads", () => {
+            const rig = create();
+            rig.window();
+            expect(post(rig, DESKTOP_HWND, WM_USER, 1, 2)).toBe(1);
+            expect(next(rig)).toBeNull();
+        });
+
+        // AMD64 programs have neither yet.
+        if (abi === "i386") test("the default IME window and a window inside WM_DESTROY take messages", () => {
+            const rig = create(), hwnd = rig.window(), imm = new Imm32();
+            imm.initialize({} as Process);
+            const ime = imm.exports.ImmGetDefaultIMEWnd!({} as X86Context, new Uint8Array(0), [hwnd]) as number;
+            expect(ime).not.toBe(0);
+            expect(post(rig, ime, WM_USER, 1, 2)).toBe(1);
+            expect(next(rig)).toEqual(message(rig, ime, WM_USER, 1, 2));
+            windowInfos.get(hwnd)!.pendingDestroy = true;
+            expect(post(rig, hwnd, WM_USER, 3, 4)).toBe(1);
+            expect(next(rig)).toEqual(message(rig, hwnd, WM_USER, 3, 4));
         });
     });
 
