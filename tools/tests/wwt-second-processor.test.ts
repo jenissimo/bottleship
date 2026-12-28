@@ -19,6 +19,7 @@ import { TEB_OFFSETS } from "../../src/worker/core/teb-manager";
 import { setGuestProcessorCount } from "../../src/worker/core/guest-cpu-identity";
 import { hypercallDataManager } from "../../src/worker/core/cpu/hypercall-data";
 import { readRetiredInsns } from "../../src/worker/core/cpu/cpu-views";
+import { fpuPush } from "../../src/worker/core/fpu-helper";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { ChaoticChoice, processorChaos } from "../../src/worker/core/scheduler/processor-chaos";
 import { Scheduler } from "../../src/worker/core/scheduler/scheduler";
@@ -51,9 +52,25 @@ const HANDLERS: Record<number, string> = {
 /** What the dispatcher asks before the handlers above. */
 const fastPaths: Record<string, FastPathImplementation> = {};
 registerFastPathSyncFunctions({ registerFastPath: (_dll: string, name: string, impl: FastPathImplementation) => { fastPaths[name] = impl; } } as never);
-const HOST_CALL = 200, FINISHED = 201, HEAP_ALLOC = 202, HEAP_FREE = 203, SET_EVENT = 204, RELEASE_MUTEX = 205, WAIT = 206, SLEEP = 207;
+const HOST_CALL = 200, FINISHED = 201, HEAP_ALLOC = 202, HEAP_FREE = 203, SET_EVENT = 204, RELEASE_MUTEX = 205, WAIT = 206, SLEEP = 207, HOST_FLOAT = 208;
 /** Those that hypercall.rs has a handler for. */
 const NATIVE = [[HEAP_ALLOC, 70], [HEAP_FREE, 71], [SET_EVENT, 72], [RELEASE_MUTEX, 80], [WAIT, 81], [SLEEP, 63]] as const;
+/** Calls of the C runtime with a known answer. HOST_FLOAT is one that only the host answers. */
+const TEXTS = DATA + 0x800, OPERANDS = DATA + 0x900, ANSWERS = DATA + 0xa00;
+interface CrtCall { handler: number; text?: string; args?: number[]; doubles?: number[]; st?: number[]; answer: number; kind?: "eax" | "edx:eax" }
+const CRT_CALLS: CrtCall[] = [
+    { handler: 95, text: "1.5", answer: 1.5 },                          // atof
+    { handler: 95, text: " -0.1e2", answer: -10 },
+    { handler: 96, text: "2.25x", args: [0], answer: 2.25 },            // strtod
+    { handler: 0, args: [77], answer: 77 },
+    { handler: 45, doubles: [-2.5], answer: -3 },                       // floor
+    { handler: 33, doubles: [2.25], answer: 1.5 },                      // sqrt
+    { handler: 29, st: [2, 10], answer: 1024 },                         // _CIpow
+    { handler: 17, st: [-1234567890123.75], answer: -1234567890123, kind: "edx:eax" }, // _ftol
+    { handler: 76, text: "1234", answer: 1234, kind: "eax" },           // atoi
+    { handler: 97, text: "777", args: [0, 10], answer: 777, kind: "eax" }, // strtol
+];
+const crtTrap = (handler: number) => handler ? 300 + handler : HOST_FLOAT;
 const MAIN = 1, SECOND = 2, THIRD = 3;
 
 let machine: BottleShipMachine, cpu: WwtCpu, mem: Uint8Array, view: DataView, stubs: SyncInlineStubs, heap: ReturnType<typeof writeHeapSlabStubs>;
@@ -90,7 +107,7 @@ const u32 = (v: number) => [v & 255, (v >>> 8) & 255, (v >>> 16) & 255, (v >>> 2
 const trap = (id: number, pop: number) => [0xb8, ...u32(id), 0xba, ...u32(0xb077), 0xef, 0xc2, pop, 0];
 
 const HOST_STUB = STUBS + 0x1000, FINISHED_STUB = STUBS + 0x1020, ALLOC_STUB = STUBS + 0x1040, FREE_STUB = STUBS + 0x1060,
-    SET_STUB = STUBS + 0x1080, RELEASE_STUB = STUBS + 0x10a0, WAIT_STUB = STUBS + 0x10c0, SLEEP_STUB = STUBS + 0x10e0;
+    SET_STUB = STUBS + 0x1080, RELEASE_STUB = STUBS + 0x10a0, WAIT_STUB = STUBS + 0x10c0, SLEEP_STUB = STUBS + 0x10e0, CRT_STUBS = STUBS + 0x1100;
 
 /**
  * ebx = rounds. Each round counts once with `lock`, once inside the critical section, once inside the
@@ -168,6 +185,43 @@ function writeTurns(rounds: number, mutex: number, events: Array<[thread: number
     ]);
 }
 
+/**
+ * ebx = rounds. Each round makes every call of CRT_CALLS and counts the wrong answers in SHARED. The x87 stack
+ * holds the number of calls below the operands and results, so a push or a pop too many shows in it.
+ */
+function writeCrtCalls(rounds: number): void {
+    let text = TEXTS;
+    const calls = CRT_CALLS.map(({ handler, text: string, args = [], doubles = [], st = [], answer, kind }, i) => {
+        const operands = OPERANDS + 16 * i, expected = ANSWERS + 8 * i;
+        const words = [...args, ...new Uint32Array(new Float64Array(doubles).buffer)];
+        if (string !== undefined) {
+            mem.set(new TextEncoder().encode(`${string}\0`), text);
+            words.unshift(text);
+            text += string.length + 1;
+        }
+        st.forEach((value, n) => view.setFloat64(operands + 8 * n, value, true));
+        if (kind) view.setBigInt64(expected, BigInt(answer), true); else view.setFloat64(expected, answer, true);
+        return [
+            ...st.map((_, n) => [0xdd, 0x05, ...u32(operands + 8 * n)]),   // fld qword [operand]
+            ...words.toReversed().map(word => [0x68, ...u32(word)]),       // push ...
+            { call: CRT_STUBS + 32 * i }, [0x83, 0xc4, 4 * words.length],  // call ; add esp, ...
+            kind === "edx:eax" ? [] : kind === "eax" ? [0x31, 0xd2]        // xor edx, edx
+                : [0x83, 0xec, 8, 0xdd, 0x1c, 0x24, 0x58, 0x5a],           // sub esp, 8 ; fstp qword [esp] ; pop eax ; pop edx
+            [0x3b, 0x05, ...u32(expected)], { op: [0x0f, 0x85], to: `wrong ${i}` }, // cmp eax, [expected] ; jne wrong
+            [0x3b, 0x15, ...u32(expected + 4)], { op: [0x0f, 0x84], to: `right ${i}` }, // cmp edx, [expected+4] ; je right
+            `wrong ${i}`, [0xf0, 0xff, 0x05, ...u32(SHARED)],              // lock inc [SHARED]
+            `right ${i}`, [0xd9, 0xe8, 0xde, 0xc1],                        // fld1 ; faddp
+        ];
+    });
+    assemble(CODE, [
+        [0xbb, ...u32(rounds), 0xd9, 0xee],                      // mov ebx, rounds ; fldz
+        "round", ...calls.flat(),
+        [0xf0, 0xff, 0x05, ...u32(LOCKED)],                      // lock inc [LOCKED]
+        [0x4b], { op: [0x0f, 0x85], to: "round" },               // dec ebx ; jnz round
+        [0x83, 0xec, 4, 0xdb, 0x1c, 0x24, 0x6a, 1], { call: FINISHED_STUB }, [0xeb, 0xfe], // sub esp, 4 ; fistp dword [esp] ; push 1 ; call
+    ]);
+}
+
 /** SECOND makes two calls, each with its result added up, and ends with the sum. The others wait for `event` once. */
 function writeCalls(event: number, calls: Array<{ stub: number; args: number[] }>): void {
     assemble(CODE, [
@@ -213,6 +267,8 @@ beforeAll(async () => {
     const hypercall = await installWwtHypercall(machine, RAM, state, {
         hypercall: await asset("wwt-hypercall.wasm"), d3d9Arena: await asset("wwt-d3d9-arena.wasm"),
     }, 2);
+    machine.natives.hle_out32 = hypercall.directInteger!.dispatch;
+    machine.natives.hle_out32_config = hypercall.directInteger!.configAddress;
     cpu = new WwtCpu(machine, RAM, hypercall, state);
     cpu.addProcessor(machine);
     mem = cpu.mem8 as Uint8Array;
@@ -228,11 +284,13 @@ beforeAll(async () => {
     mem.set(trap(RELEASE_MUTEX, 4), RELEASE_STUB);
     mem.set(trap(WAIT, 8), WAIT_STUB);
     mem.set(trap(SLEEP, 4), SLEEP_STUB);
+    CRT_CALLS.forEach(({ handler }, i) => mem.set(trap(crtTrap(handler), 0), CRT_STUBS + 32 * i));
     heap = writeHeapSlabStubs({ alloc: (n: number) => { const a = bump; bump += (n + 15) & ~15; return a; } }, () => mem,
         SLAB, BINS, ALLOC_STUB, FREE_STUB);
     for (let i = 0; i < 256; i++) mem[BINS + i] = Math.max(0, 32 - Math.clz32(i));
     hypercallDataManager.initialize(cpu, hypercall.pageAddress);
     for (const [call, handler] of NATIVE) hypercallDataManager.setDispatchEntry(call, handler);
+    for (const { handler } of CRT_CALLS) if (handler) hypercallDataManager.setDispatchEntry(crtTrap(handler), handler);
     // Enabled, slab control block (hypercall-data.ts).
     const page = new DataView(machine.memory.buffer, hypercall.pageAddress);
     page.setUint32(0x08, 1, true);
@@ -263,6 +321,11 @@ function hostCall(id: number): void {
         cpu.reg32[0] = argument;
         onHostCall?.(argument);
         scheduler.onThunkBoundary(cpu, ThunkBoundaryKind.THUNK_STUB, 4);
+        return;
+    }
+    if (id === HOST_FLOAT) {
+        fpuPush(system.process.v86, argument);
+        scheduler.onThunkBoundary(cpu, ThunkBoundaryKind.THUNK_STUB, 0);
         return;
     }
     if (id === FINISHED) {
@@ -532,6 +595,27 @@ describe("two processors", () => {
         expect([SECOND, THIRD].map(result)).toEqual([[rounds, rounds], [rounds, rounds]]);
         expect(retiredSteppedBack).toBe(false);
     }, 60_000);
+
+    for (const place of ["the main CPU", "the second processor", "either, as chance has it,"]) {
+        test(`C runtime calls answer in the registers of a thread on ${place}`, async () => {
+            const chance = place.startsWith("either"), threads = chance ? [SECOND, THIRD] : [SECOND];
+            const rounds = (chance ? 100_000 : 1000) / (processorChaos() ? 5 : 1);
+            writeCrtCalls(rounds);
+            if (chance) {
+                delete scheduler.assignSecondProcessor;
+                scheduler.secondChoice = new ChaoticChoice();
+            } else if (place === "the main CPU") {
+                scheduler.assignThreads([]);
+            }
+            const there = spyThreads();
+            start(threads);
+            await runUntilFinished(threads.length);
+            if (chance) expect(there().size).toBeGreaterThan(0);
+            else expect(there()).toEqual(new Set(place === "the main CPU" ? [] : [SECOND]));
+            expect(view.getUint32(SHARED, true)).toBe(0);
+            expect(threads.map(result)).toEqual(threads.map(() => [1, rounds * CRT_CALLS.length]));
+        }, 60_000);
+    }
 
     test("a thread that comes to where another one was called back goes on with its own registers", async () => {
         const rounds = 10_000_000;
