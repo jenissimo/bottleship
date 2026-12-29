@@ -4,12 +4,13 @@ import { videoEngine } from "../../src/video/video-engine";
 import { EmulatorConfig } from "../../src/worker/core/emulator-config-manager";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { System } from "../../src/worker/core/system";
-import { BOO, BINK_HEADER_BYTES, BINK_OPEN_FILE_OFFSET, BINK_OPEN_SOUND_TRACK, readBinkOpenOptions } from "../../src/worker/modules/bink-header";
+import { BOO, BINK_HEADER_BYTES, BINK_OPEN_FILE_OFFSET, BINK_OPEN_NO_FRAME_BUFFERS, BINK_OPEN_SOUND_TRACK, readBinkOpenOptions } from "../../src/worker/modules/bink-header";
 import { binkPanCentibels, binkVolumeCentibels } from "../../src/worker/modules/bink-sound";
-import { BINK_LAYOUT_V19 } from "../../src/worker/modules/bink-struct";
+import { BFB, BinkPlane, planeOffset } from "../../src/worker/modules/bink-frame-buffers";
+import { BINK_LAYOUT_V1, BINK_LAYOUT_V19 } from "../../src/worker/modules/bink-struct";
 import { BinkW32 } from "../../src/worker/modules/binkw32";
 
-const NAME = 0x20, OPTIONS = 0x80, TRACKS = 0xc0, BINK = 0x1000, ERROR = 0x3000, FILE_HANDLE = 0x44;
+const NAME = 0x20, OPTIONS = 0x80, TRACKS = 0xc0, BINK = 0x1000, ERROR = 0x3000, OWN = 0x4000, REGISTERED = 0x3800, FILE_HANDLE = 0x44;
 const FRAME_RATE = 0x1000, IO_SIZE = 0x01000000, IO_PROCESSOR = 0x02000000, FROM_HANDLE = 0x00800000;
 const undo: (() => void)[] = [];
 afterEach(() => { for (const u of undo.splice(0)) u(); });
@@ -24,11 +25,11 @@ function stream(body: number, trackIds: number[] = []): Uint8Array {
 }
 
 function setup(file: Uint8Array) {
-    const mem = new Uint8Array(0x4000), view = new DataView(mem.buffer), module = new BinkW32();
+    const mem = new Uint8Array(0x8000), view = new DataView(mem.buffer), module = new BinkW32();
     mem.set(new TextEncoder().encode("movies.pak\0"), NAME);
-    const allocated = [ERROR, BINK];
-    module.initialize({ memory: { alloc: (size: number) => size === 256 ? allocated[0] : allocated[1], free() {} } } as never);
-    Object.assign(module, { getMemory: () => mem, ensureLayout: async () => {}, layout: BINK_LAYOUT_V19 });
+    const blocks: Record<number, number> = { 256: ERROR, 2048: BINK }, freed: number[] = [], routed: { hasAppManagedSink: boolean }[] = [];
+    module.initialize({ memory: { alloc: (size: number) => blocks[size] ?? OWN, free(at: number) { freed.push(at); } } } as never);
+    Object.assign(module, { getMemory: () => mem, ensureLayout: async () => {}, layout: BINK_LAYOUT_V19, validateWritableSpan: (at: number, size: number) => at > 0 && at + size <= mem.length });
     const ring = createAudioRingBuffer(4096, { channels: 2, sampleRate: 44100, bitsPerSample: 16 } as never, false);
     const opened: Uint8Array[] = [], guest = { path: "movies.pak", position: 7 };
     let decoded = 0;
@@ -45,20 +46,25 @@ function setup(file: Uint8Array) {
                 read: async (handle: { position: number }, count: number) => file.slice(handle.position, handle.position += count),
             },
             resourceProvider: {
+                getComObjectsBySurfacePtr: () => [],
                 getFileHandle: (handle: number) => handle === FILE_HANDLE ? { vfsHandle: guest, get position() { return guest.position; }, seek(at: number) { guest.position = at; } } : null,
             },
-            videoRouting: { openSession() {}, onFrameDecoded() {} },
+            services: { render: { getActive: () => ({ suppressGdiOverlay: true }) } },
+            videoRouting: { openSession() {}, closeSession() {}, onFrameDecoded(frame: { hasAppManagedSink: boolean }) { routed.push(frame); } },
         } as never),
         spyOn(videoEngine, "open").mockImplementation(async bytes => { opened.push(bytes); return 1; }),
         spyOn(videoEngine, "getInfo").mockReturnValue({ width: 64, height: 48, frameCount: 12, currentFrame: 1, fps: 30 } as never),
         spyOn(videoEngine, "getAudioSab").mockReturnValue(ring),
         spyOn(videoEngine, "doFrame").mockImplementation(() => { decoded++; return true; }),
+        spyOn(videoEngine, "close").mockImplementation(() => {}),
+        // White, so that a converted frame differs from the black one the buffers begin with.
+        spyOn(videoEngine, "getFrameBgra").mockImplementation(() => new Uint8Array(64 * 48 * 4).fill(255)),
     ];
     undo.push(() => { for (const spy of spies) spy.mockRestore(); });
     const call = (name: string, ...args: number[]): unknown => module.exports[name]!({} as never, mem, args);
     const u32 = (at: number): number => view.getUint32(at, true);
     return {
-        module, call, u32, opened, guest,
+        module, mem, view, call, u32, opened, guest, freed, routed, blocks,
         decoded: () => decoded,
         heard: () => ({ volume: getCtrl(ring, CTRL_VOLUME), pan: getCtrl(ring, CTRL_PAN) }),
         tracks: (...ids: number[]): number => { ids.forEach((id, i) => view.setUint32(TRACKS + i * 4, id, true)); return TRACKS; },
@@ -233,6 +239,80 @@ describe("the sound of a Bink movie", () => {
         await call("_BinkOpen@8", NAME, 0);
         expect(call("_BinkSetSoundOnOff@8", BINK, 1)).toBe(0);
         expect(heard()).toEqual(SILENT);
+    });
+});
+
+describe("Bink's own frame buffers", () => {
+    const AT = BINK + BINK_LAYOUT_V19.frameBuffers!, OWN_AT = BINK + BINK_LAYOUT_V19.ownFrameBuffers!, WHITE = 235, BLACK = 16;
+    /** FrameNum of a set, and the first luma pixel of both its pictures. */
+    const look = (t: ReturnType<typeof setup>, set = OWN): number[] =>
+        [t.u32(set + BFB.FrameNum), ...[0, 1].map(n => t.mem[t.u32(set + planeOffset(n, BinkPlane.Y) + 4)]!)];
+
+    test("are where HBINK says, and take one picture after the other", async () => {
+        const t = setup(stream(10));
+        await t.call("_BinkOpen@8", NAME, 0);
+        expect([t.u32(AT), t.u32(OWN_AT), t.u32(OWN), t.u32(OWN + BFB.YABufferWidth), t.u32(OWN + BFB.YABufferHeight)]).toEqual([OWN, OWN, 2, 64, 48]);
+        expect(look(t)).toEqual([0, BLACK, BLACK]);
+        t.call("_BinkDoFrame@4", BINK);
+        expect(look(t)).toEqual([1, BLACK, WHITE]);
+        t.call("_BinkDoFrame@4", BINK);
+        expect(look(t)).toEqual([0, WHITE, WHITE]);
+        expect(t.routed.map(r => r.hasAppManagedSink)).toEqual([true, true]);
+        t.call("_BinkClose@4", BINK);
+        expect(t.freed).toEqual([BINK, OWN]);
+    });
+
+    test("cost nothing for a program that copies its frames, and FrameNum turns all the same", async () => {
+        const t = setup(stream(10));
+        await t.call("_BinkOpen@8", NAME, 0);
+        t.call("_BinkDoFrame@4", BINK);
+        t.call("_BinkCopyToBuffer@28", BINK, 0x7000, 256, 1, 0, 0, 3);
+        for (let i = 0; i < 30; i++) t.call("_BinkDoFrame@4", BINK);
+        expect(look(t)).toEqual([1, BLACK, WHITE]);
+        expect(t.routed.slice(1).some(r => r.hasAppManagedSink)).toBe(false);
+        t.call("_BinkDoFrame@4", BINK);
+        expect(look(t)).toEqual([0, WHITE, WHITE]);
+    });
+
+    test("give way to the set that the program registers", async () => {
+        const t = setup(stream(10));
+        await t.call("_BinkOpen@8", NAME, 0);
+        t.view.setUint32(REGISTERED + planeOffset(0, BinkPlane.Y) + 4, 0x6800, true);
+        t.view.setUint32(REGISTERED + planeOffset(0, BinkPlane.Y) + 8, 64, true);
+        t.call("_BinkRegisterFrameBuffers@8", BINK, 0);
+        expect(t.u32(AT)).toBe(OWN);
+        t.call("_BinkRegisterFrameBuffers@8", BINK, REGISTERED);
+        expect([t.u32(AT), t.u32(OWN_AT)]).toEqual([REGISTERED, OWN]);
+        t.call("_BinkDoFrame@4", BINK);
+        expect([t.mem[0x6800], look(t)]).toEqual([WHITE, [0, BLACK, BLACK]]);
+        t.call("_BinkClose@4", BINK);
+        expect(t.freed).toEqual([BINK, OWN]);
+    });
+
+    test("do not exist when the program wants none, nor before Bink 1.8", async () => {
+        const t = setup(stream(10));
+        await t.call("_BinkOpen@8", NAME, BINK_OPEN_NO_FRAME_BUFFERS);
+        expect([t.u32(AT), t.u32(OWN_AT)]).toEqual([0, 0]);
+        t.call("_BinkClose@4", BINK);
+        expect(t.freed).toEqual([BINK]);
+        Object.assign(t.module, { layout: BINK_LAYOUT_V1 });
+        await t.call("_BinkOpen@8", NAME, 0);
+        expect(t.u32(OWN)).toBe(0);
+    });
+
+    test("exist for a skipped movie: one black picture", async () => {
+        const config = EmulatorConfig.getInstance(), before = config.skipVideo, t = setup(stream(10));
+        config.skipVideo = true;
+        undo.push(() => { config.skipVideo = before; });
+        await t.call("_BinkOpen@8", NAME, 0);
+        expect([t.u32(AT), t.u32(OWN), t.mem[t.u32(OWN + planeOffset(0, BinkPlane.Y) + 4)]]).toEqual([OWN, 1, BLACK]);
+    });
+
+    test("are part of the open: without memory for them there is no movie", async () => {
+        const t = setup(stream(10));
+        t.blocks[0x80 + 2 * (64 * 48 + 2 * 32 * 24)] = 0;
+        expect(await t.call("_BinkOpen@8", NAME, 0)).toBe(0);
+        expect(t.freed).toEqual([BINK]);
     });
 });
 
