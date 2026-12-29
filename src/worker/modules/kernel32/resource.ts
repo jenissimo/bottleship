@@ -331,7 +331,7 @@ function findDirectoryEntry(
 /**
  * Helper to interpret lpName/lpType which can be MAKEINTRESOURCE(id) or string pointer
  */
-function interpretResourceId(mem: Uint8Array, value: number): number | string {
+export function interpretResourceId(mem: Uint8Array, value: number): number | string {
     // MAKEINTRESOURCE creates values < 0x10000 (actually < 0xFFFF)
     // These are passed directly as the pointer value
     if (value > 0 && value < 0x10000) {
@@ -344,7 +344,7 @@ function interpretResourceId(mem: Uint8Array, value: number): number | string {
     return Marshaler.readString(mem, value);
 }
 
-function interpretResourceIdW(mem: Uint8Array, value: number): number | string {
+export function interpretResourceIdW(mem: Uint8Array, value: number): number | string {
     if (value > 0 && value < 0x10000) {
         return value;
     }

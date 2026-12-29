@@ -75,6 +75,20 @@ export function applyRopCode(
         }
     }
 
+/** The .bmp file of a packed DIB, which is what a resource of the type BITMAP holds. */
+export function bmpFileOfDib(dib: Uint8Array): Uint8Array {
+    const info = new DataView(dib.buffer, dib.byteOffset, dib.byteLength);
+    const headerSize = info.getUint32(0, true), bitCount = info.getUint16(14, true);
+    const colors = info.getUint32(32, true) || (bitCount <= 8 ? 1 << bitCount : 0);
+    const BI_BITFIELDS = 3, masks = headerSize === 40 && info.getUint32(16, true) === BI_BITFIELDS ? 12 : 0;
+    const file = new Uint8Array(14 + dib.length), view = new DataView(file.buffer);
+    file.set([0x42, 0x4d]);
+    view.setUint32(2, file.length, true);
+    view.setUint32(10, 14 + headerSize + masks + colors * 4, true);
+    file.set(dib, 14);
+    return file;
+}
+
     /**
      * Parse BMP file header and info header
      * Returns parsed header information or null if invalid
@@ -244,7 +258,7 @@ export function parseBMPPixels(data: Uint8Array, header: { width: number; height
                 } else if (bitsPerPixel === 8 && palette) {
                     // 8-bit indexed color with palette
                     const paletteIndex = data[srcOffset + x]; // 1 byte index (0-255)
-                    const color = palette[paletteIndex]; // RGBA color from palette
+                    const color = palette[paletteIndex] ?? 0xFF000000; // RGBA color from palette
 
                     // Extract RGBA components from 0xAABBGGRR format
                     pixels[dstPixel] = (color) & 0xFF;        // R

@@ -6,6 +6,7 @@ import { System } from '../../core/system';
 import { Logger, LogCategory } from '../../core/logger';
 import type { SurfaceFormat } from '../ddraw/com-objects';
 import { asBlobPart } from '../../../dom-buffer';
+import { bmpFileOfDib, parseBMPHeader, parseBMPPixels } from '../gdi32/gdi-raster';
 import {
     D3DFMT_A1R5G5B5,
     D3DFMT_A4R4G4B4,
@@ -215,6 +216,27 @@ export const enum ImageFileFormat {
     Bmp = 0, Jpg = 1, Tga = 2, Png = 3, Dds = 4, Ppm = 5, Dib = 6, Hdr = 7, Pfm = 8,
 }
 
+/** A bitmap without a file header starts with the size of its BITMAPINFOHEADER, or V4 or V5. */
+function isDib(data: Uint8Array): boolean {
+    return data.length >= 40 && [40, 108, 124].includes(readU32LE(data, 0))
+        && (data[12]! | data[13]! << 8) === 1 && [1, 4, 8, 16, 24, 32].includes(data[14]! | data[15]! << 8);
+}
+
+/** The picture of a .bmp file with plain pixels. Null for the others, which the browser decodes. */
+function decodePlainBmp(file: Uint8Array): { width: number; height: number; rgba: Uint8Array } | null {
+    const BI_RGB = 0, compression = readU32LE(file, 30), bits = file[28]! | file[29]! << 8;
+    const header = compression === BI_RGB && bits !== 16 ? parseBMPHeader(file) : null;
+    const rgba = header && parseBMPPixels(file, header);
+    if (!rgba) return null;
+    // Most 32-bit files leave the fourth byte at 0. D3DX takes it for alpha only if a pixel has some.
+    if (bits === 32) {
+        let some = 0;
+        for (let i = 3; i < rgba.length; i += 4) some |= rgba[i]!;
+        if (!some) for (let i = 3; i < rgba.length; i += 4) rgba[i] = 0xff;
+    }
+    return { width: header!.width, height: header!.height, rgba };
+}
+
 /**
  * What the CONTAINER is, from its magic alone. D3DX answers D3DXIMAGE_INFO.ImageFileFormat
  * from the header, never from a decode — and an engine that switches on the value it gets
@@ -228,6 +250,7 @@ export function imageFileFormatOf(data: Uint8Array): ImageFileFormat | null {
     }
     if (data.length >= 2 && data[0] === 0xff && data[1] === 0xd8) return ImageFileFormat.Jpg;
     if (data.length >= 2 && data[0] === 0x42 && data[1] === 0x4d) return ImageFileFormat.Bmp;
+    if (isDib(data)) return ImageFileFormat.Dib;
     if (data.length >= 18) return ImageFileFormat.Tga;
     return null;
 }
@@ -573,12 +596,18 @@ export async function decodeImageBytes(data: Uint8Array): Promise<DecodedImage |
             height = bitmap.height;
             rgba = await rgbaFromImageBitmap(bitmap);
             bitmap.close();
-        } else if (data.length >= 2 && data[0] === 0x42 && data[1] === 0x4d) {
-            const bitmap = await createImageBitmap(new Blob([asBlobPart(data)], { type: 'image/bmp' }));
-            width = bitmap.width;
-            height = bitmap.height;
-            rgba = await rgbaFromImageBitmap(bitmap);
-            bitmap.close();
+        } else if ((data.length >= 54 && data[0] === 0x42 && data[1] === 0x4d) || isDib(data)) {
+            const file = isDib(data) ? bmpFileOfDib(data) : data;
+            const plain = decodePlainBmp(file);
+            if (plain) {
+                ({ width, height, rgba } = plain);
+            } else {
+                const bitmap = await createImageBitmap(new Blob([asBlobPart(file)], { type: 'image/bmp' }));
+                width = bitmap.width;
+                height = bitmap.height;
+                rgba = await rgbaFromImageBitmap(bitmap);
+                bitmap.close();
+            }
         } else if (data.length >= 4 && readU32LE(data, 0) === DDS_MAGIC) {
             const dds = decodeDDS(data);
             if (!dds) return null;

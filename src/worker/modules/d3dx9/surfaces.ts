@@ -1,18 +1,23 @@
 /**
- * D3DXLoadSurfaceFromMemory and D3DXLoadSurfaceFromSurface.
+ * D3DXLoadSurfaceFrom*: from memory, from another surface, and from a picture in a file, in memory or in a resource.
  */
 
 import { ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
 import { Mem } from '../../core/memory/mem-accessor';
 import { D3D_OK, D3DERR_INVALIDCALL, surfaceMeta } from '../d3d9/resource-registry';
-import { isBlockCompressedFormat } from '../../backends/webgpu/shared/texture-formats';
+import { D3DFMT_A8B8G8R8, D3DFMT_A8R8G8B8, getD3DTextureLayout, isBlockCompressedFormat } from '../../backends/webgpu/shared/texture-formats';
 import {
     canRead, copyPixels, D3DX_FILTER_LINEAR, D3DX_FILTER_NONE, D3DX_FILTER_POINT, D3DX_FILTER_SRGB_IN, D3DX_FILTER_SRGB_OUT,
     rectHeight, rectWidth, resolveFilter, texelBytes, type PixelRect, type PixelSource,
 } from './pixel-copy';
 import { chain, copyOnGpu, openSurface, type MaybePromise } from './surface-pixels';
+import { decodeImageBytes, imageFileFormatOf, readDdsInfo, readImageFile } from './image-decode';
+import { bothSpellings, readText } from './source';
+import { type ImageDescription, readImageResource, writeImageInfo } from './textures';
 
 const E_FAIL = 0x80004005;
+const D3DXERR_INVALIDDATA = 0x88760b59;
+const D3DRTYPE_TEXTURE = 3;
 const PALETTE_BYTES = 256 * 4;
 
 export function readRect(ptr: number): PixelRect | null {
@@ -75,8 +80,62 @@ function loadSurface(
     });
 }
 
+interface Picture {
+    info: ImageDescription;
+    source: Omit<PixelSource, 'rect'>;
+}
+
+/** The first level of a DDS as it is, any other picture as RGBA. */
+function openPicture(data: Uint8Array): MaybePromise<Picture | null> {
+    const dds = readDdsInfo(data);
+    if (dds && canRead(dds.format)) {
+        const { pitch, bytes } = getD3DTextureLayout(dds.format, dds.width, dds.height);
+        if (dds.dataOffset + bytes > data.length) return null;
+        return {
+            info: { ...dds, mipLevels: dds.claimedMipLevels, fileFormat: imageFileFormatOf(data)! },
+            source: { format: dds.format, bytes: data, offset: dds.dataOffset, pitch },
+        };
+    }
+    const fileFormat = imageFileFormatOf(data);
+    return decodeImageBytes(data).then((image) => image && {
+        info: { width: image.width, height: image.height, depth: 1, mipLevels: 1, format: D3DFMT_A8R8G8B8, resourceType: D3DRTYPE_TEXTURE, fileFormat: fileFormat! },
+        source: { format: D3DFMT_A8B8G8R8, bytes: image.rgba, offset: 0, pitch: image.width * 4 },
+    });
+}
+
+/** `args` are those behind the source: pSrcRect, Filter, ColorKey, pSrcInfo. */
+function loadPicture(pDest: number, pDestRect: number, data: Uint8Array, args: readonly number[]): MaybePromise<number> {
+    const [pSrcRect, filterArg, colorKey, pSrcInfo] = args.map((a) => a >>> 0) as [number, number, number, number];
+    const meta = surfaceMeta.get(pDest);
+    const destRect = meta && rectWithin(pDestRect, meta), filter = resolveFilter(filterArg);
+    if (!destRect || filter === null) return D3DERR_INVALIDCALL;
+    return chain(openPicture(data), (picture) => {
+        if (!picture) return D3DXERR_INVALIDDATA;
+        const { info, source } = picture, rect = rectWithin(pSrcRect, info);
+        if (!rect) return D3DERR_INVALIDCALL;
+        writeImageInfo(pSrcInfo, info.width, info.height, info.mipLevels, info.format, info.fileFormat, info.depth, info.resourceType);
+        if (isEmpty(destRect) || isEmpty(rect)) return (filter & 0xffff) === D3DX_FILTER_NONE ? D3D_OK : E_FAIL;
+        return loadSurface(pDest, destRect, { ...source, rect }, filter, colorKey);
+    });
+}
+
 export function createSurfaceExports(): Record<string, ThunkImplementation> {
     return {
+        // (pDestSurface, pDestPalette, pDestRect, pSrcData, SrcDataSize, pSrcRect, Filter, ColorKey, pSrcInfo)
+        D3DXLoadSurfaceFromFileInMemory: (_ctx, mem, args) => {
+            const ptr = args[3]! >>> 0, size = args[4]! >>> 0;
+            return ptr && size
+                ? loadPicture(args[0]! >>> 0, args[2]! >>> 0, mem.subarray(ptr, ptr + size), args.slice(5)) : D3DERR_INVALIDCALL;
+        },
+        ...bothSpellings('D3DXLoadSurfaceFromFile', (wide) => async (_ctx, mem, args) => {
+            if (!args[3]) return D3DERR_INVALIDCALL;
+            const data = await readImageFile(readText(mem, args[3] >>> 0, wide));
+            return data ? loadPicture(args[0]! >>> 0, args[2]! >>> 0, data, args.slice(4)) : D3DXERR_INVALIDDATA;
+        }),
+        ...bothSpellings('D3DXLoadSurfaceFromResource', (wide) => (_ctx, mem, args) => {
+            const data = readImageResource(mem, args[3]! >>> 0, args[4]! >>> 0, wide);
+            return data ? loadPicture(args[0]! >>> 0, args[2]! >>> 0, data, args.slice(5)) : D3DXERR_INVALIDDATA;
+        }),
         // (pDestSurface, pDestPalette, pDestRect, pSrcMemory, SrcFormat, SrcPitch, pSrcPalette, pSrcRect, Filter, ColorKey)
         D3DXLoadSurfaceFromMemory: (_ctx, _mem, args) => {
             const pDest = args[0]! >>> 0, pSrc = args[3]! >>> 0, format = args[4]! >>> 0;
