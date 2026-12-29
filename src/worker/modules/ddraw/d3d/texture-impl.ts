@@ -61,7 +61,7 @@ export const createTextureExports = (
 
         // OPTIMIZATION: Generation-based Load deduplication — skip pixel copy if source unchanged.
         // Works for ALL surface types including SYSMEM (D2's texture surfaces).
-        // writeGeneration is bumped on every non-readonly Unlock, so this catches actual content changes.
+        // writeGeneration moves with every write to the surface: Unlock, Blt, ReleaseDC, Load and the GPU.
         {
             const srcGen = srcState.writeGeneration;
             const srcPtr = srcState.surfacePtr;
@@ -462,6 +462,7 @@ export const createTextureExports = (
                 setAuthorityCpu(dstState);
             } else if (isBitmapTexture(dstState)) {
                 dstState.gpuNeedsUpload = true;
+                dstState.writeGeneration += 1;
             }
 
             // OPTIMIZATION: Defer GPU upload to Present/Flip instead of immediate sync
@@ -733,6 +734,7 @@ export const createTextureExports = (
                 setAuthorityCpu(dstState);
             } else if (isBitmapTexture(dstState)) {
                 dstState.gpuNeedsUpload = true;
+                dstState.writeGeneration += 1;
             }
             // OPTIMIZATION: Defer GPU upload to Present/Flip instead of immediate sync
             // DeferredUploadManager will batch all texture uploads at frame end (1 submission vs 26)

@@ -148,6 +148,7 @@ export const setAuthorityCpu = (state: DirectDrawSurfaceState): void => {
 
     // CPU-First: surfacePtr always authoritative, just mark GPU as dirty
     state.version += 1;
+    state.writeGeneration += 1;
     state.gpuDirty = true; // GPU texture needs re-upload
     ddrawGpuWrites.noteCpuWrite(state);
 };
@@ -189,6 +190,7 @@ export const setAuthorityGpu = (state: DirectDrawSurfaceState, _setCpuValidFalse
 
     // CPU-First: GPU write only happens for GPU_ONLY render targets
     state.version += 1;
+    state.writeGeneration += 1;
     state.gpuWrittenVersion = state.version; // Mark for demotion detection
     state.gpuDirty = false; // GPU has current data
     // The GPU texture now holds this version (e.g. ReleaseDC uploaded the GDI canvas, or
@@ -466,6 +468,7 @@ export const syncActiveGdiContext = (
                 newScratch.set(new Uint8Array(imageData.data.buffer, imageData.data.byteOffset, expectedSize));
                 surfaceState.rgbaScratch = newScratch;
                 surfaceState.gpuNeedsUpload = true;
+                surfaceState.writeGeneration += 1;
                 Logger.log(LogCategory.DDRAW,
                     `syncActiveGdiContext: Updated BitmapTexture rgbaScratch (${expectedSize} bytes) for surface 0x${surfaceAddr.toString(16)}`);
             } else {

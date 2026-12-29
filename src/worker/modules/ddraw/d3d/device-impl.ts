@@ -1359,6 +1359,7 @@ export const createDeviceExports = (
             setAuthorityCpu(dstState);
         } else if (isBitmapTexture(dstState)) {
             dstState.gpuNeedsUpload = true;
+            dstState.writeGeneration += 1;
         }
 
         // Queue for deferred upload

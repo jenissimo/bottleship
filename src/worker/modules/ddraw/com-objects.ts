@@ -244,7 +244,7 @@ export interface BaseSurfaceState {
     lastLoadFingerprint?: Uint32Array;
     /** Packed source dimensions of last loaded texture (width<<16|height). */
     lastLoadSrcDimensions?: number;
-    /** Monotonic write generation counter. Incremented on every non-readonly Unlock.
+    /** Monotonic write generation counter. Moves with every write to the surface.
      * Used by Load() dedup to detect when SYSMEM surface content has changed. */
     writeGeneration: number;
     /** Source writeGeneration at the time of the last successful Load() copy.
