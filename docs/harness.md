@@ -101,7 +101,7 @@ bun tools/harness/regression/library-smoke.ts http://127.0.0.1:5186 logs/sound/a
 ```
 
 `<game>.sound.json` holds the peak, the RMS level and the audible time of the mixed output,
-the same per audio API (DirectSound, Miles, BASS, MCI, Bink and so on) and per file, and
+the same per audio API (DirectSound, Miles, MCI, Bink and so on) and per file, and
 every sound that could not be opened or decoded, with its name and the reason. The audio
 thread counts the samples it mixed, so a sound that was requested but never reached the
 mix, or was only zeros, does not count as heard.

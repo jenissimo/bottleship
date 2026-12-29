@@ -38,7 +38,6 @@ export const PARTICIPANT_IDS = [
     'binkw32',
     'openal',
     'alut',
-    'bass',
     'tapi32',
     'wtsapi32',
     'netapi32',

@@ -1,10 +1,9 @@
 // Host→worker audio bridge handlers. The host's AudioService posts playback
 // lifecycle events (ended/started/error/position) that are forwarded to the
-// owning audio modules (mss32/bass/galaxy/quartz/winmm MCI).
+// owning audio modules (mss32/galaxy/quartz/winmm MCI).
 import { System } from "../core/system";
 import { virtualCd } from "../core/audio/virtual-cd";
 import type { MSS32 } from "../modules/mss32";
-import type { Bass } from "../modules/bass";
 import type { Galaxy } from "../modules/galaxy";
 import type { Quartz } from "../modules/quartz";
 import type { WinMM } from "../modules/winmm";
@@ -65,10 +64,6 @@ export function handleAudioBridgeMessage(message: any): boolean {
     const mss32 = system.process?.getModule("mss32") as MSS32 | undefined;
     if (mss32?.handleAudioEnded) {
       mss32.handleAudioEnded(id);
-    }
-    const bass = system.process?.getModule("bass") as Bass | undefined;
-    if (bass?.handleAudioEnded) {
-      bass.handleAudioEnded(id);
     }
     const galaxy = system.process?.getModule("galaxy") as Galaxy | undefined;
     if (galaxy?.handleAudioEnded) {

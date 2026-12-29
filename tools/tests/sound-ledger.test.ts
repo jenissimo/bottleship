@@ -198,10 +198,10 @@ describe("ring sources", () => {
 describe("decoded and streamed files", () => {
     test("a decoded file is one start however often it loops", () => {
         const data = new Float32Array(OUT / 10).map((_, i) => 0.5 * Math.sin(2 * Math.PI * 440 * i / OUT));
-        mixer.port.onmessage({ data: { type: "play", id: 9, data, channels: 1, sampleRate: OUT, volume: 1, loopCount: 3, row: ledger.addSource({ api: "BASS", name: "sfx/jump.wav" }) } });
+        mixer.port.onmessage({ data: { type: "play", id: 9, data, channels: 1, sampleRate: OUT, volume: 1, loopCount: 3, row: ledger.addSource({ api: "Miles sample", name: "sfx/jump.wav" }) } });
         render(seconds(1));
         const [row] = read().sounds;
-        expect(row).toMatchObject({ api: "BASS", name: "sfx\\jump.wav", starts: 1, heard: 1 });
+        expect(row).toMatchObject({ api: "Miles sample", name: "sfx\\jump.wav", starts: 1, heard: 1 });
         expect(row!.heardMs).toBeGreaterThan(290);
         expect(row!.heardMs).toBeLessThan(310);
     });
@@ -246,11 +246,11 @@ describe("the page's record", () => {
 
     test("names beyond the table share their API's unnamed row", () => {
         const small = new SoundLedger(3);
-        const rows = ["a", "b", "c", "d", "a"].map(name => small.addSource({ api: "BASS", name }));
+        const rows = ["a", "b", "c", "d", "a"].map(name => small.addSource({ api: "Miles sample", name }));
         expect(rows).toEqual([1, 2, 3, 3, 1]);
         const record = small.read(null, 1, false);
         expect(record.unlisted).toBe(2);
         expect(record.sounds.map(row => row.name)).toEqual(["a", "b"]);
-        expect(record.apis).toMatchObject([{ api: "BASS", sources: 5 }]);
+        expect(record.apis).toMatchObject([{ api: "Miles sample", sources: 5 }]);
     });
 });

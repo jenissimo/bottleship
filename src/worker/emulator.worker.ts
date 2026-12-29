@@ -186,7 +186,6 @@ import { DbgHelp } from "./modules/dbghelp";
 import { Wininet } from "./modules/wininet";
 import { IFC20 } from "./modules/ifc20";
 import { GdiPlus } from "./modules/gdiplus";
-import { Bass } from "./modules/bass";
 import { D3D8 } from "./modules/d3d8";
 import { D3dim700 } from "./modules/d3dim700";
 import { D3dx9 } from "./modules/d3dx9";
@@ -3065,7 +3064,6 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       const imagehlp = new ImageHlp();
       const ifc20 = new IFC20();
       const gdiplus = new GdiPlus();
-      const bass = new Bass();
       const galaxy = new Galaxy();
       const d3d8 = new D3D8();
       const d3dim700 = new D3dim700();
@@ -3149,7 +3147,6 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       imagehlp.initialize(process);
       ifc20.initialize(process);
       gdiplus.initialize(process);
-      bass.initialize(process);
       galaxy.initialize(process);
       d3d8.initialize(process);
       d3dim700.initialize(process);
@@ -3249,7 +3246,6 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       process.registerModule(dbghelp.name, dbghelp);
       process.registerModule(ifc20.name, ifc20);
       process.registerModule(gdiplus.name, gdiplus);
-      process.registerModule(bass.name, bass);
       process.registerModule(galaxy.name, galaxy);
       process.registerModule(d3d8.name, d3d8);
       process.registerModule(d3dim700.name, d3dim700);
@@ -3338,7 +3334,6 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       process.dispatcher.registerModule(dbghelp.name, dbghelp.exports);
       for (const dll of [ifc20.name, ...ifc20.aliases]) process.dispatcher.registerModule(dll, ifc20.exports);
       process.dispatcher.registerModule(gdiplus.name, gdiplus.exports);
-      process.dispatcher.registerModule(bass.name, bass.exports);
       process.dispatcher.registerModule(galaxy.name, galaxy.exports);
       process.dispatcher.registerModule(d3d8.name, d3d8.exports);
       process.dispatcher.registerModule(d3dim700.name, d3dim700.exports);
