@@ -10,13 +10,13 @@ import { WsaFailure, WsaSocketTable } from "./wsa-network";
 import { createWsaActorTable } from "./wsa-actor-table";
 import { getSocketActorClient } from "../core/process-network";
 import { makeNamespaceExports } from "./wsa-namespace";
-import { getWsaOverlapped } from "./wsa-overlapped";
 import { makeNetworkSocketExports } from "./wsa-network-api";
 import { readText } from "../winapi/guest";
 import { exports32, memory32 } from "../winapi/guest32";
 import { layOut } from "../winapi/ws2_32/block";
 import { hostAt, layHost, layProtocol, layService, lookUp, NAME_EXPORTS, type Found } from "../winapi/ws2_32/names";
 import { NameGuest32 } from "../winapi/ws2_32/names-guest32";
+import { requestsOf } from "../winapi/ws2_32/requests-guest32";
 import { findProtocol, findService } from "../winapi/ws2_32/services";
 import { INET, INET6 } from "../winapi/ws2_32/socket-addresses";
 import { after, readBytes } from "../winapi/ws2_32/socket-guest";
@@ -262,7 +262,7 @@ export function hasWsaSocket(process: Process, socket: number): boolean {
 }
 export function cancelWsaIo(process: Process, socket: number, overlapped = 0, thread?: number): number | null {
     const table = getWsaNativeSocketTable(process, socket);
-    return table ? getWsaOverlapped(table, process).cancel(socket, overlapped, thread) : null;
+    return table ? requestsOf(table, process).cancel(socket, overlapped, thread) : null;
 }
 /** Both DLLs are views of the same per-process provider and per-thread last-error state. */
 /** Read-only lookup for Win32 socket-handle bridges; never initializes Winsock. */

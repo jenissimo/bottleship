@@ -4,7 +4,7 @@ import {System} from '../../src/worker/core/system';
 import {Mem} from '../../src/worker/core/memory/mem-accessor';
 import {AddressSpace} from '../../src/worker/core/memory/address-space';
 import {getWsaProcessState,makeSocketExports} from '../../src/worker/modules/wsa-stub-shared';
-import {getWsaOverlapped} from '../../src/worker/modules/wsa-overlapped';
+import {requestsOf} from '../../src/worker/winapi/ws2_32/requests-guest32';
 import {exports as fileIo,resetFileIoState} from '../../src/worker/modules/kernel32/file-io';
 import {WsaFailure,WSA} from '../../src/worker/modules/wsa-network';
 import {reserveControlApc} from '../../src/worker/modules/wsa-control-apc';
@@ -33,8 +33,7 @@ test('interface control overlapped publication signals its event after fresh own
  expect(get(ov)).toBe(0);expect(get(ov+4)).toBe(152);expect(get(ov+8)).toBe(0xaaaa);expect(e.signaled).toBe(true);expect(get(out)).toBe(0x13);expect(foreign[out]).toBe(0);
 });
 test('control query is independent of a pending receive on the same file object',async()=>{
- event();const provider=getWsaOverlapped(state.table,owner);
- provider.issue(socket,ov+64,0,'read',()=>{throw new WsaFailure(WSA.EWOULDBLOCK);},()=>[]);
+ event();requestsOf(state.table,owner).issue({ socket: socket, overlapped: ov+64, lane: 'read', begin: () => () => { throw new WsaFailure(WSA.EWOULDBLOCK); } });
  expect(answer(ioctl())).toBe(-1);expect(error).toBe(997);await tick();expect(get(ov)).toBe(0);expect(get(ov+64)).toBe(259);
 });
 test('short control output completes with STATUS_BUFFER_TOO_SMALL and WSAEFAULT',async()=>{

@@ -9,7 +9,7 @@ import { getWsaProcessState, wsaAsyncTaskCounter } from "../../src/worker/module
 import { WsaSocketTable, WsaFailure, WSA } from "../../src/worker/modules/wsa-network";
 import { WsaActorKernel } from "../../src/worker/modules/wsa-actor-kernel";
 import { createWsaActorTable } from "../../src/worker/modules/wsa-actor-table";
-import { getWsaOverlapped } from "../../src/worker/modules/wsa-overlapped";
+import { requestsOf } from "../../src/worker/winapi/ws2_32/requests-guest32";
 import { reserveControlApc } from "../../src/worker/modules/wsa-control-apc";
 import {
     captureWinsockSavestate, restoreWinsockSavestate, registerWinsockSavestate,
@@ -339,9 +339,8 @@ describe("winsock idle participant", () => {
     test("an unfinished overlapped request refuses the save and a finished one does not", async () => {
         const env = environment(), s = env.open();
         s.call(s.ws2_32, "WSAStartup", [0x0202, 0x1000]);
-        const socket = s.call(s.ws2_32, "socket", [2, 2, 17]), provider = getWsaOverlapped(s.state.table, s.process);
-        const answer = provider.issue(socket, 0x7000, 0, "read", () => { throw new WsaFailure(WSA.EWOULDBLOCK); }, () => []);
-        expect(answer.error).toBe(997);
+        const socket = s.call(s.ws2_32, "socket", [2, 2, 17]), requests = requestsOf(s.state.table, s.process);
+        expect(requests.issue({ socket: socket, overlapped: 0x7000, lane: "read", begin: () => () => { throw new WsaFailure(WSA.EWOULDBLOCK); } })).toBeUndefined();
         expect(() => s.capture()).toThrow(`${NOT_IDLE}overlapped request 0x7000 on socket 0x${socket.toString(16)}`);
         expect(s.call(s.ws2_32, "closesocket", [socket])).toBe(0);
         expect(() => s.capture()).toThrow(`${NOT_IDLE}overlapped request 0x7000 on socket 0x${socket.toString(16)}`);

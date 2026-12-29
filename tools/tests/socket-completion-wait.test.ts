@@ -1,14 +1,14 @@
 import { beforeEach, afterEach, expect, test } from 'bun:test';
 import { socketCompletionWait } from '../../src/worker/modules/kernel32/socket-completion-wait';
 import { getWsaProcessState } from '../../src/worker/modules/wsa-stub-shared';
-import { getWsaOverlapped } from '../../src/worker/modules/wsa-overlapped';
+import { requestsOf } from '../../src/worker/winapi/ws2_32/requests-guest32';
 import { WsaFailure, WSA } from '../../src/worker/modules/wsa-network';
 import { Process } from '../../src/worker/core/process';
 import { System } from '../../src/worker/core/system';
 import { Mem } from '../../src/worker/core/memory/mem-accessor';
 const system = System.getInstance(), saved = system.process;
 let ram: Uint8Array, owner: Process, resets: Set<() => void>, socket: number;
-const state = () => getWsaProcessState(owner), provider = () => getWsaOverlapped(state().table, owner);
+const state = () => getWsaProcessState(owner), provider = () => requestsOf(state().table, owner);
 const drain = async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); };
 beforeEach(() => {
     ram = new Uint8Array(0x10000); Mem.bind(() => ram); resets = new Set();
@@ -18,7 +18,7 @@ beforeEach(() => {
         onReset: (fn: () => void) => { resets.add(fn); return () => resets.delete(fn); },
     } as unknown as Process; system.process = owner;
     socket = state().table.socket(2, 2, 17);
-    provider().issue(socket, 0x1000, 0, 'read', () => { throw new WsaFailure(WSA.EWOULDBLOCK); }, () => []);
+    provider().issue({ socket: socket, overlapped: 0x1000, lane: 'read', begin: () => () => { throw new WsaFailure(WSA.EWOULDBLOCK); } });
 });
 afterEach(async () => {
     owner.resetGeneration++; for (const reset of [...resets]) reset();

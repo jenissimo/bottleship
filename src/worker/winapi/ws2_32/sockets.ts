@@ -9,12 +9,10 @@ import { addressOutput, INET, IPX, readAddress } from "./socket-addresses";
 import { after, dword, probe, readBytes, readU32, reject, socketCall, type Answer, type Need, type Output, type SocketFunction, type SocketGuest } from "./socket-guest";
 import { SOCKET_OPTION_EXPORTS } from "./socket-options";
 import { STARTUP_EXPORTS } from "./startup";
-import { receiveAttempt, waitOperation } from "./waiting";
+import { receiveAttempt, STREAM_PART, waitOperation } from "./waiting";
 
 const STREAM = 1, DATAGRAM = 2, RAW = 3;
 const MSG_OOB = 1, MSG_DONTROUTE = 4;
-/** What a stream takes in one go. */
-const STREAM_PART = 16384;
 
 /** What a call that sends to an address needs the network for. */
 export function needOfDestination({ memory, sockets }: SocketGuest, operation: string, socket: number, name: number, length: number): NetworkConsentReason | null {
@@ -203,7 +201,7 @@ const select: SocketFunction = ({ memory, sockets }, _count, read, write, except
     });
 };
 
-const toDestination = (operation: string, first: number): Need => (guest, ...args) => needOfDestination(guest, operation, args[0]!, args[first]!, args[first + 1]!);
+export const toDestination = (operation: string, first: number): Need => (guest, ...args) => needOfDestination(guest, operation, args[0]!, args[first]!, args[first + 1]!);
 
 export const SOCKET_EXPORTS: SharedExports<SocketGuest> = {
     ...STARTUP_EXPORTS, ...SOCKET_OPTION_EXPORTS,

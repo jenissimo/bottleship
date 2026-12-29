@@ -2,33 +2,30 @@
 import type { Process } from "../core/process";
 import { wsaProtocols, protocolInfoSize, protocolInfo, protocolOf } from "./wsa-catalog";
 import type { WsaActorTable } from "./wsa-actor-table";
-import { getWsaOverlapped, type WsaIoResult } from "./wsa-overlapped";
 import { Mem } from "../core/memory/mem-accessor";
-import { writeGuestCode } from "../core/memory/guest-code";
-import { isValidAddress, isValidUserAddress } from "../core/memory/address-guard";
-import { getVirtualNetworkTopology, encodeInterfaceList, INTERFACE_INFO_SIZE } from "../net/virtual-topology";
+import { isValidAddress } from "../core/memory/address-guard";
 import { System } from "../core/system";
 import type { DeferredWrite, ThunkImplementation, ThunkResult } from "../core/thunking/thunk-dispatcher";
 import { WsaSocketTable, WsaFailure, WSA, type WsaAddress, type WsaPacket, type WsaEventTarget } from "./wsa-network";
 import { wsaEventNotifier } from "./wsa-event-notify";
-import { socketFile } from "../winapi/kernel32/completion-ports";
-import { ports32 } from "../winapi/kernel32/completion-ports32";
-import { reserveControlApc } from "./wsa-control-apc";
 import { gateNetworkThunk } from "../net/network-consent";
 import { exports32, memory32 } from "../winapi/guest32";
 import { CONVERSION_EXPORTS } from "../winapi/ws2_32/conversions";
+import { EXTENSION_EXPORTS } from "../winapi/ws2_32/extensions";
+import { IOCTL_EXPORTS } from "../winapi/ws2_32/ioctl";
+import { OVERLAPPED_SOCKET_EXPORTS } from "../winapi/ws2_32/overlapped";
+import { RequestGuest32 } from "../winapi/ws2_32/requests-guest32";
 import { addressOutput, encodeAddress, readAddress } from "../winapi/ws2_32/socket-addresses";
-import { probe, readBytes, readU32 } from "../winapi/ws2_32/socket-guest";
-import { deferredOutput, deferredWrites, SocketGuest32, type WsaErrorSetter } from "../winapi/ws2_32/socket-guest32";
+import { probe, readU32 } from "../winapi/ws2_32/socket-guest";
+import { deferredOutput, deferredWrites, type WsaErrorSetter } from "../winapi/ws2_32/socket-guest32";
 import { needOfDestination, openSocket, SOCKET_EXPORTS } from "../winapi/ws2_32/sockets";
 import type { WsaStartupCount } from "../winapi/ws2_32/startup";
-import { receiveAttempt, waitOperation, type ReceiveAttempt } from "../winapi/ws2_32/waiting";
+import { waitOperation } from "../winapi/ws2_32/waiting";
 
 interface Prepared { value: number; writes?: DeferredWrite[]; error?: number; }
 function fail(code: number): never { throw new WsaFailure(code); }
 const guard = (address: number, size: number, write = false): void => probe(memory32, address, size, write);
 const u32 = (address: number): number => readU32(memory32, address);
-const bytes = (address: number, size: number): Uint8Array => readBytes(memory32, address, size);
 function dword(address: number, value: number): DeferredWrite { return { address, value, size: 4 }; }
 function publish(result: Prepared, deferred: boolean): number | ThunkResult {
     if (deferred) return { value: result.value, deferredWrites: result.writes };
@@ -63,12 +60,12 @@ function adapt(counter: WsaStartupCount, setError: WsaErrorSetter,
         } catch (e) { return failed(e); }
     };
 }
-function mapPrepared<T>(result: T | Promise<T>, prepare: (value: T) => Prepared): Prepared | Promise<Prepared> {
-    return result instanceof Promise ? result.then(prepare) : prepare(result);
-}
 export function makeNetworkSocketExports(table: WsaSocketTable, setError: WsaErrorSetter, counter: WsaStartupCount,
     process?: Process): Record<string, ThunkImplementation> {
-    const guest = new SocketGuest32(table, setError, counter), api = exports32({ ...SOCKET_EXPORTS, ...CONVERSION_EXPORTS }, guest);
+    const guest = new RequestGuest32(table, setError, counter, process, () => api);
+    const api: Record<string, ThunkImplementation> = exports32({
+        ...SOCKET_EXPORTS, ...CONVERSION_EXPORTS, ...OVERLAPPED_SOCKET_EXPORTS, ...IOCTL_EXPORTS, ...EXTENSION_EXPORTS,
+    }, guest);
     for (const wide of [false, true]) api[wide ? "WSASocketW" : "WSASocketA"] = adapt(counter, setError, a => {
         let [af, type, protocol] = a.map(v => v | 0);
         if (a[3]) {
@@ -257,114 +254,6 @@ export function makeNetworkSocketExports(table: WsaSocketTable, setError: WsaErr
             return result instanceof Promise ? result.then(prepare, failure) : prepare(result);
         } catch (error) { return failure(error); }
     });
-    const extensionPointer = (name: string, argc: number): number => {
-        const owner = process ?? System.getInstance().process;
-        if (!owner?.dispatcher) fail(WSA.ENOBUFS);
-        const dispatcher = owner.dispatcher, generator = owner.thunkGenerator;
-        let pointer = generator.getExportAddress("__winsock:" + name);
-        if (!pointer) {
-            const stub = generator.allocateOneStub("__winsock", name, argc, "stdcall", argc * 4);
-            writeGuestCode(owner.getCurrentMemory(), stub.code, stub.address); pointer = stub.address;
-        }
-        dispatcher.register("__winsock", name, api[name]); return pointer;
-    };
-    api.WSAIoctl = adapt(counter, setError, a => {
-        const s = table.get(a[0]);
-        if ((a[1] >>> 0) === 0x9800000c && (s.af === 2 || s.af === 23) && (s.type === 1 || s.type === 2)) {
-            // Native validates the three required arguments before selecting the TCP/UDP provider.
-            // The UDP provider consumes only a BOOLEAN; the non-NULL byte-count and output are unused.
-            if (!a[2] || !(a[3] >>> 0) || !a[6]) fail(WSA.EFAULT);
-            if (s.type !== 2) fail(WSA.EINVAL);
-            const memory = Mem.getView()!;
-            if (!isValidUserAddress(memory, a[2], 1, "r")) fail(WSA.EFAULT);
-            table.setUdpConnReset(a[0], Mem.readUint8(a[2]) !== 0);
-            if (!s.overlapped || !a[7]) return { value: 0, error: 0 };
-            if (!isValidUserAddress(memory, a[7], 20, "rw") ||
-                (a[8] && !isValidUserAddress(memory, a[8], 1, "rx"))) fail(WSA.EFAULT);
-            // The physical toggle precedes the measured IOCP+routine rejection. That error
-            // initializes only Internal and promises neither an APC nor an IOCP packet.
-            Mem.writeUint32(a[7], 259);
-            if (a[8] && ports32.isBound(socketFile(table, a[0]))) fail(WSA.EINVAL);
-            const event = u32(a[7] + 16);
-            const deferred = !a[8] && !(event & 1) && !(event & ~3) && ports32.isBound(socketFile(table, a[0]));
-            const provider = overlap(), lease = table.acquireNativeIo(a[0]);
-            return provider.issue(a[0], a[7], a[8], "control", () => ({ bytes: 0, flags: 0, writes: [] }),
-                () => [], true, undefined,
-                { nativeIoLease: lease, initializePending: false, immediateErrorHasNoCompletion: true,
-                    deferStatusUntilDequeue: deferred, deferStatusWhenImmediate: deferred });
-        }
-        if ((a[1] >>> 0) === 0x4004747f) {
-            // Query outputs are distinct from stream I/O and never bind the socket.
-            // Native probes the complete caller capacity, then copies whole records.
-            if (!a[6]) fail(WSA.EFAULT);
-            const interfaces = encodeInterfaceList(getVirtualNetworkTopology(table.network));
-            const family = s.af, synchronous = !s.overlapped, capacity = a[5] >>> 0;
-            // Capture only host-owned output and scalar faults; a delayed completion
-            // must not probe whichever process happens to own the global Mem binding.
-            const prepared = (() => {
-                const memory = Mem.getView()!;
-                let fault = 0;
-                if (a[3] && !isValidUserAddress(memory, a[2], a[3] >>> 0, "r")) fault = WSA.EFAULT;
-                else if (family !== 2) fault = WSA.EINVAL;
-                else if (capacity && !isValidUserAddress(memory, a[4], capacity, "rw")) fault = WSA.EFAULT;
-                const count = Math.min(interfaces.length, Math.floor(capacity / INTERFACE_INFO_SIZE) * INTERFACE_INFO_SIZE);
-                const result: WsaIoResult = { bytes: capacity < interfaces.length ? 0 : interfaces.length, flags: 0,
-                    writes: deferredWrites(a[4], interfaces.subarray(0, count)),
-                    ...(capacity < interfaces.length ? { error: WSA.EFAULT, status: 0xc0000023 } : {}) };
-                return { fault, result };
-            })();
-            const query = (): WsaIoResult => { if (prepared.fault) fail(prepared.fault); return prepared.result; };
-            if (!a[7]) {
-                let result: WsaIoResult;
-                try { result = query(); }
-                catch (error) { if (!(error instanceof WsaFailure)) throw error; result = { bytes: 0, flags: 0, writes: [], error: error.code }; }
-                // An inaccessible non-NULL byte-count pointer faults only after the query copied its output.
-                publish({ value: 0, writes: result.writes }, false);
-                if (!isValidUserAddress(Mem.getView()!, a[6], 4, "rw")) fail(WSA.EFAULT);
-                return { value: result.error ? -1 : 0, error: result.error ?? 0, writes: [dword(a[6], result.bytes)] };
-            }
-            if (!isValidUserAddress(Mem.getView()!, a[7], 20, "rw") ||
-                (a[8] && !isValidUserAddress(Mem.getView()!, a[8], 1, "rx"))) fail(WSA.EFAULT);
-            const event = u32(a[7] + 16), returnedWritable = isValidUserAddress(Mem.getView()!, a[6], 4, "rw");
-            const provider = overlap(), completionApc = synchronous && a[8] ? reserveControlApc(process ?? System.getInstance().process!) : undefined;
-            let lease: ReturnType<WsaSocketTable['acquireNativeIo']>;
-            try { lease = table.acquireNativeIo(a[0]); } catch (error) { completionApc?.onDiscard?.(); throw error; }
-            return provider.issue(a[0], a[7], a[8], "control", query,
-                result => [dword(a[6], result.bytes)], true, undefined,
-                { nativeIoLease: lease, completionApc, forcePending: !synchronous || !returnedWritable,
-                    deferStatusUntilDequeue: !a[8] && !(event & 1) && !(event & ~3) && ports32.isBound(socketFile(table, a[0])),
-                    suppressRoutineOnError: synchronous, completionBytes: synchronous ? () => 0 : undefined,
-                    immediateErrorHasNoCompletion: true });
-        }
-        guard(a[6], 4, true);
-        if ((a[1] >>> 0) === 0xc8000006) {
-            if (a[3] < 16 || a[5] < 4) fail(WSA.EFAULT); guard(a[4], 4, true);
-            const guid = bytes(a[2], 16), view = new DataView(guid.buffer), id = view.getUint32(0, true);
-            const legacyTail = [0xac, 0xcb, 0xcf, 0x11, 0x95, 0xca, 0, 0x80, 0x5f, 0x48, 0xa1, 0x92];
-            const matches = (tail: number[]) => tail.every((v, i) => v === guid[i + 4]);
-            const extension = matches(legacyTail) && id === 0xb5367df0 ? ["TransmitFile", 7] :
-                matches(legacyTail) && id === 0xb5367df1 ? ["AcceptEx", 8] :
-                matches(legacyTail) && id === 0xb5367df2 ? ["GetAcceptExSockaddrs", 8] :
-                id === 0x25a207b9 && matches([0xf3,0xdd,0x60,0x46,0x8e,0xe9,0x76,0xe5,0x8c,0x74,0x06,0x3e]) ? ["ConnectEx", 7] :
-                id === 0x7fda2e11 && matches([0x30,0x86,0x6f,0x43,0xa0,0x31,0xf5,0x36,0xa6,0xee,0xc1,0x57]) ? ["DisconnectEx", 4] : null;
-            if (!extension) fail(WSA.EINVAL);
-            const pointer = extensionPointer(extension[0] as string, extension[1] as number);
-            return { value: 0, error: 0, writes: [dword(a[4], pointer), dword(a[6], 4)] };
-        }
-        if (a[7] || a[8]) fail(WSA.EOPNOTSUPP);
-        if ((a[1] >>> 0) === 0x8004667e) {
-            if (a[3] < 4) fail(WSA.EFAULT);
-            table.setNonBlocking(s.id, u32(a[2]) !== 0);
-            return { value: 0, writes: [dword(a[6], 0)] };
-        }
-        if ((a[1] >>> 0) === 0x4004667f) {
-            if (a[5] < 4) fail(WSA.EFAULT);
-            guard(a[4], 4, true);
-            return { value: 0, error: s.type === 2 && internetDataProvider(s) ? 0 : undefined,
-                writes: [dword(a[4], table.bytesAvailable(s.id)), dword(a[6], 4)] };
-        }
-        fail(WSA.EOPNOTSUPP);
-    });
     api.WSAAsyncSelect = adapt(counter, setError, a => {
         table.get(a[0]);
         if ((a[3] & ~0x3f) || (a[3] && (!a[1] || !a[2]))) fail(WSA.EINVAL);
@@ -388,276 +277,9 @@ export function makeNetworkSocketExports(table: WsaSocketTable, setError: WsaErr
         const events = table.enumEvents(a[0]);
         return { value: 0, writes: [dword(a[2], events.mask), ...events.errors.map((v, i) => dword(a[2] + 4 + i * 4, v))] };
     });
-    const buffers = (ptr: number, count: number, writing: boolean): Array<{ ptr: number; length: number }> => {
-        if (!count || count > 1024) fail(WSA.EINVAL);
-        guard(ptr, count * 8);
-        let total = 0;
-        return Array.from({ length: count }, (_, i) => {
-            const length = u32(ptr + i * 8), target = u32(ptr + i * 8 + 4);
-            total += length;
-            if (total > 0xffffffff) fail(WSA.EINVAL);
-            if (length) guard(target, length, writing);
-            return { ptr: target, length };
-        });
-    };
-    const overlap = () => {
-        const owner = process ?? System.getInstance().process;
-        if (!owner) fail(WSA.EFAULT);
-        return getWsaOverlapped(table, owner);
-    };
-    const validateOverlapped = (ov: number, routine: number): void => {
-        guard(ov, 20, true);
-        if (routine) {
-            const memory = Mem.getView()!;
-            if (!isValidAddress(memory, routine, 1, "rx")) fail(WSA.EFAULT);
-        }
-    };
-    const issueSocketIo = (socket: number, ov: number, routine: number, direction: "read" | "urgent" | "write",
-        attempt: (operation: WsaSocketTable) => WsaIoResult, immediateWrites: (result: WsaIoResult) => DeferredWrite[]): Prepared | Promise<Prepared> => {
-        const provider = overlap(), state = table.get(socket), synchronous = !state.overlapped;
-        const warningReturn = direction !== "write" && state.af !== 6 ? (result: WsaIoResult) => result.error === WSA.EMSGSIZE ? 997 : undefined : undefined;
-        const lease = table.acquireNativeIo(socket);
-        const answer = provider.issue(socket, ov, routine, direction, () => attempt(lease.table), immediateWrites, true, undefined,
-            { nativeIoLease: lease, cancellable: !synchronous, immediateReturnError: warningReturn, completionBytes: synchronous ? () => 0 : undefined, immediateErrorHasNoCompletion: true });
-        if (!synchronous || answer.error !== 997) return answer;
-        // FILE_SYNCHRONOUS_IO_NONALERT blocks even with an OVERLAPPED. Native Winsock
-        // ignores FIONBIO/timeouts here and does not expose this operation to CancelIoEx.
-        return new Promise(resolve => {
-            const observed = provider.observeCompletion(socket, ov, result => {
-                const error = warningReturn?.(result) ?? result.error ?? 0;
-                resolve({ value: error ? -1 : 0, error, writes: error && error !== result.error ? [] : immediateWrites(result) });
-            });
-            if (!observed) fail(WSA.EINVAL);
-        });
-    };
-    const booleanIo = (answer: { value: number; error?: number; writes?: DeferredWrite[] }): Prepared =>
-        ({ ...answer, value: answer.value === 0 ? 1 : 0 });
-    api.AcceptEx = adapt(counter, setError, a => {
-        const listener = table.get(a[0]), target = table.get(a[1]), size = listener.af === 23 ? 28 : 16;
-        if (listener.type !== 1 || listener.state !== "listening" || target.af !== listener.af || target.type !== 1 || target.local || target.state !== "new") fail(WSA.EINVAL);
-        if (a[4] < size + 16 || a[5] < size + 16) fail(WSA.EFAULT);
-        const extent = a[3] + a[4] + a[5];
-        if (extent > 0xffffffff) fail(WSA.EFAULT); guard(a[2], extent, true);
-        if (a[6]) guard(a[6], 4, true);
-        validateOverlapped(a[7], 0);
-        const provider = overlap(), listenerLease = table.acquireNativeIo(a[0], "accept");
-        let targetLease: ReturnType<WsaSocketTable["acquireNativeIo"]>;
-        try { targetLease = table.acquireNativeIo(a[1], "acceptTarget"); } catch (error) { listenerLease.release(); throw error; }
-        const incoming = listenerLease.table, destination = targetLease.table;
-        const lease = { table: incoming, release() { targetLease.release(); listenerLease.release(); } };
-        let accepted = false;
-        const attempt = (): WsaIoResult => {
-            if (!incoming.isValid(a[0]) || !destination.isValid(a[1])) fail(995);
-            if (!accepted) { incoming.acceptInto(a[0], destination, a[1]); accepted = true; }
-            const socket = destination.get(a[1]), packet = a[3] ? destination.receive(a[1], a[3]) : { data: new Uint8Array(0) };
-            const local = a[2] + a[3], remote = local + a[4];
-            return { bytes: packet.data.length, flags: 0, writes: [...deferredWrites(a[2], packet.data),
-                dword(local, size), ...deferredWrites(local + 16, encodeAddress(socket.local!)),
-                dword(remote, size), ...deferredWrites(remote + 16, encodeAddress(socket.peer!))] };
-        };
-        return booleanIo(provider.issue(a[0], a[7], 0, "read", attempt, result => a[6] ? [dword(a[6], result.bytes)] : [], true, undefined, { nativeIoLease: lease }));
-    }, 0);
-    api.GetAcceptExSockaddrs = (_ctx, _mem, a) => {
-        try {
-            const local = a[0] + a[1], remote = local + a[2];
-            guard(local, a[2]); guard(remote, a[3]);
-            for (const pointer of [a[4], a[5], a[6], a[7]]) guard(pointer, 4, true);
-            const localSize = u32(local), remoteSize = u32(remote);
-            if (localSize + 16 > a[2] || remoteSize + 16 > a[3]) fail(WSA.EFAULT);
-            publish({ value: 0, writes: [dword(a[4], local + 16), dword(a[5], localSize), dword(a[6], remote + 16), dword(a[7], remoteSize)] }, false);
-        } catch (error) { if (!(error instanceof WsaFailure)) throw error; setError(error.code); }
-        return 0;
-    };
-    api.ConnectEx = adapt(counter, setError, a => {
-        const socket = table.get(a[0]);
-        if (socket.type !== 1 || !socket.local) fail(WSA.EINVAL);
-        if (socket.state === "connected") fail(WSA.EISCONN);
-        const peer = address(a[1], a[2]), data = bytes(a[3], a[4]);
-        if (a[5]) guard(a[5], 4, true);
-        validateOverlapped(a[6], 0);
-        const provider = overlap(), lease = table.acquireNativeIo(a[0], "connect"), operation = lease.table, originalLocal = socket.local;
-        let started = false, sent = 0;
-        const attempt = (): WsaIoResult => {
-            if (!started) {
-                started = true; operation.get(a[0]).originalLocal = originalLocal;
-                try { operation.connect(a[0], peer); } catch (error) {
-                    if (!(error instanceof WsaFailure) || error.code !== WSA.EWOULDBLOCK) throw error;
-                }
-            }
-            const current = operation.get(a[0]);
-            if (current.error) fail(current.error);
-            if (current.state !== "connected") fail(WSA.EWOULDBLOCK);
-            while (sent < data.length) sent += operation.send(a[0], data.subarray(sent, Math.min(sent + 16384, data.length)));
-            current.connectContextPending = true; current.connectExCompleted = true;
-            return { bytes: sent, flags: 0, writes: [] };
-        };
-        return booleanIo(provider.issue(a[0], a[6], 0, "write", attempt, result => a[5] ? [dword(a[5], result.bytes)] : [], false, () => operation.cancelConnect(a[0]), { nativeIoLease: lease }));
-    }, 0);
-    api.DisconnectEx = adapt(counter, setError, a => {
-        table.get(a[0]); if (a[2] & ~2 || a[3]) fail(WSA.EINVAL);
-        const attempt = (operation: WsaSocketTable): WsaIoResult => { operation.disconnect(a[0], !!(a[2] & 2)); return { bytes: 0, flags: 0, writes: [] }; };
-        if (!a[1]) return mapPrepared(waitOperation(table, a[0], () => attempt(table)), () => ({ value: 1, error: 0 }));
-        validateOverlapped(a[1], 0);
-        const provider = overlap(), lease = table.acquireNativeIo(a[0], "disconnect");
-        return booleanIo(provider.issue(a[0], a[1], 0, "write", () => attempt(lease.table), () => [], true, undefined, { nativeIoLease: lease }));
-    }, 0);
-    api.TransmitFile = adapt(counter, setError, a => {
-        const socket = table.get(a[0]), flags = a[6] >>> 0, ov = a[4];
-        if (socket.type !== 1 || socket.state !== "connected") fail(WSA.ENOTCONN);
-        if ((flags & ~0x37) || ((flags & 2) && !(flags & 1)) || ((flags & 0x30) === 0x30)) fail(WSA.EINVAL);
-        if (ov) validateOverlapped(ov, 0);
-        const extra = a[5] ? bytes(a[5], 16) : new Uint8Array(16), view = new DataView(extra.buffer);
-        const head = bytes(view.getUint32(0, true), view.getUint32(4, true));
-        const tail = bytes(view.getUint32(8, true), view.getUint32(12, true));
-        const system = System.getInstance(), vfs = system.fileSystem;
-        const file = a[1] ? system.resourceProvider.getFileHandle(a[1])?.vfsHandle : undefined;
-        if (a[1] && !file) fail(6);
-        if (file && !(file.access & 0x80000001)) fail(5);
-        const offset = file ? ov ? u32(ov + 8) + u32(ov + 12) * 0x100000000 : vfs.tell(file) : 0;
-        if (!Number.isSafeInteger(offset) || offset < 0) fail(WSA.EINVAL);
-        const available = file ? Math.max(0, vfs.getFileSize(file.path) - offset) : 0;
-        const fileLength = file ? Math.min(a[2] || available, available) : 0;
-        if (fileLength + head.length + tail.length > 0x7ffffffe) fail(WSA.EINVAL);
-        const cursor = file ? vfs.duplicateHandle(file, offset) : undefined;
-        const generation = table.generation, provider = ov ? overlap() : undefined;
-        const lease = ov ? table.acquireNativeIo(a[0], "transmit") : undefined, operation = lease?.table ?? table;
-        let phase = 0, position = 0, sent = 0, fileSent = 0;
-        let chunk: Uint8Array | undefined, reading = false, readError = 0;
-        const chunkSize = Math.min(a[3] || 65536, 65536);
-        const attempt = (): WsaIoResult => {
-            try {
-                if (generation !== table.generation) fail(995);
-                if (readError) fail(readError);
-                while (phase < 3) {
-                    let buffer: Uint8Array;
-                    if (phase === 1) {
-                        if (fileSent >= fileLength) { phase++; position = 0; continue; }
-                        if (!chunk) {
-                            if (reading) fail(WSA.EWOULDBLOCK);
-                            const count = Math.min(chunkSize, fileLength - fileSent);
-                            const cached = vfs.readSync(cursor!, count, "park-preferred");
-                            if (cached === null) {
-                                reading = true;
-                                void vfs.read(cursor!, count).then(data => {
-                                    if (generation !== table.generation) return;
-                                    reading = false; chunk = data.slice();
-                                    if (!chunk.length) readError = 38;
-                                    provider?.resume();
-                                }, () => { if (generation === table.generation) { reading = false; readError = 30; provider?.resume(); } });
-                                fail(WSA.EWOULDBLOCK);
-                            }
-                            chunk = cached.slice();
-                            if (!chunk.length) fail(38);
-                        }
-                        buffer = chunk;
-                    } else buffer = phase === 0 ? head : tail;
-                    if (position === buffer.length) { if (phase === 1) chunk = undefined; else phase++; position = 0; continue; }
-                    const count = operation.send(a[0], buffer.subarray(position, Math.min(position + 16384, buffer.length)));
-                    position += count; sent += count; if (phase === 1) fileSent += count;
-                }
-                if (flags & 1) operation.disconnect(a[0], !!(flags & 2));
-                return { bytes: sent, flags: 0, writes: [] };
-            } catch (error) {
-                if (!(error instanceof WsaFailure) || error.code === WSA.EWOULDBLOCK) throw error;
-                return { bytes: sent, flags: 0, writes: [], error: error.code };
-            }
-        };
-        if (ov) return booleanIo(provider!.issue(a[0], ov, 0, "write", attempt, () => [], true, undefined, { nativeIoLease: lease }));
-        return mapPrepared(waitOperation(table, a[0], attempt, { timeout: socket.sendTimeout, poll: true, always: true }),
-            result => ({ value: result.error ? 0 : 1, error: result.error ?? 0 }));
-    }, 0);
-    for (const to of [false, true]) {
-        api[to ? "WSASendTo" : "WSASend"] = adapt(counter, setError, a => {
-            const s = table.get(a[0]), oi = to ? 7 : 5, ov = a[oi], routine = a[oi + 1];
-            if (!ov && routine) fail(WSA.EINVAL);
-            if (a[4] & ~5) fail(WSA.EOPNOTSUPP);
-            if (a[3]) guard(a[3], 4, true); else if (!ov) fail(WSA.EFAULT);
-            const bufs = buffers(a[1], a[2], false);
-            const total = bufs.reduce((sum, b) => sum + b.length, 0);
-            if (s.type !== 1 && total > table.maxMessageSize(s.id)) fail(WSA.EMSGSIZE);
-            const data = new Uint8Array(ov ? total : s.type === 1 ? Math.min(total, 16384) : total);
-            let offset = 0;
-            for (const b of bufs) {
-                const count = Math.min(b.length, data.length - offset);
-                if (count) data.set(bytes(b.ptr, count), offset);
-                offset += count; if (offset === data.length) break;
-            }
-            const dst = to && a[5] ? address(a[5], a[6] | 0) : undefined;
-            if (!ov) return mapPrepared(waitOperation(table, a[0], () => table.send(a[0], data, dst, a[4]), { timeout: s.sendTimeout, poll: true }),
-                count => ({ value: 0, error: 0, writes: [dword(a[3], count)] }));
-            validateOverlapped(ov, routine);
-            let sent = 0, attemptedEmpty = false;
-            const attempt = (operation: WsaSocketTable): WsaIoResult => {
-                const current = operation.get(a[0]), stream = current.type === 1;
-                if(!stream && !dst && !current.peer)fail(WSA.ENOTCONN);
-                while (sent < data.length || (!data.length && !attemptedEmpty)) {
-                    const end = stream ? Math.min(sent + 16384, data.length) : data.length;
-                    const flags = end === data.length ? a[4] : a[4] & ~1;
-                    const count = operation.send(a[0], data.subarray(sent, end), dst, flags);
-                    attemptedEmpty = true; sent += count;
-                    if (!count && sent < data.length) fail(WSA.EWOULDBLOCK);
-                }
-                return { bytes: sent, flags: 0, writes: [] };
-            };
-            return issueSocketIo(a[0], ov, routine, "write", attempt,
-                result => a[3] ? [dword(a[3], result.bytes)] : []);
-        });
-        api[to ? "WSARecvFrom" : "WSARecv"] = adapt(counter, setError, a => {
-            const s = table.get(a[0]), oi = to ? 7 : 5, ov = a[oi], routine = a[oi + 1];
-            if (!ov && routine) fail(WSA.EINVAL);
-            if (a[3]) guard(a[3], 4, true); else if (!ov) fail(WSA.EFAULT);
-            guard(a[4], 4, true);
-            const flags = u32(a[4]), bufs = buffers(a[1], a[2], true), family = s.af;
-            const total = bufs.reduce((sum, b) => sum + b.length, 0);
-            const out = to ? outputAddress(a[5], a[6], s.af, s.extendedAddress) : () => [];
-            const receive = receiveAttempt(table, a[0], total, flags);
-            const prepare = (packet: WsaPacket): WsaIoResult => {
-                const writes: DeferredWrite[] = [];
-                let offset = 0;
-                for (const b of bufs) {
-                    const part = packet.data.subarray(offset, offset + b.length);
-                    writes.push(...deferredWrites(b.ptr, part)); offset += part.length;
-                }
-                const resultFlags = family === 6 ? packet.truncated ? 0x8000 : flags & 1 : 0;
-                writes.push(dword(a[4], resultFlags), ...out(packet.from));
-                return { bytes: packet.data.length, flags: resultFlags, error: packet.truncated ? WSA.EMSGSIZE : 0, writes };
-            };
-            if (!ov) return mapPrepared(waitOperation(table, a[0], receive, { timeout: s.receiveTimeout, partial: receive.partial }), packet => {
-                const result = prepare(packet);
-                return { value: result.error ? -1 : 0, error: result.error, writes: [...result.writes, dword(a[3], result.bytes)] };
-            });
-            validateOverlapped(ov, routine);
-            if(s.af !== 6 && !Mem.writeUint32(a[4],0)) fail(WSA.EFAULT);
-            let issuedReceive: ReceiveAttempt | undefined;
-            return issueSocketIo(a[0], ov, routine, s.type === 1 && (flags & 1) ? "urgent" : "read", operation => {
-                const current = operation.get(a[0]);
-                if((flags & 1) && !(flags & ~3) && current.type === 1 && !current.oobInline && current.oob === null && current.state === "connected" && !current.error && !current.eof && !current.readShutdown)fail(WSA.EWOULDBLOCK);
-                issuedReceive ??= receiveAttempt(operation, a[0], total, flags);
-                return prepare(issuedReceive());
-            },
-                result => a[3] ? [dword(a[3], result.bytes)] : []);
-        });
-    }
-    api.WSAGetOverlappedResult = adapt(counter, setError, a => {
-        table.get(a[0]);
-        if (!a[1]) fail(87); // WSA_INVALID_PARAMETER
-        guard(a[1], 20);
-        if (a[2]) guard(a[2], 4, true);
-        if (a[4]) guard(a[4], 4, true);
-        return overlap().result(a[0], a[1], !!a[3], a[2], a[4]);
-    }, 0);
-    gateWinsockConsent(api, guest);
+    // The network permission that socketCall asks for in the functions that both ABIs have.
+    api.WSAConnect = gateNetworkThunk(api.WSAConnect,
+        a => counter.started ? needOfDestination(guest, "connect", a[0], a[1], a[2] | 0) : null,
+        () => { guest.reporter()(WSA.ENETUNREACH); return -1; });
     return api;
-}
-
-/** The network permission that socketCall asks for in the functions that both ABIs have. */
-function gateWinsockConsent(api: Record<string, ThunkImplementation>, guest: SocketGuest32): void {
-    const gate = (name: string, operation: string, first: number, failure: number) => {
-        api[name] = gateNetworkThunk(api[name],
-            a => guest.startups.started ? needOfDestination(guest, operation, a[0], a[first], a[first + 1] | 0) : null,
-            () => { guest.reporter()(WSA.ENETUNREACH); return failure; });
-    };
-    gate("WSAConnect", "connect", 1, -1);
-    gate("ConnectEx", "connect", 1, 0);
-    gate("WSASendTo", "sendto", 5, -1);
 }

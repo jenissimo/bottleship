@@ -1,9 +1,14 @@
 /** How a call on a blocking socket waits: it is tried anew whenever the sockets of the program have changed. */
-import { WSA, WsaFailure, type WsaPacket, type WsaSocketTable } from "../../modules/wsa-network";
+import { WSA, WsaFailure, type WsaAddress, type WsaPacket, type WsaSocketTable } from "../../modules/wsa-network";
 import { startTimer } from "../../runtime/long-timer";
 import { reject } from "./socket-guest";
 
-const wouldBlock = (error: unknown): boolean => error instanceof WsaFailure && error.code === WSA.EWOULDBLOCK;
+const STREAM = 1;
+const OOB = 1, PEEK = 2, WAITALL = 8;
+/** What a stream takes in one go. */
+export const STREAM_PART = 16384;
+
+export const wouldBlock = (error: unknown): boolean => error instanceof WsaFailure && error.code === WSA.EWOULDBLOCK;
 
 interface Waiting<T> {
     /** SO_RCVTIMEO or SO_SNDTIMEO in milliseconds. 0 waits for ever. */
@@ -65,8 +70,6 @@ export function waitOperation<T>(
 
 export interface ReceiveAttempt { (): WsaPacket; partial(): WsaPacket | undefined; }
 
-const PEEK = 2, WAITALL = 8;
-
 /** MSG_WAITALL takes what has come, so that the other side can go on sending while the program waits for the rest. */
 export function receiveAttempt(table: WsaSocketTable, socket: number, length: number, flags: number): ReceiveAttempt {
     const chunks: Uint8Array[] = [];
@@ -78,7 +81,7 @@ export function receiveAttempt(table: WsaSocketTable, socket: number, length: nu
         return { data, from: source! };
     };
     const attempt = () => {
-        if (!(flags & WAITALL) || table.get(socket).type !== 1 || (flags & PEEK)) return table.receive(socket, length, flags);
+        if (!(flags & WAITALL) || table.get(socket).type !== STREAM || (flags & PEEK)) return table.receive(socket, length, flags);
         if (done) return packed();
         while (count < length || !length) {
             let packet: WsaPacket;
@@ -96,4 +99,22 @@ export function receiveAttempt(table: WsaSocketTable, socket: number, length: nu
         return packed();
     };
     return Object.assign(attempt, { partial: () => count ? packed() : undefined });
+}
+
+/** Sends everything, which takes a stream several attempts when the other side is slow. Returns how much it was. */
+export function sendAttempt(table: WsaSocketTable, socket: number, data: Uint8Array, to?: WsaAddress, flags = 0): () => number {
+    let sent = 0, done = false;
+    return () => {
+        const isStream = table.get(socket).type === STREAM;
+        // Without data there is still a datagram.
+        while (!done) {
+            const end = isStream ? Math.min(sent + STREAM_PART, data.length) : data.length;
+            // The last byte is the urgent one.
+            const count = table.send(socket, data.subarray(sent, end), to, end === data.length ? flags : flags & ~OOB);
+            sent += count;
+            done = sent >= data.length;
+            if (!done && !count) reject(WSA.EWOULDBLOCK);
+        }
+        return sent;
+    };
 }

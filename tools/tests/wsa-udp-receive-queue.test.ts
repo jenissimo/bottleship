@@ -15,7 +15,8 @@ import {WsaActorKernel} from "../../src/worker/modules/wsa-actor-kernel";
 import type {WsaActorIdentity} from "../../src/worker/modules/wsa-actor-protocol";
 import {FD_READ,WSA,WsaFailure,WsaUdpReceiveFailure,WsaSocketTable,ipv4Address,ipv6Address,
  type WsaAddress} from "../../src/worker/modules/wsa-network";
-import {getWsaOverlapped,wsaStatusError} from "../../src/worker/modules/wsa-overlapped";
+import {requestsOf} from "../../src/worker/winapi/ws2_32/requests-guest32";
+import {errorOfSocketStatus} from "../../src/worker/winapi/ws2_32/status";
 import type {ThunkResult} from "../../src/worker/core/thunking/thunk-dispatcher";
 import {createWsaApiFixture} from "./fixtures/wsa-api-context";
 import {actorFixture,ov} from "./fixtures/udp-connreset-actor";
@@ -205,9 +206,9 @@ test("UDP real actor pending reads complete once in admission order; cancelled r
    expect(f.value(f.api.WSARecv({} as never,f.ram,[p.client,desc+i*8,1,0,flags+i*4,ov+i*32,0]))).toBe(-1);
    expect(f.error()).toBe(997);
   }
-  const provider=getWsaOverlapped(f.table,f.owner),completed=[0,0];
+  const provider=requestsOf(f.table,f.owner),completed=[0,0];
   for(let i=0;i<2;i++){
-   const stop=provider.observeCompletion(p.client,ov+i*32,()=>{completed[i]++;});
+   const stop=provider.observe(p.client,ov+i*32,()=>{completed[i]++;});
    if(!stop)throw Error("Issued receive must have an observable completion");
    stopObservers.push(stop);
   }
@@ -222,7 +223,7 @@ test("UDP real actor pending reads complete once in admission order; cancelled r
   const first=await result(ov),second=await result(ov+32);
   expect({value:first.value,error:first.error}).toEqual({value:0,error:WSA.ECONNRESET});
   expect(second).toEqual({value:1,error:0,bytes:data.length});
-  expect(wsaStatusError(f.get(ov))).toBe(WSA.ECONNRESET);expect(f.get(ov+4)).toBe(0);
+  expect(errorOfSocketStatus(f.get(ov))).toBe(WSA.ECONNRESET);expect(f.get(ov+4)).toBe(0);
   expect(Array.from(f.ram.slice(target,target+16))).toEqual(Array(16).fill(0xa5));
   expect(Array.from(f.ram.slice(target+32,target+48))).toEqual([...data,...Array(13).fill(0xa5)]);
   expect(firstEvent.signaled&&secondEvent.signaled).toBe(true);expect(completed).toEqual([1,1]);

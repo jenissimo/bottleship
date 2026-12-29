@@ -1,6 +1,6 @@
 import {adoptProcessNetworkNamespace,getProcessNetworkNamespace,closeProcessNetworkNamespace} from "../../../src/worker/core/process-network";
 import {getWsaSocketTable,getWsaNativeSocketTable,getWsaProcessState,hasWsaSocket,cancelWsaIo,makeSocketExports} from "../../../src/worker/modules/wsa-stub-shared";
-import {getWsaOverlapped} from "../../../src/worker/modules/wsa-overlapped";
+import {requestsOf} from "../../../src/worker/winapi/ws2_32/requests-guest32";
 import {Process} from "../../../src/worker/core/process";
 import {Mem} from "../../../src/worker/core/memory/mem-accessor";
 import {System} from "../../../src/worker/core/system";
@@ -37,26 +37,26 @@ self.onmessage=async({data})=>{
             const state=getWsaProcessState(owner);let error=0;
             const api=makeSocketExports(table,value=>{error=value;},state.counter,owner);
             const denied=api.send({} as never,memory,[data.handle,0x100,1,0]);
-            const provider=getWsaOverlapped(table,owner);
+            const provider=requestsOf(table,owner);
             const type=table.nativeHandleView.get(data.handle).type;
             const foreign=hasWsaSocket(owner,data.foreign);
             state.counter.startup();state.counter.cleanup();
             result={existed,valid,started:state.counter.started,sameBase:table===getWsaSocketTable(owner),nativeIsDifferent:table!==table.nativeHandleView,
-                sameProvider:provider===getWsaOverlapped(getWsaNativeSocketTable(owner,data.handle)!,owner),type,foreign,denied,error,
+                sameProvider:provider===requestsOf(getWsaNativeSocketTable(owner,data.handle)!,owner),type,foreign,denied,error,
                 retained:table.nativeHandleView.isValid(data.handle),cancelled:cancelWsaIo(owner,data.handle)};
         }else if(data.command==="read"){
             const table=getWsaNativeSocketTable(owner,data.handle)!;const deadline=Date.now()+5000;
             while(!table.nativeHandleView.readable(data.handle)){if(Date.now()>deadline)throw Error("Native handle packet timeout");await new Promise(resolve=>setTimeout(resolve,2));}
             result=[...table.nativeHandleView.receive(data.handle,16).data];
         }else if(data.command==="issue"){
-            const table=getWsaNativeSocketTable(owner,data.handle)!;const io=table.acquireNativeIo(data.handle),provider=getWsaOverlapped(table,owner);
+            const table=getWsaNativeSocketTable(owner,data.handle)!;
             if(event)System.getInstance().resourceProvider.unregisterKernelObject(event);
             event=System.getInstance().scheduler.createEvent(true,false);memory.fill(0,0x300,0x314);memory.fill(0,0x1000,0x1003);word(0x310,event);
-            const answer=provider.issue(data.handle,0x300,0,"read",()=>{
-                const packet=io.table.receive(data.handle,3);
-                return{bytes:packet.data.length,flags:0,writes:[...packet.data].map((value,index)=>({address:0x1000+index,value,size:1 as const}))};
-            },()=>[],true,undefined,{nativeIoLease:io});
-            result={value:answer.value,error:answer.error,...status()};
+            const outcome=requestsOf(table,owner).issue({socket:data.handle,overlapped:0x300,lane:"read",begin:own=>()=>{
+                const packet=own.receive(data.handle,3);
+                return{bytes:packet.data.length,output:[{address:0x1000,data:packet.data}]};
+            }});
+            result={value:outcome?0:-1,error:outcome?0:997,...status()};
         }else if(["extensionAccept","extensionConnect","extensionTransmit"].includes(data.command)){
             const table=getWsaNativeSocketTable(owner,data.handle)!,state=getWsaProcessState(owner);if(!state.counter.started)state.counter.startup();
             if(event)System.getInstance().resourceProvider.unregisterKernelObject(event);
@@ -85,14 +85,14 @@ self.onmessage=async({data})=>{
             let error=0;const api=makeSocketExports(table,value=>{error=value;},state.counter,owner);
             const value=api.WSARecv({} as never,memory,[data.handle,0x100,1,0,0x400,0x300,0]);result={value,error,...status()};
         }else if(data.command==="getResult"){
-            const table=getWsaNativeSocketTable(owner,data.handle)!,provider=getWsaOverlapped(table,owner);
-            const answer=await provider.result(data.handle,0x300,true,0x500,0x504);
-            for(const write of answer.writes??[])word(write.address,write.value);
-            result={value:answer.value,error:answer.error,bytes:get(0x500),flags:get(0x504),...status()};
+            const table=getWsaNativeSocketTable(owner,data.handle)!,state=getWsaProcessState(owner);if(!state.counter.started)state.counter.startup();
+            let error=0;const api=makeSocketExports(table,value=>{error=value;},state.counter,owner);
+            const answer:any=await api.WSAGetOverlappedResult({} as never,memory,[data.handle,0x300,0x500,1,0x504]);
+            for(const write of answer.deferredWrites??[])word(write.address,write.value);
+            result={value:answer.value??answer,error,bytes:get(0x500),flags:get(0x504),...status()};
         }else if(data.command==="observe"){
-            const table=getWsaNativeSocketTable(owner,data.handle)!,provider=getWsaOverlapped(table,owner);
-            let unsubscribe:(()=>void)|null=null;
-            result=await new Promise(resolve=>{unsubscribe=provider.observeCompletion(data.handle,0x300,value=>resolve(value));if(!unsubscribe)resolve(null);});unsubscribe?.();
+            const table=getWsaNativeSocketTable(owner,data.handle)!,ended=requestsOf(table,owner).ended(data.handle,0x300);
+            result=ended?await ended:null;
         }else if(data.command==="cancel"){result=cancelWsaIo(owner,data.handle,0x300);
         }else if(data.command==="closeHandle"){
             const table=getWsaNativeSocketTable(owner,data.handle)!;
