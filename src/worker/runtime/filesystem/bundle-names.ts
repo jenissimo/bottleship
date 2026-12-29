@@ -20,6 +20,6 @@ function restoreBundleNames(archive: ZipArchive, manifest: Partial<WgbManifest>)
 }
 
 /** The content layers of a bundle. The names in the archive and in the manifest are the right ones after that. */
-export function readBundleLayers(archive: ZipArchive, manifest: Partial<WgbManifest>): Promise<LoadedLayer[]> {
+export async function readBundleLayers(archive: ZipArchive, manifest: Partial<WgbManifest>): Promise<LoadedLayer[]> {
     return readContentLayers(archive, restoreBundleNames(archive, manifest));
 }

@@ -33,6 +33,7 @@ import { translateKeyMessage } from './translate-message';
 import { repaintChildControls, isButtonSystemControl, hitTestSystemControlAtClient } from './controls';
 import { isOwnerDrawButton } from './owner-draw';
 import { defWindowProcSetCursor, runOwnerDrawButtonPaint } from './window';
+import { pointOf } from './window-geometry';
 import {
     handleSystemControlMouseAtScreen,
     handleSystemControlWheel,
@@ -1251,6 +1252,7 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
         Logger.verbose(LogCategory.USER32, `GetMessageW(0x${lpMsg.toString(16)}, 0x${hWnd.toString(16)}, ${wMsgFilterMin}, ${wMsgFilterMax}) - waiting...`);
 
         let holdsMessage = false;
+        const caller = system.scheduler.getCurrentThread();
         const asyncBody = async () => {
             // Loop until we get a REAL message. waitForMessage returns WM_NULL as
             // an idle timeout signal (4ms), but real Windows GetMessage blocks until
@@ -1270,6 +1272,8 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
                         },
                     };
                 }
+                // Nobody is left for this message, and the next one may belong to a thread with the same number.
+                if (caller && !system.scheduler.isAlive(caller)) return { value: 0, stackCleanup: 16 };
                 waitMsg = await system.windowManager.waitForMessage(currentThreadId, wMsgFilterMin, wMsgFilterMax);
                 holdsMessage = !(waitMsg.message === WM_NULL && waitMsg.hwnd === 0);
 
@@ -1758,8 +1762,7 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
                     ? getWindowByHandle(target.parent)
                     : target;
                 if (target && host && host.children.length > 0) {
-                    const clientX = lParam & 0xFFFF;
-                    const clientY = (lParam >>> 16) & 0xFFFF;
+                    const { x: clientX, y: clientY } = pointOf(lParam);
                     // lParam client coords are relative to the message's own hwnd (target);
                     // convert to screen, then re-express relative to the host for the hit-test.
                     const tAbs = getAbsoluteWindowPosition(target);
@@ -1827,8 +1830,7 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
                     : target;
                 if (host && host.children.length > 0) {
                     const wheelDelta = (wParam >> 16) << 16 >> 16; // signed HIWORD
-                    const screenX = lParam & 0xFFFF;
-                    const screenY = (lParam >>> 16) & 0xFFFF;
+                    const { x: screenX, y: screenY } = pointOf(lParam);
                     if (handleSystemControlWheel(host.handle, wheelDelta, screenX, screenY)) {
                         return { value: 0, stackCleanup: 4 };
                     }
@@ -1847,8 +1849,7 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
             if (message === WM_MOUSEMOVE) {
                 const parent = getWindowByHandle(hwnd);
                 if (parent && parent.children.length > 0) {
-                    const clientX = lParam & 0xFFFF;
-                    const clientY = (lParam >>> 16) & 0xFFFF;
+                    const { x: clientX, y: clientY } = pointOf(lParam);
                     const child = hitTestSystemControlAtClient(hwnd, clientX, clientY);
                     const isOwnerDrawBtn = child !== undefined
                         && (child.style & BS_TYPEMASK) === BS_OWNERDRAW

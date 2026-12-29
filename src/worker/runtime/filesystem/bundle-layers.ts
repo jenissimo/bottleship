@@ -1,6 +1,8 @@
 /** The content layers of a bundle at the start of the game (docs/wgb-layers.md). */
 import { resolveGameId } from "@bottleship/formats/wgb/container-id";
-import { joinGuestPath, resolveLayers, type ContentLayer } from "@bottleship/formats/wgb/content-layers";
+import {
+    joinGuestPath, resolveLayers, switchLayer, wantedLayers, type ContentLayer, type LayerProblem,
+} from "@bottleship/formats/wgb/content-layers";
 import { normalizeWgbZipPath } from "@bottleship/formats/wgb/layers";
 import { MAX_WGB_ENTRYPOINT_BYTES } from "@bottleship/formats/wgb/limits";
 import type { ZipEntry } from "@bottleship/formats/zip";
@@ -15,6 +17,20 @@ export interface BundleLayers {
     /** Every path that the active layers change, in lower case, with the bundle's own file if it has one. */
     covered: Map<string, ZipEntry | undefined>;
     warnings: string[];
+}
+
+/** Why the bundle does not start with these layers. */
+export class LayerRefusal extends Error {
+    /** What the player can choose instead: the titles of the layers to leave out, and the ids of those that stay. */
+    readonly without?: { titles: string[]; rest: string[] };
+
+    constructor(refused: readonly LayerProblem[], layers: readonly ContentLayer[], chosen: readonly string[] | undefined) {
+        super(refused.map(({ text }) => text).join(" "));
+        const wanted = wantedLayers(layers, chosen);
+        const rest = refused.reduce((ids, { layer }) => switchLayer(layers, ids, layer, false), wanted);
+        if (layers.some(({ id, required }) => required && !rest.includes(id))) return;
+        this.without = { rest, titles: wanted.filter(id => !rest.includes(id)).map(id => layers.find(layer => layer.id === id)?.title ?? id) };
+    }
 }
 
 const guestPath = (dir: string, path: string) => `C:\\${joinGuestPath(dir, path).replaceAll("/", "\\")}`;
@@ -35,7 +51,7 @@ export async function applyLayers(bundle: WgbBundle, chosen?: readonly string[])
     const base = buildRomIndex(archive, romRoot);
     const plan = resolveLayers(base, layers, chosen);
     const refused = plan.problems.filter(({ refuse }) => refuse);
-    if (refused.length) throw new Error(refused.map(({ text }) => text).join(" "));
+    if (refused.length) throw new LayerRefusal(refused, layers.map(({ layer }) => layer), chosen);
 
     const own = new Map([...base].map(([path, file]) => [path.toLowerCase(), file]));
     const covered: BundleLayers["covered"] = new Map();

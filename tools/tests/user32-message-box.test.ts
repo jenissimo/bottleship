@@ -15,7 +15,9 @@ import { clampToCursorClip, controlImageHandles, findChildByControlId, setCursor
 import { createWindowExports } from "../../src/worker/modules/user32/window";
 import { installUser32WindowObservers } from "../../src/worker/modules/user32/window-observers";
 import { wrapEditText } from "../../src/worker/modules/win32-text";
+import { INPUT_BUFFER_SIZE } from "../../src/input/sab-layout";
 import { pendingMessageBoxes, resetMessageBoxes, resolveMessageBox } from "../../src/worker/runtime/dialog-bridge";
+import { InputManager } from "../../src/worker/runtime/input/input-manager";
 import { TimeService } from "../../src/worker/runtime/time";
 import { WindowManager } from "../../src/worker/runtime/windowing/window-manager";
 import { layoutMessageBox, messageBoxCopy, type MessageBoxMeasure } from "../../src/worker/winapi/user32/message-box";
@@ -120,6 +122,12 @@ function open(type: number, owner = 0, text = "Hi", caption = "Cap", name = "Mes
 
 const post = (hwnd: number, message: number, wParam = 0, lParam = 0) => { system.windowManager.postMessage(hwnd, message, wParam, lParam); };
 const key = (vk: number) => post(system.windowManager.getFocusHwnd(), WM_KEYDOWN, vk, 1);
+/** With the mouse of the player. */
+function click(x: number, y: number): void {
+    const mouse = new InputManager(system.windowManager, () => THREAD);
+    mouse.setInputBuffer(new SharedArrayBuffer(INPUT_BUFFER_SIZE));
+    for (const down of [true, false]) mouse.injectButtonAtScreen(x, y, 0, down);
+}
 const result = async () => { await step("MessageBox returns", () => returned !== undefined); return returned; };
 const disabled = (hwnd: number) => (windows.get(hwnd)!.style & WS_DISABLED) !== 0;
 
@@ -267,10 +275,17 @@ describe("the answer", () => {
 
     test("the close button of the title bar", async () => {
         const box = windows.get(open(1))!, { x, y } = closeButtonRect(box);
-        const at = ((x + 4 - box.x) & 0xFFFF) | ((y + 4 - box.y) << 16);
         expect(resolveMouseTargetHwnd(x + 4, y + 4)).toBe(box.handle);
-        post(box.handle, WM_LBUTTONUP, 0, at);
+        click(x + 4, y + 4);
         expect(await result()).toBe(2);
+    });
+
+    test("a click beside the box does not press the button that has the focus", async () => {
+        const box = windows.get(open(4))!, yes = system.windowManager.getFocusHwnd(), no = findChildByControlId(box.handle, 7)!;
+        expect(yes).toBe(findChildByControlId(box.handle, 6)!.handle);
+        for (const [x, y] of [[2, 2], [box.x + 5, 2], [2, box.y + 5], [box.x + box.width + 50, box.y + box.height + 50]]) click(x!, y!);
+        click(box.x + no.x + 3, box.y + no.y + 3);
+        expect(await result()).toBe(7);
     });
 
     test("ClipCursor of the game does not keep the pointer away from it", async () => {

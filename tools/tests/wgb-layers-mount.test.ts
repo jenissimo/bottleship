@@ -4,11 +4,12 @@
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { resolveGameId } from "@bottleship/formats/wgb/container-id";
-import { layerMember, layerSavesId, layerStamp, markRequired, type ContentLayer } from "@bottleship/formats/wgb/content-layers";
+import { layerMember, layerSavesId, layerStamp, markRequired, resolveLayers, type ContentLayer } from "@bottleship/formats/wgb/content-layers";
 import { encodeLayerIndex, WGB_LAYERS_INDEX } from "@bottleship/formats/wgb/layers";
 import { buildZip, crc32 } from "@bottleship/formats/wgb/zip-build";
+import { getEffectiveManifest, listAddedGames, loadOverrides, readLayerSettings, saveLayerChoice, saveOverride } from "../../src/wgb-library";
 import { encodeAnsiString } from "../../src/worker/core/emulator-config-manager";
-import { applyLayers } from "../../src/worker/runtime/filesystem/bundle-layers";
+import { applyLayers, LayerRefusal } from "../../src/worker/runtime/filesystem/bundle-layers";
 import { getContainerDir, LAYER_STATE_FILE, SET_ASIDE_DIR } from "../../src/worker/runtime/filesystem/container-store";
 import { copySavesOnce } from "../../src/worker/runtime/filesystem/layer-saves";
 import { MemoryFolder } from "../../src/worker/runtime/filesystem/memory-opfs";
@@ -85,6 +86,13 @@ async function start(bytes: Uint8Array, chosen?: string[]) {
     };
 }
 
+async function addToLibrary(name: string, bytes: Uint8Array) {
+    const cache = await (await disk.getDirectoryHandle("bottleship", { create: true })).getDirectoryHandle("wgb-cache", { create: true });
+    const writer = await (await cache.getFileHandle(name, { create: true })).createWritable() as unknown as FileSystemWritableFileStream;
+    await writer.write(bytes as Uint8Array<ArrayBuffer>);
+    await writer.close();
+}
+
 const TEXT = "C:\\Game\\Data\\Text.pak";
 /** One start in which the game reads its text and writes something over its beginning. */
 async function play(bytes: Uint8Array, chosen: string[], write?: string) {
@@ -136,6 +144,18 @@ describe("a start with layers", () => {
         const { bundle } = await start(bytes, ["ru"]);
         expect(bundle.layers!.warnings).toEqual([`"ru" was made for other files: data/TEXT.pak (another version). It is used anyway.`]);
         await expect(start(bundleWith({ no: { kind: "mod", removes: { "Game.exe": stamp("MZ 1.0") } } }), ["no"])).rejects.toThrow("remove Game/Game.exe");
+    });
+
+    test("a refusal says what the game can start without", async () => {
+        const old = { "game.exe": stamp("MZ 0.9"), "Data/Text.pak": stamp("english text") };
+        const refusal = async (patch: Partial<Layer>, chosen?: string[]) => {
+            const bytes = bundleWith({ patch: { ...PATCH, title: "Patch 1.1", replaces: old, ...patch }, hud: { kind: "mod", requires: ["patch"], title: "Better HUD" }, ru: RUSSIAN });
+            return start(bytes, chosen).then(() => undefined, error => (error as LayerRefusal).without);
+        };
+        expect(await refusal({})).toEqual({ titles: ["Patch 1.1"], rest: [] });
+        expect(await refusal({}, ["patch", "hud", "ru"])).toEqual({ titles: ["Patch 1.1", "Better HUD"], rest: ["ru"] });
+        expect(await refusal({}, ["ru", "gone"])).toEqual({ titles: ["gone"], rest: ["ru"] });
+        expect(await refusal({ required: true })).toBeUndefined();
     });
 
     test("a bundle without layers, or with none chosen, is as it was", async () => {
@@ -218,6 +238,16 @@ describe("a Japanese bundle whose names were stored as Western letters", () => {
         expect(resolveGameId(bundle.manifest)).toBe(resolveGameId({ ...nameless, entrypoint: inZip("rom/ゲーム/表示.exe") }));
     });
 
+    test("the card in the library judges its layers as the start does", async () => {
+        await addToLibrary("game.wgb", bundled());
+        const { layers, files } = await readLayerSettings("game.wgb");
+        expect([...files.keys()]).toEqual(["ゲーム/表示.exe", "ゲーム/データ/本文.txt"]);
+        for (const id of ["old", "new"]) {
+            const { problems } = resolveLayers(files, layers, [id]), { bundle } = await start(bundled(), [id]);
+            expect(problems.map(({ text }) => text)).toEqual(bundle.layers!.warnings);
+        }
+    });
+
     test("a layer with a Western code page asks for the saves by their old names", async () => {
         await played();
         const game = await start(bundled(), ["en"]);
@@ -233,6 +263,38 @@ describe("a Japanese bundle whose names were stored as Western letters", () => {
         western.write(save, "level 3");
         await western.end();
         expect((await start(bytes, ["ja"])).vfs.listDirectory("C:\\Game").map(({ name }) => name)).toContain("Légende.sav");
+    });
+});
+
+describe("the choice in the library", () => {
+    beforeEach(async () => {
+        await addToLibrary("game.wgb", bundleWith({ patch: PATCH, coop: COOP }));
+        await addToLibrary("plain.wgb", bundleWith());
+    });
+    const onCard = async () => (await listAddedGames()).map(({ key, layers }) => [key, layers]);
+
+    test("is on the card and apart from the edits of the manifest", async () => {
+        expect(await onCard()).toEqual([["game.wgb", ["patch"]], ["plain.wgb", undefined]]);
+        await saveLayerChoice("game.wgb", ["coop"]);
+        expect(await onCard()).toEqual([["game.wgb", ["coop"]], ["plain.wgb", undefined]]);
+        await saveOverride("game.wgb", { args: "-window" });
+        expect(await loadOverrides()).toEqual({ "game.wgb": { args: "-window", layers: ["coop"] } });
+        expect(await getEffectiveManifest("game.wgb")).toMatchObject({ args: "-window", entrypoint: MANIFEST.entrypoint });
+        await saveOverride("game.wgb", null);
+        expect(await loadOverrides()).toEqual({ "game.wgb": { layers: ["coop"] } });
+        await saveLayerChoice("game.wgb", []);
+        expect(await onCard()).toEqual([["game.wgb", []], ["plain.wgb", undefined]]);
+        await saveLayerChoice("game.wgb", null);
+        expect(await loadOverrides()).toEqual({});
+    });
+
+    test("is read with the files that the layers lie on", async () => {
+        await saveLayerChoice("game.wgb", ["coop"]);
+        const { layers, files, chosen } = await readLayerSettings("game.wgb");
+        expect(layers.map(({ layer }) => layer.id)).toEqual(["patch", "coop"]);
+        expect([...files.keys()]).toEqual(["Game/Game.exe", "Game/Data/Text.pak", "Game/Data/old.txt"]);
+        expect(chosen).toEqual(["coop"]);
+        await expect(readLayerSettings("gone.wgb")).rejects.toThrow("not in this library");
     });
 });
 

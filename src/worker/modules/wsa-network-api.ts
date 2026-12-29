@@ -4,20 +4,18 @@ import { wsaProtocols, protocolInfoSize, protocolInfo, protocolOf } from "./wsa-
 import type { WsaActorTable } from "./wsa-actor-table";
 import { getWsaOverlapped, type WsaIoResult } from "./wsa-overlapped";
 import { Mem } from "../core/memory/mem-accessor";
-import { Marshaler } from "../core/memory/marshaler";
 import { writeGuestCode } from "../core/memory/guest-code";
-import { parseIpv4, parseIpv6, formatIpv6 } from "../net/netplay-wire";
 import { isValidAddress, isValidUserAddress } from "../core/memory/address-guard";
 import { getVirtualNetworkTopology, encodeInterfaceList, INTERFACE_INFO_SIZE } from "../net/virtual-topology";
 import { System } from "../core/system";
 import type { DeferredWrite, ThunkImplementation, ThunkResult } from "../core/thunking/thunk-dispatcher";
-import { WsaSocketTable, WsaFailure, WSA, ipv4Address, ipv6Address, type WsaAddress, type WsaPacket, type WsaEventTarget } from "./wsa-network";
+import { WsaSocketTable, WsaFailure, WSA, type WsaAddress, type WsaPacket, type WsaEventTarget } from "./wsa-network";
 import { wsaEventNotifier } from "./wsa-event-notify";
-import { IPX_NETNUM } from "../net/lan-network";
 import { hasIoCompletionAssociation } from "./kernel32/sync";
 import { reserveControlApc } from "./wsa-control-apc";
 import { gateNetworkThunk } from "../net/network-consent";
 import { exports32, memory32 } from "../winapi/guest32";
+import { CONVERSION_EXPORTS } from "../winapi/ws2_32/conversions";
 import { addressOutput, encodeAddress, readAddress } from "../winapi/ws2_32/socket-addresses";
 import { probe, readBytes, readU32 } from "../winapi/ws2_32/socket-guest";
 import { deferredOutput, deferredWrites, SocketGuest32, type WsaErrorSetter } from "../winapi/ws2_32/socket-guest32";
@@ -69,7 +67,7 @@ function mapPrepared<T>(result: T | Promise<T>, prepare: (value: T) => Prepared)
 }
 export function makeNetworkSocketExports(table: WsaSocketTable, setError: WsaErrorSetter, counter: WsaStartupCount,
     process?: Process): Record<string, ThunkImplementation> {
-    const guest = new SocketGuest32(table, setError, counter), api = exports32(SOCKET_EXPORTS, guest);
+    const guest = new SocketGuest32(table, setError, counter), api = exports32({ ...SOCKET_EXPORTS, ...CONVERSION_EXPORTS }, guest);
     for (const wide of [false, true]) api[wide ? "WSASocketW" : "WSASocketA"] = adapt(counter, setError, a => {
         let [af, type, protocol] = a.map(v => v | 0);
         if (a[3]) {
@@ -113,15 +111,6 @@ export function makeNetworkSocketExports(table: WsaSocketTable, setError: WsaErr
         if (size) guard(a[1], size, true);
         return { value: entries.length, error: 0, writes: entries.flatMap((entry, i) => deferredWrites(a[1] + i * protocolInfoSize(wide), protocolInfo(entry, wide))) };
     });
-    for (const short of [false, true]) for (const inbound of [false, true]) {
-        const name = `WSA${inbound ? "Ntoh" : "Hton"}${short ? "s" : "l"}`;
-        api[name] = adapt(counter, setError, a => {
-            table.get(a[0]); guard(a[2], short ? 2 : 4, true);
-            const value = short ? ((a[1] & 255) << 8) | ((a[1] >>> 8) & 255) :
-                ((a[1] & 255) << 24) | ((a[1] & 0xff00) << 8) | ((a[1] >>> 8) & 0xff00) | (a[1] >>> 24);
-            return { value: 0, error: 0, writes: [{ address: a[2], value: value >>> 0, size: short ? 2 : 4 }] };
-        });
-    }
     const connectionData = (ptr: number): { length: number; buffer: number } | undefined => {
         if (!ptr) return undefined;
         guard(ptr, 8);
@@ -647,90 +636,6 @@ export function makeNetworkSocketExports(table: WsaSocketTable, setError: WsaErr
                 return prepare(issuedReceive());
             },
                 result => a[3] ? [dword(a[3], result.bytes)] : []);
-        });
-    }
-    const conversion = (impl: (a: number[], mem: Uint8Array) => Prepared, failure = -1): ThunkImplementation =>
-        (_ctx, mem, args) => {
-            try { const result = impl(args, mem); const value = publish(result, false); if (result.error !== undefined) setError(result.error); return value; }
-            catch (error) { if (!(error instanceof WsaFailure)) throw error; setError(error.code); return failure; }
-        };
-    const textBytes = (text: string, wide: boolean) => {
-        if (!wide) return new TextEncoder().encode(text + "\0");
-        const data = new Uint8Array((text.length + 1) * 2), view = new DataView(data.buffer);
-        for (let i = 0; i < text.length; i++) view.setUint16(i * 2, text.charCodeAt(i), true);
-        return data;
-    };
-    const formatIp = (family: number, ip: Uint8Array): string => {
-        if (family === 2) return Array.from(ip).join(".");
-        if (ip.slice(0, 10).every(v => !v) && ip[10] === 255 && ip[11] === 255) return "::ffff:" + Array.from(ip.slice(12)).join(".");
-        return formatIpv6(ip);
-    };
-    const strictIp = (family: number, text: string): Uint8Array | null => {
-        if (family === 23) return text.includes("%") ? null : parseIpv6(text);
-        const ip = parseIpv4(text);
-        return ip && text.split(".").every(part => part.length === 1 || part[0] !== "0") ? ip : null;
-    };
-    for (const wide of [false, true]) {
-        const readText = (mem: Uint8Array, ptr: number) => { guard(ptr, wide ? 2 : 1); return wide ? Marshaler.readWideString(mem, ptr) : Marshaler.readString(mem, ptr); };
-        const pton = conversion((a, mem) => {
-            if (a[0] !== 2 && a[0] !== 23) fail(WSA.EAFNOSUPPORT);
-            const text = readText(mem, a[1]); guard(a[2], a[0] === 2 ? 4 : 16, true);
-            const ip = strictIp(a[0], text);
-            return ip ? { value: 1, writes: deferredWrites(a[2], ip) } : { value: 0 };
-        });
-        api[wide ? "InetPtonW" : "InetPtonA"] = pton; if (!wide) api.inet_pton = pton;
-        const ntop = conversion(a => {
-            if (a[0] !== 2 && a[0] !== 23) fail(WSA.EAFNOSUPPORT);
-            const text = formatIp(a[0], bytes(a[1], a[0] === 2 ? 4 : 16)), data = textBytes(text, wide);
-            if (a[3] < text.length + 1) fail(WSA.EFAULT); guard(a[2], data.length, true);
-            return { value: a[2], writes: deferredWrites(a[2], data) };
-        }, 0);
-        api[wide ? "InetNtopW" : "InetNtopA"] = ntop; if (!wide) api.inet_ntop = ntop;
-        api[wide ? "WSAAddressToStringW" : "WSAAddressToStringA"] = conversion(a => {
-            const addr = address(a[0], a[1]); guard(a[4], 4, true);
-            let host: string;
-            if (addr.family === 2 || addr.family === 23) {
-                host = formatIp(addr.family, addr.ip ?? addr.ip6!);
-                if (addr.scopeId) host += "%" + addr.scopeId;
-                if (addr.port) host = addr.family === 23 ? "[" + host + "]:" + addr.port : host + ":" + addr.port;
-            } else {
-                host = Array.from(IPX_NETNUM, n => n.toString(16).padStart(2, "0")).join("") + "." +
-                    Array.from(addr.node, n => n.toString(16).padStart(2, "0")).join("") + ":" + addr.port.toString(16).padStart(4, "0");
-            }
-            const required = host.length + 1;
-            if (!a[3] || u32(a[4]) < required) return { value: -1, error: WSA.EFAULT, writes: [dword(a[4], required)] };
-            const data = textBytes(host, wide); guard(a[3], data.length, true);
-            return { value: 0, error: 0, writes: [...deferredWrites(a[3], data), dword(a[4], required)] };
-        });
-        api[wide ? "WSAStringToAddressW" : "WSAStringToAddressA"] = conversion((a, mem) => {
-            const text = readText(mem, a[0]), family = a[1]; guard(a[4], 4, true);
-            if (family !== 2 && family !== 23 && family !== 6) fail(WSA.EAFNOSUPPORT);
-            const size = family === 23 ? 28 : family === 6 ? 14 : 16;
-            if (!a[3] || u32(a[4]) < size) return { value: -1, error: WSA.EFAULT, writes: [dword(a[4], size)] };
-            let addr: WsaAddress;
-            if (family === 6) {
-                const match = /^([0-9a-f]{8})\.([0-9a-f]{12})(?::([0-9a-f]{1,4}))?$/i.exec(text);
-                if (!match || match[1].toLowerCase() !== "00000001") fail(WSA.EINVAL);
-                addr = { family, port: parseInt(match[3] ?? "0", 16), node: Uint8Array.from(match[2].match(/../g)!.map(part => parseInt(part, 16))) };
-            } else {
-                let host = text, port = 0, scopeId = 0;
-                if (family === 2) {
-                    const match = /^([^:]+)(?::([0-9]+))?$/.exec(text); if (!match) fail(WSA.EINVAL);
-                    host = match[1]; port = Number(match[2] ?? 0);
-                } else if (text[0] === "[") {
-                    const match = /^\[([^\]]+)\](?::([0-9]+))?$/.exec(text); if (!match) fail(WSA.EINVAL);
-                    host = match[1]; port = Number(match[2] ?? 0);
-                }
-                if (port > 65535 || !Number.isInteger(port)) fail(WSA.EINVAL);
-                if (family === 23 && host.includes("%")) {
-                    const parts = host.split("%"); if (parts.length !== 2 || !/^[0-9]+$/.test(parts[1]) || Number(parts[1]) > 0xffffffff) fail(WSA.EINVAL);
-                    host = parts[0]; scopeId = Number(parts[1]);
-                }
-                const ip = strictIp(family, host); if (!ip) fail(WSA.EINVAL);
-                addr = family === 23 ? ipv6Address(ip, port, scopeId) : ipv4Address(ip, port);
-            }
-            guard(a[3], size, true);
-            return { value: 0, error: 0, writes: [...deferredWrites(a[3], encodeAddress(addr)), dword(a[4], size)] };
         });
     }
     api.WSAGetOverlappedResult = adapt(counter, setError, a => {

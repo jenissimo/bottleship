@@ -2,7 +2,7 @@
  * One small guest per ABI for WinAPI behaviour that exists once (src/worker/winapi). The first
  * thread calls straight from the test, so it cannot park. Every other thread runs a script, which can.
  */
-import { afterAll } from "bun:test";
+import { afterAll, afterEach } from "bun:test";
 import { Mem } from "../../../src/worker/core/memory/mem-accessor";
 import { SystemResourceProvider } from "../../../src/worker/core/resources/system-resource-provider";
 import { Scheduler } from "../../../src/worker/core/scheduler/scheduler";
@@ -32,7 +32,9 @@ import { CLIPBOARD_EXPORTS } from "../../../src/worker/winapi/user32/clipboard";
 import { DPI_AWARENESS_EXPORTS, METRIC_EXPORTS } from "../../../src/worker/winapi/user32/metrics";
 import { USER_ATOM_EXPORTS, resetUserAtoms } from "../../../src/worker/winapi/user32/user-atoms";
 import { userGuest32 } from "../../../src/worker/winapi/user32/user-guest32";
-import { SocketGuest32 } from "../../../src/worker/winapi/ws2_32/socket-guest32";
+import { CONVERSION_EXPORTS } from "../../../src/worker/winapi/ws2_32/conversions";
+import { NAME_EXPORTS } from "../../../src/worker/winapi/ws2_32/names";
+import { NameGuest32 } from "../../../src/worker/winapi/ws2_32/names-guest32";
 import { SOCKET_EXPORTS } from "../../../src/worker/winapi/ws2_32/sockets";
 import { WwtCompiler } from "../../../src/worker/wwt/translator";
 import type { Win64Handler, Win64Result } from "../../../src/worker/wwt/win64/abi";
@@ -235,7 +237,7 @@ function i386(files?: VirtualFileSystem): GuestRig {
     const winsock = getWsaProcessState(system.process);
     const handlers = {
         ...HANDLERS32, ...createMessageExports(), ...createWindowExports(),
-        ...exports32(SOCKET_EXPORTS, new SocketGuest32(winsock.table, winsock.setError, winsock.counter)),
+        ...exports32({ ...SOCKET_EXPORTS, ...CONVERSION_EXPORTS, ...NAME_EXPORTS }, new NameGuest32(winsock, system.process)),
     };
     const procedures = new Procedures(PROCEDURE32, 4), codes: Procedure[] = [];
     // How many procedures run on the stack of each thread.
@@ -389,7 +391,10 @@ function i386(files?: VirtualFileSystem): GuestRig {
         window(options) { return procedures.create(this, options); },
         closeWindow(hwnd) { this.call("DestroyWindow", hwnd); },
         endThread(id) { (sched as any).terminateThread(id, 0); },
-        dispose() { winsock.reset(); },
+        dispose() {
+            for (const [id, { finished }] of runners) if (!finished) this.endThread(id);
+            winsock.reset();
+        },
     };
 }
 
@@ -515,13 +520,13 @@ function amd64(files?: VirtualFileSystem): GuestRig {
     };
 }
 
-/** Call inside describe(): the i386 guest replaces singletons of the emulator. A guest given a file system can use the file functions. */
+/** Call inside describe(): the i386 guest replaces singletons of the emulator. A guest lives until its test is over. One given a file system can use the file functions. */
 export function guestRigs(): readonly (readonly [string, (files?: VirtualFileSystem) => GuestRig])[] {
     preserveMemBinding();
     const system = System.getInstance() as any, { scheduler, process, fileSystem, windowManager, inputManager, hostViewSelector, hostViewRect } = system;
     const live: GuestRig[] = [];
+    afterEach(() => { for (const rig of live.splice(0)) rig.dispose(); });
     afterAll(() => {
-        for (const rig of live) rig.dispose();
         Object.assign(system, { scheduler, process, fileSystem, windowManager, inputManager, hostViewSelector, hostViewRect });
     });
     return ([["i386", i386], ["AMD64", amd64]] as const).map(([name, create]) => [name, files => {

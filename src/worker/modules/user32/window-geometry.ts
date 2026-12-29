@@ -161,6 +161,9 @@ const HTBOTTOMLEFT = 16;
 const HTBOTTOMRIGHT = 17;
 const HTBORDER = 18;
 
+/** GET_X_LPARAM and GET_Y_LPARAM: a window that holds the capture gets negative ones left of it and above. */
+export const pointOf = (lParam: number): { x: number; y: number } => ({ x: (lParam << 16) >> 16, y: lParam >> 16 });
+
 /**
  * DefWindowProc's WM_NCHITTEST (WinUser.h / MSDN WM_NCHITTEST contract).
  *
@@ -172,8 +175,7 @@ const HTBORDER = 18;
  */
 export function defWindowProcNcHitTest(win: WindowInfo | undefined, lParam: number): number {
     if (!win) return HTNOWHERE;
-    const ptX = (lParam << 16) >> 16;
-    const ptY = lParam >> 16;
+    const { x: ptX, y: ptY } = pointOf(lParam);
 
     const abs = getAbsoluteWindowPosition(win);
     const cLeft = abs.x;

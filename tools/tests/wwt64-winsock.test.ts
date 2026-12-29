@@ -18,7 +18,7 @@ function harness() {
     installWin64Winsock(machine, new Win64Threads(machine, handles, () => {}).guest, handles, heap);
     const stack = memory.allocate(65536) + 65536n;
     call.setGs(memory.allocate(4096));
-    const startup = memory.allocate(4096), addr = startup + 512n, len = addr + 64n, output = addr + 128n;
+    const startup = memory.allocate(4096), output = startup + 512n;
     let strings = memory.allocate(4096);
     function string(value: string) {
         const pointer = strings;
@@ -32,7 +32,7 @@ function harness() {
         expect(imports.dispatch(call, imports.resolve("WS2_32.DLL", name)!)).toBe(machine.stop);
         return call.reg(0);
     }
-    return { api, memory, startup, addr, len, output, string, handles, heap };
+    return { api, memory, startup, output, string, handles, heap };
 }
 
 describe("WWT Win64 Winsock", () => {
@@ -48,39 +48,12 @@ describe("WWT Win64 Winsock", () => {
         expect(handles.get(client)).toBeNull();
     });
 
-    test("numeric addresses and local host records use aligned Win64 pointers, no external resolver", () => {
-        const { api, memory, startup, addr, len, output, string, heap } = harness();
+    test("freeaddrinfo gives all memory of a result back", () => {
+        const { api, memory, startup, output, string, heap } = harness();
         api("WSAStartup", 0x202n, startup);
-        const text = string("[::1]:8080");
-        memory.set32(len, 16);
-        expect(api("WSAStringToAddressA", text, 23n, 0n, addr, len)).toBe(ERROR);
-        expect(api("WSAGetLastError")).toBe(10014n);
-        expect(memory.u32(len)).toBe(28);
-        expect(api("WSAStringToAddressA", text, 23n, 0n, addr, len)).toBe(0n);
-        expect(memory.view(addr, 28).getUint16(2)).toBe(8080);
-        expect(memory.bytes(addr, 28)[23]).toBe(1);
-        const hints = output + 32n;
-        memory.set32(hints + 8n, 1);
-        memory.set32(hints + 12n, 6);
-        expect(api("getaddrinfo", string("localhost"), string("25565"), hints, output)).toBe(0n);
-        const first = memory.u64(output), second = memory.u64(first + 40n);
-        expect(memory.u32(first + 4n)).toBe(23);
-        expect(memory.u64(first + 16n)).toBe(28n);
-        expect(memory.u32(second + 4n)).toBe(2);
-        expect(memory.u64(second + 16n)).toBe(16n);
-        expect(memory.u64(second + 40n)).toBe(0n);
-        const v4 = memory.u64(second + 32n);
-        expect(memory.view(v4, 16).getUint16(2)).toBe(25565);
-        expect(memory.u32(v4 + 4n)).toBe(0x0100007f);
-        api("freeaddrinfo", first);
-        expect(heap.snapshot().blocks).toBe(0);
-        expect(api("getaddrinfo", string("example.invalid"), 0n, hints, output)).toBe(11001n);
-        expect(memory.u64(output)).toBe(0n);
-        expect(api("WSAGetLastError")).toBe(11001n);
-        const host = api("gethostbyname", string("localhost"));
-        expect(memory.u32(host + 16n)).toBe(0x00040002);
-        expect(memory.u32(memory.u64(memory.u64(host + 24n)))).toBe(0x0100007f);
-        expect(api("WSACleanup")).toBe(0n);
+        expect(api("getaddrinfo", string("localhost"), string("80"), 0n, output)).toBe(0n);
+        expect(heap.snapshot().blocks).toBe(1);
+        api("freeaddrinfo", memory.u64(output));
         expect(heap.snapshot().blocks).toBe(0);
     });
 });

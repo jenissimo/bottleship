@@ -6,14 +6,17 @@ interface ToggleProps {
   checked: boolean;
   disabled?: boolean;
   onChange: (v: boolean) => void;
+  /** For screen readers, when nothing else names the switch. */
+  label?: string;
 }
 
-export function Toggle({ checked, disabled = false, onChange }: ToggleProps): React.ReactElement {
+export function Toggle({ checked, disabled = false, onChange, label }: ToggleProps): React.ReactElement {
   return (
     <div
       className={cx(s, "toggle", checked && "on")}
       role="switch"
       aria-checked={checked}
+      aria-label={label}
       aria-disabled={disabled}
       tabIndex={disabled ? -1 : 0}
       style={disabled ? { opacity: 0.4, pointerEvents: "none" } : undefined}

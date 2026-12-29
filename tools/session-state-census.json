@@ -987,9 +987,6 @@
   "src/worker/modules/wsa-actor-worker.ts": [
     "started"
   ],
-  "src/worker/modules/wsa-stub-shared.ts": [
-    "LOOPBACK_ADDR_BYTES"
-  ],
   "src/worker/net/configure-netplay.ts": [
     "currentState"
   ],

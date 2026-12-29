@@ -302,8 +302,8 @@ const DBLCLK_DIST_PX = 4;
 const HOVER_DEFAULT_MS = 400;
 
 /** Mouse-message coordinates are packed into a signed 16-bit lParam field. */
-function clampScreenCoord(v: number): number {
-    return Math.max(0, Math.min(32767, v));
+function clampMouseCoord(v: number): number {
+    return Math.max(-32768, Math.min(32767, v));
 }
 
 interface TmeHoverEntry {
@@ -697,7 +697,8 @@ export class InputManager {
 
         const targetHwnd = targetWin.hwnd;
 
-        const mouseTargetWin = this.resolveMouseTarget(cursorX, cursorY) ?? targetWin;
+        const mouseTarget = this.resolveMouseTarget(cursorX, cursorY);
+        const mouseTargetWin = mouseTarget ?? targetWin;
         const mouseTargetHwnd = mouseTargetWin.hwnd;
 
         // Only enqueue WM_* when someone is waiting (e.g. GetMessage), or when forceEnqueue (e.g. about to wait)
@@ -755,6 +756,7 @@ export class InputManager {
                 this.tmeHoverMap.clear();
             }
         }
+        if (!mouseTarget) deviceMouseMessages = false;
 
         // Mouse buttons (browser uses: 1=left, 2=right, 4=middle)
         const leftDown   = (buttons & 1) !== 0;
@@ -857,7 +859,7 @@ export class InputManager {
         // Mouse wheel - also always enqueued (discrete event)
         // NOTE: WM_MOUSEWHEEL lParam uses SCREEN coordinates, not client coords
         if (mouseWheel !== 0) {
-            const lParamWheel = ((clampScreenCoord(screenY) & 0xFFFF) << 16) | (clampScreenCoord(screenX) & 0xFFFF);
+            const lParamWheel = ((clampMouseCoord(screenY) & 0xFFFF) << 16) | (clampMouseCoord(screenX) & 0xFFFF);
             const wheelDelta = Math.round(-mouseWheel * 1.2);
             const wParam = (this.buttonsToWParam(buttons) & 0xFFFF) | ((wheelDelta & 0xFFFF) << 16);
             if (deviceMouseMessages) this.windowManager.postInputMessage(mouseTargetHwnd, WM_MOUSEWHEEL, wParam, lParamWheel, screenX, screenY, 0, keyStateSnapshot);
@@ -939,7 +941,10 @@ export class InputManager {
      *    cursor position (UE1/UT menus SetCapture during drag).
      * 2. Otherwise the window under the cursor (Z-order WindowFromPoint, with the
      *    dialog-overlay router as a fallback, inside getMouseTargetWindow).
-     * 3. Last resort: the keyboard/active target (e.g. before any window is shown).
+     * 3. Beside all windows: nobody left of the window in front or above it. To its right and
+     *    below it still gets them, because a program may show a mode that is larger than its
+     *    window, and one that has not shown a window yet gets all of them. Never the control
+     *    with the focus: the point is not on it.
      */
     private resolveMouseTarget(screenX: number, screenY: number): WindowObject | undefined {
         const captureHwnd = this.windowManager.getCaptureHwnd();
@@ -947,8 +952,12 @@ export class InputManager {
             const capWin = this.windowManager.getWindow(captureHwnd);
             if (capWin?.visible) return capWin;
         }
-        return this.windowManager.getMouseTargetWindow(screenX, screenY)
-            ?? this.windowManager.getKeyboardTargetWindow();
+        const hit = this.windowManager.getMouseTargetWindow(screenX, screenY);
+        const keyboard = hit ?? this.windowManager.getKeyboardTargetWindow();
+        if (hit || !keyboard) return hit;
+        const front = this.windowManager.getWindow(this.windowManager.getTopLevelAncestor(keyboard.hwnd)) ?? keyboard;
+        const { x, y } = this.clientPointFor(front, screenX, screenY);
+        return front.visible && (x < 0 || y < 0) ? undefined : front;
     }
 
     /**
@@ -966,7 +975,7 @@ export class InputManager {
     private clientPointFor(win: WindowObject, screenX: number, screenY: number): { x: number; y: number } {
         const info = getWindowByHandle(win.hwnd);
         const abs = info ? clientOrigin(info, this.clientOrigin) : win.rect;
-        return { x: clampScreenCoord(screenX - abs.x), y: clampScreenCoord(screenY - abs.y) };
+        return { x: clampMouseCoord(screenX - abs.x), y: clampMouseCoord(screenY - abs.y) };
     }
 
     /**

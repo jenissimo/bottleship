@@ -196,6 +196,34 @@ export const joinGuestPath = (dir: string, path: string): string => dir && path 
 export const nameList = (names: readonly string[]): string =>
     names.slice(0, MAX_NAMES).join(", ") + (names.length > MAX_NAMES ? ` and ${names.length - MAX_NAMES} more` : "");
 
+/** Ids of the layers to use: the chosen ones, or without a choice the default ones, and always those that are required. */
+export const wantedLayers = (layers: readonly ContentLayer[], chosen?: readonly string[]): string[] => [...new Set([
+    ...chosen ?? layers.filter(layer => layer.default).map(({ id }) => id),
+    ...layers.filter(layer => layer.required).map(({ id }) => id),
+])];
+
+/**
+ * The choice after one layer is switched on or off. A layer brings those it needs and replaces the
+ * active one of its group; without it, those that need it go as well.
+ */
+export function switchLayer(layers: readonly ContentLayer[], chosen: readonly string[], id: string, on: boolean): string[] {
+    const active = new Set(chosen);
+    const remove = (id: string) => {
+        if (active.delete(id)) for (const other of layers) if (other.requires?.includes(id)) remove(other.id);
+    };
+    const add = (id: string) => {
+        const layer = layers.find(layer => layer.id === id);
+        if (!layer || active.has(id)) return;
+        const group = groupOf(layer);
+        if (group) for (const other of layers) if (groupOf(other) === group) remove(other.id);
+        active.add(id);
+        layer.requires?.forEach(add);
+    };
+    if (on) add(id);
+    else remove(id);
+    return [...active];
+}
+
 /** The folder in which the bundle has the game this layer was made for, or why there is none. */
 function findDir<F>(files: ReadonlyMap<string, GuestFile<F>>, { dir = "", anchor }: ContentLayer): { dir: string } | { problem: string } {
     if (anchor === undefined) return { dir };
@@ -217,8 +245,7 @@ export function resolveLayers<F extends LayerFile>(
     base: ReadonlyMap<string, F>, layers: readonly LoadedLayer<F>[], chosen?: readonly string[],
 ): LayerPlan<F> {
     const files = new Map([...base].map(([path, file]): [string, GuestFile<F>] => [path.toLowerCase(), { path, file }]));
-    const wanted = new Set(chosen ?? layers.filter(({ layer }) => layer.default).map(({ layer }) => layer.id));
-    for (const { layer } of layers) if (layer.required) wanted.add(layer.id);
+    const wanted = new Set(wantedLayers(layers.map(({ layer }) => layer), chosen));
     const plan: LayerPlan<F> = { active: [], files, problems: [] };
     const report = (layer: string, refuse: boolean, text: string) => plan.problems.push({ layer, refuse, text });
 
@@ -276,13 +303,15 @@ export function resolveLayers<F extends LayerFile>(
     return plan;
 }
 
+export const hasOwnSaves = ({ kind, saves = kind === "mod" ? "own" : "shared" }: ContentLayer): boolean => saves === "own";
+
 /**
  * The id of the save folder for these active layers. Each set of mods has its own, because a save of
  * one is of little use in another; a patch and a language use the saves of the game. The versions do
  * not count: an update of a mod keeps its saves.
  */
 export function layerSavesId(gameId: string, active: readonly ContentLayer[]): string {
-    const own = active.filter(({ kind, saves = kind === "mod" ? "own" : "shared" }) => saves === "own").map(({ id }) => id).sort();
+    const own = active.filter(hasOwnSaves).map(({ id }) => id).sort();
     const name = own.join("..");
     if (!name) return gameId;
     return `${gameId}.mods.${name.length > MAX_SET_NAME ? `${name.slice(0, MAX_SET_NAME)}-${fnv1aHex(name)}` : name}`;
