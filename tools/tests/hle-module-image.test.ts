@@ -72,6 +72,18 @@ describe("HLE module image — PE header walk", () => {
         }
     });
 
+    test("the table of imports is there and empty for a walk by names and for one by its size", () => {
+        const b = image.bytes;
+        const oh = u32(b, 0x3c) + 4 + 20;
+        const table = u32(b, oh + 0x68), size = u32(b, oh + 0x6c);
+        const lastSectionHeader = oh + 0xe0 + u16(b, oh - 20 + 2) * 40;
+        expect(table).toBeGreaterThanOrEqual(lastSectionHeader);
+        expect(table + size).toBeLessThanOrEqual(u32(b, oh + 0x3c));
+        // As Ultimate ASI Loader counts them: with a size of 0 it goes through 4 billion entries.
+        expect(Math.floor(size / 20) - 1).toBe(0);
+        expect([...b.subarray(table, table + size)]).toEqual(new Array(20).fill(0));
+    });
+
     test("resolving an export by name yields the same address the builder reported", () => {
         const b = image.bytes;
         const oh = u32(b, 0x3c) + 4 + 20;
