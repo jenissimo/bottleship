@@ -5,13 +5,10 @@ import { createGLAssembly, type GLAssembly } from "./assembly-programs";
 import type { GLClientAttributeStack } from "./attribute-stack";
 import type { GLArrayPointer, OpenGLContext } from "./context";
 import { guestViews } from "./client-arrays";
-import { GL_FLOAT, GL_NO_ERROR, GL_UNSIGNED_BYTE, MAX_UNIFORM_BUFFER_BINDINGS } from "./constants";
+import { GL_FLOAT, GL_NO_ERROR, GL_UNSIGNED_BYTE, MAX_TEXTURE_COORDS, MAX_UNIFORM_BUFFER_BINDINGS, MAX_VERTEX_ATTRIBS } from "./constants";
 import type { GLExecutable } from "./uniforms";
-import { DEFAULT_LIMITS, type ShaderUnit } from "./glsl";
+import type { ShaderUnit } from "./glsl";
 import type { GLBufferCopy } from "./frame-data";
-
-export const MAX_VERTEX_ATTRIBS = DEFAULT_LIMITS.MaxVertexAttribs;
-export const MAX_TEXTURE_COORDS = DEFAULT_LIMITS.MaxTextureCoords;
 
 export interface GLBuffer {
     readonly name: number;
@@ -151,6 +148,9 @@ export interface GLObjects {
     readonly shaders: GLNames<GLShader | GLProgram>;
     program: GLProgram | null;
     readonly assembly: GLAssembly;
+    /** A program here takes its positions from the matrices of the fixed functions. What it draws has to meet
+     *  their draws at the same depth, so from then on both compute it on the GPU. */
+    sharesTransform: boolean;
     /** Nothing but names: a fence is signalled from the start. */
     readonly fences: GLNames<never>;
 }
@@ -191,6 +191,7 @@ export function createGLObjects(): GLObjects {
         shaders: new GLNames(),
         program: null,
         assembly: createGLAssembly(),
+        sharesTransform: false,
         fences: new GLNames(),
     };
 }

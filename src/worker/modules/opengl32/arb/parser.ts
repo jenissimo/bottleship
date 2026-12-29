@@ -26,6 +26,8 @@ export interface AssembledProgram {
     /** What fills the vectors of the uniform array called `parameterArray`. */
     readonly parameters: readonly ParameterRun[];
     readonly parameterArray: string;
+    /** A bit for each set of texture coordinates that a fragment program reads or a vertex program writes. */
+    readonly coordinates: number;
     /** The sampler uniforms, each with the texture unit the text names. */
     readonly textures: readonly { readonly name: string; readonly unit: number; readonly type: SamplerType }[];
     readonly resources: Readonly<ProgramResources>;
@@ -123,6 +125,7 @@ export class AssemblyParser {
     private readonly numbered = new Map<number, boolean>();
     private readonly textures = new Map<number, TextureUse>();
     private readonly bound = new Set<string>();
+    private coordinates = 0;
     private readonly sources: ParameterSource[] = [];
     private readonly places = new Map<string, number>();
     private readonly parameterArray: Variable;
@@ -155,7 +158,7 @@ export class AssemblyParser {
                 stage, version: 0, profile: "compatibility", globals: this.globals, builtins: this.builtins, functions: [main],
                 originUpperLeft: false, pixelCenterInteger: false, warnings: [],
             },
-            parameters: parameterRuns(this.sources), parameterArray: this.parameterArray.name, resources,
+            parameters: parameterRuns(this.sources), parameterArray: this.parameterArray.name, coordinates: this.coordinates, resources,
             textures: [...this.textures.values()].map(({ unit, variable }) => ({ name: variable.name, unit, type: variable.type as SamplerType })),
         };
     }
@@ -255,6 +258,7 @@ export class AssemblyParser {
 
     private textureCoordinate(unit: number): Expr {
         const variable = this.builtin("gl_TexCoord");
+        this.coordinates |= 1 << unit;
         variable.maxIndex = Math.max(variable.maxIndex, unit);
         return element(variable, integer(unit), VEC4);
     }

@@ -35,7 +35,7 @@ import { DRIVER_MODULE } from "./capabilities";
 import { savestateParticipants, savestatesEnabled } from "../../savestate/participant";
 import type { SaveValue } from "../../savestate/value-codec";
 import {
-    OPENGL32_SCHEMA, captureOpenGL, createRestoreDebt, migrateBakedLists, migrateBorderless, migrateOneByteOrder, migrateSharedGeneration, migrateSharedSides, migrateSingleImages, migrateSingleTarget, migrateTwoCoordinateSets,
+    OPENGL32_SCHEMA, captureOpenGL, createRestoreDebt, migrateBakedLists, migrateBorderless, migrateDepthFog, migrateOneByteOrder, migrateSharedGeneration, migrateSharedSides, migrateSingleImages, migrateSingleTarget, migrateTwoCoordinateSets,
     migrateUnswizzled, migrateWithoutAssembly, migrateWithoutObjects, migrateWithoutOffers, migrateWithoutStacks, prepareOpenGL, restoreOpenGL, settleRestoreDebt,
     type OpenGLSavedState,
 } from "./savestate";
@@ -50,7 +50,7 @@ export class OpenGL32 implements IModule {
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'opengl32', version: 19, order: 59, covers: ['opengl32', 'glu32'], schema: OPENGL32_SCHEMA as unknown as SaveValue,
+            id: 'opengl32', version: 20, order: 59, covers: ['opengl32', 'glu32'], schema: OPENGL32_SCHEMA as unknown as SaveValue,
             migrations: {
                 4: { schemaHash: 'd6f14fb250731270', migrate: migrateWithoutOffers },
                 5: { schemaHash: '2ca1f5508ce65350', migrate: migrateWithoutOffers },
@@ -67,7 +67,8 @@ export class OpenGL32 implements IModule {
                 15: { schemaHash: '3f8b2421dbe4aca5', migrate: migrateUnswizzled },
                 16: { schemaHash: '64f86a7aa1ca84a6', migrate: migrateBorderless },
                 17: { schemaHash: 'ca3b8ca069c43ce8', migrate: migrateOneByteOrder },
-                18: { schemaHash: 'be8d38a26fc5dd1c', migrate: migrateWithoutStacks },
+                18: { schemaHash: 'be8d38a26fc5dd1c', migrate: migrateDepthFog },
+                19: { schemaHash: 'e4f6a3cb08afa775', migrate: migrateWithoutStacks },
             },
             prepare: () => prepareOpenGL(this.context),
             capture: (io) => {

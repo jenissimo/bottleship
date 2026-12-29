@@ -166,6 +166,14 @@ export function readText(memory: GuestMemory, address: number, wide: boolean, li
     return text;
 }
 
+/** Text as the program reads it, with its zero. */
+export function encodeText(text: string, wide: boolean): Uint8Array {
+    if (!wide) return Uint8Array.of(...encodeAnsi(text), 0);
+    const bytes = new Uint8Array((text.length + 1) * 2), view = new DataView(bytes.buffer);
+    for (let i = 0; i < text.length; ++i) view.setUint16(i * 2, text.charCodeAt(i), true);
+    return bytes;
+}
+
 /** Zero-terminated text, cut where the buffer of `capacity` characters ends. Returns how many there are before the zero. */
 export function writeText(memory: GuestMemory, address: number, capacity: number, text: string, wide: boolean, codePage?: number): number {
     const ansi = wide ? undefined : codePage === undefined ? encodeAnsi(text) : encodeAnsiString(text, codePage);

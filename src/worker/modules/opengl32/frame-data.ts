@@ -10,6 +10,7 @@ import type { ShaderModuleText, VertexInput } from "./glsl";
 import type { GLBuffer } from "./objects";
 import { IndexRanges } from "./primitive-indices";
 import type { GLExecutable } from "./uniforms";
+import { WordMap } from "./word-map";
 
 /** The buffer id that stands for the bytes of the batch itself. */
 export const FRAME_BYTES = 0;
@@ -137,9 +138,13 @@ export class GLFrameData {
     private removedPrograms: number[] = [];
 
     private readonly knownPrograms = new Set<number>();
-    private readonly knownPipelines = new Map<number, GLPipelinePacket[]>();
+    private readonly knownPipelines = new WordMap<GLPipelinePacket>();
     private nextPipeline = 1;
-    private lastPipeline: GLPipelinePacket | null = null;
+    private readonly addPipeline = (key: Int32Array): GLPipelinePacket => {
+        const pipeline = { id: this.nextPipeline++, key };
+        this.pipelines.push(pipeline);
+        return pipeline;
+    };
 
     /** The buffer and the guest memory that `upload` copies from. */
     private source: GLBuffer | null = null;
@@ -252,28 +257,13 @@ export class GLFrameData {
     dropProgram({ id }: GLExecutable): void {
         if (!this.knownPrograms.delete(id)) return;
         this.removedPrograms.push(id);
-        for (const [hash, pipelines] of this.knownPipelines) {
-            const kept = pipelines.filter(({ key }) => key[0] !== id);
-            if (kept.length) this.knownPipelines.set(hash, kept);
-            else this.knownPipelines.delete(hash);
-        }
+        this.knownPipelines.remove(key => key[0] === id);
     }
 
     /** The number of the pipeline that the first `length` words describe; word 0 is its program. */
     pipeline(key: Int32Array, length: number): number {
         this.hasDraws = true;
-        if (this.lastPipeline && sameWords(this.lastPipeline.key, key, length)) return this.lastPipeline.id;
-        let hash = 0;
-        for (let i = 0; i < length; i++) hash = Math.imul(hash ^ key[i], 0x01000193) + (hash >>> 15) | 0;
-        let pipelines = this.knownPipelines.get(hash);
-        if (!pipelines) this.knownPipelines.set(hash, pipelines = []);
-        let known = pipelines.find(entry => sameWords(entry.key, key, length));
-        if (!known) {
-            pipelines.push(known = { id: this.nextPipeline++, key: key.slice(0, length) });
-            this.pipelines.push(known);
-        }
-        this.lastPipeline = known;
-        return known.id;
+        return this.knownPipelines.get(key, length, this.addPipeline).id;
     }
 
     /** What the submit takes along, null when nothing drew with a program. The arrays are views of this object. */
@@ -297,7 +287,7 @@ export class GLFrameData {
 
     /** The descriptions by number, for whoever looks at the records of a batch. */
     pipelineKeys(): Map<number, Int32Array> {
-        return new Map([...this.knownPipelines.values()].flat().map(({ id, key }) => [id, key]));
+        return new Map([...this.knownPipelines.values()].map(({ id, key }) => [id, key]));
     }
 
     /** The renderer does not have the objects any more, or never got them: they come again, from the next
@@ -313,7 +303,6 @@ export class GLFrameData {
             this.epoch++;
             this.knownPrograms.clear();
             this.knownPipelines.clear();
-            this.lastPipeline = null;
         }
         this.reset = this.lost || (this.reset && !this.hasPacket());
         this.lost = this.hasDraws = false;
@@ -328,10 +317,4 @@ export class GLFrameData {
         this.removedBuffers = [];
         this.removedPrograms = [];
     }
-}
-
-function sameWords(known: Int32Array, key: Int32Array, length: number): boolean {
-    if (known.length !== length) return false;
-    for (let i = 0; i < length; i++) if (known[i] !== key[i]) return false;
-    return true;
 }

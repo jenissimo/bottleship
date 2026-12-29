@@ -261,6 +261,7 @@ export class WindowManager {
 
     threadEnded(tid: number): void {
         for (const observer of this.threadEndObservers) observer(tid);
+        this.interruptWait(tid);
     }
 
     registerForegroundQueueObserver(observer: ForegroundQueueObserver): void {

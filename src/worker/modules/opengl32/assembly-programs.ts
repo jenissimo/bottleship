@@ -10,11 +10,12 @@ import { assembleProgram, PROGRAM_LIMITS, type AssembledProgram, type ProgramLim
 import { bitsToF64 } from "./by-value";
 import { hasAssemblyPrograms } from "./capabilities";
 import { guestViews } from "./client-arrays";
-import { GL_FRAGMENT_PROGRAM, GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE, GL_VERTEX_PROGRAM } from "./constants";
+import { GL_ALPHA_TEST, GL_FRAGMENT_PROGRAM, GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE, GL_RENDER, GL_VERTEX_PROGRAM, MAX_VERTEX_ATTRIBS } from "./constants";
 import type { OpenGLContext } from "./context";
 import { parameterRun, stateRun, type ParameterVectors } from "./derived-values";
-import { linkProgram, type ShaderStage } from "./glsl";
-import { fail, GLNames, MAX_VERTEX_ATTRIBS, writeInts } from "./objects";
+import { fixedFragmentProgram, fixedVertexProgram } from "./fixed-programs";
+import { linkProgram, type ShaderStage, type ShaderUnit } from "./glsl";
+import { fail, GLNames, writeInts, type GLObjects } from "./objects";
 import { createExecutable, type GLExecutable } from "./uniforms";
 
 export interface GLAssemblyProgram {
@@ -71,6 +72,11 @@ export function createGLAssembly(): GLAssembly {
     return { vertex: target("vertex"), fragment: target("fragment"), programs: new GLNames(), errorPosition: -1, errorString: "", links: new Map() };
 }
 
+/** Looks whether a shader that is in use now, or can be, places its vertices like the fixed functions. */
+export function noticeTransform(objects: GLObjects, unit: ShaderUnit | undefined): void {
+    if (unit?.builtins.has("gl_ModelViewProjectionMatrix")) objects.sharesTransform = true;
+}
+
 // ---- Drawing
 
 /** @transient(limits the messages) */
@@ -79,24 +85,26 @@ function warn(message: string): void {
     if (messages++ < 16) Logger.warn(LogCategory.SYSTEM, `opengl32: ${message}`);
 }
 
-function link(ctx: OpenGLContext, vertex: GLAssemblyProgram, fragment: GLAssemblyProgram | null): GLExecutable | null {
-    const programs = fragment ? [vertex, fragment] : [vertex];
-    const { program, log } = linkProgram(programs.map(({ assembled }) => assembled!.unit), { maxAttributes: MAX_VERTEX_ATTRIBS });
+/** A stage of a draw and its `program.local[]`, null for one that the fixed functions run. */
+interface Stage { readonly assembled: AssembledProgram; readonly locals: ParameterVectors | null }
+
+function link(ctx: OpenGLContext, vertex: Stage, fragment: Stage | null): GLExecutable | null {
+    const stages = fragment ? [vertex, fragment] : [vertex];
+    const { program, log } = linkProgram(stages.map(({ assembled }) => assembled.unit), { maxAttributes: MAX_VERTEX_ATTRIBS });
     if (!program) {
-        warn(`vertex program ${vertex.name} and fragment program ${fragment?.name} do not fit together: ${log}`);
+        warn(`${namesInUse(ctx)} do not fit together: ${log}`);
         return null;
     }
     const executable = createExecutable(program, { sources: [], attributeLocations: [], outputLocations: [] });
     const derived = [...executable.derived];
-    for (const { stage, assembled, locals } of programs) {
-        const { parameters, parameterArray, textures } = assembled!;
+    for (const { assembled: { unit: { stage }, parameters, parameterArray, textures }, locals } of stages) {
         const array = executable.byName.get(`${parameterArray}[0]`);
         if (array) for (const { at, count, source } of parameters) {
             const place = array.offset + at * array.stride;
             if (source.kind === "constant") executable.floats.set(source.value, place);
             else if (source.kind === "state") derived.push(stateRun(place, count, source));
             else {
-                const vectors = source.kind === "env" ? ctx.objects.assembly[stage].environment : locals;
+                const vectors = source.kind === "env" ? ctx.objects.assembly[stage].environment : locals!;
                 reserveVectors(vectors, source.index + count);
                 derived.push(parameterRun(place, count, vectors, source.index));
             }
@@ -106,35 +114,44 @@ function link(ctx: OpenGLContext, vertex: GLAssemblyProgram, fragment: GLAssembl
             if (slot >= 0) executable.units[slot] = unit;
         }
     }
-    return { ...executable, derived };
+    const { builtins } = vertex.assembled.unit;
+    return { ...executable, derived, twoSided: vertex.locals ? null : builtins.has("gl_BackColor") || builtins.has("gl_BackSecondaryColor") };
+}
+
+/** For a message about a draw without a program of glUseProgram. */
+export function namesInUse({ enableFlags, objects: { assembly: { vertex, fragment } } }: OpenGLContext): string {
+    const name = (target: number, { program }: GLAssemblyTarget): string => enableFlags.has(target) ? `${program.stage} program ${program.name}` : `fixed ${program.stage} functions`;
+    return `${name(GL_VERTEX_PROGRAM, vertex)} and ${name(GL_FRAGMENT_PROGRAM, fragment)}`;
 }
 
 /**
  * The program that a draw runs: that of glUseProgram, else the assembly programs whose targets are
- * enabled. Null stands for the fixed functions, undefined for a draw that cannot be made.
+ * enabled, with the fixed functions in place of a missing one. Null stands for the fixed functions
+ * without the GPU, undefined for a draw that cannot be made.
  */
 export function programInUse(ctx: OpenGLContext): GLExecutable | null | undefined {
-    const { enableFlags, objects: { program, assembly } } = ctx;
+    const { enableFlags, objects: { program, assembly, sharesTransform } } = ctx;
     if (program) return program.executable;
     const wantsVertex = enableFlags.has(GL_VERTEX_PROGRAM), wantsFragment = enableFlags.has(GL_FRAGMENT_PROGRAM);
-    if (!(wantsVertex || wantsFragment) || !hasAssemblyPrograms(ctx.offer)) return null;
-    const vertex = assembly.vertex.program, fragment = assembly.fragment.program;
+    if (!(wantsVertex || wantsFragment) && (!sharesTransform || ctx.renderMode !== GL_RENDER)) return null;
+    if (!hasAssemblyPrograms(ctx.offer)) return null;
+    const { program: vertex } = assembly.vertex, { program: fragment } = assembly.fragment;
     if ((wantsVertex && !vertex.assembled) || (wantsFragment && !fragment.assembled)) {
         fail(ctx, GL_INVALID_OPERATION);
         return undefined;
     }
-    if (!wantsVertex) {
-        warn(`a draw with fragment program ${fragment.name} and no vertex program is left out`);
-        return undefined;
-    }
-    if (!wantsFragment && (ctx.colorMaskR || ctx.colorMaskG || ctx.colorMaskB || ctx.colorMaskA)) {
-        warn(`vertex program ${vertex.name} has no fragment program and draws only depth and stencil`);
-    }
-    let pairs = assembly.links.get(vertex.assembled!);
-    if (!pairs) assembly.links.set(vertex.assembled!, pairs = new Map());
-    const second = wantsFragment ? fragment.assembled : null;
+    // Depth and stencil alone need no fragment stage, as long as it throws nothing away.
+    const showsFragments = ctx.colorMaskR || ctx.colorMaskG || ctx.colorMaskB || ctx.colorMaskA || enableFlags.has(GL_ALPHA_TEST);
+    const second = wantsFragment ? fragment.assembled : showsFragments ? fixedFragmentProgram(ctx, !wantsVertex) : null;
+    const first = wantsVertex ? vertex.assembled! : fixedVertexProgram(ctx, second);
+    let pairs = assembly.links.get(first);
+    if (!pairs) assembly.links.set(first, pairs = new Map());
     let executable = pairs.get(second);
-    if (executable === undefined) pairs.set(second, executable = link(ctx, vertex, wantsFragment ? fragment : null));
+    if (executable === undefined) {
+        executable = link(ctx, { assembled: first, locals: wantsVertex ? vertex.locals : null },
+            second && { assembled: second, locals: wantsFragment ? fragment.locals : null });
+        pairs.set(second, executable);
+    }
     return executable ?? undefined;
 }
 
@@ -269,6 +286,7 @@ export function createAssemblyExports(ctx: OpenGLContext): Record<string, ThunkI
         unload(ctx, program);
         program.source = source;
         program.assembled = assembled;
+        noticeTransform(ctx.objects, assembled.unit);
         return 0;
     };
     exports["glBindProgramARB"] = (_c, _m, args) => {

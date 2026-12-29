@@ -3,6 +3,7 @@ import { validateSocketTriple } from "../../modules/wsa-catalog";
 import { WSA, WsaFailure, WsaUdpReceiveFailure, type WsaPacket } from "../../modules/wsa-network";
 import { describeWsaAddress, wsaDestinationNeed, wsaListenerLeavesSession } from "../../modules/wsa-network-consent";
 import type { NetworkConsentReason } from "../../net/network-consent";
+import { startTimer } from "../../runtime/long-timer";
 import { readHandle, type GuestMemory, type SharedExports } from "../guest";
 import { addressOutput, INET, IPX, readAddress } from "./socket-addresses";
 import { after, dword, probe, readBytes, readU32, reject, socketCall, type Answer, type Need, type Output, type SocketFunction, type SocketGuest } from "./socket-guest";
@@ -33,7 +34,7 @@ export function openSocket({ sockets }: SocketGuest, af: number, type: number, p
     const error = validateSocketTriple(af, type, protocol);
     if (error) reject(error);
     af ||= protocol >= 1000 ? IPX : INET;
-    type ||= protocol === 17 || af === IPX ? DATAGRAM : protocol === 6 ? STREAM : RAW;
+    type ||= protocol === 17 || af === IPX ? DATAGRAM : protocol === 6 || !protocol ? STREAM : RAW;
     return { value: sockets.socket(type, af, protocol), error: 0 };
 }
 
@@ -180,11 +181,10 @@ const select: SocketFunction = ({ memory, sockets }, _count, read, write, except
     if (immediate || !timeout) return immediate ?? answer();
     if (signal?.aborted) reject(WSA.EINTR);
     return new Promise<Answer>((resolve, fail) => {
-        let timer: ReturnType<typeof setTimeout> | undefined;
         const end = () => {
             unsubscribe();
             signal?.removeEventListener("abort", abort);
-            clearTimeout(timer);
+            stopTimer();
         };
         const abort = () => { end(); fail(new WsaFailure(WSA.EINTR)); };
         const unsubscribe = sockets.subscribe(() => {
@@ -199,7 +199,7 @@ const select: SocketFunction = ({ memory, sockets }, _count, read, write, except
             }
         });
         signal?.addEventListener("abort", abort, { once: true });
-        if (timeout < Infinity) timer = setTimeout(() => { end(); resolve(answer()); }, timeout);
+        const stopTimer = startTimer(timeout, () => { end(); resolve(answer()); });
     });
 };
 

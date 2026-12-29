@@ -20,10 +20,10 @@ import { captureImmediateMaterials, restoreImmediateMaterials, resetImmediateMat
 import { resetWglState, type WGLContextBinding, type WglContextEntry, type WglState } from "./wgl";
 import { captureGluState, restoreGluState, type GluQuadric, type GluState } from "../glu32";
 import { plainContextOffer } from "./capabilities";
-import { GL_FUNC_ADD, GL_TEXTURE_GEN_Q, GL_TEXTURE_GEN_R, GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T } from "./constants";
+import { GL_FRAGMENT_DEPTH, GL_FUNC_ADD, GL_TEXTURE_GEN_Q, GL_TEXTURE_GEN_R, GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T, MAX_TEXTURE_COORDS } from "./constants";
 import { PROGRAM_MATRICES } from "./assembly-programs";
 import { ATTRIBUTE_NAMES, PIXEL_STORE_NAMES, type GLAttributeRecord, type GLAttributeStack, type GLClientAttributeRecord } from "./attribute-stack";
-import { createGLObjects, MAX_TEXTURE_COORDS, type GLObjects } from "./objects";
+import { createGLObjects, type GLObjects } from "./objects";
 import {
     GL_ARRAY_POINTER_FIELDS, GL_ASSEMBLY_FIELDS, GL_ASSEMBLY_PROGRAM_FIELDS, GL_ASSEMBLY_TARGET_FIELDS, GL_BUFFER_FIELDS, GL_EXECUTABLE_FIELDS, GL_OBJECTS_FIELDS, GL_PROGRAM_FIELDS, GL_SHADER_FIELDS,
     GL_VERTEX_ARRAY_FIELDS, objectsOfOldState, restoreObjects, saveObjects, withAssembly, withClientAttributes, withEveryFixedArray,
@@ -77,6 +77,7 @@ export const OPENGL_CONTEXT_FIELDS = {
     polygonModeFront: "save",
     polygonModeBack: "save",
     fogMode: "save",
+    fogCoordSource: "save",
     fogDensity: "save",
     fogStart: "save",
     fogEnd: "save",
@@ -264,6 +265,7 @@ export const GL_TEXTURE_UNIT_FIELDS = {
     opAlpha: "save",
     rgbScale: "save",
     alphaScale: "save",
+    lodBias: "save",
 } as const satisfies Record<keyof GLTextureUnit, FieldPolicy>;
 
 export const GL_DISPLAY_LIST_FIELDS = {
@@ -454,7 +456,7 @@ function withParameters(state: SaveValue, ...names: (keyof GLTextureParameters)[
     return { ...saved, context: { ...saved.context, textures } } as unknown as SaveValue;
 }
 
-/** Version 18 had no attribute stacks, and none of the state that no draw reads. */
+/** Version 19 had no attribute stacks, and none of the state that no draw reads. */
 export function migrateWithoutStacks(state: SaveValue): SaveValue {
     const saved = withParameters(state, "priority") as unknown as OpenGLSavedState, fresh = createOpenGLContext(null as never);
     const added = Object.fromEntries(([
@@ -465,12 +467,17 @@ export function migrateWithoutStacks(state: SaveValue): SaveValue {
     return { ...saved, context: { ...saved.context, ...added, objects: withClientAttributes(withEveryFixedArray(saved.context.objects)) } } as unknown as SaveValue;
 }
 
+/** Version 18 took the fog from the depth of a fragment only, and no texture unit had a bias. */
+export function migrateDepthFog(state: SaveValue): SaveValue {
+    const saved = state as unknown as OpenGLSavedState;
+    const textureUnits = (saved.context.textureUnits as Record<string, SaveValue>[]).map(unit => ({ ...unit, lodBias: 0 }));
+    return migrateWithoutStacks({ ...saved, context: { ...saved.context, fogCoordSource: GL_FRAGMENT_DEPTH, textureUnits } } as unknown as SaveValue);
+}
+
 /** Version 17 had no byte and bit order in its pixel store. */
 export function migrateOneByteOrder(state: SaveValue): SaveValue {
     const saved = state as unknown as OpenGLSavedState;
-    return migrateWithoutStacks({
-        ...saved, context: { ...saved.context, unpackSwapBytes: false, unpackLsbFirst: false, packSwapBytes: false, packLsbFirst: false },
-    } as unknown as SaveValue);
+    return migrateDepthFog({ ...saved, context: { ...saved.context, unpackSwapBytes: false, unpackLsbFirst: false, packSwapBytes: false, packLsbFirst: false } } as unknown as SaveValue);
 }
 
 /** Version 16 sampled every texture without a border and a bias. */

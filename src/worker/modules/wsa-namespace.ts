@@ -100,7 +100,7 @@ function queryImage(base: number, query: Query, host: NamespaceHost, wide: boole
 
 /** The DNS namespace resolves through the same scoped, cancellable resolver as getaddrinfo. */
 export function makeNamespaceExports(process: Process, table: WsaSocketTable, counter: { started: boolean }, setError: WsaErrorSetter,
-    resolve: Resolve, resolveError: (error: unknown) => number): Record<string, ThunkImplementation> {
+    resolve: Resolve): Record<string, ThunkImplementation> {
     const api: Record<string, ThunkImplementation> = {};
     const guard = (address: number, size: number, permission: 'r' | 'rw' = 'r') => {
         if (!address || !process.addressSpace.validateRange(address, size, permission)) fail(10014);
@@ -117,7 +117,10 @@ export function makeNamespaceExports(process: Process, table: WsaSocketTable, co
     };
     const invoke = (handler: (args: number[]) => number | ThunkResult | Promise<ThunkResult>): ThunkImplementation => (_ctx, _mem, args) => {
         const report = setError.capture?.() ?? setError;
-        const failed = (error: unknown): number => { report(error instanceof WsaFailure ? error.code : resolveError(error)); return -1; };
+        const failed = (error: unknown): number => {
+            if (!(error instanceof WsaFailure)) throw error;
+            report(error.code); return -1;
+        };
         try {
             if (!counter.started) fail(10093);
             const answer = handler(args.map(value => value >>> 0));

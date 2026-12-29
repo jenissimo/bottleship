@@ -87,8 +87,10 @@ export function after<T, Result>(result: T | Promise<T>, next: (value: T) => Res
 export type Need = (guest: SocketGuest, ...args: number[]) => NetworkConsentReason | null;
 
 interface SocketCall {
-    /** What the function returns when it fails. */
-    readonly failed?: number;
+    /** What the function returns when it fails: this value, or the error itself. */
+    readonly failed?: number | "error";
+    /** The function works before WSAStartup too. */
+    readonly anytime?: boolean;
     /**
      * The network permission (net/network-consent.ts) that the call needs first. Before the user was asked
      * the machine is a PC on a LAN without anybody else, on which a listener waits for players to come.
@@ -105,18 +107,22 @@ function permission(need: Need | undefined, guest: SocketGuest, args: number[]):
     return reason ? networkConsent.check(reason) : "allow";
 }
 
-/** A WinSock function that needs WSAStartup first, and leaves its error for WSAGetLastError. */
-export function socketCall(signature: string, run: SocketFunction, { failed = -1, need, refused }: SocketCall = {}): SharedExport<SocketGuest> {
+/** A WinSock function. It leaves its error for WSAGetLastError. */
+export function socketCall<G extends SocketGuest = SocketGuest>(
+    signature: string, run: (guest: G, ...args: number[]) => Answer | Promise<Answer>, { failed = -1, anytime = false, need, refused }: SocketCall = {},
+): SharedExport<G> {
+    // The program cannot write where it wanted the output.
+    const faulted = failed === "error" ? WSA.EFAULT : failed;
     return [signature, (guest, ...args) => {
         const report = guest.reporter();
         const failure = (error: unknown): Answer => {
             if (!(error instanceof WsaFailure)) throw error;
-            return { value: failed, error: error.code };
+            return { value: failed === "error" ? error.code : failed, error: error.code };
         };
         const perform = (verdict: NetworkConsentVerdict): Answer | Promise<Answer> => {
             if (verdict instanceof Promise) return verdict.then(() => perform(permission(need, guest, args)));
             try {
-                if (!guest.startups.started) reject(WSA.NOTINITIALISED);
+                if (!anytime && !guest.startups.started) reject(WSA.NOTINITIALISED);
                 if (verdict === "deny" && refused !== undefined) reject(refused);
                 const answer = run(guest, ...args);
                 return answer instanceof Promise ? answer.catch(failure) : answer;
@@ -127,6 +133,6 @@ export function socketCall(signature: string, run: SocketFunction, { failed = -1
         const verdict = permission(need, guest, args);
         if (verdict instanceof Promise && guest.reissue) return guest.reissue(verdict);
         const answer = perform(verdict);
-        return answer instanceof Promise ? guest.finishLater(answer, failed, report) : deliver(guest.memory, answer, failed, report);
+        return answer instanceof Promise ? guest.finishLater(answer, faulted, report) : deliver(guest.memory, answer, faulted, report);
     }];
 }

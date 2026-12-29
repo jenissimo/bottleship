@@ -107,6 +107,9 @@ for (const [name, count] of [[0x1200, 4], [0x1201, 4], [0x1202, 4], [0x1600, 4],
 simple("FOG", "glFogfv", (k, r) => [0x0B66, vector(r, k, 0.25, 0.5, 1)], state(0x0B66, 4));
 for (const name of [0x0B62, 0x0B63, 0x0B64]) simple("FOG", "glFogf", k => [name, bits(k + 1)], state(name));
 simple("FOG", "glFogi", k => [0x0B65, k ? 0x2601 : 0x0800], state(0x0B65));
+// These two need a newer context than the one of the rig.
+STATES.push(["the source of the fog coordinate", "FOG", (r, k) => { r.context().fogCoordSource = 0x8451 + k; }, r => String(r.context().fogCoordSource)]);
+for (const unit of [0, 1]) STATES.push([`unit ${unit} bias`, "TEXTURE", (r, k) => { r.context().textureUnits[unit].lodBias = k; }, r => String(r.context().textureUnits[unit].lodBias)]);
 simple("DEPTH_BUFFER", "glDepthFunc", k => [0x203 + k], state(0x0B74));
 simple("DEPTH_BUFFER", "glClearDepth", k => doubleWords(k * 0.5), state(0x0B73));
 simple("DEPTH_BUFFER", "glDepthMask", k => [k], state(0x0B72));

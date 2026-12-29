@@ -95,7 +95,7 @@ function makeRig(mem: Uint8Array = new Uint8Array(1 << 20)): Rig {
     };
 }
 
-/** State that version 19 added, with the values of a new context. */
+/** State that version 20 added, with the values of a new context. */
 const LATE_STATE = {
     unpackImageHeight: 0, unpackSkipImages: 0, packImageHeight: 0, packSkipImages: 0, currentIndex: 1, edgeFlag: true, rasterIndex: 1, rasterDistance: 0,
     attributeStack: { depth: 0, records: [] }, clearIndex: 0, indexMask: 0xFFFFFFFF, drawBuffer: 0x0405, readBuffer: 0x0405, sampleCoverage: 1, sampleCoverageInvert: false,
@@ -104,7 +104,7 @@ const LATE_ARRAYS = [
     "materialFrontIndexes", "materialBackIndexes", "rasterColor", "rasterSecondaryColor", "rasterTexCoord", "polygonStipple", "clearAccum", "pixelTransfer", "pixelMaps", "mapGrid",
 ];
 
-/** Takes a saved context back to version 18. */
+/** Takes a saved context back to version 19. */
 function withoutStacks(context: Record<string, SaveValue>): void {
     for (const name of [...Object.keys(LATE_STATE), ...LATE_ARRAYS]) delete context[name];
     for (const [, texture] of context.textures as unknown as [number, Record<string, SaveValue>][]) delete texture.priority;
@@ -113,9 +113,16 @@ function withoutStacks(context: Record<string, SaveValue>): void {
     for (const { fixed } of objects.vertexArrays) fixed.length -= 2;
 }
 
+/** Takes a saved context back to version 18. */
+function withDepthFog(context: Record<string, SaveValue>): void {
+    withoutStacks(context);
+    delete context.fogCoordSource;
+    for (const unit of context.textureUnits as Record<string, SaveValue>[]) delete unit.lodBias;
+}
+
 /** Takes a saved context back to version 17. */
 function withOneByteOrder(context: Record<string, SaveValue>): void {
-    withoutStacks(context);
+    withDepthFog(context);
     for (const name of ["unpackSwapBytes", "unpackLsbFirst", "packSwapBytes", "packLsbFirst"]) delete context[name];
 }
 
@@ -884,6 +891,21 @@ describe("opengl32 savestate participant", () => {
         expect([...executable!.floats.slice(0, 8)]).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
     });
 
+    test("draws of the fixed functions go on as programs after a restore", () => {
+        const flags = globalThis as { __gl32Contexts?: boolean }, text = "!!ARBvp1.0 OPTION ARB_position_invariant; END";
+        cleanups.push(() => { delete flags.__gl32Contexts; });
+        flags.__gl32Contexts = true;
+        const r = makeRig();
+        [0x2091, 3, 0x2092, 2, 0x9126, 2, 0].forEach((value, i) => new DataView(r.mem.buffer).setInt32(OUT + i * 4, value, true));
+        r.call("wglMakeCurrent", HDC, r.call("wglCreateContextAttribsARB", HDC, 0, OUT));
+        r.mem.set(new TextEncoder().encode(text), PIX);
+        r.call("glProgramStringARB", 0x8620, 0x8875, text.length, PIX);
+        const { saved, graph } = capture(r), restored = makeRig();
+        expect([r.ctx.objects.sharesTransform, restored.ctx.objects.sharesTransform]).toEqual([true, false]);
+        restoreInto(restored, saved, graph);
+        expect(restored.ctx.objects.sharesTransform).toBe(true);
+    });
+
     test("a version 13 save has no assembly programs", () => {
         const r = makeRig();
         buildScene(r);
@@ -947,7 +969,7 @@ describe("opengl32 savestate participant", () => {
         expect(order(restored)).toEqual([false, false, false, false]);
     });
 
-    test("a version 18 save has empty stacks, and new values of what nothing draws with", () => {
+    test("a version 19 save has empty stacks, and new values of what nothing draws with", () => {
         const r = makeRig();
         buildScene(r);
         r.call("glEnd");
@@ -956,7 +978,7 @@ describe("opengl32 savestate participant", () => {
         const restored = makeRig();
         restored.call("glPushAttrib", -1);
         restored.call("glPushClientAttrib", -1);
-        restoreInto(restored, savestateParticipants.migrationFor("opengl32", { version: 18, schemaHash: "be8d38a26fc5dd1c" })!.migrate(old as unknown as SaveValue), graph);
+        restoreInto(restored, savestateParticipants.migrationFor("opengl32", { version: 19, schemaHash: "e4f6a3cb08afa775" })!.migrate(old as unknown as SaveValue), graph);
         expect(restored.ctx).toMatchObject(LATE_STATE);
         expect(restored.ctx.objects.clientAttributes).toEqual({ depth: 0, records: [] });
         expect(bytes(capture(restored).saved)).toBe(bytes(saved));
@@ -1001,10 +1023,23 @@ describe("opengl32 savestate participant", () => {
         expect(state(restored)).toEqual(before);
     });
 
-    test("the schema is version 19 with a pinned hash", () => {
+    test("a version 18 save has fog by depth, and no bias of a texture unit", () => {
         const r = makeRig();
-        expect(r.participant.version).toBe(19);
-        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 19, schemaHash: "6b1e7951221707c7" });
+        r.ctx.fogCoordSource = 0x8451;
+        r.ctx.textureUnits[1].lodBias = -2;
+        const { saved, graph } = capture(r), restored = makeRig();
+        restoreInto(restored, saved, graph);
+        expect([restored.ctx.fogCoordSource, restored.ctx.textureUnits[1].lodBias]).toEqual([0x8451, -2]);
+        const old = structuredClone(saved) as { context: Record<string, SaveValue> };
+        withDepthFog(old.context);
+        restoreInto(restored, savestateParticipants.migrationFor("opengl32", { version: 18, schemaHash: "be8d38a26fc5dd1c" })!.migrate(old as unknown as SaveValue), graph);
+        expect([restored.ctx.fogCoordSource, restored.ctx.textureUnits[1].lodBias]).toEqual([0x8452, 0]);
+    });
+
+    test("the schema is version 20 with a pinned hash", () => {
+        const r = makeRig();
+        expect(r.participant.version).toBe(20);
+        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 20, schemaHash: "40b764712609abe7" });
     });
 });
 

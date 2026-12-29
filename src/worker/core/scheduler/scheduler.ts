@@ -6047,6 +6047,11 @@ export class Scheduler {
         return this.threads.get(this.currentThreadId) ?? null;
     }
 
+    /** False once the thread has ended, or its program: the next one numbers its threads anew. */
+    isAlive(thread: Thread): boolean {
+        return this.threads.get(thread.id) === thread && thread.state !== ThreadState.TERMINATED;
+    }
+
     /** Read-only wait diagnosis for the freeze watchdog — see scheduler-diagnostics.ts. */
     diagnoseWaiters(): Array<{ id: number; reason: string; handles: string[]; satisfiable: boolean; result: number }> {
         return diagnoseWaitersDiag(this.threads, this.syncObjects);

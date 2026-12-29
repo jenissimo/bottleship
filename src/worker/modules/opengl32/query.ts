@@ -10,7 +10,7 @@ import {
     GL_POLYGON_OFFSET_POINT, GL_POLYGON_OFFSET_LINE, GL_POLYGON_OFFSET_FILL, GL_POLYGON_OFFSET_FACTOR, GL_POLYGON_OFFSET_UNITS,
     GL_MULTISAMPLE, GL_SAMPLE_ALPHA_TO_COVERAGE, GL_SAMPLE_COVERAGE, GL_CLIP_PLANE0, GL_CLIP_PLANE5, GL_LIGHT0,
     GL_VERTEX_ARRAY, GL_NORMAL_ARRAY, GL_COLOR_ARRAY, GL_TEXTURE_COORD_ARRAY, GL_SECONDARY_COLOR_ARRAY, GL_FOG_COORD_ARRAY, GL_INDEX_ARRAY, GL_EDGE_FLAG_ARRAY,
-    GL_CURRENT_COLOR, GL_CURRENT_NORMAL, GL_CURRENT_TEXTURE_COORDS, GL_CURRENT_SECONDARY_COLOR, GL_CURRENT_FOG_COORD, GL_DEPTH_CLEAR_VALUE, GL_STENCIL_CLEAR_VALUE,
+    GL_CURRENT_COLOR, GL_CURRENT_NORMAL, GL_CURRENT_TEXTURE_COORDS, GL_CURRENT_SECONDARY_COLOR, GL_CURRENT_FOG_COORD, GL_COLOR_SUM, GL_FOG_COORD_SRC, GL_DEPTH_CLEAR_VALUE, GL_STENCIL_CLEAR_VALUE,
     GL_LINE_STIPPLE_PATTERN, GL_LINE_STIPPLE_REPEAT, GL_COLOR_MATERIAL_FACE, GL_COLOR_MATERIAL_PARAMETER,
     GL_LIGHT_MODEL_AMBIENT, GL_LIGHT_MODEL_TWO_SIDE, GL_LIGHT_MODEL_LOCAL_VIEWER, GL_LIGHT_MODEL_COLOR_CONTROL, GL_SINGLE_COLOR,
     GL_PERSPECTIVE_CORRECTION_HINT, GL_POINT_SMOOTH_HINT, GL_LINE_SMOOTH_HINT, GL_POLYGON_SMOOTH_HINT, GL_FOG_HINT, GL_TEXTURE_COMPRESSION_HINT, GL_DONT_CARE,
@@ -43,7 +43,7 @@ import {
     GL_OPERAND0_RGB, GL_OPERAND1_RGB, GL_OPERAND2_RGB,
     GL_OPERAND0_ALPHA, GL_OPERAND1_ALPHA, GL_OPERAND2_ALPHA,
     GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER,
-    GL_TEXTURE_PRIORITY, GL_TEXTURE_BASE_LEVEL, GL_TEXTURE_MAX_LEVEL, GL_TEXTURE_MIN_LOD, GL_TEXTURE_MAX_LOD, GL_TEXTURE_LOD_BIAS, GL_TEXTURE_WRAP_R, GL_TEXTURE_BORDER_COLOR,
+    GL_TEXTURE_PRIORITY, GL_TEXTURE_BASE_LEVEL, GL_TEXTURE_MAX_LEVEL, GL_TEXTURE_MIN_LOD, GL_TEXTURE_MAX_LOD, GL_TEXTURE_FILTER_CONTROL, GL_TEXTURE_LOD_BIAS, GL_TEXTURE_WRAP_R, GL_TEXTURE_BORDER_COLOR,
     GL_TEXTURE_SWIZZLE_R, GL_TEXTURE_SWIZZLE_A, GL_TEXTURE_SWIZZLE_RGBA,
     GL_TEXTURE_WIDTH, GL_TEXTURE_HEIGHT, GL_TEXTURE_DEPTH, GL_TEXTURE_INTERNAL_FORMAT,
     GL_TEXTURE_BORDER, GL_TEXTURE_RED_SIZE, GL_TEXTURE_GREEN_SIZE, GL_TEXTURE_BLUE_SIZE,
@@ -99,7 +99,6 @@ const GL_CONTEXT_PROFILE_MASK = 0x9126;
 const GL_PROGRAM_ERROR_STRING = 0x8874;
 const GL_CURRENT_MATRIX = 0x8641;
 const GL_TRANSPOSE_CURRENT_MATRIX = 0x88B7;
-const GL_COLOR_SUM = 0x8458;
 const GL_VERTEX_PROGRAM_POINT_SIZE = 0x8642;
 const GL_VERTEX_PROGRAM_TWO_SIDE = 0x8643;
 
@@ -217,6 +216,7 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
         if (known !== null) return known;
         const on = enabled(pname);
         if (on !== null) return on ? 1 : 0;
+        if (version >= 14 && pname === GL_FOG_COORD_SRC) return ctx.fogCoordSource;
         if (version >= 30) switch (pname) {
             case GL_MAJOR_VERSION: return Math.floor(version / 10);
             case GL_MINOR_VERSION: return version % 10;
@@ -416,8 +416,9 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
     // observed; the ones an engine uses to decide something are implemented.
 
     /** GL_TEXTURE_ENV state of the active unit (both spellings share the enums). */
-    function texEnvValue(pname: number): number | number[] | null {
+    function texEnvValue(target: number, pname: number): number | number[] | null {
         const unit = ctx.textureUnits[ctx.activeTextureUnit];
+        if (target === GL_TEXTURE_FILTER_CONTROL) return pname === GL_TEXTURE_LOD_BIAS && capabilitiesOf(ctx.offer).version >= 14 ? unit.lodBias : null;
         switch (pname) {
             case GL_TEXTURE_ENV_MODE: return unit.texEnvMode;
             case GL_TEXTURE_ENV_COLOR: return [unit.envColor[0], unit.envColor[1], unit.envColor[2], unit.envColor[3]];
@@ -444,7 +445,7 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
     exports['glGetTexEnvfv'] = (_ctx, _mem, args): number => {
         const ptr = args[2] >>> 0;
         if (!ptr) return 0;
-        const v = texEnvValue(args[1] >>> 0);
+        const v = texEnvValue(args[0] >>> 0, args[1] >>> 0);
         if (v === null) { warnOnceQuery(`glGetTexEnvfv(0x${(args[1] >>> 0).toString(16)}) unhandled`); return 0; }
         const mem = ctx.process.getCurrentMemory();
         const view = new DataView(mem.buffer, mem.byteOffset);
@@ -456,7 +457,7 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
     exports['glGetTexEnviv'] = (_ctx, _mem, args): number => {
         const ptr = args[2] >>> 0;
         if (!ptr) return 0;
-        const v = texEnvValue(args[1] >>> 0);
+        const v = texEnvValue(args[0] >>> 0, args[1] >>> 0);
         if (v === null) { warnOnceQuery(`glGetTexEnviv(0x${(args[1] >>> 0).toString(16)}) unhandled`); return 0; }
         if (Array.isArray(v)) {
             // Colour components come back scaled to the full int range (GL 1.3 §6.1.2).

@@ -3,11 +3,12 @@
 import type { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { Logger, LogCategory } from "../../core/logger";
 import { Mem } from "../../core/memory/mem-accessor";
+import { noticeTransform } from "./assembly-programs";
 import { extensionsOf } from "./capabilities";
-import { GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE } from "./constants";
+import { GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE, MAX_VERTEX_ATTRIBS } from "./constants";
 import type { OpenGLContext } from "./context";
 import { compileShader, linkProgram, type CompileResult, type ShaderStage, type ShaderUnit } from "./glsl";
-import { fail, MAX_VERTEX_ATTRIBS, readText, writeInts, writeText, type GLProgram, type GLShader } from "./objects";
+import { fail, readText, writeInts, writeText, type GLProgram, type GLShader } from "./objects";
 import { createExecutable, createUniformExports, glTypeOf, maxNameLength, type GLExecutable } from "./uniforms";
 
 const SHADER_STAGES: Readonly<Record<number, ShaderStage>> = { 0x8B31: "vertex", 0x8B30: "fragment" };
@@ -86,6 +87,7 @@ function relink(ctx: OpenGLContext, program: GLProgram): void {
     if (!executable) return;
     if (program.executable) ctx.frame.dropProgram(program.executable);
     program.executable = executable;
+    for (const { unit } of shaders) noticeTransform(ctx.objects, unit);
 }
 
 export function createProgramExports(ctx: OpenGLContext): Record<string, ThunkImplementation> {

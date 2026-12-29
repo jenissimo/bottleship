@@ -18,6 +18,7 @@ import {
 import { CaptureRefusal } from "../../src/worker/savestate/object-codecs";
 import { savestateParticipants } from "../../src/worker/savestate/participant";
 import { decodeValue, encodeValue, type SaveValue } from "../../src/worker/savestate/value-codec";
+import { ANSWER_ROOM } from "../../src/worker/winapi/ws2_32/names";
 import { preserveGlobals } from "./helpers/scoped-globals";
 import { preserveMemBinding } from "./helpers/scoped-process-state";
 
@@ -36,14 +37,14 @@ const NOT_IDLE = "winsock: not idle, 1 thing(s) open: ";
 
 interface Stub { dllName: string; functionName: string; address: number; }
 
-function session() {
+function session(allocation = 0x10000) {
     const memory = new Uint8Array(0x100000), view = new DataView(memory.buffer);
-    let allocation = 0x10000, tid = 1;
-    const allocated: number[] = [], freed: number[] = [], stubs: Stub[] = [];
+    let tid = 1;
+    const allocated: number[] = [], sizes: number[] = [], freed: number[] = [], stubs: Stub[] = [];
     const process = Object.create(Process.prototype) as Process;
     Object.assign(process as object, {
         resetGeneration: 0,
-        memory: { alloc(size: number) { const ptr = allocation; allocation += size + 16; allocated.push(ptr); return ptr; }, free(ptr: number) { freed.push(ptr); } },
+        memory: { alloc(size: number) { const ptr = allocation; allocation += size + 16; allocated.push(ptr); sizes.push(size); return ptr; }, free(ptr: number) { freed.push(ptr); } },
         addressSpace: {
             validateRange: (ptr: number, length: number) => ptr > 0 && ptr + length <= memory.length,
             write: (ptr: number, data: Uint8Array) => { memory.set(data, ptr); return data.length; },
@@ -60,7 +61,7 @@ function session() {
     const sockaddr = (ptr: number, port: number) => { view.setUint16(ptr, 2, true); view.setUint16(ptr + 2, port, false); view.setUint32(ptr + 4, 0); return ptr; };
     disposers.push(() => state.reset());
     return {
-        process, state, wsock32, ws2_32, call, text, sockaddr, view, memory, allocated, freed, stubs,
+        process, state, wsock32, ws2_32, call, text, sockaddr, view, memory, allocated, sizes, freed, stubs,
         thread(value: number) { tid = value; }, currentThread: () => tid,
         capture: () => captureWinsockSavestate(process, state),
         restore: (saved: WinsockState) => restoreWinsockSavestate(process, state, saved),
@@ -82,7 +83,7 @@ function environment() {
     disposers.push(() => { for (const spy of spies) spy.mockRestore(); wsaAsyncTaskCounter(counter); });
     return {
         messages,
-        open() { const s = session(); current = s; Mem.bind(() => s.memory); return s; },
+        open(allocation?: number) { const s = session(allocation); current = s; Mem.bind(() => s.memory); return s; },
         use(s: ReturnType<typeof session>) { current = s; Mem.bind(() => s.memory); },
     };
 }
@@ -112,7 +113,7 @@ describe("winsock idle participant", () => {
         try {
             const covered = savestateParticipants.coveredModules();
             expect([covered.has("wsock32"), covered.has("ws2_32")]).toEqual([true, true]);
-            expect(savestateParticipants.schemas().winsock).toEqual({ version: 2, schemaHash: "43ca4e1da044c1db" });
+            expect(savestateParticipants.schemas().winsock).toEqual({ version: 3, schemaHash: "e3d692c19297dda9" });
             const participant = savestateParticipants.all().find(p => p.id === "winsock")!;
             expect(participant.order).toBe(77);
             expect(participant.capture({} as never)).toEqual(s.capture() as unknown as SaveValue);
@@ -223,6 +224,28 @@ describe("winsock idle participant", () => {
         expect(s.call(s.wsock32, "WSACleanup", [])).toBe(-1);
         expect(s.call(s.wsock32, "WSAStartup", [0x0202, 0x1000])).toBe(0);
         expect(s.call(s.wsock32, "socket", [2, 2, 17])).toBe(first.socket + 2);
+    });
+
+    test("a state of version 2 gets new memory for protocols and services, whose blocks were smaller", async () => {
+        const env = environment(), first = await used(env), saved = throughCodec(first.capture()), s = env.open(0x40000);
+        const undo = registerWinsockSavestate(s.process, s.state);
+        try {
+            const migration = savestateParticipants.migrationFor("winsock", { version: 2, schemaHash: "43ca4e1da044c1db" })!;
+            const migrated = migration.migrate(saved as unknown as SaveValue) as unknown as WinsockState;
+            expect(migrated).toEqual({ ...saved, protoent: 0, servent: 0 });
+            s.restore(migrated);
+        } finally {
+            undo();
+        }
+        const before = s.memory.slice(first.protoent, first.servent + 96);
+        const protoent = s.call(s.ws2_32, "getprotobyname", [s.text(0x3100, "ipv6-route")]);
+        const servent = s.call(s.ws2_32, "getservbyname", [s.text(0x3200, "kerberos-sec"), 0]);
+        expect(s.allocated).toEqual([protoent, servent]);
+        expect(s.sizes).toEqual([ANSWER_ROOM.protocol, ANSWER_ROOM.service]);
+        const at = (address: number) => s.view.getUint32(address, true);
+        const textAt = (address: number) => new TextDecoder().decode(s.memory.subarray(address, s.memory.indexOf(0, address)));
+        expect([textAt(at(servent)), textAt(at(at(servent + 4))), textAt(at(at(servent + 4) + 4)), at(at(servent + 4) + 8)]).toEqual(["kerberos", "krb5", "kerberos-sec", 0]);
+        expect(s.memory.slice(first.protoent, first.servent + 96)).toEqual(before);
     });
 
     test("an open stream socket refuses the save by kind and handle until it is closed", () => {

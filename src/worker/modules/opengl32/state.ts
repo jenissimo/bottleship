@@ -29,7 +29,7 @@ import {
     GL_BLEND,
     GL_SCISSOR_TEST, GL_LIGHT0,
     GL_COLOR_MATERIAL,
-    GL_FOG_MODE, GL_FOG_DENSITY, GL_FOG_START, GL_FOG_END, GL_FOG_COLOR,
+    GL_FOG_MODE, GL_FOG_DENSITY, GL_FOG_START, GL_FOG_END, GL_FOG_COLOR, GL_FOG_COORD, GL_FOG_COORD_SRC, GL_FOG_INDEX, GL_FRAGMENT_DEPTH, GL_EXP, GL_EXP2,
     GL_LIGHT_MODEL_AMBIENT, GL_LIGHT_MODEL_TWO_SIDE,
     GL_LIGHT_MODEL_LOCAL_VIEWER, GL_LIGHT_MODEL_COLOR_CONTROL, GL_SINGLE_COLOR, GL_SEPARATE_SPECULAR_COLOR,
     GL_AMBIENT, GL_DIFFUSE, GL_SPECULAR, GL_POSITION,
@@ -37,7 +37,7 @@ import {
     GL_CONSTANT_ATTENUATION, GL_LINEAR_ATTENUATION, GL_QUADRATIC_ATTENUATION,
     GL_SHININESS, GL_EMISSION, GL_AMBIENT_AND_DIFFUSE,
     GL_FRONT, GL_BACK, GL_FRONT_AND_BACK,
-    GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_TEXTURE_ENV_COLOR,
+    GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_TEXTURE_ENV_COLOR, GL_TEXTURE_FILTER_CONTROL, GL_TEXTURE_LOD_BIAS,
     GL_COMBINE_RGB, GL_COMBINE_ALPHA, GL_RGB_SCALE, GL_ALPHA_SCALE,
     GL_SOURCE0_RGB, GL_SOURCE1_RGB, GL_SOURCE2_RGB,
     GL_SOURCE0_ALPHA, GL_SOURCE1_ALPHA, GL_SOURCE2_ALPHA,
@@ -52,6 +52,7 @@ import {
 import { Logger, LogCategory } from "../../core/logger";
 import { isValidAddress } from "../../core/memory/address-guard";
 import { bitsToF32, bitsToF64 } from "./by-value";
+import { capabilitiesOf } from "./capabilities";
 import { canConvert, decodePixels, encodePixels, isIntegerFormat, packStore, pixelError, pixelLayout, unpackStore } from "./client-pixels";
 import { fail } from "./objects";
 import { createTexture, TextureTarget } from "./texture-object";
@@ -80,8 +81,9 @@ function stubWarn(name: string): number {
  * value, a scale is the value itself.
  */
 function setTexEnvParam(ctx: OpenGLContext, target: number, pname: number, value: number): void {
-    if (target !== GL_TEXTURE_ENV) return;
     const unit = ctx.textureUnits[ctx.activeTextureUnit];
+    if (target === GL_TEXTURE_FILTER_CONTROL && pname === GL_TEXTURE_LOD_BIAS && capabilitiesOf(ctx.offer).version >= 14) unit.lodBias = value;
+    if (target !== GL_TEXTURE_ENV) return;
     const e = value | 0;
     switch (pname) {
         case GL_TEXTURE_ENV_MODE: unit.texEnvMode = e; break;
@@ -266,6 +268,27 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
         return 0;
     }
     const getMem = () => ctx.process.getCurrentMemory();
+
+    function setFog(pname: number, value: number): number {
+        switch (pname) {
+            case GL_FOG_MODE:
+                if (value !== GL_LINEAR && value !== GL_EXP && value !== GL_EXP2) return fail(ctx, GL_INVALID_ENUM);
+                ctx.fogMode = value;
+                return 0;
+            case GL_FOG_COORD_SRC:
+                if (capabilitiesOf(ctx.offer).version < 14 || (value !== GL_FRAGMENT_DEPTH && value !== GL_FOG_COORD)) return fail(ctx, GL_INVALID_ENUM);
+                ctx.fogCoordSource = value;
+                return 0;
+            case GL_FOG_DENSITY:
+                if (value < 0) return fail(ctx, GL_INVALID_VALUE);
+                ctx.fogDensity = value;
+                return 0;
+            case GL_FOG_START: ctx.fogStart = value; return 0;
+            case GL_FOG_END: ctx.fogEnd = value; return 0;
+            case GL_FOG_INDEX: return 0; // Colour index modes do not exist here.
+            default: return fail(ctx, GL_INVALID_ENUM);
+        }
+    }
 
     function outsidePrimitive(): boolean {
         if (!ctx.immediateMode) return true;
@@ -550,60 +573,18 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
         glPointSize: (_c, _m, args) => { ctx.pointSize = bitsToF32(args[0]); return 0; },
 
         // Fog
-        glFogf: (_c, _m, args) => {
-            const pname = args[0] >>> 0;
-            const param = bitsToF32(args[1]);
-            switch (pname) {
-                case GL_FOG_MODE: ctx.fogMode = param | 0; break;
-                case GL_FOG_DENSITY: ctx.fogDensity = param; break;
-                case GL_FOG_START: ctx.fogStart = param; break;
-                case GL_FOG_END: ctx.fogEnd = param; break;
-            }
-            return 0;
-        },
-
-        glFogi: (_c, _m, args) => {
-            const pname = args[0] >>> 0;
-            const param = args[1] | 0;
-            switch (pname) {
-                case GL_FOG_MODE: ctx.fogMode = param; break;
-                case GL_FOG_DENSITY: ctx.fogDensity = param; break;
-                case GL_FOG_START: ctx.fogStart = param; break;
-                case GL_FOG_END: ctx.fogEnd = param; break;
-            }
-            return 0;
-        },
-
+        glFogf: (_c, _m, args) => setFog(args[0] >>> 0, bitsToF32(args[1])),
+        glFogi: (_c, _m, args) => setFog(args[0] >>> 0, args[1] | 0),
         glFogfv: (_c, _m, args) => {
-            const pname = args[0] >>> 0;
-            const ptr = args[1] >>> 0;
-            const mem = getMem();
-            switch (pname) {
-                case GL_FOG_MODE: ctx.fogMode = readF32(mem, ptr) | 0; break;
-                case GL_FOG_DENSITY: ctx.fogDensity = readF32(mem, ptr); break;
-                case GL_FOG_START: ctx.fogStart = readF32(mem, ptr); break;
-                case GL_FOG_END: ctx.fogEnd = readF32(mem, ptr); break;
-                case GL_FOG_COLOR: readF32x4(mem, ptr, ctx.fogColor); break;
-            }
+            const pname = args[0] >>> 0, address = args[1] >>> 0, mem = getMem();
+            if (pname !== GL_FOG_COLOR) return setFog(pname, readF32(mem, address));
+            readF32x4(mem, address, ctx.fogColor);
             return 0;
         },
-
         glFogiv: (_c, _m, args) => {
-            const pname = args[0] >>> 0;
-            const ptr = args[1] >>> 0;
-            const mem = getMem();
-            switch (pname) {
-                case GL_FOG_MODE: ctx.fogMode = readU32(mem, ptr) | 0; break;
-                case GL_FOG_DENSITY: ctx.fogDensity = readU32(mem, ptr) | 0; break;
-                case GL_FOG_START: ctx.fogStart = readU32(mem, ptr) | 0; break;
-                case GL_FOG_END: ctx.fogEnd = readU32(mem, ptr) | 0; break;
-                case GL_FOG_COLOR: {
-                    for (let i = 0; i < 4; i++) {
-                        ctx.fogColor[i] = (readU32(mem, ptr + i * 4) | 0) / 2147483647;
-                    }
-                    break;
-                }
-            }
+            const pname = args[0] >>> 0, address = args[1] >>> 0, mem = getMem();
+            if (pname !== GL_FOG_COLOR) return setFog(pname, readU32(mem, address) | 0);
+            for (let i = 0; i < 4; i++) ctx.fogColor[i] = (readU32(mem, address + i * 4) | 0) / 2147483647;
             return 0;
         },
 

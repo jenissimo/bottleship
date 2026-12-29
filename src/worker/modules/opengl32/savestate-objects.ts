@@ -7,7 +7,7 @@ import type { FieldPolicy } from "../../savestate/participant";
 import type { SaveValue } from "../../savestate/value-codec";
 import { assembleProgram } from "./arb";
 import {
-    createAssemblyProgram, createGLAssembly, reserveVectors, type GLAssembly, type GLAssemblyProgram, type GLAssemblyTarget,
+    createAssemblyProgram, createGLAssembly, noticeTransform, reserveVectors, type GLAssembly, type GLAssemblyProgram, type GLAssemblyTarget,
 } from "./assembly-programs";
 import type { GLClientAttributeRecord } from "./attribute-stack";
 import { everyVertexArray, heldBuffers } from "./buffers";
@@ -34,6 +34,7 @@ export const GL_OBJECTS_FIELDS = {
     shaders: "save",
     program: "save",
     assembly: "save",
+    sharesTransform: "derive",
     fences: "save",
 } as const satisfies Record<keyof GLObjects, FieldPolicy>;
 
@@ -138,6 +139,7 @@ export const GL_EXECUTABLE_FIELDS = {
     units: "save",
     blockBindings: "save",
     derived: "derive",
+    twoSided: "derive",
     version: "derive",
     bindingVersion: "derive",
 } as const satisfies Record<keyof GLExecutable, FieldPolicy>;
@@ -211,12 +213,14 @@ const saveAssembly = (assembly: GLAssembly): SavedAssembly => ({
         ({ stage: standard.stage, program: program.name, environment: environment.words.slice() })),
 });
 
-function restoreAssembly(assembly: GLAssembly, { errorPosition, errorString, programs, targets }: SavedAssembly): void {
+function restoreAssembly(objects: GLObjects, { errorPosition, errorString, programs, targets }: SavedAssembly): void {
+    const { assembly } = objects;
     for (const { name, stage, source, locals } of programs) {
         const program = name ? createAssemblyProgram(name, stage) : assembly[stage].standard;
         if (name) assembly.programs.set(name, program);
         program.source = source;
         program.assembled = source ? assembleProgram(stage, source).program : null;
+        noticeTransform(objects, program.assembled?.unit);
         reserveVectors(program.locals, locals.length / 4);
         program.locals.words.set(locals);
     }
@@ -280,6 +284,7 @@ function restoreExecutable(ctx: OpenGLContext, { name }: GLProgram, saved: NonNu
     });
     const { executable, log } = link(shaders, new Map(saved.attributeLocations), new Map(saved.outputLocations));
     if (!executable) throw new Error(`opengl32: saved program ${name} does not link: ${log}`);
+    shaders.forEach(({ unit }) => noticeTransform(ctx.objects, unit));
     restoreUniforms(executable, saved.uniforms);
     executable.blockBindings.set(saved.blockBindings.subarray(0, executable.blockBindings.length));
     return executable;
@@ -341,7 +346,7 @@ export function restoreObjects(ctx: OpenGLContext, value: SaveValue): void {
     }
     const current = objects.shaders.get(saved.program);
     objects.program = current?.kind === "program" ? current : null;
-    restoreAssembly(objects.assembly, saved.assembly);
+    restoreAssembly(objects, saved.assembly);
     namesOf(objects).forEach((names, i) => { for (const name of saved.reserved[i]) names.reserve(name); });
 }
 

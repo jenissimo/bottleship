@@ -8,7 +8,7 @@ import type { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { freeIfUnused, heldBuffers } from "./buffers";
 import { textureUnitsOf } from "./capabilities";
 import {
-    GL_ALPHA_TEST, GL_BLEND, GL_CLIP_PLANE0, GL_COLOR_LOGIC_OP, GL_COLOR_MATERIAL, GL_CULL_FACE, GL_DEPTH_TEST, GL_DITHER, GL_FOG, GL_FOG_HINT, GL_FRAGMENT_PROGRAM,
+    GL_ALPHA_TEST, GL_BLEND, GL_CLIP_PLANE0, GL_COLOR_LOGIC_OP, GL_COLOR_MATERIAL, GL_COLOR_SUM, GL_CULL_FACE, GL_DEPTH_TEST, GL_DITHER, GL_FOG, GL_FOG_HINT, GL_FRAGMENT_PROGRAM,
     GL_INVALID_OPERATION, GL_LIGHT0, GL_LIGHTING, GL_LIGHT_MODEL_COLOR_CONTROL, GL_LIGHT_MODEL_LOCAL_VIEWER, GL_LIGHT_MODEL_TWO_SIDE, GL_LINE_SMOOTH, GL_LINE_SMOOTH_HINT,
     GL_LINE_STIPPLE, GL_MULTISAMPLE, GL_NORMALIZE, GL_PERSPECTIVE_CORRECTION_HINT, GL_POINT_SMOOTH, GL_POINT_SMOOTH_HINT, GL_POLYGON_OFFSET_FILL, GL_POLYGON_OFFSET_LINE,
     GL_POLYGON_OFFSET_POINT, GL_POLYGON_SMOOTH, GL_POLYGON_SMOOTH_HINT, GL_POLYGON_STIPPLE, GL_RESCALE_NORMAL, GL_SAMPLE_ALPHA_TO_COVERAGE, GL_SAMPLE_COVERAGE, GL_SCISSOR_TEST,
@@ -41,7 +41,7 @@ export const ATTRIBUTE_NAMES = [
     "shadeModel", "lights", "lightModelAmbient", "colorMaterialFace", "colorMaterialParam",
     "materialFrontAmbient", "materialFrontDiffuse", "materialFrontSpecular", "materialFrontEmission", "materialFrontShininess", "materialFrontIndexes",
     "materialBackAmbient", "materialBackDiffuse", "materialBackSpecular", "materialBackEmission", "materialBackShininess", "materialBackIndexes",
-    "fogMode", "fogDensity", "fogStart", "fogEnd", "fogColor",
+    "fogMode", "fogCoordSource", "fogDensity", "fogStart", "fogEnd", "fogColor",
     "depthFunc", "depthMask", "clearDepth", "clearAccum",
     "stencilFunc", "stencilRef", "stencilMask", "stencilFail", "stencilZFail", "stencilZPass", "stencilWriteMask", "stencilBack", "clearStencil",
     "viewportX", "viewportY", "viewportW", "viewportH", "viewportFromGuest", "depthRangeNear", "depthRangeFar",
@@ -91,7 +91,7 @@ const CAPABILITIES: readonly (readonly [capability: number, group: number])[] = 
     [0x809F, Group.MULTISAMPLE], // GL_SAMPLE_ALPHA_TO_ONE
     // GL_AUTO_NORMAL and the maps of the evaluators
     [0x0D80, Group.EVAL], ...several(0x0D90, 9, Group.EVAL), ...several(0x0DB0, 9, Group.EVAL),
-    [0x8458, Group.FOG], // GL_COLOR_SUM
+    [GL_COLOR_SUM, Group.FOG],
     [GL_VERTEX_PROGRAM, 0], [GL_FRAGMENT_PROGRAM, 0],
     [0x8642, 0], [0x8643, 0], // GL_VERTEX_PROGRAM_POINT_SIZE, GL_VERTEX_PROGRAM_TWO_SIDE
     [0x8861, Group.POINT], [0x864F, Group.DEPTH_BUFFER], [0x8910, Group.STENCIL_BUFFER], // GL_POINT_SPRITE, GL_DEPTH_CLAMP, GL_STENCIL_TEST_TWO_SIDE_EXT
@@ -147,6 +147,7 @@ function copyUnit(to: GLTextureUnit, from: GLTextureUnit): void {
     copyIntegers(to.opAlpha, from.opAlpha);
     to.rgbScale = from.rgbScale;
     to.alphaScale = from.alphaScale;
+    to.lodBias = from.lodBias;
 }
 
 function copyGeneration(to: GLTextureGeneration, from: GLTextureGeneration): void {
@@ -211,6 +212,7 @@ function copyPolygon(to: SharedState, from: SharedState): void {
 
 function copyFog(to: SharedState, from: SharedState): void {
     to.fogMode = from.fogMode;
+    to.fogCoordSource = from.fogCoordSource;
     to.fogDensity = from.fogDensity;
     to.fogStart = from.fogStart;
     to.fogEnd = from.fogEnd;
