@@ -26,13 +26,15 @@
  *                   purely an ARITY question, answered by any of the descriptor tables,
  *                   the win32 reference, or the `@N` decoration. A "no" gets a trap for a
  *                   function and is fatal at LOAD for a variable: the importing PE does not
- *                   map at all. That and a wrong arity set a non-zero exit.
+ *                   map at all. That sets a non-zero exit.
  *   2. IMPLEMENTED? is there a JS HANDLER behind the stub? A name can be perfectly
  *                   bindable — a curated arity in tools/reference/win32 is enough — and
  *                   still have nothing behind it, in which case the guest gets the
  *                   declared failure value and the console gets
  *                   `BottleShip: Unimplemented: <dll>!<name>`. The image loads; the
- *                   feature does not work. Reported, never fatal.
+ *                   feature does not work. Reported, never fatal. The decoration counts:
+ *                   the stub pops what the import's own `@N` says, and a handler for
+ *                   another `@N` never answers it, because `@N` is the argument list.
  *
  * Question 2 is answered by ApiCoverageIndex — the same scan `validate-signatures` and
  * the api-census use — so this tool cannot drift from the repo's own idea of what is
@@ -42,8 +44,9 @@
  * Usage:
  *   bun tools/preflight-imports.ts <bundle.wgb | directory> [--json] [--dll kernel32]
  *
- * Exit 1 when the load fails or a stub pops the wrong bytes, so it can gate a bring-up
- * attempt. A trap or an unimplemented (but bindable) import does NOT fail the run — it is a bring-up work list, not a gate.
+ * Exit 1 when the load fails, so it can gate a bring-up attempt. A trap or an
+ * unimplemented (but bindable) import does NOT fail the run — it is a bring-up work list,
+ * not a gate.
  */
 
 import { readdirSync, readFileSync, statSync, openSync, readSync, closeSync } from "fs";
@@ -62,8 +65,6 @@ interface Finding {
     dll: string;
     func: string;
     importers: Set<string>;
-    /** Set when the name binds, but to a DIFFERENT @N than the import carries. */
-    wrongArity?: string;
     trap?: boolean;
 }
 
@@ -80,6 +81,8 @@ interface Unimplemented {
      * sends someone implementing an API that already exists.
      */
     uncertain: boolean;
+    /** The forms with another `@N` that do have a descriptor. */
+    otherForms: string[];
 }
 
 interface ArityTables {
@@ -287,25 +290,15 @@ function isBindable(tables: ArityTables, dll: string, name: string): boolean {
 }
 
 /**
- * A DECORATED import binds through the single-variant base-name fallback to a variant
- * whose @N differs — so it binds, with the wrong RET N. Returns the variant it would
- * pick, or null when there is no such hazard.
- *
- * This is the failure the "bindable" question alone cannot see: the stub exists, the PE
- * loads, and the ESP drift moves every local in the CALLER's frame, so the fault lands in
- * unrelated code with nothing pointing back. Gothic's Bink intro imported
- * `_BinkSetVolume@8` against a table declaring only `@12` and died four frames away in
- * ZenGin's file layer.
+ * The forms of a decorated import that we declare when the imported one is not among them.
+ * Vendors changed argument lists between releases (`_BinkSetPan@8`, later `@12`). The
+ * coverage scan compares names without `@N` and would call such an import implemented.
  */
-function wrongArityVariant(tables: ArityTables, dll: string, name: string): string | null {
-    const func = name.toLowerCase();
-    const at = /@(\d+)$/.exec(func);
-    if (!at) return null;
+function otherForms(tables: ArityTables, dll: string, name: string): string[] {
+    const func = name.toLowerCase(), base = func.replace(/@\d+$/, "");
     const table = tables.byDll.get(dll);
-    if (!table || table.has(func)) return null;                 // exact match wins
-    const base = func.replace(/@\d+$/, "");
-    const variants = [...table].filter(n => n.replace(/@\d+$/, "") === base && /@\d+$/.test(n));
-    return variants.length === 1 ? variants[0] : null;
+    if (base === func || !table || table.has(func)) return [];
+    return [...table].filter(n => n !== base && n.replace(/@\d+$/, "") === base);
 }
 
 function* walk(dir: string): Generator<string> {
@@ -384,7 +377,7 @@ function* peFilesFromDir(dir: string): Generator<[string, Uint8Array]> {
  * Record an import that binds but has no handler. The verdict comes from
  * ApiCoverageIndex, so it is the same "implemented" the census and validate-signatures
  * use; a module whose export-table merges could not be followed is marked UNCERTAIN
- * rather than reported as a hole.
+ * rather than reported as a hole. With `forms` there is no doubt: only those are declared.
  */
 function noteUnimplemented(
     coverage: ApiCoverageIndex,
@@ -393,6 +386,7 @@ function noteUnimplemented(
     mod: string,
     func: string,
     importer: string,
+    forms: string[],
 ): void {
     const ordinal = /^ord_(\d+)$/.exec(func);
     const module = coverage.getModule(mod);
@@ -401,7 +395,7 @@ function noteUnimplemented(
         : coverage.lookup(mod, func);
     // `implemented` and `silent-stub` both have a handler the dispatcher reaches; only a
     // declared-stub (or nothing at all) produces "BottleShip: Unimplemented".
-    if (cov && cov.status !== "declared-stub") return;
+    if (!forms.length && cov && cov.status !== "declared-stub") return;
     const key = `${importedMod}!${func}`;
     let row = out.get(key);
     if (!row) {
@@ -410,7 +404,8 @@ function noteUnimplemented(
             module: module?.module ?? mod,
             func,
             importers: new Set(),
-            uncertain: (module?.unresolvedMerges.length ?? 0) > 0,
+            uncertain: !forms.length && (module?.unresolvedMerges.length ?? 0) > 0,
+            otherForms: forms,
         }));
     }
     row.importers.add(importer);
@@ -501,16 +496,11 @@ async function main(): Promise<void> {
                 // dies on the first unknown ordinal (Painkiller: oleaut32 ordinal 150).
                 const func = entry.name ?? (entry.ordinal === undefined ? undefined : `ord_${entry.ordinal}`);
                 if (!func) continue;
-                const mismatch = hasDescriptor ? wrongArityVariant(tables, mod, func) : null;
-                if (!mismatch && hasDescriptor && isBindable(tables, mod, func)) {
-                    noteUnimplemented(coverage, unimplemented, importedMod, mod, func, name);
-                    continue;
-                }
-                if (!mismatch && !hasDescriptor && isBindable(tables, mod, func)) {
-                    // Bindable through the win32 reference alone: there is no HLE module at
-                    // all, so the loader synthesizes a stub and nothing answers it. This is
-                    // exactly the shape (xinput imported by ordinal) that read as "clean".
-                    noteUnimplemented(coverage, unimplemented, importedMod, mod, func, name);
+                if (isBindable(tables, mod, func)) {
+                    // Without a descriptor the name binds through the win32 reference alone:
+                    // there is no HLE module at all, so the loader synthesizes a stub and
+                    // nothing answers it (xinput imported by ordinal).
+                    noteUnimplemented(coverage, unimplemented, importedMod, mod, func, name, hasDescriptor ? otherForms(tables, mod, func) : []);
                     continue;
                 }
                 const key = `${importedMod}!${func}`;
@@ -518,8 +508,7 @@ async function main(): Promise<void> {
                 if (!f) {
                     findings.set(key, (f = {
                         dll: importedMod, func, importers: new Set(),
-                        wrongArity: mismatch ?? undefined,
-                        trap: !mismatch && trapsUnknownImport(entry, mod !== importedMod),
+                        trap: trapsUnknownImport(entry, mod !== importedMod),
                     }));
                 }
                 f.importers.add(name);
@@ -536,12 +525,12 @@ async function main(): Promise<void> {
         console.log(JSON.stringify({
             scanned,
             missing: rows.map(r => ({
-                dll: r.dll, func: r.func, wrongArity: r.wrongArity ?? null, trap: r.trap ?? false,
+                dll: r.dll, func: r.func, trap: r.trap ?? false,
                 importers: [...r.importers].sort(),
             })),
             unimplemented: unimplRows.map(r => ({
                 dll: r.dll, module: r.module, func: r.func,
-                implemented: false, uncertain: r.uncertain,
+                implemented: false, uncertain: r.uncertain, otherForms: r.otherForms,
                 importers: [...r.importers].sort(),
             })),
         }, null, 2));
@@ -556,21 +545,16 @@ async function main(): Promise<void> {
                     current = r.dll;
                     console.log(`\n${current}:`);
                 }
-                const why = r.wrongArity ? `WRONG ARITY: binds to ${r.wrongArity}` : r.trap ? "trap stub: loads, fails if called" : "unbindable";
+                const why = r.trap ? "trap stub: loads, fails if called" : "unbindable";
                 console.log(`  ${r.func.padEnd(38)} ${why.padEnd(36)} <- ${[...r.importers].sort().join(", ")}`);
             }
-            const unbindable = rows.filter(r => !r.wrongArity && !r.trap).length;
             const trapped = rows.filter(r => r.trap).length;
-            const skewed = rows.length - unbindable - trapped;
+            const unbindable = rows.length - trapped;
             if (unbindable) {
                 console.log(`\n${unbindable} unbindable import(s) — each one fails the importing PE's load.`);
             }
             if (trapped) {
                 console.log(`${trapped} import(s) get a trap stub: the image loads, and a call names the import.`);
-            }
-            if (skewed) {
-                console.log(`${skewed} arity mismatch(es) — these DO bind, with the wrong RET N. The`
-                    + ` caller's stack drifts and the fault surfaces in unrelated code.`);
             }
         }
 
@@ -590,7 +574,7 @@ async function main(): Promise<void> {
                     console.log(`
 ${current}${mod !== current ? ` (-> ${mod})` : ""}:`);
                 }
-                const mark = r.uncertain ? "UNCERTAIN: unfollowed export merge" : "no handler";
+                const mark = r.uncertain ? "UNCERTAIN: unfollowed export merge" : r.otherForms.length ? `no handler, declared: ${r.otherForms.join(", ")}` : "no handler";
                 console.log(`  ${r.func.padEnd(38)} ${mark.padEnd(36)} <- ${[...r.importers].sort().join(", ")}`);
             }
             const uncertain = unimplRows.filter(r => r.uncertain).length;

@@ -788,16 +788,6 @@ export function finishSamplePlayback(ctx: MSSContext, sample: MSSSample, positio
     setSampleStatus(ctx, sample, SMP_DONE);
 }
 
-/** Default streaming buffer size (~1/20s stereo16 @ 44.1k) */
-export function defaultStreamBufferSize(sample: MSSSample): number {
-    const rate = sample.sampleRate || 44100;
-    const ch = sample.channels || 2;
-    const bps = sample.bitsPerSample || 16;
-    const bytesPerSec = rate * ch * Math.max(1, bps >> 3);
-    const base = Math.max(4096, Math.floor(bytesPerSec / 20));
-    return (base + 511) & ~511;
-}
-
 /**
  * Container sniffs over a HEADER SLICE, not the whole file — stream-engine hands
  * these its first probe read, so they must answer from the magic bytes alone.

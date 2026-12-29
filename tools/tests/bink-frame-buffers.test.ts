@@ -6,7 +6,7 @@ import {
 } from "../../src/worker/modules/bink-frame-buffers";
 import {
     BINK_GET_KEY_CLOSEST, BINK_GET_KEY_NEXT, BINK_GET_KEY_NOT_EQUAL, BINK_GET_KEY_PREVIOUS, BINK_OPEN_ALPHA,
-    BRT, BinkRealtimeRing, binkOpenFlags, findBinkKeyFrame, parseBinkHeader, readBinkFrameIndex,
+    BRT, BinkRealtimeRing, binkOpenFlags, findBinkKeyFrame, parseBinkHeader, readBinkFrameIndex, readBinkTrackIds,
 } from "../../src/worker/modules/bink-header";
 import { BINK_LAYOUT_V19 } from "../../src/worker/modules/bink-struct";
 import { BinkW32 } from "../../src/worker/modules/binkw32";
@@ -168,15 +168,29 @@ describe("Bink stream header", () => {
         for (const [o, x] of [[8, 6], [20, 1280], [24, 720], [28, 30000], [32, 1001], [36, BINK_OPEN_ALPHA], [40, 1]]) v.setUint32(o, x, true);
         // Frames 1 and 5 are key frames.
         [101, 200, 300, 400, 501, 600, 700].forEach((x, i) => v.setUint32(56 + i * 4, x, true));
+        v.setUint32(52, 7, true); // the ID of the track
         return bytes;
     })();
 
     test("the header fields and the frame index", () => {
         const h = parseBinkHeader(stream)!;
-        expect(h).toEqual({ frames: 6, width: 1280, height: 720, frameRate: 30000, frameRateDiv: 1001, videoFlags: BINK_OPEN_ALPHA, audioTracks: 1 });
+        expect(h).toEqual({ frames: 6, width: 1280, height: 720, frameRate: 30000, frameRateDiv: 1001, videoFlags: BINK_OPEN_ALPHA, audioTracks: 1, tracksAt: 44 });
         expect([...readBinkFrameIndex(stream, h)!]).toEqual([101, 200, 300, 400, 501, 600, 700]);
         expect(readBinkFrameIndex(stream.subarray(0, 60), h)).toBeNull();
         expect(parseBinkHeader(new Uint8Array(44))).toBeNull();
+    });
+
+    test("the track IDs, also behind the dword that revision k has before them", () => {
+        const k = new Uint8Array(stream.length + 4);
+        k.set(stream.subarray(0, 44));
+        k.set(stream.subarray(44), 48);
+        k[3] = 0x6b;
+        for (const bytes of [stream, k]) {
+            const h = parseBinkHeader(bytes)!;
+            expect(readBinkTrackIds(bytes, h)).toEqual([7]);
+            expect(readBinkFrameIndex(bytes, h)![6]).toBe(700);
+        }
+        expect(readBinkTrackIds(stream.subarray(0, 52), parseBinkHeader(stream)!)).toEqual([]);
     });
 
     test("BinkGetKeyFrame searches back, ahead and both ways", () => {

@@ -46,7 +46,8 @@
 
     {"name": "_AIL_allocate_sample_handle@4", "argCount": 1, "signature": "HSAMPLE AIL_allocate_sample_handle(HDIGDRIVER dig)"},
     {"name": "_AIL_release_sample_handle@4", "argCount": 1, "signature": "void AIL_release_sample_handle(HSAMPLE S)"},
-    {"name": "_AIL_init_sample@4", "argCount": 1, "signature": "S32 AIL_init_sample(HSAMPLE S)", "note": "MSS4.x: 1 arg. MSS8.x: 4 args (S, rate, bits, channels)"},
+    {"name": "_AIL_init_sample@4", "argCount": 1, "signature": "S32 AIL_init_sample(HSAMPLE S)", "note": "3.x to 6.6"},
+    {"name": "_AIL_init_sample@8", "argCount": 2, "signature": "S32 AIL_init_sample(HSAMPLE S, S32 format)", "note": "9.3"},
     {"name": "_AIL_start_sample@4", "argCount": 1, "signature": "void AIL_start_sample(HSAMPLE S)"},
     {"name": "_AIL_stop_sample@4", "argCount": 1, "signature": "void AIL_stop_sample(HSAMPLE S)"},
     {"name": "_AIL_resume_sample@4", "argCount": 1, "signature": "void AIL_resume_sample(HSAMPLE S)"},
@@ -72,7 +73,8 @@
 
     {"name": "_AIL_load_sample_buffer@16", "argCount": 4, "signature": "S32 AIL_load_sample_buffer(HSAMPLE S, U32 index, void* data, U32 len)"},
     {"name": "_AIL_sample_buffer_ready@4", "argCount": 1, "signature": "S32 AIL_sample_buffer_ready(HSAMPLE S)"},
-    {"name": "_AIL_sample_buffer_info@20", "argCount": 5, "signature": "S32 AIL_sample_buffer_info(HSAMPLE S, U32 index, void** data, U32* len, void** pos)"},
+    {"name": "_AIL_sample_buffer_info@20", "argCount": 5, "signature": "S32 AIL_sample_buffer_info(HSAMPLE S, U32* pos0, U32* len0, U32* pos1, U32* len1)", "note": "3.x to 6.6"},
+    {"name": "_AIL_sample_buffer_info@24", "argCount": 6, "signature": "S32 AIL_sample_buffer_info(HSAMPLE S, S32 buffer, U32* pos, U32* len, S32* head, S32* tail)", "note": "9.3"},
     {"name": "_AIL_minimum_sample_buffer_size@12", "argCount": 3, "signature": "S32 AIL_minimum_sample_buffer_size(HDIGDRIVER dig, S32 rate, S32 format)"},
 
     {"name": "_AIL_open_stream@12", "argCount": 3, "signature": "HSTREAM AIL_open_stream(HDIGDRIVER dig, char* filename, S32 stream_mem)"},
