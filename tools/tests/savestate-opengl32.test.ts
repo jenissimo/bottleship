@@ -15,7 +15,7 @@ import { levelsInUse, mipChainOf } from "../../src/worker/modules/opengl32/textu
 import { createWglState } from "../../src/worker/modules/opengl32/wgl";
 import {
     GL_CVA_ATTRIB_FIELDS, GL_CVA_FIELDS, GL_DISPLAY_LIST_FIELDS, GL_LIGHT_FIELDS,
-    GL_MATRIX_STACK_FIELDS, GL_TEXGEN_FIELDS, GL_TEXTURE_FIELDS, GL_TEXTURE_IMAGE_FIELDS, GL_TEXTURE_UNIT_FIELDS, OPENGL_CONTEXT_FIELDS,
+    GL_MATRIX_STACK_FIELDS, GL_TEXGEN_FIELDS, GL_TEXTURE_GENERATION_FIELDS, GL_TEXTURE_FIELDS, GL_TEXTURE_IMAGE_FIELDS, GL_TEXTURE_UNIT_FIELDS, OPENGL_CONTEXT_FIELDS,
     WGL_BINDING_FIELDS, WGL_CONTEXT_FIELDS, WGL_STATE_FIELDS,
 } from "../../src/worker/modules/opengl32/savestate";
 import { GL_ARRAY_POINTER_FIELDS } from "../../src/worker/modules/opengl32/savestate-objects";
@@ -94,14 +94,35 @@ function makeRig(mem: Uint8Array = new Uint8Array(1 << 20)): Rig {
     };
 }
 
-/** Takes a saved context back to version 13. */
+/** Takes a saved context back to version 15. */
 function withoutSwizzles(context: Record<string, SaveValue>): void {
     for (const [, texture] of context.textures as unknown as [number, Record<string, SaveValue>][]) delete texture.swizzle;
 }
 
+/** Takes a saved context back to version 14: one texture generation for all units, and textures enabled by unit only for 2D. */
+function withSharedGeneration(context: Record<string, SaveValue>): void {
+    withoutSwizzles(context);
+    const [{ enabled: generated, coordinates }] = context.textureGeneration as unknown as { enabled: number; coordinates: SaveValue[] }[];
+    delete context.textureGeneration;
+    ["texGenS", "texGenT", "texGenR", "texGenQ"].forEach((name, i) => { context[name] = coordinates[i]; });
+    const units = context.textureUnits as Record<string, SaveValue>[], flags = context.enableFlags as number[];
+    if (units.some(({ enabled }) => enabled)) flags.push(0x0DE1);
+    flags.push(...[0, 1, 2, 3].filter(i => generated >> i & 1).map(i => 0x0C60 + i));
+    context.textureUnits = units.map(({ enabled, ...unit }) => ({ enabled2d: enabled === 1, ...unit }));
+}
+
+/** Takes a saved context back to version 13, before assembly programs. */
+function withoutAssembly(context: Record<string, SaveValue>): void {
+    if (context.textureGeneration) withSharedGeneration(context);
+    const objects = context.objects as unknown as { assembly?: SaveValue; reserved: number[][] };
+    delete context.programStacks;
+    delete objects.assembly;
+    objects.reserved.length = 4;
+}
+
 /** Takes a saved context back to version 12: two sets of texture coordinates, one texture matrix. */
 function withTwoCoordinateSets(context: Record<string, SaveValue>): void {
-    withoutSwizzles(context);
+    withoutAssembly(context);
     const [textureStack] = context.textureStacks as SaveValue[];
     delete context.textureStacks;
     delete context.currentSecondaryColor;
@@ -305,7 +326,8 @@ describe("opengl32 savestate participant", () => {
         expect(Object.keys(ctx.textureUnits[0]!).sort()).toEqual(Object.keys(GL_TEXTURE_UNIT_FIELDS).sort());
         expect(Object.keys(ctx.lights[0]!).sort()).toEqual(Object.keys(GL_LIGHT_FIELDS).sort());
         expect(Object.keys(ctx.vertexArray).sort()).toEqual(Object.keys(GL_ARRAY_POINTER_FIELDS).sort());
-        expect(Object.keys(ctx.texGenS).sort()).toEqual(Object.keys(GL_TEXGEN_FIELDS).sort());
+        expect(Object.keys(ctx.textureGeneration[0]!).sort()).toEqual(Object.keys(GL_TEXTURE_GENERATION_FIELDS).sort());
+        expect(Object.keys(ctx.textureGeneration[0]!.coordinates[0]!).sort()).toEqual(Object.keys(GL_TEXGEN_FIELDS).sort());
         expect(Object.keys(ctx.cva).sort()).toEqual(Object.keys(GL_CVA_FIELDS).sort());
         expect(Object.keys(createCvaState().attribs[0]!).sort()).toEqual(Object.keys(GL_CVA_ATTRIB_FIELDS).sort());
         expect(Object.keys(createWglState()).sort()).toEqual(Object.keys(WGL_STATE_FIELDS).sort());
@@ -784,7 +806,75 @@ describe("opengl32 savestate participant", () => {
         expect(bytes(capture(restored).saved)).toBe(bytes(saved));
     });
 
-    test("a version 13 save samples its textures as they are", () => {
+    test("assembly programs, their parameters and matrices survive", () => {
+        const VERTEX = 0x8620, FRAGMENT = 0x8804, flags = globalThis as { __gl32Contexts?: boolean };
+        cleanups.push(() => { delete flags.__gl32Contexts; });
+        flags.__gl32Contexts = true;
+        const r = makeRig();
+        [0x2091, 3, 0x2092, 2, 0x9126, 2, 0].forEach((value, i) => new DataView(r.mem.buffer).setInt32(OUT + i * 4, value, true));
+        r.call("wglMakeCurrent", HDC, r.call("wglCreateContextAttribsARB", HDC, 0, OUT));
+        const load = (target: number, text: string): void => {
+            r.mem.set(new TextEncoder().encode(text), PIX);
+            r.call("glProgramStringARB", target, 0x8875, text.length, PIX);
+        };
+        r.call("glGenProgramsARB", 3, OUT);
+        r.call("glBindProgramARB", VERTEX, 1);
+        load(VERTEX, "!!ARBvp1.0 PARAM p[2] = { program.local[9], program.env[3] }; ADD result.position, p[0], p[1]; END");
+        r.call("glProgramLocalParameter4fARB", VERTEX, 9, ...[1, 2, 3, 4].map(bits));
+        r.call("glProgramEnvParameter4fARB", VERTEX, 3, ...[5, 6, 7, 8].map(bits));
+        load(FRAGMENT, "!!ARBfp1.0 MOV result.color, {1}; END");
+        r.call("glBindProgramARB", FRAGMENT, 2);
+        load(FRAGMENT, "!!ARBfp1.0 MOV result.color, {0}; END");
+        for (const target of [VERTEX, FRAGMENT]) r.call("glEnable", target);
+        r.call("glMatrixMode", 0x88C2);
+        r.call("glTranslatef", bits(1), bits(2), bits(3));
+        r.call("glDrawArrays", 4, 0, 3);
+        expect(r.call("glGetError")).toBe(0);
+        load(FRAGMENT, "!!ARBfp1.0 nonsense");
+        const { saved, graph } = capture(r), restored = makeRig();
+        restoreInto(restored, saved, graph);
+        const { assembly } = restored.ctx.objects;
+        expect([assembly.vertex.program.name, assembly.fragment.program.name, assembly.errorPosition]).toEqual([1, 2, 11]);
+        expect(assembly.fragment.standard).toMatchObject({ name: 0, source: "!!ARBfp1.0 MOV result.color, {1}; END" });
+        expect(assembly.programs.reserved()).toEqual([3]);
+        expect([...restored.ctx.currentMatrix().slice(12)]).toEqual([1, 2, 3, 1]);
+        expect(bytes(capture(restored).saved)).toBe(bytes(saved));
+        restored.call("glDrawArrays", 4, 0, 3);
+        const [executable] = [...assembly.links.values()].flatMap(pairs => [...pairs.values()]);
+        expect([...executable!.floats.slice(0, 8)]).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    });
+
+    test("a version 13 save has no assembly programs", () => {
+        const r = makeRig();
+        buildScene(r);
+        const { saved, graph } = capture(r);
+        const old = structuredClone(saved) as { context: Record<string, SaveValue> };
+        withoutAssembly(old.context);
+        const migration = savestateParticipants.migrationFor("opengl32", { version: 13, schemaHash: "ee5c1c14b12b1fea" })!;
+        const restored = makeRig();
+        restoreInto(restored, migration.migrate(old as unknown as SaveValue), graph);
+        expect(bytes(capture(restored).saved)).toBe(bytes(saved));
+    });
+
+    test("a version 14 save generates the coordinates of the first unit", () => {
+        const r = makeRig();
+        for (const [unit, name] of [[1, 0x0DE1], [0, 0x0C60], [0, 0x0C63]]) {
+            r.call("glActiveTexture", 0x84C0 + unit);
+            r.call("glEnable", name);
+        }
+        r.call("glTexGeni", 0x2003, 0x2500, 0x2401);
+        buildScene(r);
+        const { saved, graph } = capture(r);
+        const old = structuredClone(saved) as { context: Record<string, SaveValue> };
+        withSharedGeneration(old.context);
+        const migration = savestateParticipants.migrationFor("opengl32", { version: 14, schemaHash: "5f77778cdb2ff150" })!;
+        const restored = makeRig();
+        restoreInto(restored, migration.migrate(old as unknown as SaveValue), graph);
+        expect(restored.ctx.textureGeneration.map(({ enabled }) => enabled)).toEqual([9, 0, 0, 0, 0, 0, 0, 0]);
+        expect(bytes(capture(restored).saved)).toBe(bytes(saved));
+    });
+
+    test("a version 15 save samples its textures as they are", () => {
         const r = makeRig(), GREEN_ALPHA = 5 | 5 << 3 | 5 << 6 | 1 << 9;
         r.call("glBindTexture", GL_TEXTURE_2D, 7);
         const [texture] = r.ctx.textures.values();
@@ -794,15 +884,15 @@ describe("opengl32 savestate participant", () => {
         expect(restored.ctx.textures.get(texture.id)!.swizzle).toBe(GREEN_ALPHA);
         const old = structuredClone(saved) as { context: Record<string, SaveValue> };
         withoutSwizzles(old.context);
-        const migration = savestateParticipants.migrationFor("opengl32", { version: 13, schemaHash: "ee5c1c14b12b1fea" })!;
+        const migration = savestateParticipants.migrationFor("opengl32", { version: 15, schemaHash: "3f8b2421dbe4aca5" })!;
         restoreInto(restored, migration.migrate(old as unknown as SaveValue), graph);
         expect([...restored.ctx.textures.values()].map(({ swizzle }) => swizzle)).toEqual([...r.ctx.textures.keys()].map(() => RGBA_ORDER));
     });
 
-    test("the schema is version 14 with a pinned hash", () => {
+    test("the schema is version 16 with a pinned hash", () => {
         const r = makeRig();
-        expect(r.participant.version).toBe(14);
-        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 14, schemaHash: "6e77a567438fe741" });
+        expect(r.participant.version).toBe(16);
+        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 16, schemaHash: "64f86a7aa1ca84a6" });
     });
 });
 

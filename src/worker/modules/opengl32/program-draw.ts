@@ -19,6 +19,7 @@ import {
     CI_PROGRAM_PIPELINE, CI_PROGRAM_UNIFORMS, CI_SCISSOR_H, CI_SCISSOR_W, CI_SCISSOR_X, CI_SCISSOR_Y, CI_STENCIL_REF, CI_VP_H, CI_VP_W,
     CI_VP_X, CI_VP_Y, CMD_F32, CMD_I32, DF_ALPHA_TEST, DF_SCISSOR, DF_STENCIL_TEST, GLDrawCommandType, type OpenGLContext,
 } from "./context";
+import { updateDerived } from "./derived-values";
 import { BUFFER_PADDING, FRAME_BYTES, UNIFORM_ALIGNMENT, type GLFrameData } from "./frame-data";
 import { fail, MAX_VERTEX_ATTRIBS, type GLBuffer } from "./objects";
 import { packVertexInput, PipelineFlag, PipelineWord, Topology } from "./pipeline-key";
@@ -76,7 +77,9 @@ const draw = {
 let leftOut = 0;
 
 function leaveOut(ctx: OpenGLContext, reason: string): false {
-    if (leftOut++ < 8) Logger.warn(LogCategory.SYSTEM, `opengl32: a draw with program ${ctx.objects.program?.name} is left out: ${reason}`);
+    const { program, assembly: { vertex, fragment } } = ctx.objects;
+    const name = program ? `program ${program.name}` : `vertex program ${vertex.program.name} and fragment program ${fragment.program.name}`;
+    if (leftOut++ < 8) Logger.warn(LogCategory.SYSTEM, `opengl32: a draw with ${name} is left out: ${reason}`);
     return false;
 }
 
@@ -353,6 +356,7 @@ export function drawWithProgram(
     bringIndices(ctx, views, mode, outlines, elements, first, address, type);
     if (!draw.count) return;
     ctx.frame.useProgram(executable);
+    updateDerived(ctx, executable);
     draw.uniforms = defaultBlock(ctx.frame, executable, feed);
     linkResources(ctx, views, executable, feed);
     const topology = outlines ? Topology.LINES : TOPOLOGY_OF[mode] ?? Topology.TRIANGLES;

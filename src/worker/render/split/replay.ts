@@ -4,8 +4,9 @@
  * the front) and by the render worker, which has no dispatcher and no guest memory.
  *
  * Record layout (a WBUF payload entry; the handler's ptr is its first header word):
- *   h0 method index, h1 device slot, h2 reserved, h3 reserved, byte count, then the codec bytes:
+ *   h0 method index, h1 device slot, h2 and h3 zero, byte count, then the codec bytes:
  *   [front's comparable answer][argc][args…].
+ * A record too large for one entry spans several: h2 is its total size, h3 the part's offset.
  */
 
 import { SplitDecoder, type SplitRefTable } from "./codec";
@@ -67,6 +68,7 @@ export class SplitReplayer {
     /** Async replays (GPU readbacks) not yet settled, and the last answer each method gave. */
     private readonly pending = new Set<Promise<unknown>>();
     readonly lastAsyncAnswer = new Map<string, unknown>();
+    private joining: { bytes: Uint8Array; filled: number } | null = null;
 
     /** Resolve once every async replay started so far has settled. */
     async settled(): Promise<void> {
@@ -89,16 +91,31 @@ export class SplitReplayer {
         const name = this.methodNames[methodIndex];
         const slot = m32[(ptr + 4) >> 2];
         const twin = this.twins.get(slot);
-        const len = m32[(ptr + 16) >> 2];
+        let bytes = m8;
+        let start = ptr + 20;
+        let len = m32[(ptr + 16) >> 2];
         const category = this.categories.get(slot) ?? LogCategory.SYSTEM;
         if (name === undefined || !twin) {
             this.noteError(`#${methodIndex}`, new Error("record names no known method or twin"), category);
             return;
         }
+        const total = m32[(ptr + 8) >> 2];
+        if (total !== 0) {
+            try {
+                const joined = this.joinPart(total, m32[(ptr + 12) >> 2], m8.subarray(start, start + len));
+                if (!joined) return;
+                bytes = joined;
+                start = 0;
+                len = total;
+            } catch (e) {
+                this.noteError(name, e, category);
+                return;
+            }
+        }
         let expected: unknown;
         let args: unknown[];
         try {
-            const dec = new SplitDecoder(m8, ptr + 20, ptr + 20 + len, noRefs);
+            const dec = new SplitDecoder(bytes, start, start + len, noRefs);
             expected = dec.value();
             const argc = dec.value() as number;
             args = new Array(argc);
@@ -137,6 +154,21 @@ export class SplitReplayer {
                 Logger.error(category, `[split] ${msg}`);
             }
         }
+    }
+
+    /** Collect one part of a multi-entry record; the whole record once its last part is in. */
+    private joinPart(total: number, offset: number, part: Uint8Array): Uint8Array | null {
+        if (offset === 0) this.joining = { bytes: new Uint8Array(total), filled: 0 };
+        const joining = this.joining;
+        if (!joining || joining.bytes.length !== total || joining.filled !== offset || offset + part.length > total) {
+            this.joining = null;
+            throw new Error(`record part at ${offset} of ${total} bytes does not continue the previous one`);
+        }
+        joining.bytes.set(part, offset);
+        joining.filled += part.length;
+        if (joining.filled < total) return null;
+        this.joining = null;
+        return joining.bytes;
     }
 
     private noteError(name: string, e: unknown, category: LogCategory): void {

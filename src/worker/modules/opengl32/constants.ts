@@ -71,6 +71,10 @@ export const GL_T4F_C4F_N3F_V4F = 0x2A2D;
 
 // Matrix Mode
 export const GL_MATRIX_MODE = 0x0BA0;
+/** First of the matrices that only programs read. */
+export const GL_MATRIX0 = 0x88C0;
+export const GL_VERTEX_PROGRAM = 0x8620;
+export const GL_FRAGMENT_PROGRAM = 0x8804;
 export const GL_MODELVIEW = 0x1700;
 export const GL_PROJECTION = 0x1701;
 export const GL_TEXTURE = 0x1702;

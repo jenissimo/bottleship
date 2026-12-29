@@ -1473,7 +1473,7 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         this.uniformScratchU32[23] = I[i + CI_COMBINE1_RGB] >>> 0;
         this.uniformScratchU32[24] = I[i + CI_COMBINE1_ALPHA] >>> 0;
 
-        // 100..108 — BaseFormat of each unit's texture with its TEXTURE_FLAG bits (see sampled, applyTexEnv)
+        // 100..108 — BaseFormat of each unit's texture with its TEXTURE_FLAG bits (see orderedTexel, applyTexEnv)
         this.uniformScratchU32[25] = format0;
         this.uniformScratchU32[26] = format1;
 
@@ -1744,7 +1744,7 @@ fn combineAlpha(word: u32, rgbWord: u32, texel: vec4f, primary: vec4f, previous:
 
 ${SWIZZLE_FUNCTION}
 
-fn sampled(c: vec4f, sampling: u32) -> vec4f {
+fn orderedTexel(c: vec4f, sampling: u32) -> vec4f {
     if ((sampling & ${TEXTURE_FLAG.swizzle}u) == 0u) { return c; }
     return bsSwizzle(c, sampling);
 }
@@ -1835,12 +1835,12 @@ fn fs_main(input: VertexOut) -> @location(0) vec4f {
     // is the running result, which at unit 0 is the same thing.
     let primary = input.color;
     if (uniforms.useTex0 != 0u) {
-        let t0 = sampled(textureSample(tex0, samp0, input.uv0), uniforms.texFormat0);
+        let t0 = orderedTexel(textureSample(tex0, samp0, input.uv0), uniforms.texFormat0);
         color = applyTexEnv(uniforms.texEnv0, color, t0, primary,
                             uniforms.comb0Rgb, uniforms.comb0Alpha, uniforms.envColor0, uniforms.texFormat0);
     }
     if (uniforms.useTex1 != 0u) {
-        let t1 = sampled(textureSample(tex1, samp1, input.uv1), uniforms.texFormat1);
+        let t1 = orderedTexel(textureSample(tex1, samp1, input.uv1), uniforms.texFormat1);
         color = applyTexEnv(uniforms.texEnv1, color, t1, primary,
                             uniforms.comb1Rgb, uniforms.comb1Alpha, uniforms.envColor1, uniforms.texFormat1);
     }

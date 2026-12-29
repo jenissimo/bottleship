@@ -4309,6 +4309,12 @@ export class Scheduler {
         return (aliases.length ? aliases : [handle]).some(alias => this.waitEngine.getHandleWaiters(alias).length > 0);
     }
 
+    onlySuspendedWaiters(handle: number): boolean {
+        const aliases = this.syncObjects.aliasesOf(handle);
+        return (aliases.length ? aliases : [handle]).every(alias => this.waitEngine.getHandleWaiters(alias)
+            .every(id => (this.threads.get(id)?.suspendCount ?? 1) > 0));
+    }
+
     /** Whether the thread that the event of an SRW lock wakes next wants the lock shared. */
     nextSrwWaiterShares(handle: number): boolean {
         const next = this.waitEngine.getHandleWaiters(handle).map(id => this.threads.get(id))
@@ -4404,6 +4410,13 @@ export class Scheduler {
         if (info.reason === WaitReason.SLEEP || info.reason === WaitReason.MESSAGE) return;
 
         this.suspendWaitStats.reevalOnResume++;
+        if (info.reason === WaitReason.CRITICAL_SECTION && info.csAddress && this.handsSectionsOver) {
+            if (Mem.readUint32((info.csAddress + 12) >>> 0) !== 0) return;
+            for (const handle of info.handles) this.resetEvent(handle);
+            this.suspendWaitStats.reevalSatisfied++;
+            this.wakeThread(thread, WAIT_OBJECT_0);
+            return;
+        }
         const decision = this.syncObjects.tryWait(
             info.handles, info.waitAll, thread.id, (tid) => this.threads.get(tid) ?? null);
         if (!decision.ready) return;
@@ -6591,7 +6604,8 @@ export class Scheduler {
             const memOwner = Mem.readUint32((addr + 12) >>> 0);
             if (memOwner !== null && memOwner === threadId) {
                 const lockSem = Mem.readUint32((addr + 16) >>> 0) ?? 0;
-                const hasWaiters = lockSem !== 0 && this.hasWaitersForHandle(lockSem);
+                const hasWaiters = lockSem !== 0 && this.hasWaitersForHandle(lockSem)
+                    && !(this.handsSectionsOver && this.onlySuspendedWaiters(lockSem));
                 if (hasWaiters) {
                     // Active waiters — keep locked. wakeThread handles ownership transfer.
                     Mem.writeUint32((addr + 8) >>> 0, 0);

@@ -8,7 +8,6 @@ import {
     GL_DEPTH_RANGE, GL_DEPTH_TEST, GL_BLEND, GL_ALPHA_TEST, GL_CULL_FACE, GL_STENCIL_TEST, GL_DITHER, GL_COLOR_LOGIC_OP,
     GL_COLOR_MATERIAL, GL_NORMALIZE, GL_RESCALE_NORMAL, GL_POINT_SMOOTH, GL_LINE_SMOOTH, GL_POLYGON_SMOOTH, GL_LINE_STIPPLE, GL_POLYGON_STIPPLE,
     GL_POLYGON_OFFSET_POINT, GL_POLYGON_OFFSET_LINE, GL_POLYGON_OFFSET_FILL, GL_POLYGON_OFFSET_FACTOR, GL_POLYGON_OFFSET_UNITS,
-    GL_TEXTURE_1D, GL_TEXTURE_2D, GL_TEXTURE_3D, GL_TEXTURE_CUBE_MAP, GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T, GL_TEXTURE_GEN_R, GL_TEXTURE_GEN_Q,
     GL_MULTISAMPLE, GL_SAMPLE_ALPHA_TO_COVERAGE, GL_SAMPLE_COVERAGE, GL_CLIP_PLANE0, GL_CLIP_PLANE5, GL_LIGHT0,
     GL_VERTEX_ARRAY, GL_NORMAL_ARRAY, GL_COLOR_ARRAY, GL_TEXTURE_COORD_ARRAY, GL_SECONDARY_COLOR_ARRAY, GL_FOG_COORD_ARRAY,
     GL_CURRENT_COLOR, GL_CURRENT_NORMAL, GL_CURRENT_TEXTURE_COORDS, GL_CURRENT_SECONDARY_COLOR, GL_CURRENT_FOG_COORD, GL_DEPTH_CLEAR_VALUE, GL_STENCIL_CLEAR_VALUE,
@@ -50,12 +49,15 @@ import {
     GL_TEXTURE_ALPHA_SIZE, GL_TEXTURE_LUMINANCE_SIZE, GL_TEXTURE_INTENSITY_SIZE,
     GL_TEXTURE_BINDING_1D, GL_TEXTURE_BINDING_3D, GL_TEXTURE_BINDING_CUBE_MAP, GL_PROXY_TEXTURE_CUBE_MAP,
     GL_TEXTURE_COMPRESSED, GL_TEXTURE_COMPRESSED_IMAGE_SIZE,
+    GL_VERTEX_PROGRAM, GL_FRAGMENT_PROGRAM,
 } from "./constants";
-import { GL_CONTEXT_CORE_PROFILE_BIT, capabilitiesOf, extensionsOf, limitOf } from "./capabilities";
+import { assemblyState } from "./assembly-programs";
+import { GL_CONTEXT_CORE_PROFILE_BIT, capabilitiesOf, extensionsOf, hasAssemblyPrograms, limitOf } from "./capabilities";
 import { blendStencilState } from "./blend-stencil";
 import { GL_MAX_TEXTURE_MAX_ANISOTROPY, GL_TEXTURE_MAX_ANISOTROPY } from "./extensions";
 import { boundObject, fail } from "./objects";
 import { isBlocks, texelBytes, type TexelLayout } from "./texel-layout";
+import { unitCapability } from "./texture-coordinates";
 import { imageTargetOf, sidesOf, TextureTarget, textureTargetOf, type GLTextureObject } from "./texture-object";
 import { Logger, LogCategory } from "../../core/logger";
 import { GL_PACK_ROW_LENGTH, GL_PACK_SKIP_PIXELS, GL_PACK_SKIP_ROWS } from "./constants";
@@ -89,6 +91,12 @@ const GL_MINOR_VERSION = 0x821C;
 const GL_NUM_EXTENSIONS = 0x821D;
 const GL_CONTEXT_FLAGS = 0x821E;
 const GL_CONTEXT_PROFILE_MASK = 0x9126;
+const GL_PROGRAM_ERROR_STRING = 0x8874;
+const GL_CURRENT_MATRIX = 0x8641;
+const GL_TRANSPOSE_CURRENT_MATRIX = 0x88B7;
+const GL_COLOR_SUM = 0x8458;
+const GL_VERTEX_PROGRAM_POINT_SIZE = 0x8642;
+const GL_VERTEX_PROGRAM_TWO_SIDE = 0x8643;
 
 /** @transient(log-once memo, not guest state) */
 const queryWarned = new Set<string>();
@@ -144,6 +152,7 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
                 const { shadingLanguage } = capabilitiesOf(ctx.offer);
                 return shadingLanguage ? guestString(shadingLanguage) : 0;
             }
+            case GL_PROGRAM_ERROR_STRING: return hasAssemblyPrograms(ctx.offer) ? guestString(ctx.objects.assembly.errorString) : 0;
             case GL_EXTENSIONS:
                 // The core profile has the indexed query only.
                 if (ctx.offer.profile === GL_CONTEXT_CORE_PROFILE_BIT) {
@@ -169,8 +178,9 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
 
     /** What glEnable or glEnableClientState switches; null for any other name. */
     function enabled(cap: number): boolean | null {
+        const ofUnit = unitCapability(ctx, cap);
+        if (ofUnit !== null) return ofUnit;
         switch (cap) {
-            case GL_TEXTURE_2D: return ctx.textureUnits[ctx.activeTextureUnit].enabled2d;
             case GL_VERTEX_ARRAY: return ctx.vertexArray.enabled;
             case GL_NORMAL_ARRAY: return ctx.normalArray.enabled;
             case GL_COLOR_ARRAY: return ctx.colorArray.enabled;
@@ -182,10 +192,11 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
             case GL_BLEND: case GL_DITHER: case GL_INDEX_LOGIC_OP: case GL_COLOR_LOGIC_OP: case GL_AUTO_NORMAL:
             case GL_POINT_SMOOTH: case GL_LINE_SMOOTH: case GL_POLYGON_SMOOTH: case GL_LINE_STIPPLE: case GL_POLYGON_STIPPLE:
             case GL_POLYGON_OFFSET_POINT: case GL_POLYGON_OFFSET_LINE: case GL_POLYGON_OFFSET_FILL:
-            case GL_TEXTURE_1D: case GL_TEXTURE_3D: case GL_TEXTURE_CUBE_MAP:
-            case GL_TEXTURE_GEN_S: case GL_TEXTURE_GEN_T: case GL_TEXTURE_GEN_R: case GL_TEXTURE_GEN_Q:
             case GL_MULTISAMPLE: case GL_SAMPLE_ALPHA_TO_COVERAGE: case GL_SAMPLE_ALPHA_TO_ONE: case GL_SAMPLE_COVERAGE:
                 return ctx.enableFlags.has(cap);
+            case GL_VERTEX_PROGRAM: case GL_FRAGMENT_PROGRAM: return hasAssemblyPrograms(ctx.offer) ? ctx.enableFlags.has(cap) : null;
+            case GL_COLOR_SUM: case GL_VERTEX_PROGRAM_POINT_SIZE: case GL_VERTEX_PROGRAM_TWO_SIDE:
+                return capabilitiesOf(ctx.offer).version >= 20 ? ctx.enableFlags.has(cap) : null;
         }
         const counted = (cap >= GL_CLIP_PLANE0 && cap <= GL_CLIP_PLANE5) || (cap >= GL_LIGHT0 && cap < GL_LIGHT0 + 8);
         return counted ? ctx.enableFlags.has(cap) : null;
@@ -195,7 +206,7 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
     function integerState(pname: number): number | readonly number[] | null {
         const { version } = capabilitiesOf(ctx.offer), limit = limitOf(ctx, pname);
         if (limit) return limit;
-        const known = boundObject(ctx, pname) ?? blendStencilState(ctx, pname);
+        const known = boundObject(ctx, pname) ?? blendStencilState(ctx, pname) ?? assemblyState(ctx, pname);
         if (known !== null) return known;
         const on = enabled(pname);
         if (on !== null) return on ? 1 : 0;
@@ -303,6 +314,8 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
             case GL_TRANSPOSE_MODELVIEW_MATRIX: return transposed(top(ctx.modelviewStack));
             case GL_TRANSPOSE_PROJECTION_MATRIX: return transposed(top(ctx.projectionStack));
             case GL_TRANSPOSE_TEXTURE_MATRIX: return transposed(top(ctx.textureStacks[ctx.activeTextureUnit]));
+            case GL_CURRENT_MATRIX: return hasAssemblyPrograms(ctx.offer) ? ctx.currentMatrix() : null;
+            case GL_TRANSPOSE_CURRENT_MATRIX: return hasAssemblyPrograms(ctx.offer) ? transposed(ctx.currentMatrix()) : null;
             case GL_CURRENT_FOG_COORD: return ctx.currentFogCoord;
             case GL_CURRENT_TEXTURE_COORDS: return ctx.currentTexCoord[ctx.activeTextureUnit] ?? null;
             case GL_CURRENT_RASTER_POSITION: return [ctx.rasterPosX, ctx.rasterPosY, ctx.rasterPosZ, ctx.rasterPosW];

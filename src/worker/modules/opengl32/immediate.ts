@@ -17,11 +17,12 @@ import {
     GL_TRIANGLES, GL_TRIANGLE_STRIP, GL_TRIANGLE_FAN, GL_QUADS, GL_QUAD_STRIP,
     GL_POLYGON, GL_POINTS, GL_LINES, GL_LINE_STRIP, GL_LINE_LOOP,
     GL_INVALID_OPERATION, GL_POLYGON_OFFSET_FILL,
-    GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T,
-    GL_OBJECT_LINEAR, GL_EYE_LINEAR, GL_SPHERE_MAP, GL_STENCIL_TEST, GL_RENDER, GL_SELECT, GL_FOG,
+    GL_STENCIL_TEST, GL_RENDER, GL_SELECT, GL_FOG,
 } from "./constants";
 import { bitsToF32, bitsToF64 } from "./by-value";
 import { selectDraw } from "./selection";
+import { transformTextureCoordinates } from "./texture-coordinates";
+import { TextureTarget } from "./texture-object";
 import { Logger, LogCategory } from "../../core/logger";
 import { fillInherited, guestViews } from "./client-arrays";
 import { captureGLDrawEmissionIfArmed, type GLDrawEmissionCapture } from "./frame-capture";
@@ -199,64 +200,6 @@ export function transformFlatVerts(ctx: OpenGLContext, buf: Float32Array, offset
     }
 }
 
-function computeTexGenCoordFlat(
-    mode: number, objPlane: Float32Array, eyePlane: Float32Array,
-    coordIndex: number,
-    ox: number, oy: number, oz: number, ow: number, // object pos
-    ex: number, ey: number, ez: number,              // eye-space pos
-    enx: number, eny: number, enz: number,           // eye-space normal
-): number {
-    switch (mode) {
-        case GL_OBJECT_LINEAR:
-            return objPlane[0]*ox + objPlane[1]*oy + objPlane[2]*oz + objPlane[3]*ow;
-        case GL_EYE_LINEAR:
-            return eyePlane[0]*ex + eyePlane[1]*ey + eyePlane[2]*ez + eyePlane[3];
-        case GL_SPHERE_MAP: {
-            const elen = Math.sqrt(ex*ex + ey*ey + ez*ez);
-            const invE = elen > 1e-8 ? 1/elen : 0;
-            const ux = ex*invE, uy = ey*invE, uz = ez*invE;
-            const dot2 = 2*(ux*enx + uy*eny + uz*enz);
-            const rx = ux - dot2*enx;
-            const ry = uy - dot2*eny;
-            const rz = uz - dot2*enz + 1;
-            const mm = 2*Math.sqrt(rx*rx + ry*ry + rz*rz);
-            if (mm < 1e-8) return 0.5;
-            return (coordIndex === 0 ? rx : ry) / mm + 0.5;
-        }
-        default:
-            return 0;
-    }
-}
-
-export function applyTexGenFlat(ctx: OpenGLContext, buf: Float32Array, offset: number, count: number): void {
-    const genS = ctx.enableFlags.has(GL_TEXTURE_GEN_S);
-    const genT = ctx.enableFlags.has(GL_TEXTURE_GEN_T);
-    if (!genS && !genT) return;
-
-    const mv = ctx.modelviewStack.stack[ctx.modelviewStack.top];
-
-    for (let i = 0; i < count; i++) {
-        const b = offset + i * VERT_FLOATS;
-        const ox = buf[b], oy = buf[b+1], oz = buf[b+2], ow = buf[b+3];
-        const onx = buf[b+8], ony = buf[b+9], onz = buf[b+10];
-
-        // Eye-space position
-        const ex = mv[0]*ox + mv[4]*oy + mv[8]*oz  + mv[12]*ow;
-        const ey = mv[1]*ox + mv[5]*oy + mv[9]*oz  + mv[13]*ow;
-        const ez = mv[2]*ox + mv[6]*oy + mv[10]*oz + mv[14]*ow;
-
-        // Eye-space normal
-        let enx = mv[0]*onx + mv[4]*ony + mv[8]*onz;
-        let eny = mv[1]*onx + mv[5]*ony + mv[9]*onz;
-        let enz = mv[2]*onx + mv[6]*ony + mv[10]*onz;
-        const nlen = Math.sqrt(enx*enx + eny*eny + enz*enz);
-        if (nlen > 1e-8) { enx /= nlen; eny /= nlen; enz /= nlen; }
-
-        if (genS) buf[b+11] = computeTexGenCoordFlat(ctx.texGenS.mode, ctx.texGenS.objectPlane, ctx.texGenS.eyePlane, 0, ox, oy, oz, ow, ex, ey, ez, enx, eny, enz);
-        if (genT) buf[b+12] = computeTexGenCoordFlat(ctx.texGenT.mode, ctx.texGenT.objectPlane, ctx.texGenT.eyePlane, 1, ox, oy, oz, ow, ex, ey, ez, enx, eny, enz);
-    }
-}
-
 /**
  * Merging two consecutive draws concatenates their vertex ranges into one draw.
  * That is only equivalent for topologies whose primitives are self-contained:
@@ -292,6 +235,9 @@ function drawStateEqual(i32: Int32Array, f32: Float32Array, a: number, b: number
     }
     return true;
 }
+
+/** Cube maps and the other targets need a program. */
+const TEXTURES_2D = 1 << TextureTarget.D2;
 
 function pushGLDrawCommand(ctx: OpenGLContext, mode: number, vertOffset: number, vertCount: number, capture?: GLDrawEmissionCapture): void {
     // GL_SELECT and GL_FEEDBACK do not touch the framebuffer (GL 1.3 §5.2). A picking
@@ -334,8 +280,8 @@ function pushGLDrawCommand(ctx: OpenGLContext, mode: number, vertOffset: number,
     I[i + CI_ALPHA_FUNC] = ctx.alphaFunc;
     I[i + CI_CULL_FACE] = ctx.cullFace;
     I[i + CI_FRONT_FACE] = ctx.frontFace;
-    I[i + CI_TEX_ID0] = unit0.enabled2d ? boundTextureStorageId(unit0) : 0;
-    I[i + CI_TEX_ID1] = unit1.enabled2d ? boundTextureStorageId(unit1) : 0;
+    I[i + CI_TEX_ID0] = unit0.enabled & TEXTURES_2D ? boundTextureStorageId(unit0) : 0;
+    I[i + CI_TEX_ID1] = unit1.enabled & TEXTURES_2D ? boundTextureStorageId(unit1) : 0;
     I[i + CI_TEXENV0] = unit0.texEnvMode;
     I[i + CI_TEXENV1] = unit1.texEnvMode;
     writeTexEnvSlots(I, F, i, f, unit0, unit1);
@@ -427,11 +373,7 @@ export function emitArenaDraw(
     arena.used = base + count * VERT_FLOATS;
     const capture = captureGLDrawEmissionIfArmed(ctx, base, count);
 
-    if (!preTransformed) {
-        if (ctx.enableFlags.has(GL_TEXTURE_GEN_S) || ctx.enableFlags.has(GL_TEXTURE_GEN_T)) {
-            applyTexGenFlat(ctx, arena.data, base, count);
-        }
-    }
+    transformTextureCoordinates(ctx, arena.data, base, count);
     applyLightingFlat(ctx, arena.data, base, count, mode, ctx.immediateFlatCount > 0);
     if (!preTransformed) transformFlatVerts(ctx, arena.data, base, count);
 
@@ -454,9 +396,7 @@ export function emitDrawCommandFromPrebaked(
     arena.used = base + floats;
     const capture = captureGLDrawEmissionIfArmed(ctx, base, count);
 
-    if (ctx.enableFlags.has(GL_TEXTURE_GEN_S) || ctx.enableFlags.has(GL_TEXTURE_GEN_T)) {
-        applyTexGenFlat(ctx, arena.data, base, count);
-    }
+    transformTextureCoordinates(ctx, arena.data, base, count);
     applyLightingFlat(ctx, arena.data, base, count, mode, ctx.immediateFlatCount > 0);
     transformFlatVerts(ctx, arena.data, base, count);
 
