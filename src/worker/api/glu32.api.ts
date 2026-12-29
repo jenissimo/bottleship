@@ -44,6 +44,7 @@ export const glu32Module: ModuleDescriptor = {
         glu("gluQuadricTexture", [u("quad"), u("texture")]),
         glu("gluQuadricOrientation", [u("quad"), u("orientation")]),
         glu("gluQuadricDrawStyle", [u("quad"), u("draw")]),
+        glu("gluQuadricCallback", [u("quad"), u("which"), p("callback")]),
         glu("gluSphere", [u("quad"), d("radius"), i("slices"), i("stacks")]),
         glu("gluCylinder", [u("quad"), d("base"), d("top"), d("height"), i("slices"), i("stacks")]),
         glu("gluDisk", [u("quad"), d("inner"), d("outer"), i("slices"), i("loops")]),

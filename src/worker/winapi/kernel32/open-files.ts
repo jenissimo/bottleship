@@ -99,7 +99,7 @@ export const setEndOfFile = (guest: FileGuest, handle: number, failed = 0, done 
         return files.truncateAt(path, end);
     }, failed, done);
 
-const flushFileBuffers = (guest: FileGuest, handle: number): number => changeFile(guest, handle, (files, file) => files.flushFile(file.path));
+const flushFileBuffers = (guest: FileGuest, handle: number): number => changeFile(guest, handle, (files, file) => files.commitWritten(file.path));
 
 /** Size and times of an open file or directory, or undefined after an error. */
 function query(guest: FileGuest, handle: number): VfsEntry | undefined {

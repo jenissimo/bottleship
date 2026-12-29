@@ -1,6 +1,8 @@
 import { Logger, LogCategory } from "../../core/logger";
 
 export const OVERLAY_JOURNAL_FILE = "overlay-journal.bin";
+/** A second tab of the same game cannot use the journal of the first one, and takes the next. */
+export const OVERLAY_JOURNAL_FILES = [OVERLAY_JOURNAL_FILE, "overlay-journal-2.bin", "overlay-journal-3.bin"] as const;
 
 export interface JournalFile {
     path: string;
@@ -8,12 +10,16 @@ export interface JournalFile {
     shadowed: boolean;
     offset: number;
     bytes: Uint8Array;
+    /** The file it replaces is spelled differently. */
+    renamed?: boolean;
 }
 
 export interface JournalRecord {
     time: number;
     files: JournalFile[];
     forget?: string[];
+    /** Files that go once all of `files` are written. */
+    remove?: string[];
 }
 
 interface AccessHandle {
@@ -24,6 +30,9 @@ interface AccessHandle {
     flush(): void;
     close(): void;
 }
+
+/** The last journal with a complete record that makes no sense, for a later look at it. */
+export const DAMAGED_JOURNAL_FILE = "overlay-journal-damaged.bin";
 
 const MAGIC = 0x314a5342;
 const HEADER_BYTES = 16;
@@ -42,8 +51,9 @@ export function encodeRecord(record: JournalRecord): Uint8Array {
     const index = new TextEncoder().encode(JSON.stringify({
         time: record.time,
         forget: record.forget,
+        remove: record.remove,
         files: record.files.map(f => ({
-            path: f.path, replace: f.replace, shadowed: f.shadowed, offset: f.offset, length: f.bytes.length,
+            path: f.path, replace: f.replace, shadowed: f.shadowed, offset: f.offset, length: f.bytes.length, renamed: f.renamed,
         })),
     }));
     let length = aligned(4 + index.length);
@@ -64,7 +74,26 @@ export function encodeRecord(record: JournalRecord): Uint8Array {
     return out;
 }
 
-export function decodeRecords(data: Uint8Array): JournalRecord[] {
+function decodeBody(body: Uint8Array): JournalRecord {
+    const indexLength = new DataView(body.buffer).getUint32(0, true);
+    const index = JSON.parse(new TextDecoder().decode(body.subarray(4, 4 + indexLength))) as {
+        time: number; forget?: string[]; remove?: string[]; files: Array<Omit<JournalFile, "bytes"> & { length: number }>;
+    };
+    let from = aligned(4 + indexLength);
+    const files = index.files.map(({ length: size, ...file }) => {
+        const bytes = body.subarray(from, from + size);
+        if (typeof file.path !== "string" || !(size >= 0) || bytes.length !== size) throw new Error("record does not match its index");
+        from += size;
+        return { ...file, bytes };
+    });
+    return { time: index.time, forget: index.forget, ...(index.remove ? { remove: index.remove } : {}), files };
+}
+
+/**
+ * Every complete record in order; a torn or foreign tail ends the list. So does a record whose
+ * digest matches while its index cannot be read: `damaged` says so, as no later start can read it.
+ */
+export function decodeRecords(data: Uint8Array, damaged?: (error: unknown) => void): JournalRecord[] {
     const records: JournalRecord[] = [];
     let at = 0;
     while (at + HEADER_BYTES <= data.length) {
@@ -73,27 +102,19 @@ export function decodeRecords(data: Uint8Array): JournalRecord[] {
         if (header.getUint32(0, true) !== MAGIC || length < 4 || at + HEADER_BYTES + length > data.length) break;
         const body = data.slice(at + HEADER_BYTES, at + HEADER_BYTES + length);
         if (digest(body) !== header.getUint32(8, true)) break;
-        const indexLength = new DataView(body.buffer).getUint32(0, true);
-        const index = JSON.parse(new TextDecoder().decode(body.subarray(4, 4 + indexLength))) as {
-            time: number; forget?: string[]; files: Array<Omit<JournalFile, "bytes"> & { length: number }>;
-        };
-        let from = aligned(4 + indexLength);
-        records.push({
-            time: index.time,
-            forget: index.forget,
-            files: index.files.map(({ length: size, ...file }) => {
-                const bytes = body.subarray(from, from + size);
-                from += size;
-                return { ...file, bytes };
-            }),
-        });
+        try {
+            records.push(decodeBody(body));
+        } catch (e) {
+            damaged?.(e);
+            break;
+        }
         at += HEADER_BYTES + length;
     }
     return records;
 }
 
 export class OverlayJournal {
-    static readonly MAX_BYTES = 16 * 1024 * 1024;
+    static readonly MAX_BYTES = 64 * 1024 * 1024;
     private handle: AccessHandle | null = null;
     private opening: Promise<void> | null = null;
     private size = 0;
@@ -103,20 +124,24 @@ export class OverlayJournal {
 
     fits(bytes: number): boolean { return this.size + bytes <= OverlayJournal.MAX_BYTES; }
 
+    /**
+     * A journal another tab holds, or one still holding its burst, is left alone. The lock is
+     * only held while a burst is under way.
+     */
     prepare(container: FileSystemDirectoryHandle): Promise<void> {
         if (this.handle || this.closed) return Promise.resolve();
         return this.opening ??= (async () => {
             try {
-                const file = await container.getFileHandle(OVERLAY_JOURNAL_FILE, { create: true });
-                const handle = await openExclusive(file, 0);
-                if (handle && !this.closed && handle.getSize() === 0) {
-                    this.handle = handle;
-                } else {
+                for (const name of OVERLAY_JOURNAL_FILES) {
+                    const handle = await openExclusive(await container.getFileHandle(name, { create: true }), 0);
+                    if (handle && !this.closed && handle.getSize() === 0) {
+                        this.handle = handle;
+                        return;
+                    }
                     handle?.close();
-                    this.closed = true;
+                    if (this.closed) return;
                 }
             } catch (e) {
-                this.closed = true;
                 Logger.warn(LogCategory.SYSTEM, `OPFS: save journal unavailable: ${e}`);
             } finally {
                 this.opening = null;
@@ -124,19 +149,25 @@ export class OverlayJournal {
         })();
     }
 
-    append(record: JournalRecord): boolean {
-        if (!this.handle) return false;
+    /**
+     * `room`: bytes the commits of this record will need. A record is only worth having if they
+     * fit as well, so the space is claimed once before the commits start.
+     */
+    append(record: JournalRecord, room = 0): "ok" | "full" | "unavailable" {
+        if (!this.handle) return "unavailable";
         const data = encodeRecord(record);
-        if (!this.fits(data.length)) return false;
+        if (!this.fits(data.length)) return "unavailable";
         try {
+            if (room > 0) this.handle.truncate(this.size + data.length + room);
             if (this.handle.write(data, { at: this.size }) !== data.length) throw new Error("short write");
+            if (room > 0) this.handle.truncate(this.size + data.length);
             this.handle.flush();
             this.size += data.length;
-            return true;
+            return "ok";
         } catch (e) {
             Logger.warn(LogCategory.SYSTEM, `OPFS: save journal write failed: ${e}`);
             try { this.handle.truncate(this.size); } catch {}
-            return false;
+            return "full";
         }
     }
 
@@ -162,35 +193,79 @@ export class OverlayJournal {
         this.handle = null;
     }
 
+    /** Replay what interrupted sessions left behind, oldest first. A journal locked by a live tab is skipped. */
     static async recover(container: FileSystemDirectoryHandle,
         apply: (records: JournalRecord[]) => Promise<void>): Promise<void> {
-        let file: FileSystemFileHandle;
+        const left: Array<{ handle: AccessHandle; records: JournalRecord[] }> = [];
         try {
-            file = await container.getFileHandle(OVERLAY_JOURNAL_FILE);
-            if ((await file.getFile()).size === 0) return;
-        } catch (e) {
-            if ((e as { name?: string }).name !== "NotFoundError") {
-                Logger.warn(LogCategory.SYSTEM, `OPFS: save journal unreadable: ${e}`);
+            for (const name of OVERLAY_JOURNAL_FILES) {
+                const handle = await openLeftover(container, name);
+                if (!handle) continue;
+                const entry = { handle, records: [] as JournalRecord[] };
+                left.push(entry);
+                const buffer = new Uint8Array(handle.getSize());
+                const data = buffer.subarray(0, handle.read(buffer, { at: 0 }));
+                let error: unknown;
+                entry.records = decodeRecords(data, e => { error = e; });
+                if (error !== undefined) await setAside(container, name, data, error);
             }
-            return;
-        }
-        const handle = await openExclusive(file, LOCK_RETRIES);
-        if (!handle) return;
-        try {
-            const data = new Uint8Array(handle.getSize());
-            const read = handle.read(data, { at: 0 });
-            const records = decodeRecords(data.subarray(0, read));
-            if (records.length) await apply(records);
-            handle.truncate(0);
-            handle.flush();
+            left.sort((a, b) => (a.records[0]?.time ?? 0) - (b.records[0]?.time ?? 0));
+            for (const { handle, records } of left) {
+                if (records.length) await apply(records);
+                handle.truncate(0);
+                handle.flush();
+            }
         } catch (e) {
             Logger.error(LogCategory.SYSTEM, `OPFS: replaying the save journal failed, kept for the next start: ${e}`);
         } finally {
-            handle.close();
+            for (const { handle } of left) handle.close();
         }
     }
 }
 
+/** A record nobody can read would be tried at every start, and its journal never be free again. */
+async function setAside(container: FileSystemDirectoryHandle, name: string, data: Uint8Array, error: unknown): Promise<void> {
+    Logger.error(LogCategory.SYSTEM, `OPFS: ${name} holds an unreadable record, moved to ${DAMAGED_JOURNAL_FILE}: ${error}`);
+    try {
+        const handle = await openExclusive(await container.getFileHandle(DAMAGED_JOURNAL_FILE, { create: true }), 0);
+        if (!handle) return;
+        try {
+            handle.truncate(0);
+            handle.write(data, { at: 0 });
+            handle.flush();
+        } finally {
+            handle.close();
+        }
+    } catch (e) {
+        Logger.warn(LogCategory.SYSTEM, `OPFS: could not keep the unreadable journal: ${e}`);
+    }
+}
+
+/** The records of journals no start has replayed yet, oldest first. Throws if a running game holds one. */
+export async function readLeftoverRecords(container: FileSystemDirectoryHandle): Promise<JournalRecord[]> {
+    const left: JournalRecord[][] = [];
+    for (const name of OVERLAY_JOURNAL_FILES) {
+        let file: File;
+        try { file = await (await container.getFileHandle(name)).getFile(); }
+        catch (e) { if ((e as { name?: string }).name === "NotFoundError") continue; throw e; }
+        left.push(decodeRecords(new Uint8Array(await file.arrayBuffer())));
+    }
+    return left.sort((a, b) => (a[0]?.time ?? 0) - (b[0]?.time ?? 0)).flat();
+}
+
+async function openLeftover(container: FileSystemDirectoryHandle, name: string): Promise<AccessHandle | null> {
+    try {
+        const file = await container.getFileHandle(name);
+        return (await file.getFile()).size === 0 ? null : await openExclusive(file, LOCK_RETRIES);
+    } catch (e) {
+        if ((e as { name?: string }).name !== "NotFoundError") {
+            Logger.warn(LogCategory.SYSTEM, `OPFS: save journal unreadable: ${e}`);
+        }
+        return null;
+    }
+}
+
+/** The lock of a tab that has just gone away is released a moment later, hence the retries. */
 async function openExclusive(file: FileSystemFileHandle, retries: number): Promise<AccessHandle | null> {
     const open = (file as unknown as { createSyncAccessHandle?: () => Promise<AccessHandle> }).createSyncAccessHandle;
     if (!open) return null;

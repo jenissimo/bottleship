@@ -296,8 +296,6 @@ export function createWglExports(
     exports['wglGetLayerPaletteEntries'] = (): number => 0;
     exports['wglRealizeLayerPalette'] = (): number => 0;
     exports['wglSetLayerPaletteEntries'] = (): number => 0;
-    exports['wglUseFontBitmapsA'] = (): number => 1;
-    exports['wglUseFontBitmapsW'] = (): number => 1;
     exports['wglUseFontOutlinesA'] = (): number => 1;
     exports['wglUseFontOutlinesW'] = (): number => 1;
     exports['wglSetDeviceGammaRamp'] = (_c, mem, args): number => {

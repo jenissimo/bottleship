@@ -76,7 +76,7 @@ export function closeFile({ files, sharing, handles: { ports } }: FileGuest, fil
             return;
         }
         const release = sharing.claim(path);
-        return files.deleteFile(path).then(deleted => {
+        return files.deleteFile(path, true).then(deleted => {
             Logger.log(LogCategory.KERNEL32, `"${path}" deleted with its last handle -> ${deleted}`);
         }, error => { Logger.warn(LogCategory.KERNEL32, `"${path}" could not be deleted with its last handle: ${error}`); }).finally(release);
     }
@@ -85,5 +85,5 @@ export function closeFile({ files, sharing, handles: { ports } }: FileGuest, fil
 
 /** The program ends. The files that would go with handles it has left open are deleted. */
 export async function deleteCondemned({ files, sharing }: FileGuest): Promise<void> {
-    await Promise.all(sharing.takeCondemned().map(path => files.deleteFile(path)));
+    await Promise.all(sharing.takeCondemned().map(path => files.deleteFile(path, true)));
 }

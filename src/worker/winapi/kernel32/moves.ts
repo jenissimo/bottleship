@@ -26,7 +26,7 @@ async function copyContents(files: VirtualFileSystem, source: string, size: numb
         const bytes = new Uint8Array(size);
         if (await files.readInto(input, bytes, 0, size) !== size) return IO_ERROR;
         if (gone()) return OPERATION_ABORTED;
-        return await files.replaceFile(target, bytes, overwrite) ? 0 : ACCESS_DENIED;
+        return await files.replaceFile(target, bytes, overwrite, true) ? 0 : ACCESS_DENIED;
     }
     const output = files.openSync(target, GENERIC_WRITE, CREATE_ALWAYS);
     if (!output) return files.classifyOpenFailure(target, CREATE_ALWAYS);
@@ -85,7 +85,7 @@ export function deleteNamed({ files, sharing }: FileGuest, name: string): number
     const error = unfit(files, name, path, entry) || sharing.refusal(path, { rights: SHARE_DELETE, share: SHARE_ALL });
     if (error || sharing.doom(path)) return note(what, error);
     const release = sharing.claim(path);
-    return files.deleteFile(path).then(deleted => note(what, deleted ? 0 : ACCESS_DENIED)).finally(release);
+    return files.deleteFile(path, true).then(deleted => note(what, deleted ? 0 : ACCESS_DENIED)).finally(release);
 }
 
 const deleteFile = (wide: boolean) => (guest: FileGuest, address: number): number => {
@@ -140,7 +140,7 @@ function move(guest: FileGuest, from: number, to: number, flags: number, wide: b
         if (files.mountGeneration !== generation) return OPERATION_ABORTED;
         files.setTimes(target, kept);
         sections.moved(files, source, target);
-        return await files.deleteFile(source) ? 0 : ACCESS_DENIED;
+        return await files.deleteFile(source, true) ? 0 : ACCESS_DENIED;
     }
     return settle(guest, run().then(failed => note(what, failed)).finally(release));
 }

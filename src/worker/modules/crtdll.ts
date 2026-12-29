@@ -966,7 +966,7 @@ export class Crtdll implements IModule {
             return -1;
         }
         try {
-            const deleted = await vfs.deleteFile(resolved);
+            const deleted = await vfs.deleteFile(resolved, true);
             if (!deleted) {
                 this.setErrno(13);
                 return -1;

@@ -24,6 +24,7 @@ import { updateDerived } from "./derived-values";
 import { BUFFER_PADDING, FRAME_BYTES, UNIFORM_ALIGNMENT, type GLFrameData } from "./frame-data";
 import { fail, type GLBuffer } from "./objects";
 import { packVertexInput, PipelineFlag, PipelineWord, Topology } from "./pipeline-key";
+import { isStippled, STIPPLE_ROWS, writeStippleRows } from "./polygon-stipple";
 import { assembledCount, assembleIndices } from "./primitive-indices";
 import { TEXTURE_FLAG } from "./glsl/helpers";
 import { writeBorder } from "./texture";
@@ -93,8 +94,8 @@ function leaveOut(ctx: OpenGLContext, reason: string): false {
 
 // ---- State
 
-/** The description of the pipeline; its last part is one word per texture. @transient(filled and read inside one draw) */
-const key = new Int32Array(PipelineWord.LAYOUT + MAX_ARRAY_STREAMS + 1 + MAX_VERTEX_ATTRIBS + 32);
+/** The description of the pipeline; its last part is one word per texture, then the stipple pattern of a draw with one. @transient(filled and read inside one draw) */
+const key = new Int32Array(PipelineWord.LAYOUT + MAX_ARRAY_STREAMS + 1 + MAX_VERTEX_ATTRIBS + 32 + STIPPLE_ROWS);
 /** @transient(bits of a float) */
 const keyFloats = new Float32Array(key.buffer);
 
@@ -144,6 +145,7 @@ function describeState(ctx: OpenGLContext, executable: GLExecutable, topology: T
     if (triangles && enableFlags.has(GL_CULL_FACE)) flags |= ctx.cullFace === GL_FRONT ? PipelineFlag.CULL_FRONT : PipelineFlag.CULL_BACK;
     if (executable.twoSided ?? enableFlags.has(GL_VERTEX_PROGRAM_TWO_SIDE)) flags |= PipelineFlag.TWO_SIDED;
     if (ctx.depthRangeNear > ctx.depthRangeFar) flags |= PipelineFlag.DEPTH_REVERSED;
+    if (triangles && isStippled(ctx)) flags |= PipelineFlag.STIPPLED;
     key[PipelineWord.FLAGS] = flags;
 }
 
@@ -183,7 +185,10 @@ function describePipeline(ctx: OpenGLContext, executable: GLExecutable, feed: Pr
         const stream = inputs.stream[i];
         key[length++] = packVertexInput(inputs.format[i], stream < 0 ? streams.count : stream, inputs.offset[i]);
     }
-    return describeTextures(ctx, executable, feed, length);
+    length = describeTextures(ctx, executable, feed, length);
+    if (!(key[PipelineWord.FLAGS] & PipelineFlag.STIPPLED)) return length;
+    writeStippleRows(ctx, key, length);
+    return length + STIPPLE_ROWS;
 }
 
 /** WebGPU has one reference value and one pair of masks for both faces. */

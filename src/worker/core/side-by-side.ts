@@ -83,7 +83,13 @@ export async function readManifestBeside(
     vfs: Pick<VirtualFileSystem, 'open' | 'getFileSize' | 'read'>,
     imagePath: string,
 ): Promise<string | undefined> {
-    const path = `${imagePath}.manifest`.replace(/\\/g, '/');
+    return readText(vfs, `${imagePath}.manifest`.replace(/\\/g, '/'));
+}
+
+async function readText(
+    vfs: Pick<VirtualFileSystem, 'open' | 'getFileSize' | 'read'>,
+    path: string,
+): Promise<string | undefined> {
     const handle = await vfs.open(path, 0x80000000, 3);
     if (!handle) return undefined;
     const size = vfs.getFileSize(path);
@@ -108,11 +114,14 @@ export class SideBySideAssemblies {
     /** DLL file name (lower case) → path inside its assembly's folder. */
     private readonly files = new Map<string, string>();
     private readonly assemblies = new Set<string>();
+    /** Assembly name (lower case) → its WinSxS folder; private assemblies are not in here. */
+    private readonly installedDirs = new Map<string, string>();
     private installed: Array<{ path: string; identity: string; version: string }> | null = null;
 
     reset(): void {
         this.files.clear();
         this.assemblies.clear();
+        this.installedDirs.clear();
         this.installed = null;
     }
 
@@ -126,14 +135,46 @@ export class SideBySideAssemblies {
         for (const asm of parseManifestDependencies(manifestXml)) {
             const name = asm.name.toLowerCase();
             if (this.assemblies.has(name)) continue;
-            const dir = this.findInstalled(asm, vfs) ?? this.findPrivate(asm, imageDir, vfs);
+            const installed = this.findInstalled(asm, vfs);
+            const dir = installed ?? this.findPrivate(asm, imageDir, vfs);
             if (!dir) continue;
             this.assemblies.add(name);
+            if (installed) this.installedDirs.set(name, installed);
             for (const entry of vfs.listDirectory(dir)) {
                 if (entry.kind === 'file' && /\.dll$/i.test(entry.name)) this.files.set(entry.name.toLowerCase(), entry.path);
             }
             Logger.log(LogCategory.SYSTEM, `[SxS] ${asm.name} ${asm.version} -> ${dir}`);
         }
+    }
+
+    /**
+     * The DLLs an installed assembly's own manifest lists, in its order. An activation context
+     * redirects every one of them, not only those the image imports.
+     */
+    async installedFiles(
+        asm: AssemblyIdentity,
+        vfs: Pick<VirtualFileSystem, 'listDirectory' | 'open' | 'getFileSize' | 'read'>,
+    ): Promise<Array<{ name: string; path: string }>> {
+        const dir = this.installedDirs.get(asm.name.toLowerCase());
+        if (!dir) return [];
+        const version = dir.slice(dir.lastIndexOf('\\') + 1).toLowerCase().split('_').slice(0, -2).join('_');
+        const files = vfs.listDirectory(dir).filter((entry) => entry.kind === 'file');
+        const manifests = [
+            ...files.filter((entry) => /\.manifest$/i.test(entry.name)),
+            ...vfs.listDirectory(`${WINSXS_DIR}\\Manifests`).filter((entry) => entry.kind === 'file'
+                && entry.name.toLowerCase().startsWith(`${version}_`) && /\.manifest$/i.test(entry.name)),
+        ];
+        for (const manifest of manifests) {
+            const xml = await readText(vfs, manifest.path);
+            if (!xml) continue;
+            const listed = [...xml.matchAll(/<file\s+[^>]*?\bname\s*=\s*["']([^"'<>\\/:]+\.dll)["']/gi)].map((m) => m[1]!.toLowerCase());
+            const found = listed.flatMap((name) => {
+                const file = files.find((entry) => entry.name.toLowerCase() === name);
+                return file ? [{ name, path: file.path }] : [];
+            });
+            if (found.length > 0) return found;
+        }
+        return [];
     }
 
     /**

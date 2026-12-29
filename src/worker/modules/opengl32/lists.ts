@@ -9,6 +9,7 @@ import { GL_LINE, GL_TRIANGLES, GL_COMPILE, GL_COMPILE_AND_EXECUTE, GL_INVALID_V
          GL_INT, GL_UNSIGNED_INT, GL_BYTE, GL_FLOAT } from "./constants";
 import { assembledVertCount, assembleFlatVerts, emitDrawCommandFlat, emitDrawCommandFromPrebaked } from "./immediate";
 import { drawFlatVertices } from "./program-draw";
+import { drawBitmap } from "./raster-images";
 
 const GL_SELECT = 0x1C02;
 const GL_LIGHTING = 0x0B50;
@@ -122,6 +123,11 @@ const PACKED = {
     unpackSwapBytes: false, unpackLsbFirst: false, unpackAlignment: 1, unpackRowLength: 0, unpackSkipPixels: 0, unpackSkipRows: 0, unpackImageHeight: 0, unpackSkipImages: 0,
 };
 
+/** glGenLists must not give away a name that the program chose by itself. */
+export function reserveListName(ctx: OpenGLContext, list: number): void {
+    if (list < 0x7FFFFFFF) ctx.nextListId = Math.max(ctx.nextListId, list + 1);
+}
+
 export function createListExports(ctx: OpenGLContext): Record<string, ThunkImplementation> {
     const exports: Record<string, ThunkImplementation> = {};
     /** @transient(nesting of the call in flight, zero between guest calls) */
@@ -165,6 +171,8 @@ export function createListExports(ctx: OpenGLContext): Record<string, ThunkImple
     const run = (sysCtx: any, mem: Uint8Array, table: Record<string, ThunkImplementation>, command: GLListCommand): void => {
         const { args, data, pointers, vertices } = command;
         if (vertices) { drawKept(args, vertices); return; }
+        // Text calls a list for every letter, so its bits do not go through the memory of the program.
+        if (command.packed && command.fn === "glBitmap") { drawBitmap(ctx, args, data!); return; }
         const fn = table[command.fn];
         if (!fn || (data && pointers && !lend(args, data, pointers))) return;
         if (!command.packed) { fn(sysCtx, mem, args); return; }
@@ -237,6 +245,7 @@ export function createListExports(ctx: OpenGLContext): Record<string, ThunkImple
         if (list === 0) { ctx.error = GL_INVALID_VALUE; return 0; }
         if (mode !== GL_COMPILE && mode !== GL_COMPILE_AND_EXECUTE) { ctx.error = GL_INVALID_VALUE; return 0; }
         if (ctx.compilingList !== null) { ctx.error = GL_INVALID_OPERATION; return 0; }
+        reserveListName(ctx, list);
         ctx.compilingList = list;
         ctx.compilingListMode = mode;
         ctx.compilingCommands = [];

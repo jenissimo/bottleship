@@ -8,25 +8,20 @@ import { legacyReadbackCounters } from "../../backends/webgpu/shared/gpu-readbac
 import {
     OpenGLContext, GLDrawCommandType, VERT_FLOATS, applyColorMaterial,
     CMD_I32, CMD_F32, CI_TYPE,
-    CI_MODE, CI_VERT_OFFSET, CI_VERT_COUNT, CI_FLAGS, CI_DEPTH_FUNC, CI_BLEND_SRC, CI_BLEND_DST,
-    CI_ALPHA_FUNC, CI_CULL_FACE, CI_FRONT_FACE, CI_TEX_ID0, CI_TEX_ID1, CI_TEXENV0, CI_TEXENV1,
-    CI_SHADE_MODEL, CI_FOG_MODE, CI_POLYGON_MODE, CI_STENCIL_FUNC, CI_STENCIL_REF, CI_STENCIL_MASK,
+    CI_MODE, CI_VERT_OFFSET, CI_VERT_COUNT, CI_FLAGS,
+    CI_TEX_ID0,
+    CI_POLYGON_MODE, CI_STENCIL_FUNC, CI_STENCIL_REF, CI_STENCIL_MASK,
     CI_STENCIL_FAIL, CI_STENCIL_ZFAIL, CI_STENCIL_ZPASS, CI_STENCIL_WRITE_MASK,
     CI_SCISSOR_X, CI_SCISSOR_Y, CI_SCISSOR_W, CI_SCISSOR_H, CI_VP_X, CI_VP_Y, CI_VP_W, CI_VP_H,
     CI_CLEAR_MASK, CI_CLEAR_STENCIL,
-    CF_ALPHA_REF, CF_FOG_R, CF_FOG_G, CF_FOG_B, CF_FOG_A, CF_FOG_DENSITY, CF_FOG_START, CF_FOG_END,
-    CF_DEPTH_RANGE_NEAR, CF_DEPTH_RANGE_FAR, CF_POLYGON_OFFSET_FACTOR, CF_POLYGON_OFFSET_UNITS,
-    CI_COMBINE0_RGB, CI_COMBINE0_ALPHA, CI_COMBINE1_RGB, CI_COMBINE1_ALPHA,
-    CF_ENV_COLOR0, CF_ENV_COLOR1, COMBINER_WORD_DEFAULT,
     CF_CLEAR_R, CF_CLEAR_G, CF_CLEAR_B, CF_CLEAR_A, CF_CLEAR_DEPTH,
-    DF_BLEND, DF_COLOR_MASK_R, DF_COLOR_MASK_G, DF_COLOR_MASK_B, DF_COLOR_MASK_A, DF_SCISSOR, DF_STENCIL_TEST,
+    DF_COLOR_MASK_R, DF_COLOR_MASK_G, DF_COLOR_MASK_B, DF_COLOR_MASK_A, DF_SCISSOR, DF_STENCIL_TEST,
 } from "./context";
 import {
-    GL_CLAMP_TO_EDGE, GL_LINEAR, GL_RGBA, GL_QUADS, GL_COLOR_BUFFER_BIT, GL_TRIANGLES,
+    GL_LINEAR, GL_COLOR_BUFFER_BIT, GL_TRIANGLES,
     GL_STENCIL_BUFFER_BIT, GL_ALWAYS, GL_KEEP, GL_REPLACE,
     GL_PACK_ROW_LENGTH, GL_PACK_SKIP_PIXELS, GL_PACK_SKIP_ROWS,
     GL_INVALID_ENUM, GL_INVALID_VALUE,
-    GL_BLEND,
     GL_SCISSOR_TEST, GL_LIGHT0,
     GL_COLOR_MATERIAL,
     GL_FOG_MODE, GL_FOG_DENSITY, GL_FOG_START, GL_FOG_END, GL_FOG_COLOR, GL_FOG_COORD, GL_FOG_COORD_SRC, GL_FOG_INDEX, GL_FRAGMENT_DEPTH, GL_EXP, GL_EXP2,
@@ -53,9 +48,8 @@ import { Logger, LogCategory } from "../../core/logger";
 import { isValidAddress } from "../../core/memory/address-guard";
 import { bitsToF32, bitsToF64 } from "./by-value";
 import { capabilitiesOf } from "./capabilities";
-import { canConvert, decodePixels, encodePixels, isIntegerFormat, packStore, pixelError, pixelLayout, unpackStore } from "./client-pixels";
+import { canConvert, encodePixels, packStore, pixelError, pixelLayout } from "./client-pixels";
 import { fail } from "./objects";
-import { createTexture, TextureTarget } from "./texture-object";
 import { setUnitCapability } from "./texture-coordinates";
 import { createSelectionExports, setClipPlane } from "./selection";
 import { arenaReserve, changeImmediateMaterial } from "./immediate";
@@ -66,7 +60,8 @@ const GL_COLOR_INDEXES = 0x1603;
 
 /** @transient(log-once memo, not guest state) */
 const warned = new Set<string>();
-function stubWarn(name: string): number {
+/** Says once that a program asks for something that is not done. */
+export function stubWarn(name: string): number {
     if (!warned.has(name)) {
         warned.add(name);
         Logger.warn(LogCategory.GDI32, `OpenGL stub: ${name}`);
@@ -722,165 +717,6 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
             return 0;
         },
 
-        // Pixel copy / draw / read / bitmap
-        glCopyPixels: () => stubWarn("glCopyPixels"),
-
-        glDrawPixels: (_c: any, _m: any, args: number[]) => {
-            if (ctx.renderMode !== GL_RENDER) return 0;
-            const width = args[0] | 0;
-            const height = args[1] | 0;
-            const format = args[2] >>> 0;
-            const type = args[3] >>> 0;
-            const pixels = args[4] >>> 0;
-
-            const error = isIntegerFormat(format) ? GL_INVALID_OPERATION : pixelError(ctx, format, type);
-            if (error) return fail(ctx, error);
-            if (width <= 0 || height <= 0 || pixels === 0 || !canConvert(format, type)) return 0;
-            if (format === GL_DEPTH_COMPONENT) return stubWarn("glDrawPixels into the depth buffer");
-
-            const rgba = decodePixels(ctx.process.getCurrentMemory(), pixels, width, height, format, type, unpackStore(ctx));
-
-            // Use a reserved internal texture ID for glDrawPixels
-            const DRAWPIXELS_TEX_ID = 0x7FFFFF00;
-            let tex = ctx.textures.get(DRAWPIXELS_TEX_ID);
-            if (!tex) {
-                tex = Object.assign(createTexture(DRAWPIXELS_TEX_ID, TextureTarget.D2), { wrapS: GL_CLAMP_TO_EDGE, wrapT: GL_CLAMP_TO_EDGE, minFilter: GL_LINEAR });
-                ctx.textures.set(DRAWPIXELS_TEX_ID, tex);
-            }
-            ctx.commands.textureChanges.setImage(tex, 0, { width, height, internalFormat: GL_RGBA, data: rgba });
-
-            // Build a screen-space quad at raster position.
-            // glDrawPixels renders from raster pos rightward and upward.
-            // Vertices are already in window coordinates (post-transform).
-            const rX = ctx.rasterPosX;
-            const rY = ctx.rasterPosY;
-            const zoomX = ctx.pixelZoomX;
-            const zoomY = ctx.pixelZoomY;
-            const w = width * Math.abs(zoomX);
-            const h = height * Math.abs(zoomY);
-
-            // Texture coords: row 0 in rgba = bottom row of image (OpenGL convention).
-            // Since convertPixelsToRGBA8 stores row 0 = first row from memory = bottom,
-            // and GPU texture row 0 = top, we flip v: bottom-left=(0,1), top-left=(0,0).
-            const u0 = zoomX >= 0 ? 0 : 1;
-            const u1 = zoomX >= 0 ? 1 : 0;
-            const v0 = zoomY >= 0 ? 1 : 0; // bottom of quad = bottom of image
-            const v1 = zoomY >= 0 ? 0 : 1; // top of quad = top of image
-
-            // Two triangles forming a quad — convert window-space to clip-space
-            // since the shader now expects clip-space and GPU does viewport transform.
-            const VF = VERT_FLOATS;
-            const arena = ctx.vertArena;
-            arena.reserve(6);
-            const vertBase = arena.used;
-            const vertData = arena.data;
-            arena.used = vertBase + 6 * VF;
-            const zv = ctx.rasterPosZ;
-            const vpX = ctx.viewportX, vpY = ctx.viewportY;
-            const vpW = ctx.viewportW, vpH = ctx.viewportH;
-            const drNear = ctx.depthRangeNear, drFar = ctx.depthRangeFar;
-            // Window → OpenGL NDC (w=1, so clip = NDC)
-            const toClipX = (wx: number) => (wx - vpX) / vpW * 2 - 1;
-            const toClipY = (wy: number) => (wy - vpY) / vpH * 2 - 1;
-            const drRange = drFar - drNear;
-            const clipZ = drRange > 1e-8 ? (zv - drNear) / drRange * 2 - 1 : 0;
-            // vertex layout helper: x,y,s0,t0
-            const quadverts: [number, number, number, number][] = [
-                [rX,       rY,       u0, v0],
-                [rX + w,   rY,       u1, v0],
-                [rX + w,   rY + h,   u1, v1],
-                [rX,       rY,       u0, v0],
-                [rX + w,   rY + h,   u1, v1],
-                [rX,       rY + h,   u0, v1],
-            ];
-            for (let vi = 0; vi < 6; vi++) {
-                const b = vertBase + vi * VF;
-                const qv = quadverts[vi];
-                vertData[b]    = toClipX(qv[0]); vertData[b+1] = toClipY(qv[1]); vertData[b+2] = clipZ; vertData[b+3] = 1;
-                vertData[b+4]  = 1;     vertData[b+5]  = 1;     vertData[b+6]  = 1;  vertData[b+7]  = 1;
-                vertData[b+8]  = 0;     vertData[b+9]  = 0;     vertData[b+10] = 1;
-                vertData[b+11] = qv[2]; vertData[b+12] = qv[3]; vertData[b+13] = 0;  vertData[b+14] = 0;
-                vertData[b+15] = 0; vertData[b+16] = 0; vertData[b+17] = 0;
-            }
-
-            // Depth/alpha/stencil test and culling stay OFF for the raster quad, so
-            // only the flags glDrawPixels actually honours are set.
-            let flags = 0;
-            if (ctx.enableFlags.has(0x0BE2)) flags |= DF_BLEND;       // GL_BLEND
-            if (ctx.enableFlags.has(0x0C11)) flags |= DF_SCISSOR;     // GL_SCISSOR_TEST
-            if (ctx.colorMaskR) flags |= DF_COLOR_MASK_R;
-            if (ctx.colorMaskG) flags |= DF_COLOR_MASK_G;
-            if (ctx.colorMaskB) flags |= DF_COLOR_MASK_B;
-            if (ctx.colorMaskA) flags |= DF_COLOR_MASK_A;
-
-            const stream = ctx.commands;
-            const cmdIdx = stream.alloc(GLDrawCommandType.DRAW);
-            const ci = cmdIdx * CMD_I32;
-            const cf = cmdIdx * CMD_F32;
-            const I = stream.i32, F = stream.f32;
-            I[ci + CI_MODE] = GL_QUADS;
-            I[ci + CI_VERT_OFFSET] = vertBase;
-            I[ci + CI_VERT_COUNT] = 6;
-            I[ci + CI_FLAGS] = flags;
-            I[ci + CI_DEPTH_FUNC] = ctx.depthFunc;
-            I[ci + CI_BLEND_SRC] = ctx.blendSrc;
-            I[ci + CI_BLEND_DST] = ctx.blendDst;
-            I[ci + CI_ALPHA_FUNC] = ctx.alphaFunc;
-            I[ci + CI_CULL_FACE] = ctx.cullFace;
-            I[ci + CI_FRONT_FACE] = ctx.frontFace;
-            I[ci + CI_TEX_ID0] = DRAWPIXELS_TEX_ID;
-            I[ci + CI_TEX_ID1] = 0;
-            I[ci + CI_TEXENV0] = 0x1E01; // GL_REPLACE
-            I[ci + CI_TEXENV1] = 0;
-            // The raster quad never combines, but alloc() does not clear slots — leaving
-            // these would inherit the previous record's combiner.
-            I[ci + CI_COMBINE0_RGB] = COMBINER_WORD_DEFAULT;
-            I[ci + CI_COMBINE0_ALPHA] = COMBINER_WORD_DEFAULT;
-            I[ci + CI_COMBINE1_RGB] = COMBINER_WORD_DEFAULT;
-            I[ci + CI_COMBINE1_ALPHA] = COMBINER_WORD_DEFAULT;
-            for (let k = 0; k < 4; k++) { F[cf + CF_ENV_COLOR0 + k] = 0; F[cf + CF_ENV_COLOR1 + k] = 0; }
-            I[ci + CI_SHADE_MODEL] = ctx.shadeModel;
-            I[ci + CI_FOG_MODE] = ctx.fogMode;
-            I[ci + CI_POLYGON_MODE] = 0x1B02; // GL_FILL
-            I[ci + CI_STENCIL_FUNC] = ctx.stencilFunc;
-            I[ci + CI_STENCIL_REF] = ctx.stencilRef;
-            I[ci + CI_STENCIL_MASK] = ctx.stencilMask;
-            I[ci + CI_STENCIL_FAIL] = ctx.stencilFail;
-            I[ci + CI_STENCIL_ZFAIL] = ctx.stencilZFail;
-            I[ci + CI_STENCIL_ZPASS] = ctx.stencilZPass;
-            I[ci + CI_STENCIL_WRITE_MASK] = ctx.stencilWriteMask;
-            I[ci + CI_SCISSOR_X] = ctx.scissorX;
-            I[ci + CI_SCISSOR_Y] = ctx.scissorY;
-            I[ci + CI_SCISSOR_W] = ctx.scissorW;
-            I[ci + CI_SCISSOR_H] = ctx.scissorH;
-            I[ci + CI_VP_X] = ctx.viewportX;
-            I[ci + CI_VP_Y] = ctx.viewportY;
-            I[ci + CI_VP_W] = ctx.viewportW;
-            I[ci + CI_VP_H] = ctx.viewportH;
-            F[cf + CF_ALPHA_REF] = ctx.alphaRef;
-            F[cf + CF_FOG_R] = ctx.fogColor[0];
-            F[cf + CF_FOG_G] = ctx.fogColor[1];
-            F[cf + CF_FOG_B] = ctx.fogColor[2];
-            F[cf + CF_FOG_A] = ctx.fogColor[3];
-            F[cf + CF_FOG_DENSITY] = ctx.fogDensity;
-            F[cf + CF_FOG_START] = ctx.fogStart;
-            F[cf + CF_FOG_END] = ctx.fogEnd;
-            F[cf + CF_DEPTH_RANGE_NEAR] = ctx.depthRangeNear;
-            F[cf + CF_DEPTH_RANGE_FAR] = ctx.depthRangeFar;
-            F[cf + CF_POLYGON_OFFSET_FACTOR] = 0;
-            F[cf + CF_POLYGON_OFFSET_UNITS] = 0;
-
-            ctx.frameSnapshot.drawCalls++;
-            ctx.frameSnapshot.vertexCount += 6;
-            ctx.frameSnapshot.texUploads++;
-
-            Logger.log(LogCategory.SYSTEM,
-                `glDrawPixels ${width}x${height} fmt=0x${format.toString(16)} type=0x${type.toString(16)} ` +
-                `rasterPos=(${rX.toFixed(1)},${rY.toFixed(1)}) zoom=(${zoomX},${zoomY}) → cmd queued`);
-
-            return 0;
-        },
-
         /**
          * glReadPixels — a real readback of the colour buffer.
          *
@@ -918,8 +754,6 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
                 return writePixels(rgba);
             });
         },
-        glBitmap: () => stubWarn("glBitmap"),
-
         // Evaluators (stubs)
         glMap1d: () => stubWarn("glMap1d"),
         glMap1f: () => stubWarn("glMap1f"),
@@ -938,11 +772,5 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
         glGetMapdv: () => stubWarn("glGetMapdv"),
         glGetMapfv: () => stubWarn("glGetMapfv"),
         glGetMapiv: () => stubWarn("glGetMapiv"),
-
-        // Rect (stubs)
-        glRectd: () => stubWarn("glRectd"), glRectdv: () => stubWarn("glRectdv"),
-        glRectf: () => stubWarn("glRectf"), glRectfv: () => stubWarn("glRectfv"),
-        glRecti: () => stubWarn("glRecti"), glRectiv: () => stubWarn("glRectiv"),
-        glRects: () => stubWarn("glRects"), glRectsv: () => stubWarn("glRectsv"),
     };
 }

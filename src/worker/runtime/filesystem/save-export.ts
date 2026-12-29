@@ -14,7 +14,7 @@ import { BlobSource, BufferSource, ZipArchive, type ZipEntry } from "@bottleship
 import {
     getContainerDir, LAYER_STATE_FILE, MAX_SAVE_CONTENT_BYTES, PERSISTENT_DIRS, PERSISTENT_ROOT_FILES, SHADOW_INDEX_FILE,
 } from "./container-store";
-import { OVERLAY_JOURNAL_FILE } from "./overlay-journal";
+import { OVERLAY_JOURNAL_FILES, readLeftoverRecords, type JournalRecord } from "./overlay-journal";
 import { Logger, LogCategory } from "../../core/logger";
 import { asWriteChunk } from "../../../dom-buffer";
 
@@ -89,7 +89,40 @@ export async function collectPersistentFiles(
         catch { continue; }
         await collectDir(dir, name, files, budget, skipLocked);
     }
+    let records: JournalRecord[] = [];
+    try { records = await readLeftoverRecords(container); }
+    catch (error) { if (!skipLocked) throw error; }
+    finishInterruptedSave(files, records);
     return files;
+}
+
+/** The tab may have been closed in the middle of a save; the next start of the game would complete it. */
+function finishInterruptedSave(files: Map<string, Uint8Array>, records: JournalRecord[]): void {
+    const written = new Map<string, { path: string; bytes: Uint8Array; shadowed: boolean }>();
+    const removed = new Set<string>();
+    const stored = new Map([...files.keys()].map(name => [name.toLowerCase(), name]));
+    const nameOf = (path: string) => `overlay/${path[0]!.toUpperCase()}/${path.slice(3).replace(/\\/g, "/")}`;
+    for (const { files: changed, forget = [], remove = [] } of records) {
+        for (const path of [...forget, ...remove]) written.delete(nameOf(path).toLowerCase());
+        for (const path of forget) removed.delete(nameOf(path).toLowerCase());
+        for (const path of remove) removed.add(nameOf(path).toLowerCase());
+        for (const { path, replace, offset, bytes, shadowed } of changed) {
+            const name = nameOf(path), key = name.toLowerCase();
+            const before = replace ? undefined : written.get(key)?.bytes ?? files.get(stored.get(key) ?? name);
+            const after = new Uint8Array(Math.max(before?.length ?? 0, offset + bytes.length));
+            if (before) after.set(before);
+            after.set(bytes, offset);
+            written.set(key, { path, bytes: after, shadowed });
+            removed.delete(key);
+        }
+    }
+    for (const key of [...removed, ...written.keys()]) if (stored.has(key)) files.delete(stored.get(key)!);
+    for (const { path, bytes } of written.values()) files.set(nameOf(path), bytes);
+    const shadowed = [...written.values()].filter(file => file.shadowed).map(file => file.path.toLowerCase());
+    if (shadowed.length === 0) return;
+    const index = files.get(SHADOW_INDEX_FILE);
+    const known = index ? (JSON.parse(new TextDecoder().decode(index)) as { shadowed: string[] }).shadowed : [];
+    files.set(SHADOW_INDEX_FILE, new TextEncoder().encode(JSON.stringify({ shadowed: [...new Set([...known, ...shadowed])] })));
 }
 
 export function buildSaveArchive(files: Map<string, Uint8Array>, limits: SaveLimits = SAVE_LIMITS): Uint8Array {
@@ -187,7 +220,8 @@ export async function restorePersistentFiles(
             throw error;
         }
     }
-    for (const name of [SHADOW_INDEX_FILE, LAYER_STATE_FILE, OVERLAY_JOURNAL_FILE]) {
+    // Commits an interrupted session left behind must not be replayed over the import.
+    for (const name of [SHADOW_INDEX_FILE, LAYER_STATE_FILE, ...OVERLAY_JOURNAL_FILES]) {
         if (files.has(name)) continue;
         try { await container.removeEntry(name); }
         catch (error) { if ((error as DOMException).name !== "NotFoundError") throw error; }

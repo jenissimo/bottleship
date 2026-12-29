@@ -5,6 +5,7 @@
 
 import { GL_CONSTANT_ALPHA, GL_CONSTANT_COLOR } from "../../../modules/opengl32/constants";
 import { TOPOLOGIES, PipelineFlag, PipelineWord, unpackVertexInput } from "../../../modules/opengl32/pipeline-key";
+import { STIPPLE_ROWS, stippledShader, stippleName } from "../../../modules/opengl32/polygon-stipple";
 import { BUFFER_PADDING, FRAME_BYTES, KEPT_BYTES, UNIFORM_ALIGNMENT, type GLFramePacket, type GLProgramPacket } from "../../../modules/opengl32/frame-data";
 import {
     CF_PROGRAM_BLEND_COLOR, CI_FLAGS, CI_PROGRAM_BASE, CI_PROGRAM_COUNT, CI_PROGRAM_DRIVER, CI_PROGRAM_FIRST, CI_PROGRAM_INDEX_BUFFER,
@@ -44,8 +45,9 @@ interface RenderPipeline {
     readonly key: Int32Array;
     readonly program: RenderProgram;
     pipeline: GPURenderPipeline | null;
-    /** What `pipeline` was built for: the slope of a polygon offset grows with the picture. */
+    /** What `pipeline` was built for: the slope of a polygon offset grows with the picture, and a stipple pattern lies on the window. */
     scale: number;
+    height: number;
     format: GPUTextureFormat | null;
     /** What its blend factors read of glBlendColor. */
     readonly constant: BlendConstant;
@@ -125,7 +127,7 @@ export class ProgramRenderer {
         for (const program of packet.programs) this.programs.set(program.id, this.createProgram(program));
         for (const { id, key } of packet.pipelines) {
             const program = this.programs.get(key[PipelineWord.PROGRAM]);
-            if (program) this.pipelines.set(id, { key, program, pipeline: null, scale: 0, format: null, constant: blendConstant(key) });
+            if (program) this.pipelines.set(id, { key, program, pipeline: null, scale: 0, height: 0, format: null, constant: blendConstant(key) });
         }
         this.newPass();
     }
@@ -360,9 +362,11 @@ export class ProgramRenderer {
     }
 
     private pipelineFor(known: RenderPipeline): GPURenderPipeline {
-        const { scale, format } = this.target!;
-        if (known.pipeline && known.format === format && (known.scale === scale || !known.key[PipelineWord.OFFSET_FACTOR])) return known.pipeline;
+        const { scale, format, guestHeight } = this.target!, { key } = known, stippled = (key[PipelineWord.FLAGS] & PipelineFlag.STIPPLED) !== 0;
+        if (known.pipeline && known.format === format && (known.scale === scale || !(key[PipelineWord.OFFSET_FACTOR] || stippled))
+            && (known.height === guestHeight || !stippled)) return known.pipeline;
         known.scale = scale;
+        known.height = guestHeight;
         known.format = format;
         return known.pipeline = this.device.createRenderPipeline(this.describe(known));
     }
@@ -384,8 +388,8 @@ export class ProgramRenderer {
         packet.textures.forEach((_, slot) => { values[`bsTex${slot}`] = key[at++]; });
         const constants = (overrides: readonly string[]): Record<string, number> =>
             Object.fromEntries(overrides.filter(name => name in values).map(name => [name, values[name]]));
-        const shader = (name: string, text: () => string): GPUShaderModule =>
-            this.modules.get(`${packet.id} ${name}`, () => this.device.createShaderModule({ label: `OpenGL program ${packet.id} ${name}`, code: text() }));
+        const shader = (name: string, text: () => string, variant = ""): GPUShaderModule =>
+            this.modules.get(`${packet.id} ${name} ${variant}`, () => this.device.createShaderModule({ label: `OpenGL program ${packet.id} ${name}`, code: text() }));
 
         const stencil = (word: number): GPUStencilFaceState => flags & PipelineFlag.STENCIL_TEST ? {
             compare: mapCompareFunc(key[word]), failOp: mapStencilOp(key[word + 1]), depthFailOp: mapStencilOp(key[word + 2]), passOp: mapStencilOp(key[word + 3]),
@@ -396,6 +400,7 @@ export class ProgramRenderer {
             const plain = operation === "min" || operation === "max";
             return { operation, srcFactor: plain ? "one" : mapBlendFactor(key[word]), dstFactor: plain ? "one" : mapBlendFactor(key[word + 1]) };
         };
+        const { scale, guestHeight } = this.target!, stipple = flags & PipelineFlag.STIPPLED ? key.subarray(-STIPPLE_ROWS) : null;
         const topology = TOPOLOGIES[key[PipelineWord.TOPOLOGY]];
         const stripIndex = key[PipelineWord.STRIP_INDEX];
         const triangles = topology.startsWith("triangle");
@@ -403,7 +408,10 @@ export class ProgramRenderer {
             label: `OpenGL program ${packet.id}`, layout,
             vertex: { module: shader(`vertex ${classes.join()}`, () => vertexModuleText(packet, classes)), entryPoint: "vertexMain", constants: constants(packet.vertex.overrides), buffers },
             fragment: {
-                module: shader("fragment", () => packet.fragment.text), entryPoint: "fragmentMain", constants: constants(packet.fragment.overrides),
+                module: stipple
+                    ? shader("stippled fragment", () => stippledShader(packet.fragment.text, stipple, scale, guestHeight), stippleName(stipple, scale, guestHeight))
+                    : shader("fragment", () => packet.fragment.text),
+                entryPoint: "fragmentMain", constants: constants(packet.fragment.overrides),
                 targets: [{
                     format: this.target!.format,
                     // Without an output of the shader the colour is undefined: it stays.

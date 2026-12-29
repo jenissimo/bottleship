@@ -294,7 +294,7 @@ export function registerCrtPathExports(exports: Record<string, ThunkImplementati
             return -1;
         }
         try {
-            const deleted = await vfs.deleteFile(resolved);
+            const deleted = await vfs.deleteFile(resolved, true);
             if (!deleted) {
                 host.setErrno(13);
                 return -1;
@@ -344,8 +344,8 @@ export function registerCrtPathExports(exports: Record<string, ThunkImplementati
                 return -1;
             }
             if (data.length > 0) await vfs.write(dst, data);
-            await vfs.flushFile(newResolved);
-            await vfs.deleteFile(oldResolved);
+            vfs.holdFlush(newResolved);
+            await vfs.deleteFile(oldResolved, true);
             return 0;
         } catch (e) {
             Logger.error(LogCategory.SYSTEM, `CRT rename("${oldPath}" -> "${newPath}") failed: ${e}`);
