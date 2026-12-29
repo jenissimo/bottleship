@@ -705,6 +705,26 @@ describe("the state of a draw", () => {
         expect([...both].sort((x, y) => x - y)).toEqual([11, 12]);
         expect([one.indexOf(12), one.includes(11)]).toEqual([both.indexOf(12), false]);
     });
+
+    test("every sampler reads the binding of its type, and a texture never one of another type", () => {
+        const r = makeRig(), OPAQUE = 32 | (0 | 1 << 3 | 2 << 6 | 5 << 9) << 8;
+        r.program("in vec2 position; void main() { gl_Position = vec4(position, 0.0, 1.0); }",
+            "uniform sampler2D flat_; uniform samplerCube cube; uniform sampler2DShadow shadow; uniform isampler2D whole; out vec4 result;" +
+            "void main() { result = texture(flat_, vec2(0.0)) + texture(cube, vec3(1.0)) + texture(shadow, vec3(0.0)) + vec4(texelFetch(whole, ivec2(0), 0)); }");
+        const { units, program: { textures } } = r.context().objects.program!.executable!;
+        const slot = (dim: string, shadow = false, scalar = "float"): number =>
+            textures.findIndex(({ type }) => type.dim === dim && type.shadow === shadow && type.scalar === scalar);
+        r.call("glBindTexture", 0xDE1, 11);
+        r.call("glBindTexture", 0x8513, 12);
+        r.call("glDrawArrays", TRIANGLES, 0, 3);
+        r.call("glCompressedTexImage2D", 0xDE1, 0, 0x83F0, 4, 4, 0, 8, r.put(new Uint8Array(8)));
+        r.call("glDrawArrays", TRIANGLES, 0, 3);
+        const draws = r.take(), flags = draws.map(({ key }) => [...key.slice(key.length - units.length)]);
+        for (const { textures: bound } of draws) {
+            expect([slot("2d"), slot("cube"), slot("2d", true), slot("2d", false, "int")].map(at => bound[at])).toEqual([11, 12, 0, 0]);
+        }
+        expect(flags).toEqual([[0, 0, 0, 0], [0, 0, 0, 0].with(slot("2d"), OPAQUE)]);
+    });
 });
 
 describe("what the renderer has", () => {

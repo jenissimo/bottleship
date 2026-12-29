@@ -15,6 +15,7 @@ import { Glu32 } from "../../src/worker/modules/glu32";
 import { createStateExports } from "../../src/worker/modules/opengl32/state";
 import { createTextureExports } from "../../src/worker/modules/opengl32/texture";
 import { isPatch, type GLTextureDefinition } from "../../src/worker/modules/opengl32/texture-changes";
+import { unpackTexels } from "../../src/worker/modules/opengl32/texel-layout";
 import { levelsInUse, mipChainOf, type GLTextureObject } from "../../src/worker/modules/opengl32/texture-object";
 import { connectExecutor, OpenGLRemoteExecutor } from "../../src/worker/modules/opengl32/remote-executor";
 import { replayOpenGLPacket } from "../../src/worker/modules/opengl32/render-packets";
@@ -24,7 +25,7 @@ import { COPIED, newStore, renderBatch, textureGpu, type Sampled } from "./helpe
 
 useWebGpuFlags("GPUBufferUsage", "GPUTextureUsage");
 
-const POINTER = 0x1000;
+const POINTER = 0x1000, DXT5 = GL.GL_COMPRESSED_RGBA_S3TC_DXT5_EXT;
 
 function guest() {
     const mem = new Uint8Array(0x8000);
@@ -44,6 +45,18 @@ function guest() {
         patch(x: number, y: number, width: number, height: number, value: number, level = 0) {
             mem.fill(value, POINTER, POINTER + Math.abs(width * height) * 4);
             call("glTexSubImage2D", GL.GL_TEXTURE_2D, level, x, y, width, height, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, POINTER);
+        },
+        /** A side of the cube map that is bound. */
+        side(side: number, size: number, value: number, level = 0) {
+            mem.fill(value, POINTER, POINTER + size * size * 4);
+            call("glTexImage2D", GL.GL_TEXTURE_CUBE_MAP_POSITIVE_X + side, level, GL.GL_RGBA, size, size, 0, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, POINTER);
+        },
+        /** DXT5 blocks, every byte of them `value`; with `x` a rectangle of the image that is there. */
+        blocks(width: number, height: number, value: number, level = 0, x = -1, y = 0) {
+            const size = Math.ceil(width / 4) * Math.ceil(height / 4) * 16;
+            mem.fill(value, POINTER, POINTER + size);
+            if (x < 0) call("glCompressedTexImage2D", GL.GL_TEXTURE_2D, level, DXT5, width, height, 0, size, POINTER);
+            else call("glCompressedTexSubImage2D", GL.GL_TEXTURE_2D, level, x, y, width, height, DXT5, size, POINTER);
         },
         remove(id: number) {
             mem.set([id, 0, 0, 0], POINTER);
@@ -285,9 +298,9 @@ describe.each(["here", "in the render worker"])("a renderer %s", place => {
     const spies: { mockRestore(): void }[] = [];
     afterEach(() => { for (const spy of spies.splice(0)) spy.mockRestore(); });
 
-    function setup() {
+    function setup(takesBlocks = true) {
         const game = guest(), gpu = textureGpu(), { ctx } = game, sent: number[] = [];
-        const packets = place !== "here", store = newStore(gpu, packets);
+        const packets = place !== "here", store = newStore(gpu, packets, takesBlocks);
         let shown: Sampled[] = [], behind: ReadonlyMap<number, GLTextureObject> = ctx.textures;
         spies.push(spyOn(OpenGLBackendExecutor.prototype, "executeFrame").mockImplementation(function (this: OpenGLBackendExecutor, { textures, commands }) {
             behind = textures;
@@ -416,6 +429,116 @@ describe.each(["here", "in the render worker"])("a renderer %s", place => {
         patch(1, 1, 1, 1, 8, 1);
         draw(1);
         expect(await frame()).toEqual([[Array<number>(64).fill(9)], [[7, 2, 2, 2]], [[7, 2, 2, 8]]]);
+    });
+
+    test("keeps the sides of a cube map apart", async () => {
+        const { call, ctx, draw, frame, gpu, side } = setup();
+        const bindCube = (): void => { call("glBindTexture", GL.GL_TEXTURE_CUBE_MAP, 1); };
+        bindCube();
+        for (let i = 0; i < 5; i++) { side(i, 2, i + 1); side(i, 1, i + 11, 1); }
+        side(5, 2, 6);
+        draw(1);
+        expect(await frame()).toEqual([null]);
+        side(5, 1, 16, 1);
+        draw(1);
+        call("glTexSubImage2D", GL.GL_TEXTURE_CUBE_MAP_POSITIVE_X + 3, 0, 1, 0, 1, 1, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, POINTER);
+        draw(1);
+        call("glCopyTexImage2D", GL.GL_TEXTURE_CUBE_MAP_POSITIVE_X + 2, 1, GL.GL_RGBA, 0, 0, 1, 1, 0);
+        draw(1);
+        const small = [[11], [12], [13], [14], [15], [16]], large = [1, 2, 3, 4, 5, 6].map(value => Array<number>(4).fill(value));
+        const patched = large.with(3, [4, 16, 4, 4]), copied = small.with(2, [COPIED]);
+        expect(await frame()).toEqual([[...large, ...small], [...patched, ...small], [...patched, ...copied]]);
+        expect(ctx.textures.get(1)!.images.map(image => image!.data === null)).toEqual(Array.from({ length: 12 }, (_, i) => i === 8));
+        // New sides of another size count from the first of them on.
+        side(0, 1, 7);
+        draw(1);
+        for (let i = 1; i < 6; i++) side(i, 1, 7);
+        draw(1);
+        expect(await frame()).toEqual([null, Array<number[]>(6).fill([7])]);
+        await frame();
+        // The earlier texture stays for the second level, which fits nothing now.
+        expect([gpu.counts.live, gpu.counts.bytes]).toEqual([2, 6 * 4 + 6 * 5 * 4]);
+    });
+
+    test("passes blocks on as they are", async () => {
+        const { bind, blocks, draw, frame, gpu, image, parameter, texelsBehind } = setup();
+        bind(1);
+        for (const [level, size] of [8, 4, 2, 1].entries()) blocks(size, size, level + 1, level);
+        draw(1);
+        expect(await frame()).toEqual([[[1, 1, 1, 1], [2], [3], [4]]]);
+        expect([gpu.counts.written, gpu.counts.bytes]).toEqual([7 * 16, 7 * 16]);
+        draw(1);
+        blocks(4, 8, 5, 0, 4);
+        draw(1);
+        blocks(2, 2, 6, 2, 0);
+        draw(1);
+        parameter(GL.GL_TEXTURE_BASE_LEVEL, 1);
+        draw(1);
+        expect(await frame()).toEqual([[[1, 1, 1, 1], [2], [3], [4]], [[1, 5, 1, 5], [2], [3], [4]], [[1, 5, 1, 5], [2], [6], [4]], [[2], [6], [4]]]);
+        expect([gpu.counts.written, gpu.counts.textures]).toEqual([7 * 16, 1]);
+        if (place !== "here") expect(texelsBehind()).toBe(0);
+        // An image of texels between them does not fit.
+        parameter(GL.GL_TEXTURE_BASE_LEVEL, 0);
+        image(4, 4, 9, 1);
+        draw(1);
+        expect(await frame()).toEqual([null]);
+    });
+
+    test.each([[false, 8, 4], [true, 6, 3]])("unpacks blocks that the device does not take (has the formats: %p, size %i)", async (takesBlocks, size, half) => {
+        const { bind, blocks, ctx, draw, frame, gpu, parameter, store } = setup(takesBlocks);
+        const show = async (): Promise<Sampled[]> => {
+            const draws = await frame();
+            expect(store.lost).toBe(false);
+            return draws;
+        };
+        const expected = (level: number): number[] => {
+            const { data, width, height } = ctx.textures.get(1)!.images[level]!;
+            return first(unpackTexels(data!, width, height, DXT5))!;
+        };
+        bind(1);
+        parameter(GL.GL_TEXTURE_MAX_LEVEL, 1);
+        blocks(size, size, 0x1F);
+        blocks(half, half, 0x2E, 1);
+        draw(1);
+        expect(await show()).toEqual([[expected(0), expected(1)]]);
+        const before = expected(0);
+        draw(1);
+        blocks(4, 4, 0xF1, 0, 0);
+        draw(1);
+        const [seen, changed] = await show();
+        expect(seen).toEqual([before, expected(1)]);
+        expect(changed).toEqual([expected(0), expected(1)]);
+        expect(changed).not.toEqual(seen);
+        expect(gpu.counts.bytes).toBe((size * size + half * half) * 4);
+        // The renderer finds the blocks again for a texture of another shape.
+        blocks(16, 16, 0x3D);
+        draw(1);
+        parameter(GL.GL_TEXTURE_BASE_LEVEL, 1);
+        draw(1);
+        expect(await show()).toEqual([null, [expected(1)]]);
+    });
+
+    test("writes texels and copies of the framebuffer into an image of blocks", async () => {
+        const { bind, blocks, call, ctx, draw, frame, parameter, patch } = setup();
+        bind(1);
+        parameter(GL.GL_TEXTURE_MAX_LEVEL, 1);
+        blocks(8, 8, 0x1F);
+        blocks(4, 4, 0x2E, 1);
+        const unpacked = ctx.textures.get(1)!.images.map(image => first(unpackTexels(image!.data!, image!.width, image!.height, DXT5))!);
+        draw(1);
+        patch(4, 4, 4, 4, 9);
+        draw(1);
+        const [blocky, mixed] = await frame();
+        expect(blocky).toEqual([[0x1F, 0x1F, 0x1F, 0x1F], [0x2E]]);
+        expect(mixed).toEqual([unpacked[0].map((value, i) => i % 8 > 3 && i > 31 ? 9 : value), unpacked[1]]);
+        blocks(4, 4, 0x2E, 1);
+        blocks(8, 8, 0x1F);
+        draw(1);
+        expect(await frame()).toEqual([blocky]);
+        call("glCopyTexSubImage2D", GL.GL_TEXTURE_2D, 1, 0, 0, 0, 0, 4, 4);
+        draw(1);
+        expect(await frame()).toEqual([[unpacked[0], Array<number>(16).fill(COPIED)]]);
+        expect(ctx.error).toBe(0);
     });
 
     test("keeps a copy of the framebuffer that nobody else has", async () => {
