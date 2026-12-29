@@ -38,7 +38,8 @@ const required = legacy ? [...listed, "vendor/v86/build/libv86.mjs", "vendor/v86
 for (const file of required) {
     if (!existsSync(resolve(root, file))) throw new Error(`Required ${legacy ? "legacy suite" : "test list"} input is absent: ${file}`);
 }
-const command = [process.execPath, "test", "--path-ignore-patterns", "logs/**"];
+// A time limit only ends a test that hangs: how long a good one takes depends on what else runs.
+const command = [process.execPath, "test", "--timeout", "60000", "--path-ignore-patterns", "logs/**"];
 if (legacy) {
     command.push(...listed.map(file => "./" + file));
 } else {
