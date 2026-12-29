@@ -2,6 +2,8 @@
  * OpenGL 1.3 enumerant constants (Khronos OpenGL registry).
  */
 
+import { DEFAULT_LIMITS } from "./glsl/builtins";
+
 // Boolean values
 export const GL_FALSE = 0x0;
 export const GL_TRUE = 0x1;
@@ -233,6 +235,9 @@ export const GL_FOG_START = 0x0B63;
 export const GL_FOG_END = 0x0B64;
 export const GL_FOG_MODE = 0x0B65;
 export const GL_FOG_COLOR = 0x0B66;
+export const GL_FOG_COORD_SRC = 0x8450;
+export const GL_FOG_COORD = 0x8451;
+export const GL_FRAGMENT_DEPTH = 0x8452;
 export const GL_LINEAR = 0x2601;
 export const GL_EXP = 0x0800;
 export const GL_EXP2 = 0x0801;
@@ -295,6 +300,7 @@ export const GL_CURRENT_COLOR = 0x0B00;
 export const GL_CURRENT_NORMAL = 0x0B02;
 export const GL_CURRENT_TEXTURE_COORDS = 0x0B03;
 export const GL_CURRENT_FOG_COORD = 0x8453;
+export const GL_COLOR_SUM = 0x8458;
 export const GL_CURRENT_SECONDARY_COLOR = 0x8459;
 export const GL_MODELVIEW_MATRIX = 0x0BA6;
 export const GL_MODELVIEW_STACK_DEPTH = 0x0BA3;
@@ -344,6 +350,7 @@ export const GL_TEXTURE_WRAP_T = 0x2803;
 export const GL_TEXTURE_MAG_FILTER = 0x2800;
 export const GL_TEXTURE_MIN_FILTER = 0x2801;
 export const GL_TEXTURE_WRAP_R = 0x8072;
+export const GL_TEXTURE_FILTER_CONTROL = 0x8500;
 export const GL_TEXTURE_LOD_BIAS = 0x8501;
 export const GL_MAX_TEXTURE_LOD_BIAS = 0x84FD;
 export const GL_TEXTURE_MIN_LOD = 0x813A;
@@ -580,6 +587,9 @@ export const GL_HALF_FLOAT = 0x140B;
 export const GL_MAP_READ_BIT = 1;
 export const GL_MAP_WRITE_BIT = 2;
 
+// Modules that import each other have tables of these lengths, so the numbers live below all of them.
+export const MAX_VERTEX_ATTRIBS = DEFAULT_LIMITS.MaxVertexAttribs;
+export const MAX_TEXTURE_COORDS = DEFAULT_LIMITS.MaxTextureCoords;
 export const MAX_UNIFORM_BUFFER_BINDINGS = 36;
 /** GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, the coarsest one a WebGPU device may ask for. */
 export const UNIFORM_OFFSET_ALIGNMENT = 256;

@@ -94,8 +94,15 @@ function makeRig(mem: Uint8Array = new Uint8Array(1 << 20)): Rig {
     };
 }
 
+/** Takes a saved context back to version 18. */
+function withDepthFog(context: Record<string, SaveValue>): void {
+    delete context.fogCoordSource;
+    for (const unit of context.textureUnits as Record<string, SaveValue>[]) delete unit.lodBias;
+}
+
 /** Takes a saved context back to version 17. */
 function withOneByteOrder(context: Record<string, SaveValue>): void {
+    withDepthFog(context);
     for (const name of ["unpackSwapBytes", "unpackLsbFirst", "packSwapBytes", "packLsbFirst"]) delete context[name];
 }
 
@@ -858,6 +865,21 @@ describe("opengl32 savestate participant", () => {
         expect([...executable!.floats.slice(0, 8)]).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
     });
 
+    test("draws of the fixed functions go on as programs after a restore", () => {
+        const flags = globalThis as { __gl32Contexts?: boolean }, text = "!!ARBvp1.0 OPTION ARB_position_invariant; END";
+        cleanups.push(() => { delete flags.__gl32Contexts; });
+        flags.__gl32Contexts = true;
+        const r = makeRig();
+        [0x2091, 3, 0x2092, 2, 0x9126, 2, 0].forEach((value, i) => new DataView(r.mem.buffer).setInt32(OUT + i * 4, value, true));
+        r.call("wglMakeCurrent", HDC, r.call("wglCreateContextAttribsARB", HDC, 0, OUT));
+        r.mem.set(new TextEncoder().encode(text), PIX);
+        r.call("glProgramStringARB", 0x8620, 0x8875, text.length, PIX);
+        const { saved, graph } = capture(r), restored = makeRig();
+        expect([r.ctx.objects.sharesTransform, restored.ctx.objects.sharesTransform]).toEqual([true, false]);
+        restoreInto(restored, saved, graph);
+        expect(restored.ctx.objects.sharesTransform).toBe(true);
+    });
+
     test("a version 13 save has no assembly programs", () => {
         const r = makeRig();
         buildScene(r);
@@ -921,10 +943,23 @@ describe("opengl32 savestate participant", () => {
         expect(order(restored)).toEqual([false, false, false, false]);
     });
 
-    test("the schema is version 18 with a pinned hash", () => {
+    test("a version 18 save has fog by depth, and no bias of a texture unit", () => {
         const r = makeRig();
-        expect(r.participant.version).toBe(18);
-        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 18, schemaHash: "be8d38a26fc5dd1c" });
+        r.ctx.fogCoordSource = 0x8451;
+        r.ctx.textureUnits[1].lodBias = -2;
+        const { saved, graph } = capture(r), restored = makeRig();
+        restoreInto(restored, saved, graph);
+        expect([restored.ctx.fogCoordSource, restored.ctx.textureUnits[1].lodBias]).toEqual([0x8451, -2]);
+        const old = structuredClone(saved) as { context: Record<string, SaveValue> };
+        withDepthFog(old.context);
+        restoreInto(restored, savestateParticipants.migrationFor("opengl32", { version: 18, schemaHash: "be8d38a26fc5dd1c" })!.migrate(old as unknown as SaveValue), graph);
+        expect([restored.ctx.fogCoordSource, restored.ctx.textureUnits[1].lodBias]).toEqual([0x8452, 0]);
+    });
+
+    test("the schema is version 19 with a pinned hash", () => {
+        const r = makeRig();
+        expect(r.participant.version).toBe(19);
+        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 19, schemaHash: "e4f6a3cb08afa775" });
     });
 });
 

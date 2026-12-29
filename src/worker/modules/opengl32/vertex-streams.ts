@@ -6,11 +6,11 @@
 
 import { isValidAddress } from "../../core/memory/address-guard";
 import { elemSize, normScale, readComp, type GuestViews } from "./client-arrays";
-import { GL_UNSIGNED_BYTE, GL_UNSIGNED_INT, GL_UNSIGNED_SHORT } from "./constants";
+import { GL_UNSIGNED_BYTE, GL_UNSIGNED_INT, GL_UNSIGNED_SHORT, MAX_VERTEX_ATTRIBS } from "./constants";
 import type { GLArrayPointer, OpenGLContext } from "./context";
 import type { GLFrameData } from "./frame-data";
 import type { LinkedProgram } from "./glsl";
-import { AttributeClass, MAX_VERTEX_ATTRIBS, type GLBuffer } from "./objects";
+import { AttributeClass, type GLBuffer } from "./objects";
 import { VERTEX_FORMATS, vertexFormat, WIDE_FORMATS } from "./pipeline-key";
 
 /** WebGPU has eight vertex buffers; the last one is for converted and constant attributes. */

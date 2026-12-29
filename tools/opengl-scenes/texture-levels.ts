@@ -194,9 +194,14 @@ function play(gl: SceneGL, story: (page: Page) => void, bias: (levels: number) =
 const place = (index: number): [number, number] => [index % SQUARES, Math.floor(index / SQUARES)];
 
 const textureBias = (gl: SceneGL) => (levels: number): void => gl.texParameterf(gl.TEXTURE_2D, 0x8501, levels);
+/** A bias of the unit that the one of the texture takes back in part. */
+const sharedBias = ({ gl, call }: Guest) => (levels: number): void => {
+    call("glTexEnvf", 0x8500, 0x8501, word(levels * 1.5));
+    textureBias(gl)(levels * -0.5);
+};
 
 /** `lookup` may have the bias of the page as `shift`. */
-function withProgram(gl: SceneGL, story: (page: Page) => void, lookup: string): void {
+function withProgram(gl: SceneGL, story: (page: Page) => void, lookup: string, ownBias = textureBias(gl)): void {
     const program = gl.program(
         `in vec2 corner; uniform vec4 square; out vec2 at; void main() { gl_Position = vec4((corner + square.xy) * ${2 / SQUARES} - 1.0, 0.0, 1.0); at = corner * square.z + square.w; }`,
         `in vec2 at; uniform sampler2D picture; uniform float shift; out vec4 result; void main() { result = ${lookup}; }`, { corner: 0 });
@@ -207,7 +212,7 @@ function withProgram(gl: SceneGL, story: (page: Page) => void, lookup: string): 
     gl.enableVertexAttribArray(0);
     gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
     const shift = gl.getUniformLocation(program, "shift");
-    play(gl, story, lookup.includes("shift") ? levels => gl.uniform1f(shift, levels) : textureBias(gl), (index, length, start) => {
+    play(gl, story, lookup.includes("shift") ? levels => gl.uniform1f(shift, levels) : ownBias, (index, length, start) => {
         gl.uniform4f(square, ...place(index), length, start);
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     });
@@ -251,5 +256,10 @@ const biased = Object.entries(LOOKUPS).map(([name, [ours, reference]]): Scene =>
     name: `the bias of a texture and ${name}`, oneScale: true,
     draw: gl => withProgram(gl, STORIES["a bias of the level"], reference), guest: ({ gl }) => withProgram(gl, STORIES["a bias of the level"], ours),
 }));
+const BIAS_OF_BOTH: Scene = {
+    name: "a bias of the texture unit and one of its texture", oneScale: true,
+    draw: gl => withProgram(gl, STORIES["a bias of the level"], "texture(picture, at, shift)"),
+    guest: guest => withProgram(guest.gl, STORIES["a bias of the level"], "texture(picture, at)", sharedBias(guest)),
+};
 
-export const TEXTURE_LEVELS: readonly Scene[] = [...Object.entries(STORIES).flatMap(([name, story]) => bothWays(name, story)), ...biased];
+export const TEXTURE_LEVELS: readonly Scene[] = [...Object.entries(STORIES).flatMap(([name, story]) => bothWays(name, story)), ...biased, BIAS_OF_BOTH];

@@ -92,6 +92,8 @@ export interface Guest {
     readonly call: ReturnType<typeof openGLRig>["call"];
     /** Puts data into client memory and returns its address. */
     store(data: Data): number;
+    /** The same for the next call alone. */
+    lend(data: Data): number;
     /** The renderer loses every object, as after a lost device. `told` false: the front learns it only from a failed frame. */
     lose(told: boolean): void;
     /** Bytes that the batch so far takes along. */
@@ -222,7 +224,7 @@ export function guestGL(backend: WebGPUBackend, kind: ExecutorKind): Guest {
     }) as unknown as SceneGL;
 
     return {
-        gl, call, store,
+        gl, call, store, lend: data => put(data),
         lose(told) {
             executor.destroy();
             executor = createExecutor();
