@@ -208,6 +208,7 @@ import {
   EMU_NATIVE_VIDEO_DLLS
 } from "./core/cpu/emulator-config";
 import { applyLayers, LayerRefusal } from "./runtime/filesystem/bundle-layers";
+import { openLayerFiles } from "./runtime/filesystem/layer-files";
 import { copySavesOnce } from "./runtime/filesystem/layer-saves";
 import { layerSavesId, nameList } from "@bottleship/formats/wgb/content-layers";
 import { MAX_WGB_ENTRYPOINT_BYTES } from "@bottleship/formats/wgb/limits";
@@ -2051,7 +2052,8 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
             `WGB: entrypoint override "${prevEntrypoint}" -> "${bundle.manifest.entrypoint}" (${bundle.entrypointBytes.length} bytes)`);
         }
       }
-      await applyLayers(bundle, payload.layers ?? (Array.isArray(chosen) ? chosen.map(String) : undefined));
+      const beside = overrideKey === null ? undefined : await openLayerFiles(overrideKey, file => WgbCache.openLayerSource(file));
+      await applyLayers(bundle, payload.layers ?? (Array.isArray(chosen) ? chosen.map(String) : undefined), beside);
     }
 
     if (await switchWwtRuntime(bundle.manifest, bundle.entrypointBytes, () => {

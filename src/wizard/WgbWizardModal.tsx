@@ -552,6 +552,10 @@ export default function WgbWizardModal({
       const isArchive = files.length === 1 && (ext(files[0]!) === "zip" || ext(files[0]!) === "7z");
       const isGogMulti = exes.length === 1 && exes.length + bins.length === files.length;
 
+      if (files.some((f) => ext(f) === "wgbl")) {
+        setError("A .wgbl file is a mod, a patch or a language for a game. Add it with the button \"Mods and languages\" on the card of that game.");
+        return;
+      }
       if (!isWgb && !isArchive && !isGogMulti) {
         setError(
           "Drop a single .wgb, an installer (.zip / .7z), a GOG setup.exe, or setup.exe together with all its setup-*.bin slices.",
@@ -986,7 +990,7 @@ export default function WgbWizardModal({
             <input
               ref={fileInputRef}
               type="file"
-              accept=".wgb,.zip,.7z,.exe,.bin"
+              accept=".wgb,.wgbl,.zip,.7z,.exe,.bin"
               multiple
               style={{ display: "none" }}
               onChange={(e) => {

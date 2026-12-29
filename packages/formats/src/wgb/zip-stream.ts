@@ -9,10 +9,18 @@ export interface ZipWriteSink {
 export interface ZipStreamEntry {
     name: string;
     source: ZipSource;
+    /** What the source says about its bytes. Others are an error. */
+    crc32?: number;
 }
 
 const BLOCK = 256 * 1024;
 const U32 = 0xffffffff;
+
+export async function crc32Of(source: ZipSource): Promise<number> {
+    const hash = new Crc32();
+    for (let at = 0; at < source.size; at += BLOCK) hash.update(await source.readRange(at, Math.min(source.size, at + BLOCK)));
+    return hash.finalize();
+}
 
 /** ZIP64 is used consistently so size/offset crossings never require moving a payload. */
 export async function writeZipStream(
@@ -52,6 +60,7 @@ export async function writeZipStream(
             onProgress?.(offset);
         }
         const crc = hash.finalize();
+        if (entry.crc32 !== undefined && entry.crc32 !== crc) throw new Error(`Damaged ZIP input: ${entry.name}`);
         const crcBytes = new Uint8Array(4);
         new DataView(crcBytes.buffer).setUint32(0, crc, true);
         await sink.write(crcBytes, start + 14);

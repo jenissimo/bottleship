@@ -19,7 +19,12 @@ function restoreBundleNames(archive: ZipArchive, manifest: Partial<WgbManifest>)
     return read;
 }
 
-/** The content layers of a bundle. The names in the archive and in the manifest are the right ones after that. */
-export async function readBundleLayers(archive: ZipArchive, manifest: Partial<WgbManifest>): Promise<LoadedLayer[]> {
-    return readContentLayers(archive, restoreBundleNames(archive, manifest));
+/**
+ * The content layers of a bundle with those in files of their own (layer-files.ts). The names in the
+ * archives and in the manifest are the right ones after that.
+ */
+export async function readBundleLayers(
+    archive: ZipArchive, manifest: Partial<WgbManifest>, beside?: ReadonlyMap<string, ZipArchive>,
+): Promise<LoadedLayer[]> {
+    return readContentLayers(archive, restoreBundleNames(archive, manifest), beside);
 }

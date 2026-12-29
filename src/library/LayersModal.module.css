@@ -26,6 +26,66 @@
 }
 .problem[data-refused] { color: var(--coral-soft); }
 
+.tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.form {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.form:disabled { opacity: 0.6; }
+
+.pair { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+
+.field { display: grid; gap: 4px; min-width: 0; }
+.field__label { font-size: var(--fs-sm); font-weight: 600; }
+.field__hint {
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  color: var(--fg-2);
+}
+.field input, .field select {
+  width: 100%;
+  min-width: 0;
+  min-height: 36px;
+  padding: 8px 12px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-sm);
+  background: var(--ink-900);
+  color: var(--fg-1);
+  font: inherit;
+  font-size: var(--fs-sm);
+}
+/* The browser indents the text of a select by another 4px. */
+.field select { padding-inline: 8px; }
+.field input:focus, .field select:focus {
+  outline: 0;
+  border-color: var(--line-3);
+  box-shadow: var(--glow-cyan);
+}
+
+.summary {
+  margin: 16px 0 0;
+  font-size: var(--fs-sm);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
 .footer {
   display: flex;
   flex-wrap: wrap;
@@ -35,6 +95,8 @@
   padding: 16px 24px;
   border-top: 1px solid var(--line-1);
 }
+
+.footer .problem { flex-basis: 100%; margin: 0; }
 
 .footer__right {
   display: flex;

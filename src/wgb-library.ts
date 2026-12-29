@@ -1,10 +1,11 @@
 import { ZipArchive, BlobSource, type ZipEntry } from "@bottleship/formats/zip";
-import { wantedLayers, type LoadedLayer } from "@bottleship/formats/wgb/content-layers";
-import { guestFiles } from "@bottleship/formats/wgb/layers";
+import { readLayerFile, wantedLayers, type LoadedLayer } from "@bottleship/formats/wgb/content-layers";
+import { guestFiles, guestPathOf } from "@bottleship/formats/wgb/layers";
 import { MAX_WGB_MANIFEST_BYTES, WGB_ZIP_OPTIONS } from "@bottleship/formats/wgb/limits";
 import { bundleProcessorAdvice } from "@bottleship/repack/processor-advice";
 import { asBlobPart } from "./dom-buffer";
 import { readBundleLayers } from "./worker/runtime/filesystem/bundle-names";
+import { openLayerFiles, removeLayerFiles, writeLayerFile } from "./worker/runtime/filesystem/layer-files";
 
 /** A bring-your-own bundle the user has added — lives in OPFS bottleship/wgb-cache/. */
 export interface AddedGame {
@@ -67,7 +68,7 @@ async function readCardMeta(
     const entry = archive.getEntry("manifest.json");
     if (!entry) return { manifest: null };
     const manifest = JSON.parse(new TextDecoder().decode(await archive.readEntry(entry, MAX_WGB_MANIFEST_BYTES)));
-    const layers = await readBundleLayers(archive, manifest).catch(() => []);
+    const layers = await readBundleLayers(archive, manifest, await openLayerFiles(key)).catch(() => []);
 
     const cover = typeof manifest?.meta?.cover === "string" ? manifest.meta.cover : undefined;
     if (!cover) return { manifest, layers };
@@ -138,6 +139,10 @@ export interface LayerSettings {
   layers: LoadedLayer[];
   files: Map<string, ZipEntry>;
   chosen?: string[];
+  /** Ids of the layers that are files of their own. */
+  added: string[];
+  /** The program that the bundle starts, as a path on the guest's drive C:. */
+  program: string;
 }
 
 export async function readLayerSettings(key: string): Promise<LayerSettings> {
@@ -145,12 +150,37 @@ export async function readLayerSettings(key: string): Promise<LayerSettings> {
   if (!file) throw new Error("the game is not in this library, or it is running");
   const archive = new ZipArchive(new BlobSource(file), WGB_ZIP_OPTIONS);
   await archive.init();
-  const manifest = await getEffectiveManifest(key), layers = await readBundleLayers(archive, manifest);
+  const manifest = await getEffectiveManifest(key), beside = await openLayerFiles(key);
+  const layers = await readBundleLayers(archive, manifest, beside), { rom = "assets", entrypoint = "" } = manifest;
   return {
     layers,
-    files: guestFiles(archive, typeof manifest.rom === "string" ? manifest.rom : "assets"),
+    files: guestFiles(archive, rom),
     chosen: (await loadOverrides())[key]?.layers,
+    added: [...beside.keys()],
+    program: guestPathOf(entrypoint, rom) ?? "",
   };
+}
+
+/** Puts a `.wgbl` with this layer beside a bundle, in place of the one with the same id. */
+export async function putLayerFile(key: string, { layers }: LayerSettings, id: string, write: Parameters<typeof writeLayerFile>[2]): Promise<void> {
+  const same = layers.find(({ layer }) => layer.id === id)?.layer;
+  if (same?.required) throw new Error(`The game does not work without its own "${same.title}", so another one cannot take its place.`);
+  await writeLayerFile(key, id, write);
+}
+
+/** Adds a layer that is a `.wgbl` already, and returns its id. */
+export async function addLayerFile(key: string, settings: LayerSettings, file: File): Promise<string> {
+  const { layer } = await readLayerFile(new ZipArchive(new BlobSource(file), WGB_ZIP_OPTIONS));
+  await putLayerFile(key, settings, layer.id, (out) => file.stream().pipeTo(out, { preventClose: true }));
+  return layer.id;
+}
+
+/** Removes a layer that is a file of its own, or all of them when their bundle goes. The choice forgets them. */
+export async function removeAddedLayers(key: string, id?: string): Promise<void> {
+  const ids = id === undefined ? [...(await openLayerFiles(key)).keys()] : [id];
+  await removeLayerFiles(key, id);
+  const chosen = (await loadOverrides())[key]?.layers;
+  if (chosen?.some((id) => ids.includes(id))) await saveLayerChoice(key, chosen.filter((id) => !ids.includes(id)));
 }
 
 /** Bundle manifest deep-merged with its override — what the editor shows and the loader applies. */
@@ -237,4 +267,5 @@ export async function removeAddedGame(key: string): Promise<void> {
   const bottleship = await root.getDirectoryHandle("bottleship");
   const cacheDir = await bottleship.getDirectoryHandle("wgb-cache");
   await cacheDir.removeEntry(key);
+  await removeAddedLayers(key);
 }

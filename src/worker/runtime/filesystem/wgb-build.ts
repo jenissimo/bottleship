@@ -29,6 +29,7 @@ import { ZipArchive, BlobSource, BufferSource as ZipBufferSource, unzipToMap, ty
 import { MAX_WGB_MANIFEST_BYTES, WGB_ZIP_OPTIONS } from "@bottleship/formats/wgb/limits";
 import { resolveGameId, gameIdToContainerDir, manifestToWgbFilename } from "@bottleship/formats/wgb/container-id";
 import { getBottleshipRoot } from "./container-store";
+import { walkDirectory } from "./directory-files";
 import { WgbCache } from "./wgb-cache";
 import { forgetDownload } from "./wgb-cache-identity";
 import { Logger, LogCategory } from "../../core/logger";
@@ -143,18 +144,7 @@ const WIZARD_DIR = "_wizard";
 
 /** Enumerate snapshots and relative names; never read payloads while walking a folder. */
 export async function readDirectoryFiles(directory: FileSystemDirectoryHandle): Promise<Map<string, File>> {
-    const files = new Map<string, File>();
-    const walk = async (dir: FileSystemDirectoryHandle, prefix: string): Promise<void> => {
-        const iterable = dir as FileSystemDirectoryHandle & {
-            entries(): AsyncIterable<[string, FileSystemHandle]>;
-        };
-        for await (const [name, handle] of iterable.entries()) {
-            const path = prefix + name;
-            if (handle.kind === "directory") await walk(handle as FileSystemDirectoryHandle, path + "/");
-            else files.set(path, await (handle as FileSystemFileHandle).getFile());
-        }
-    };
-    await walk(directory, "");
+    const { files } = await walkDirectory(directory);
     if (!files.size) throw new Error("That folder is empty");
     return files;
 }

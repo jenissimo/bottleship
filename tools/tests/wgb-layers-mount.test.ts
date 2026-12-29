@@ -3,20 +3,33 @@
  * the player's files and settings when the choice of layers changes.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { deflateRawSync } from "node:zlib";
 import { resolveGameId } from "@bottleship/formats/wgb/container-id";
 import { layerMember, layerSavesId, layerStamp, markRequired, resolveLayers, type ContentLayer } from "@bottleship/formats/wgb/content-layers";
+import { guessPlace } from "@bottleship/formats/wgb/layer-build";
 import { encodeLayerIndex, WGB_LAYERS_INDEX } from "@bottleship/formats/wgb/layers";
 import { buildZip, crc32 } from "@bottleship/formats/wgb/zip-build";
-import { getEffectiveManifest, listAddedGames, loadOverrides, readLayerSettings, saveLayerChoice, saveOverride } from "../../src/wgb-library";
+import type { ZipArchive } from "@bottleship/formats/zip";
+import { createLayerFile, gameBelow, readModFolder, readModZip, type ModFiles } from "../../src/library/mod-files";
+import { listCachedBundles, type CachedBundleInfo } from "../../src/storage-manager";
+import {
+    addLayerFile, getEffectiveManifest, listAddedGames, loadOverrides, readLayerSettings, removeAddedGame, removeAddedLayers, saveLayerChoice, saveOverride,
+} from "../../src/wgb-library";
 import { encodeAnsiString } from "../../src/worker/core/emulator-config-manager";
 import { applyLayers, LayerRefusal } from "../../src/worker/runtime/filesystem/bundle-layers";
 import { getContainerDir, LAYER_STATE_FILE, SET_ASIDE_DIR } from "../../src/worker/runtime/filesystem/container-store";
+import { getLayerFile, openLayerFiles, writeLayerFile } from "../../src/worker/runtime/filesystem/layer-files";
 import { copySavesOnce } from "../../src/worker/runtime/filesystem/layer-saves";
 import { MemoryFolder } from "../../src/worker/runtime/filesystem/memory-opfs";
 import { RegistryStore, type RegistrySeed } from "../../src/worker/runtime/filesystem/registry";
 import { exportContainer, importContainer } from "../../src/worker/runtime/filesystem/save-export";
 import { VirtualFileSystem } from "../../src/worker/runtime/filesystem/vfs";
+import { WgbCache } from "../../src/worker/runtime/filesystem/wgb-cache";
 import { buildRomIndex, WgbLoader } from "../../src/worker/runtime/filesystem/wgb-loader";
+import { ZipStoreWriter } from "../internal/zip-store-writer";
 
 const [READ, WRITE, CREATE_ALWAYS, OPEN_EXISTING] = [0x80000000, 0x40000000, 2, 3];
 const encode = (text: string) => new TextEncoder().encode(text);
@@ -61,9 +74,9 @@ beforeEach(newDisk);
 afterEach(() => Object.defineProperty(globalThis, "navigator", navigatorBefore));
 
 /** The part of a start that the layers take part in, in the order of the worker. */
-async function start(bytes: Uint8Array, chosen?: string[]) {
+async function start(bytes: Uint8Array, chosen?: string[], beside?: Map<string, ZipArchive>) {
     const bundle = await WgbLoader.fromBuffer(bytes);
-    await applyLayers(bundle, chosen);
+    await applyLayers(bundle, chosen, beside);
     const vfs = new VirtualFileSystem(), savesId = layerSavesId(GAME, bundle.layers?.active ?? []);
     let copied = false;
     if (savesId !== GAME) await copySavesOnce(GAME, savesId, () => { copied = true; });
@@ -248,6 +261,20 @@ describe("a Japanese bundle whose names were stored as Western letters", () => {
         }
     });
 
+    test.each([["stored", inZip], ["right", (text: string) => text]])("a layer in a file of its own with the %s names", async (_what, spell) => {
+        const text = spell("データ/本文.txt"), replaced = layerStamp({ uncompressedSize: 9, crc32: crc32(encode(japanese)) });
+        await addToLibrary("game.wgb", bundled());
+        await writeLayerFile("game.wgb", "file", async out => out.write(buildZip(new Map([
+            [WGB_LAYERS_INDEX, encodeLayerIndex(undefined, ["file"])],
+            [layerMember("file"), json(layer({ id: "file", dir: spell("ゲーム"), replaces: { [text]: replaced } }))], [layerMember("file", text), encode("file")],
+        ])) as Uint8Array<ArrayBuffer>));
+        const { layers, files } = await readLayerSettings("game.wgb");
+        expect(resolveLayers(files, layers, ["file"]).problems).toEqual([]);
+        const game = await start(bundled(), ["file"], await openLayerFiles("game.wgb"));
+        expect(await game.read("C:\\ゲーム\\データ\\本文.txt")).toBe("file");
+        expect(game.bundle.layers!.warnings).toEqual([]);
+    });
+
     test("a layer with a Western code page asks for the saves by their old names", async () => {
         await played();
         const game = await start(bundled(), ["en"]);
@@ -263,6 +290,144 @@ describe("a Japanese bundle whose names were stored as Western letters", () => {
         western.write(save, "level 3");
         await western.end();
         expect((await start(bytes, ["ja"])).vfs.listDirectory("C:\\Game").map(({ name }) => name)).toContain("Légende.sav");
+    });
+});
+
+describe("layers in files of their own", () => {
+    const KEY = "game.wgb", BUNDLE = bundleWith({ coop: COOP });
+    /** A `.wgbl` with these layers. */
+    const fileWith = (layers: Record<string, Layer>, more: [string, Uint8Array][] = []) => {
+        const members = new Map([[WGB_LAYERS_INDEX, encodeLayerIndex(undefined, Object.keys(layers))], ...more]);
+        for (const [id, { files = {}, ...layer }] of Object.entries(layers)) {
+            members.set(layerMember(id), json({ id, title: id, dir: "Game", ...layer }));
+            for (const [path, text] of Object.entries(files)) members.set(layerMember(id, path), encode(text));
+        }
+        return new File([buildZip(members) as Uint8Array<ArrayBuffer>], "any name.wgbl");
+    };
+    const add = async (file: File) => addLayerFile(KEY, await readLayerSettings(KEY), file);
+    const opened = () => openLayerFiles(KEY, file => WgbCache.openLayerSource(file as never));
+    const stored = async () => [...(await (await (await disk.getDirectoryHandle("bottleship")).getDirectoryHandle("wgb-layers")).getDirectoryHandle(KEY)).children.keys()];
+    beforeEach(() => addToLibrary(KEY, BUNDLE));
+    afterEach(() => WgbCache.releaseMountedSource());
+
+    test("the game reads them like the layers of the bundle", async () => {
+        expect(await add(fileWith({ ru: RUSSIAN }))).toBe("ru");
+        const game = await start(BUNDLE, ["ru", "coop"], await opened());
+        expect(game.bundle.layers!.active.map(({ id }) => id)).toEqual(["coop", "ru"]);
+        expect(await game.read(TEXT)).toBe("russian text");
+        const file = game.vfs.openSync(TEXT, READ, OPEN_EXISTING)!;
+        expect(decode(game.vfs.readSync(file, 7)!)).toBe("russian");
+        expect(await game.read("C:\\Game\\Coop\\Map.pak")).toBe("a map");
+        expect(game.bundle.manifest.emulator).toMatchObject({ codepage: 1251 });
+        // The running game keeps its files, like that of the bundle.
+        await expect(removeAddedLayers(KEY, "ru")).rejects.toThrow("The game is running");
+        await expect(add(fileWith({ ru: RUSSIAN }))).rejects.toThrow("The game is running");
+        WgbCache.releaseMountedSource();
+        await removeAddedLayers(KEY, "ru");
+        expect(await stored()).toEqual([]);
+    });
+
+    test("one takes the place of the layer with its id, unless the game needs that", async () => {
+        await add(fileWith({ coop: { ...COOP, version: "2" } }));
+        const { layers, added } = await readLayerSettings(KEY);
+        expect(layers.map(({ layer: { id, version } }) => [id, version])).toEqual([["coop", "2"]]);
+        expect(added).toEqual(["coop"]);
+        await addToLibrary(KEY, bundleWith({ coop: { ...COOP, required: true } }));
+        expect((await readLayerSettings(KEY)).layers[0]!.layer.version).toBeUndefined();
+        await expect(add(fileWith({ coop: COOP }))).rejects.toThrow("does not work without its own");
+    });
+
+    test("what is no layer file is refused and leaves nothing", async () => {
+        for (const [file, message] of [
+            [new File(["text"], "a.wgbl"), "EOCD"], [new File([BUNDLE as Uint8Array<ArrayBuffer>], "a.wgbl"), "not a file with one"], [fileWith({}), "not a file with one"],
+            [fileWith({ a: RUSSIAN, b: RUSSIAN }), "not a file with one"], [fileWith({ a: { ...RUSSIAN, required: true } }), "cannot be required"],
+            [fileWith({ a: { ...RUSSIAN, later: 1 } as never }), `does not know "later"`],
+        ] as const) await expect(add(file)).rejects.toThrow(message);
+        await expect(stored()).rejects.toThrow();
+    });
+
+    test("one that this version cannot read stops only a start with it", async () => {
+        await writeLayerFile(KEY, "new", async out => out.write(await fileWith({ new: { ...RUSSIAN, later: 1 } as never }).arrayBuffer()));
+        await add(fileWith({ ru: RUSSIAN }));
+        expect((await readLayerSettings(KEY)).layers.map(({ layer, broken }) => [layer.id, broken?.includes(`"later"`)])).toEqual([["coop", undefined], ["new", true], ["ru", undefined]]);
+        expect(await (await start(BUNDLE, ["ru"], await opened())).read(TEXT)).toBe("russian text");
+        WgbCache.releaseMountedSource();
+        const refusal = await start(BUNDLE, ["ru", "new"], await opened()).catch(error => error as LayerRefusal);
+        expect(refusal).toMatchObject({ message: expect.stringContaining(`"new" cannot be used`), without: { rest: ["ru"], titles: ["new"] } });
+    });
+
+    test("they are on the card, and go with the game or one by one", async () => {
+        await add(fileWith({ ru: RUSSIAN }));
+        await add(fileWith({ de: { kind: "language", files: { "Data/Text.pak": "german text" } } }));
+        await saveLayerChoice(KEY, ["coop", "ru"]);
+        expect((await listAddedGames())[0]!.layers).toEqual(["coop", "ru"]);
+        expect(decode(new Uint8Array(await (await getLayerFile(KEY, "ru")).arrayBuffer()))).toContain("russian text");
+        const [{ bytes, layerBytes }] = await listCachedBundles() as [CachedBundleInfo];
+        expect(layerBytes).toBeGreaterThan(0);
+        expect(bytes - layerBytes).toBe(BUNDLE.length);
+        await removeAddedLayers(KEY, "ru");
+        expect([await stored(), await loadOverrides()]).toEqual([["de.wgbl"], { [KEY]: { layers: ["coop"] } }]);
+        await saveLayerChoice(KEY, ["coop", "de"]);
+        await removeAddedGame(KEY);
+        await addToLibrary(KEY, BUNDLE);
+        expect((await readLayerSettings(KEY)).layers.map(({ layer }) => layer.id)).toEqual(["coop"]);
+        expect(await loadOverrides()).toEqual({ [KEY]: { layers: ["coop"] } });
+    });
+
+    describe("made from the files of a mod", () => {
+        // Long enough to be more than one block when it is deflated.
+        const long = Array.from({ length: 600_000 }, (_, i) => String.fromCharCode(33 + (Math.imul(i, i + 0x9e3779b1) >>> 26))).join("");
+        const files = { "Mod/Data/Text.pak": long, "Mod/Game.exe": "MZ 1.0", "Mod/Data/New.pak": "new", "Mod/Empty/": "" };
+        const asFolder = async () => {
+            const root = new MemoryFolder("Mod 1.2");
+            for (const [path, text] of Object.entries(files)) {
+                const parts = path.split("/"), name = parts.pop()!;
+                let folder = root;
+                for (const part of parts) folder = await folder.getDirectoryHandle(part, { create: true });
+                if (name) (await folder.getFileHandle(name, { create: true })).content.write(encode(text), 0);
+            }
+            return readModFolder(root as never);
+        };
+        const asZip = async (damaged = false) => {
+            const root = await mkdtemp(join(tmpdir(), "bs-mod-zip-"));
+            try {
+                const writer = new ZipStoreWriter(join(root, "mod.zip"));
+                for (const [path, text] of Object.entries(files)) writer.addDeflated(path, [deflateRawSync(encode(text))], text.length, crc32(encode(damaged ? text + "!" : text)));
+                writer.addBuffer("__MACOSX/Mod/._Game.exe", Buffer.from("x"));
+                writer.finish();
+                return await readModZip(new File([await readFile(join(root, "mod.zip"))], "Mod 1.2.zip"));
+            } finally { await rm(root, { recursive: true, force: true }); }
+        };
+        const create = async (mod: ModFiles, stop = new AbortController(), onProgress: (percent: number) => void = () => {}) => {
+            const settings = await readLayerSettings(KEY), game = gameBelow(settings, []);
+            const { from, dir } = guessPlace([...mod.files.keys()], game, settings.program);
+            await createLayerFile(KEY, settings, game, { id: "mod", title: mod.name, kind: "mod", dir }, mod, from, onProgress, stop.signal);
+        };
+
+        test.each([["a folder", asFolder], ["a ZIP", asZip]])("%s", async (_what, read) => {
+            const mod = await read(), percents: number[] = [];
+            await create(mod, undefined, percent => percents.push(percent));
+            expect(percents.at(-1)).toBeGreaterThan(90);
+            const { layers } = await readLayerSettings(KEY), { layer, files: brought } = layers.find(({ layer }) => layer.id === "mod")!;
+            // The program is the one that the game has.
+            expect(layer).toEqual({
+                id: "mod", title: "Mod 1.2", kind: "mod", dir: "Game", anchor: "Game.exe", createDirs: ["Empty"], replaces: { "Data/Text.pak": stamp("english text") },
+            });
+            expect([...brought.keys()].sort()).toEqual(["Data/New.pak", "Data/Text.pak"]);
+            const game = await start(BUNDLE, ["mod"], await opened());
+            expect(game.bundle.layers!.warnings).toEqual([]);
+            const file = (await game.vfs.open(TEXT, READ, OPEN_EXISTING))!;
+            expect(decode(await game.vfs.read(file, 1_000_000))).toBe(long);
+        });
+
+        test("a damaged ZIP, a stop and other archives leave nothing", async () => {
+            await expect(create(await asZip(true))).rejects.toThrow("Damaged");
+            const stop = new AbortController();
+            await expect(create(await asZip(), stop, () => stop.abort())).rejects.toThrow();
+            expect(await stored()).toEqual([]);
+            await expect(readModZip(new File(["7z"], "mod.7z"))).rejects.toThrow("Unpack it");
+            await expect(readModZip(new File([BUNDLE as Uint8Array<ArrayBuffer>], "a.wgb"))).rejects.toThrow("is a game");
+        });
     });
 });
 
