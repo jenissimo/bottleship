@@ -115,3 +115,10 @@ describe('a child truncating a file that has contents', () => {
         expect(await parentReads(fresh)).toEqual([]);
     });
 });
+
+test('the parent protects a save that a child closes through its C runtime', async () => {
+    const held: string[] = [], original = vfs.holdFlushUnlessRepeated;
+    vfs.holdFlushUnlessRepeated = path => { held.push(path); original.call(vfs, path); };
+    expect((await invoke('holdFlushUnlessRepeated', INI)).error).toBeUndefined();
+    expect(held).toEqual([INI]);
+});

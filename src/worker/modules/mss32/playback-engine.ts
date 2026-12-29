@@ -50,6 +50,7 @@ import {
 } from "../../../audio/audio-ring-buffer";
 import { ensureAudioStatsSab } from "../audio-stats-sab";
 import { playHostEncoded, registerHostRing, reportSoundFailure, type SoundOrigin } from "../../core/audio/host-audio";
+import { panGain } from "./volume-levels";
 
 // Side table for ring buffers — keyed by sample/stream id.
 // `writeBytes` is the PRODUCER's cursor and exists only for streaming rings
@@ -399,9 +400,7 @@ function loopCountToMode(loopCount: number | undefined): number {
 
 /** The share of the far speaker for a Miles pan (0-127, 64 is the centre); the near one stays at full volume. */
 function farSideGain(pan127: number): number {
-    const pan = Math.max(0, Math.min(127, pan127));
-    const step = pan < 64 ? pan : 127 - pan;
-    return step >= 63 ? 1 : step / 64;
+    return panGain(pan127 < 64 ? pan127 : 127 - pan127);
 }
 
 /** Miles pan as DirectSound pan: the attenuation of the far speaker in hundredths of a decibel. */
