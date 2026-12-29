@@ -34,13 +34,14 @@ const ATTRIBUTE_PARAMETERS: Readonly<Record<number, (array: GLVertexArray, index
     0x88FD: (array, index) => bit(array.integer, index),
 };
 
-/** The letters that name a component type in glVertexAttrib*, and that type. */
-const SUFFIX_TYPES = {
+/** The letters that name a component type in glVertexAttrib* and its like, and that type. */
+export const SUFFIX_TYPES = {
     b: GL_BYTE, ub: GL_UNSIGNED_BYTE, s: GL_SHORT, us: GL_UNSIGNED_SHORT, i: GL_INT, ui: GL_UNSIGNED_INT, f: GL_FLOAT, d: GL_DOUBLE,
 } as const;
-type Suffix = keyof typeof SUFFIX_TYPES;
+export type Suffix = keyof typeof SUFFIX_TYPES;
 
-function component(view: DataView, address: number, type: number): number {
+/** A component in memory. */
+export function component(view: DataView, address: number, type: number): number {
     switch (type) {
         case GL_BYTE: return view.getInt8(address);
         case GL_UNSIGNED_BYTE: return view.getUint8(address);
@@ -53,15 +54,18 @@ function component(view: DataView, address: number, type: number): number {
     }
 }
 
-/** A component passed by value, behind the index of the attribute. */
-function argument(args: readonly number[], component: number, type: number): number {
-    const value = args[1 + component];
+/** A component passed by value, the first one at `from`. */
+export function argument(args: readonly number[], from: number, component: number, type: number): number {
+    const value = args[from + component];
     switch (type) {
         case GL_FLOAT: return bitsToF32(value);
-        case GL_DOUBLE: return bitsToF64(args[1 + 2 * component], args[2 + 2 * component]);
-        case GL_SHORT: return value << 16 >> 16;
+        case GL_DOUBLE: return bitsToF64(args[from + 2 * component], args[from + 2 * component + 1]);
+        case GL_BYTE: return value << 24 >> 24;
         case GL_UNSIGNED_BYTE: return value & 0xFF;
-        default: return value;
+        case GL_SHORT: return value << 16 >> 16;
+        case GL_UNSIGNED_SHORT: return value & 0xFFFF;
+        case GL_INT: return value | 0;
+        default: return value >>> 0;
     }
 }
 
@@ -80,7 +84,7 @@ function valueExports(ctx: OpenGLContext): Record<string, ThunkImplementation> {
             const view = vector ? guestViews(ctx).dv : null;
             for (let k = 0; k < 4; k++) {
                 const value = k >= count ? (k === 3 ? 1 : 0)
-                    : (view ? component(view, (args[1] >>> 0) + k * size, type) : argument(args, k, type)) * scale;
+                    : (view ? component(view, (args[1] >>> 0) + k * size, type) : argument(args, 1, k, type)) * scale;
                 if (integer) ctx.objects.attributeBits[at + k] = value;
                 else ctx.objects.attributeFloats[at + k] = value;
             }

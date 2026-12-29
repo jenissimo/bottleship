@@ -5,6 +5,7 @@ import { fail } from "../guest";
 import { activate, nextActiveWindow } from "./activation";
 import { childrenOf, entriesOf, give, isChild, popupsOf } from "./family";
 import type { Sending, SendingExports } from "./sending";
+import { endSentMessages, forgetSentMessages } from "./sent-messages";
 import { showWindow } from "./show-window";
 import type { WindowGuest } from "./user-guest";
 import { setWindowPos, SWP } from "./window-pos";
@@ -47,7 +48,12 @@ function* tell(guest: WindowGuest, window: WindowInfo): Sending<void> {
 function* remove(guest: WindowGuest, window: WindowInfo): Sending<void> {
     for (const child of childrenOf(window)) if (exists(child)) yield* remove(guest, child);
     yield { hwnd: window.handle, message: WM_NCDESTROY, wParam: 0, lParam: 0 };
-    if (exists(window)) guest.forget(window.handle);
+    if (exists(window)) forget(guest, window);
+}
+
+function forget(guest: WindowGuest, { handle }: WindowInfo): void {
+    guest.forget(handle);
+    forgetSentMessages(guest, handle);
 }
 
 function* destroy(guest: WindowGuest, window: WindowInfo): Sending {
@@ -86,6 +92,7 @@ export function destroyWindow(guest: WindowGuest, hwnd: number): number | Sendin
 function withoutThread(guest: WindowGuest, thread: number, conversation: number | Sending<unknown>): void {
     if (typeof conversation === "number") return;
     for (let step = conversation.next(0); !step.done; step = conversation.next(0)) {
+        if ("address" in step.value) continue;
         const { hwnd, message, wParam, lParam } = step.value;
         if (guest.windows.getWindowOwnerThread(hwnd) !== thread) guest.post(hwnd, message, wParam, lParam);
     }
@@ -96,7 +103,7 @@ function vanish(guest: WindowGuest, window: WindowInfo): void {
         if (isChild(entry)) vanish(guest, entry);
         else give(guest, entry, 0);
     }
-    guest.forget(window.handle);
+    forget(guest, window);
 }
 
 /** A thread takes its windows along, and none of them hears WM_DESTROY. */
@@ -107,6 +114,7 @@ export function endThreadWindows(guest: WindowGuest, thread: number): void {
     for (const window of ended) retire(guest, window);
     if (ended.some(({ handle }) => handle === active)) withoutThread(guest, thread, activate(guest, nextActiveWindow(guest, active)));
     for (const window of ended) if (exists(window)) vanish(guest, window);
+    endSentMessages(guest, thread);
 }
 
 export const DESTROY_EXPORTS: SendingExports<WindowGuest> = {

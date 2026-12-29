@@ -74,6 +74,9 @@ function fixedArray(ctx: OpenGLContext, attribute: number): boolean {
     if (attribute === 0) return ctx.vertexArray.enabled && fromFixed(ctx.vertexArray, false);
     if (attribute === 2) return ctx.normalArray.enabled && fromFixed(ctx.normalArray, true);
     if (attribute === 3) return ctx.colorArray.enabled && fromFixed(ctx.colorArray, true);
+    const { secondaryColor, fogCoord } = ctx.objects.vertexArray.fixed;
+    if (attribute === 4) return secondaryColor.enabled && fromFixed(secondaryColor, true);
+    if (attribute === 5) return fogCoord.enabled && fromFixed(fogCoord, false);
     const coordinates = ctx.texCoordArrays[attribute - 8];
     return !!coordinates?.enabled && fromFixed(coordinates, false);
 }
@@ -163,8 +166,15 @@ function writeConstant(ctx: OpenGLContext, frame: GLFrameData, { attribute, lega
         for (let k = 0; k < 4; k++) frame.words[word + k] = attributeBits[attribute * 4 + k];
         return attributeClasses[attribute];
     }
-    const value = attribute === 2 ? ctx.currentNormal : attribute === 3 ? ctx.currentColor : ctx.currentTexCoord[attribute - 8];
-    for (let k = 0; k < 4; k++) frame.floats[word + k] = value?.[k] ?? (k === 3 ? 1 : 0);
+    if (attribute === 5) {
+        frame.floats[word] = ctx.currentFogCoord;
+        frame.floats[word + 1] = frame.floats[word + 2] = 0;
+        frame.floats[word + 3] = 1;
+        return AttributeClass.FLOAT;
+    }
+    const value = attribute === 2 ? ctx.currentNormal : attribute === 3 ? ctx.currentColor
+        : attribute === 4 ? ctx.currentSecondaryColor : ctx.currentTexCoord[attribute - 8];
+    for (let k = 0; k < 4; k++) frame.floats[word + k] = value[k] ?? 1;
     return AttributeClass.FLOAT;
 }
 

@@ -8,7 +8,7 @@ import type { SaveValue } from "../../savestate/value-codec";
 import type { GLArrayPointer, OpenGLContext } from "./context";
 import type { ShaderStage } from "./glsl";
 import {
-    createVertexArray, useVertexArray, type GLBuffer, type GLFixedArrays, type GLNames, type GLObjects, type GLProgram, type GLShader,
+    createVertexArray, fixedArraysOf, useVertexArray, type GLBuffer, type GLNames, type GLObjects, type GLProgram, type GLShader,
     type GLVertexArray,
 } from "./objects";
 import { compile, compileUnit, createProgram, link } from "./programs";
@@ -110,8 +110,6 @@ export const GL_EXECUTABLE_FIELDS = {
     bindingVersion: "derive",
 } as const satisfies Record<keyof GLExecutable, FieldPolicy>;
 
-const fixedList = ({ vertex, normal, color, texCoords }: GLFixedArrays): GLArrayPointer[] => [vertex, normal, color, ...texCoords];
-
 type SavedFixedArray = Pick<GLArrayPointer, "size" | "type" | "stride" | "pointer" | "enabled"> & { buffer: number };
 type SavedBuffer = Pick<GLBuffer, "name" | "usage" | "address" | "size" | "capacity" | "mapAccess" | "mapOffset" | "mapLength" | "deleted">;
 type SavedLocations = [string, number][];
@@ -158,7 +156,7 @@ export function saveObjects(objects: GLObjects): SaveValue {
     // A deleted buffer lives on in the vertex arrays that hold it.
     const buffers = [...new Set([
         ...objects.buffers,
-        ...vertexArrays.flatMap(({ elementBuffer, buffers, fixed }) => [elementBuffer, ...buffers, ...fixedList(fixed).map(({ buffer }) => buffer)]),
+        ...vertexArrays.flatMap(({ elementBuffer, buffers, fixed }) => [elementBuffer, ...buffers, ...fixedArraysOf(fixed).map(({ buffer }) => buffer)]),
     ])].filter(buffer => buffer !== null);
     const place = (buffer: GLBuffer | null): number => buffer ? buffers.indexOf(buffer) : -1;
     const saved: SavedObjects = {
@@ -169,7 +167,7 @@ export function saveObjects(objects: GLObjects): SaveValue {
         vertexArrays: vertexArrays.map(array => ({
             ...array, elementBuffer: place(array.elementBuffer), buffers: array.buffers.map(place),
             size: array.size.slice(), type: array.type.slice(), stride: array.stride.slice(), pointer: array.pointer.slice(),
-            fixed: fixedList(array.fixed).map(({ address: _, ...pointer }) => ({ ...pointer, buffer: place(pointer.buffer) })),
+            fixed: fixedArraysOf(array.fixed).map(({ address: _, ...pointer }) => ({ ...pointer, buffer: place(pointer.buffer) })),
         })),
         vertexArray: objects.vertexArray.name,
         attributeBits: objects.attributeBits.slice(),
@@ -231,7 +229,7 @@ export function restoreObjects(ctx: OpenGLContext, value: SaveValue): void {
         array.stride.set(entry.stride);
         array.pointer.set(entry.pointer);
         entry.buffers.forEach((place, i) => { array.buffers[i] = bufferAt(place); });
-        fixedList(array.fixed).forEach((pointer, i) => { Object.assign(pointer, entry.fixed[i], { buffer: bufferAt(entry.fixed[i].buffer) }); });
+        fixedArraysOf(array.fixed).forEach((pointer, i) => { Object.assign(pointer, entry.fixed[i], { buffer: bufferAt(entry.fixed[i].buffer) }); });
     }
     useVertexArray(ctx, objects.vertexArrays.get(saved.vertexArray) ?? objects.defaultVertexArray);
     objects.attributeBits.set(saved.attributeBits);
@@ -266,4 +264,12 @@ export function objectsOfOldState(objects: GLObjects, context: Readonly<Record<s
     const arrays = [context.vertexArray, context.normalArray, context.colorArray, ...context.texCoordArrays as SaveValue[]];
     saved.vertexArrays[0].fixed = arrays.map(array => ({ ...array as unknown as SavedFixedArray, buffer: -1 }));
     return saved as unknown as SaveValue;
+}
+
+/** Gives a save from before version 13, which had two sets of coordinates and nothing behind them, every array. */
+export function withEveryFixedArray(value: SaveValue): SaveValue {
+    const saved = value as unknown as SavedObjects;
+    const fresh = fixedArraysOf(createVertexArray(0).fixed).map(({ address: _, ...pointer }): SavedFixedArray => ({ ...pointer, buffer: -1 }));
+    const vertexArrays = saved.vertexArrays.map(array => ({ ...array, fixed: [...array.fixed, ...fresh.slice(array.fixed.length)] }));
+    return { ...saved, vertexArrays } as unknown as SaveValue;
 }

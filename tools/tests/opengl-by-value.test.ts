@@ -29,7 +29,7 @@ function outcome(calls: (r: Rig) => void): unknown {
     expect(r.call("glGetError")).toBe(0);
     const ctx = r.context();
     return {
-        color: [...ctx.currentColor], normal: [...ctx.currentNormal], coordinates: ctx.currentTexCoord.slice(0, 2).map(value => [...value]),
+        color: [...ctx.currentColor], secondary: [...ctx.currentSecondaryColor], normal: [...ctx.currentNormal], coordinates: ctx.currentTexCoord.slice(0, 2).map(value => [...value]),
         raster: [ctx.rasterPosX, ctx.rasterPosY, ctx.rasterPosZ, ctx.rasterPosW].map(Math.fround),
         generic: [...ctx.objects.attributeFloats], drawn: Array.from(ctx.vertArena.data.subarray(0, ctx.vertArena.used)),
     };
@@ -84,7 +84,7 @@ test("matrices and depths are the same from floats and from doubles", () => {
 });
 
 const FAMILIES: readonly [family: string, sizes: readonly number[], before: readonly number[]][] = [
-    ["glVertex", [2, 3, 4], []], ["glColor", [3, 4], []], ["glNormal", [3], []], ["glTexCoord", [1, 2, 3, 4], []],
+    ["glVertex", [2, 3, 4], []], ["glColor", [3, 4], []], ["glSecondaryColor", [3], []], ["glNormal", [3], []], ["glTexCoord", [1, 2, 3, 4], []],
     ["glMultiTexCoord", [1, 2, 3, 4], [TEXTURE1]], ["glRasterPos", [2, 3, 4], []], ["glVertexAttrib", [1, 2, 3, 4], [3]],
 ];
 

@@ -24,6 +24,7 @@ import { captureTouchPointerState, restoreTouchPointerState } from './touch-poin
 import { captureOwnerDrawScratch, restoreOwnerDrawScratch } from './owner-draw';
 import { captureNotifyScratch, restoreNotifyScratch } from './control-notify';
 import type { DeferredWindowPosEntry } from '../../winapi/user32/window-pos';
+import { sentMessagesInFlight } from '../../winapi/user32/sent-messages';
 import { captureWindowPosState, restoreWindowPosState, type WindowPosState } from './window';
 import { captureSystemCursorHandles, restoreSystemCursorHandles } from './system-cursors';
 import { controlGestureInProgress, getWheelScrollLines, setWheelScrollLines } from './control-interaction';
@@ -130,6 +131,7 @@ function refuseUnsupported(): void {
         if (count > 0) throw new Error(`user32: ${name} controls are not part of a v1 savestate`);
     }
     if (activeDialogs.size > 0) throw new Error('user32: a modal dialog is open');
+    if (sentMessagesInFlight()) throw new Error('user32: a message sent to another thread is on its way');
     if (pendingDialogCommandFor()) throw new Error('user32: a dialog command is pending');
     if (pendingChromeDeadlineCount() > 0) throw new Error('user32: a dialog is waiting for its first paint');
     const gesture = controlGestureInProgress();
