@@ -172,6 +172,7 @@ export function textureObject(ctx: OpenGLContext, id: number): GLTextureObject {
     if (!texture) ctx.textures.set(id, texture = createTexture(id));
     return texture;
 }
+
 export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkImplementation> {
     const exports: Record<string, ThunkImplementation> = {};
     /** @transient(diagnostic counter that limits log output) */
