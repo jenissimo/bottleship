@@ -153,7 +153,7 @@ async function resolveBundle(requested: string): Promise<string | null> {
     return info?.isFile() ? real : null;
 }
 
-Bun.serve({
+const server = Bun.serve({
     port: PORT,
     hostname: "0.0.0.0",
     async fetch(req) {
@@ -208,6 +208,6 @@ Bun.serve({
     },
 });
 
-console.log(`Serving ${DIST} on http://0.0.0.0:${PORT}`);
+console.log(`Serving ${DIST} on http://0.0.0.0:${server.port}`);
 if (APPS) console.log(`  /apps/* → ${APPS}`);
 console.log(`  auth: ${AUTH_ENABLED ? `Basic (user "${AUTH_USER}")` : "disabled"}`);

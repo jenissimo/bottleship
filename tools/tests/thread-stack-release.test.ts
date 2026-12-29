@@ -17,6 +17,7 @@ import {
 import {
     guestCodeInvalidationStats, resetGuestCodeInvalidationState,
 } from "../../src/worker/core/memory/guest-code";
+import { preemptionManager } from "../../src/worker/core/cpu/preemption-manager";
 
 const MB = 1024 * 1024;
 const GUARD = 0x1000;
@@ -178,13 +179,22 @@ describe("scheduler/thread-stack release — footprint", () => {
         // A fresh stack does NOT need an invalidation (virgin VA); a recycled one does —
         // guests execute SEH trampolines on their own stacks. Differential, because
         // writeThreadExitStub invalidates on every CreateThread either way.
-        resetGuestCodeInvalidationState();
-        const id2 = spawn(s, mem);
-        const reusedRanges = guestCodeInvalidationStats().deferred;
-        resetGuestCodeInvalidationState();
-        spawn(s, mem);
-        const freshRanges = guestCodeInvalidationStats().deferred;
-        resetGuestCodeInvalidationState();
+        const manager = preemptionManager as unknown as { wasmExports: unknown };
+        const saved = manager.wasmExports;
+        const rangesOf = (work: () => void): number => {
+            resetGuestCodeInvalidationState();
+            work();
+            return guestCodeInvalidationStats().ranges;
+        };
+        let id2 = 0, reusedRanges = 0, freshRanges = 0;
+        try {
+            manager.wasmExports = { jit_dirty_cache() {} };
+            reusedRanges = rangesOf(() => { id2 = spawn(s, mem); });
+            freshRanges = rangesOf(() => { spawn(s, mem); });
+        } finally {
+            manager.wasmExports = saved;
+            resetGuestCodeInvalidationState();
+        }
 
         expect(thread(s, id2).stackBase).toBe(base);
         expect(mem[base + 64]).toBe(0);

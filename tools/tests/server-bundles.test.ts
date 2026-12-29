@@ -57,19 +57,30 @@ async function rawStatus(base: string, rawPath: string): Promise<number> {
 
 interface Running { base: string; stop(): Promise<void> }
 const running: Running[] = [];
-let nextPort = 20000 + Math.floor(Math.random() * 20000);
+
+/** The port the server names once it listens. Its output is read to the end, so it never writes into a closed pipe. */
+function portOf(output: ReadableStream<Uint8Array>): Promise<string> {
+    return new Promise((resolve, reject) => {
+        void (async () => {
+            let text = "";
+            const decoder = new TextDecoder();
+            for await (const bytes of output) {
+                text += decoder.decode(bytes, { stream: true });
+                const port = /^Serving .*:(\d+)\s*$/m.exec(text)?.[1];
+                if (port) resolve(port);
+            }
+            reject(new Error("the server ended before it listened"));
+        })();
+    });
+}
 
 async function start(env: Record<string, string> = {}): Promise<Running> {
-    const port = nextPort++;
     const proc = Bun.spawn(["bun", SERVER], {
-        env: { ...process.env, PORT: String(port), BS_DIST_DIR: dist, BS_APPS_DIR: apps, ...env },
-        stdout: "ignore", stderr: "ignore",
+        env: { ...process.env, PORT: "0", BS_DIST_DIR: dist, BS_APPS_DIR: apps, ...env },
+        stdout: "pipe", stderr: "ignore",
     });
+    const port = await portOf(proc.stdout);
     const base = `http://127.0.0.1:${port}`;
-    for (let i = 0; i < 100; i++) {
-        try { if ((await fetch(`${base}/healthz`)).ok) break; } catch { /* not up yet */ }
-        await Bun.sleep(50);
-    }
     const r = { base, stop: async () => { proc.kill(); await proc.exited; } };
     running.push(r);
     return r;
@@ -129,7 +140,7 @@ describe("/apps", () => {
         expect((await fetch(base + "/apps/ok.wgb")).headers.get("content-type")).toBe("application/octet-stream");
     });
     test("a missing apps folder stops the server with a clear message instead of a stack trace", async () => {
-        const proc = Bun.spawn(["bun", SERVER], { env: { ...process.env, PORT: String(nextPort++), BS_DIST_DIR: dist, BS_APPS_DIR: path.join(root, "nope") }, stdout: "ignore", stderr: "pipe" });
+        const proc = Bun.spawn(["bun", SERVER], { env: { ...process.env, PORT: "0", BS_DIST_DIR: dist, BS_APPS_DIR: path.join(root, "nope") }, stdout: "ignore", stderr: "pipe" });
         expect(await proc.exited).toBe(1);
         expect(await new Response(proc.stderr).text()).toContain("does not exist or cannot be read");
     });
