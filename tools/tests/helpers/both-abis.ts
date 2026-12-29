@@ -22,6 +22,7 @@ import { createWindowExports } from "../../../src/worker/modules/user32/window";
 import { installUser32WindowObservers } from "../../../src/worker/modules/user32/window-observers";
 import type { VirtualFileSystem } from "../../../src/worker/runtime/filesystem/vfs";
 import { InputManager } from "../../../src/worker/runtime/input/input-manager";
+import { TimeService } from "../../../src/worker/runtime/time";
 import { WindowManager } from "../../../src/worker/runtime/windowing/window-manager";
 import type { GuestKernel, GuestMemory } from "../../../src/worker/winapi/guest";
 import { exports32, memory32 } from "../../../src/worker/winapi/guest32";
@@ -505,6 +506,10 @@ export function guestRigs(): readonly (readonly [string, (files?: VirtualFileSys
         Object.assign(system, { scheduler, process, fileSystem, windowManager, inputManager, hostViewSelector, hostViewRect });
     });
     return ([["i386", i386], ["AMD64", amd64]] as const).map(([name, create]) => [name, files => {
+        // Timeouts need a clock that runs, whatever the file before this one left, unless the test has set it.
+        const clock = TimeService.getInstance();
+        clock.useWallTime();
+        if (clock.getMode() === "realtime") clock.resetForGameSwitch();
         // One worker runs one program, so these are the state of the module.
         resetUser32SharedState();
         resetUserAtoms();
