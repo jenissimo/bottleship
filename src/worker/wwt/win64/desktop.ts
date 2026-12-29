@@ -19,7 +19,9 @@ import { DESTROY_EXPORTS, endThreadWindows } from "../../winapi/user32/destroy";
 import { FAMILY_EXPORTS } from "../../winapi/user32/family";
 import { MSG, POST_EXPORTS, writeMessage } from "../../winapi/user32/messages";
 import { DPI_AWARENESS_EXPORTS, METRIC_EXPORTS } from "../../winapi/user32/metrics";
-import type { Sending } from "../../winapi/user32/sending";
+import { REPLY_EXPORTS, SEND_EXPORTS } from "../../winapi/user32/send-message";
+import type { Called, Sending, Sent } from "../../winapi/user32/sending";
+import { exchange, hasSentMessages, otherThread, resetSentMessages, takeSentMessages } from "../../winapi/user32/sent-messages";
 import { positionOf, showWindow, SHOW_WINDOW_EXPORTS, sizeOf } from "../../winapi/user32/show-window";
 import { USER_ATOM_EXPORTS, resetUserAtoms } from "../../winapi/user32/user-atoms";
 import type { WindowGuest, WindowScreen } from "../../winapi/user32/user-guest";
@@ -40,7 +42,7 @@ import { readString } from "./modules";
 import { defineSending, defineShared } from "./shared";
 
 const WM_CREATE = 1, WM_MOVE = 3, WM_SIZE = 5, WM_PAINT = 15;
-const WM_SETCURSOR = 0x20;
+const WM_SETCURSOR = 0x20, WM_QUIT = 0x12;
 const WM_NCCREATE = 0x81, WM_KEYDOWN = 0x100, WM_CHAR = 0x102;
 const CW_USEDEFAULT = -2147483648;
 const WS_POPUP = 0x80000000, WS_CHILD = 0x40000000, WS_MINIMIZE = 0x20000000, WS_VISIBLE = 0x10000000, WS_MAXIMIZE = 0x01000000;
@@ -102,22 +104,47 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, pro
         return { address: BigInt(address), args: [BigInt(hwnd), BigInt(message), wp, lp], complete };
     }
     function converse<Result>(conversation: Sending<Result>, finish: (result: Result) => Win64Result): Win64Result {
-        const advance = (answer: bigint): Win64Result => {
-            let step = conversation.next(Number(BigInt.asUintN(32, answer)));
-            while (!step.done) {
-                const { hwnd, message, wParam, lParam, notify } = step.value;
-                if (receives(hwnd)) {
-                    if (!notify || windows.getWindowOwnerThread(hwnd) === machine.activeContext.tid) {
-                        return send(hwnd, message, BigInt(wParam), BigInt(lParam), advance);
+        // Waiting for another thread is a conversation inside this one, the innermost one last.
+        const inner: Sending[] = [];
+        const advance = (result: bigint): Win64Result => {
+            guest.upper = Number(BigInt.asUintN(64, result) >> 32n);
+            let answer = Number(BigInt.asUintN(32, result));
+            for (;;) {
+                let sent: Sent | Called;
+                const waiting = inner.at(-1);
+                if (waiting) {
+                    const step = waiting.next(answer);
+                    if (step.done) {
+                        inner.pop();
+                        answer = step.value;
+                        continue;
                     }
-                    windows.postMessage(hwnd, message, wParam, lParam);
+                    sent = step.value;
+                } else {
+                    const step = conversation.next(answer);
+                    if (step.done) return finish(step.value);
+                    sent = step.value;
                 }
-                step = conversation.next(0);
+                if ("address" in sent) return { address: BigInt(sent.address), args: sent.args.map(BigInt), complete: advance };
+                answer = guest.upper = 0;
+                const { hwnd, message, wParam, lParam, upper, notify } = sent;
+                if (!receives(hwnd)) continue;
+                const other = otherThread(guest, hwnd);
+                if (other === 0) {
+                    return send(hwnd, message, BigInt(upper?.wParam ?? 0) << 32n | BigInt(wParam), BigInt(upper?.lParam ?? 0) << 32n | BigInt(lParam), advance);
+                }
+                if (notify) windows.postMessage(hwnd, message, wParam, lParam);
+                else inner.push(exchange(guest, machine.activeContext.tid, other, sent));
             }
-            return finish(step.value);
         };
         return advance(0n);
     }
+    /** `result` if it is there, or what the procedures make of it, given to `next`. */
+    const whenDone = (result: Win64Result, next: (value: bigint | number | void) => Win64Result): Win64Result =>
+        typeof result === "object" ? { ...result, complete: value => whenDone(result.complete(value), next) } : next(result);
+    /** A function that takes messages runs first what other threads have sent here. */
+    const taking = (tid: number, next: () => Win64Result): Win64Result =>
+        hasSentMessages(tid) ? converse(takeSentMessages(guest, tid), () => taking(tid, next)) : next();
     /** The end of CreateWindowEx: the window hears of its size and becomes visible. False if a procedure has destroyed it. */
     function* appear(view: WindowView, command: number | undefined): Sending<boolean> {
         const hwnd = view.handle, exists = () => views.get(hwnd) === view;
@@ -197,13 +224,15 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, pro
         // Timers and dialogs of ours do not exist here.
         retire() {},
         forget: drop,
+        pause: (event: number, timeoutMs: number) => ({ address: Number(imports.resolve("kernel32.dll", "WaitForSingleObject")), args: [event, timeoutMs] }),
+        interrupt: (thread: number) => { windows.interruptWait(thread); },
     });
     defineShared(imports, "user32.dll", guest, {
         ...CLIPBOARD_EXPORTS, ...METRIC_EXPORTS, ...DPI_AWARENESS_EXPORTS, ...USER_ATOM_EXPORTS, ...POST_EXPORTS,
-        ...WINDOW_EXPORTS, ...CURSOR_EXPORTS, ...CLASS_EXPORTS, ...FAMILY_EXPORTS, ...WINDOW_LONG_EXPORTS,
+        ...WINDOW_EXPORTS, ...CURSOR_EXPORTS, ...CLASS_EXPORTS, ...FAMILY_EXPORTS, ...WINDOW_LONG_EXPORTS, ...REPLY_EXPORTS,
     });
     defineSending(imports, "user32.dll", guest, {
-        ...ACTIVATION_EXPORTS, ...WINDOW_POS_EXPORTS, ...SHOW_WINDOW_EXPORTS, ...DESTROY_EXPORTS, ...WINDOW_TEXT_EXPORTS,
+        ...ACTIVATION_EXPORTS, ...WINDOW_POS_EXPORTS, ...SHOW_WINDOW_EXPORTS, ...DESTROY_EXPORTS, ...WINDOW_TEXT_EXPORTS, ...SEND_EXPORTS,
     }, converse);
     windows.registerActivationObserver(recordLastActive);
     user("GetKeyState", c => input.getKeyState(c.u32(0)));
@@ -261,6 +290,37 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, pro
         return 1;
     }
 
+    let disposed = false;
+    const poll = () => {
+        input.poll();
+        raw.poll();
+    };
+    const hasIncoming = (tid: number, min = 0, max = 0) => hasSentMessages(tid) || windows.hasMessages(min, max, tid) || exits.has(tid);
+    /** Sleeps until there is something for the thread to take. Nobody wakes it for the state of the devices, so it looks from time to time. */
+    const untilMessage = imports.thunk(c => {
+        const tid = c.u32(0), min = c.u32(1), max = c.u32(2);
+        machine.suspendAsync((async () => {
+            while (!disposed && !hasIncoming(tid, min, max)) {
+                await windows.waitForMessage(tid, min, max, false);
+                poll();
+            }
+            return 1;
+        })());
+    }, "wait for a message");
+    const sleep = (tid: number, min: number, max: number, complete: Procedure): Win64Result =>
+        ({ address: untilMessage, args: [BigInt(tid), BigInt(min), BigInt(max)], complete });
+    const getMessage = (ptr: number, min: number, max: number, tid: number): Win64Result => {
+        poll();
+        return taking(tid, () => whenDone(retrieve(ptr, true, min, max, tid),
+            found => found ? +(memory.u32(ptr + MSG[8].message) !== WM_QUIT) : sleep(tid, min, max, () => getMessage(ptr, min, max, tid))));
+    };
+    user("WaitMessage", c => {
+        const tid = memory.u32(c.teb + 0x48n);
+        poll();
+        // A sent message ends the wait too: the program takes it with the next function.
+        return hasIncoming(tid) ? 1 : sleep(tid, 0, 0, () => 1);
+    });
+
     for (const suffix of ["W", "A"]) {
         const wide = suffix === "W";
         user("CreateWindowEx" + suffix, c => {
@@ -307,9 +367,14 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, pro
         user("PeekMessage" + suffix, c => {
             const ptr = c.ptr(0);
             if (!memory.valid(ptr, MSG[8].size, WRITE)) return fail(c, 998);
-            input.poll();
-            raw.poll();
-            return retrieve(ptr, !!(c.u32(4) & 1), c.u32(2), c.u32(3), memory.u32(c.teb + 0x48n));
+            const remove = !!(c.u32(4) & 1), min = c.u32(2), max = c.u32(3), tid = memory.u32(c.teb + 0x48n);
+            poll();
+            return taking(tid, () => retrieve(ptr, remove, min, max, tid));
+        });
+        user("GetMessage" + suffix, c => {
+            const ptr = c.ptr(0);
+            if (!memory.valid(ptr, MSG[8].size, WRITE)) return fail(c, 998) - 1;
+            return getMessage(ptr, c.u32(2), c.u32(3), memory.u32(c.teb + 0x48n));
         });
         user("DispatchMessage" + suffix, c => {
             const v = memory.view(c.arg(0), MSG[8].size);
@@ -326,6 +391,8 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, pro
         quit,
         endThread: (tid: number) => { endThreadWindows(guest, tid); },
         dispose() {
+            disposed = true;
+            resetSentMessages();
             exits.clear();
             dialogs.dispose();
             resetClipboard();

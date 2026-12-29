@@ -497,7 +497,7 @@ export class MessageQueue {
     // the pointer's whole path); retrieved separately, each new move's copy jumped ahead
     // of the still-pending move and starved it.
     private moveSetCursor: Map<number, PendingMessage> = new Map();
-    private waiters: Array<{ deliver: (msg: Message) => void; settled: boolean; threadId: number; msgMin: number; msgMax: number }> = [];
+    private waiters: Array<{ deliver: (msg: Message) => void; settled: boolean; threadId: number; take: () => Message | null }> = [];
 
     // Wake-reason telemetry: classifies how each waitForMessage park ends —
     // a real message delivered via drainWaiters (by msg type), a coalesced/paint
@@ -1086,11 +1086,13 @@ export class MessageQueue {
         return ids;
     }
 
-    waitForMessage(callerThreadId = 0, msgMin = 0, msgMax = 0): Promise<Message> {
+    /** With `remove` false the message stays in the queue. */
+    waitForMessage(callerThreadId = 0, msgMin = 0, msgMax = 0, remove = true): Promise<Message> {
+        const take = (): Message | null => remove ? this.dequeue(msgMin, msgMax, callerThreadId) : this.peek(msgMin, msgMax, callerThreadId);
         // Check all sources: discrete input, coalesced mouse moves, pending paint.
         // GetMessageW processes one message per call then returns to frame work —
         // no tight-spin risk from draining coalesced mouse moves here.
-        const msg = this.dequeue(msgMin, msgMax, callerThreadId);
+        const msg = take();
         if (msg) {
             return Promise.resolve(msg);
         }
@@ -1100,7 +1102,7 @@ export class MessageQueue {
         // Only poll once (not in a loop) to avoid WM_MOUSEMOVE spin.
         if (this.inputPollCallback) {
             this.inputPollCallback();
-            const afterPoll = this.dequeue(msgMin, msgMax, callerThreadId);
+            const afterPoll = take();
             if (afterPoll) {
                 return Promise.resolve(afterPoll);
             }
@@ -1114,8 +1116,7 @@ export class MessageQueue {
             const waiterObj = {
                 settled: false,
                 threadId: callerThreadId,
-                msgMin,
-                msgMax,
+                take,
                 deliver: (msg: Message) => {
                     if (waiterObj.settled) return;
                     waiterObj.settled = true;
@@ -1134,7 +1135,7 @@ export class MessageQueue {
                     this.waiters.splice(idx, 1);
                 }
                 // On timeout, deliver any coalesced mouse move or paint
-                const pending = this.dequeue(msgMin, msgMax, callerThreadId);
+                const pending = take();
                 if (pending) {
                     this.recordWake('timeout-pending', pending.message, parkStart);
                     resolve(pending);
@@ -1158,10 +1159,10 @@ export class MessageQueue {
     }
 
     /**
-     * Wake up all waiting message handlers with WM_NULL
+     * Wake up all waiting message handlers with WM_NULL, or only those of one thread.
      * Used when pausing the emulator to prevent blocking
      */
-    wakeWaiters(): void {
+    wakeWaiters(threadId?: number): void {
         const wmNull: Message = {
             hwnd: 0,
             message: 0x0000, // WM_NULL
@@ -1173,8 +1174,8 @@ export class MessageQueue {
         };
 
         // Resolve all waiters with WM_NULL
-        const waiters = this.waiters.slice(); // Copy array to avoid modification during iteration
-        this.waiters = [];
+        const waiters = threadId === undefined ? this.waiters : this.waiters.filter(waiter => waiter.threadId === threadId);
+        this.waiters = this.waiters.filter(waiter => !waiters.includes(waiter));
         for (const waiter of waiters) {
             waiter.deliver(wmNull);
         }
@@ -1266,7 +1267,7 @@ export class MessageQueue {
         while (i < this.waiters.length) {
             const waiter = this.waiters[i];
             if (waiter.settled) { this.waiters.splice(i, 1); continue; }
-            const msg = this.dequeue(waiter.msgMin, waiter.msgMax, waiter.threadId);
+            const msg = waiter.take();
             if (msg) {
                 this.waiters.splice(i, 1);
                 waiter.deliver(msg);

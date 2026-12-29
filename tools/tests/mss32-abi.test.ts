@@ -210,11 +210,16 @@ describe("MSS32 Miles ABI fixes", () => {
         try {
             const exports = createStreamExports(ctx);
             const open = exports["_AIL_open_stream@12"]!;
-            const name = (id: number) => {
+            const name = (id: number | string) => {
                 memory.set(new TextEncoder().encode("\\".repeat(4) + id + "\0"), 0x100);
                 return 0x100;
             };
-            expect(await open({} as never, memory, [0x10, name(1), 0])).toBe(0);
+            for (const refused of [1, "", "x327764", "327764,11", "327764,0.wav"]) expect(await open({} as never, memory, [0x10, name(refused), 0])).toBe(0);
+            for (const [end, dataEnd] of [[",56.wav", 176], [",48.wav", 172], [",-1", 176], [".wav", 176]] as const) {
+                const sized = await open({} as never, memory, [0x10, name(327764 + end), 0]) as number;
+                expect(ctx.streams.get(sized)?.source?.dataEnd).toBe(dataEnd);
+                exports["_AIL_close_stream@4"]!({} as never, memory, [sized]);
+            }
             const id = await open({} as never, memory, [0x10, name(327764), 0]) as number;
             const stream = ctx.streams.get(id);
             expect(stream?.source?.dataStart).toBe(pcmOffset);

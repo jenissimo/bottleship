@@ -8,6 +8,7 @@ import { installWwtHypercall } from "../../src/worker/wwt/hypercall";
 import { BottleShipMachine } from "../../src/worker/wwt/machine";
 import { WwtCompiler } from "../../src/worker/wwt/translator";
 import { installFakeOpfs } from "./fixtures/fake-opfs";
+import { runGuest } from "./helpers/run-guest";
 
 const LIMIT = 4 << 20;
 const PAGE = 0x1000;
@@ -241,7 +242,7 @@ async function launch(onPhase?: (phase: string) => void) {
             output.length = 0;
             core.enterProtectedMode({ eip: ENTRY, esp: STACK, gdtBase: 0, idtBase: 0 });
             core.reg32[2] = PORT;
-            for (let i = 0; i < 8 && !output.length; i++) core.main_loop();
+            runGuest(core, () => output.length > 0);
             expect(core.reg32[4]).toBe(STACK);
             return output[0];
         },
@@ -344,7 +345,7 @@ test("read-only code that a host call makes writable sees its own next write", a
         });
         core.enterProtectedMode({ eip: CALLER, esp: STACK, gdtBase: 0, idtBase: 0 });
         core.reg32[2] = PORT;
-        for (let i = 0; i < 8 && output.length < 2; i++) core.main_loop();
+        runGuest(core, () => output.length >= 2);
         expect(output).toEqual([0, 5]);
     } finally { machine.dispose(); }
 });

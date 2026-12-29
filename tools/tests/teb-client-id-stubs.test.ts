@@ -13,6 +13,7 @@ import { TebManager } from "../../src/worker/core/teb-manager";
 import { System } from "../../src/worker/core/system";
 import { adoptProcessIdentity, getProcessIdentity } from "../../src/worker/core/process-identity";
 import { exports as processApi } from "../../src/worker/modules/kernel32/process/process";
+import { runGuest } from "./helpers/run-guest";
 
 const asset = (path: string) => Bun.file(new URL(`../../public/${path}`, import.meta.url)).arrayBuffer();
 const RAM = 4 << 20, STACK = 0x40000, DONE = 0x21000;
@@ -56,7 +57,7 @@ describe("ClientId stubs", () => {
                 new DataView(mem.buffer, mem.byteOffset).setUint32(STACK - 4, DONE, true);
                 cpu.reg32.set([0xdead, 0x0c0c0c0c, 0x0d0d0d0d, 0x0b0b0b0b, STACK - 4, 0x0e0e0e0e, 0x51515151, 0x71717171]);
                 cpu.instruction_pointer[0] = stub;
-                for (let i = 0; i < 8 && answer < 0; i++) cpu.main_loop();
+                runGuest(cpu, () => answer >= 0);
                 expect(cpu.reg32[4]! >>> 0).toBe(STACK);
                 expect([1, 3, 5, 6, 7].map((r) => cpu.reg32[r]! >>> 0))
                     .toEqual([0x0c0c0c0c, 0x0b0b0b0b, 0x0e0e0e0e, 0x51515151, 0x71717171]);

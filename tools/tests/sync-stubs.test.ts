@@ -17,6 +17,7 @@ import { TEB_OFFSETS } from "../../src/worker/core/teb-manager";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { Scheduler } from "../../src/worker/core/scheduler/scheduler";
 import { System } from "../../src/worker/core/system";
+import { runGuest } from "./helpers/run-guest";
 
 const asset = (path: string) => Bun.file(new URL(`../../public/${path}`, import.meta.url)).arrayBuffer();
 const RAM = 4 << 20, STACK = 0x40000, DONE = 0x21000, TEB = 0x50000, CS = 0x60000, WORD = 0x61000, GATE = 0x62000;
@@ -60,7 +61,7 @@ function run(stub: number, args: number[], eax = 0xdead): { value: number; trapp
     answer = -1; trapped = [];
     cpu.reg32.set([eax, 0, 0, 0x0b0b0b0b, esp, 0x0e0e0e0e, 0x51515151, 0x71717171]);
     cpu.instruction_pointer[0] = stub;
-    for (let i = 0; i < 8 && answer < 0; i++) cpu.main_loop();
+    runGuest(cpu, () => answer >= 0);
     expect([3, 4, 5, 6, 7].map((r) => cpu.reg32[r]! >>> 0)).toEqual([0x0b0b0b0b, STACK, 0x0e0e0e0e, 0x51515151, 0x71717171]);
     return { value: answer, trapped };
 }

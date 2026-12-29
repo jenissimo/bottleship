@@ -371,9 +371,14 @@ describe("window longs, text and parents on both ABIs", () => {
             expect(rig.call("SetWindowTextA", listening, text("Hi"))).toBe(1);
             expect(rig.call("GetWindowTextLengthA", listening)).toBe(2);
             // This one runs in the translator.
-            const peer = await rig.peer("SetWindowTextA", listening, text("There"));
-            expect(await peer.result()).toBe(1);
-            expect(windowTable.get(listening)!.title).toBe("There");
+            let title: string | undefined;
+            const peer = rig.thread((function* () {
+                const answer = yield ["SetWindowTextA", listening, text("There")];
+                title = windowTable.get(listening)!.title;
+                return answer;
+            })());
+            rig.windows.getWindow(listening)!.creatorThreadId = peer.id;
+            expect([await peer.result(), title]).toEqual([1, "There"]);
         });
     });
 });

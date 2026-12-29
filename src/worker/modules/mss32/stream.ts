@@ -160,12 +160,13 @@ export function createStreamExports(ctx: MSSContext): Record<string, ThunkImplem
 
         const handlePrefix = "\\".repeat(4);
         if (filenameStr?.startsWith(handlePrefix)) {
-            const handleText = filenameStr.slice(handlePrefix.length);
+            // `\\\\handle` or `\\\\handle,size`; what comes after it, such as ".mp3", is not read.
+            const [, handleText, sizeText] = /^(-?\d{1,10})(?:,(-?\d{1,10}))?(?!\d)/.exec(filenameStr.slice(handlePrefix.length)) ?? [];
             const id = Number(handleText);
-            const valid = /^-?\d{1,10}$/.test(handleText) && id >= -0x80000000 && id <= 0xffffffff;
+            const valid = id >= -0x80000000 && id <= 0xffffffff;
             const finish = (opened: boolean): number => {
                 if (!opened) {
-                    discardStream(ctx, stream, "invalid open file handle or unsupported embedded WAV");
+                    discardStream(ctx, stream, "invalid open file handle, or no audio that is supported");
                     return 0;
                 }
                 if (stream.pendingStart && !stream.isPlaying) {
@@ -174,7 +175,7 @@ export function createStreamExports(ctx: MSSContext): Record<string, ThunkImplem
                 }
                 return handle;
             };
-            const result = valid && openVfsStreamFromHandle(ctx, stream, id >>> 0);
+            const result = valid && openVfsStreamFromHandle(ctx, stream, id >>> 0, Number(sizeText ?? -1));
             return typeof result === "boolean" ? finish(result) : result.then<number>(finish);
         }
 

@@ -152,25 +152,29 @@ test("_lread parks a cold read and writes into current memory after growth; EOF 
     Mem.bind(() => memory);
     const stale = memory;
     const { resourceProvider: provider, fileSystem } = System.getInstance(), original = provider.getFileHandle;
-    const { readIntoSync, read } = fileSystem;
+    const { readIntoSync, readInto } = fileSystem;
     const file = new FileObject({ kind: "file", path: "C:\\cold.bin", position: 0, access: 0x80000000, source: "rom" });
     let resolve!: (bytes: Uint8Array) => void;
     const reading = new Promise<Uint8Array>(r => { resolve = r; });
     provider.getFileHandle = () => file;
     fileSystem.readIntoSync = () => null;
-    fileSystem.read = () => reading;
+    fileSystem.readInto = async (_file, target, offset) => {
+        const bytes = await reading;
+        (target as () => Uint8Array)().set(bytes, offset);
+        return bytes.length;
+    };
     try {
         const pending = fileIo._lread(null as any, memory, [42, 0x1000, 4]);
         expect(pending).toBeInstanceOf(Promise);
         memory = new Uint8Array(0x10000);
         resolve(new Uint8Array([9, 8, 7, 6]));
-        expect(await pending).toEqual({ value: 4 });
+        expect(await pending).toBe(4);
         expect(memory.slice(0x1000, 0x1004)).toEqual(new Uint8Array([9, 8, 7, 6]));
         expect(stale.slice(0x1000, 0x1004)).toEqual(new Uint8Array(4));
-        fileSystem.read = async () => new Uint8Array(0);
-        expect(await fileIo._lread(null as any, memory, [42, 0x1000, 4])).toEqual({ value: 0 });
+        fileSystem.readInto = async () => 0;
+        expect(await fileIo._lread(null as any, memory, [42, 0x1000, 4])).toBe(0);
     } finally {
         provider.getFileHandle = original;
-        Object.assign(fileSystem, { readIntoSync, read });
+        Object.assign(fileSystem, { readIntoSync, readInto });
     }
 });

@@ -3,6 +3,7 @@ import { WwtCpu } from "../../src/worker/wwt/cpu";
 import { installWwtHypercall } from "../../src/worker/wwt/hypercall";
 import { BottleShipMachine } from "../../src/worker/wwt/machine";
 import { WwtCompiler } from "../../src/worker/wwt/translator";
+import { runGuest } from "./helpers/run-guest";
 
 const LIMIT = 4 << 20;
 const PAGE = 0x1000;
@@ -288,7 +289,7 @@ test("WwtCpu host invalidation ends transient ownership even if the same bytes r
             done = false;
             core.enterProtectedMode({ eip: START, esp, gdtBase: 0, idtBase: 0 });
             core.reg32[2] = 0x1234;
-            for (let i = 0; i < 8 && !done; i++) core.main_loop();
+            runGuest(core, () => done);
             expect(done).toBe(true);
             expect(core.reg32[4]).toBe(esp);
         };

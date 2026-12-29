@@ -369,8 +369,6 @@ export class VirtualFileSystem {
      * holds its path's epoch cell, so the check stays a property compare.
      */
     private windowEpochs = new Map<string, { e: number }>();
-    /** Rate limit for the stale-window tripwire (see reportStaleWindow). */
-    private staleWindowReports = 0;
 
     currentDir = "C:\\";
     /** The folder of the program that the bundle starts, with its backslash. */
@@ -1045,7 +1043,7 @@ export class VirtualFileSystem {
             return buffered;
         }
 
-        if (handle.source === "rom") {
+        if (this.sourceOf(handle) === "rom") {
             const rom = this.readRomSync(handle, length);
             if (rom !== null) return rom;
         }
@@ -1290,7 +1288,7 @@ export class VirtualFileSystem {
             return buffered.length;
         }
 
-        if (handle.source === "rom") {
+        if (this.sourceOf(handle) === "rom") {
             const rom = this.readRomSync(handle, length);
             if (rom !== null) {
                 target.set(rom, targetOffset);
@@ -1416,6 +1414,7 @@ export class VirtualFileSystem {
             const written = this.overlay.writeFileSync(handle.path, offset, data);
             if (written < 0) return -1;
             if (handle.source === "rom") handle.source = "overlay";
+            this.bumpEpochOf(handle);
             if (written > 0) this.publishWrite(handle, sizeBefore, offset + written);
             // Harness fileWritten event (gated — this is the hot guest-write path).
             if (harnessBus.fileEvents && written > 0) harnessBus.emit("fileWritten", { path: handle.path, offset, length: written, sync: true });
@@ -1459,6 +1458,7 @@ export class VirtualFileSystem {
                 ? overlay.writeFileSync(handle.path, offset, payload)
                 : await overlay.writeFile(handle.path, offset, payload);
             this.checkMount(generation);
+            this.bumpEpochOf(handle);
             const writeTime = performance.now() - writeStart;
             if (written > 0) this.publishWrite(handle, sizeBefore, offset + written);
             if (harnessBus.fileEvents && written > 0) harnessBus.emit("fileWritten", { path: handle.path, offset, length: written, sync: false });
@@ -1887,21 +1887,11 @@ export class VirtualFileSystem {
             if (n < ovLen) return copied;
         }
         if (copied < toRead && offset + copied >= overlaySize) {
-            const romOff = offset + copied;
-            const romLen = toRead - copied;
-            const romBuf = new Uint8Array(romLen);
-            const fake: VfsFileHandle = {
-                kind: "file",
-                path: full,
-                position: romOff,
-                access: 0,
-                source: "rom",
-            };
-            const romRead = this.readIntoSync(fake, romBuf, 0, romLen) ?? 0;
-            if (romRead > 0) {
-                target.set(romBuf.subarray(0, romRead), targetOffset + copied);
-                copied += romRead;
-            }
+            const shipped: VfsFileHandle = { kind: "file", path: full, position: offset + copied, access: 0, source: "rom" };
+            const rom = this.readRomSync(shipped, toRead - copied);
+            if (rom === null) return null;
+            target.set(rom, targetOffset + copied);
+            copied += rom.length;
         }
         return copied;
     }
@@ -2534,21 +2524,19 @@ export class VirtualFileSystem {
         ref.e = (ref.e + 1) | 0;
     }
 
+    /** As bumpWindowEpoch, for a write through `handle`: other handles of the file may have a window on the old bytes. */
+    private bumpEpochOf(handle: VfsFileHandle): void {
+        const ref = handle.epochRef ??= this.epochRefFor(handle.path);
+        ref.e = (ref.e + 1) | 0;
+    }
+
     /**
-     * Tripwire for the whole "window lies" class: a window that outlived its bytes
-     * would otherwise return plausible-looking stale data at full length, which is
-     * indistinguishable from a correct read at every layer above. Say so out loud.
+     * Where the bytes of an open file are. The first write to a shipped file moves it into the overlay, also
+     * for the handles that others have of it. An epoch of 0 says that nobody has changed the file.
      */
-    private reportStaleWindow(handle: VfsFileHandle): void {
-        if (this.staleWindowReports >= 16) return;
-        this.staleWindowReports++;
-        Logger.warn(
-            LogCategory.SYSTEM,
-            `VFS: stale read window discarded for "${handle.path}" ` +
-            `(window epoch=${handle.bufferEpoch}, current=${this.epochOf(handle)}, ` +
-            `offset=${handle.bufferOffset}, position=${handle.position}) — ` +
-            `the file was truncated/replaced while this handle held a window`,
-        );
+    private sourceOf(handle: VfsFileHandle): VfsFileHandle["source"] {
+        if (handle.source === "rom" && this.epochOf(handle) !== 0 && this.overlay?.hasFile(handle.path)) handle.source = "overlay";
+        return handle.source;
     }
 
     /**
@@ -2571,7 +2559,6 @@ export class VirtualFileSystem {
             return null;
         }
         if (handle.bufferEpoch !== this.epochOf(handle)) {
-            this.reportStaleWindow(handle);
             this.invalidateReadWindow(handle);
             return null;
         }
@@ -2623,7 +2610,7 @@ export class VirtualFileSystem {
             return new Uint8Array();
         }
 
-        const raw = (handle.source === "overlay" && this.overlay)
+        const raw = (this.sourceOf(handle) === "overlay" && this.overlay)
             ? (this.overlayHasRomUnderlay(handle.path)
                 ? await this.readOverlayRomUnderlayAsync(handle.path, alignedStart, alignedLength)
                 : await this.overlay.readFile(handle.path, alignedStart, alignedLength))

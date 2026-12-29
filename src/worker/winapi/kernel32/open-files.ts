@@ -5,7 +5,7 @@ import type { VfsEntry, VfsFileHandle, VirtualFileSystem } from "../../runtime/f
 import { fail, type SharedExports } from "../guest";
 import { giveAttributeData } from "./attributes";
 import {
-    ACCESS_DENIED, ARCHIVE, BAD_LENGTH, DIRECTORY, INVALID_HANDLE, INVALID_PARAMETER, NEGATIVE_SEEK, NOACCESS, OPERATION_ABORTED, settle, storageError,
+    ACCESS_DENIED, ARCHIVE, BAD_LENGTH, DIRECTORY, INVALID_HANDLE, INVALID_PARAMETER, NEGATIVE_SEEK, NOACCESS, OPERATION_ABORTED, enqueue, settle,
     type FileGuest, type OpenedFile,
 } from "./file-guest";
 import { FileObject, rightsOf } from "./file-object";
@@ -85,22 +85,18 @@ function giveSize({ memory }: FileGuest, address: number, size: number): void {
     memory.setU32(address + 4, Math.floor(size / 0x100000000));
 }
 
-/** The result of `change`, which needs a handle that may write. It waits for the requests before it. */
-function changeFile(guest: FileGuest, handle: number, change: (files: VirtualFileSystem, file: VfsFileHandle) => Promise<void>): number {
+/** `done` when `change`, which needs a handle that may write, has succeeded. It waits for the requests before it. */
+function changeFile(
+    guest: FileGuest, handle: number, change: (files: VirtualFileSystem, file: VfsFileHandle) => Promise<void>, failed = 0, done = 1,
+): number {
     const { files } = guest, file = fileAt(guest, handle);
-    if (!file) return 0;
-    if (!(rightsOf(file.vfsHandle.access) & SHARE_WRITE)) return fail(guest, ACCESS_DENIED);
-    const generation = files.mountGeneration;
-    const run = () => files.mountGeneration === generation ? change(files, file.vfsHandle).then(() => 0) : Promise.resolve(OPERATION_ABORTED);
-    const work = (file.pending ? file.pending.then(run, run) : run()).catch(storageError).finally(() => {
-        if (file.pending === work) file.pending = undefined;
-    });
-    file.pending = work;
-    return settle(guest, work);
+    if (!file) return failed;
+    if (!(file.rights & SHARE_WRITE)) return fail(guest, ACCESS_DENIED, failed);
+    return settle(guest, enqueue(guest, file, () => change(files, file.vfsHandle).then(() => 0)), failed, done);
 }
 
-const setEndOfFile = (guest: FileGuest, handle: number): number =>
-    changeFile(guest, handle, (files, file) => files.truncateAt(file.path, files.tell(file)));
+export const setEndOfFile = (guest: FileGuest, handle: number, failed = 0, done = 1): number =>
+    changeFile(guest, handle, (files, file) => files.truncateAt(file.path, files.tell(file)), failed, done);
 
 const flushFileBuffers = (guest: FileGuest, handle: number): number => changeFile(guest, handle, (files, file) => files.flushFile(file.path));
 
@@ -204,7 +200,7 @@ function getFileInformationByHandleEx(guest: FileGuest, handle: number, kind: nu
 export const OPEN_FILE_EXPORTS: SharedExports<FileGuest> = {
     SetFilePointer: ["hipu:u", setFilePointer], SetFilePointerEx: ["hqpu:u", setFilePointerEx],
     _llseek: ["hiu:u", (guest, handle, distance, origin) => setFilePointer(guest, handle, distance, 0, origin)],
-    SetEndOfFile: ["h:u", setEndOfFile], FlushFileBuffers: ["h:u", flushFileBuffers],
+    SetEndOfFile: ["h:u", (guest, handle) => setEndOfFile(guest, handle)], FlushFileBuffers: ["h:u", flushFileBuffers],
     GetFileSize: ["hp:u", getFileSize], GetFileSizeEx: ["hp:u", getFileSizeEx],
     GetFileTime: ["hppp:u", getFileTime], SetFileTime: ["hppp:u", setFileTime],
     GetFileInformationByHandle: ["hp:u", getFileInformationByHandle], GetFileInformationByHandleEx: ["hupu:u", getFileInformationByHandleEx],

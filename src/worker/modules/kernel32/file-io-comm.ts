@@ -15,14 +15,13 @@ import { System } from '../../core/system';
 import { Mem } from '../../core/memory/mem-accessor';
 import { releaseSocketCompletionWait, socketCompletionWait } from './socket-completion-wait';
 import { completeWait, setWaitCompletionHandler } from '../../core/scheduler/wait-completion';
+import { guest32 } from '../../winapi/guest32';
+import { IO_INCOMPLETE, OVERLAPPED, resultOf, STATUS_PENDING } from '../../winapi/kernel32/overlapped';
 
 const ERROR_INVALID_FUNCTION = 1;
 const ERROR_INVALID_HANDLE = 6;
 const ERROR_INVALID_PARAMETER = 87;
-const ERROR_IO_INCOMPLETE = 996;
 const COMMCONFIG_SIZE = 48;
-const OVERLAPPED_SIZE = 20;
-const STATUS_PENDING = 0x103;
 
 function writeStubDcb(lpDCB: number): void {
     Mem.writeUint32(lpDCB + 0, 28); // DCBlength
@@ -42,33 +41,10 @@ function writeStubDcb(lpDCB: number): void {
     Mem.writeUint16(lpDCB + 26, 0);
 }
 
-/** The Win32 codes an I/O completion status maps to (RtlNtStatusToDosError). */
-function ioStatusToWin32(status: number): number {
-    switch (status >>> 0) {
-        case STATUS_PENDING: return ERROR_IO_INCOMPLETE;
-        case 0x80000005: return 234;  // STATUS_BUFFER_OVERFLOW -> ERROR_MORE_DATA
-        case 0xC0000008: return 6;    // STATUS_INVALID_HANDLE
-        case 0xC000000D: return ERROR_INVALID_PARAMETER;
-        case 0xC0000011: return 38;   // STATUS_END_OF_FILE -> ERROR_HANDLE_EOF
-        case 0xC0000022: return 5;    // STATUS_ACCESS_DENIED
-        case 0xC000007F: return 112;  // STATUS_DISK_FULL
-        case 0xC00000BB: return 50;   // STATUS_NOT_SUPPORTED
-        case 0xC0000120: return 995;  // STATUS_CANCELLED -> ERROR_OPERATION_ABORTED
-        case 0xC000014B: return 109;  // STATUS_PIPE_BROKEN
-        case 0xC000020D: return 64;   // STATUS_CONNECTION_RESET -> ERROR_NETNAME_DELETED
-        case 0xC0000236: return 1225; // STATUS_CONNECTION_REFUSED
-        case 0xC00000B5: return 121;  // STATUS_IO_TIMEOUT
-        default: return 317;          // ERROR_MR_MID_NOT_FOUND, RtlNtStatusToDosError's own default
-    }
-}
-
 function overlappedCompletion(lpOverlapped: number, lpBytes: number): WaitAnswer {
-    // Signalled yet still marked pending: the waited object said done, so it is.
-    let status = Mem.readUint32(lpOverlapped) ?? 0;
-    if (lpBytes) Mem.writeUint32(lpBytes, Mem.readUint32(lpOverlapped + 4) ?? 0);
-    if (status === STATUS_PENDING) status = 0;
     // Current Windows reports ERROR_SUCCESS even when the IOSB was already complete.
-    return status === 0 ? { value: 1, lastError: 0 } : { value: 0, lastError: ioStatusToWin32(status) };
+    const lastError = resultOf(guest32, lpOverlapped, lpBytes);
+    return { value: lastError ? 0 : 1, lastError };
 }
 
 setWaitCompletionHandler(WaitCompletionKind.OVERLAPPED_RESULT, ({ a: lpOverlapped, b: lpBytes, c: socketWait }, waitResult) => {
@@ -89,7 +65,7 @@ function overlappedResult(
     timeoutMs: number, alertable: boolean, cleanup: number,
 ): ThunkResult {
     const sched = System.getInstance().scheduler;
-    if (!lpOverlapped || !isValidAddress(mem, lpOverlapped, OVERLAPPED_SIZE, 'r')) {
+    if (!lpOverlapped || !isValidAddress(mem, lpOverlapped, OVERLAPPED[4].size, 'r')) {
         sched.setLastError(ERROR_INVALID_PARAMETER);
         return { value: 0, stackCleanup: cleanup };
     }
@@ -100,7 +76,7 @@ function overlappedResult(
     };
 
     if ((Mem.readUint32(lpOverlapped) ?? 0) !== STATUS_PENDING) return answer(overlappedCompletion(lpOverlapped, lpBytes));
-    if (timeoutMs === 0) return answer({ value: 0, lastError: ERROR_IO_INCOMPLETE });
+    if (timeoutMs === 0) return answer({ value: 0, lastError: IO_INCOMPLETE });
 
     if (alertable) {
         const alerted = deliverPendingApcs(ctx, 'GetOverlappedResultEx:APC', cleanup, () => {

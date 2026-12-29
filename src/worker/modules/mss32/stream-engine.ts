@@ -520,42 +520,47 @@ export async function openVfsStreamSource(ctx: MSSContext, stream: MSSStream, pa
         { kind: "vfs", fileHandle: 0, scratch: 0, vfsHandle: handle }, fileSize, path);
 }
 
-export function openVfsStreamFromHandle(ctx: MSSContext, stream: MSSStream, id: number): boolean | Promise<boolean> {
+/** The name `\\\\handle` or `\\\\handle,size`: audio from where the file stands, without a size (-1) up to its end. */
+export function openVfsStreamFromHandle(ctx: MSSContext, stream: MSSStream, id: number, size = -1): boolean | Promise<boolean> {
     const { fileSystem: fs, resourceProvider } = System.getInstance();
     const file = resourceProvider.getFileHandle(id)?.vfsHandle as VfsFileHandle | undefined;
     if (file?.kind !== "file") return false;
 
     const origin = fs.tell(file);
     const fileSize = fs.getFileSize(file.path);
-    if (!Number.isSafeInteger(origin) || origin < 0 || origin + 12 > fileSize) return false;
+    const end = size < 0 ? fileSize : Math.min(origin + size, fileSize);
+    if (!Number.isSafeInteger(origin) || origin < 0 || origin + 12 > end) return false;
 
     const handle = fs.duplicateHandle(file, origin);
-    const length = Math.min(HEADER_PROBE_BYTES, fileSize - origin);
+    const length = Math.min(HEADER_PROBE_BYTES, end - origin);
+    /** Reads all `bytes` of the audio. */
+    const load = (head: Uint8Array, bytes: number): boolean | Promise<boolean> => {
+        if (bytes > 96 * 1024 * 1024) return false;
+        const decode = (image: Uint8Array): boolean => {
+            if (ctx.streams.get(stream.handle) !== stream || image.length < bytes) return false;
+            stream.fileData = image;
+            stream.filename = file.path;
+            stream.embedded = { at: origin, length: bytes };
+            return decodeStreamFile(ctx, stream);
+        };
+        if (head.length >= bytes) return decode(head.subarray(0, bytes));
+        fs.setPosition(handle, origin, 0);
+        const image = fs.readSync(handle, bytes);
+        return image ? decode(image) : fs.read(handle, bytes).then(decode, () => false);
+    };
     const open = (head: Uint8Array | null): boolean | Promise<boolean> => {
         if (ctx.streams.get(stream.handle) !== stream || !head || head.length < 12) return false;
         const view = new DataView(head.buffer, head.byteOffset, head.byteLength);
-        if (view.getUint32(0, true) !== 0x46464952 || view.getUint32(8, true) !== 0x45564157) return false;
-        const riffBytes = view.getUint32(4, true) + 8;
+        if (view.getUint32(0, true) !== 0x46464952 || view.getUint32(8, true) !== 0x45564157) {
+            return (isMp3(head) || isOgg(head)) && load(head, end - origin);
+        }
+        const limit = Math.min(origin + view.getUint32(4, true) + 8, end);
         const info = scanWavChunks(head);
         if (!info) return false;
-        if (!isIncrementalWavFormat(info)) {
-            const bytes = Math.min(riffBytes, fileSize - origin);
-            if (info.formatTag !== 0x55 || bytes > 96 * 1024 * 1024) return false;
-            const decode = (image: Uint8Array): boolean => {
-                if (ctx.streams.get(stream.handle) !== stream || image.length < bytes) return false;
-                stream.fileData = image;
-                stream.filename = file.path;
-                stream.embedded = { at: origin, length: bytes };
-                return decodeStreamFile(ctx, stream);
-            };
-            if (head.length >= bytes) return decode(head.subarray(0, bytes));
-            fs.setPosition(handle, origin, 0);
-            const image = fs.readSync(handle, bytes);
-            return image ? decode(image) : fs.read(handle, bytes).then(decode, () => false);
-        }
+        if (!isIncrementalWavFormat(info)) return info.formatTag === 0x55 && load(head, limit - origin);
         const adopted = adoptSource(ctx, stream, info, head,
             { kind: "vfs", fileHandle: 0, scratch: 0, vfsHandle: handle },
-            fileSize, file.path, origin, Math.min(origin + riffBytes, fileSize));
+            fileSize, file.path, origin, limit);
         if (adopted) stream.filename = file.path;
         return adopted;
     };

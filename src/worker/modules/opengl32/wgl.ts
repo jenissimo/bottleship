@@ -7,7 +7,7 @@ import { gammaService } from "../../core/gamma-service";
 import { resolveHleExportAddress } from "../../core/thunking/export-resolver";
 import { guestDrawableSize } from "./drawable";
 import { adoptDrawableExtent } from "./state";
-import { DRIVER_MODULE, driverFunction, plainContextOffer, wglExtensionsString, type GLContextOffer } from "./capabilities";
+import { DRIVER_MODULE, driverFunction, isDriverOnlyFunction, plainContextOffer, wglExtensionsString, type GLContextOffer } from "./capabilities";
 import { createWglArbExports } from "./wgl-arb";
 import { releaseObjects } from "./buffers";
 import {
@@ -210,6 +210,10 @@ export function createWglExports(
         // creates them on demand.
         const dispatcher = (ctx.process as any)?.dispatcher;
         const driver = driverFunction(ctx.offer, name);
+        if (!driver && isDriverOnlyFunction(name)) {
+            Logger.verbose(LogCategory.GDI32, `wglGetProcAddress("${name}") -> 0 (not offered by the context)`);
+            return 0;
+        }
         const addr = resolveImplementedEntryPoint(dispatcher, driver ?? name, driver ? DRIVER_MODULE : "opengl32");
         if (addr) {
             Logger.verbose(LogCategory.GDI32, `wglGetProcAddress("${name}") -> 0x${addr.toString(16)}`);

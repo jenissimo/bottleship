@@ -31,6 +31,14 @@ export interface FileHandles {
     file(handle: number): OpenedFile | undefined;
 }
 
+/** What is no file although ReadFile and WriteFile take its handle. */
+export interface Device {
+    /** The number of bytes, or undefined when nothing can be read from it. */
+    read(to: Uint8Array): number | undefined;
+    /** The number of bytes, or undefined when it takes none. */
+    write(bytes: Uint8Array): number | undefined;
+}
+
 export interface FileGuest extends Guest {
     readonly files: VirtualFileSystem;
     readonly sharing: FileSharing;
@@ -39,17 +47,38 @@ export interface FileGuest extends Guest {
     park(work: Promise<number>): number;
     /** Opens what is no file although it has a name, such as the console. Returns its handle, or 0 when the name is no such one. */
     openDevice?(name: string): number;
+    device?(handle: number): Device | undefined;
+    /** The storage has filled memory of the program, which may hold code. */
+    filled?(address: number, size: number): void;
+    /**
+     * A request on the file behind `handle` is done. `signalled`: threads that wait for the file go on.
+     * With `overlapped`, which is 0 otherwise, its completion port gets a packet.
+     */
+    transferred?(handle: number, signalled: boolean, bytes: number, overlapped: number): void;
+}
+
+/**
+ * Starts `action` when the requests before it are done, and lets later ones wait for it. Resolves to the
+ * error, 0 for none. `mounted` tells an action that has waited itself whether the file still exists for it.
+ */
+export function enqueue({ files }: FileGuest, file: FileObject, action: (mounted: () => boolean) => Promise<number>): Promise<number> {
+    const generation = files.mountGeneration, mounted = () => files.mountGeneration === generation;
+    const start = () => mounted() ? action(mounted) : Promise.resolve(OPERATION_ABORTED);
+    const work = (file.pending ? file.pending.then(start, start) : start()).catch(storageError).finally(() => {
+        if (file.pending === work) file.pending = undefined;
+    });
+    return file.pending = work;
 }
 
 /**
  * The calling thread waits for `work`, which resolves to the error, 0 for success, or throws what the
- * storage threw. The function answers TRUE or `failed` with it. Returns PARKED.
+ * storage threw. The function answers `done` or `failed` with it. Returns PARKED.
  */
-export function settle(guest: FileGuest, work: Promise<number>, failed = 0): number {
+export function settle(guest: FileGuest, work: Promise<number>, failed = 0, done = 1): number {
     const report = guest.kernel.captureLastError();
     return guest.park(work.catch(storageError).then(error => {
         if (error) report(error);
-        return error ? failed : 1;
+        return error ? failed : done;
     }));
 }
 

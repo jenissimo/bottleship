@@ -5,6 +5,8 @@ import { encodeValue, decodeValue, type SaveValue } from "../../src/worker/saves
 import { savestateParticipants } from "../../src/worker/savestate/participant";
 import { incompatibilities } from "../../src/worker/savestate/container";
 import { readFileSync } from "node:fs";
+import { probeAudio } from "@bottleship/formats/audio";
+import { BufferSource } from "@bottleship/formats/unpack/source";
 import { decodeStreamFile } from "../../src/worker/modules/mss32/audio-decode";
 import { openVfsStreamFromHandle } from "../../src/worker/modules/mss32/stream-engine";
 import { CaptureRefusal } from "../../src/worker/savestate/object-codecs";
@@ -474,8 +476,10 @@ describe("mss32 participant", () => {
         expect(getCtrl(ring, CTRL_STATE)).toBe(STATE_PLAYING);
     });
 
-    test("a stopped stream opened on an embedded WAVE restores from its saved span, not the whole archive", async () => {
-        const ownWave = new Uint8Array(readFileSync(new URL("../fixtures/mss-wave-mp3/own-tone.wav", import.meta.url)));
+    test.each(["WAVE", "MP3"])("a stopped stream opened on an embedded %s restores from its saved span, not the whole archive", async (kind) => {
+        const tone = new Uint8Array(readFileSync(new URL("../fixtures/mss-wave-mp3/own-tone.wav", import.meta.url)));
+        const { dataStart, dataEnd } = probeAudio(new BufferSource(tone))!;
+        const ownWave = kind === "WAVE" ? tone : tone.slice(dataStart, dataEnd);
         const origin = 123;
         const archive = new Uint8Array(origin + ownWave.length + 307).fill(0x71);
         archive.set(ownWave, origin);
@@ -500,7 +504,7 @@ describe("mss32 participant", () => {
         try {
             const ctx = context();
             const s = stream(ctx, 0x10007, { pendingStart: false });
-            expect(await openVfsStreamFromHandle(ctx, s, 77)).toBe(true);
+            expect(await openVfsStreamFromHandle(ctx, s, 77, ownWave.length)).toBe(true);
             expect(s.embedded).toEqual({ at: origin, length: ownWave.length });
             expect(s.fileFormat).toBe("mp3");
             const payloadLength = s.fileData!.length;
@@ -518,7 +522,7 @@ describe("mss32 participant", () => {
             const shrunk = { ...state, streams: [{ ...state.streams[0], fields: { ...state.streams[0].fields, embedded: { at: archive.length - 4, length: ownWave.length } } }] };
             await expect(restoreMssSavestate(context(), shrunk as MssState)).rejects.toThrow(/no longer fits/);
             files[owner.path] = new Uint8Array(archive.length).fill(0x71);
-            await expect(restoreMssSavestate(context(), state)).rejects.toThrow(/no longer holds the embedded WAVE/);
+            await expect(restoreMssSavestate(context(), state)).rejects.toThrow(/no longer holds the embedded audio/);
         } finally {
             host.resourceProvider = resourceBefore;
         }

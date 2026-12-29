@@ -541,7 +541,11 @@ export class XAudio2_7 implements IModule {
             Mem.writeUint32(out + S.SamplesPlayed, played >>> 0);
             Mem.writeUint32(out + S.SamplesPlayed + 4, Math.floor(played / 0x100000000));
         });
-        this.exports["IXAudio2SourceVoice_SetFrequencyRatio"] = source((voice, graph, args) => graph.change(voice, args[2]! >>> 0, () => voice.setRatio(i32ToFloat(args[1]! | 0))));
+        this.exports["IXAudio2SourceVoice_SetFrequencyRatio"] = source((voice, graph, args) => {
+            // Read now: by the time of CommitChanges the array holds the arguments of another call.
+            const ratio = i32ToFloat(args[1]! | 0);
+            graph.change(voice, args[2]! >>> 0, () => voice.setRatio(ratio));
+        });
         this.exports["IXAudio2SourceVoice_GetFrequencyRatio"] = source((voice, _graph, args) => void Mem.writeFloat32(args[1]! >>> 0, voice.frequencyRatio));
         this.exports["IXAudio2SourceVoice_SetSourceSampleRate"] = source((voice, _graph, args) => {
             if (!args[1]) return XAUDIO2_E_INVALID_CALL;

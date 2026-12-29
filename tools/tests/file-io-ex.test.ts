@@ -6,6 +6,7 @@ import { System } from '../../src/worker/core/system';
 import { Mem } from '../../src/worker/core/memory/mem-accessor';
 import type { ThunkImplementation, X86Context } from '../../src/worker/core/thunking/thunk-dispatcher';
 import type { VfsFileHandle } from '../../src/worker/runtime/filesystem/vfs';
+import { FileObject } from '../../src/worker/winapi/kernel32/file-object';
 
 const system = System.getInstance(), savedProcess = system.process, savedVfs = system.fileSystem;
 const scheduler = system.scheduler, resources = system.resourceProvider;
@@ -31,7 +32,7 @@ beforeEach(() => {
         readSync: () => null,
         read: (cursor: VfsFileHandle) => new Promise<Uint8Array>(resolve => reads.push({ cursor, resolve })),
     } as typeof savedVfs;
-    handle = resources.registerFileHandle({ vfsHandle: { kind: 'file', path: 'C:\\sample', position: 3, access: 0x80000000, source: 'rom' } });
+    handle = resources.registerFileHandle(new FileObject({ kind: 'file', path: 'C:\\sample', position: 3, access: 0x80000000, source: 'rom' }));
     scheduler.getCurrentThreadId = () => thread;
     scheduler.queueIoCompletionApc = (...args: number[]) => { callbacks.push(args); return true; };
     scheduler.setLastError = error => { errors.push(error); };

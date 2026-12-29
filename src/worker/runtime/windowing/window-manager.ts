@@ -1003,8 +1003,14 @@ export class WindowManager {
         return this.messageQueue.dequeue(0, 0, callerThreadId);
     }
 
-    waitForMessage(callerThreadId = 0, msgMin = 0, msgMax = 0): Promise<Message> {
-        return this.messageQueue.waitForMessage(callerThreadId, msgMin, msgMax);
+    /** With `remove` false the message stays in the queue. */
+    waitForMessage(callerThreadId = 0, msgMin = 0, msgMax = 0, remove = true): Promise<Message> {
+        return this.messageQueue.waitForMessage(callerThreadId, msgMin, msgMax, remove);
+    }
+
+    /** Ends waitForMessage of a thread with WM_NULL: it has something else to do. */
+    interruptWait(threadId: number): void {
+        this.messageQueue.wakeWaiters(threadId);
     }
 
     /**
