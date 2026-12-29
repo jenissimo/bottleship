@@ -10,9 +10,10 @@ import {
 import { baseInternalFormat, type BaseFormat } from "../../../modules/opengl32/texture";
 import { isPatch, type GLTextureChanges, type GLTextureDefinition, type GLTexturePatch } from "../../../modules/opengl32/texture-changes";
 import {
-    keepTexels, levelsInUse, mipChainOf, parametersOf, sameChain, writeRectangle,
+    keepTexels, levelsInUse, mipChainOf, parametersOf, placeInChain, sameChain, TextureTarget,
     type GLTextureImage, type GLTextureObject, type GLTextureParameters, type MipChain,
 } from "../../../modules/opengl32/texture-object";
+import { copySize, isBlocks, rowBytes, rowCount, unpackTexels, writeRectangle, type TexelLayout } from "../../../modules/opengl32/texel-layout";
 import { readTextureRegion } from "../shared/gpu-readback";
 
 /** What a draw binds. */
@@ -26,7 +27,7 @@ export interface DrawTexture {
 interface StoredTexture {
     readonly chain: MipChain;
     readonly texture: GPUTexture;
-    /** The version of the image in each level of the GPU texture, 0 for none. */
+    /** The version of the image in each place of the GPU texture, 0 for none. */
     readonly versions: number[];
     readonly views: Map<number, GPUTextureView>;
     /** Earlier textures of the object, while they have images that the chain leaves out. */
@@ -37,17 +38,26 @@ interface StoredTexture {
     bound: DrawTexture | null;
 }
 
-/** The one that has this version of a level. */
-function holderOf(stored: StoredTexture | null | undefined, level: number, version: number): StoredTexture | undefined {
-    const has = ({ chain, versions }: StoredTexture): boolean => versions[level - chain.first] === version;
+/** The one that has this version of an image. */
+function holderOf(stored: StoredTexture | null | undefined, index: number, version: number): StoredTexture | undefined {
+    const has = ({ chain, versions }: StoredTexture): boolean => versions[index - chain.first * chain.sides] === version;
     return stored && has(stored) ? stored : stored?.spares.find(has);
 }
+
+/** An image in the GPU texture. */
+const placeOf = ({ chain: { first, sides }, texture }: StoredTexture, index: number, x = 0, y = 0): GPUTexelCopyTextureInfo =>
+    ({ texture, mipLevel: Math.floor(index / sides) - first, origin: { x, y, z: index % sides } });
 
 /** Where commands between the draws go; ends the pass. */
 type OpenEncoder = () => GPUCommandEncoder;
 
-const patchPitch = (width: number): number => Math.ceil(width * 4 / 256) * 256;
-const patchBytes = ({ width, height }: GLTexturePatch): number => patchPitch(width) * height;
+/** Copies from a buffer want rows of this length. */
+const patchPitch = (layout: TexelLayout, width: number): number => Math.ceil(rowBytes(layout, width) / 256) * 256;
+const patchBytes = ({ layout, width, height }: Pick<GLTexturePatch, "layout" | "width" | "height">): number => patchPitch(layout, width) * rowCount(layout, height);
+function writePatch({ layout, width, texels }: Pick<GLTexturePatch, "layout" | "width" | "texels">, to: Uint8Array, start: number): void {
+    const row = rowBytes(layout, width), pitch = patchPitch(layout, width);
+    for (let from = 0; from < texels.length; from += row, start += pitch) to.set(texels.subarray(from, from + row), start);
+}
 const LEAST_PATCH_ROOM = 1 << 16;
 /** Batches without a rectangle until its buffer goes. */
 const PATCH_ROOM_KEPT = 240;
@@ -58,7 +68,7 @@ export class TextureStore {
     private readonly stored = new Map<number, StoredTexture>();
     private readonly samplers = new Map<string, GPUSampler>();
     /** Alive until the batch that still draws with them is submitted. */
-    private readonly replaced: GPUTexture[] = [];
+    private readonly replaced: { destroy(): void }[] = [];
     private objects: ReadonlyMap<number, GLTextureObject> = new Map();
     /** What the changes made of the objects so far, null for a deleted one. */
     private readonly changed = new Map<number, GLTextureObject | null>();
@@ -69,13 +79,13 @@ export class TextureStore {
     private patchOffset = 0;
     private batchesWithoutPatch = 0;
 
-    /** `ownsTexels`: the objects are not the guest's own, so texels can go once the GPU has them. */
-    constructor(readonly device: GPUDevice, private readonly ownsTexels: boolean, private readonly onReplaced: () => void) {}
+    /** `takesBlocks`: the device has the formats of S3TC. `ownsTexels`: the objects are not the guest's own, so texels can go once the GPU has them. */
+    constructor(readonly device: GPUDevice, private readonly takesBlocks: boolean, private readonly ownsTexels: boolean, private readonly onReplaced: () => void) {}
 
     /** The objects as they are after the batch; its changes know what they were before. */
     begin(objects: ReadonlyMap<number, GLTextureObject>, { bases, list }: Pick<GLTextureChanges, "bases" | "list">): void {
         let gone = this.replaced.length > 0;
-        for (const texture of this.replaced.splice(0)) texture.destroy();
+        for (const resource of this.replaced.splice(0)) resource.destroy();
         this.objects = objects;
         this.changed.clear();
         this.lost = false;
@@ -102,7 +112,7 @@ export class TextureStore {
             const object = this.objects.get(id), stored = this.stored.get(id);
             if (!object || !changed) continue;
             keepTexels(object, changed);
-            if (stored) for (let at = 0; at < stored.chain.count; at++) this.settle(stored, at, object.images[stored.chain.first + at]);
+            if (stored) for (const [index, image] of object.images.entries()) this.settle(stored, index, image);
         }
     }
 
@@ -118,34 +128,36 @@ export class TextureStore {
         else this.redefine(change, open);
     }
 
-    /** The view of a level that the next commands of `open` write to, `whole` when nothing of it stays. Null when the level has no
-     *  place on the GPU, because no image is there at the base level. */
-    target(id: number, level: number, whole: boolean, open: OpenEncoder): GPUTextureView | null {
-        const object = this.objectOf(id), stored = object && this.update(object, open, whole ? level : -1);
-        const image = object?.images[level], at = stored ? level - stored.chain.first : -1;
-        if (!stored || !image || at < 0 || at >= stored.chain.count) {
+    /** The view of an image that the next commands of `open` write to, `whole` when nothing of it stays. Null when the image has no
+     *  place on the GPU, because none is there at the base level. */
+    target(id: number, index: number, whole: boolean, open: OpenEncoder): GPUTextureView | null {
+        const object = this.objectOf(id), stored = object && this.update(object, open, whole ? index : -1);
+        const image = object?.images[index], at = stored ? placeInChain(stored.chain, index, image) : -1;
+        if (!stored || !image || at < 0) {
             this.lost ||= !!image;
             return null;
         }
         stored.versions[at] = image.version;
         image.data = null;
-        return this.view(stored, at, 1);
+        const { first, sides } = stored.chain;
+        return this.view(stored, Math.floor(index / sides) - first, 1, index % sides);
     }
 
     /** The image at the base level, whether the texture is complete or not. */
     baseImage(object: GLTextureObject): { view: GPUTextureView; width: number; height: number } | null {
-        const stored = this.update(object), image = object.images[object.baseLevel];
+        const stored = object.target === TextureTarget.CUBE ? null : this.update(object), image = object.images[object.baseLevel];
         return stored && image ? { view: this.view(stored, object.baseLevel - stored.chain.first, 1), width: image.width, height: image.height } : null;
     }
 
-    async read(id: number, level: number): Promise<Uint8Array | null> {
-        const image = this.objectOf(id)?.images[level], holder = image && holderOf(this.stored.get(id), level, image.version);
-        if (!holder) return null;
-        const { width, height } = image, mipLevel = level - holder.chain.first;
+    /** Null for blocks as well: nothing here ever writes those, so the front has them. */
+    async read(id: number, index: number): Promise<Uint8Array | null> {
+        const image = this.objectOf(id)?.images[index], holder = image && holderOf(this.stored.get(id), index, image.version);
+        if (!holder || isBlocks(holder.chain.layout)) return null;
+        const { width, height } = image, { mipLevel } = placeOf(holder, index);
         let texels: Uint8Array | null = null;
         await readTextureRegion(this.device, {
-            owner: this, texture: holder.texture, region: { x: 0, y: 0, width, height }, mipLevel,
-            stillCurrent: () => holderOf(this.stored.get(id), level, image.version) === holder,
+            owner: this, texture: holder.texture, region: { x: 0, y: 0, width, height }, mipLevel, layer: index % holder.chain.sides,
+            stillCurrent: () => holderOf(this.stored.get(id), index, image.version) === holder,
         }, (rows, stride, rowBytes) => {
             texels = new Uint8Array(rowBytes * height);
             for (let y = 0; y < height; y++) texels.set(rows.subarray(y * stride, y * stride + rowBytes), y * rowBytes);
@@ -156,7 +168,7 @@ export class TextureStore {
 
     destroy(): void {
         for (const stored of this.stored.values()) for (const { texture } of [stored, ...stored.spares]) texture.destroy();
-        for (const texture of this.replaced.splice(0)) texture.destroy();
+        for (const resource of this.replaced.splice(0)) resource.destroy();
         this.stored.clear();
         this.patchBuffer?.destroy();
         this.patchBuffer = null;
@@ -167,63 +179,66 @@ export class TextureStore {
         return changed === undefined ? this.objects.get(id) ?? null : changed;
     }
 
-    /** Brings the GPU texture up to date. The level `made` is about to be written by commands. */
+    /** Brings the GPU texture up to date. The image `made` is about to be written by commands. */
     private update(object: GLTextureObject, open?: OpenEncoder, made = -1, fresh = false): StoredTexture | null {
-        const chain = mipChainOf(object), old = this.stored.get(object.id);
+        const chain = mipChainOf(object, this.takesBlocks), old = this.stored.get(object.id);
         if (!chain) {
             if (old) { old.seen = object.version; old.bound = null; }
             return null;
         }
         const stored = old && !fresh && sameChain(old.chain, chain) ? old : this.rebuild(object, chain, old, open);
-        for (let at = 0; at < chain.count; at++) {
-            const image = object.images[chain.first + at]!;
-            if (chain.first + at === made) continue;
-            if (this.settle(stored, at, image)) continue;
+        for (const [index, image] of object.images.entries()) {
+            const at = placeInChain(chain, index, image);
+            if (!image || at < 0 || index === made || this.settle(stored, index, image)) continue;
             if (!image.data) { this.lost = true; continue; }
-            this.device.queue.writeTexture({ texture: stored.texture, mipLevel: at }, image.data as Uint8Array<ArrayBuffer>,
-                { bytesPerRow: image.width * 4 }, { width: image.width, height: image.height });
+            this.upload(stored, index, image, image.data);
             stored.versions[at] = image.version;
-            this.settle(stored, at, image);
+            this.settle(stored, index, image);
         }
         const levels = levelsInUse(object, chain);
         stored.seen = object.version;
         stored.bound = levels && {
             view: this.view(stored, levels.base, levels.count), sampler: this.sampler(object),
-            format: baseInternalFormat(object.images[object.baseLevel]!.internalFormat),
+            format: baseInternalFormat(object.images[object.baseLevel * chain.sides]!.internalFormat),
         };
         return stored;
     }
 
-    /** Whether the GPU has the image, whose texels are then not needed any more. */
-    private settle({ versions }: StoredTexture, at: number, image: GLTextureImage | null | undefined): boolean {
-        if (image?.version !== versions[at]) return false;
+    private upload(stored: StoredTexture, index: number, { layout, width, height, internalFormat }: GLTextureImage, data: Uint8Array): void {
+        const { layout: wanted } = stored.chain, texels = layout === wanted ? data : unpackTexels(data, width, height, internalFormat);
+        this.device.queue.writeTexture(placeOf(stored, index), texels as Uint8Array<ArrayBuffer>, { bytesPerRow: rowBytes(wanted, width) }, copySize(wanted, width, height));
+    }
+
+    /** Whether the GPU has the image. Its texels are then not needed any more, unless the GPU has them in another layout. */
+    private settle({ chain, versions }: StoredTexture, index: number, image: GLTextureImage | null | undefined): boolean {
+        if (!image || image.version !== versions[index - chain.first * chain.sides]) return false;
         image.dirty = false;
-        if (this.ownsTexels) image.data = null;
+        if (this.ownsTexels && image.layout === chain.layout) image.data = null;
         return true;
     }
 
-    /** A GPU texture of another shape, with the levels of the old one that did not change. */
+    /** A GPU texture of another shape, with the images of the old one that did not change. */
     private rebuild({ id, images }: GLTextureObject, chain: MipChain, old: StoredTexture | undefined, open?: OpenEncoder): StoredTexture {
-        const { device } = this;
+        const { device } = this, { layout, width, height, count, sides } = chain;
         const texture = device.createTexture({
-            size: { width: chain.width, height: chain.height }, mipLevelCount: chain.count, format: "rgba8unorm",
-            usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+            size: { width, height, depthOrArrayLayers: sides }, mipLevelCount: count, format: layout,
+            usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC | (isBlocks(layout) ? 0 : GPUTextureUsage.RENDER_ATTACHMENT),
         });
-        const stored: StoredTexture = { chain, texture, versions: new Array<number>(chain.count).fill(0), views: new Map(), spares: [], seen: 0, bound: null };
+        const stored: StoredTexture = { chain, texture, versions: new Array<number>(count * sides).fill(0), views: new Map(), spares: [], seen: 0, bound: null };
         this.stored.set(id, stored);
         if (!old) return stored;
         // Before the first change of the batch the copies can run ahead of it.
         let encoder: GPUCommandEncoder | null = null;
-        for (const [level, image] of images.entries()) {
-            const at = level - chain.first, holder = image && holderOf(old, level, image.version);
+        for (const [index, image] of images.entries()) {
+            const at = placeInChain(chain, index, image), holder = image && holderOf(old, index, image.version);
             if (!holder) continue;
-            if (at < 0 || at >= chain.count) {
+            if (at < 0) {
                 if (!stored.spares.includes(holder)) stored.spares.push(holder);
-                continue;
+            } else if (holder.chain.layout === layout) {
+                encoder ??= open ? open() : device.createCommandEncoder();
+                encoder.copyTextureToTexture(placeOf(holder, index), placeOf(stored, index), copySize(layout, image.width, image.height));
+                stored.versions[at] = image.version;
             }
-            encoder ??= open ? open() : device.createCommandEncoder();
-            encoder.copyTextureToTexture({ texture: holder.texture, mipLevel: level - holder.chain.first }, { texture, mipLevel: at }, image);
-            stored.versions[at] = image.version;
         }
         if (encoder && !open) device.queue.submit([encoder.finish()]);
         this.retire([old, ...old.spares].filter(earlier => !stored.spares.includes(earlier)));
@@ -254,24 +269,35 @@ export class TextureStore {
     }
 
     private patch(patch: GLTexturePatch, open: OpenEncoder): void {
-        const { id, level, x, y, width, height, version, texels } = patch, offset = this.patchOffset;
+        const { id, index, layout, x, y, width, height, version, texels } = patch, offset = this.patchOffset;
         this.patchOffset += patchBytes(patch);
-        const object = this.objectOf(id), image = object?.images[level];
+        const object = this.objectOf(id), image = object?.images[index];
         if (!object || !image) return;
         this.update(object, open);
-        const stored = this.stored.get(id), holder = holderOf(stored, level, image.version);
-        const data = image.data;
+        const stored = this.stored.get(id), holder = holderOf(stored, index, image.version);
         const images = object.images.slice();
+        images[index] = { ...image, version };
         if (holder) {
-            open().copyBufferToTexture({ buffer: this.patchBuffer!, offset, bytesPerRow: patchPitch(width) },
-                { texture: holder.texture, mipLevel: level - holder.chain.first, origin: { x, y } }, { width, height });
-            holder.versions[level - holder.chain.first] = stored!.seen = version;
-            images[level] = { ...image, data: null, version };
-        } else if (data) {
-            writeRectangle(data, image.width, x, y, width, height, texels);
-            images[level] = { ...image, version };
-        } else this.lost = true;
+            const { layout: wanted } = holder.chain, { width: across, height: down } = copySize(wanted, width, height);
+            const source = wanted === layout ? { buffer: this.patchBuffer!, offset } : { buffer: this.unpacked(patch, image.internalFormat) };
+            open().copyBufferToTexture({ ...source, bytesPerRow: patchPitch(wanted, width) }, placeOf(holder, index, x, y), { width: across, height: down });
+            holder.versions[index - holder.chain.first * holder.chain.sides] = stored!.seen = version;
+        }
+        if (holder?.chain.layout === layout) images[index]!.data = null;
+        else if (image.data) writeRectangle(layout, image.data, image.width, x, y, width, height, texels);
+        else this.lost ||= !holder;
         this.changed.set(id, { ...object, images, version });
+    }
+
+    /** A buffer with a rectangle of blocks as RGBA8. */
+    private unpacked({ width, height, texels }: GLTexturePatch, internalFormat: number): GPUBuffer {
+        const patch = { layout: "rgba8unorm", width, height, texels: unpackTexels(texels, width, height, internalFormat) } as const;
+        const rows = new Uint8Array(patchBytes(patch));
+        writePatch(patch, rows, 0);
+        const buffer = this.device.createBuffer({ label: "OpenGL rectangle", size: rows.length, usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+        this.device.queue.writeBuffer(buffer, 0, rows);
+        this.replaced.push(buffer);
+        return buffer;
     }
 
     /** The texels go into one buffer, because a copy out of it keeps its place between the draws. */
@@ -290,17 +316,23 @@ export class TextureStore {
         }
         if (!size) return;
         let to = 0;
-        for (const { width, height, texels } of patches) {
-            const row = width * 4, pitch = patchPitch(width);
-            for (let y = 0; y < height; y++, to += pitch) this.patchStaging.set(texels.subarray(y * row, (y + 1) * row), to);
+        for (const patch of patches) {
+            writePatch(patch, this.patchStaging, to);
+            to += patchBytes(patch);
         }
         this.device.queue.writeBuffer(this.patchBuffer!, 0, this.patchStaging, 0, size);
     }
 
-    private view({ views, texture }: StoredTexture, baseMipLevel: number, mipLevelCount: number): GPUTextureView {
-        const name = baseMipLevel * 32 + mipLevelCount;
+    /** All sides for a draw, or one to write to. */
+    private view({ chain: { sides }, views, texture }: StoredTexture, baseMipLevel: number, mipLevelCount: number, side = -1): GPUTextureView {
+        const name = ((side + 1) * 32 + baseMipLevel) * 32 + mipLevelCount;
         let view = views.get(name);
-        if (!view) views.set(name, view = texture.createView({ baseMipLevel, mipLevelCount }));
+        if (!view) {
+            const cube = sides > 1 && side < 0;
+            views.set(name, view = texture.createView({
+                dimension: cube ? "cube" : "2d", baseMipLevel, mipLevelCount, baseArrayLayer: Math.max(0, side), arrayLayerCount: cube ? sides : 1,
+            }));
+        }
         return view;
     }
 

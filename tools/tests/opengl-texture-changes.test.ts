@@ -228,7 +228,7 @@ describe("the list of changes", () => {
 
 describe("the levels of a texture", () => {
     const chainOf = (texture: GLTextureObject | undefined) => {
-        const chain = texture && mipChainOf(texture), use = chain && levelsInUse(texture, chain);
+        const chain = texture && mipChainOf(texture, true), use = chain && levelsInUse(texture, chain);
         return [chain && [chain.first, chain.count, chain.width, chain.height], use && [use.base, use.count]];
     };
 

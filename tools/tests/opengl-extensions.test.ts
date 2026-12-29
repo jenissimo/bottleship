@@ -4,7 +4,7 @@ import { Logger } from "../../src/worker/core/logger";
 import { GLCommandStream } from "../../src/worker/modules/opengl32/context";
 import { driverFunctionOf, extensionsOfVersion } from "../../src/worker/modules/opengl32/extensions";
 import { GLTextureChanges } from "../../src/worker/modules/opengl32/texture-changes";
-import { createTexture, nextTextureVersion } from "../../src/worker/modules/opengl32/texture-object";
+import { createTexture, nextTextureVersion, TextureTarget } from "../../src/worker/modules/opengl32/texture-object";
 import { openGLRig } from "./helpers/opengl-rig";
 import { preserveMemBinding } from "./helpers/scoped-process-state";
 import { newStore, textureGpu } from "./helpers/texture-gpu";
@@ -390,8 +390,8 @@ describe("texture parameters", () => {
     });
 
     test("anisotropy reaches the sampler as far as WebGPU allows it", () => {
-        const gpu = textureGpu(), store = newStore(gpu), texture = createTexture(7);
-        texture.images = [4, 2, 1].map(size => ({ width: size, height: size, internalFormat: 4, data: new Uint8Array(size * size * 4), dirty: true, version: nextTextureVersion() }));
+        const gpu = textureGpu(), store = newStore(gpu), texture = createTexture(7, TextureTarget.D2);
+        texture.images = [4, 2, 1].map(size => ({ width: size, height: size, internalFormat: 4, layout: "rgba8unorm", data: new Uint8Array(size * size * 4), dirty: true, version: nextTextureVersion() }));
         const sampler = (minFilter: number, maxAnisotropy: number) => {
             Object.assign(texture, { minFilter, maxAnisotropy, version: nextTextureVersion() });
             store.begin(new Map([[7, texture]]), new GLTextureChanges(new GLCommandStream()));

@@ -6,7 +6,7 @@ import {
     createOpenGLContext, GLCommandStream, GLDrawCommandType, CMD_I32,
     CI_TYPE, CI_COPY_TEX_ID, CI_COPY_TEX_REPLACING, CI_COPY_TEX_FORMAT,
     CI_COPY_TEX_X, CI_COPY_TEX_Y, CI_COPY_TEX_W, CI_COPY_TEX_H,
-    CI_COPY_TEX_DST_X, CI_COPY_TEX_DST_Y, CI_COPY_TEX_LEVEL,
+    CI_COPY_TEX_DST_X, CI_COPY_TEX_DST_Y, CI_COPY_TEX_IMAGE,
     type OpenGLContext,
 } from '../../src/worker/modules/opengl32/context';
 import {
@@ -203,7 +203,7 @@ test('glCopyTexImage2D and glCopyTexSubImage2D enqueue GPU copy commands without
     expect(I[o + CI_COPY_TEX_FORMAT]).toBe(GL_RGB);
     expect([I[o + CI_COPY_TEX_X], I[o + CI_COPY_TEX_Y], I[o + CI_COPY_TEX_W], I[o + CI_COPY_TEX_H]]).toEqual([30, 40, 32, 16]);
     expect([I[o + CI_COPY_TEX_DST_X], I[o + CI_COPY_TEX_DST_Y]]).toEqual([4, 8]);
-    expect([0, 1, 2].map(command => I[command * CMD_I32 + CI_COPY_TEX_LEVEL])).toEqual([0, 0, 1]);
+    expect([0, 1, 2].map(command => I[command * CMD_I32 + CI_COPY_TEX_IMAGE])).toEqual([0, 0, 1]);
     expect(ctx.textures.get(11)!.images).toMatchObject([{width: 128, height: 64, data: null}, {width: 64, height: 32, data: null}]);
 });
 

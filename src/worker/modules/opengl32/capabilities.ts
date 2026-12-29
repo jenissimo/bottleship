@@ -10,7 +10,7 @@ import { driverFunctionOf, extensionsOfVersion, GL_MAX_TEXTURE_MAX_ANISOTROPY } 
 import type { OpenGLContext } from "./context";
 import { DEFAULT_LIMITS } from "./glsl/builtins";
 import {
-    GL_MAX_ATTRIB_STACK_DEPTH, GL_MAX_CLIENT_ATTRIB_STACK_DEPTH, GL_MAX_CLIP_PLANES,
+    GL_MAX_ATTRIB_STACK_DEPTH, GL_MAX_CLIENT_ATTRIB_STACK_DEPTH, GL_MAX_CLIP_PLANES, GL_MAX_CUBE_MAP_TEXTURE_SIZE,
     GL_MAX_ELEMENTS_INDICES, GL_MAX_ELEMENTS_VERTICES, GL_MAX_LIGHTS, GL_MAX_MODELVIEW_STACK_DEPTH,
     GL_MAX_PROJECTION_STACK_DEPTH, GL_MAX_TEXTURE_SIZE, GL_MAX_TEXTURE_STACK_DEPTH, GL_MAX_TEXTURE_UNITS,
     GL_MAX_VIEWPORT_DIMS, MAX_UNIFORM_BUFFER_BINDINGS, NAME_STACK_MAX_DEPTH, UNIFORM_OFFSET_ALIGNMENT,
@@ -91,6 +91,7 @@ const LEGACY_EXTENSIONS = [
 const NEWER_LIMITS: GLCapabilities["limits"] = {
     ...LEGACY_LIMITS, ...SHADER_LIMITS,
     [GL_MAX_TEXTURE_MAX_ANISOTROPY]: [16],
+    [GL_MAX_CUBE_MAP_TEXTURE_SIZE]: [MAX_TEXTURE_SIZE],
     0x9111: [0x7FFFFFFF], // GL_MAX_SERVER_WAIT_TIMEOUT, in nanoseconds
 };
 
@@ -123,7 +124,8 @@ export function capabilitiesOf(offer: GLContextOffer): GLCapabilities {
 /** What a query of a limit answers. WebGL2 promises textures of 2048 only, and what we draw into is a texture. */
 export function limitOf({ offer, backend }: Pick<OpenGLContext, "offer" | "backend">, name: number): readonly number[] | undefined {
     const values = capabilitiesOf(offer).limits[name];
-    if (!backend || (name !== GL_MAX_TEXTURE_SIZE && name !== GL_MAX_VIEWPORT_DIMS)) return values;
+    const isSize = name === GL_MAX_TEXTURE_SIZE || name === GL_MAX_VIEWPORT_DIMS || name === GL_MAX_CUBE_MAP_TEXTURE_SIZE;
+    if (!backend || !values || !isSize) return values;
     return values.map(value => Math.min(value, backend.getMaxTextureSize()));
 }
 
