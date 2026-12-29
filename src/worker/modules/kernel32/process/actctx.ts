@@ -529,6 +529,9 @@ async function createActivationContext(
     const assemblies = manifestXml ? parseManifestDependencies(manifestXml) : [];
     const assemblyKeys = assemblies.map(buildAssemblyKey);
     const dllRedirects = assembliesToRedirects(assemblies);
+    // Windows maps nothing here. The names of the table are preloaded below, the ones the
+    // assembly's manifest adds are only redirected: a load by name finds them in its folder.
+    const preloads = dllRedirects.slice();
     for (const asm of assemblies) {
         for (const { name, path } of await System.getInstance().process?.loader?.sideBySideFiles(asm) ?? []) {
             const known = dllRedirects.find(entry => entry.dllBaseName === name);
@@ -551,7 +554,7 @@ async function createActivationContext(
         buildDllRedirectBlob(mem, redirect);
     }
 
-    await preloadRedirectDlls(dllRedirects);
+    await preloadRedirectDlls(preloads);
 
     const record: ActivationContextRecord = {
         handle: guestHeader,

@@ -1,5 +1,13 @@
 import { expect, test } from "bun:test";
+import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { readManifestBeside, SideBySideAssemblies } from "../../src/worker/core/side-by-side";
+import { System } from "../../src/worker/core/system";
+import {
+    captureActCtxState, createActCtxExports, ensureProcessDefaultActivationContext, resetActCtxState, restoreActCtxState,
+} from "../../src/worker/modules/kernel32/process/actctx";
+import { preserveMemBinding } from "./helpers/scoped-process-state";
+
+preserveMemBinding();
 
 function install(files: Record<string, string>) {
     const opened: string[] = [];
@@ -56,4 +64,46 @@ test("an installed assembly yields every DLL its manifest lists, in that order",
     expect(await assemblies.installedFiles(asm, all)).toEqual([]);
     assemblies.add(`<assembly><dependentAssembly><assemblyIdentity ${id} version="9.0.21022.8"/></dependentAssembly></assembly>`, "C:\\", all);
     expect(await assemblies.installedFiles(asm, all)).toEqual(["msvcr90.dll", "msvcp90.dll", "msvcm90.dll"].map(name => ({ name, path: `${folder}\\${name}` })));
+});
+
+test("a context redirects the names an assembly's manifest adds without loading them", async () => {
+    const system = System.getInstance();
+    const { process, scheduler, fileSystem } = system;
+    const contexts = captureActCtxState();
+    const mem = new Uint8Array(0x20000);
+    const folder = "C:\\WINDOWS\\WinSxS\\x86_microsoft.vc90.crt_1fc8b3b9a1e18e3b_9.0.30729.6161_none_test";
+    const xml = '<assembly><dependentAssembly><assemblyIdentity name="Microsoft.VC90.CRT" version="9.0.21022.8" publicKeyToken="1fc8b3b9a1e18e3b" processorArchitecture="x86" type="win32"/></dependentAssembly></assembly>';
+    const loaded: string[] = [];
+    let next = 0x4000;
+    try {
+        Mem.bind(() => mem);
+        resetActCtxState();
+        system.fileSystem = install({ "C:/Game.exe.manifest": xml }).vfs as unknown as typeof system.fileSystem;
+        system.scheduler = { getCurrentThreadId: () => 1, setLastError() {} } as unknown as typeof system.scheduler;
+        system.process = {
+            memory: { alloc: (size: number) => { const at = next; next += (size + 15) & ~15; return at; } },
+            moduleRegistry: { getByBase: () => ({ path: "C:\\Game.exe" }), getByName: () => undefined, resolvePeModuleBase: (base: number) => base },
+            loader: {
+                loadDll: async (name: string) => { loaded.push(name.toLowerCase()); return { baseAddress: 0x10000000 }; },
+                sideBySidePath: (name: string) => `${folder}\\${name}`,
+                sideBySideFiles: async () => ["msvcr90.dll", "msvcp90.dll", "msvcm90.dll"].map(name => ({ name, path: `${folder}\\${name}` })),
+            },
+        } as unknown as typeof system.process;
+        await ensureProcessDefaultActivationContext(mem, 0x1000);
+        expect(loaded).toEqual(["msvcr90.dll"]);
+
+        const find = createActCtxExports()["FindActCtxSectionStringW"]!;
+        for (const name of ["msvcp90.dll", "msvcm90.dll"]) {
+            [...`${name}\0`].forEach((c, i) => Mem.writeUint16(0x2000 + i * 2, c.charCodeAt(0)));
+            Mem.writeUint32(0x3000, 64);
+            expect(find(null as never, mem, [0, 0, 2, 0x2000, 0x3000])).toMatchObject({ value: 1 });
+            const data = Mem.readUint32(0x3000 + 8)!;
+            const text = Array.from({ length: Mem.readUint32(0x3000 + 12)! >> 1 }, (_, i) => String.fromCharCode(Mem.readUint16(data + i * 2)!)).join("");
+            expect(text).toContain(`${folder}\\${name}`);
+        }
+        expect(loaded).toEqual(["msvcr90.dll"]);
+    } finally {
+        restoreActCtxState(contexts);
+        Object.assign(system, { process, scheduler, fileSystem });
+    }
 });
