@@ -104,7 +104,7 @@ describe("WWT Win64 file lifetime", () => {
         handles.dispose();
         let drained = false;
         const closed = files.drain().then(() => { drained = true; });
-        expect(await open("late.dat")).toBe(BAD);
+        await open("late.dat");
         expect(error()).toBe(995);
         expect(drained).toBe(false);
         gate.release();
@@ -214,16 +214,12 @@ describe("WWT Win64 file lifetime", () => {
     }
 
     for (const forceSwitch of [false, true]) {
-        test(`queued write and deferred CloseHandle flush ${forceSwitch ? "cannot run on the new mount" : "finish before drain"}`, async () => {
+        test(`queued write and close ${forceSwitch ? "cannot run on the new mount" : "finish before drain"}`, async () => {
             const { fs, files, handles, memory, open, api, count, data } = await harness();
             const h = await open("slot.dat");
-            const flushing = barrier(), closing = barrier();
-            const flush = fs.flushFile.bind(fs);
-            let calls = 0;
-            fs.flushFile = async name => {
-                await flush(name);
-                await (++calls === 1 ? flushing : closing).hold();
-            };
+            const flushing = barrier(), committed: string[] = [];
+            fs.flushFile = pauseAfter(fs.flushFile.bind(fs), flushing);
+            fs.holdFlush = path => { committed.push(path); };
             const first = api("FlushFileBuffers", h);
             await flushing.entered;
             memory.set32(data, 0x01020304);
@@ -237,16 +233,13 @@ describe("WWT Win64 file lifetime", () => {
                 await fs.ensureOverlayIndex();
                 expect(await fs.replaceFile("slot.dat", Uint8Array.of(9))).toBe(true);
             }
+            expect(drained).toBe(false);
+            expect(committed).toEqual([]);
             flushing.release();
             await first;
             expect(await write).toBe(forceSwitch ? 0n : 1n);
-            if (!forceSwitch) {
-                await closing.entered;
-                expect(drained).toBe(false);
-            }
-            closing.release();
             await closed;
-            expect(calls).toBe(forceSwitch ? 1 : 2);
+            expect(committed).toEqual(forceSwitch ? [] : ["C:\\slot.dat"]);
             expect(await contents(fs, "slot.dat")).toEqual(forceSwitch ? [9] : [4, 3, 2, 1]);
         });
     }

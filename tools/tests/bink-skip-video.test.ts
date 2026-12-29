@@ -65,8 +65,8 @@ test("Bink accepts a legacy file-handle flag without treating a filename as a ha
         readVfsHeader: filename,
     });
     const system = spyOn(System, "getInstance").mockReturnValue({
-        resourceProvider: { getFileHandle: (h: number) => h === 0x30004 ? { vfsHandle: original, position: 1024 } : null },
-        fileSystem: { duplicateHandle: duplicate, read: async () => header },
+        resourceProvider: { getFileHandle: (h: number) => h === 0x30004 ? { vfsHandle: original } : null },
+        fileSystem: { tell: () => 1024, duplicateHandle: duplicate, read: async () => header },
     } as never);
     const config = EmulatorConfig.getInstance();
     const oldSkip = config.skipVideo;

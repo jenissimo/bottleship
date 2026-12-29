@@ -4019,16 +4019,7 @@ export class Msvcrt implements IModule {
 
     /** VFS backing for a kernel32 file handle, or null for console/non-VFS handles. */
     private vfsHandleFromWin32Handle(h: number): VfsFileHandle | null {
-        const fileObj = System.getInstance().resourceProvider.getFileHandle(h);
-        if (!fileObj) return null;
-        // ConsoleDeviceHandle.vfsHandle throws — probe deviceType before the getter.
-        if ("deviceType" in fileObj) return null;
-        try {
-            const vfs = (fileObj as { vfsHandle?: VfsFileHandle }).vfsHandle;
-            return vfs ?? null;
-        } catch {
-            return null;
-        }
+        return System.getInstance().resourceProvider.getFileHandle(h)?.vfsHandle ?? null;
     }
 
     private openOsfhandle(osfhandle: number, _flags: number): number {

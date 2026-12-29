@@ -47,6 +47,22 @@ const guestFileExists = (vfs: VirtualFileSystem, path: string): boolean => {
     return vfs.fileExists(resolved);
 };
 
+/** What SearchPath finds for a name, with `extension` if it has none, in `searchPath` or where Windows looks for programs. */
+export function searchFile(vfs: VirtualFileSystem, fileName: string, extension = '', searchPath = ''): string | null {
+    const names = [fileName];
+    if (extension.startsWith('.') && !fileNameHasExtension(fileName)) names.push(fileName + extension);
+    const directories = pathHasSeparator(fileName) ? ['']
+        : searchPath ? searchPath.split(';').map((d) => d.trim()).filter(Boolean)
+        : collectDefaultSearchDirectories(vfs);
+    for (const dir of directories) {
+        for (const name of names) {
+            const candidate = dir ? joinWindowsPath(dir, name) : name.replace(/\//g, '\\');
+            if (guestFileExists(vfs, candidate)) return candidate;
+        }
+    }
+    return null;
+}
+
 const joinWindowsPath = (dir: string, file: string): string => {
     const d = dir.replace(/[\\/]+$/, '');
     const f = file.replace(/^[\\/]+/, '');
@@ -55,9 +71,8 @@ const joinWindowsPath = (dir: string, file: string): string => {
     return `${d}\\${f}`.replace(/\//g, '\\');
 };
 
-export const collectDefaultSearchDirectories = (): string[] => {
+export const collectDefaultSearchDirectories = (vfs = System.getInstance().fileSystem): string[] => {
     const system = System.getInstance();
-    const vfs = system.fileSystem;
     const dirs: string[] = [];
 
     const exePath = system.executablePath || `C:\\${system.executableName}`;
@@ -314,39 +329,7 @@ export function registerFileIoPathExports(exports: Record<string, ThunkImplement
             return 0;
         }
 
-        const tryCandidate = (candidate: string): string | null => {
-            const normalized = candidate.replace(/\//g, '\\');
-            return guestFileExists(vfs, normalized) ? normalized : null;
-        };
-
-        const tryFileNameVariants = (basePath: string): string | null => {
-            const names = [fileName];
-            if (extension && extension.startsWith('.') && !fileNameHasExtension(fileName)) {
-                names.push(fileName + extension);
-            }
-            for (const name of names) {
-                const candidate = basePath ? joinWindowsPath(basePath, name) : name.replace(/\//g, '\\');
-                const hit = tryCandidate(candidate);
-                if (hit) return hit;
-            }
-            return null;
-        };
-
-        let found: string | null = null;
-
-        if (pathHasSeparator(fileName)) {
-            found = tryFileNameVariants('');
-        } else {
-            const directories = searchPath
-                ? searchPath.split(';').map((d) => d.trim()).filter(Boolean)
-                : collectDefaultSearchDirectories();
-
-            for (const dir of directories) {
-                found = tryFileNameVariants(dir);
-                if (found) break;
-            }
-        }
-
+        const found = searchFile(vfs, fileName, extension, searchPath);
         if (!found) {
             Logger.verbose(LogCategory.KERNEL32, `SearchPathA: not found "${fileName}"`);
             System.getInstance().scheduler.setLastError(ERROR_FILE_NOT_FOUND);

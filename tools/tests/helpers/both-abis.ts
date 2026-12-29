@@ -9,8 +9,9 @@ import { Scheduler } from "../../../src/worker/core/scheduler/scheduler";
 import { ThreadState, type Thread, type V86Cpu } from "../../../src/worker/core/scheduler/types";
 import { System } from "../../../src/worker/core/system";
 import type { ThunkImplementation } from "../../../src/worker/core/thunking/thunk-dispatcher";
-import { exports as files32 } from "../../../src/worker/modules/kernel32/file-io";
+import { exports as files32, resetFileIoState } from "../../../src/worker/modules/kernel32/file-io";
 import { exports as heap32 } from "../../../src/worker/modules/kernel32/memory";
+import { exports as process32 } from "../../../src/worker/modules/kernel32/process/process";
 import { exports as sync } from "../../../src/worker/modules/kernel32/sync";
 import { exports as time32 } from "../../../src/worker/modules/kernel32/time/time";
 import { resetDpiAwareness } from "../../../src/worker/modules/user32/dpi-awareness";
@@ -82,7 +83,7 @@ export interface GuestRig {
 }
 
 const HANDLERS32: Record<string, ThunkImplementation> = {
-    ...heap32, ...sync, ...time32, ...files32, ...exports32(CLIPBOARD_EXPORTS, userGuest32),
+    ...heap32, ...sync, ...time32, ...files32, DuplicateHandle: process32.DuplicateHandle!, ...exports32(CLIPBOARD_EXPORTS, userGuest32),
     ...exports32({ ...METRIC_EXPORTS, ...DPI_AWARENESS_EXPORTS, ...USER_ATOM_EXPORTS }),
 };
 
@@ -171,7 +172,7 @@ function i386(files?: VirtualFileSystem): GuestRig {
             return { callbackId: 1 };
         },
     };
-    system.process = { getCurrentMemory: () => mem, memory, addressSpace: { validateRange: (at: number, size: number) => at + size <= mem.length }, v86: { cpu, mem8: mem }, dispatcher: { callbackManager }, getModule: () => undefined };
+    system.process = { getCurrentMemory: () => mem, memory, addressSpace: { validateRange: (at: number, size: number) => at + size <= mem.length }, v86: { cpu, mem8: mem }, dispatcher: { callbackManager }, getModule: () => undefined, environment: new Map() };
     const { windowManager: windows } = Object.assign(system, desktop(() => (sched as any).currentThreadId));
     installUser32WindowObservers(windows);
     sched.onThreadTerminated = tid => windows.threadEnded(tid);
@@ -374,6 +375,7 @@ export function guestRigs(): readonly (readonly [string, (files?: VirtualFileSys
         resetUserAtoms();
         resetUser32Classes();
         resetDpiAwareness();
+        resetFileIoState();
         const rig = create(files);
         live.push(rig);
         return rig;

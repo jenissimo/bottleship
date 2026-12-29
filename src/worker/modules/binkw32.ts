@@ -1213,7 +1213,7 @@ export class BinkW32 implements IModule {
             // resolve to a different overlay/archive member after the guest has advanced the
             // original handle, while Win32 DuplicateHandle preserves the backing object and
             // starts the duplicate at the requested cursor.
-            const temp = vfs.duplicateHandle(wrapper.vfsHandle, options.fileOffset ?? wrapper.position);
+            const temp = vfs.duplicateHandle(wrapper.vfsHandle, options.fileOffset ?? vfs.tell(wrapper.vfsHandle));
             const data = await vfs.read(temp, BINK_HEADER_BYTES);
             header = data.length >= BINK_HEADER_BYTES ? data : null;
         } else {
@@ -1625,8 +1625,8 @@ export class BinkW32 implements IModule {
                         `BinkOpen: HANDLE 0x${namePtr.toString(16)} not found in resource table`);
                     return 0;
                 }
-                const filePath = wrapper.vfsHandle.path;
-                const startPos = options.fileOffset ?? wrapper.position;
+                const { vfsHandle } = wrapper, filePath = vfsHandle.path;
+                const startPos = options.fileOffset ?? sys.fileSystem.tell(vfsHandle);
                 label = `HANDLE=0x${namePtr.toString(16)} (${filePath}@${startPos})`;
                 soundName = `${filePath}@${startPos}`;
 
@@ -1634,7 +1634,7 @@ export class BinkW32 implements IModule {
                 if (!bytes) return 0;
 
                 // Advance the game's handle past the Bink data (real Bink library does this)
-                wrapper.seek(startPos + bytes.length);
+                sys.fileSystem.setPosition(vfsHandle, startPos + bytes.length, 0);
             } else {
                 const namePreview = namePtr ? this.readCString(mem, namePtr) : "(null)";
                 console.log(`[BINK] BinkOpen("${namePreview}", flags=0x${flags.toString(16)})`);

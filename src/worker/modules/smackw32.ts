@@ -834,11 +834,10 @@ export class SmackW32 implements IModule {
                 }
 
                 const filePath = fw.vfsHandle.path;
-                const startPos = fw.position;
+                const vfs = sys.fileSystem, startPos = vfs.tell(fw.vfsHandle);
                 const label = `HANDLE=0x${arg0.toString(16)} (${filePath}@${startPos})`;
 
                 // Open a fresh VFS handle to read only the SMK data (not the entire archive)
-                const vfs = sys.fileSystem;
                 const GENERIC_READ = 0x80000000;
                 const OPEN_EXISTING = 3;
                 const tempHandle = await vfs.open(filePath, GENERIC_READ, OPEN_EXISTING);
@@ -881,7 +880,7 @@ export class SmackW32 implements IModule {
                 const bytes = await vfs.read(tempHandle, totalSize);
 
                 // Advance the game's handle past the SMK data
-                fw.seek(startPos + totalSize);
+                vfs.setPosition(fw.vfsHandle, startPos + totalSize, 0);
 
                 if (bytes.length < SMK_HEADER_SIZE) {
                     Logger.warn(LogCategory.SYSTEM, `SmackOpen(${label}): read returned only ${bytes.length} bytes`);

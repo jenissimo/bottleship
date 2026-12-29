@@ -23,26 +23,6 @@ const ERROR_PATH_NOT_FOUND = 3;
 const ERROR_INVALID_HANDLE = 6;
 const ERROR_INVALID_PARAMETER = 87;
 const ERROR_DIRECTORY = 267;
-const OPEN_EXISTING = 3;
-const FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
-const FILE_FLAG_OVERLAPPED = 0x40000000;
-
-/** Directories open as file objects, but cannot be passed to VFS byte-stream operations. */
-export function openDirectoryHandle(path: string, access: number, disposition: number, flags: number): number | null {
-    if (!path || disposition !== OPEN_EXISTING || !(flags & FILE_FLAG_BACKUP_SEMANTICS)) return null;
-    const system = System.getInstance();
-    const vfs = system.fileSystem;
-    const full = vfs.resolvePath(path);
-    if (!vfs.directoryExists(full)) return null;
-    const directory: DirectoryFileHandle = {
-        kind: "directory-file",
-        path: full,
-        access: access >>> 0,
-        overlapped: (flags & FILE_FLAG_OVERLAPPED) !== 0,
-        ioSignaled: true,
-    };
-    return system.resourceProvider.registerFileHandle(directory);
-}
 
 interface ChangeWatch {
     /** Lower-cased normalized directory, with its trailing separator ("c:\\", "c:\\save\\"). */

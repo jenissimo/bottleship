@@ -2034,6 +2034,9 @@ export const exports: Record<string, ThunkImplementation> = {
                     // The handles of an event, mutex or semaphore share its state and all wait lists.
                     targetHandle = System.getInstance().scheduler.syncObjects.duplicate(hSourceHandle)
                         ?? resourceProvider.registerKernelObject(resource.resource) >>> 0;
+                } else if (resource?.type === 'file_handle' && isCurrentProcessHandle(hSourceProcessHandle) && isCurrentProcessHandle(hTargetProcessHandle)) {
+                    // Both handles share the position. The only handle of a file keeps its value when it is moved.
+                    targetHandle = closeSource ? hSourceHandle : resourceProvider.registerFileHandle(resource.resource);
                 } else {
                     // Fallback for non-virtual handles: preserve legacy behavior.
                     targetHandle = hSourceHandle;

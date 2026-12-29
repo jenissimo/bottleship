@@ -5,10 +5,10 @@ import type { VfsEntry, VirtualFileSystem } from "../../runtime/filesystem/vfs";
 import { ansiAndWide, fail, type SharedExports } from "../guest";
 import {
     ACCESS_DENIED, ALREADY_EXISTS, CREATE_ALWAYS, DISK_FULL, FILE_EXISTS, FILE_NOT_FOUND, GENERIC_READ, GENERIC_WRITE, IO_ERROR, NOT_SAME_DEVICE,
-    NOT_SUPPORTED, OPEN_EXISTING, OPERATION_ABORTED, SHARING_VIOLATION, storageError, type FileGuest,
+    NOT_A_DIRECTORY, NOT_SUPPORTED, OPEN_EXISTING, OPERATION_ABORTED, PATH_NOT_FOUND, settle, SHARING_VIOLATION, storageError, type FileGuest,
 } from "./file-guest";
-import { SHARE_DELETE, SHARE_READ, SHARE_WRITE } from "./file-sharing";
-import { entryAt, readName } from "./names";
+import { SHARE_ALL, SHARE_DELETE, SHARE_READ } from "./file-sharing";
+import { endsWithBackslash, entryAt, isFileAsDirectory, readName } from "./names";
 
 const REPLACE_EXISTING = 1, COPY_ALLOWED = 2, WRITE_THROUGH = 8;
 
@@ -72,30 +72,43 @@ const note = (what: string, error: number): number => {
     return error;
 };
 
-const deleteFile = (wide: boolean) => (guest: FileGuest, name: number): number => {
-    const { files, sharing } = guest, text = readName(guest, name, wide);
-    if (text === undefined) return 0;
-    const path = files.resolvePath(text), what = `DeleteFile("${path}")`, entry = entryAt(files, path);
-    if (!entry || entry.kind === "dir") return fail(guest, note(what, entry ? ACCESS_DENIED : files.missingError(path)));
+/** The error of a file that is to be changed under its name, 0 if nothing stands in the way. */
+function unfit(files: VirtualFileSystem, name: string, path: string, entry: VfsEntry | null, directory = ACCESS_DENIED): number {
+    if (!entry) return files.missingError(path);
+    return entry.kind === "dir" ? directory : isFileAsDirectory(name, entry) ? NOT_A_DIRECTORY : 0;
+}
+
+/** DeleteFile. The error, 0 for success. A file that is open goes with its last handle. */
+export function deleteNamed({ files, sharing }: FileGuest, name: string): number | Promise<number> {
+    const path = files.resolvePath(name), what = `DeleteFile("${path}")`, entry = entryAt(files, path);
+    const error = unfit(files, name, path, entry) || sharing.refusal(path, { rights: SHARE_DELETE, share: SHARE_ALL });
+    if (error || sharing.doom(path)) return note(what, error);
     const release = sharing.claim(path);
-    if (!release) return fail(guest, note(what, SHARING_VIOLATION));
-    return guest.settle(files.deleteFile(path).then(deleted => note(what, deleted ? 0 : ACCESS_DENIED)).finally(release));
+    return files.deleteFile(path).then(deleted => note(what, deleted ? 0 : ACCESS_DENIED)).finally(release);
+}
+
+const deleteFile = (wide: boolean) => (guest: FileGuest, address: number): number => {
+    const name = readName(guest, address, wide);
+    if (name === undefined) return 0;
+    const deleted = deleteNamed(guest, name);
+    return typeof deleted !== "number" ? settle(guest, deleted) : deleted ? fail(guest, deleted) : 1;
 };
 
 const copyFile = (wide: boolean) => (guest: FileGuest, from: number, to: number, failIfExists: number): number => {
     const { files, sharing } = guest, name = readName(guest, from, wide);
-    const newName = name === undefined ? undefined : readName(guest, to, wide);
-    if (name === undefined || newName === undefined) return 0;
-    const source = files.resolvePath(name), target = files.resolvePath(newName), what = `CopyFile("${source}", "${target}")`;
-    const entry = entryAt(files, source);
-    if (!entry || entry.kind === "dir") return fail(guest, note(what, entry ? ACCESS_DENIED : files.missingError(source)));
-    const error = obstacle(files, target, failIfExists ? FILE_EXISTS : 0, ACCESS_DENIED);
+    if (name === undefined) return 0;
+    const source = files.resolvePath(name), entry = entryAt(files, source), wrong = unfit(files, name, source, entry);
+    if (wrong || !entry) return fail(guest, note(`CopyFile("${source}")`, wrong));
+    const newName = readName(guest, to, wide);
+    if (newName === undefined) return 0;
+    const target = files.resolvePath(newName), what = `CopyFile("${source}", "${target}")`;
+    const error = endsWithBackslash(newName) ? obstacle(files, target, 0, PATH_NOT_FOUND) || NOT_A_DIRECTORY : obstacle(files, target, failIfExists ? FILE_EXISTS : 0, ACCESS_DENIED);
     if (error) return fail(guest, note(what, error));
-    const readable = sharing.admits(source, { rights: SHARE_READ, share: SHARE_READ | SHARE_WRITE | SHARE_DELETE });
-    const release = readable && source.toLowerCase() !== target.toLowerCase() ? sharing.claim(target) : undefined;
-    if (!release) return fail(guest, note(what, SHARING_VIOLATION));
+    const refused = sharing.refusal(source, { rights: SHARE_READ, share: SHARE_ALL });
+    const release = refused || source.toLowerCase() === target.toLowerCase() ? undefined : sharing.claim(target);
+    if (!release) return fail(guest, note(what, refused || SHARING_VIOLATION));
     const { write } = fileTimesOf(entry);
-    return guest.settle(copyContents(files, source, entry.size, target, failIfExists === 0).then(failed => {
+    return settle(guest, copyContents(files, source, entry.size, target, failIfExists === 0).then(failed => {
         if (!failed) files.setTimes(target, { creation: 0n, access: 0n, write });
         return note(what, failed);
     }).finally(release));
@@ -105,11 +118,11 @@ function move(guest: FileGuest, from: number, to: number, flags: number, wide: b
     const { files, sharing } = guest, name = readName(guest, from, wide);
     if (name === undefined) return 0;
     if (flags & ~(REPLACE_EXISTING | COPY_ALLOWED | WRITE_THROUGH)) return fail(guest, NOT_SUPPORTED);
+    const source = files.resolvePath(name), entry = entryAt(files, source), wrong = unfit(files, name, source, entry, NOT_SUPPORTED);
+    if (wrong || !entry) return fail(guest, note(`MoveFile("${source}")`, wrong));
     const newName = readName(guest, to, wide);
     if (newName === undefined) return 0;
-    const source = files.resolvePath(name), target = files.resolvePath(newName), what = `MoveFile("${source}", "${target}")`;
-    const entry = entryAt(files, source);
-    if (!entry || entry.kind === "dir") return fail(guest, note(what, entry ? NOT_SUPPORTED : files.missingError(source)));
+    const target = files.resolvePath(newName), what = `MoveFile("${source}", "${target}")`;
     if (source.toLowerCase() === target.toLowerCase()) return 1;
     if (source[0]!.toLowerCase() !== target[0]!.toLowerCase() && !(flags & COPY_ALLOWED)) return fail(guest, note(what, NOT_SAME_DEVICE));
     const overwrite = (flags & REPLACE_EXISTING) !== 0 || isLeftover(files, entry, source, target);
@@ -125,7 +138,7 @@ function move(guest: FileGuest, from: number, to: number, flags: number, wide: b
         files.setTimes(target, kept);
         return await files.deleteFile(source) ? 0 : ACCESS_DENIED;
     }
-    return guest.settle(run().then(failed => note(what, failed)).finally(release));
+    return settle(guest, run().then(failed => note(what, failed)).finally(release));
 }
 
 const moveFile = (wide: boolean) => (guest: FileGuest, from: number, to: number): number => move(guest, from, to, COPY_ALLOWED, wide);
