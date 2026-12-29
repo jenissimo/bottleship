@@ -37,8 +37,7 @@ function outcome(calls: (r: Rig) => void): unknown {
 
 /** Handlers that take no notice of their 64-bit argument, and why. */
 const UNREAD: Readonly<Record<string, string>> = {
-    glIndexd: "no colour index mode",
-    glMap1d: "stub", glMap2d: "stub", glMapGrid1d: "stub", glMapGrid2d: "stub", glEvalCoord1d: "stub", glEvalCoord2d: "stub", glRectd: "stub",
+    glMap1d: "stub", glMap2d: "stub", glEvalCoord1d: "stub", glEvalCoord2d: "stub", glRectd: "stub",
     gluSphere: "stub", gluCylinder: "stub", gluDisk: "stub", gluPartialDisk: "stub",
     glClientWaitSync: "a fence is signalled from the start",
 };

@@ -45,7 +45,7 @@ const MODES: ReadonlySet<number> = new Set([GL_OBJECT_LINEAR, GL_EYE_LINEAR, GL_
 
 /** By suffix: the argument by value, the bytes of a value in memory, and how to read and write one. */
 const TYPES: readonly (readonly [string, (args: number[]) => number, number, (view: DataView, at: number) => number, (view: DataView, at: number, value: number) => void])[] = [
-    ["i", args => args[2] >>> 0, 4, (view, at) => view.getInt32(at, true), (view, at, value) => view.setInt32(at, value, true)],
+    ["i", args => args[2] >>> 0, 4, (view, at) => view.getInt32(at, true), (view, at, value) => view.setInt32(at, Math.round(value), true)],
     ["f", args => bitsToF32(args[2]), 4, (view, at) => view.getFloat32(at, true), (view, at, value) => view.setFloat32(at, value, true)],
     ["d", args => bitsToF64(args[2], args[3]), 8, (view, at) => view.getFloat64(at, true), (view, at, value) => view.setFloat64(at, value, true)],
 ];

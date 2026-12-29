@@ -9,7 +9,7 @@ import {
     GL_COLOR_MATERIAL, GL_NORMALIZE, GL_RESCALE_NORMAL, GL_POINT_SMOOTH, GL_LINE_SMOOTH, GL_POLYGON_SMOOTH, GL_LINE_STIPPLE, GL_POLYGON_STIPPLE,
     GL_POLYGON_OFFSET_POINT, GL_POLYGON_OFFSET_LINE, GL_POLYGON_OFFSET_FILL, GL_POLYGON_OFFSET_FACTOR, GL_POLYGON_OFFSET_UNITS,
     GL_MULTISAMPLE, GL_SAMPLE_ALPHA_TO_COVERAGE, GL_SAMPLE_COVERAGE, GL_CLIP_PLANE0, GL_CLIP_PLANE5, GL_LIGHT0,
-    GL_VERTEX_ARRAY, GL_NORMAL_ARRAY, GL_COLOR_ARRAY, GL_TEXTURE_COORD_ARRAY, GL_SECONDARY_COLOR_ARRAY, GL_FOG_COORD_ARRAY,
+    GL_VERTEX_ARRAY, GL_NORMAL_ARRAY, GL_COLOR_ARRAY, GL_TEXTURE_COORD_ARRAY, GL_SECONDARY_COLOR_ARRAY, GL_FOG_COORD_ARRAY, GL_INDEX_ARRAY, GL_EDGE_FLAG_ARRAY,
     GL_CURRENT_COLOR, GL_CURRENT_NORMAL, GL_CURRENT_TEXTURE_COORDS, GL_CURRENT_SECONDARY_COLOR, GL_CURRENT_FOG_COORD, GL_COLOR_SUM, GL_FOG_COORD_SRC, GL_DEPTH_CLEAR_VALUE, GL_STENCIL_CLEAR_VALUE,
     GL_LINE_STIPPLE_PATTERN, GL_LINE_STIPPLE_REPEAT, GL_COLOR_MATERIAL_FACE, GL_COLOR_MATERIAL_PARAMETER,
     GL_LIGHT_MODEL_AMBIENT, GL_LIGHT_MODEL_TWO_SIDE, GL_LIGHT_MODEL_LOCAL_VIEWER, GL_LIGHT_MODEL_COLOR_CONTROL, GL_SINGLE_COLOR,
@@ -43,7 +43,7 @@ import {
     GL_OPERAND0_RGB, GL_OPERAND1_RGB, GL_OPERAND2_RGB,
     GL_OPERAND0_ALPHA, GL_OPERAND1_ALPHA, GL_OPERAND2_ALPHA,
     GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER,
-    GL_TEXTURE_BASE_LEVEL, GL_TEXTURE_MAX_LEVEL, GL_TEXTURE_MIN_LOD, GL_TEXTURE_MAX_LOD, GL_TEXTURE_FILTER_CONTROL, GL_TEXTURE_LOD_BIAS, GL_TEXTURE_WRAP_R, GL_TEXTURE_BORDER_COLOR,
+    GL_TEXTURE_PRIORITY, GL_TEXTURE_BASE_LEVEL, GL_TEXTURE_MAX_LEVEL, GL_TEXTURE_MIN_LOD, GL_TEXTURE_MAX_LOD, GL_TEXTURE_FILTER_CONTROL, GL_TEXTURE_LOD_BIAS, GL_TEXTURE_WRAP_R, GL_TEXTURE_BORDER_COLOR,
     GL_TEXTURE_SWIZZLE_R, GL_TEXTURE_SWIZZLE_A, GL_TEXTURE_SWIZZLE_RGBA,
     GL_TEXTURE_WIDTH, GL_TEXTURE_HEIGHT, GL_TEXTURE_DEPTH, GL_TEXTURE_INTERNAL_FORMAT,
     GL_TEXTURE_BORDER, GL_TEXTURE_RED_SIZE, GL_TEXTURE_GREEN_SIZE, GL_TEXTURE_BLUE_SIZE,
@@ -52,10 +52,12 @@ import {
     GL_TEXTURE_COMPRESSED, GL_TEXTURE_COMPRESSED_IMAGE_SIZE,
     GL_VERTEX_PROGRAM, GL_FRAGMENT_PROGRAM,
 } from "./constants";
+import { arrayState } from "./arrays";
 import { assemblyState } from "./assembly-programs";
 import { GL_CONTEXT_CORE_PROFILE_BIT, capabilitiesOf, extensionsOf, hasAssemblyPrograms, limitOf } from "./capabilities";
 import { blendStencilState } from "./blend-stencil";
 import { GL_MAX_TEXTURE_MAX_ANISOTROPY, GL_TEXTURE_MAX_ANISOTROPY } from "./extensions";
+import { keptColors, keptFloats, keptIntegers } from "./kept-state";
 import { boundObject, fail } from "./objects";
 import { isBlocks, texelBytes, type TexelLayout } from "./texel-layout";
 import { unitCapability } from "./texture-coordinates";
@@ -184,6 +186,8 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
         if (ofUnit !== null) return ofUnit;
         switch (cap) {
             case GL_VERTEX_ARRAY: return ctx.vertexArray.enabled;
+            case GL_INDEX_ARRAY: return ctx.objects.vertexArray.fixed.index.enabled;
+            case GL_EDGE_FLAG_ARRAY: return ctx.objects.vertexArray.fixed.edgeFlag.enabled;
             case GL_NORMAL_ARRAY: return ctx.normalArray.enabled;
             case GL_COLOR_ARRAY: return ctx.colorArray.enabled;
             case GL_TEXTURE_COORD_ARRAY: return ctx.texCoordArrays[ctx.clientActiveTextureUnit].enabled;
@@ -208,7 +212,7 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
     function integerState(pname: number): number | readonly number[] | null {
         const { version } = capabilitiesOf(ctx.offer), limit = limitOf(ctx, pname);
         if (limit) return limit;
-        const known = boundObject(ctx, pname) ?? blendStencilState(ctx, pname) ?? assemblyState(ctx, pname);
+        const known = boundObject(ctx, pname) ?? blendStencilState(ctx, pname) ?? assemblyState(ctx, pname) ?? arrayState(ctx, pname) ?? keptIntegers(ctx, pname);
         if (known !== null) return known;
         const on = enabled(pname);
         if (on !== null) return on ? 1 : 0;
@@ -308,7 +312,7 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
             case GL_FOG_COLOR: return ctx.fogColor;
             case GL_LIGHT_MODEL_AMBIENT: return ctx.lightModelAmbient;
             case GL_BLEND_COLOR: return ctx.blendColor;
-            default: return null;
+            default: return keptColors(ctx, pname);
         }
     }
 
@@ -335,7 +339,7 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
             case GL_POLYGON_OFFSET_UNITS: return ctx.polygonOffsetUnits;
             case GL_ZOOM_X: return ctx.pixelZoomX;
             case GL_ZOOM_Y: return ctx.pixelZoomY;
-            default: return null;
+            default: return keptFloats(ctx, pname);
         }
     }
 
@@ -400,7 +404,8 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
     };
 
     exports['glIsEnabled'] = (_ctx, _mem, args): number => {
-        return enabled(args[0] >>> 0) ? GL_TRUE : GL_FALSE;
+        const on = enabled(args[0] >>> 0);
+        return on === null ? fail(ctx, GL_INVALID_ENUM) : on ? GL_TRUE : GL_FALSE;
     };
 
     // ---- Getters ----
@@ -461,11 +466,6 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
         return 0;
     };
 
-    exports['glGetLightfv'] = (): number => 0;
-    exports['glGetLightiv'] = (): number => 0;
-    exports['glGetMaterialfv'] = (): number => 0;
-    exports['glGetMaterialiv'] = (): number => 0;
-
     const boundTexture = (target: TextureTarget): GLTextureObject | undefined =>
         ctx.textures.get(boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit], target));
 
@@ -479,6 +479,8 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
             case GL_TEXTURE_WRAP_R: return tex.wrapR;
             case GL_TEXTURE_BORDER_COLOR: return tex.borderColor;
             case GL_TEXTURE_LOD_BIAS: return capabilitiesOf(ctx.offer).version >= 14 ? tex.lodBias : null;
+            case GL_TEXTURE_PRIORITY: return tex.priority;
+            case 0x8067: return 1; // GL_TEXTURE_RESIDENT
             case GL_TEXTURE_MIN_FILTER: return tex.minFilter;
             case GL_TEXTURE_MAG_FILTER: return tex.magFilter;
             case GL_TEXTURE_BASE_LEVEL: return tex.baseLevel;
@@ -500,7 +502,7 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
 
     exports['glGetTexParameteriv'] = (_ctx, _mem, args): number => {
         const ptr = args[2] >>> 0, pname = args[1] >>> 0, value = texParameterValue(args[0] >>> 0, pname);
-        const whole = pname === GL_TEXTURE_BORDER_COLOR ? 0x7FFFFFFF : 1;
+        const whole = pname === GL_TEXTURE_BORDER_COLOR || pname === GL_TEXTURE_PRIORITY ? 0x7FFFFFFF : 1;
         if (ptr && value !== null) [value].flat().forEach((one, i) => Mem.writeUint32(ptr + i * 4, Math.round(one * whole) | 0));
         return 0;
     };
@@ -562,7 +564,6 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
         return 0;
     };
 
-    exports['glGetPointerv'] = (): number => 0;
     exports['glAreTexturesResident'] = (): number => GL_TRUE;
 
     return exports;

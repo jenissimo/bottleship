@@ -50,6 +50,7 @@ const RING_FUNCTIONS: ReadonlyArray<readonly [string, number]> = [
     ["glPolygonMode", 2], ["glPolygonOffset", 2],
     ["glPixelStorei", 2], ["glPixelStoref", 2], ["glPixelZoom", 2],
     ["glColorMaterial", 2], ["glLineStipple", 2],
+    ["glPushAttrib", 1], ["glPushClientAttrib", 1], ["glEdgeFlag", 1],
     ["glFogf", 2], ["glFogi", 2], ["glClearDepth", 2],
 
     ["glStencilFunc", 3], ["glStencilOp", 3],
@@ -70,7 +71,7 @@ const RING_FUNCTIONS: ReadonlyArray<readonly [string, number]> = [
 ];
 
 const ZERO_ARG_RING_FUNCTIONS: ReadonlyArray<string> = [
-    "glPushMatrix", "glPopMatrix", "glLoadIdentity", "glEnd",
+    "glPushMatrix", "glPopMatrix", "glLoadIdentity", "glEnd", "glPopAttrib", "glPopClientAttrib",
 ];
 
 /**

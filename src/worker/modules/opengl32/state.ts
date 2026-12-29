@@ -6,7 +6,7 @@
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { legacyReadbackCounters } from "../../backends/webgpu/shared/gpu-readback";
 import {
-    OpenGLContext, GLDrawCommandType, mat4Multiply, VERT_FLOATS, applyColorMaterial,
+    OpenGLContext, GLDrawCommandType, VERT_FLOATS, applyColorMaterial,
     CMD_I32, CMD_F32, CI_TYPE,
     CI_MODE, CI_VERT_OFFSET, CI_VERT_COUNT, CI_FLAGS, CI_DEPTH_FUNC, CI_BLEND_SRC, CI_BLEND_DST,
     CI_ALPHA_FUNC, CI_CULL_FACE, CI_FRONT_FACE, CI_TEX_ID0, CI_TEX_ID1, CI_TEXENV0, CI_TEXENV1,
@@ -43,7 +43,7 @@ import {
     GL_SOURCE0_ALPHA, GL_SOURCE1_ALPHA, GL_SOURCE2_ALPHA,
     GL_OPERAND0_RGB, GL_OPERAND1_RGB, GL_OPERAND2_RGB,
     GL_OPERAND0_ALPHA, GL_OPERAND1_ALPHA, GL_OPERAND2_ALPHA,
-    GL_RENDER, GL_SELECT, GL_INVALID_OPERATION,
+    GL_RENDER, GL_INVALID_OPERATION,
     GL_CLIP_PLANE0, GL_CLIP_PLANE5,
     GL_UNPACK_ALIGNMENT, GL_UNPACK_ROW_LENGTH, GL_UNPACK_SKIP_PIXELS,
     GL_UNPACK_SKIP_ROWS, GL_PACK_ALIGNMENT, GL_DEPTH_COMPONENT,
@@ -57,11 +57,13 @@ import { canConvert, decodePixels, encodePixels, isIntegerFormat, packStore, pix
 import { fail } from "./objects";
 import { createTexture, TextureTarget } from "./texture-object";
 import { setUnitCapability } from "./texture-coordinates";
-import { createSelectionExports, setClipPlane, insideUserClipPlanes, selectionDepth } from "./selection";
+import { createSelectionExports, setClipPlane } from "./selection";
 import { arenaReserve } from "./immediate";
 import { beforeImmediateMaterialChange, afterImmediateMaterialChange } from "./lighting";
 
 // ---- Helpers ----
+
+const GL_COLOR_INDEXES = 0x1603;
 
 /** @transient(log-once memo, not guest state) */
 const warned = new Set<string>();
@@ -204,7 +206,7 @@ function emitScissorClear(ctx: OpenGLContext, mask: number): void {
     ctx.frameSnapshot.vertexCount += 6;
 }
 
-function setViewport(ctx: OpenGLContext, x: number, y: number, w: number, h: number): void {
+export function setViewport(ctx: OpenGLContext, x: number, y: number, w: number, h: number): void {
     ctx.viewportX = x;
     ctx.viewportY = y;
     ctx.viewportW = w;
@@ -256,6 +258,12 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
             case GL_PACK_ROW_LENGTH: ctx.packRowLength = param; break;
             case GL_PACK_SKIP_PIXELS: ctx.packSkipPixels = param; break;
             case GL_PACK_SKIP_ROWS: ctx.packSkipRows = param; break;
+            // GL_PACK_SKIP_IMAGES, GL_PACK_IMAGE_HEIGHT, GL_UNPACK_SKIP_IMAGES, GL_UNPACK_IMAGE_HEIGHT
+            case 0x806B: ctx.packSkipImages = param; break;
+            case 0x806C: ctx.packImageHeight = param; break;
+            case 0x806D: ctx.unpackSkipImages = param; break;
+            case 0x806E: ctx.unpackImageHeight = param; break;
+            default: return fail(ctx, GL_INVALID_ENUM);
         }
         return 0;
     }
@@ -377,8 +385,14 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
         const color = pname === GL_AMBIENT || pname === GL_DIFFUSE || pname === GL_SPECULAR
             || pname === GL_EMISSION || pname === GL_AMBIENT_AND_DIFFUSE;
         if ((face !== GL_FRONT && face !== GL_BACK && face !== GL_FRONT_AND_BACK)
-            || (!color && pname !== GL_SHININESS) || (!vector && pname !== GL_SHININESS)) {
+            || (!color && pname !== GL_SHININESS && pname !== GL_COLOR_INDEXES) || (!vector && pname !== GL_SHININESS)) {
             ctx.error = GL_INVALID_ENUM;
+            return 0;
+        }
+        if (pname === GL_COLOR_INDEXES) {
+            const indexes = lightingValues(args[2] >>> 0, 3, integer, false);
+            if (face !== GL_BACK) ctx.materialFrontIndexes.set(indexes);
+            if (face !== GL_FRONT) ctx.materialBackIndexes.set(indexes);
             return 0;
         }
         const values = vector ? lightingValues(args[2] >>> 0, color ? 4 : 1, integer, color)
@@ -661,36 +675,21 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
             return 0;
         },
 
-        // Draw / Read buffer (stubs)
-        glDrawBuffer: () => stubWarn("glDrawBuffer"),
-        glReadBuffer: () => stubWarn("glReadBuffer"),
-
         // Pixel store
         glPixelStorei: (_c, _m, args) => setPixelStore(args[0] >>> 0, args[1] | 0),
         glPixelStoref: (_c, _m, args) => setPixelStore(args[0] >>> 0, Math.round(bitsToF32(args[1]))),
 
-        // Pixel transfer / zoom (stubs)
-        glPixelTransferf: () => stubWarn("glPixelTransferf"),
-        glPixelTransferi: () => stubWarn("glPixelTransferi"),
         glPixelZoom: (_c: any, _m: any, args: number[]) => {
             ctx.pixelZoomX = bitsToF32(args[0]);
             ctx.pixelZoomY = bitsToF32(args[1]);
             return 0;
         },
 
-        // Edge flag (stubs)
-        glEdgeFlag: () => 0,
-        glEdgeFlagv: () => 0,
-
         // Pass through (stub)
         glPassThrough: () => 0,
 
-        // Sample coverage (stub)
-        glSampleCoverage: () => stubWarn("glSampleCoverage"),
-
-        // Accumulation buffer (stubs)
+        // Accumulation buffer (stub)
         glAccum: () => stubWarn("glAccum"),
-        glClearAccum: () => stubWarn("glClearAccum"),
 
         ...createSelectionExports(ctx),
         glFeedbackBuffer: (_c, _m, args) => {
@@ -699,12 +698,6 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
             ctx.feedbackBufferPtr = args[2] >>> 0;
             return 0;
         },
-
-        // Attrib stack (stubs)
-        glPushAttrib: () => stubWarn("glPushAttrib"),
-        glPopAttrib: () => stubWarn("glPopAttrib"),
-        glPushClientAttrib: () => stubWarn("glPushClientAttrib"),
-        glPopClientAttrib: () => stubWarn("glPopClientAttrib"),
 
         // Clip planes are captured in eye coordinates at definition time.
         glClipPlane: (_c, _m, args) => {
@@ -925,27 +918,11 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
         },
         glBitmap: () => stubWarn("glBitmap"),
 
-        // Pixel map (stubs)
-        glPixelMapfv: () => stubWarn("glPixelMapfv"),
-        glPixelMapuiv: () => stubWarn("glPixelMapuiv"),
-        glPixelMapusv: () => stubWarn("glPixelMapusv"),
-        glGetPixelMapfv: () => stubWarn("glGetPixelMapfv"),
-        glGetPixelMapuiv: () => stubWarn("glGetPixelMapuiv"),
-        glGetPixelMapusv: () => stubWarn("glGetPixelMapusv"),
-
-        // Polygon stipple (stubs)
-        glPolygonStipple: () => stubWarn("glPolygonStipple"),
-        glGetPolygonStipple: () => stubWarn("glGetPolygonStipple"),
-
         // Evaluators (stubs)
         glMap1d: () => stubWarn("glMap1d"),
         glMap1f: () => stubWarn("glMap1f"),
         glMap2d: () => stubWarn("glMap2d"),
         glMap2f: () => stubWarn("glMap2f"),
-        glMapGrid1d: () => stubWarn("glMapGrid1d"),
-        glMapGrid1f: () => stubWarn("glMapGrid1f"),
-        glMapGrid2d: () => stubWarn("glMapGrid2d"),
-        glMapGrid2f: () => stubWarn("glMapGrid2f"),
 
         glEvalCoord1d: () => 0, glEvalCoord1dv: () => 0,
         glEvalCoord1f: () => 0, glEvalCoord1fv: () => 0,
@@ -959,112 +936,6 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
         glGetMapdv: () => stubWarn("glGetMapdv"),
         glGetMapfv: () => stubWarn("glGetMapfv"),
         glGetMapiv: () => stubWarn("glGetMapiv"),
-
-        // Index (stubs)
-        glIndexMask: () => 0,
-        glIndexd: () => 0, glIndexdv: () => 0,
-        glIndexf: () => 0, glIndexfv: () => 0,
-        glIndexi: () => 0, glIndexiv: () => 0,
-        glIndexs: () => 0, glIndexsv: () => 0,
-        glIndexub: () => 0, glIndexubv: () => 0,
-
-        // Raster pos — transform object coords through MVP to window coords
-        ...(() => {
-            function setRasterPos(x: number, y: number, z: number, w: number): void {
-                const mv = ctx.modelviewStack.stack[ctx.modelviewStack.top];
-                const proj = ctx.projectionStack.stack[ctx.projectionStack.top];
-                const mvp = new Float32Array(16);
-                mat4Multiply(mvp, proj, mv);
-
-                const cx = mvp[0] * x + mvp[4] * y + mvp[8] * z + mvp[12] * w;
-                const cy = mvp[1] * x + mvp[5] * y + mvp[9] * z + mvp[13] * w;
-                const cz = mvp[2] * x + mvp[6] * y + mvp[10] * z + mvp[14] * w;
-                const cw = mvp[3] * x + mvp[7] * y + mvp[11] * z + mvp[15] * w;
-
-                if (cw <= 0) { ctx.rasterPosValid = false; return; }
-                const invW = 1 / cw;
-                const ndcX = cx * invW;
-                const ndcY = cy * invW;
-                const ndcZ = cz * invW;
-
-                // Clip test
-                if (ndcX < -1 || ndcX > 1 || ndcY < -1 || ndcY > 1 || ndcZ < -1 || ndcZ > 1) {
-                    ctx.rasterPosValid = false;
-                    return;
-                }
-
-                if (!insideUserClipPlanes(ctx,
-                    mv[0]*x + mv[4]*y + mv[8]*z + mv[12]*w,
-                    mv[1]*x + mv[5]*y + mv[9]*z + mv[13]*w,
-                    mv[2]*x + mv[6]*y + mv[10]*z + mv[14]*w,
-                    mv[3]*x + mv[7]*y + mv[11]*z + mv[15]*w)) {
-                    ctx.rasterPosValid = false; return;
-                }
-                ctx.rasterPosX = ctx.viewportX + (ndcX + 1) * 0.5 * ctx.viewportW;
-                ctx.rasterPosY = ctx.viewportY + (ndcY + 1) * 0.5 * ctx.viewportH;
-                ctx.rasterPosZ = ctx.depthRangeNear + (ndcZ + 1) * 0.5 * (ctx.depthRangeFar - ctx.depthRangeNear);
-                ctx.rasterPosW = cw;
-                ctx.rasterPosValid = true;
-                if (ctx.renderMode === GL_SELECT) selectionDepth(ctx, ctx.rasterPosZ);
-            }
-
-            const readF32 = (ptr: number, n: number): number[] => {
-                const mem = ctx.process.getCurrentMemory();
-                const view = new DataView(mem.buffer, mem.byteOffset);
-                const out: number[] = [];
-                for (let i = 0; i < n; i++) out.push(view.getFloat32(ptr + i * 4, true));
-                return out;
-            };
-            const readF64 = (ptr: number, n: number): number[] => {
-                const mem = ctx.process.getCurrentMemory();
-                const view = new DataView(mem.buffer, mem.byteOffset);
-                const out: number[] = [];
-                for (let i = 0; i < n; i++) out.push(view.getFloat64(ptr + i * 8, true));
-                return out;
-            };
-            const readI32 = (ptr: number, n: number): number[] => {
-                const mem = ctx.process.getCurrentMemory();
-                const view = new DataView(mem.buffer, mem.byteOffset);
-                const out: number[] = [];
-                for (let i = 0; i < n; i++) out.push(view.getInt32(ptr + i * 4, true));
-                return out;
-            };
-            const readI16 = (ptr: number, n: number): number[] => {
-                const mem = ctx.process.getCurrentMemory();
-                const view = new DataView(mem.buffer, mem.byteOffset);
-                const out: number[] = [];
-                for (let i = 0; i < n; i++) out.push(view.getInt16(ptr + i * 2, true));
-                return out;
-            };
-
-            return {
-                glRasterPos2d: (_c: any, _m: any, a: number[]) => { setRasterPos(bitsToF64(a[0], a[1]), bitsToF64(a[2], a[3]), 0, 1); return 0; },
-                glRasterPos2f: (_c: any, _m: any, a: number[]) => { setRasterPos(bitsToF32(a[0]), bitsToF32(a[1]), 0, 1); return 0; },
-                glRasterPos2i: (_c: any, _m: any, a: number[]) => { setRasterPos(a[0] | 0, a[1] | 0, 0, 1); return 0; },
-                glRasterPos2s: (_c: any, _m: any, a: number[]) => { setRasterPos((a[0] << 16) >> 16, (a[1] << 16) >> 16, 0, 1); return 0; },
-                glRasterPos3d: (_c: any, _m: any, a: number[]) => { setRasterPos(bitsToF64(a[0], a[1]), bitsToF64(a[2], a[3]), bitsToF64(a[4], a[5]), 1); return 0; },
-                glRasterPos3f: (_c: any, _m: any, a: number[]) => { setRasterPos(bitsToF32(a[0]), bitsToF32(a[1]), bitsToF32(a[2]), 1); return 0; },
-                glRasterPos3i: (_c: any, _m: any, a: number[]) => { setRasterPos(a[0] | 0, a[1] | 0, a[2] | 0, 1); return 0; },
-                glRasterPos3s: (_c: any, _m: any, a: number[]) => { setRasterPos((a[0] << 16) >> 16, (a[1] << 16) >> 16, (a[2] << 16) >> 16, 1); return 0; },
-                glRasterPos4d: (_c: any, _m: any, a: number[]) => { setRasterPos(bitsToF64(a[0], a[1]), bitsToF64(a[2], a[3]), bitsToF64(a[4], a[5]), bitsToF64(a[6], a[7])); return 0; },
-                glRasterPos4f: (_c: any, _m: any, a: number[]) => { setRasterPos(bitsToF32(a[0]), bitsToF32(a[1]), bitsToF32(a[2]), bitsToF32(a[3])); return 0; },
-                glRasterPos4i: (_c: any, _m: any, a: number[]) => { setRasterPos(a[0] | 0, a[1] | 0, a[2] | 0, a[3] | 0); return 0; },
-                glRasterPos4s: (_c: any, _m: any, a: number[]) => { setRasterPos((a[0] << 16) >> 16, (a[1] << 16) >> 16, (a[2] << 16) >> 16, (a[3] << 16) >> 16); return 0; },
-
-                glRasterPos2dv: (_c: any, _m: any, a: number[]) => { const v = readF64(a[0] >>> 0, 2); setRasterPos(v[0], v[1], 0, 1); return 0; },
-                glRasterPos2fv: (_c: any, _m: any, a: number[]) => { const v = readF32(a[0] >>> 0, 2); setRasterPos(v[0], v[1], 0, 1); return 0; },
-                glRasterPos2iv: (_c: any, _m: any, a: number[]) => { const v = readI32(a[0] >>> 0, 2); setRasterPos(v[0], v[1], 0, 1); return 0; },
-                glRasterPos2sv: (_c: any, _m: any, a: number[]) => { const v = readI16(a[0] >>> 0, 2); setRasterPos(v[0], v[1], 0, 1); return 0; },
-                glRasterPos3dv: (_c: any, _m: any, a: number[]) => { const v = readF64(a[0] >>> 0, 3); setRasterPos(v[0], v[1], v[2], 1); return 0; },
-                glRasterPos3fv: (_c: any, _m: any, a: number[]) => { const v = readF32(a[0] >>> 0, 3); setRasterPos(v[0], v[1], v[2], 1); return 0; },
-                glRasterPos3iv: (_c: any, _m: any, a: number[]) => { const v = readI32(a[0] >>> 0, 3); setRasterPos(v[0], v[1], v[2], 1); return 0; },
-                glRasterPos3sv: (_c: any, _m: any, a: number[]) => { const v = readI16(a[0] >>> 0, 3); setRasterPos(v[0], v[1], v[2], 1); return 0; },
-                glRasterPos4dv: (_c: any, _m: any, a: number[]) => { const v = readF64(a[0] >>> 0, 4); setRasterPos(v[0], v[1], v[2], v[3]); return 0; },
-                glRasterPos4fv: (_c: any, _m: any, a: number[]) => { const v = readF32(a[0] >>> 0, 4); setRasterPos(v[0], v[1], v[2], v[3]); return 0; },
-                glRasterPos4iv: (_c: any, _m: any, a: number[]) => { const v = readI32(a[0] >>> 0, 4); setRasterPos(v[0], v[1], v[2], v[3]); return 0; },
-                glRasterPos4sv: (_c: any, _m: any, a: number[]) => { const v = readI16(a[0] >>> 0, 4); setRasterPos(v[0], v[1], v[2], v[3]); return 0; },
-            };
-        })(),
 
         // Rect (stubs)
         glRectd: () => stubWarn("glRectd"), glRectdv: () => stubWarn("glRectdv"),
