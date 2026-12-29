@@ -1,3 +1,4 @@
+import { markRequired } from "@bottleship/formats/wgb/content-layers";
 import { isWgbLayerMember, normalizeWgbZipPath as normalizeZipPath } from "@bottleship/formats/wgb/layers";
 import {
     BlobSource, BufferSource, SyncHttpRangeSource, WGB_AUDIO_INDEX_ENTRY, WGB_AUDIO_INDEX_VERSION, WGB_AUDIO_METHOD,
@@ -9,6 +10,7 @@ import {
     MAX_WGB_ENTRYPOINT_BYTES, MAX_WGB_MANIFEST_BYTES, MAX_WGB_REGISTRY_BYTES, MAX_WGB_SHADERS_BYTES, WGB_SHADERS_ENTRY, WGB_ZIP_OPTIONS,
 } from "@bottleship/formats/wgb/limits";
 import type { ExeRegistryRedirect } from "@bottleship/formats/sdb";
+import type { BundleLayers } from "./bundle-layers";
 import { CachedSource, computeAdaptiveMaxBytes } from "./cached-source";
 import { SabIoSource } from "./sab-io-source";
 import { Logger, LogCategory } from "../../core/logger";
@@ -123,6 +125,8 @@ export interface WgbManifest {
     args?: string;
     rom?: string;
     registry?: string;
+    /** The active content layers. applyLayers writes them, so that the manifest identifies what a savestate belongs to. */
+    layers?: string[];
     emulator?: {
         /** Per-game Windows x86 execution compatibility mode. */
         wwtMode?: import("../../wwt/mode").WwtMode;
@@ -325,6 +329,8 @@ export interface WgbBundle {
     archive: ZipArchive;
     entrypointBytes: Uint8Array;
     registry?: RegistrySeed | RegistrySeed[];
+    /** When the bundle has content layers, and applyLayers has chosen among them. */
+    layers?: BundleLayers;
 }
 
 export class WgbLoader {
@@ -468,7 +474,7 @@ export class WgbLoader {
                 const regBytes = await archive.readEntry(regEntry, MAX_WGB_REGISTRY_BYTES);
                 const regText = new TextDecoder("utf-8").decode(regBytes);
                 try {
-                    registry = JSON.parse(regText) as RegistrySeed | RegistrySeed[];
+                    registry = markRequired(JSON.parse(regText), false) as RegistrySeed | RegistrySeed[];
                 } catch (err) {
                     const error = err as Error;
                     const preview = regText.substring(0, Math.min(200, regText.length));

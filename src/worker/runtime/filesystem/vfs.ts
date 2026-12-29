@@ -1,9 +1,11 @@
 import { enterIoReadPolicy, restoreIoReadPolicy, type IoReadPolicy } from "./io-read-policy";
 import { audioUnitEnd, isRangeReadableEntry, ZipArchive, ZipEntry } from "@bottleship/formats/zip";
+import { layerStamp } from "@bottleship/formats/wgb/content-layers";
 import { LruCache } from "../../core/collections/lru-cache";
 import { Logger, LogCategory } from "../../core/logger";
 import { harnessBus } from "../../harness/event-bus";
 import { getContainerDir, SHADOW_INDEX_FILE } from "./container-store";
+import { settleWrittenFiles, type SetAsideFile, type WrittenFiles } from "./layer-saves";
 import { PathPolicy, DEFAULT_PATH_POLICY } from "./path-policy";
 import { OverlayJournal, type JournalFile, type JournalRecord } from "./overlay-journal";
 import { isVirtualHleSystemFile, VIRTUAL_HLE_DLL_SIZE } from "../../core/hle-system-catalog";
@@ -308,6 +310,8 @@ export class VirtualFileSystem {
     private readonly ROM_CACHE_MAX_BYTES = 256 * 1024 * 1024; // 256MB LRU cache
     private readonly MAX_CACHE_ENTRY_SIZE = 64 * 1024 * 1024; // 64MB per file
     private romIndex: Map<string, ZipEntry> = new Map();
+    /** How the guest sees a file spelled whose name in the archive does not tell it: one of a content layer. */
+    private romSpelling: Map<string, string> = new Map();
     /**
      * All directory paths present in the ROM (lowercased, "/"-separated, no trailing
      * slash), including every intermediate parent. Built once at mount so
@@ -437,6 +441,7 @@ export class VirtualFileSystem {
         this.mountVersion++;
         this.romArchive = null;
         this.romIndex.clear();
+        this.romSpelling.clear();
         this.romDirs.clear();
         this.romChildren.clear();
         this.romCache.clear();
@@ -460,6 +465,7 @@ export class VirtualFileSystem {
         
         // Build case-insensitive index
         this.romIndex.clear();
+        this.romSpelling.clear();
         this.romDirs.clear();
         this.romChildren.clear();
         this.romWhiteouts.clear();
@@ -469,8 +475,9 @@ export class VirtualFileSystem {
         let firstCompressedName: string | null = null;
         let firstCompressedMethod: number | null = null;
         for (const [key, entry] of index) {
-            const lowerKey = canonicalRomRel(key).toLowerCase();
+            const spelled = canonicalRomRel(key), lowerKey = spelled.toLowerCase();
             this.romIndex.set(lowerKey, entry);
+            if (spelled !== lowerKey && this.romEntryOriginalRel(entry, lowerKey) === lowerKey) this.romSpelling.set(lowerKey, spelled);
             // Record every parent directory (and explicit dir entries) for O(1) lookup.
             const normKey = lowerKey.replace(/\/+$/, "");
             const dirPath = entry.isDirectory
@@ -511,6 +518,19 @@ export class VirtualFileSystem {
     async ensureOverlayIndex(): Promise<void> {
         if (!this.overlay) return;
         await this.overlay.loadIndex();
+    }
+
+    /**
+     * After mountRom: files that the game wrote over another version of a file than the one that is mounted
+     * now wait until theirs is back (layer-saves.ts). `covered` has the bundle's own file for every path
+     * that the content layers change. Returns the paths that were put aside.
+     */
+    async settleWrittenFiles(covered: ReadonlyMap<string, ZipEntry | undefined> = new Map()): Promise<string[]> {
+        const versionOf = (entry: ZipEntry | undefined) => entry ? layerStamp(entry).join("-") : "none";
+        return await this.overlay?.settleFiles(
+            new Map([...covered].map(([path, own]) => [toKey(`C:\\${path}`), versionOf(own)])),
+            key => versionOf(this.romIndex.get(this.relRomPath(key).toLowerCase())),
+        ) ?? [];
     }
 
     /** Install the per-game persist/ephemeral policy on the active overlay. */
@@ -2210,7 +2230,7 @@ export class VirtualFileSystem {
 
     /**
      * Original-case ROM-relative path of an index entry (entry.name minus romPrefix).
-     * Falls back to the lowercased index key if the structure unexpectedly differs.
+     * Falls back to the spelling of the index if the entry has another name in the archive.
      */
     private romEntryOriginalRel(entry: ZipEntry, lowerRel: string): string {
         let p = entry.name.replace(/\\/g, "/").replace(/^\/+/, "").replace(/\/+/g, "/");
@@ -2218,7 +2238,7 @@ export class VirtualFileSystem {
             p = p.slice(this.romPrefix.length + 1);
         }
         p = canonicalRomRel(p);
-        return p.toLowerCase() === lowerRel ? p : lowerRel;
+        return p.toLowerCase() === lowerRel ? p : this.romSpelling.get(lowerRel) ?? lowerRel;
     }
 
     private relRomPath(fullPath: string): string {
@@ -2672,7 +2692,7 @@ interface JournaledFile {
     stale: boolean;
 }
 
-class OpfsOverlay {
+class OpfsOverlay implements WrittenFiles {
     private root: FileSystemDirectoryHandle | null = null;
     /** Container dir (parent of overlay/) — where the shadow-index sidecar lives. */
     private container: FileSystemDirectoryHandle | null = null;
@@ -2990,6 +3010,52 @@ class OpfsOverlay {
     hasFile(path: string): boolean {
         const entry = this.entries.get(toKey(path));
         return entry?.kind === "file";
+    }
+
+    async settleFiles(own: ReadonlyMap<string, string>, now: (key: string) => string): Promise<string[]> {
+        if (!this.container) return [];
+        // A start that was interrupted between a move and the index has left the mark of a file that is gone.
+        for (const key of this.shadowed) if (!this.hasFile(key)) this.shadowed.delete(key);
+        return settleWrittenFiles(this.container, this, own, now);
+    }
+
+    private async moveFile(from: FileSystemDirectoryHandle, name: string, to: FileSystemDirectoryHandle, newName: string): Promise<FileSystemFileHandle> {
+        const file = await from.getFileHandle(name) as FileSystemFileHandle & { move(to: FileSystemDirectoryHandle, name: string): Promise<void> };
+        await file.move(to, newName);
+        return file;
+    }
+
+    describeFile(key: string): Omit<SetAsideFile, "below"> {
+        const times = this.times.get(key);
+        return {
+            path: this.entries.get(key)!.path, shadowed: this.shadowed.has(key),
+            ...(times && { times: [`${times.creation}`, `${times.access}`, `${times.write}`] as const }),
+        };
+    }
+
+    async moveOut(key: string, to: FileSystemDirectoryHandle, newName: string): Promise<void> {
+        const { path } = this.entries.get(key)!;
+        await this.inNamespace(async () => {
+            this.invalidateNameLookups(path);
+            const { dirHandle, name } = await this.getDirectoryHandle(path, false);
+            await this.moveFile(dirHandle, name, to, newName);
+        });
+        this.entries.delete(key);
+        this.forget(key);
+        await this.persistShadowIndex();
+    }
+
+    async moveIn({ path, shadowed, times }: SetAsideFile, from: FileSystemDirectoryHandle, oldName: string): Promise<void> {
+        const key = toKey(path);
+        if (shadowed) this.shadowed.add(key);
+        if (times) this.times.set(key, { creation: BigInt(times[0]), access: BigInt(times[1]), write: BigInt(times[2]) });
+        await this.persistShadowIndex();
+        await this.inNamespace(async () => {
+            this.invalidateNameLookups(path);
+            const { dirHandle, name } = await this.getDirectoryHandle(path, true);
+            const { size } = await (await this.moveFile(from, oldName, dirHandle, name)).getFile();
+            this.entries.set(key, { size, kind: "file", path });
+        });
     }
 
     /** Register a new directory synchronously in the overlay index (CreateDirectory). */

@@ -4,6 +4,7 @@
  *   bottleship/
  *     games/<containerDir>/      ← one container per gameId (see container-id.ts)
  *       overlay/                 ← writable CoW save layer (OpfsOverlay roots here)
+ *       set-aside/               ← written files that belong to another choice of layers (layer-saves.ts)
  *       registry.json            ← persisted registry (RegistryPersistence)
  *       meta.json                ← manifest snapshot, lastPlayed, sizes (Stage 6)
  *       ephemeral/               ← scratch, wiped on launch (Stage 2)
@@ -20,8 +21,12 @@ export const GAMES_DIR = "games";
 export const MAX_SAVE_CONTENT_BYTES = 256 * 1024 * 1024;
 /** CoW tombstones live beside overlay/ and travel with the persistent save layer. */
 export const SHADOW_INDEX_FILE = "overlay-shadow.json";
-/** Container-root files that belong to the persistent (exportable) layer, besides overlay/**. */
-export const PERSISTENT_ROOT_FILES: readonly string[] = ["registry.json", "meta.json", SHADOW_INDEX_FILE];
+/** Which files the content layers put below overlay/, and what is in set-aside/ (layer-saves.ts). */
+export const LAYER_STATE_FILE = "overlay-layers.json";
+export const SET_ASIDE_DIR = "set-aside";
+/** What belongs to the persistent (exportable) layer. */
+export const PERSISTENT_ROOT_FILES: readonly string[] = ["registry.json", "meta.json", SHADOW_INDEX_FILE, LAYER_STATE_FILE];
+export const PERSISTENT_DIRS: readonly string[] = ["overlay", SET_ASIDE_DIR];
 
 /** Open (optionally create) the `bottleship/` OPFS root. Returns null if OPFS is unavailable. */
 export async function getBottleshipRoot(create: boolean): Promise<FileSystemDirectoryHandle | null> {
