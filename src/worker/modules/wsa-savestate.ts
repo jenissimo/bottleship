@@ -160,7 +160,8 @@ export function restoreWinsockSavestate(process: Process, state: WsaProcessState
 export function registerWinsockSavestate(process: Process, state: WsaProcessState): () => void {
     return savestateParticipants.add({
         id: 'winsock', version: 3, order: 77, covers: ['wsock32', 'ws2_32'], schema: WINSOCK_SCHEMA as unknown as SaveValue,
-        migrations: { 2: { schemaHash: '43ca4e1da044c1db', migrate: saved => saved } },
+        // Version 2 has less memory for an answer than ANSWER_ROOM. The program may still read the old blocks, so they stay as they are.
+        migrations: { 2: { schemaHash: '43ca4e1da044c1db', migrate: saved => ({ ...(saved as object), protoent: 0, servent: 0 }) } },
         capture: () => {
             try {
                 return captureWinsockSavestate(process, state) as unknown as SaveValue;
