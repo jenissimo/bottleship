@@ -138,6 +138,9 @@ A game that ends before its time leaves `<game>.end.json` (report, faults, call 
 log since the start) and `<game>-end.png`. Look at the picture before `end` first: the run presses
 Enter and Escape, and some main menus take that for "quit".
 
+A message box, of the program or of one of its DLLs, gets a line with its text and a picture,
+`<game>-message<n>.png`. Enter answers it, so read these lines even when the game ran to the end.
+
 A race between two threads may show once in a hundred runs. `--processors 2 --chaos` makes it
 common: both processors wait for a random moment wherever one tells the other something, and
 the threads change places every few milliseconds. The game runs slower then, so do not measure

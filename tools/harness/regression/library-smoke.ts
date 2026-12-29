@@ -3,6 +3,7 @@
  * lost against earlier runs. Each game gets a new browser profile, the same key presses and
  * the same time after its first frame, so that two runs reach about the same scenes. What ends
  * before its time leaves a picture and a record, because a rare crash may not come back.
+ * A message box leaves its text and a picture, and Enter answers it.
  */
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -75,7 +76,7 @@ const readState = `(async () => {
     const event = name => { const e = h.lastEvent(name); return e ? (name + " " + (e.fault?.reason ?? JSON.stringify(e))).slice(0, 300) : undefined; };
     const state = await h.rpc("state", [["screen"]], { timeoutMs: 3000 }).catch(() => null);
     const guest = await h.rpc("guestProcessors", [], { timeoutMs: 3000 }).catch(() => null);
-    return { at: performance.now(), ended: event("process_exit") ?? event("error"), frames: state?.screen?.presentSerial ?? 0, guest, sound: await h.soundLedger("read") };
+    return { at: performance.now(), message: h.lastEvent("modalShown"), ended: event("process_exit") ?? event("error"), frames: state?.screen?.presentSerial ?? 0, guest, sound: await h.soundLedger("read") };
 })()`;
 
 interface SmokeRun extends SoundRun {
@@ -85,6 +86,8 @@ interface SmokeRun extends SoundRun {
     /** What the guest had, and its threads that ran on the second processor at some step. */
     processors: number | null;
     movedThreads: number[];
+    /** The message boxes that the program or a DLL of it opened. */
+    messages: { caption: string; text: string; ms: number }[];
     /** The key pressed last before an early end: a menu can take it for "quit". */
     lastKey?: string;
 }
@@ -101,7 +104,7 @@ async function play(bundle: string, game: string): Promise<SmokeRun> {
     const version = await launchOrAttachChrome({ profile, mute: QUIET_SMOKE_RUNS });
     const browser = await CdpSession.connect(version.webSocketDebuggerUrl, { timeoutMs: 8000 });
     let page: CdpSession | undefined;
-    const run: SmokeRun = { game, bundle, seconds, muteApi, firstFrameMs: null, frames: [], processors: null, movedThreads: [], sound: null };
+    const run: SmokeRun = { game, bundle, seconds, muteApi, firstFrameMs: null, frames: [], processors: null, movedThreads: [], messages: [], sound: null };
     try {
         page = await CdpSession.connect((await listTargets()).find(target => target.type === "page")!.webSocketDebuggerUrl, { timeoutMs: 8000 });
         if (QUIET_SMOKE_RUNS) {
@@ -121,7 +124,7 @@ async function play(bundle: string, game: string): Promise<SmokeRun> {
         await pageEval(page, call("markLog", ["start"]));
         await pageEval(page, `void window.loadApp(${JSON.stringify("/__wgb/?path=" + encodeURIComponent(bundle))}, {})`);
         const start = Date.now();
-        let steps = 0, clock: { at: number; audio: number } | null = null;
+        let steps = 0, answered = "", clock: { at: number; audio: number } | null = null;
         const lastStep = Math.ceil(seconds * 1000 / STEP_MS);
         while (steps < lastStep && !run.ended) {
             await Bun.sleep(run.firstFrameMs === null ? 1000 : STEP_MS);
@@ -131,6 +134,13 @@ async function play(bundle: string, game: string): Promise<SmokeRun> {
             run.ended = state.ended;
             run.processors = state.guest?.count ?? run.processors;
             run.movedThreads = [...new Set([...run.movedThreads, ...(state.guest?.secondRuns ?? [])])];
+            if (state.message && JSON.stringify(state.message) !== answered) {
+                answered = JSON.stringify(state.message);
+                const { caption, text } = state.message;
+                run.messages.push({ caption, text, ms: Date.now() - start });
+                await savePicture(page, join(out!, `${game}-message${run.messages.length}.png`));
+                await hostKey(page, "Enter", 120);
+            }
             if (run.firstFrameMs === null) {
                 if (state.frames > 0) run.firstFrameMs = Date.now() - start;
                 else if (Date.now() - start > FIRST_FRAME_MS) run.ended ??= "no frame was drawn";
@@ -195,6 +205,7 @@ for (const bundle of bundles) {
     console.log(`\n${game}: ${run.ended ? `ended: ${run.ended}` : `ran ${seconds} s`}, first frame after ${run.firstFrameMs} ms, audio clock at ${Math.round((run.audioClock ?? 0) * 100)}%`);
     const still = run.frames.length - run.frames.indexOf(run.frames.at(-1)!) - 1;
     console.log(`     ${run.frames.at(-1) ?? 0} frames${still > 0 ? `, none in the last ${still * STEP_MS / 1000} s` : ""}; processors: ${run.processors}${run.movedThreads.length > 0 ? `, threads on the second one: ${run.movedThreads.length}` : ""}`);
+    for (const { caption, text, ms } of run.messages) console.log(`     message box after ${Math.round(ms / 1000)} s, ${`"${caption.trim()}": ${text}`.replace(/\s+/g, " ")}`);
     if (run.ended) console.log(`     ${game}.end.json and ${game}-end.png say more${run.lastKey ? `; the last key was ${run.lastKey}` : ""}`);
     for (const line of describeSound(run.sound)) console.log(`     ${line}`);
     if (values.before.length > 0 && !reportSound(run, values.before)) process.exitCode = 1;
