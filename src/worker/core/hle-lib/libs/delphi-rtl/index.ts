@@ -2,4 +2,4 @@
 import { libRegistry } from '../../lib-registry';
 import { delphiRtlDescriptor } from './descriptor';
 
-libRegistry.register(delphiRtlDescriptor);
+libRegistry.register(() => delphiRtlDescriptor);
