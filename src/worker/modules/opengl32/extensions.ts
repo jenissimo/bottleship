@@ -4,7 +4,8 @@
  * of it, so a name cannot be there without its functions.
  */
 
-import { OPENGL_FUNCTIONS } from "../../api/openglicd.api";
+import { ASSEMBLY_FUNCTIONS, OPENGL_FUNCTIONS } from "../../api/openglicd.api";
+import { GL_MAX_CUBE_MAP_TEXTURE_SIZE, GL_MAX_TEXTURE_LOD_BIAS } from "./constants";
 
 export const GL_TEXTURE_MAX_ANISOTROPY = 0x84FE;
 export const GL_MAX_TEXTURE_MAX_ANISOTROPY = 0x84FF;
@@ -20,9 +21,22 @@ interface Extension {
     readonly limit?: number;
 }
 
+const SECONDARY_COLOR_FUNCTIONS = ["b", "s", "i", "f", "d", "ub", "us", "ui"].map(type => `glSecondaryColor3${type} glSecondaryColor3${type}v`).join(" ") + " glSecondaryColorPointer";
+
 const EXTENSIONS: Readonly<Record<string, Extension>> = {
+    GL_ARB_texture_cube_map: { version: 13, limit: GL_MAX_CUBE_MAP_TEXTURE_SIZE },
     GL_EXT_texture_filter_anisotropic: { version: 12, limit: GL_MAX_TEXTURE_MAX_ANISOTROPY },
     GL_EXT_multi_draw_arrays: { version: 14, functions: "glMultiDrawArrays glMultiDrawElements", suffix: "EXT" },
+    GL_ARB_texture_env_crossbar: { version: 14 },
+    GL_EXT_blend_color: { version: 14, functions: "glBlendColor", suffix: "EXT" },
+    GL_EXT_blend_func_separate: { version: 14, functions: "glBlendFuncSeparate", suffix: "EXT" },
+    GL_EXT_blend_minmax: { version: 14, functions: "glBlendEquation", suffix: "EXT" },
+    GL_EXT_blend_subtract: { version: 14 },
+    GL_EXT_blend_equation_separate: { version: 20, functions: "glBlendEquationSeparate", suffix: "EXT" },
+    GL_EXT_fog_coord: { version: 14, functions: "glFogCoordf glFogCoordfv glFogCoordd glFogCoorddv glFogCoordPointer", suffix: "EXT" },
+    GL_EXT_secondary_color: { version: 14, functions: SECONDARY_COLOR_FUNCTIONS, suffix: "EXT" },
+    GL_EXT_stencil_wrap: { version: 14 },
+    GL_EXT_texture_lod_bias: { version: 14, limit: GL_MAX_TEXTURE_LOD_BIAS },
     GL_ARB_vertex_buffer_object: {
         version: 15, suffix: "ARB",
         functions: "glBindBuffer glDeleteBuffers glGenBuffers glIsBuffer glBufferData glBufferSubData glGetBufferSubData"
@@ -53,19 +67,23 @@ const EXTENSIONS: Readonly<Record<string, Extension>> = {
     },
 };
 
+const VERTEX_PROGRAM = "GL_ARB_vertex_program";
+/** Assembly programs work next to the fixed functions, so the profile decides about them and not the version. A context has both names or none. */
+export const ASSEMBLY_EXTENSIONS = [VERTEX_PROGRAM, "GL_ARB_fragment_program"] as const;
+
 /** Version that brought each function of the driver. @transient(constant, derived from the descriptor table) */
 const FUNCTION_VERSIONS: ReadonlyMap<string, number> = new Map(Object.entries(OPENGL_FUNCTIONS).flatMap(([version, functions]) =>
     Object.values(functions).flatMap(names => names.split(" ").map(name => [name, Number(version)] as const))));
 
 const functionsOf = ({ functions }: Extension): string[] => functions?.split(" ") ?? [];
 
-/** Generic attributes under the names of GL_ARB_vertex_program and GL_ARB_vertex_shader. Drivers give these out
- *  with OpenGL 2.0, and programs that draw with GLSL call them without looking for either extension. */
+/** Generic attributes under the names of GL_ARB_vertex_program and GL_ARB_vertex_shader. */
 const ATTRIBUTE_FUNCTIONS = Object.values(OPENGL_FUNCTIONS[20]).flatMap(names => names.split(" ")).filter(name => name.includes("VertexAttrib"));
 
-/** Names with a suffix, the extension that brings each ("" for none) and the function behind it. @transient(constant, derived from the tables) */
+/** Names that extensions gave their functions, with the extension of each and the function behind it. @transient(constant, derived from the tables) */
 const SUFFIXED: ReadonlyMap<string, readonly [extension: string, name: string]> = new Map([
-    ...ATTRIBUTE_FUNCTIONS.map(name => [`${name}ARB`, ["", name]] as const),
+    ...ATTRIBUTE_FUNCTIONS.map(name => [`${name}ARB`, [VERTEX_PROGRAM, name]] as const),
+    ...Object.values(ASSEMBLY_FUNCTIONS).flatMap(names => names.split(" ")).map(name => [name, [VERTEX_PROGRAM, name]] as const),
     ...Object.entries(EXTENSIONS).flatMap(([extension, content]) =>
         content.suffix ? functionsOf(content).map(name => [name + content.suffix, [extension, name]] as const) : []),
 ]);
@@ -80,6 +98,8 @@ export function extensionsOfVersion(version: number, limits: Readonly<Record<num
 /** The function of the driver that a name stands for in a context of this version, null for none. */
 export function driverFunctionOf(version: number, extensions: readonly string[], name: string): string | null {
     const [extension, unsuffixed] = SUFFIXED.get(name) ?? ["", name];
-    if (extension && !extensions.includes(extension)) return null;
+    if (extensions.includes(extension)) return unsuffixed;
+    // Drivers give out the generic attributes with OpenGL 2.0, and programs that draw with GLSL call them without looking for an extension.
+    if (extension && extension !== VERTEX_PROGRAM) return null;
     return (FUNCTION_VERSIONS.get(unsuffixed) ?? Infinity) <= version ? unsuffixed : null;
 }

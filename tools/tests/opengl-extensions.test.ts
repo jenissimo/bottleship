@@ -1,11 +1,11 @@
-import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { openglIcdModule } from "../../src/worker/api/openglicd.api";
-import { Logger } from "../../src/worker/core/logger";
 import { GLCommandStream } from "../../src/worker/modules/opengl32/context";
 import { driverFunctionOf, extensionsOfVersion } from "../../src/worker/modules/opengl32/extensions";
 import { GLTextureChanges } from "../../src/worker/modules/opengl32/texture-changes";
 import { createTexture, nextTextureVersion, RGBA_ORDER, samplingFlags, TextureTarget } from "../../src/worker/modules/opengl32/texture-object";
 import { openGLRig } from "./helpers/opengl-rig";
+import { PacketReader } from "./helpers/program-draws";
 import { preserveMemBinding } from "./helpers/scoped-process-state";
 import { newStore, textureGpu } from "./helpers/texture-gpu";
 import { useWebGpuFlags } from "./helpers/scoped-globals";
@@ -13,8 +13,8 @@ import { useWebGpuFlags } from "./helpers/scoped-globals";
 preserveMemBinding();
 useWebGpuFlags("GPUBufferUsage", "GPUTextureUsage");
 
-const flags = globalThis as { __gl32Contexts?: boolean };
-afterEach(() => { delete flags.__gl32Contexts; });
+const flags = globalThis as { __gl32Contexts?: boolean; __glPlainPrograms?: boolean };
+afterEach(() => { delete flags.__gl32Contexts; delete flags.__glPlainPrograms; });
 
 const COMPATIBILITY = 2, CORE = 1;
 const DATA = 0x4000, INDICES = 0x5000, LISTS = 0x6000, OUT = 0x300;
@@ -22,7 +22,7 @@ const ARRAY = 0x8892, ELEMENT = 0x8893, STATIC_DRAW = 0x88E4;
 const VERTEX_ARRAY = 0x8074, FLOAT = 0x1406, HALF_FLOAT = 0x140B, USHORT = 0x1403, UINT = 0x1405;
 const TRIANGLES = 4, TRIANGLE_FAN = 6, QUADS = 7;
 const INVALID_ENUM = 0x500, INVALID_VALUE = 0x501, INVALID_OPERATION = 0x502;
-const TEXTURE_2D = 0xDE1, ANISOTROPY = 0x84FE, MAX_ANISOTROPY = 0x84FF, MIN_FILTER = 0x2801, WRAP_S = 0x2802;
+const TEXTURE_2D = 0xDE1, ANISOTROPY = 0x84FE, MAX_ANISOTROPY = 0x84FF, MAX_CUBE_SIZE = 0x851C, MIN_FILTER = 0x2801, WRAP_S = 0x2802;
 
 const bits = (value: number): number => new Uint32Array(Float32Array.of(value).buffer)[0];
 
@@ -35,7 +35,7 @@ function newRig() {
         r.call("glGetIntegerv", 0x821D, OUT);
         return Array.from({ length: r.view.getUint32(OUT, true) }, (_, i) => r.readText(r.call("glGetStringi", 0x1F03, i))!);
     };
-    return { ...r, floats, shorts, ints, extensions, error: () => r.call("glGetError"), functionOf: (name: string) => r.nameOf(r.procAddress(name)) };
+    return { ...r, reader: new PacketReader(), vertices: [] as number[], floats, shorts, ints, extensions, error: () => r.call("glGetError"), functionOf: (name: string) => r.nameOf(r.procAddress(name)) };
 }
 function newer(profile = COMPATIBILITY) {
     flags.__gl32Contexts = true;
@@ -63,8 +63,21 @@ const NAMED: Readonly<Record<string, string>> = {
     GL_ARB_draw_instanced: "glDrawArraysInstancedARB glDrawElementsInstancedARB",
     GL_ARB_sync: "glFenceSync glIsSync glDeleteSync glClientWaitSync glWaitSync glGetInteger64v glGetSynciv",
     GL_EXT_multi_draw_arrays: "glMultiDrawArraysEXT glMultiDrawElementsEXT",
+    GL_EXT_blend_color: "glBlendColorEXT",
+    GL_EXT_blend_func_separate: "glBlendFuncSeparateEXT",
+    GL_EXT_blend_equation_separate: "glBlendEquationSeparateEXT",
+    GL_EXT_blend_minmax: "glBlendEquationEXT",
+    GL_EXT_blend_subtract: "",
+    GL_EXT_fog_coord: "glFogCoordfEXT glFogCoordfvEXT glFogCoorddEXT glFogCoorddvEXT glFogCoordPointerEXT",
+    GL_EXT_secondary_color: "glSecondaryColor3bEXT glSecondaryColor3sEXT glSecondaryColor3iEXT glSecondaryColor3fEXT glSecondaryColor3dEXT glSecondaryColor3ubEXT"
+        + " glSecondaryColor3usEXT glSecondaryColor3uiEXT glSecondaryColor3bvEXT glSecondaryColor3svEXT glSecondaryColor3ivEXT glSecondaryColor3fvEXT"
+        + " glSecondaryColor3dvEXT glSecondaryColor3ubvEXT glSecondaryColor3usvEXT glSecondaryColor3uivEXT glSecondaryColorPointerEXT",
+    GL_EXT_stencil_wrap: "",
+    GL_EXT_texture_lod_bias: "",
     GL_ARB_half_float_vertex: "",
     GL_ARB_texture_border_clamp: "",
+    GL_ARB_texture_cube_map: "",
+    GL_ARB_texture_env_crossbar: "",
     GL_ARB_texture_mirrored_repeat: "",
     GL_ARB_texture_non_power_of_two: "",
     GL_ARB_texture_swizzle: "",
@@ -72,11 +85,16 @@ const NAMED: Readonly<Record<string, string>> = {
     GL_EXT_texture_filter_anisotropic: "",
 };
 
+/** Assembly programs work next to the fixed functions, so the core profile has none. */
+const PROGRAMS = ["GL_ARB_vertex_program", "GL_ARB_fragment_program"];
+const PROGRAM_FUNCTIONS = ["String", "EnvParameter4d", "EnvParameter4dv", "EnvParameter4f", "EnvParameter4fv", "LocalParameter4d", "LocalParameter4dv", "LocalParameter4f", "LocalParameter4fv"]
+    .map(name => `glProgram${name}ARB`).concat("glBindProgramARB", "glDeleteProgramsARB", "glGenProgramsARB", "glIsProgramARB", "glVertexAttrib4fvARB", "glEnableVertexAttribArrayARB",
+        ...["EnvParameterdv", "EnvParameterfv", "LocalParameterdv", "LocalParameterfv", "iv", "String"].map(name => `glGetProgram${name}ARB`));
+
 /** Parts of OpenGL 1.4 to 3.2 that are not named, one function of each that has any, and what is missing. */
 const LEFT_OUT: readonly [name: string, probe: string, missing: string][] = [
     ["GL_ARB_occlusion_query", "glGenQueriesARB", "queries"],
-    ["GL_ARB_seamless_cube_map", "", "cube maps"],
-    ["GL_ARB_texture_cube_map", "", "cube maps"],
+    ["GL_ARB_seamless_cube_map", "", "WebGPU always filters across the edges of a cube"],
     ["GL_ARB_framebuffer_sRGB", "", "a frame buffer that converts to sRGB"],
     ["GL_ARB_framebuffer_object", "glBindRenderbufferEXT", "frame buffer objects"],
     ["GL_ARB_pixel_buffer_object", "", "uploads and readbacks through a buffer"],
@@ -84,16 +102,14 @@ const LEFT_OUT: readonly [name: string, probe: string, missing: string][] = [
     ["GL_ARB_vertex_shader", "glBindAttribLocationARB", "comes with GL_ARB_shader_objects"],
     ["GL_ARB_fragment_shader", "", "comes with GL_ARB_shader_objects"],
     ["GL_ARB_shading_language_100", "", "comes with GL_ARB_shader_objects"],
-    ["GL_ARB_fragment_program", "glProgramStringARB", "programs in assembly language"],
-    ["GL_ARB_vertex_program", "glBindProgramARB", "programs in assembly language"],
-    ["GL_EXT_blend_func_separate", "glBlendFuncSeparateEXT", "the fixed functions blend colour and alpha alike"],
-    ["GL_EXT_blend_color", "glBlendColorEXT", "the fixed functions have no constant colour"],
-    ["GL_EXT_blend_minmax", "glBlendEquationEXT", "the fixed functions only add"],
-    ["GL_EXT_stencil_wrap", "", "the fixed functions clamp"],
+    ["GL_ARB_fragment_program_shadow", "", "depth textures"],
+    ["GL_ARB_draw_buffers", "glDrawBuffersARB", "several targets"],
+    ["GL_EXT_stencil_two_side", "glActiveStencilFaceEXT", "a test that chooses its side"],
+    ["GL_ARB_point_parameters", "glPointParameterfARB", "points with a size"],
+    ["GL_ARB_window_pos", "glWindowPos2fARB", "a raster position in the window"],
     ["GL_ARB_depth_texture", "", "depth textures"],
     ["GL_ARB_shadow", "", "depth textures"],
     ["GL_ARB_texture_float", "", "textures with more than eight bits"],
-    ["GL_EXT_texture_lod_bias", "", "the bias of a texture unit"],
     ["GL_ARB_vertex_array_bgra", "", "colours of the fixed functions in this order"],
     ["GL_EXT_depth_bounds_test", "glDepthBoundsEXT", "WebGPU has no such test"],
 ];
@@ -102,7 +118,7 @@ describe("the extensions of a 3.2 context", () => {
     test("are those of a plain one and those it has everything of", () => {
         const old = plain();
         const before = old.readText(old.call("glGetString", 0x1F03))!.split(" ");
-        expect(newer().extensions().filter(name => !before.includes(name)).sort()).toEqual([...Object.keys(NAMED), "GL_ARB_compatibility"].sort());
+        expect(newer().extensions().filter(name => !before.includes(name)).sort()).toEqual([...Object.keys(NAMED), ...PROGRAMS, "GL_ARB_compatibility"].sort());
         expect(newer(CORE).extensions().filter(name => !before.includes(name)).sort()).toEqual(Object.keys(NAMED).sort());
         for (const [name] of LEFT_OUT) expect([name, newer().extensions().includes(name)]).toEqual([name, false]);
     });
@@ -114,6 +130,13 @@ describe("the extensions of a 3.2 context", () => {
             expect([name, r.functionOf(name)]).toEqual([name, core]);
             expect([name, old.functionOf(name)]).toEqual([name, undefined]);
         }
+    });
+
+    test("bring assembly programs, except in the core profile", () => {
+        const r = newer(), old = plain(), core = newer(CORE);
+        for (const name of PROGRAM_FUNCTIONS) expect([name, r.functionOf(name)]).toEqual([name, name.includes("VertexAttrib") ? name.slice(0, -3) : name]);
+        const others = PROGRAM_FUNCTIONS.filter(name => !name.includes("VertexAttrib"));
+        for (const { procAddress } of [old, core]) expect(others.filter(name => procAddress(name))).toEqual([]);
     });
 
     test("leave out the functions of what is not named", () => {
@@ -132,14 +155,19 @@ describe("the extensions of a 3.2 context", () => {
     });
 
     test("depend on the version and on the limits of a context", () => {
-        expect(extensionsOfVersion(13, {})).toEqual([]);
+        expect([extensionsOfVersion(13, {}), extensionsOfVersion(13, { [MAX_CUBE_SIZE]: [2] })]).toEqual([[], ["GL_ARB_texture_cube_map"]]);
         const names = extensionsOfVersion(15, {});
-        expect(names).toEqual(["GL_EXT_multi_draw_arrays", "GL_ARB_vertex_buffer_object", "GL_ARB_texture_border_clamp", "GL_ARB_texture_mirrored_repeat"]);
+        expect(names).toEqual([
+            "GL_EXT_multi_draw_arrays", "GL_ARB_texture_env_crossbar", "GL_EXT_blend_color", "GL_EXT_blend_func_separate", "GL_EXT_blend_minmax", "GL_EXT_blend_subtract",
+            "GL_EXT_fog_coord", "GL_EXT_secondary_color", "GL_EXT_stencil_wrap", "GL_ARB_vertex_buffer_object", "GL_ARB_texture_border_clamp", "GL_ARB_texture_mirrored_repeat",
+        ]);
         expect(extensionsOfVersion(15, { [MAX_ANISOTROPY]: [2] })).toEqual(["GL_EXT_texture_filter_anisotropic", ...names]);
         expect(driverFunctionOf(15, names, "glBindBufferARB")).toBe("glBindBuffer");
         expect(driverFunctionOf(15, names.slice(0, 1), "glBindBufferARB")).toBeNull();
         expect(driverFunctionOf(15, [], "glBindBuffer")).toBe("glBindBuffer");
         expect(driverFunctionOf(14, [], "glBindBuffer")).toBeNull();
+        expect(["glVertexAttrib4fvARB", "glBindProgramARB"].map(name => driverFunctionOf(20, [], name))).toEqual(["glVertexAttrib4fv", null]);
+        expect(["glVertexAttrib4fvARB", "glBindProgramARB"].map(name => driverFunctionOf(13, PROGRAMS, name))).toEqual(["glVertexAttrib4fv", "glBindProgramARB"]);
     });
 
     test("are known to a shader, too", () => {
@@ -157,6 +185,27 @@ describe("the extensions of a 3.2 context", () => {
     });
 });
 
+describe("a context of wglCreateContext with programs, behind its flag", () => {
+    const LIMITS = { textureUnits: 0x84E2, cubeSize: MAX_CUBE_SIZE, attributes: 0x8869, coordinates: 0x8871, imageUnits: 0x8872 };
+    const answers = (r: Rig) => ({
+        version: r.readText(r.call("glGetString", 0x1F02)), names: r.readText(r.call("glGetString", 0x1F03))!.split(" "),
+        limits: Object.values(LIMITS).map(name => { r.view.setInt32(OUT, 0, true); r.call("glGetIntegerv", name, OUT); return r.view.getInt32(OUT, true); }),
+        functions: PROGRAM_FUNCTIONS.filter(name => r.procAddress(name)), error: r.error(),
+    });
+
+    test("is still one of 1.3, and has four units, cube maps and both program names", () => {
+        const before = answers(plain());
+        flags.__glPlainPrograms = true;
+        const after = answers(plain());
+        expect(before).toMatchObject({ limits: [2, 0, 0, 0, 0], functions: [] });
+        expect(after).toEqual({
+            version: before.version, names: [...before.names, "GL_ARB_texture_cube_map", ...PROGRAMS], limits: [4, 8192, 16, 8, 16], functions: PROGRAM_FUNCTIONS, error: before.error,
+        });
+        const r = plain();
+        expect(["glBindBufferARB", "glCreateShader", "glBlendColorEXT", "wglCreateContextAttribsARB"].map(name => r.procAddress(name))).toEqual([0, 0, 0, 0]);
+    });
+});
+
 test("the separate stencil functions of 2.0 have an address", () => {
     const r = newer();
     expect(["glStencilOpSeparate", "glStencilFuncSeparate", "glStencilMaskSeparate"].map(r.functionOf))
@@ -165,7 +214,11 @@ test("the separate stencil functions of 2.0 have an address", () => {
 
 // ---- Draws
 
-const drawn = (r: Rig): number[] => { const { data, used } = r.context().vertArena; return Array.from(data.subarray(0, used)); };
+/** Every input of every vertex so far, in the order of the draws. */
+function drawn(r: Rig): number[] {
+    for (const { vertices, instances } of r.reader.take(r.context())) for (let i = 0; i < instances; i++) r.vertices.push(...vertices.flat(2));
+    return r.vertices;
+}
 /** Twelve vertices whose position tells their number. */
 const VERTICES = Array.from({ length: 12 }, (_, i) => [i, i * 0.5, -i]).flat();
 
@@ -214,14 +267,15 @@ describe("draws with a base vertex", () => {
         expect(drawn(r)).toEqual(result(direct(TRIANGLES, [4, 5, 6])));
     });
 
-    test("fail for a range that ends before it starts, and draw nothing before the first vertex", () => {
+    test("fail for a range that ends before it starts", () => {
         const r = withVertices();
         r.call("glDrawRangeElementsBaseVertex", TRIANGLES, 5, 4, 3, USHORT, r.shorts([0, 1, 2]), 0);
-        expect(r.error()).toBe(INVALID_VALUE);
-        const quiet = spyOn(Logger, "warn").mockImplementation(() => {});
+        expect([r.error(), drawn(r)]).toEqual([INVALID_VALUE, []]);
+    });
+
+    test("draw nothing when a vertex would come before the first one", () => {
+        const r = withVertices();
         r.call("glDrawElementsBaseVertex", TRIANGLES, 3, USHORT, r.shorts([0, 1, 2]), -1);
-        quiet.mockRestore();
-        expect(r.error()).toBe(INVALID_OPERATION);
         expect(drawn(r)).toEqual([]);
     });
 });

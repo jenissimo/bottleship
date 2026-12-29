@@ -12,6 +12,7 @@ import { PROGRAM_MATRICES } from "./assembly-programs";
 import type { GLAttributeStack } from "./attribute-stack";
 import { createGLObjects, type GLBuffer, type GLObjects } from "./objects";
 import { GLFrameData } from "./frame-data";
+import type { ProgramFeed } from "./program-draw";
 import { GLTextureChanges } from "./texture-changes";
 import { TEXTURE_TARGETS, TextureTarget, type GLTextureObject } from "./texture-object";
 import { GL_MODELVIEW, GL_LESS, GL_ONE, GL_ZERO, GL_FUNC_ADD, GL_ALWAYS, GL_BACK, GL_CCW, GL_SMOOTH,
@@ -42,7 +43,13 @@ export const VERT_FOG_DIST = 8;
 export type GLPrebakedItem =
     | ({ kind: 'cmd' } & GLListCommand)
     /** `inherited` has the attributes (InheritedAttribute) that the list had not set at this primitive. */
-    | { kind: 'verts'; mode: number; flatVerts: Float32Array; count: number; inherited: number };
+    | {
+        kind: 'verts'; mode: number; flatVerts: Float32Array; count: number; inherited: number;
+        /** The commands of the list that make it. */
+        from: number; to: number;
+        /** Whether the vertices have everything that these commands say. */
+        complete: boolean;
+    };
 
 export const enum GLDrawCommandType {
     CLEAR = 0,
@@ -721,6 +728,8 @@ export interface OpenGLContext {
     immediateFlatBuf: Float32Array;
     immediateFlatCount: number;
     immediatePrimMode: number;
+    /** What the open primitive runs, null for the fixed functions without the GPU. It says what a vertex in the buffer has. */
+    immediateProgram: ProgramFeed | null;
     currentColor: Float32Array;
     currentNormal: Float32Array;
     /** By MAX_TEXTURE_COORDS; the fixed functions read the first two. */
@@ -1073,6 +1082,7 @@ export function createOpenGLContext(process: Process): OpenGLContext {
         immediateFlatBuf: new Float32Array(65536 * VERT_FLOATS),
         immediateFlatCount: 0,
         immediatePrimMode: 0,
+        immediateProgram: null,
         currentColor: new Float32Array([1, 1, 1, 1]),
         currentNormal: new Float32Array([0, 0, 1]),
         currentTexCoord: Array.from({ length: MAX_TEXTURE_COORDS }, createTexCoord),

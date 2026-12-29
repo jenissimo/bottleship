@@ -20,6 +20,7 @@ import {
     WGL_BINDING_FIELDS, WGL_CONTEXT_FIELDS, WGL_STATE_FIELDS,
 } from "../../src/worker/modules/opengl32/savestate";
 import { GL_ARRAY_POINTER_FIELDS } from "../../src/worker/modules/opengl32/savestate-objects";
+import { PacketReader } from "./helpers/program-draws";
 import { preserveMemBinding } from "./helpers/scoped-process-state";
 
 preserveMemBinding();
@@ -891,19 +892,51 @@ describe("opengl32 savestate participant", () => {
         expect([...executable!.floats.slice(0, 8)]).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
     });
 
-    test("draws of the fixed functions go on as programs after a restore", () => {
-        const flags = globalThis as { __gl32Contexts?: boolean }, text = "!!ARBvp1.0 OPTION ARB_position_invariant; END";
+    /** With a 3.2 context, whose fixed functions are programs. */
+    function programRig(): Rig {
+        const flags = globalThis as { __gl32Contexts?: boolean }, r = makeRig();
         cleanups.push(() => { delete flags.__gl32Contexts; });
         flags.__gl32Contexts = true;
-        const r = makeRig();
         [0x2091, 3, 0x2092, 2, 0x9126, 2, 0].forEach((value, i) => new DataView(r.mem.buffer).setInt32(OUT + i * 4, value, true));
         r.call("wglMakeCurrent", HDC, r.call("wglCreateContextAttribsARB", HDC, 0, OUT));
+        return r;
+    }
+
+    test("a primitive that was open in a version 20 save goes on with the vertices it has", () => {
+        const r = programRig(), positions = () => [0, 1, 2].map(v => [...r.ctx.vertArena.data.subarray(v * VERT_FLOATS, v * VERT_FLOATS + 2)]);
+        r.call("glBegin", 4);
+        expect(r.ctx.immediateProgram).not.toBeNull();
+        r.ctx.immediateProgram = null;
+        for (const i of [1, 2]) r.call("glVertex2f", bits(i), bits(-i));
+        const { saved, graph } = capture(r), migration = savestateParticipants.migrationFor("opengl32", { version: 20, schemaHash: "40b764712609abe7" })!;
+        restoreInto(r, migration.migrate(saved), graph);
+        r.call("glVertex2f", bits(3), bits(-3));
+        r.call("glEnd");
+        expect([r.ctx.vertArena.used, positions()]).toEqual([3 * VERT_FLOATS, [[1, -1], [2, -2], [3, -3]]]);
+        r.call("glBegin", 4);
+        expect(r.ctx.immediateProgram).not.toBeNull();
+    });
+
+    test("a primitive of a program goes on after a restore", () => {
+        const text = "!!ARBvp1.0 MOV result.position, vertex.position; MOV result.color, vertex.attrib[7]; END", r = programRig();
         r.mem.set(new TextEncoder().encode(text), PIX);
         r.call("glProgramStringARB", 0x8620, 0x8875, text.length, PIX);
+        r.call("glEnable", 0x8620);
+        const vertex = (rig: Rig, i: number) => {
+            rig.call("glVertexAttrib4f", 7, ...[i, 2, 3, 4].map(bits));
+            rig.call("glVertex2f", bits(i), bits(-i));
+        };
+        r.call("glBegin", 0);
+        for (const i of [1, 2]) vertex(r, i);
         const { saved, graph } = capture(r), restored = makeRig();
-        expect([r.ctx.objects.sharesTransform, restored.ctx.objects.sharesTransform]).toEqual([true, false]);
         restoreInto(restored, saved, graph);
-        expect(restored.ctx.objects.sharesTransform).toBe(true);
+        expect(bytes(capture(restored).saved)).toBe(bytes(saved));
+        for (const rig of [r, restored]) {
+            vertex(rig, 3);
+            rig.call("glEnd");
+            const [{ vertices }] = new PacketReader().take(rig.ctx);
+            expect(vertices).toEqual([1, 2, 3].map(i => [[i, -i, 0, 1], [i, 2, 3, 4]]));
+        }
     });
 
     test("a version 13 save has no assembly programs", () => {
@@ -1036,10 +1069,10 @@ describe("opengl32 savestate participant", () => {
         expect([restored.ctx.fogCoordSource, restored.ctx.textureUnits[1].lodBias]).toEqual([0x8452, 0]);
     });
 
-    test("the schema is version 20 with a pinned hash", () => {
+    test("the schema is version 21 with a pinned hash", () => {
         const r = makeRig();
-        expect(r.participant.version).toBe(20);
-        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 20, schemaHash: "40b764712609abe7" });
+        expect(r.participant.version).toBe(21);
+        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 21, schemaHash: "5302a886ea5c90c8" });
     });
 });
 

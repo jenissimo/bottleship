@@ -9,6 +9,8 @@ import type { Guest, SceneGL } from "./guest-gl";
 export interface Scene {
     readonly name: string;
     draw(gl: SceneGL): void;
+    /** The context of our side, one of version 3.2 if it is left out. */
+    readonly context?: "plain" | "plain with programs";
     /** Our side of the scene, for what WebGL2 does not have. */
     guest?(guest: Guest): void | Promise<void>;
     /** Largest difference of a colour value, 0 to 255. */

@@ -8,6 +8,7 @@ import { SCENES, type Scene } from "./scenes";
 import { TEXTURE_CHANGES } from "./texture-changes";
 import { TEXTURE_FORMATS } from "./texture-formats";
 import { TEXTURE_LEVELS } from "./texture-levels";
+import { vertexByVertex } from "./vertex-by-vertex";
 
 const FORMAT: GPUTextureFormat = "bgra8unorm";
 const SIMILAR = 12;
@@ -48,7 +49,7 @@ async function ours(device: GPUDevice, backend: WebGPUBackend, scene: Scene, kin
     device.pushErrorScope("validation");
     let problem: string | null = null;
     try {
-        const guest = guestGL(backend, kind);
+        const guest = guestGL(backend, kind, scene.context);
         if (scene.guest) await scene.guest(guest);
         else scene.draw(guest.gl);
         const error = guest.call("glGetError");
@@ -65,6 +66,13 @@ async function ours(device: GPUDevice, backend: WebGPUBackend, scene: Scene, kin
     return invalid ? invalid.message : problem;
 }
 
+/** Scenes with arrays in client memory or buffers, integers, conversions, every kind of primitive and state of the pipeline. */
+const FREE = ["strip, fan and loop", "quads and polygons", "formats that WebGPU does not have", "doubles and colours with red and blue exchanged", "values without an array, integers, and missing components",
+    "uniforms that change between draws", "two textures, filters and wrapping", "outlines of polygons", "stencil: references that differ need two draws", "culling, scissor and a viewport off the corner"];
+/** What the switch for plain contexts turns on, which keep version 1.3 and have no fog coordinates. */
+const IN_PLAIN_CONTEXTS = [...ASSEMBLY_PROGRAMS, ...FIXED_FUNCTIONS.filter(({ name, context }) => !context && !name.includes("fog"))].map((scene): Scene => ({ ...scene, name: `${scene.name}: in a plain context`, context: "plain with programs" }));
+const OTHER_WAYS = vertexByVertex(FIXED_FUNCTIONS.filter(({ name }) => !/a texture matrix on one unit|glPushAttrib/.test(name)), [...ASSEMBLY_PROGRAMS, ...SCENES.filter(({ name }) => FREE.includes(name))]);
+
 async function run(): Promise<unknown> {
     const adapter = await navigator.gpu?.requestAdapter();
     if (!adapter) throw new Error("no WebGPU adapter");
@@ -77,7 +85,7 @@ async function run(): Promise<unknown> {
         getMaxTextureSize: () => device.limits.maxTextureDimension2D,
     }) as unknown as WebGPUBackend;
     const results: { name: string; problems: string[] }[] = [];
-    for (const scene of [...SCENES, ...TEXTURE_CHANGES, ...TEXTURE_LEVELS, ...TEXTURE_FORMATS, ...ASSEMBLY_PROGRAMS, ...FIXED_FUNCTIONS]) {
+    for (const scene of [...SCENES, ...TEXTURE_CHANGES, ...TEXTURE_LEVELS, ...TEXTURE_FORMATS, ...ASSEMBLY_PROGRAMS, ...FIXED_FUNCTIONS, ...IN_PLAIN_CONTEXTS, ...OTHER_WAYS]) {
         const problems: string[] = [];
         try {
             const want = reference(scene);

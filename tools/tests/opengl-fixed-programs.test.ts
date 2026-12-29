@@ -13,8 +13,8 @@ import { PacketReader } from "./helpers/program-draws";
 import { preserveMemBinding } from "./helpers/scoped-process-state";
 
 preserveMemBinding();
-const flags = globalThis as { __gl32Contexts?: boolean };
-afterEach(() => { delete flags.__gl32Contexts; });
+const flags = globalThis as { __gl32Contexts?: boolean; __glPlainPrograms?: boolean };
+afterEach(() => { delete flags.__gl32Contexts; delete flags.__glPlainPrograms; });
 
 const SETS = 8, UNITS = 4;
 
@@ -97,7 +97,6 @@ test("a map by words makes a value once for each key", () => {
 const VERTEX = 0x8620, FRAGMENT = 0x8804, TRIANGLES = 4, TEXTURE_2D = 0x0DE1, FOG = 0x0B60, LIGHTING = 0x0B50, ALPHA_TEST = 0x0BC0;
 const SCRATCH = 0x1000, TEXT = 0x2000, DATA = 0x4000;
 const INVALID_ENUM = 0x500, INVALID_VALUE = 0x501;
-const INVARIANT = "!!ARBvp1.0 OPTION ARB_position_invariant; MOV result.color, vertex.color; END";
 const bits = (value: number): number => new Uint32Array(Float32Array.of(value).buffer)[0];
 
 function makeRig(hasShaders = true) {
@@ -132,31 +131,17 @@ function makeRig(hasShaders = true) {
 }
 
 describe("a draw of the fixed functions", () => {
-    test("runs as a program as soon as one of the guest can have the same positions", () => {
-        const r = makeRig();
-        expect(r.draw()).toEqual({ programs: [], old: 1, error: 0 });
-        r.load(VERTEX, "!!ARBvp1.0 MOV result.position, vertex.position; END");
-        expect(r.draw()).toEqual({ programs: [], old: 1, error: 0 });
-        r.load(VERTEX, INVARIANT);
-        const { programs, old, error } = r.draw();
+    test("runs as a program where a context has assembly programs, and the old way in a plain one", () => {
+        const { programs, old, error } = makeRig().draw();
         expect([programs.length, old, error]).toEqual([1, 0, 0]);
         expect(programs[0].vertices.map(([position]) => position)).toEqual([[0, 1, 0, 1], [2, 3, 0, 1], [4, 5, 0, 1]]);
-    });
-
-    test("does so for a shader that uses ftransform, too", () => {
-        const r = makeRig(), program = r.call("glCreateProgram"), shader = r.call("glCreateShader", 0x8B31);
-        r.view.setUint32(SCRATCH, r.writeText("void main() { gl_Position = ftransform(); }", TEXT), true);
-        r.call("glShaderSource", shader, 1, SCRATCH, 0);
-        r.call("glCompileShader", shader);
-        r.call("glAttachShader", program, shader);
-        expect(r.draw().programs.length).toBe(0);
-        r.call("glLinkProgram", program);
-        expect(r.draw().programs.length).toBe(1);
+        expect(makeRig(false).draw()).toEqual({ programs: [], old: 1, error: 0 });
+        flags.__glPlainPrograms = true;
+        expect(makeRig(false).draw()).toMatchObject({ programs: { length: 1 }, old: 0, error: 0 });
     });
 
     test("stays the old one for selection", () => {
         const r = makeRig();
-        r.load(VERTEX, INVARIANT);
         r.call("glSelectBuffer", 16, SCRATCH);
         r.call("glRenderMode", 0x1C02);
         expect(r.draw().programs.length).toBe(0);
@@ -178,7 +163,6 @@ describe("a draw of the fixed functions", () => {
 
     test("has fragments only for a colour or an alpha test", () => {
         const r = makeRig();
-        r.load(VERTEX, INVARIANT);
         r.call("glColorMask", 0, 0, 0, 0);
         expect(r.draw().programs.length).toBe(1);
         r.call("glEnable", ALPHA_TEST);
@@ -188,7 +172,6 @@ describe("a draw of the fixed functions", () => {
 
     test("shares its program with every draw that has the same switches", () => {
         const r = makeRig();
-        r.load(VERTEX, INVARIANT);
         const pipeline = (): number => r.draw().programs[0].pipeline, first = pipeline();
         r.call("glFogf", 0x0B62, bits(0.5));
         r.call("glMaterialf", 0x0404, 0x1601, bits(8));
@@ -206,7 +189,6 @@ describe("a draw of the fixed functions", () => {
 
     test("leaves out a unit whose texture is not complete", () => {
         const r = makeRig();
-        r.load(VERTEX, INVARIANT);
         r.call("glBindTexture", TEXTURE_2D, 5);
         r.call("glTexImage2D", TEXTURE_2D, 0, 0x1908, 2, 2, 0, 0x1908, 0x1401, DATA);
         r.call("glEnable", TEXTURE_2D);

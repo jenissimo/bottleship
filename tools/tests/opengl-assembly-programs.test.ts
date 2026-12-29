@@ -362,9 +362,7 @@ describe("a draw", () => {
         expect([r.draw().length, r.error()]).toEqual([1, 0]);
         r.call("glDisable", FRAGMENT);
         r.call("glDisable", VERTEX);
-        const { commands } = r.context();
-        r.call("glDrawArrays", TRIANGLES, 0, 3);
-        expect([commands.count, r.reader.take(r.context()).length]).toEqual([1, 0]);
+        expect([r.draw().length, r.error()]).toEqual([1, 0]);
     });
 
     test("runs a program of glUseProgram first", () => {
@@ -444,7 +442,7 @@ describe("a draw", () => {
         r.call("glDisable", VERTEX);
         r.call("glDisable", FRAGMENT);
         r.draw();
-        expect(links.size).toBe(0);
+        expect([count(), r.reader.programs.size]).toEqual([1, 1]);
     });
 
     test("puts constants of the text and parameters where the text reads them", () => {

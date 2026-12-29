@@ -11,6 +11,7 @@ import {
     GL_UNSIGNED_INT, GL_UNSIGNED_SHORT, MAX_VERTEX_ATTRIBS,
 } from "./constants";
 import type { OpenGLContext } from "./context";
+import { pushGenericVertex } from "./immediate";
 import {
     ARRAY_BUFFER_SLOT, AttributeClass, createVertexArray, fail, useVertexArray, writeInts, type GLVertexArray,
 } from "./objects";
@@ -89,6 +90,7 @@ function valueExports(ctx: OpenGLContext): Record<string, ThunkImplementation> {
                 else ctx.objects.attributeFloats[at + k] = value;
             }
             ctx.objects.attributeClasses[index] = attributeClass;
+            if (index === 0 && ctx.immediateMode) pushGenericVertex(ctx);
             return 0;
         };
     };

@@ -8,12 +8,15 @@ import type { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { arrayDrawCalls, elementIndices } from "./arrays";
 import { readBits } from "./bitmap";
 import { pushF64 } from "./by-value";
+import { hasAssemblyPrograms } from "./capabilities";
 import {
-    attributesWithoutArray, gatherVertices, InheritedAttribute, lastIndexMax, lastIndexMin, sequentialIndices, validateClientArrayRange,
+    attributesWithoutArray, gatherVertices, guestViews, lastIndexMax, lastIndexMin, sequentialIndices, validateClientArrayRange,
 } from "./client-arrays";
 import { canConvert, numberSize, pixelError, pixelLayout, pixelSize, unpackStore } from "./client-pixels";
 import { GL_BITMAP, GL_COLOR_INDEX, GL_INVALID_OPERATION, GL_TEXTURE0 } from "./constants";
 import { VERT_FLOATS, type GLListCommand, type OpenGLContext } from "./context";
+import { AttributeClass } from "./objects";
+import { element, readElement } from "./vertex-streams";
 
 export type ListRecorder = (ctx: OpenGLContext, args: number[]) => void;
 
@@ -191,6 +194,12 @@ function recordImage(ctx: OpenGLContext, fn: string, args: number[], pointer: nu
 
 function recordDraw(ctx: OpenGLContext, mode: number, indices: Uint32Array | null, count: number): void {
     if (!indices || count <= 0) return;
+    if (!hasFlatArrays(ctx)) {
+        ctx.compilingCommands.push({ fn: "glBegin", args: [mode] });
+        for (let i = 0; i < count; i++) recordElement(ctx, indices[i]);
+        ctx.compilingCommands.push({ fn: "glEnd", args: [] });
+        return;
+    }
     if (!validateClientArrayRange(ctx, lastIndexMin(), lastIndexMax())) {
         ctx.error = GL_INVALID_OPERATION;
         return;
@@ -200,21 +209,34 @@ function recordDraw(ctx: OpenGLContext, mode: number, indices: Uint32Array | nul
     ctx.compilingCommands.push({ fn: "glDrawArrays", args: [mode, 0, count, attributesWithoutArray(ctx)], vertices });
 }
 
+/** Whether the vertices of the fixed functions (VERT_FLOATS) have room for all that the arrays give. */
+function hasFlatArrays(ctx: OpenGLContext): boolean {
+    const { enabled, fixed: { secondaryColor, fogCoord } } = ctx.objects.vertexArray;
+    return !enabled && !secondaryColor.enabled && !fogCoord.enabled
+        && ctx.texCoordArrays.every((array, set) => !array.enabled || (set < 2 && (array.size <= 2 || !hasAssemblyPrograms(ctx.offer))));
+}
+
+const VERTEX_ATTRIBUTE: Readonly<Record<AttributeClass, string>> = {
+    [AttributeClass.FLOAT]: "glVertexAttrib4f", [AttributeClass.INT]: "glVertexAttribI4i", [AttributeClass.UINT]: "glVertexAttribI4ui",
+};
+
 function recordElement(ctx: OpenGLContext, index: number): void {
-    const indices = sequentialIndices(index, 1);
-    if (!validateClientArrayRange(ctx, lastIndexMin(), lastIndexMax())) {
-        ctx.error = GL_INVALID_OPERATION;
-        return;
-    }
-    const vertex = new Float32Array(VERT_FLOATS), bits = new Uint32Array(vertex.buffer);
-    gatherVertices(ctx, indices, 1, vertex, 0, false);
-    const inherited = attributesWithoutArray(ctx);
-    const keep = (fn: string, ...args: number[]) => ctx.compilingCommands.push({ fn, args });
-    if (!(inherited & InheritedAttribute.COLOR)) keep("glColor4f", ...bits.subarray(4, 8));
-    if (!(inherited & InheritedAttribute.NORMAL)) keep("glNormal3f", ...bits.subarray(8, 11));
-    if (!(inherited & InheritedAttribute.TEXTURE0)) keep("glMultiTexCoord2f", GL_TEXTURE0, ...bits.subarray(11, 13));
-    if (!(inherited & InheritedAttribute.TEXTURE1)) keep("glMultiTexCoord2f", GL_TEXTURE0 + 1, ...bits.subarray(13, 15));
-    if (ctx.vertexArray.enabled) keep("glVertex4f", ...bits.subarray(0, 4));
+    const { words, floats } = element;
+    const keep = (fn: string, ...args: number[]) => { ctx.compilingCommands.push({ fn, args }); };
+    const found = readElement(ctx, guestViews(ctx), index, (attribute, generic, kind) => {
+        if (generic) keep(VERTEX_ATTRIBUTE[kind], attribute, ...words);
+        else switch (attribute) {
+            case 0: keep("glVertex4f", ...words); break;
+            case 2: keep("glNormal3f", ...words.subarray(0, 3)); break;
+            case 3: keep("glColor4f", ...words); break;
+            case 4: keep("glSecondaryColor3f", ...words.subarray(0, 3)); break;
+            case 5: keep("glFogCoordf", words[0]); break;
+            default:
+                if (element.size > 2) keep("glMultiTexCoord4f", GL_TEXTURE0 + attribute - 8, ...words);
+                else keep("glMultiTexCoord2f", GL_TEXTURE0 + attribute - 8, ...words.subarray(0, 2));
+        }
+    });
+    if (!found) ctx.error = GL_INVALID_OPERATION;
 }
 
 const RECORDERS: Readonly<Record<string, ListRecorder>> = {
