@@ -1,8 +1,7 @@
 import {beforeAll,expect,test} from "bun:test";
 import {createSocket} from "node:dgram";
 import {spawn} from "node:child_process";
-import {dirname,join} from "node:path";
-import {buildNativeForTests,nativeTestHelper} from "../../packages/lan/native/testing";
+import {buildNativeForTests,nativeTestHelper,nativeTestProgram} from "../../packages/lan/native/testing";
 import { createPublicLanServer as createLanServer } from "../../packages/lan/test/public-server";
 import {parseIpv6} from "../../packages/lan/src/ip-address";
 import {internetChecksum} from "../../packages/lan/src/icmp-nat";
@@ -37,7 +36,7 @@ async function canBind(family:4|6,host:string,port:number):Promise<boolean>{
     });
 }
 test("native UDP tuple oracle uses real IPv4/IPv6 reservations and independent full checksums",async()=>{
-    const executable=join(dirname(nativeTestHelper),"test-udp-tuple"+(process.platform==="win32"?".exe":""));
+    const executable=nativeTestProgram("test-udp-tuple");
     const result=await new Promise<{code:number|null;text:string}>((resolve,reject)=>{
         const child=spawn(executable,[],{stdio:["ignore","pipe","pipe"],windowsHide:true});let text="",errors="";
         const timer=setTimeout(()=>{child.kill();reject(new Error("Native tuple oracle timed out: "+errors));},8000);

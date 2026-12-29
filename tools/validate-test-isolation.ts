@@ -71,6 +71,8 @@ const UNIQUE = /process\.pid|randomUUID|Math\.random|crypto\.|Date\.now|performa
 const RULES: { name: string; pattern: RegExp; violates?: (code: string, match: RegExpMatchArray) => boolean }[] = [
     { name: "fixed port constant", pattern: /\b(?:const|let|var)\s+(?:[A-Z0-9]+_)*PORT(?:_[A-Z0-9]+)*\s*=\s*[1-9]\d{1,4}\b/g },
     { name: "fixed *_PORT for a spawned process", pattern: /\b\w*_PORT\b["']?\s*:\s*(?:["'`][1-9]\d*["'`]|String\(\s*[1-9]\d*\s*\))/g },
+    // Another program may listen on the number that was drawn, and then answers for the server under test.
+    { name: "guessed port", pattern: /\b\w*[pP]ort\w*\s*=[^;\n]*Math\.random\s*\(/g },
     { name: "fixed Bun.serve port", pattern: /\bserve\s*\(/g, violates: (code, m) => /\bport\s*:\s*[1-9]\d*/.test(balanced(code, m.index! + m[0].length - 1)) },
     { name: "fixed listen port", pattern: /\.listen\s*\(\s*(?:[1-9]\d*\b|\{[^}]*\bport\s*:\s*[1-9])/g },
     { name: "fixed host-qualified bind port", pattern: /\.bind\s*\(\s*[1-9]\d*\s*,\s*["'`]/g },

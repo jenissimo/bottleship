@@ -3,6 +3,7 @@
  * the optional v86 CPU or inspect its compiler source run with the legacy checkout.
  */
 import { existsSync } from "node:fs";
+import { availableParallelism } from "node:os";
 import { resolve } from "node:path";
 
 const root = resolve(import.meta.dir, "..");
@@ -44,21 +45,33 @@ if (legacy) {
     for (const file of legacyOnly) command.push("--path-ignore-patterns", file);
 }
 
-// Release native buffers between groups of fixtures. Keep filtered runs, explicit shards
-// and the small legacy suite in a single process with the caller's original arguments.
+// Each group of fixtures has a process of its own, so its native buffers end with it. The groups
+// run at the same time where the machine has the processors (validate-test-isolation.ts is what
+// lets them), and print when they are done. Filtered runs, explicit shards and the small legacy
+// suite keep a single process with the caller's original arguments.
 const shards = !legacy && args.length === 0 ? 4 : 1;
-for (let i = 1; i <= shards; i++) {
-    const options = shards === 1 ? args : [`--shard=${i}/${shards}`];
-    const label = shards === 1 ? (legacy ? "test:legacy" : "test") : `test ${options[0]}`;
-    if (shards > 1) console.log(`[suite] bun run ${label}`);
+
+async function run(options: readonly string[], label: string, stream: "inherit" | "pipe"): Promise<number> {
     const child = Bun.spawn([...command, ...options], {
         cwd: root,
         env: { ...process.env, BS_RUN_LEGACY_TESTS: legacy ? "1" : "0" },
-        stdin: "inherit", stdout: "inherit", stderr: "inherit",
+        stdin: "inherit", stdout: stream, stderr: stream,
     });
-    const code = await child.exited;
-    if (code !== 0 || child.signalCode) {
-        console.error(`[suite] ${label} failed (${child.signalCode ?? `exit ${code}`})`);
-        process.exit(code || 1);
+    if (stream === "pipe") {
+        const [out, err] = await Promise.all([child.stdout, child.stderr].map(text => new Response(text as ReadableStream).text()));
+        console.log(`[suite] bun run ${label}\n${out}${err}`);
     }
+    const code = await child.exited;
+    if (code === 0 && !child.signalCode) return 0;
+    console.error(`[suite] ${label} failed (${child.signalCode ?? `exit ${code}`})`);
+    return code || 1;
 }
+
+if (shards === 1) process.exit(await run(args, legacy ? "test:legacy" : "test", "inherit"));
+const waiting = Array.from({ length: shards }, (_, i) => `--shard=${i + 1}/${shards}`);
+const codes: number[] = [];
+async function next(): Promise<void> {
+    for (let shard = waiting.shift(); shard; shard = waiting.shift()) codes.push(await run([shard], `test ${shard}`, "pipe"));
+}
+await Promise.all(Array.from({ length: Math.min(shards, availableParallelism()) }, next));
+process.exitCode = codes.find(code => code !== 0) ?? 0;
