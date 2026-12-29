@@ -148,8 +148,8 @@ describe("images at the raster position", () => {
         r.call("glCopyPixels", 0, 0, 4, 4, GL_COLOR);
         r.call("glCopyPixels", 1, 1, 4, 4, GL_COLOR);
         const { commands: { i32, count } } = ctx, types = Array.from({ length: count }, (_, c) => i32[c * CMD_I32 + CI_TYPE]);
-        const { CLEAR, DRAW, COPY_TEX_IMAGE } = GLDrawCommandType;
-        expect(types).toEqual([CLEAR, DRAW, COPY_TEX_IMAGE, DRAW, COPY_TEX_IMAGE, DRAW]);
+        const { VIEWPORT, DRAW, COPY_TEX_IMAGE } = GLDrawCommandType;
+        expect(types).toEqual([VIEWPORT, DRAW, COPY_TEX_IMAGE, DRAW, COPY_TEX_IMAGE, DRAW]);
         expect(i32[3 * CMD_I32 + CI_TEX_ID0]).toBe(i32[2 * CMD_I32 + CI_COPY_TEX_ID]);
         for (const [args, error] of [[[0, 0, 4, 4, 5], GL_INVALID_ENUM], [[0, 0, 4, -4, GL_COLOR], GL_INVALID_VALUE]] as const) {
             r.call("glCopyPixels", ...args);
