@@ -11,7 +11,6 @@ import { installWin64Kernel } from "./kernel";
 import type { Win64Machine } from "./machine";
 import { installWin64Modules } from "./modules";
 import { Win64Threads } from "./threads";
-import { installWin64Time } from "./time";
 import { installWin64Winsock } from "./winsock";
 
 export function installWin64Runtime(machine: Win64Machine, system: System, screen: D3D1xSink | D3D1xDeviceSource,
@@ -20,7 +19,6 @@ export function installWin64Runtime(machine: Win64Machine, system: System, scree
     const heap = installWin64Kernel(machine, system, handles);
     const threads = new Win64Threads(machine, handles, wake);
     const files = installWin64Files(machine, system, handles, threads.guest);
-    installWin64Time(machine);
     const network = installWin64Winsock(machine, threads, handles, heap);
     installWin64Crypt32(machine, system, handles, heap);
     const audio = installWin64Audio(machine, threads);

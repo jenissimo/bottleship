@@ -20,7 +20,7 @@ function conventionOf(signature: string) {
     const answer = (guest: Guest, value: number) => {
         switch (result) {
             case "h": return BigInt(value | 0);
-            case "p": return BigInt(value);
+            case "p": case "q": return BigInt(value);
             case "m": return BigInt(guest.upper) << 32n | BigInt(value);
             default: return value;
         }

@@ -1,3 +1,4 @@
+import { cpuViews } from "../core/cpu/cpu-views";
 import { guestProcessorCount } from "../core/guest-cpu-identity";
 import { isValidUserAddress } from "../core/memory/address-guard";
 import { Mem } from "../core/memory/mem-accessor";
@@ -5,6 +6,7 @@ import { dispatchThreadApcs } from "../core/scheduler/apc-dispatch";
 import { WAIT_BLOCKED_NO_SWITCH } from "../core/scheduler/types";
 import { System } from "../core/system";
 import type { ThunkImplementation, ThunkResult, X86Context } from "../core/thunking/thunk-dispatcher";
+import { getCPU } from "../core/thunking/thunk-utils";
 import { invokeShared, PARKED, parametersOf, type Guest, type GuestMemory, type SharedExport, type SharedExports } from "./guest";
 
 // @transient(empty, and nobody writes to it)
@@ -111,8 +113,16 @@ export function argumentsOf32(signature: string) {
     return { count: letters.length, at, cleanup: 4 * slots };
 }
 
+/** A result of 64 bits is in EDX:EAX. */
+function largeResult(value: number): number {
+    const cpu = getCPU(System.getInstance().process?.v86);
+    if (cpu) cpuViews(cpu).reg32[2] = Math.floor(value / 0x100000000);
+    return value >>> 0;
+}
+
 function bind<G extends Guest32>([signature, run]: SharedExport<G>, guest: G): ThunkImplementation {
     const { count, at, cleanup } = argumentsOf32(signature);
+    if (signature.endsWith(":q")) return (call, _mem, args) => largeResult(invokeShared(run, guest.at(call, cleanup), count, at, args));
     return (call, _mem, args) => guest.at(call, cleanup).answer(invokeShared(run, guest, count, at, args));
 }
 

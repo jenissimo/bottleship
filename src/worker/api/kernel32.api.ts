@@ -615,6 +615,7 @@ export const kernel32Module: ModuleDescriptor = {
         makeFunc("TryAcquireSRWLockExclusive", 1),
         makeFunc("HeapValidate", 3),
         makeFunc("SystemTimeToTzSpecificLocalTime", 3),
+        makeFunc("TzSpecificLocalTimeToSystemTime", 3),
         makeFunc("HeapQueryInformation", 5),
         makeFunc("GetFullPathNameW", 4),
         makeFunc("SearchPathA", 6),

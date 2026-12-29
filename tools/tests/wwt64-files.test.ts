@@ -8,7 +8,6 @@ import { installWin64Files } from "../../src/worker/wwt/win64/files";
 import { Win64Handles } from "../../src/worker/wwt/win64/handles";
 import { Win64Machine } from "../../src/worker/wwt/win64/machine";
 import { Win64Threads } from "../../src/worker/wwt/win64/threads";
-import { installWin64Time } from "../../src/worker/wwt/win64/time";
 import { installFakeOpfs } from "./fixtures/fake-opfs";
 
 const compiler = await WwtCompiler.fromBytes(await Bun.file("public/wwt-provider/wwt_abi11.wasm").arrayBuffer(), "fast");
@@ -30,7 +29,6 @@ async function harness(existing?: string) {
     const handles = new Win64Handles();
     const threads = new Win64Threads(machine, handles, () => {});
     const files = installWin64Files(machine, { fileSystem: fs }, handles, threads.guest);
-    installWin64Time(machine);
     const stack = memory.allocate(65536) + 65536n;
     const teb = memory.allocate(4096);
     call.setGs(teb);
