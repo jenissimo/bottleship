@@ -13,6 +13,9 @@ import {
     msvcControlWordFromX87, x87ControlWordFromMsvc, msvcStatusWordFromX87,
     MSVC_MCW_PC, MSVC_MCW_RC, MSVC_MCW_EM, MSVC_MCW_IC,
 } from "../../src/worker/core/fpu-helper";
+import { registerVc9AbiExports, type Vc9CrtHost } from "../../src/worker/modules/crt-vc9-abi";
+import type { ThunkImplementation } from "../../src/worker/core/thunking/thunk-dispatcher";
+import { crtForEachTest, OUT } from "./helpers/booted-crt";
 
 const PC_24 = 0x00020000, PC_53 = 0x00010000, PC_64 = 0x00000000;
 const EM_ALL = 0x0008001f;
@@ -77,5 +80,35 @@ describe("CRT control word <-> x87 control word", () => {
         expect(msvcStatusWordFromX87(0x02)).toBe(0x00080000);   // denormal
         expect(msvcStatusWordFromX87(0x20)).toBe(0x00000001);   // inexact
         expect(msvcStatusWordFromX87(0x3f)).toBe(0x0008001f);
+    });
+});
+
+describe("_controlfp_s and _controlfp", () => {
+    const guest = crtForEachTest();
+    const DENORMAL = 0x00080000, RC_CHOP = 0x300, MCW_RC = 0x300;
+    const calls: number[][] = [];
+    const controlfp = (value: number, mask: number) => { calls.push([value, mask]); return 0x9001f; };
+
+    test("_controlfp_s refuses a bit that no field has, stores the control word all the same and changes nothing", () => {
+        const exports: Record<string, ThunkImplementation> = {};
+        let error = 0;
+        registerVc9AbiExports(exports, { controlfp, setErrno: (value: number) => { error = value; return true; } } as unknown as Vc9CrtHost);
+        const run = (value: number, mask: number, out = OUT) => {
+            calls.length = error = 0;
+            guest.mem.fill(0, OUT, OUT + 4);
+            return [exports["_controlfp_s"]!(null as never, guest.mem, [out, value, mask]), error, guest.words(OUT, 1)[0]!];
+        };
+        expect([run(RC_CHOP, MCW_RC), calls]).toEqual([[0, 0, 0x9001f], [[RC_CHOP, MCW_RC]]]);
+        expect(run(0x1000, 0xffff)).toEqual([22, 22, 0x9001f]);
+        expect(calls.every(([, mask]) => mask === 0)).toBe(true);
+        // Only the bits of both the value and the mask count.
+        expect(run(0x1000, MCW_RC)[0]).toBe(0);
+        expect(run(0, 0xffffffff | 0)[0]).toBe(0);
+        expect(run(0x1000, 0xffff, 0)[0]).toBe(22);
+    });
+    test("both leave the mask of the denormal exception alone, _control87 does not", () => {
+        (guest.crt as unknown as { controlfp: typeof controlfp }).controlfp = controlfp;
+        const mask = (name: string, ...args: number[]) => { calls.length = 0; guest.call(name, ...args); return calls[0]![1]! & DENORMAL; };
+        expect([mask("_controlfp", 0, MSVC_MCW_EM), mask("_controlfp_s", 0, 0, MSVC_MCW_EM), mask("_control87", 0, MSVC_MCW_EM)]).toEqual([0, 0, DENORMAL]);
     });
 });

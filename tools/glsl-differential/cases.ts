@@ -1,7 +1,9 @@
 /**
  * Shaders whose results the browser's own GLSL compiler (WebGL2) decides. `source` goes through our
- * translator; `reference` is the GLSL ES 3.00 text for WebGL2 where the two have to differ.
+ * translator, GLSL or ARB assembly; `reference` is the GLSL ES 3.00 text for WebGL2 where the two have to differ.
  */
+
+import type { StateName } from "../../src/worker/modules/opengl32/arb";
 
 export type UniformValue = readonly number[];
 
@@ -16,13 +18,15 @@ export interface DifferentialCase {
     readonly blocks?: Readonly<Record<string, readonly number[]>>;
     /** State bits of a sampler's constant, by uniform name, for the translated program only. */
     readonly flags?: Readonly<Record<string, number>>;
+    /** GL state an assembly program reads, by the name of its source. */
+    readonly state?: Readonly<Partial<Record<StateName, UniformValue>>>;
     readonly border?: readonly number[];
     readonly lodBias?: number;
     readonly nearest?: boolean;
     readonly tolerance?: number;
 }
 
-const ES = "#version 300 es\nprecision highp float; precision highp int; precision highp sampler2D; precision highp sampler3D;"
+export const ES = "#version 300 es\nprecision highp float; precision highp int; precision highp sampler2D; precision highp sampler3D;"
     + " precision highp samplerCube; precision highp sampler2DArray; precision highp sampler2DShadow; precision highp samplerCubeShadow;\n";
 
 export const FULLSCREEN = `${ES}

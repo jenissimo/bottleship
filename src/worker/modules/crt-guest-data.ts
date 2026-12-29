@@ -6,8 +6,8 @@
 import { Mem } from "../core/memory/mem-accessor";
 import { CRT_ERROR_BUFFER_UNITS, CRT_ERROR_TEXT_BYTES, CRT_ERROR_TEXTS, writeCrtErrorTable } from "./crt-error-text";
 
-/** The longest name of a locale, with its terminator. */
-export const CRT_LOCALE_UNITS = 128;
+/** The longest name of a locale, with its terminator: a list of the names of five categories. */
+export const CRT_LOCALE_UNITS = 512;
 
 const SIZES = {
     sysNerr: 4,

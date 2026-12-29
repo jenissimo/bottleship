@@ -154,6 +154,7 @@ EXPORTED_FUNCTIONS=(
     "_decoder_has_pal8"
     "_decoder_get_frame_pal8_ptr"
     "_decoder_get_frame_palette_ptr"
+    "_decoder_select_audio"
     "_decoder_get_audio_frame"
     "_decoder_get_audio_available"
     "_decoder_next_frame"

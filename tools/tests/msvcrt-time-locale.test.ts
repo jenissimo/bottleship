@@ -23,7 +23,7 @@ describe("VC6 time locale boundary", () => {
         locale="C"; failAllocation=false; allocations=[];
         registerMsvcrtTimeLocaleExports(exports, {
             alloc: size => { if (failAllocation) return 0; const p=next; next+=(size+7)&~7; allocations.push([p,size]); return p; },
-            hasCLocale: () => locale === "C",
+            timeLocale: () => locale,
             setErrno: value => { errno=value; },
         }); tm();
     });
@@ -87,12 +87,10 @@ describe("VC6 time locale boundary", () => {
         do { r=format("!%#c",cap,p); cap*=2; } while (!r.length && cap<=128);
         expect(r!.text).toBe("!Thursday, February 29, 2024 13:05:09"); expect(cap).toBe(128);
     });
-    test("invalid input fails; unsupported locale/timezone remains explicit", () => {
+    test("invalid input fails; unsupported timezone remains explicit", () => {
         tm([9,5,13,29,12,124,4,59,0]); expect(format("%B").length).toBe(0); expect(errno).toBe(22);
         expect(format("%Q").length).toBe(0); expect(format("%").length).toBe(0);
-        locale="French"; expect(() => call("_Getdays")).toThrow("unsupported LC_TIME");
-        expect(format("%Y").length).toBe(0); expect(errno).toBe(22);
-        locale="C"; expect(() => format("%Z")).toThrow("timezone");
+        expect(() => format("%Z")).toThrow("timezone");
     });
     test("failed guest writes and invalid reads never return a successful result", () => {
         Mem.bind(() => mem, (p,n) => p>=0 && p+n<=mem.length);
@@ -107,5 +105,32 @@ describe("VC6 time locale boundary", () => {
     test("literal bytes survive; strftime shares behavior using four arguments", () => {
         put(0x300,"\xe9 %Y"); expect(call("strftime",0x600,20,0x300,0x200)).toBe(6);
         expect(mem[0x600]).toBe(0xe9); expect(get(0x600)).toBe("\xe9 2024");
+    });
+    // The expected texts are those of the locale tables, which GetLocaleInfo answers from.
+    const bytes = (encoding: string, text: string) => new TextDecoder(encoding).decode(Uint8Array.from(text, c => c.charCodeAt(0)));
+    const wide = (fmt: string) => {
+        Mem.writeBytes(0x300, new Uint8Array(Uint16Array.from(`${fmt}\0`, c => c.charCodeAt(0)).buffer));
+        const length = call("wcsftime",0x600,256,0x300,0x200);
+        return String.fromCharCode(...new Uint16Array(mem.buffer,0x600,length));
+    };
+    test("a named locale gives its names and its date and time patterns", () => {
+        locale="German"; expect(format("%a %A %b %B").text).toBe("Do. Donnerstag Feb Februar");
+        expect(format("%x | %X | %#x").text).toBe("29.2.2024 | 13:05:09 | Donnerstag, 29. Februar 2024");
+        expect(format("%c | %#c").text).toBe("29.2.2024 13:05:09 | Donnerstag, 29. Februar 2024 13:05:09");
+        locale="English_United States.1252"; expect(format("%c %p").text).toBe("2/29/2024 1:05:09 PM PM");
+        locale="Klingon"; expect(format("%A %x %X").text).toBe("Thursday 02/29/24 13:05:09");
+    });
+    test("narrow text is of the code page of the locale, wide text is Unicode", () => {
+        locale="Russian"; expect(bytes("windows-1251", format("%A %#x").text)).toBe("\u0447\u0435\u0442\u0432\u0435\u0440\u0433 \u0447\u0435\u0442\u0432\u0435\u0440\u0433, 29 \u0444\u0435\u0432\u0440\u0430\u043b\u044c 2024 \u0433.");
+        expect(wide("%A")).toBe("\u0447\u0435\u0442\u0432\u0435\u0440\u0433");
+        locale="Japanese"; expect(bytes("shift_jis", format("%p %#x").text)).toBe("\u5348\u5f8c 2024\u5e742\u670829\u65e5\u6728\u66dc\u65e5");
+        expect(wide("%p %x")).toBe("\u5348\u5f8c 2024/2/29");
+        locale="Russian.866"; expect(bytes("ibm866", format("%b").text)).toBe("\u0444\u0435\u0432\u0440.");
+    });
+    test("the lists and the snapshot are those of the locale, and the snapshot outlives it", () => {
+        locale="German"; expect(get(call("_Getdays"))).toBe(":So.:Sonntag:Mo.:Montag:Di.:Dienstag:Mi.:Mittwoch:Do.:Donnerstag:Fr.:Freitag:Sa.:Samstag");
+        expect(get(call("_Getmonths"))).toStartWith(":Jan:Januar:Feb:Februar:M\xe4r:M\xe4rz:");
+        const p=call("_Gettnames"); expect([Mem.readUint32(p+172), Mem.readUint32(p+176), get(Mem.readUint32(p+41*4)!)]).toEqual([0x407,1,"dddd, d. MMMM yyyy"]);
+        locale="C"; expect(format("%#x",256,p).text).toBe("Donnerstag, 29. Februar 2024"); expect(format("%#x").text).toBe("Thursday, February 29, 2024");
     });
 });

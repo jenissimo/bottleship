@@ -298,6 +298,8 @@ export function fpuSnapshot(v86: any, target?: Uint8Array): Uint8Array | null {
 
 /** _MCW_EM — the six interrupt-exception masks. */
 export const MSVC_MCW_EM = 0x0008001f;
+/** _EM_DENORMAL — the mask that _controlfp and _controlfp_s never change. */
+export const MSVC_EM_DENORMAL = 0x00080000;
 /** _MCW_RC — rounding control. Same value order as x87 (near, down, up, chop). */
 export const MSVC_MCW_RC = 0x00000300;
 /** _MCW_PC — precision control. Value order is REVERSED against x87. */
@@ -307,11 +309,13 @@ export const MSVC_MCW_IC = 0x00040000;
 /** _MCW_DN — denormal control. An SSE (MXCSR FTZ/DAZ) field: the x87 has no such control,
  *  so it round-trips through the caller's shadow rather than through the control word. */
 export const MSVC_MCW_DN = 0x03000000;
+/** Every bit that _controlfp_s takes. */
+export const MSVC_CONTROL_BITS = MSVC_MCW_EM | MSVC_MCW_RC | MSVC_MCW_PC | MSVC_MCW_IC | MSVC_MCW_DN;
 
 /** [msvc bit, x87 bit] for each exception, in _EM_/mask order. */
 const EXCEPTION_BITS: ReadonlyArray<readonly [number, number]> = [
     [0x00000010, 0x01],  // invalid
-    [0x00080000, 0x02],  // denormal
+    [MSVC_EM_DENORMAL, 0x02],  // denormal
     [0x00000008, 0x04],  // zero divide
     [0x00000004, 0x08],  // overflow
     [0x00000002, 0x10],  // underflow

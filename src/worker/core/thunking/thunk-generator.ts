@@ -61,7 +61,7 @@ function thunkDecoration(name: string): string | null {
 }
 
 /** CRT/versioned DLL aliases — data exports registered on the canonical name only. */
-const DATA_EXPORT_DLL_FORWARDS: Record<string, string> = {
+export const DATA_EXPORT_DLL_FORWARDS: Record<string, string> = {
     msvcr90: "msvcrt",
     msvcr80: "msvcrt",
     msvcr71: "msvcrt",
