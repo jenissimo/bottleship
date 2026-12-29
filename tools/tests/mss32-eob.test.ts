@@ -5,6 +5,7 @@ import { createSampleExports } from "../../src/worker/modules/mss32/sample";
 import { createSampleBufferExports } from "../../src/worker/modules/mss32/sample-buffers";
 import { updateEmulatorState, resetMssRingBuffers } from "../../src/worker/modules/mss32/playback-engine";
 import { captureMssSavestate, restoreMssSavestate } from "../../src/worker/modules/mss32/savestate";
+import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { mss32Module } from "../../src/worker/api/mss32.api";
 import type { MSSSample } from "../../src/worker/modules/mss32/types";
 import { CTRL_PLAY_CURSOR, CTRL_WRITE_CURSOR, CTRL_DATA_LENGTH, CTRL_STATE, CTRL_STOP_REQUESTED, CTRL_FLAGS,
@@ -38,6 +39,7 @@ beforeEach(() => {
     resetMssRingBuffers();
     rings.clear();
     memory = new Uint8Array(0x10000);
+    Mem.bind(() => memory);
     calls = []; frame = 0; savedCleanup = -1; continuation = undefined;
     ctx = createMSSContext({
         getCurrentMemory: () => memory,
@@ -130,6 +132,44 @@ describe("Miles end-of-buffer callbacks", () => {
         invoke("_AIL_sample_buffer_ready@4", [HANDLE]);
         expect(calls.length).toBe(2);
         complete();
+    });
+
+    test("the buffer info tells how far each buffer is, and whether the sample ran out of data", () => {
+        const view = new DataView(memory.buffer), OUT = 0x100;
+        const both = (): number[] => {
+            const starved = invoke("_AIL_sample_buffer_info@20", [HANDLE, OUT, OUT + 4, OUT + 8, OUT + 12]) as number;
+            return [starved, ...[0, 4, 8, 12].map(at => view.getUint32(OUT + at, true))];
+        };
+        const one = (buffer: number): number[] => {
+            const starved = invoke("_AIL_sample_buffer_info@24", [HANDLE, buffer, OUT, OUT + 4, OUT + 8, OUT + 12]) as number;
+            return [starved, ...[0, 4, 8, 12].map(at => view.getInt32(OUT + at, true))];
+        };
+        expect(both()).toEqual([1, 0, 0, 0, 0]);
+        expect(one(0)).toEqual([1, 0, 0, 0, 0]);
+        load(0, 4);
+        expect(both()).toEqual([0, 0, 8, 0, 0]);
+        expect(one(0)).toEqual([0, 0, 8, 0, 1]);
+        load(1, 5); cursor(3);
+        expect(both()).toEqual([0, 6, 8, 0, 10]);
+        cursor(6);
+        expect(both()).toEqual([0, 8, 8, 4, 10]);
+        expect(one(1)).toEqual([0, 4, 10, 1, 0]);
+        cursor(9);
+        expect(both()).toEqual([1, 8, 8, 10, 10]);
+        view.setUint32(OUT, 0x55, true);
+        expect(invoke("_AIL_sample_buffer_info@20", [HANDLE, 0, 0, 0, 0])).toBe(1);
+        expect(view.getUint32(OUT, true)).toBe(0x55);
+        expect(invoke("_AIL_sample_buffer_info@24", [0, 0, OUT, OUT + 4, OUT + 8, OUT + 12])).toBe(0);
+        expect([0, 4, 8, 12].map(at => view.getInt32(OUT + at, true))).toEqual([0, 0, -1, -1]);
+    });
+
+    test("AIL_init_sample of Miles 9 gives the sample its type as well", () => {
+        sample.volume = 3;
+        expect(invoke("_AIL_init_sample@8", [HANDLE, 3])).toBe(1);
+        expect([sample.volume, sample.channels, sample.bitsPerSample, sample.blockAlign]).toEqual([127, 2, 16, 4]);
+        expect(invoke("_AIL_init_sample@8", [HANDLE, 0x20000])).toBe(1);
+        expect([sample.channels, sample.bitsPerSample, sample.blockAlign]).toEqual([1, 8, 1]);
+        expect(invoke("_AIL_init_sample@8", [0, 3])).toBe(0);
     });
 
     test("unregister and release cancel queued callbacks, including handle reuse", () => {

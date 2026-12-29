@@ -60,6 +60,7 @@ export class WebGPUBackend implements RenderBackend {
         this.device = device;
         this.queue = device.queue;
         this.bcSupported = !this.webgl2 && device.features.has("texture-compression-bc");
+        this.maxTextureSize = device.limits.maxTextureDimension2D;
         this.configureContext();
         this.createDeviceResources();
     }
@@ -70,6 +71,8 @@ export class WebGPUBackend implements RenderBackend {
     private context: GPUCanvasContext | null = null;
     private format: GPUTextureFormat | null = null;
     private bcSupported = false;
+    /** Edge of the largest texture. Every WebGPU device has the first value; a lost device keeps its own. */
+    private maxTextureSize = 8192;
     /** Readable copy of the last presented canvas image (see mirrorPresentedFrame). */
     private screenMirror: GPUTexture | null = null;
 
@@ -508,6 +511,10 @@ export class WebGPUBackend implements RenderBackend {
     /** True when the device exposes BC (DXT/S3TC) compressed texture formats. */
     supportsBC(): boolean {
         return this.bcSupported;
+    }
+
+    getMaxTextureSize(): number {
+        return this.maxTextureSize;
     }
 
     /**

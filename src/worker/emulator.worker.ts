@@ -61,8 +61,20 @@ let requestedWwtLinkage: unknown;
 let activeWwtMode: WwtMode = "fast";
 // @transient(processors of the live CPU instance, updated when that runtime is replaced)
 let activeWwtProcessors = 1;
+// @transient(game that the default number of processors was chosen for, set again with every load)
+let processorsChosenFor: string | undefined;
 const wwtModeFor = (manifest?: WgbManifest): WwtMode =>
   resolveWwtMode(requestedWwtMode, manifest?.emulator?.wwtMode, requestedWwtMemory, requestedWwtLinkage);
+const chooseWwtProcessors = (mode: WwtMode, manifest?: WgbManifest, program?: Uint8Array): Promise<number> => {
+  const wanted = manifest?.emulator?.processors;
+  processorsChosenFor = manifest && processorsAreLeftToHost(wanted) ? resolveGameId(manifest) : undefined;
+  return resolveWwtProcessors(mode, wanted, { id: processorsChosenFor, program });
+};
+/** A crash with a second processor that no thread ever used is none of its doing. */
+const noteCrashForProcessors = async (cpu: WwtEmulator["cpu"], notice: Record<string, unknown>): Promise<void> => {
+  if (processorsChosenFor === undefined || (activeWwtProcessors === 2 && !cpu.second?.used)) return;
+  if (await noteProcessorCrash(processorsChosenFor, activeWwtProcessors)) notice.nextWithOneProcessor = true;
+};
 execHealth.setSinks((hint) => self.postMessage(hint), (snapshot) => {
   statsOverlay.setExecHealth(snapshot);
   const update = statsOverlay.hostSnapshot(snapshot);
@@ -74,6 +86,7 @@ setChildBootContext(() => ({
   cpuBackend,
   wwtMode: activeWwtMode,
   wwtProcessors: activeWwtProcessors,
+  processorsChosenFor,
   config: EmulatorConfig.getInstance().snapshotForChild(),
   registry: System.getInstance().registry.serialize(),
   sessionObjects: shareObjects(),
@@ -196,7 +209,8 @@ import {
 } from "./core/cpu/emulator-config";
 import { WgbLoader, buildRomIndex, readBundleShaders, readEntrypointBytes, type WgbManifest, type WgbWriteFileSpec } from "./runtime/filesystem/wgb-loader";
 import { parseWwtMode, resolveWwtMode, type WwtMode } from "./wwt/mode";
-import { resolveWwtProcessors } from "./wwt/processors/processor-count";
+import { processorsAreLeftToHost, resolveWwtProcessors } from "./wwt/processors/processor-count";
+import { noteProcessorCrash } from "./wwt/processors/processor-crashes";
 import { WgbCache } from "./runtime/filesystem/wgb-cache";
 import { shouldPersistBundleUrl } from "./runtime/filesystem/wgb-cache-policy";
 import { detectSourceFormat, sniffBlobHead } from "@bottleship/repack/detect";
@@ -1288,7 +1302,7 @@ const loadPeData = async (peData: Uint8Array, skipReset: boolean = false, launch
     system.onReExecRequest = null;
     harnessService.clearCrashLatch();
     beginPeAotLaunch(launchId);
-    if (await switchWwtRuntime(undefined, () => { pendingPeData = { bytes: peData, launchId }; })) return "queued";
+    if (await switchWwtRuntime(undefined, peData, () => { pendingPeData = { bytes: peData, launchId }; })) return "queued";
   }
 
   await bundledFontsReady();
@@ -1745,10 +1759,10 @@ const prepareFullGameSwitch = async (preserveBundleSource = false): Promise<void
 };
 
 /** Replace the WWT runtime at a clean game switch, reusing the worker's canvas. */
-async function switchWwtRuntime(manifest: WgbManifest | undefined, queueBoot: () => void): Promise<boolean> {
+async function switchWwtRuntime(manifest: WgbManifest | undefined, program: Uint8Array, queueBoot: () => void): Promise<boolean> {
   const current = System.getInstance().process?.v86, mode = wwtModeFor(manifest);
   if (!(current instanceof WwtEmulator) || (activeWwtMode === mode &&
-    activeWwtProcessors === await resolveWwtProcessors(mode, manifest?.emulator?.processors))) return false;
+    activeWwtProcessors === await chooseWwtProcessors(mode, manifest, program))) return false;
   const canvas = state.canvas;
   if (!canvas) throw new Error("No canvas for WWT mode switch");
   queueBoot();
@@ -2038,7 +2052,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
       }
     }
 
-    if (await switchWwtRuntime(bundle.manifest, () => {
+    if (await switchWwtRuntime(bundle.manifest, bundle.entrypointBytes, () => {
       bootsInThisWorker--;
       pendingBundle = payload;
       preparedPendingBundle = { payload, bundle };
@@ -2741,7 +2755,11 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
   // Try to apply RAM configuration from pending bundle if available
   let ramSize = EMU_MEMORY_SIZE;
   let wwtMode = childBoot?.wwtMode ?? (childBoot?.wwtFlatRam === false ? "protected" : wwtModeFor());
-  let wwtProcessors = await resolveWwtProcessors(wwtMode, childBoot?.wwtProcessors);
+  if (childBoot) processorsChosenFor = childBoot.processorsChosenFor;
+  // A launcher and its game can be of different ages: only a number that somebody asked for is inherited.
+  let wwtProcessors = childBoot && processorsChosenFor === undefined
+    ? await resolveWwtProcessors(wwtMode, childBoot.wwtProcessors)
+    : await resolveWwtProcessors(wwtMode, undefined, { id: processorsChosenFor, program: childBoot?.bytes ?? pendingPeData?.bytes });
   if (childBoot?.config) ramSize = EmulatorConfig.getInstance().memory.ram;
   if (pendingBundle) {
     try {
@@ -2767,7 +2785,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       emulatorConfig.reset();
       emulatorConfig.applyFromManifest(bundle.manifest);
       wwtMode = wwtModeFor(bundle.manifest);
-      wwtProcessors = await resolveWwtProcessors(wwtMode, bundle.manifest.emulator?.processors);
+      wwtProcessors = await chooseWwtProcessors(wwtMode, bundle.manifest, bundle.entrypointBytes);
       postBundleMeta(bundle.manifest, resolveGameId(bundle.manifest));
       if (bundle.manifest.emulator?.memory?.ram !== undefined) {
         ramSize = emulatorConfig.memory.ram;
@@ -2850,9 +2868,10 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       system.i386Controls = { pause: pauseI386, resume: resumeI386 };
       if (v86 instanceof WwtEmulator) {
         const { cpu } = v86;
+        system.onCrash = notice => noteCrashForProcessors(cpu, notice);
         if (guestProcessorCount() > 1) cpu.processorNumber = second => system.scheduler.processorNumberOn(second);
         if (cpu.second) {
-          system.scheduler.attachSecondProcessor(cpu.second);
+          system.scheduler.attachSecondProcessor(cpu.second, error => v86.fail(error));
           cpu.attendSecondProcessor = () => system.scheduler.attendSecondProcessor();
         }
         v86.cpu.setCodePermissionReader(address => {

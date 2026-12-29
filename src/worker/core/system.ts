@@ -587,6 +587,10 @@ export class System {
     private static readonly EXIT_NETWORK_BUDGET_MS = 3000;
     private exitNotified = false;
     public onProcessExit: ((payload: Record<string, unknown>) => void) | null = null;
+    /** Set for the life of the CPU. The host hears of the crash once this is through, with what it added to the notice. */
+    onCrash: ((notice: Record<string, unknown>) => Promise<void>) | null = null;
+    private crashHandled: Promise<unknown> | undefined;
+    private static readonly CRASH_HANDLER_BUDGET_MS = 1000;
 
     /**
      * THE single process-exit notification. `process_exit` is the host's cue that the
@@ -654,6 +658,7 @@ export class System {
         if (this.onProcessExit) {
             const onExit = this.onProcessExit;
             void Promise.all([childrenStopped.then(cleanFiles), networkFinished])
+                .then(() => this.crashHandled)
                 .then(() => { if (currentLifetime()) onExit(payload); });
             return;
         }
@@ -671,6 +676,7 @@ export class System {
         void Promise.all([
             this.settleDurableState('process exit', childrenStopped.then(cleanFiles), currentLifetime),
             settleWithin(networkFinished, System.EXIT_NETWORK_BUDGET_MS),
+            this.crashHandled,
         ]).then(([loss]) => post(loss));
     }
 
@@ -782,7 +788,9 @@ export class System {
         // Host UI: full fault record → "The game crashed" dialog + copyable report.
         // Gated on the durability barrier: a game that crashes after writing its save
         // deserves the same guarantee as one that exits cleanly.
-        this.postProcessExitWhenDurable({ exitCode: 0xC0000005, crashed: true, fault });
+        const notice: Record<string, unknown> = { exitCode: 0xC0000005, crashed: true, fault };
+        if (this.onCrash) this.crashHandled = settleWithin(this.onCrash(notice), System.CRASH_HANDLER_BUDGET_MS);
+        this.postProcessExitWhenDurable(notice);
 
         // Harness: one event for every crash class, not just #PF AVs. `fatal`
         // separates this from reportGuestThreadFault, whose process keeps running —

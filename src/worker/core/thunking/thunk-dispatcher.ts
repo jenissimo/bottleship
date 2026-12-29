@@ -24,6 +24,7 @@ import {
 } from '../../modules/d3d9/capture-trampolines';
 import type { CountedCaptureSpec, MappedLockSpec, ShadowTrampolineSpec } from '../../modules/d3d9/capture-trampolines';
 import { sehOnCatchCompletion, dispatchCxxException, publishStackTrampoline, recordSehUnwindTrace } from '../seh-dispatch';
+import { initializeDlls, noteFailedAttach } from '../dll-init';
 import { JMP_REL8, JMP_LOOP, HLT } from './thunk-constants';
 import { parseStdcallCleanup, normalizeApiName } from './thunk-utils';
 import { BusyWaitDetector } from './busy-wait-detector';
@@ -4670,9 +4671,7 @@ export class ThunkDispatcher {
         // Each queued DLL_PROCESS_ATTACH holds the loader for other threads until it returned,
         // or until it is clear it will not run: every path below settles every entry.
         const dllNotify = this.ensureScheduler().dllNotify;
-        const settleFrom = (index: number): void => {
-            for (let i = index; i < (dllInits?.length ?? 0); i++) dllNotify.noteDllAttached(dllInits![i]!.baseAddress);
-        };
+        const settleAll = (): void => { for (const init of dllInits ?? []) dllNotify.noteDllAttached(init.baseAddress); };
 
         if (dllInits && dllInits.length > 0 && isLoadLibrary && this._callbackManager) {
             const baseAddress = returnValue >>> 0;
@@ -4695,105 +4694,46 @@ export class ThunkDispatcher {
             // thunk returns instead: they resume exactly where LoadLibrary's RET N would have.
             const stubPool = this._callbackManager.getStubPoolRange();
             const ret = (returnAddr ?? 0) >>> 0;
+            const callbacks = this._callbackManager;
+            const process = System.getInstance().process!;
+            const finish = (loaded: boolean): number => loaded ? baseAddress : 0;
             if (ret >= stubPool.base && ret < stubPool.end) {
-                const callbacks = this._callbackManager;
-                const direct = {
-                    returnAddr: ret,
-                    postEsp: (esp + 4 + cleanupBytes) >>> 0,
-                    entryEsp: esp >>> 0,
-                    complete: (_ret: number): number | null => {
-                        dllNotify.noteDllAttached(dllInits[next]!.baseAddress);
-                        next++;
-                        if (next < dllInits.length && invokeInit(next)) return null;
-                        settleFrom(next);
-                        return baseAddress;
-                    },
-                };
-                let next = 0;
-                const invokeInit = (index: number): boolean => {
-                    const init = dllInits[index];
-                    try {
-                        return callbacks.invokeCallback(
-                            init.entryPoint, [init.baseAddress, 1, 0], 0, undefined, false,
-                            'DllMainChain', undefined, { directThunkReturn: direct },
-                        ).callbackId !== 0;
-                    } catch (e) {
-                        Logger.warn(LogCategory.THUNK, `[DllMain] Failed to invoke ${init.name}: ${e}`);
-                        return false;
-                    }
-                };
+                let started = false;
+                try {
+                    started = initializeDlls(process, baseAddress, dllInits, (fn, args, complete) => callbacks.invokeCallback(
+                        fn, args, 0, undefined, false, 'DllMainChain', undefined,
+                        { directThunkReturn: { returnAddr: ret, postEsp: (esp + 4 + cleanupBytes) >>> 0, entryEsp: esp >>> 0, complete } },
+                    ).callbackId !== 0, finish);
+                } catch (e) {
+                    Logger.warn(LogCategory.THUNK, `[DllMain] Failed to invoke ${dllInits[0]!.name}: ${e}`);
+                }
                 // Wake only once the callback is set up: the wake drops the parked context the
                 // plain-return fallback restores from.
-                if (invokeInit(0)) {
-                    System.getInstance().scheduler.wakeCurrentThreadForCallbackDispatch();
-                } else {
-                    settleFrom(0);
-                    this._restoreAsyncContext(info, cpu, returnValue, cleanupBytes, completionName, deferredWrites);
-                }
+                if (started) System.getInstance().scheduler.wakeCurrentThreadForCallbackDispatch();
+                else this._restoreAsyncContext(info, cpu, returnValue, cleanupBytes, completionName, deferredWrites);
                 return;
             }
 
-            const dllMainFrameId = this._callbackManager.saveSuspendedThunkContext(
+            const frameId = callbacks.saveSuspendedThunkContext(
                 { esp, returnAddr } as unknown as X86Context,
                 cleanupBytes,
                 'DllMainChain'
             );
-            if (!dllMainFrameId) {
+            if (!frameId) {
                 Logger.error(LogCategory.THUNK, `[DllMain] Failed to save suspended thunk frame for ${completionName}`);
-                settleFrom(0);
+                settleAll();
                 this._restoreAsyncContext(info, cpu, returnValue, cleanupBytes, completionName, deferredWrites);
                 return;
             }
-
-            let initIndex = 0;
-            const completeThunk = (_ret: number): number | null => {
-                dllNotify.noteDllAttached(dllInits[initIndex]!.baseAddress);
-                initIndex++;
-                if (initIndex < dllInits.length) {
-                    const next = dllInits[initIndex];
-                    Logger.log(LogCategory.THUNK,
-                        `[DllMain] Chaining to ${next.name} DllMain at 0x${next.entryPoint.toString(16)}`);
-                    try {
-                        this._callbackManager!.invokeCallback(
-                            next.entryPoint,
-                            [next.baseAddress, 1, 0],
-                            0,
-                            completeThunk,
-                            false,
-                            'DllMainChain',
-                            dllMainFrameId
-                        );
-                        return null;
-                    } catch (e) {
-                        Logger.warn(LogCategory.THUNK, `[DllMain] Failed to invoke ${next.name}: ${e}`);
-                        settleFrom(initIndex);
-                        return baseAddress;
-                    }
-                }
-                Logger.log(LogCategory.THUNK, `[DllMain] All ${dllInits.length} DllMain(s) completed`);
-                return baseAddress;
-            };
-
-            const first = dllInits[0];
-            try {
-                this._callbackManager.invokeCallback(
-                    first.entryPoint,
-                    [first.baseAddress, 1, 0],
-                    0,
-                    completeThunk,
-                    false,
-                    'DllMainChain',
-                    dllMainFrameId
-                );
-            } catch (e) {
-                settleFrom(0);
-                throw e;
+            if (!initializeDlls(process, baseAddress, dllInits, (fn, args, complete) =>
+                callbacks.invokeCallback(fn, args, 0, complete, false, 'DllMainChain', frameId).callbackId !== 0, finish)) {
+                callbacks.abandonSuspendedFrame(frameId);
+                this._restoreAsyncContext(info, cpu, returnValue, cleanupBytes, completionName, deferredWrites);
             }
-
             return;
         }
 
-        settleFrom(0);
+        settleAll();
         this._restoreAsyncContext(info, cpu, returnValue, cleanupBytes, completionName, deferredWrites);
     }
 
@@ -7260,8 +7200,12 @@ export class ThunkDispatcher {
             const row = cpuViews(cpu).reg32[6]! >>> 0;  // ESI: the {hModule, entry} row just called
             if (!this.isDataViewValid()) this.updateMemoryCache();
             if (this.cachedMem8 && row + 4 <= this.cachedMem8.length) {
-                this.ensureScheduler().dllNotify.noteDllAttached(
-                    new DataView(this.cachedMem8.buffer, this.cachedMem8.byteOffset).getUint32(row, true));
+                const base = new DataView(this.cachedMem8.buffer, this.cachedMem8.byteOffset).getUint32(row, true);
+                this.ensureScheduler().dllNotify.noteDllAttached(base);
+                const process = System.getInstance().process;
+                if (process && !(result & 0xff)) {
+                    noteFailedAttach(process, base, 'returned FALSE', 'the program goes on, on Windows it would not start');
+                }
             }
             Logger.warn(LogCategory.SYSTEM, `[DIAG] DllMain call finished. Result (EAX): 0x${result.toString(16)}`);
             return;

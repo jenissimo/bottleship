@@ -6,7 +6,7 @@
 import type { ThunkImplementation, ThunkResult } from "../core/thunking/thunk-dispatcher";
 import { type GuestRoutine, runGuestRoutine } from "../core/thunking/guest-routine";
 import { Mem } from "../core/memory/mem-accessor";
-import { demangleTypeInfoName } from "./crt-rtti";
+import { compareTypes, demangleTypeInfoName } from "./crt-rtti";
 
 export interface VcruntimeHost {
     malloc(size: number): number;
@@ -20,6 +20,7 @@ export interface VcruntimeHost {
 /** `struct __std_type_info_data { char const *_UndecoratedName; char const _DecoratedName[]; }` — type_info from +4 on. */
 const TYPE_DATA_UNDECORATED = 0;
 const TYPE_DATA_DECORATED = 4;
+const TYPE_DATA_IN_TYPE_INFO = 4;
 const MAX_TYPE_NAME = 4096;
 
 /** `SLIST_ENTRY { Next }` and `SLIST_HEADER { Next; WORD Depth; WORD Sequence; }` on x86. */
@@ -53,12 +54,8 @@ export function registerVcruntimeExports(exports: Record<string, ThunkImplementa
     /** The decorated name without its leading '.', which marks a type descriptor and is no part of the name. */
     const typeName = (data: number): string => host.readCString(data + TYPE_DATA_DECORATED + 1, MAX_TYPE_NAME);
 
-    exports["__std_type_info_compare"] = (_ctx, _mem, args) => {
-        const lhs = (args[0] ?? 0) >>> 0, rhs = (args[1] ?? 0) >>> 0;
-        if (lhs === rhs) return 0;
-        const a = typeName(lhs), b = typeName(rhs);
-        return a === b ? 0 : a < b ? -1 : 1;
-    };
+    exports["__std_type_info_compare"] = (_ctx, mem, args) =>
+        compareTypes(mem, ((args[0] ?? 0) >>> 0) - TYPE_DATA_IN_TYPE_INFO, ((args[1] ?? 0) >>> 0) - TYPE_DATA_IN_TYPE_INFO);
 
     exports["__std_type_info_hash"] = (_ctx, _mem, args) => {
         const name = typeName((args[0] ?? 0) >>> 0);

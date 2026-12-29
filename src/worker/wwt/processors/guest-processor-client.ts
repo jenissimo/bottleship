@@ -160,6 +160,8 @@ export class GuestProcessorClient implements SecondProcessor {
         return this.ready;
     }
 
+    /** Whether a thread was ever chosen for the processor. */
+    get used(): boolean { return this.worker !== undefined; }
     get idle(): boolean { return this.ready && !this.occupied; }
     get calling(): boolean { return this.occupied && Atomics.load(this.ints, this.control + P.STATE) !== P.RUNNING; }
     get signalled(): boolean { return Atomics.load(this.ints, this.control + P.SIGNALLED) !== 0; }
@@ -298,7 +300,9 @@ export class GuestProcessorClient implements SecondProcessor {
                 this.slot = slot;
                 return a;
             }
-            default: throw new Error(`Second guest processor: ${this.message()}`);
+            default:
+                this.host.publish(cpu, ints[(cpu + machine.abi.cpu.EIP) >>> 2] >>> 0);
+                throw new Error(`Second guest processor: ${this.message()}`);
         }
     }
 

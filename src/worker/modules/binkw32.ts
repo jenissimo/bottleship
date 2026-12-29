@@ -48,9 +48,10 @@ import {
     type BinkPlaneTarget,
 } from "./bink-frame-buffers";
 import {
-    BINK_HEADER_BYTES, BINK_OPEN_ALPHA, BINK_OPEN_WILL_LOOP, BINKREALTIME_SIZE, BRT, BinkRealtimeRing,
-    binkOpenFlags, findBinkKeyFrame, parseBinkHeader, readBinkFrameIndex, readBinkOpenOptions, type BinkOpenOptions,
+    BINK_HEADER_BYTES, BINK_OPEN_ALPHA, BINK_OPEN_WILL_LOOP, BINKREALTIME_SIZE, BRT, BinkRealtimeRing, MAX_SELECTED_TRACKS,
+    binkOpenFlags, findBinkKeyFrame, parseBinkHeader, readBinkFrameIndex, readBinkOpenOptions, readBinkTrackIds, type BinkOpenOptions,
 } from "./bink-header";
+import { applyBinkSound, chooseBinkTracks, newBinkSound, type BinkSound } from "./bink-sound";
 import { reportSoundFailure } from "../core/audio/host-audio";
 
 /** The one export whose argument list RAD changed without changing its decorated name. */
@@ -435,6 +436,7 @@ interface BinkSession {
     hasBufferApiHint: boolean;
     hasPointerFault: boolean;
     videoOn: boolean;   // BinkSetVideoOnOff — mutes video path only, audio/timing keep running
+    sound: BinkSound;
     ioSize:  number;    // IO buffer size hint set by BinkSetIOSize before BinkOpen
     /** The frame rate as the file states it; neither is ever 0, because games divide by both. */
     frameRate: number;
@@ -470,16 +472,29 @@ interface BinkBufferSession {
     destY: number;
 }
 
+/** The track numbers a program names; what it does not have the right to read is no track. */
+function readTrackList(address: number, count: number): number[] {
+    const list: number[] = [];
+    for (let i = 0; i < count; i++) {
+        const track = Mem.readUint32(address + i * 4);
+        if (track === null) break;
+        list.push(track);
+    }
+    return list;
+}
+
 /** bink.h: BinkStartAsyncThread takes 0 to 7. */
 const BINK_ASYNC_THREADS = 8;
 
 /** Size of the string BinkGetError points at. */
 const BINK_ERROR_BYTES = 256;
 
+const DEFAULT_SOUND_ABI: { volumeTakesTrack: boolean; defaultTracks: readonly number[] } = { volumeTakesTrack: false, defaultTracks: [0] };
+
 export const BINKW32_FIELDS = {
     name: 'transient', exports: 'host', process: 'host', sessions: 'transient', lastSurfaceBpp: 'save', layout: 'derive',
     buildResolution: 'derive', binkBuffers: 'transient', ddPrimary: 'save', pendingIoSize: 'save', apiCallLog: 'transient',
-    errorPtr: 'derive', asyncThreads: 'save', asyncStops: 'save',
+    errorPtr: 'derive', asyncThreads: 'save', asyncStops: 'save', soundAbi: 'derive', soundTracks: 'save',
 } as const satisfies Record<string, FieldPolicy>;
 
 export interface BinkW32State {
@@ -488,11 +503,12 @@ export interface BinkW32State {
     pendingIoSize: number;
     asyncThreads: number;
     asyncStops: number;
+    soundTracks: number[] | null;
 }
 
 export const BINKW32_SCHEMA = {
     module: BINKW32_FIELDS,
-    state: stateKeys<BinkW32State>({ lastSurfaceBpp: true, ddPrimary: true, pendingIoSize: true, asyncThreads: true, asyncStops: true }),
+    state: stateKeys<BinkW32State>({ lastSurfaceBpp: true, ddPrimary: true, pendingIoSize: true, asyncThreads: true, asyncStops: true, soundTracks: true }),
 };
 
 export class BinkW32 implements IModule {
@@ -531,6 +547,12 @@ export class BinkW32 implements IModule {
      *  the engine decodes a frame within the call that asks for it. */
     private asyncThreads = 0;
     private asyncStops = 0;
+
+    /** What the shipped release does differently with sound: whether its BinkSetVolume@8 takes a track,
+     *  and what plays when BINKSNDTRACK is set and BinkSetSoundTrack was not called. */
+    private soundAbi = DEFAULT_SOUND_ABI;
+    /** What BinkSetSoundTrack named for the next BinkOpen. */
+    private soundTracks: number[] | null = null;
 
     /** Diagnostic: log first N API calls per session to trace game's video loop pattern */
     private apiCallLog: Map<number, number> = new Map();
@@ -1177,6 +1199,7 @@ export class BinkW32 implements IModule {
             lastCopyAtMs: 0,
             hasBufferApiHint: false, hasPointerFault: false,
             videoOn: false,
+            sound: newBinkSound(parsed.audioTracks ? 0 : null),
             ioSize: options.ioSize,
             frameRate, frameRateDiv, openFlags,
             frameBuffers: 0, frameBuffersFault: false, frameIndex: null, ioSuspended: 0,
@@ -1247,6 +1270,7 @@ export class BinkW32 implements IModule {
             return;
         }
         this.layout = build.layout;
+        this.soundAbi = { ...this.soundAbi, defaultTracks: build.defaultTracks };
         Logger.log(LogCategory.SYSTEM,
             `[BinkW32] ${path}: FileVersion="${version ?? "?"}"` +
             `${fixed ? ` fixed=${fixed.major}.${fixed.minor}.${fixed.build}.${fixed.revision}` : ""}` +
@@ -1284,6 +1308,7 @@ export class BinkW32 implements IModule {
                 `${BINK_SET_VOLUME_DECORATED_POPS} bytes. A 1.5+ caller pushes 12 and drifts by 4.`);
             return;
         }
+        this.soundAbi = { ...this.soundAbi, volumeTakesTrack: pops > BINK_SET_VOLUME_DECORATED_POPS };
         if (pops === BINK_SET_VOLUME_DECORATED_POPS) return;
         APIRegistry.getInstance().overrideStackCleanupBytes("binkw32", BINK_SET_VOLUME_EXPORT, pops);
         Logger.log(LogCategory.SYSTEM,
@@ -1296,7 +1321,7 @@ export class BinkW32 implements IModule {
         if (this.binkBuffers.size > 0) throw new Error(`binkw32: ${this.binkBuffers.size} open BinkBuffer(s) are not part of a v1 savestate`);
         return {
             lastSurfaceBpp: this.lastSurfaceBpp, ddPrimary: this.ddPrimary, pendingIoSize: this.pendingIoSize,
-            asyncThreads: this.asyncThreads, asyncStops: this.asyncStops,
+            asyncThreads: this.asyncThreads, asyncStops: this.asyncStops, soundTracks: this.soundTracks,
         };
     }
 
@@ -1312,15 +1337,19 @@ export class BinkW32 implements IModule {
         this.pendingIoSize = s.pendingIoSize;
         this.asyncThreads = s.asyncThreads;
         this.asyncStops = s.asyncStops;
+        this.soundAbi = DEFAULT_SOUND_ABI;
+        this.soundTracks = s.soundTracks;
     }
 
     registerSavestate(): () => void {
-        const withoutThreads = (saved: SaveValue): SaveValue => ({ ...saved as Record<string, SaveValue>, asyncThreads: 0, asyncStops: 0 });
+        const withoutTracks = (saved: SaveValue): SaveValue => ({ ...saved as Record<string, SaveValue>, soundTracks: null });
+        const withoutThreads = (saved: SaveValue): SaveValue => withoutTracks({ ...saved as Record<string, SaveValue>, asyncThreads: 0, asyncStops: 0 });
         return savestateParticipants.add({
-            id: 'binkw32', version: 3, order: 73, covers: ['binkw32'], schema: BINKW32_SCHEMA as unknown as SaveValue,
+            id: 'binkw32', version: 4, order: 73, covers: ['binkw32'], schema: BINKW32_SCHEMA as unknown as SaveValue,
             migrations: {
                 1: { schemaHash: 'c59f0330c1e29a8c', migrate: withoutThreads },
                 2: { schemaHash: '9634e147729ad3c9', migrate: withoutThreads },
+                3: { schemaHash: 'f85a93f1c5e94ea5', migrate: withoutTracks },
             },
             capture: () => {
                 try {
@@ -1395,34 +1424,31 @@ export class BinkW32 implements IModule {
             return 1;
         };
 
-        // BinkSetSoundTrack — no-op
+        // BinkSetSoundTrack, BinkSetVolume and BinkSetPan got a parameter between 1.1 and 1.5: a
+        // list instead of one track, and the track that the volume or the pan is for. Both
+        // forms ship, each under its own decoration.
+        this.exports["_BinkSetSoundTrack@4"] = (_ctx, _mem, args) => {
+            this.soundTracks = [args[0]! >>> 0];
+            return 0;
+        };
         this.exports["_BinkSetSoundTrack@8"] = (_ctx, _mem, args) => {
-            console.log(`[BINK] BinkSetSoundTrack(tracks=${args[0]}, ids=0x${args[1].toString(16)})`);
+            this.soundTracks = readTrackList(args[1]! >>> 0, Math.min(MAX_SELECTED_TRACKS, args[0]! >>> 0));
             return 0;
         };
 
-        // BinkSetVolume — no-op. Two ABI generations ship under this name: pre-1.9
-        // BinkSetVolume(HBINK, S32 volume) and 1.9+ BinkSetVolume(HBINK, U32 trackid,
-        // S32 volume). Both must be DECLARED: with only one, the registry's
-        // single-variant base-name fallback sizes the other from it, and the stub's
-        // RET N then differs from what the caller pushed. A 4-byte ESP drift moves every
-        // local in the caller's frame, so the fault lands far away with nothing pointing
-        // back here; matching the decorated ABI keeps the caller's stack frame intact.
-        this.exports["_BinkSetVolume@12"] = (_ctx, _mem, args) => {
-            console.log(`[BINK] BinkSetVolume(bink=0x${args[0].toString(16)}, track=${args[1]}, vol=${args[2]})`);
+        const changeSound = (bink: number, track: number | null, change: Partial<BinkSound>): number => {
+            const s = this.sessions.get(bink);
+            if (!s || (track !== null && track !== s.sound.track)) return 0;
+            Object.assign(s.sound, change);
+            if (s.audioCtrl) applyBinkSound(s.audioCtrl, s.sound);
             return 0;
         };
-        this.exports["_BinkSetVolume@8"] = (_ctx, _mem, args) => {
-            Logger.verbose(LogCategory.SYSTEM,
-                `[BINK] BinkSetVolume(bink=0x${args[0].toString(16)}, vol=${args[1]})`);
-            return 0;
-        };
-
-        // BinkSetPan — no-op
-        this.exports["_BinkSetPan@12"] = (_ctx, _mem, args) => {
-            console.log(`[BINK] BinkSetPan(bink=0x${args[0].toString(16)}, track=${args[1]}, pan=${args[2]})`);
-            return 0;
-        };
+        this.exports["_BinkSetVolume@12"] = (_ctx, _mem, args) => changeSound(args[0]!, args[1]! >>> 0, { volume: args[2]! | 0 });
+        this.exports["_BinkSetVolume@8"] = (_ctx, _mem, args) => this.soundAbi.volumeTakesTrack
+            ? changeSound(args[0]!, args[1]! >>> 0, { volume: args[2]! | 0 })
+            : changeSound(args[0]!, null, { volume: args[1]! | 0 });
+        this.exports["_BinkSetPan@12"] = (_ctx, _mem, args) => changeSound(args[0]!, args[1]! >>> 0, { pan: args[2]! | 0 });
+        this.exports["_BinkSetPan@8"] = (_ctx, _mem, args) => changeSound(args[0]!, null, { pan: args[1]! | 0 });
 
         // BinkPause — track pause state
         this.exports["_BinkPause@8"] = (_ctx, _mem, args) => {
@@ -1434,10 +1460,13 @@ export class BinkW32 implements IModule {
             return 0;
         };
 
-        // BinkSetSoundOnOff — no-op
+        // BinkSetSoundOnOff(HBINK, on) → whether the sound is on now. The ring keeps running
+        // when it is off, because the movie takes its time from it.
         this.exports["_BinkSetSoundOnOff@8"] = (_ctx, _mem, args) => {
-            console.log(`[BINK] BinkSetSoundOnOff(bink=0x${args[0].toString(16)}, on=${args[1]})`);
-            return 0;
+            const on = args[1]! >>> 0;
+            if (on <= 1) changeSound(args[0]!, null, { on: on === 1 });
+            const sound = this.sessions.get(args[0]!)?.sound;
+            return sound && sound.track !== null && sound.on ? 1 : 0;
         };
 
         // BinkSetVideoOnOff(HBINK bink, int onoff) → previous onoff value
@@ -1559,6 +1588,11 @@ export class BinkW32 implements IModule {
                 const frameRateDiv = stated?.div ?? 1;
                 const fps = options.frameRate ? frameRate / frameRateDiv : info.fps;
                 const openFlags = binkOpenFlags(flags, header?.videoFlags ?? 0);
+                const tracks = header ? readBinkTrackIds(bytes, header) : [0];
+                const played = chooseBinkTracks(tracks, openFlags, options.tracks ?? this.soundAbi.defaultTracks);
+                if (played.length > 1 || (played.length === 1 && played[0] !== tracks[0])) {
+                    Logger.warn(LogCategory.SYSTEM, `BinkOpen(${label}): tracks ${played.join(", ")} of ${tracks.join(", ")} are asked for; the decoder plays one track of its own choice`);
+                }
 
                 /* Allocate guest BinkHandle struct */
                 const L = this.layout;
@@ -1603,6 +1637,7 @@ export class BinkW32 implements IModule {
                     hasBufferApiHint: false,
                     hasPointerFault: false,
                     videoOn: true,
+                    sound: newBinkSound(played[0] ?? null),
                     ioSize:  options.ioSize,
                     frameRate, frameRateDiv, openFlags,
                     frameBuffers: 0, frameBuffersFault: false, ioSuspended: 0,
@@ -1615,6 +1650,7 @@ export class BinkW32 implements IModule {
                 if (sab) {
                     session.audioSab = sab;
                     session.audioCtrl = new Int32Array(sab, 0, 32);
+                    applyBinkSound(session.audioCtrl, session.sound);
                 }
 
                 this.sessions.set(guestPtr, session);
@@ -1641,14 +1677,18 @@ export class BinkW32 implements IModule {
 
         const opened = (result: number): number => {
             this.setError(result === 0 ? "Error opening file." : "");
+            // BinkSetSoundTrack speaks for one movie.
+            if (result !== 0) this.soundTracks = null;
             return result;
         };
         this.exports["_BinkOpen@8"] = (async (_ctx, mem, args) =>
-            opened(await openBink(mem, args[0]!, args[1]!, { fileOffset: null, frameRate: null, ioSize: this.pendingIoSize }))) as ThunkImplementation;
+            opened(await openBink(mem, args[0]!, args[1]!, {
+                fileOffset: null, frameRate: null, ioSize: this.pendingIoSize, tracks: this.soundTracks,
+            }))) as ThunkImplementation;
 
         this.exports["_BinkOpenWithOptions@12"] = (async (_ctx, mem, args) => {
             const at = args[1]! >>> 0, flags = args[2]! >>> 0;
-            const options = readBinkOpenOptions(flags, offset => (at ? Mem.readUint32(at + offset) : null) ?? 0xffffffff);
+            const options = readBinkOpenOptions(flags, offset => (at ? Mem.readUint32(at + offset) : null) ?? 0xffffffff, readTrackList);
             if (options.ownIo) Logger.warn(LogCategory.SYSTEM, "[BinkW32] BinkOpenWithOptions: the program's own file functions are not called, the name is opened as a file");
             return opened(await openBink(mem, args[0]!, flags, options));
         }) as ThunkImplementation;
@@ -2376,5 +2416,7 @@ export class BinkW32 implements IModule {
         this.pendingIoSize = 0;
         this.asyncThreads = 0;
         this.asyncStops = 0;
+        this.soundAbi = DEFAULT_SOUND_ABI;
+        this.soundTracks = null;
     }
 }

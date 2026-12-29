@@ -96,6 +96,34 @@ export function updateSampleBufferPlayback(ctx: MSSContext, sample: MSSSample): 
     setSampleStatus(ctx, sample, SMP_PLAYING);
 }
 
+/** How far the mixer is in one of the two buffers, in bytes. A consumed buffer stays at its end until it is loaded again. */
+export function sampleBufferProgress(sample: MSSSample, slot: number): { pos: number; len: number } {
+    const buffer = sample.streamBuffers?.[slot];
+    if (!buffer) return { pos: 0, len: 0 };
+    const chunk = buffer.inUse ? sample.bufferPlayback?.chunks.find(c => c.slot === slot) : undefined;
+    if (!chunk) return { pos: buffer.size, len: buffer.size };
+    const frames = chunk.data.length / Math.max(1, sample.channels), align = Math.max(1, sample.blockAlign);
+    const played = Math.max(0, Math.min(frames, sample.position / align - (chunk.endFrame - frames)));
+    return { pos: Math.floor(buffer.size * played / frames / align) * align, len: buffer.size };
+}
+
+export function sampleBuffersStarved(sample: MSSSample): boolean {
+    return !sample.streamBuffers?.some(b => b?.inUse);
+}
+
+/** The buffer that plays, and the one to load next. */
+export function sampleBufferOrder(sample: MSSSample): { head: number; tail: number } {
+    let oldest = -1, newest = -1;
+    for (let slot = 0; slot < 2; slot++) {
+        const buffer = sample.streamBuffers?.[slot];
+        if (!buffer) continue;
+        if (newest < 0 || buffer.endFrame! > sample.streamBuffers![newest]!.endFrame!) newest = slot;
+        if (buffer.inUse && (oldest < 0 || buffer.endFrame! < sample.streamBuffers![oldest]!.endFrame!)) oldest = slot;
+    }
+    const tail = newest < 0 ? 0 : newest ^ 1;
+    return { head: oldest < 0 ? tail : oldest, tail };
+}
+
 /** AIL_start_sample rewinds the CURRENT source buffer; resume does not.
  * Retain only still-owned chunks, never replay data whose EOB already released it. */
 export function restartSampleBufferPlayback(ctx: MSSContext, sample: MSSSample): number {
