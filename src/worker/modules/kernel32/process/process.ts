@@ -15,16 +15,15 @@ import {
     VER_PLATFORM_WIN32_NT,
     VER_PLATFORM_WIN32_WINDOWS,
 } from '../../../core/emulator-config-manager';
-import { isValidAddress, isValidUserAddress } from '../../../core/memory/address-guard';
-import { raiseGuestAccessViolation } from '../../../core/thunking/guest-fault';
+import { isValidAddress } from '../../../core/memory/address-guard';
 import { ThreadState } from '../../../core/scheduler/types';
 import { isValidThreadPriority } from '../../../core/scheduler/thread-priority';
 import { Mem } from '../../../core/memory/mem-accessor';
 import { invalidateGuestCode, invalidateAllGuestCode } from '../../../core/memory/guest-code';
 import { Marshaler } from '../../../core/memory/marshaler';
-import { SystemResourceProvider, IO_COMPLETION_ALL_ACCESS } from '../../../core/resources/system-resource-provider';
+import { SystemResourceProvider } from '../../../core/resources/system-resource-provider';
 import { exports as fileIo } from '../file-io';
-import { getWsaNativeSocketTable } from '../../wsa-stub-shared';
+import { onLastHandle } from '../../../winapi/kernel32/handles32';
 import { encodeAnsi } from '../../codepage-utils';
 import { isDifferentCommandLine } from '../../shell32';
 import { getVirtualProcessManager, VIRTUAL_CURRENT_PROCESS_ID } from './virtual-process-manager';
@@ -151,10 +150,7 @@ function getSnapshot(handle: number): ToolhelpSnapshot | null {
     return (object && toolhelpSnapshots.get(object)) ?? null;
 }
 
-/** CloseHandle: the snapshot goes with the last handle to it. */
-export function forgetClosedToolhelpSnapshot(object: object): void {
-    if (SystemResourceProvider.getInstance().kernelObjectReferenceCount(object) === 0) toolhelpSnapshots.delete(object);
-}
+onLastHandle('toolhelp_snapshot', object => { toolhelpSnapshots.delete(object); });
 
 /** Write PROCESSENTRY32 to guest memory. Returns TRUE/FALSE ThunkResult. */
 function process32Impl(mem: Uint8Array, hSnapshot: number, lppe: number, isFirst: boolean, isWide: boolean): ThunkResult {
@@ -1901,189 +1897,6 @@ export const exports: Record<string, ThunkImplementation> = {
             System.getInstance().scheduler.setLastError(ERROR_INVALID_HANDLE);
         }
         return { value: success ? 1 : 0, stackCleanup: 8 };
-    },
-
-    'GetHandleInformation': (ctx, mem, args) => {
-        const system = System.getInstance();
-        if (system.process) getWsaNativeSocketTable(system.process, args[0] >>> 0);
-        const attributes = system.resourceProvider.getHandleAttributes(args[0]);
-        if (!attributes) { system.scheduler.setLastError(ERROR_INVALID_HANDLE); return 0; }
-        const output = args[1] >>> 0;
-        if (!isValidUserAddress(mem, output, 4, 'rw')) {
-            let fault = output;
-            while (fault < output + 4 && isValidUserAddress(mem, fault, 1, 'rw')) fault++;
-            return raiseGuestAccessViolation(ctx, mem, fault, 'w', 8);
-        }
-        Mem.writeUint32(output, attributes.flags);
-        return 1;
-    },
-
-    'SetHandleInformation': (ctx, mem, args) => {
-        const system = System.getInstance();
-        if (system.process) getWsaNativeSocketTable(system.process, args[0] >>> 0);
-        if (!system.resourceProvider.setHandleFlags(args[0], args[1], args[2])) {
-            system.scheduler.setLastError(ERROR_INVALID_HANDLE); return 0;
-        }
-        return 1;
-    },
-
-    'DuplicateHandle': (ctx, mem, args) => {
-        const hSourceProcessHandle = args[0];
-        const hSourceHandle = args[1];
-        const hTargetProcessHandle = args[2];
-        const lpTargetHandle = args[3];
-        const _dwDesiredAccess = args[4] >>> 0;
-        const _bInheritHandle = args[5] !== 0;
-        const dwOptions = args[6] >>> 0;
-
-        const DUPLICATE_CLOSE_SOURCE = 0x00000001;
-        const _DUPLICATE_SAME_ACCESS = 0x00000002;
-
-        Logger.verbose(LogCategory.KERNEL32,
-            `DuplicateHandle(srcProc=0x${hSourceProcessHandle.toString(16)}, srcHandle=0x${hSourceHandle.toString(16)}, ` +
-            `tgtProc=0x${hTargetProcessHandle.toString(16)}, options=0x${dwOptions.toString(16)})`);
-
-        // Pseudo-handle for current process is 0xFFFFFFFF (-1)
-        const CURRENT_PROCESS = 0xFFFFFFFF;
-        const CURRENT_THREAD = 0xFFFFFFFE;
-
-        const resourceProvider = System.getInstance().resourceProvider;
-        const sourceObject = resourceProvider.getKernelObject(hSourceHandle >>> 0);
-        // Port objects currently live in this worker's process handle table. A foreign
-        // process requires a real IPC transfer rather than another local HANDLE.
-        if (sourceObject?.kind === 'iocp' &&
-            (!isCurrentProcessHandle(hSourceProcessHandle) || !isCurrentProcessHandle(hTargetProcessHandle))) {
-            const invalid = !isKnownProcessHandle(hSourceProcessHandle) || !isKnownProcessHandle(hTargetProcessHandle);
-            System.getInstance().scheduler.setLastError(invalid ? ERROR_INVALID_HANDLE : ERROR_CALL_NOT_IMPLEMENTED);
-            return { value: 0, stackCleanup: 28 };
-        }
-        const closeSource = !!(dwOptions & DUPLICATE_CLOSE_SOURCE);
-        const invalidOutput = lpTargetHandle !== 0 && (lpTargetHandle < 0 || lpTargetHandle + 4 > mem.length ||
-            !isValidUserAddress(mem, lpTargetHandle, 4, 'rw'));
-        if (invalidOutput || (!lpTargetHandle && !closeSource)) {
-            // Measured Windows closes an unprotected current-process source even when
-            // non-NULL output probing fails. Never allocate an unreachable target alias.
-            if (closeSource && sourceObject && isCurrentProcessHandle(hSourceProcessHandle))
-                fileIo.CloseHandle!(ctx, mem, [hSourceHandle]);
-            System.getInstance().scheduler.setLastError(998);
-            return { value: 0, stackCleanup: 28 };
-        }
-
-        if (sourceObject && isCurrentProcessHandle(hSourceProcessHandle) && isCurrentProcessHandle(hTargetProcessHandle)) {
-            const source = resourceProvider.getHandleAttributes(hSourceHandle)!;
-            const maximum = sourceObject.kind === 'iocp' ? IO_COMPLETION_ALL_ACCESS : 0x001fffff;
-            let access = _dwDesiredAccess;
-            if (dwOptions & _DUPLICATE_SAME_ACCESS) access = source.grantedAccess;
-            else {
-                if (access & 0x12000000) access |= maximum; // GENERIC_ALL / MAXIMUM_ALLOWED
-                if (access & 0x80000000) access |= 0x00020001;
-                if (access & 0x40000000) access |= 0x00020002;
-                if (access & 0x20000000) access |= 0x00120000;
-                access &= maximum;
-            }
-            const attributes = { grantedAccess: access >>> 0, flags: _bInheritHandle ? 1 : 0 };
-            let target: number;
-            if (closeSource && !(source.flags & 2)) {
-                // Atomic same-process replacement: no last-reference gap or hidden NULL alias.
-                resourceProvider.replaceKernelHandle(hSourceHandle, attributes);
-                target = hSourceHandle >>> 0;
-            } else {
-                const virtual = getVirtualProcessManager().duplicateHandle(hSourceHandle >>> 0);
-                target = virtual ?? System.getInstance().scheduler.syncObjects.duplicate(hSourceHandle)
-                    ?? resourceProvider.registerKernelObject(sourceObject);
-                if (!target) {
-                    if (closeSource) fileIo.CloseHandle!(ctx, mem, [hSourceHandle]);
-                    System.getInstance().scheduler.setLastError(ERROR_NO_SYSTEM_RESOURCES);
-                    return { value: 0, stackCleanup: 28 };
-                }
-                resourceProvider.setHandleAttributes(target, attributes);
-            }
-            if (lpTargetHandle) Mem.writeUint32(lpTargetHandle, target);
-            return { value: 1, stackCleanup: 28 };
-        }
-
-        let targetHandle = hSourceHandle;
-        let duplicatedVirtual = false;
-
-        // Handle pseudo-handles (current process/thread)
-        if (hSourceHandle === CURRENT_PROCESS) {
-            const currentProcAlias = getVirtualProcessManager().openProcessById(VIRTUAL_CURRENT_PROCESS_ID);
-            targetHandle = currentProcAlias !== 0 ? (currentProcAlias >>> 0) : CURRENT_PROCESS;
-        } else if (hSourceHandle === CURRENT_THREAD) {
-            const sched = System.getInstance().scheduler;
-            const currentThread = sched.getCurrentThread();
-            if (currentThread) {
-                // The pseudo handle names the running thread itself, never whatever object now
-                // holds the value of its (possibly closed and reused) creation handle.
-                targetHandle = System.getInstance().resourceProvider.registerKernelObject(
-                    currentThread.kernelObject ?? { kind: 'thread', threadId: currentThread.id },
-                ) >>> 0;
-            } else {
-                targetHandle = CURRENT_THREAD;
-            }
-        } else {
-            const manager = getVirtualProcessManager();
-            const duplicated = manager.duplicateHandle(hSourceHandle >>> 0);
-            if (duplicated !== null) {
-                targetHandle = duplicated >>> 0;
-                duplicatedVirtual = true;
-            } else {
-                const resourceProvider = System.getInstance().resourceProvider;
-                const resource = resourceProvider.getResource(hSourceHandle >>> 0);
-                if (resource?.type === 'kernel_object') {
-                    // The handles of an event, mutex or semaphore share its state and all wait lists.
-                    targetHandle = System.getInstance().scheduler.syncObjects.duplicate(hSourceHandle)
-                        ?? resourceProvider.registerKernelObject(resource.resource) >>> 0;
-                } else if (resource?.type === 'file_handle' && isCurrentProcessHandle(hSourceProcessHandle) && isCurrentProcessHandle(hTargetProcessHandle)) {
-                    // Both handles share the position. The only handle of a file keeps its value when it is moved.
-                    targetHandle = closeSource ? hSourceHandle : resourceProvider.registerFileHandle(resource.resource);
-                } else {
-                    // Fallback for non-virtual handles: preserve legacy behavior.
-                    targetHandle = hSourceHandle;
-                }
-            }
-        }
-
-        if (!targetHandle && hSourceHandle) {
-            if (dwOptions & DUPLICATE_CLOSE_SOURCE) fileIo.CloseHandle!(ctx, mem, [hSourceHandle]);
-            System.getInstance().scheduler.setLastError(ERROR_NO_SYSTEM_RESOURCES);
-            return { value: 0, stackCleanup: 28 };
-        }
-
-        // A handle this call created carries the caller's bInheritHandle — the usual way a
-        // launcher hands its OWN process handle to a child is DuplicateHandle(GetCurrentProcess(),
-        // GetCurrentProcess(), ..., bInheritHandle = TRUE) followed by an inheriting CreateProcess.
-        if (targetHandle !== hSourceHandle && targetHandle !== CURRENT_PROCESS && targetHandle !== CURRENT_THREAD) {
-            System.getInstance().resourceProvider.setHandleFlags(targetHandle >>> 0, 1, _bInheritHandle ? 1 : 0);
-        }
-
-        // Write the target handle to the output parameter
-        if (lpTargetHandle !== 0 && lpTargetHandle + 4 <= mem.length) {
-            const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-            view.setUint32(lpTargetHandle, targetHandle >>> 0, true);
-        } else if (lpTargetHandle !== 0) {
-            Logger.warn(LogCategory.KERNEL32, `DuplicateHandle: Invalid lpTargetHandle pointer 0x${lpTargetHandle.toString(16)}`);
-            System.getInstance().scheduler.setLastError(6); // ERROR_INVALID_HANDLE
-            return { value: 0, stackCleanup: 28 }; // FALSE
-        }
-
-        // Handle DUPLICATE_CLOSE_SOURCE option
-        if (dwOptions & DUPLICATE_CLOSE_SOURCE) {
-            Logger.verbose(LogCategory.KERNEL32, `DuplicateHandle: DUPLICATE_CLOSE_SOURCE requested for handle 0x${hSourceHandle.toString(16)}`);
-            if (System.getInstance().resourceProvider.getKernelObject(hSourceHandle)?.kind === "event") {
-                System.getInstance().scheduler.syncObjects.closeEvent(hSourceHandle);
-            } else if (duplicatedVirtual || sourceObject) {
-                // A newly registered kernel alias holds the object before the old
-                // reference is released, including completion-port transfers.
-                System.getInstance().resourceProvider.unregisterKernelObject(hSourceHandle >>> 0);
-            }
-        }
-
-        Logger.log(
-            LogCategory.KERNEL32,
-            `DuplicateHandle(src=0x${hSourceHandle.toString(16)}) -> 0x${(targetHandle >>> 0).toString(16)}`
-        );
-        return { value: 1, stackCleanup: 28 }; // TRUE preserves the caller's LastError.
     },
 
     'GetProcessVersion': (ctx, mem, args) => {

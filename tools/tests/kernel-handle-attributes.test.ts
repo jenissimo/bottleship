@@ -8,7 +8,6 @@ import {AddressSpace} from '../../src/worker/core/memory/address-space';
 import {EmulatorConfig,VER_PLATFORM_WIN32_NT} from '../../src/worker/core/emulator-config-manager';
 import {exports as sync,captureFileIoCompletion,resetSyncState} from '../../src/worker/modules/kernel32/sync';
 import {exports as fileIo} from '../../src/worker/modules/kernel32/file-io';
-import {exports as processApi} from '../../src/worker/modules/kernel32/process/process';
 // Measured Windows native74, nonce1634478063. Independent expected results, no build/log dependency.
 const native={cases:[1,0].flatMap(nullTarget=>[1,3].map(options=>({nullTarget,options,duplicated:1,duplicateLastError:0x1234,sourceInfoSuccess:1,sourceInfoLastError:0x2345,sourceFlags:1,sourcePostSuccess:options===1?0:1,sourcePostLastError:options===1?5:0x5678,monitorPostSuccess:1,monitorPostLastError:0x3456})))};
 const system=System.getInstance(),scheduler=system.scheduler,resources=system.resourceProvider;
@@ -23,12 +22,12 @@ function handleOutputFault(handle:number,output:number){
  process.v86={cpu:{}};process.dispatcher={setupGuestAccessViolationDispatch(_cpu:any,memory:Uint8Array,esp:number,badAddress:number,write:boolean,cleanup:number){
   expect(memory).toBe(ram);calls.push({esp,badAddress,write,cleanup});return {value:0,skipStackCheck:true};
  }};
- try{expect(processApi.GetHandleInformation!(ctx,ram,[handle,output])).toEqual({value:0,skipStackCheck:true});return calls;}
+ try{expect(fileIo.GetHandleInformation!(ctx,ram,[handle,output])).toEqual({value:0,skipStackCheck:true});return calls;}
  finally{process.v86=previousV86;process.dispatcher=previousDispatcher;}
 }
 const value=(result:any)=>typeof result==='number'?result:result.value;
 const get=(ptr:number)=>new DataView(ram.buffer).getUint32(ptr,true),set=(ptr:number,n:number)=>new DataView(ram.buffer).setUint32(ptr,n,true);
-function duplicate(source:number,output:number,options:number,inherit=true){return value(processApi.DuplicateHandle!(ctx,ram,[0xffffffff,source,0xffffffff,output,0,+inherit,options]));}
+function duplicate(source:number,output:number,options:number,inherit=true){return value(fileIo.DuplicateHandle!(ctx,ram,[0xffffffff,source,0xffffffff,output,0,+inherit,options]));}
 function close(handle:number){return value(fileIo.CloseHandle!(ctx,ram,[handle]));}
 function create(){const handle=value(sync.CreateIoCompletionPort!(ctx,ram,[0xffffffff,0,0,1]));return {handle,object:resources.getKernelObject(handle)};}
 function post(handle:number,bytes:number,key:number){return value(sync.PostQueuedCompletionStatus!(ctx,ram,[handle,bytes,key,0]));}
@@ -77,19 +76,19 @@ test('CLOSE_SOURCE does not bypass the owner write permission of a non-NULL dest
 
 for(const kind of ['iocp','event'])test('native182 handle flags and protected source remain per-alias kind='+kind,()=>{
  const handle=kind==='iocp'?create().handle:value(sync.CreateEventA!(ctx,ram,[0,1,0,0]));const object=resources.getKernelObject(handle);
- error=0x3456;expect(value(processApi.SetHandleInformation!(ctx,ram,[handle,1,1]))).toBe(1);expect(error).toBe(0x3456);
- expect(value(processApi.SetHandleInformation!(ctx,ram,[handle,2,2]))).toBe(1);expect(info(handle).flags).toBe(3);
+ error=0x3456;expect(value(fileIo.SetHandleInformation!(ctx,ram,[handle,1,1]))).toBe(1);expect(error).toBe(0x3456);
+ expect(value(fileIo.SetHandleInformation!(ctx,ram,[handle,2,2]))).toBe(1);expect(info(handle).flags).toBe(3);
  error=0x5678;expect(close(handle)).toBe(0);expect(error).toBe(6);expect(resources.getKernelObject(handle)).toBe(object);
  error=0x6789;expect(duplicate(handle,0x10040,3)).toBe(1);expect(error).toBe(0x6789);const copy=get(0x10040);expect(copy).not.toBe(handle);
  expect(resources.getKernelObject(copy)).toBe(object);expect(info(handle).flags).toBe(3);expect(info(copy).flags).toBe(1);
- error=0x789a;expect(value(processApi.SetHandleInformation!(ctx,ram,[copy,4,4]))).toBe(1);expect(error).toBe(0x789a);expect(info(copy).flags).toBe(1);
- expect(value(processApi.SetHandleInformation!(ctx,ram,[copy,1,0]))).toBe(1);expect(info(copy).flags).toBe(0);expect(close(copy)).toBe(1);
- expect(value(processApi.SetHandleInformation!(ctx,ram,[handle,2,0]))).toBe(1);expect(info(handle).flags).toBe(1);expect(close(handle)).toBe(1);
+ error=0x789a;expect(value(fileIo.SetHandleInformation!(ctx,ram,[copy,4,4]))).toBe(1);expect(error).toBe(0x789a);expect(info(copy).flags).toBe(1);
+ expect(value(fileIo.SetHandleInformation!(ctx,ram,[copy,1,0]))).toBe(1);expect(info(copy).flags).toBe(0);expect(close(copy)).toBe(1);
+ expect(value(fileIo.SetHandleInformation!(ctx,ram,[handle,2,0]))).toBe(1);expect(info(handle).flags).toBe(1);expect(close(handle)).toBe(1);
  expect(resources.kernelObjectReferenceCount(object)).toBe(0);
 });
 for(const access of [0,1,2,0x20000,0x80000000,0x40000000,0x20000000,0x10000000])test('native112 IOCP operations enforce this alias access='+access,()=>{
  const {handle,object}=create();const allowed=access===2||access===0x40000000||access===0x10000000;
- error=0x1234;expect(value(processApi.DuplicateHandle!(ctx,ram,[0xffffffff,handle,0xffffffff,0x10040,access,0,0]))).toBe(1);expect(error).toBe(0x1234);const copy=get(0x10040);
+ error=0x1234;expect(value(fileIo.DuplicateHandle!(ctx,ram,[0xffffffff,handle,0xffffffff,0x10040,access,0,0]))).toBe(1);expect(error).toBe(0x1234);const copy=get(0x10040);
  error=0x2345;expect(post(copy,6,41)).toBe(allowed?1:0);expect(error).toBe(allowed?0x2345:5);
  expect(post(handle,7,42)).toBe(1);set(100,0xfeed);set(104,0xfeed);set(108,0xfeed);error=0x3456;
  expect(value(sync.GetQueuedCompletionStatus!(ctx,ram,[copy,100,104,108,0]))).toBe(allowed?1:0);expect(error).toBe(allowed?0x3456:5);
@@ -101,7 +100,7 @@ for(const access of [0,1,2,0x20000,0x80000000,0x40000000,0x20000000,0x10000000])
 });
 test('kernel HANDLE metadata and object references expire across allocator cleanup and numeric reuse',()=>{
  const provider=new SystemResourceProvider(),firstObject={kind:'iocp'},handle=provider.registerKernelObject(firstObject);
- expect(provider.setHandleFlags(handle,3,3)).toBe(true);expect(provider.replaceKernelHandle(handle,{grantedAccess:0,flags:1})).toBe(true);
+ expect(provider.setHandleFlags(handle,3,3)).toBe(true);expect(provider.setHandleAttributes(handle,{grantedAccess:0,flags:1})).toBe(true);
  expect(provider.kernelObjectReferenceCount(firstObject)).toBe(1);provider.cleanup();expect(provider.getHandleAttributes(handle)).toBeUndefined();
  const replacement={kind:'iocp'},next=provider.registerKernelObject(replacement);expect(next).toBe(handle);
  expect(provider.getHandleAttributes(next)).toEqual({grantedAccess:IO_COMPLETION_ALL_ACCESS,flags:0});expect(provider.hasKernelObjectReference(firstObject)).toBe(false);
@@ -141,8 +140,8 @@ test('NT-profile HANDLE output above the low guard remains writable with a real 
 });
 test('handle flags validate the HANDLE and whole writable output while cleanup retires metadata',()=>{
  const {handle}=create();set(0x10050,0xa5a5a5a5);error=0;
- expect(value(processApi.GetHandleInformation!(ctx,ram,[0xdead,0x10050]))).toBe(0);expect(error).toBe(6);expect(get(0x10050)).toBe(0xa5a5a5a5);
+ expect(value(fileIo.GetHandleInformation!(ctx,ram,[0xdead,0x10050]))).toBe(0);expect(error).toBe(6);expect(get(0x10050)).toBe(0xa5a5a5a5);
  expect(handleOutputFault(handle,ram.length-1)).toEqual([{esp:0x18000,badAddress:ram.length,write:true,cleanup:8}]);expect(error).toBe(6);
  expect(close(handle)).toBe(1);expect(resources.getHandleAttributes(handle)).toBeUndefined();
- expect(value(processApi.SetHandleInformation!(ctx,ram,[handle,1,1]))).toBe(0);expect(error).toBe(6);
+ expect(value(fileIo.SetHandleInformation!(ctx,ram,[handle,1,1]))).toBe(0);expect(error).toBe(6);
 });

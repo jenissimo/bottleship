@@ -1,8 +1,8 @@
 import type { VirtualFileSystem } from "../../runtime/filesystem/vfs";
-import type { Guest } from "../guest";
 import type { DirectoryFileHandle } from "../../core/resources/system-resource-provider";
 import type { FileObject } from "./file-object";
 import type { FileSharing } from "./file-sharing";
+import type { HandleGuest, Handles } from "./handles";
 
 export const FILE_NOT_FOUND = 2, PATH_NOT_FOUND = 3, ACCESS_DENIED = 5, INVALID_HANDLE = 6, NOT_ENOUGH_MEMORY = 8;
 export const NOT_SAME_DEVICE = 17, NO_MORE_FILES = 18, BAD_LENGTH = 24, SHARING_VIOLATION = 32, NOT_SUPPORTED = 50, FILE_EXISTS = 80;
@@ -20,12 +20,7 @@ export const DIRECTORY = 0x10, ARCHIVE = 0x20;
 
 export type OpenedFile = FileObject | DirectoryFileHandle;
 
-/** Kernel objects behind handles of the calling program. */
-export interface FileHandles {
-    /** The handle, or 0 when the table is full. */
-    add<T extends { readonly kind: string }>(object: T): number;
-    get(handle: number): unknown;
-    close(handle: number): void;
+export interface FileHandles extends Handles {
     /** The handle of an open file or directory, which are kept apart from other objects. 0 when the table is full. */
     addFile(file: OpenedFile): number;
     file(handle: number): OpenedFile | undefined;
@@ -39,12 +34,10 @@ export interface Device {
     write(bytes: Uint8Array): number | undefined;
 }
 
-export interface FileGuest extends Guest {
+export interface FileGuest extends HandleGuest {
     readonly files: VirtualFileSystem;
     readonly sharing: FileSharing;
     readonly handles: FileHandles;
-    /** The calling thread waits for `work`, which resolves to what the function answers. Returns PARKED. */
-    park(work: Promise<number>): number;
     /** Opens what is no file although it has a name, such as the console. Returns its handle, or 0 when the name is no such one. */
     openDevice?(name: string): number;
     device?(handle: number): Device | undefined;

@@ -5,7 +5,6 @@ import { SystemResourceProvider } from '../../src/worker/core/resources/system-r
 import { Mem } from '../../src/worker/core/memory/mem-accessor';
 import { exports as sync, captureFileIoCompletion, hasIoCompletionAssociation, postFileIoCompletion, resetSyncState } from '../../src/worker/modules/kernel32/sync';
 import { exports as fileIo } from '../../src/worker/modules/kernel32/file-io';
-import { exports as processApi } from '../../src/worker/modules/kernel32/process/process';
 import type { ThunkResult } from '../../src/worker/core/thunking/thunk-dispatcher';
 
 const system = System.getInstance(), scheduler = system.scheduler, resources = system.resourceProvider;
@@ -23,8 +22,8 @@ function port() {
     return {file, handle, object: resources.getKernelObject(handle)};
 }
 function duplicate(handle: number, flags = 2) {
-    const result = processApi.DuplicateHandle!(ctx, ram, [0xffffffff, handle, 0xffffffff, 0x10020, 0, 0, flags]) as ThunkResult;
-    expect(result.value).toBe(1);
+    const result = fileIo.DuplicateHandle!(ctx, ram, [0xffffffff, handle, 0xffffffff, 0x10020, 0, 0, flags]);
+    expect(result).toBe(1);
     const copy = get(0x10020); handles.push(copy);
     if (flags & 1) expect(copy).toBe(handle); // Native same-process CLOSE_SOURCE reuses this slot.
     else expect(copy).not.toBe(handle);
@@ -112,19 +111,22 @@ test('DUPLICATE_CLOSE_SOURCE transfers the port reference without closing the ob
 test('bad output pointers do not allocate or leak a port alias', () => {
     const {handle} = port();
     const before = resources.getStatistics().kernel_object.count;
-    for (const output of [0, ram.length - 1, 0xfffffff0]) {
-        const result = processApi.DuplicateHandle!(ctx, ram, [0xffffffff,handle,0xffffffff,output,0,0,2]) as ThunkResult;
-        expect(result.value).toBe(0);
+    for (const output of [ram.length - 1, 0xfffffff0]) {
+        const result = fileIo.DuplicateHandle!(ctx, ram, [0xffffffff,handle,0xffffffff,output,0,0,2]);
+        expect(result).toBe(0);
         expect(resources.getStatistics().kernel_object.count).toBe(before);
     }
+    // Without a place for it Windows makes a handle that nobody learns of, and the call succeeds.
+    expect(fileIo.DuplicateHandle!(ctx, ram, [0xffffffff,handle,0xffffffff,0,0,0,2])).toBe(1);
+    expect(resources.getStatistics().kernel_object.count).toBe(before);
     expect(resources.getKernelObject(handle)).not.toBeNull();
 });
 test('IOCP duplicate rejects foreign/invalid process endpoints instead of inventing a local copy', () => {
     const {handle} = port();
     const before = resources.getStatistics().kernel_object.count;
     for (const [source,target] of [[0,0xffffffff],[0xffffffff,0],[0x12345,0xffffffff]]) {
-        const result = processApi.DuplicateHandle!(ctx, ram, [source,handle,target,0x10020,0,0,2]) as ThunkResult;
-        expect(result.value).toBe(0);
+        const result = fileIo.DuplicateHandle!(ctx, ram, [source,handle,target,0x10020,0,0,2]);
+        expect(result).toBe(0);
         expect(resources.getStatistics().kernel_object.count).toBe(before);
     }
 });

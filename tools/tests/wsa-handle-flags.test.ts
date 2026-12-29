@@ -3,13 +3,12 @@ import {Process} from '../../src/worker/core/process';
 import {System} from '../../src/worker/core/system';
 import {Mem} from '../../src/worker/core/memory/mem-accessor';
 import {getWsaProcessState,makeSocketExports} from '../../src/worker/modules/wsa-stub-shared';
-import {exports as processApi} from '../../src/worker/modules/kernel32/process/process';
 import {exports as fileIo} from '../../src/worker/modules/kernel32/file-io';
 import {ipv4Address} from '../../src/worker/modules/wsa-network';
 const system=System.getInstance(),scheduler=system.scheduler,savedProcess=system.process,savedError=scheduler.setLastError;
 let owner:Process,ram:Uint8Array,error:number,state:ReturnType<typeof getWsaProcessState>;
 const ctx={} as never,value=(answer:any)=>typeof answer==='number'?answer:answer.value;
-const invoke=(name:string,args:number[])=>value(processApi[name](ctx,ram,args));
+const invoke=(name:string,args:number[])=>value(fileIo[name](ctx,ram,args));
 const flags=(handle:number)=>{expect(invoke('GetHandleInformation',[handle,0x10000])).toBe(1);return new DataView(ram.buffer).getUint32(0x10000,true);};
 beforeEach(()=>{
  ram=new Uint8Array(0x20000);Mem.bind(()=>ram);error=0;

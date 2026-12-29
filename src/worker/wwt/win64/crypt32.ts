@@ -397,7 +397,7 @@ export function installWin64Crypt32(machine: Win64Machine, system: Pick<System, 
         const h = c.arg(0), flags = c.u32(1);
         if (!h) return 1;
         if (flags & ~(CLOSE_FORCE | CLOSE_CHECK)) return error(INVALID_PARAMETER);
-        const store = handles.get<Store>(h, "certStore") ?? error(BAD_HANDLE);
+        const store = handles.data<Store>(h, "certStore") ?? error(BAD_HANDLE);
         handles.close(h);
         if (flags & CLOSE_FORCE) {
             for (const ptr of store.contexts) release(ptr, true);
@@ -409,7 +409,7 @@ export function installWin64Crypt32(machine: Win64Machine, system: Pick<System, 
         const h = c.arg(0), encoding = c.u32(1), data = c.arg(2), size = c.u32(3);
         const disposition = c.u32(4), out = c.arg(5);
         if (out) memory.set64(out, 0n);
-        const store = h ? handles.get<Store>(h, "certStore") ?? error(BAD_HANDLE)
+        const store = h ? handles.data<Store>(h, "certStore") ?? error(BAD_HANDLE)
             : { handle: 0n, certificates: [] as Certificate[], contexts: new Set<bigint>() };
         if ((encoding & 0xffff) !== X509_ASN_ENCODING) return error(INVALID_PARAMETER);
         if (disposition < ADD_NEW || disposition > ADD_ALWAYS) return error(NOT_SUPPORTED);
@@ -441,7 +441,7 @@ export function installWin64Crypt32(machine: Win64Machine, system: Pick<System, 
         const params = c.arg(4), flags = c.u32(5), reserved = c.arg(6), output = c.arg(7);
         memory.set64(output, 0n);
         if (engine > 1n || flags) return error(NOT_SUPPORTED);
-        if (store && !handles.get<Store>(store, "certStore")) return error(BAD_HANDLE);
+        if (store && !handles.data<Store>(store, "certStore")) return error(BAD_HANDLE);
         if (reserved || !params || memory.u32(params) < 32) return error(INVALID_PARAMETER);
         const context = contexts.get(end) ?? error(INVALID_PARAMETER);
         const instant = time ? memory.u64(time) : fileTimeNow();

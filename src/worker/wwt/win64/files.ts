@@ -1,14 +1,15 @@
 import { debugOutputRing } from "../../core/diagnostics/debug-output-ring";
 import { decodeAnsi } from "../../core/memory/ansi-text";
 import type { System } from "../../core/system";
-import { PARKED, type Guest } from "../../winapi/guest";
+import { PARKED } from "../../winapi/guest";
 import { FILE_ATTRIBUTE_EXPORTS } from "../../winapi/kernel32/attributes";
 import { CREATE_FILE_EXPORTS } from "../../winapi/kernel32/create-file";
 import { DIRECTORY_EXPORTS } from "../../winapi/kernel32/directories";
-import type { Device, FileGuest, OpenedFile } from "../../winapi/kernel32/file-guest";
-import { closeFile, FileObject } from "../../winapi/kernel32/file-object";
+import type { Device, FileGuest } from "../../winapi/kernel32/file-guest";
+import { closeFile } from "../../winapi/kernel32/file-object";
 import { FileSharing } from "../../winapi/kernel32/file-sharing";
 import { FIND_EXPORTS } from "../../winapi/kernel32/find";
+import { isStandardOutput, type HandleGuest } from "../../winapi/kernel32/handles";
 import { FILE_MOVE_EXPORTS } from "../../winapi/kernel32/moves";
 import { FILE_NAME_EXPORTS } from "../../winapi/kernel32/names";
 import { OPEN_FILE_EXPORTS } from "../../winapi/kernel32/open-files";
@@ -20,7 +21,6 @@ import type { Win64Machine } from "./machine";
 import { Win64AccessViolation, type Win64Memory } from "./memory";
 import { defineShared } from "./shared";
 
-const INVALID_HANDLE = -1n;
 const INVALID_DWORD = 0xffffffff;
 const BAD_HANDLE = 6, INVALID_PARAMETER = 87, OPERATION_ABORTED = 995, NOACCESS = 998;
 
@@ -40,11 +40,10 @@ const OUTPUT: Device = {
     },
 };
 
-export function installWin64Files(machine: Win64Machine, system: Pick<System, "fileSystem">, handles: Win64Handles, caller: Guest) {
+export function installWin64Files(machine: Win64Machine, system: Pick<System, "fileSystem">, handles: Win64Handles, caller: HandleGuest) {
     const { memory } = machine;
     const fs = system.fileSystem, generation = fs.mountGeneration;
     const mounted = () => fs.mountGeneration === generation;
-    const standard = new Map<number, bigint>();
     const inFlight = new Set<Promise<unknown>>();
     let disposed = false;
 
@@ -75,19 +74,15 @@ export function installWin64Files(machine: Win64Machine, system: Pick<System, "f
 
     const guest: FileGuest = {
         ...caller, files: fs, sharing: new FileSharing(),
-        handles: {
-            add: object => handles.add(object), get: handle => handles.object(handle), close: handle => { handles.close(handle); },
-            addFile: file => file instanceof FileObject ? handles.create("file", file, () => {
-                const work = closeFile(guest, file);
-                return work && track(work);
-            }) : handles.create("directory", file),
-            file: handle => handles.get<OpenedFile>(handle, "file") ?? handles.get<OpenedFile>(handle, "directory"),
-        },
-        device: handle => handles.get<number>(handle, "output") ? OUTPUT : undefined,
+        handles, device: handle => isStandardOutput(handle) ? OUTPUT : undefined,
         park(work) {
             machine.suspendAsync(track(work));
             return PARKED;
         },
+    };
+    handles.closeFile = file => {
+        const work = closeFile(guest, file);
+        return work && track(work);
     };
     defineShared(running, "kernel32.dll", guest, {
         ...FILE_NAME_EXPORTS, ...DIRECTORY_EXPORTS, ...FILE_ATTRIBUTE_EXPORTS, ...FIND_EXPORTS, ...FILE_MOVE_EXPORTS,
@@ -98,23 +93,6 @@ export function installWin64Files(machine: Win64Machine, system: Pick<System, "f
 
     // The worker has redirected output and no console in its parent process.
     kernel("AttachConsole", c => fail(c, c.u32(0) === INVALID_DWORD ? BAD_HANDLE : INVALID_PARAMETER));
-    kernel("GetStdHandle", c => {
-        const channel = c.i32(0);
-        if (channel === -10) return 0n;
-        if (channel !== -11 && channel !== -12) return fail(c, INVALID_PARAMETER, INVALID_HANDLE);
-        let h = standard.get(channel);
-        if (!h) {
-            h = BigInt(handles.create("output", channel));
-            standard.set(channel, h);
-        }
-        return h;
-    }, INVALID_HANDLE);
-    kernel("GetFileType", c => {
-        const h = c.arg(0);
-        if (guest.handles.file(c.handle(0))) return 1;
-        if (handles.get<number>(h, "output")) return 2;
-        return fail(c, BAD_HANDLE);
-    });
     return {
         dispose() { disposed = true; },
         async drain() {

@@ -90,6 +90,11 @@ function mountRom(fs: VirtualFileSystem, name: string, readEntry: () => Promise<
 }
 
 describe("WWT Win64 file lifetime", () => {
+    test("a socket is a pipe for GetFileType", async () => {
+        const { handles, api } = await harness();
+        expect(await api("GetFileType", BigInt(handles.create("socket", 1)))).toBe(3n);
+    });
+
     test("shutdown rejects new calls and drains a move before the next mount", async () => {
         const { gameId, fs, files, handles, open, api, string, error } = await harness();
         expect(await fs.replaceFile("slot.dat", Uint8Array.of(1))).toBe(true);

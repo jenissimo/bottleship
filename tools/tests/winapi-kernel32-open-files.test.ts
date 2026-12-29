@@ -326,25 +326,6 @@ describe("open files", () => {
 
         if (abi !== "i386") return;
 
-        test("the handles of DuplicateHandle share one position, and the file is closed with the last", async () => {
-            const target = rig.data(4), handle = open("t.tmp", { access: READ + WRITE, mode: CREATE_ALWAYS, share: 0, flags: DELETE_ON_CLOSE });
-            const duplicate = (from: number, options: number): number => {
-                expect(rig.call("DuplicateHandle", -1, from, -1, target, 0, 0, options)).toBe(1);
-                return rig.memory.u32(target);
-            };
-            const other = duplicate(handle, 2);
-            expect(other).not.toBe(handle);
-            rig.call("SetFilePointer", other, 9, 0, 0);
-            expect(rig.call("SetFilePointer", handle, 0, 0, 1)).toBe(9);
-            expect(rig.call("CloseHandle", handle)).toBe(1);
-            expect(errorOf(() => rig.call("GetFileSize", handle, 0), NONE)).toBe(6);
-            expect([rig.call("GetFileSize", other, 0), refusal("t.tmp")]).toEqual([0, 32]);
-            // The only handle is moved, not doubled.
-            expect(duplicate(other, 3)).toBe(other);
-            expect((await rig.finish("_lclose", other)).result).toBe(0);
-            expect(files.statEntry("C:\\t.tmp")).toBeNull();
-        });
-
         test("a program that ends with open temporary files leaves none", async () => {
             open("t.tmp", { access: WRITE, mode: CREATE_ALWAYS, flags: DELETE_ON_CLOSE });
             open("u.tmp", { access: WRITE, mode: CREATE_ALWAYS });

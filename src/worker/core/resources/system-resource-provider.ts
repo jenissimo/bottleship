@@ -518,11 +518,6 @@ export class SystemResourceProvider {
         return !!attributes && (attributes.grantedAccess & required) === required;
     }
 
-    /** Same-process close-and-duplicate keeps object identity and never drops its last reference. */
-    replaceKernelHandle(handle: number, attributes: HandleAttributes): boolean {
-        return this.getKernelObject(handle >>> 0) !== null && this.setHandleAttributes(handle, attributes);
-    }
-
     kernelObjectReferenceCount(obj: object): number {
         return this.kernelObjectReferences.get(obj) ?? 0;
     }

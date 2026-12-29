@@ -11,6 +11,7 @@ import { setChildBootContext, stopChildProcesses, type ChildBoot } from '../../s
 import { closeProcessNetworkNamespace } from '../../src/worker/core/process-network';
 import { currentProcessId } from '../../src/worker/core/process-identity';
 import { VirtualFileSystem } from '../../src/worker/runtime/filesystem/vfs';
+import { exports as fileIo } from '../../src/worker/modules/kernel32/file-io';
 import { exports as processApi } from '../../src/worker/modules/kernel32/process/process';
 import { exports as syncApi } from '../../src/worker/modules/kernel32/sync';
 import { getVirtualProcessManager } from '../../src/worker/modules/kernel32/process/virtual-process-manager';
@@ -189,7 +190,7 @@ describe('inherited handles across a real child process', () => {
     test('without HANDLE_FLAG_INHERIT nothing is inherited, and SetHandleInformation adds it', async () => {
         const event = value(syncApi.CreateEventA!(ctx, memory, [0, 1, 0, 0]));
         expect((await createProcess(true, 0, 2048)).worker.boot!.inheritedHandles ?? []).toEqual([]);
-        expect(value(processApi.SetHandleInformation!(ctx, memory, [event, 1, 1]))).toBe(1);
+        expect(value(fileIo.SetHandleInformation!(ctx, memory, [event, 1, 1]))).toBe(1);
         const specs = (await createProcess(true, 0, 2100)).worker.boot!.inheritedHandles!;
         expect(specs).toMatchObject([{ handle: event, kind: 'event' }]);
     });

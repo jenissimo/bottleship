@@ -6,12 +6,11 @@ import { afterAll } from "bun:test";
 import { Mem } from "../../../src/worker/core/memory/mem-accessor";
 import { SystemResourceProvider } from "../../../src/worker/core/resources/system-resource-provider";
 import { Scheduler } from "../../../src/worker/core/scheduler/scheduler";
-import { ThreadState, type Thread, type V86Cpu } from "../../../src/worker/core/scheduler/types";
+import { ThreadState, type KernelThreadObject, type Thread, type V86Cpu } from "../../../src/worker/core/scheduler/types";
 import { System } from "../../../src/worker/core/system";
 import type { ThunkImplementation, ThunkResult } from "../../../src/worker/core/thunking/thunk-dispatcher";
 import { exports as files32, resetFileIoState } from "../../../src/worker/modules/kernel32/file-io";
 import { exports as heap32 } from "../../../src/worker/modules/kernel32/memory";
-import { exports as process32 } from "../../../src/worker/modules/kernel32/process/process";
 import { exports as sync } from "../../../src/worker/modules/kernel32/sync";
 import { exports as time32 } from "../../../src/worker/modules/kernel32/time/time";
 import { resetDpiAwareness } from "../../../src/worker/modules/user32/dpi-awareness";
@@ -97,7 +96,7 @@ export interface GuestRig {
 }
 
 const HANDLERS32: Record<string, ThunkImplementation> = {
-    ...heap32, ...sync, ...time32, ...files32, DuplicateHandle: process32.DuplicateHandle!, ...exports32(CLIPBOARD_EXPORTS, userGuest32),
+    ...heap32, ...sync, ...time32, ...files32, ...exports32(CLIPBOARD_EXPORTS, userGuest32),
     ...exports32({ ...METRIC_EXPORTS, ...DPI_AWARENESS_EXPORTS, ...USER_ATOM_EXPORTS }),
 };
 
@@ -232,8 +231,9 @@ function i386(files?: VirtualFileSystem): GuestRig {
     const depths = new Map<number, number>(), depthOf = (id: number) => depths.get(id) ?? 0;
     const espOf = (id: number) => 0x1000 + id * 0x100 - depthOf(id) * 0x10;
     const add = (id: number, state: ThreadState) => {
+        const kernelObject: KernelThreadObject = { kind: "thread", threadId: id };
         threads.set(id, {
-            id, handle: SystemResourceProvider.getInstance().registerKernelObject({ kind: "thread", threadId: id }), state, context: null,
+            id, handle: SystemResourceProvider.getInstance().registerKernelObject(kernelObject), kernelObject, state, context: null,
             stackBase: 0x00200000, stackSize: 0x00100000, stackTop: 0x00300000,
             startAddress: 0x00401000, parameter: 0, waitInfo: null, exitCode: null,
             tlsValues: new Map(), lastError: 0, suspendCount: 0, priority: 0,

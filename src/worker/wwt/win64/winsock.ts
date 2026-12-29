@@ -202,7 +202,7 @@ export function installWin64Winsock(machine: Win64Machine, threads: Pick<Win64Th
     }
 
     function idOf(h: bigint): number {
-        return handles.get<number>(h, "socket") ?? reject(WSA.ENOTSOCK);
+        return handles.data<number>(h, "socket") ?? reject(WSA.ENOTSOCK);
     }
 
     function publish(table: WsaSocketTable, id: number): bigint {

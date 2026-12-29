@@ -17,15 +17,11 @@ import { objectCodecs } from '../../savestate/object-codecs';
 import type { CaptureContext, RestoreContext } from '../../savestate/participant';
 import { System } from '../../core/system';
 import { VfsFileHandle, type VfsEntry } from '../../runtime/filesystem/vfs';
-import { namedObjects } from './named-objects';
-import { forgetClosedToolhelpSnapshot } from './process/process';
 import { ioTraceRing } from '../../core/debug/io-trace-ring';
-import { hypercallDataManager } from '../../core/cpu/hypercall-data';
-import { abandonIoCompletionWaiters, dissociateIoCompletionHandle } from './sync';
-import { cancelWsaIo, hasWsaSocket, getWsaNativeSocketTable } from '../wsa-stub-shared';
+import { cancelWsaIo } from '../wsa-stub-shared';
 import { trySocketFileIo, cancelSocketFileIo } from './socket-file-io';
 import { installReadFileEx, cancelFileReadEx } from './file-io-ex';
-import { cancelDirectoryChanges, closeDirectoryHandle, registerFileIoChangeExports, resetChangeNotifications } from './file-io-change';
+import { cancelDirectoryChanges, registerFileIoChangeExports, resetChangeNotifications } from './file-io-change';
 import { registerExternalWaitable } from '../../core/scheduler/sync-objects';
 import { SystemResourceProvider } from '../../core/resources/system-resource-provider';
 import { exports32 } from '../../winapi/guest32';
@@ -33,8 +29,10 @@ import { FILE_ATTRIBUTE_EXPORTS } from '../../winapi/kernel32/attributes';
 import { CREATE_FILE_EXPORTS } from '../../winapi/kernel32/create-file';
 import { DIRECTORY_EXPORTS } from '../../winapi/kernel32/directories';
 import { fileGuest32, type FileGuest32 } from '../../winapi/kernel32/file-guest32';
-import { closeFile, FileObject } from '../../winapi/kernel32/file-object';
+import { FileObject } from '../../winapi/kernel32/file-object';
 import { FIND_EXPORTS, type FindHandle } from '../../winapi/kernel32/find';
+import { HANDLE_EXPORTS, standardHandles } from '../../winapi/kernel32/handles';
+import { onLastHandle } from '../../winapi/kernel32/handles32';
 import { FILE_MOVE_EXPORTS } from '../../winapi/kernel32/moves';
 import { FILE_NAME_EXPORTS } from '../../winapi/kernel32/names';
 import { OPEN_FILE_EXPORTS, seekTo } from '../../winapi/kernel32/open-files';
@@ -125,13 +123,7 @@ objectCodecs.add<FileMappingObject>({
 
 const fileIoModule = (() => {
     const exports: Record<string, ThunkImplementation> = {};
-    // Standard file handles
-    const STD_INPUT_HANDLE = -10;
-    const STD_OUTPUT_HANDLE = -11;
-    const STD_ERROR_HANDLE = -12;
-
     const INVALID_HANDLE_VALUE = -1;
-    const HFILE_ERROR = -1;
 
     // Win32 Error Codes
     const ERROR_FILE_NOT_FOUND = 2;
@@ -158,6 +150,8 @@ const fileIoModule = (() => {
             namedFileMappings.delete(mapping.name);
         }
     }
+
+    onLastHandle<FileMappingObject>('file_mapping', forgetUnusedMapping);
 
     function captureFileMappings(ctx: CaptureContext): FileMappingState {
         const names: FileMappingState['names'] = [];
@@ -210,22 +204,6 @@ const fileIoModule = (() => {
             const written = await vfs.write(viewHandle, chunk);
             if (written <= 0) break;
             off += written;
-        }
-    };
-
-    exports['GetStdHandle'] = (ctx, mem, args) => {
-        const nStdHandle = args[0] | 0;
-        Logger.verbose(LogCategory.KERNEL32, `GetStdHandle(${nStdHandle})`);
-
-        switch (nStdHandle) {
-            case STD_INPUT_HANDLE:
-                return 0; // stdin
-            case STD_OUTPUT_HANDLE:
-                return 1; // stdout
-            case STD_ERROR_HANDLE:
-                return 2; // stderr
-            default:
-                return INVALID_HANDLE_VALUE;
         }
     };
 
@@ -294,34 +272,11 @@ const fileIoModule = (() => {
         return { value: fileCancelled ? 1 : 0, stackCleanup: 8 };
     };
 
-    exports['GetFileType'] = (ctx, mem, args) => {
-        const hFile = args[0];
-        const process = System.getInstance().process;
-        if (process && hasWsaSocket(process, hFile)) return 3; // FILE_TYPE_PIPE
-        Logger.verbose(LogCategory.KERNEL32, `GetFileType(0x${hFile.toString(16)})`);
-
-        // FILE_TYPE_CHAR = 0x02 for console handles
-        if (hFile >= 0 && hFile <= 2) {
-            return 0x02; // FILE_TYPE_CHAR
-        }
-
-        // Check if this is a console device handle
-        const resourceProvider = System.getInstance().resourceProvider;
-        const fileHandle = resourceProvider.getFileHandle(hFile);
-        if (fileHandle && isConsoleDeviceHandle(fileHandle)) {
-            return 0x02; // FILE_TYPE_CHAR
-        }
-
-        if (fileHandle || resourceProvider.getDirectoryHandle(hFile)) return 0x01; // FILE_TYPE_DISK
-        System.getInstance().scheduler.setLastError(6); // ERROR_INVALID_HANDLE
-        return 0; // FILE_TYPE_UNKNOWN
-    };
-
     registerFileIoCommExports(exports);
     registerFileIoConsoleExports(exports);
     Object.assign(exports, exports32<FileGuest32>({
         ...FILE_NAME_EXPORTS, ...DIRECTORY_EXPORTS, ...FILE_ATTRIBUTE_EXPORTS, ...FIND_EXPORTS, ...FILE_MOVE_EXPORTS, ...CREATE_FILE_EXPORTS, ...OPEN_FILE_EXPORTS,
-        ...TRANSFER_EXPORTS,
+        ...TRANSFER_EXPORTS, ...HANDLE_EXPORTS,
     }, fileGuest32));
     registerFileIoVolumeExports(exports);
     registerFileIoPathExports(exports);
@@ -508,97 +463,6 @@ const fileIoModule = (() => {
         exports[name] = (ctx, mem, args) => trySocketFileIo(direction, args) ?? ofFile(ctx, mem, args);
     }
 
-    exports['CloseHandle'] = (ctx, mem, args) => {
-        const hObject = args[0] >>> 0;
-
-        Logger.verbose(LogCategory.KERNEL32, `CloseHandle(0x${hObject.toString(16)})`);
-        const system = System.getInstance(), process = system.process;
-        const socketTable = process && getWsaNativeSocketTable(process, hObject);
-        if ((system.resourceProvider.getHandleAttributes(hObject)?.flags ?? 0) & 2) {
-            system.scheduler.setLastError(6); // Protected HANDLE: no reference/binding/waiter side effects.
-            return 0;
-        }
-        if (socketTable) {
-            // Closing the native descriptor neither loads Winsock nor imports an alias.
-            // The actor releases only this owner's reference and notifies pending I/O.
-            socketTable.nativeHandleView.closesocket(hObject);
-            return 1;
-        }
-        // VFS bindings use the numeric handle. Socket bindings follow their shared
-        // file object and are released when its last alias in this process closes.
-        dissociateIoCompletionHandle(hObject);
-        const resourceProvider = system.resourceProvider;
-        const resource = resourceProvider.getResource(hObject);
-
-        if (!resource) {
-            system.scheduler.setLastError(6); // ERROR_INVALID_HANDLE
-            return 0; // FALSE
-        }
-
-        try {
-            switch (resource.type) {
-                case 'file_handle': {
-                    const process = System.getInstance().process;
-                    if (process) cancelFileReadEx(process, hObject);
-                    const file = resourceProvider.unregisterFileHandle(hObject)!;
-                    if (resourceProvider.hasKernelObjectReference(file)) break; // DuplicateHandle made another handle of it
-                    if (file instanceof FileObject) {
-                        const deletion = closeFile(fileGuest32, file);
-                        if (deletion) return deletion.then<number>(() => 1);
-                    } else if (isConsoleDeviceHandle(file)) file.close();
-                    else closeDirectoryHandle(file);
-                    break;
-                }
-                case 'kernel_object': {
-                    // Named sync objects (mutex/event/semaphore) persist while >=1 open
-                    // handle references them. Decrement the named-object refcount; only
-                    // destroy the underlying kernel object when the LAST reference closes,
-                    // so a later Open* correctly fails and a later Create* makes a fresh
-                    // object (faithful Windows named-object lifetime). 'not-named' handles
-                    // (and the final 'destroyed' reference) fall through to normal teardown.
-                    const namedResult = namedObjects.releaseByHandle(hObject);
-                    if (namedResult === 'still-open') {
-                        Logger.verbose(LogCategory.KERNEL32,
-                            `CloseHandle(0x${hObject.toString(16)}): named object still referenced — kept alive`);
-                        break;
-                    }
-                    const kernelObj = resourceProvider.getKernelObject(hObject);
-                    if (kernelObj?.kind === 'iocp' && resourceProvider.kernelObjectReferenceCount(kernelObj) === 1) {
-                        // Waiters belong to the port object, and another alias can still
-                        // receive packets after this HANDLE closes. Abandon only the last.
-                        abandonIoCompletionWaiters(hObject);
-                    }
-                    if (kernelObj?.kind === 'event') {
-                        hypercallDataManager.unregisterEventMirror(hObject);
-                    } else if (kernelObj?.kind === 'mutex') {
-                        hypercallDataManager.unregisterMutexMirror(hObject);
-                    } else if (kernelObj?.kind === 'thread') {
-                        hypercallDataManager.forgetThreadSuspendCount(hObject);
-                    }
-                    resourceProvider.unregisterKernelObject(hObject);
-                    if (kernelObj?.kind === 'file_mapping') forgetUnusedMapping(kernelObj);
-                    else if (kernelObj?.kind === 'toolhelp_snapshot') forgetClosedToolhelpSnapshot(kernelObj);
-                    break;
-                }
-                default:
-                    Logger.warn(LogCategory.KERNEL32, `CloseHandle: unhandled resource type ${resource.type}`);
-                    return 0;
-            }
-
-            return 1; // TRUE
-        } catch (error) {
-            Logger.error(LogCategory.KERNEL32, `CloseHandle failed: ${error}`);
-            return 0; // FALSE
-        }
-    };
-
-    // _lclose - old file close wrapper.
-    exports['_lclose'] = (ctx, mem, args) => {
-        const closed = exports['CloseHandle']!(ctx, mem, args) as number | Promise<number>;
-        const answer = (done: number) => done ? 0 : HFILE_ERROR;
-        return typeof closed === 'number' ? answer(closed) : closed.then<number>(answer);
-    };
-
     // BOOL LockFile(HANDLE hFile, DWORD dwFileOffsetLow, DWORD dwFileOffsetHigh,
     //   DWORD nNumberOfBytesToLockLow, DWORD nNumberOfBytesToLockHigh)
     // No file locking in emulator — always succeed
@@ -656,10 +520,6 @@ const fileIoModule = (() => {
         Logger.warn(LogCategory.KERNEL32, `CreatePipe -> stub (not supported)`);
         System.getInstance().scheduler.setLastError(120); // ERROR_CALL_NOT_IMPLEMENTED
         return 0; // FALSE
-    };
-
-    exports['SetStdHandle'] = (ctx, mem, args) => {
-        return 1; // TRUE
     };
 
     // PeekNamedPipe - peeks at data available in a named pipe
@@ -731,6 +591,7 @@ export function resetFileIoState(): void {
     setFileApisAnsi(true);
     resetChangeNotifications();
     fileGuest32.sharing.clear();
+    fileGuest32.standard = standardHandles();
 }
 
 /** What a fast path may write to without asking the region map. */
