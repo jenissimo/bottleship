@@ -2146,7 +2146,8 @@ export class Msvcrt implements IModule {
             ? { text: this.readWString(inputPtr, Msvcrt.MAX_WIDE_SCAN_CHARS) } : scanfText(inputPtr, length);
         const format = wide ? this.readWString(fmtPtr, Msvcrt.MAX_WIDE_SCAN_CHARS) : this.readCString(fmtPtr, 0x100000);
         const targets = variadicSlots(ctx, args, formatIndex + 1, countScanfSlots(format, secure));
-        const { assigned, eof } = scanfCore(input.text, format, targets, formatIndex + 1, secure, input.more, wide);        // C: EOF (-1) when input runs out before the first conversion; otherwise the assigned count.
+        const { assigned, eof } = scanfCore(input.text, format, targets, formatIndex + 1, secure, input.more, wide);
+        // C: EOF (-1) when input runs out before the first conversion; otherwise the assigned count.
         return eof && assigned === 0 ? -1 : assigned;
     }
 
