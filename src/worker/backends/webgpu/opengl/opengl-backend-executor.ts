@@ -83,6 +83,7 @@ import {
     GL_STENCIL_BUFFER_BIT,
 } from "../../../modules/opengl32/constants";
 import { baseInternalFormat, BaseFormat } from "../../../modules/opengl32/texture";
+import { isPatch, type GLTextureChange, type GLTextureDefinition, type GLTexturePatch } from "../../../modules/opengl32/texture-changes";
 import { Logger, LogCategory } from "../../../core/logger";
 import { WebGPUBackend } from "../webgpu-backend";
 import { statsOverlay } from "../../../core/stats-overlay";
@@ -92,6 +93,10 @@ type OpenGLTopology = "triangle-list" | "line-list" | "line-strip" | "point-list
 /** What a sampler is made from. */
 type SamplerState = Pick<GLTextureObject, "wrapS" | "wrapT" | "minFilter" | "magFilter" | "maxAnisotropy">;
 const NEW_SAMPLER: SamplerState = { wrapS: GL_REPEAT, wrapT: GL_REPEAT, minFilter: GL_LINEAR, magFilter: GL_LINEAR, maxAnisotropy: 1 };
+
+/** Of a row in a buffer that is copied to a texture. */
+const patchPitch = (width: number): number => Math.ceil(width * 4 / 256) * 256;
+const patchBytes = ({ width, height }: GLTexturePatch): number => patchPitch(width) * height;
 
 function samplerStateOf({ wrapS, wrapT, minFilter, magFilter, maxAnisotropy }: SamplerState): SamplerState {
     return { wrapS, wrapT, minFilter, magFilter, maxAnisotropy };
@@ -171,6 +176,10 @@ export class OpenGLBackendExecutor {
     private readonly pipelineCache = new Map<string, GPURenderPipeline>();
 
     private readonly textureCache = new Map<number, CachedTexture>();
+    /** Alive until the batch that still draws with them is submitted. */
+    private readonly replacedTextures: GPUTexture[] = [];
+    private patchBuffer: GPUBuffer | null = null;
+    private patchStaging = new Uint8Array(0);
     private copyTexBindGroupLayout: GPUBindGroupLayout | null = null;
     private copyTexPipeline: GPURenderPipeline | null = null;
     private copyTexSamplerLinear: GPUSampler | null = null;
@@ -230,6 +239,8 @@ export class OpenGLBackendExecutor {
                 this.programs = null;
                 this.pipelineCache.clear();
                 this.textureCache.clear();
+                this.replacedTextures.length = 0;
+                this.patchBuffer = null;
                 this.resetCopyTexResources();
                 this.samplerCache.clear();
                 this.bindGroupCache.clear();
@@ -346,7 +357,14 @@ export class OpenGLBackendExecutor {
         this.presentSourceH = renderH;
         this.ensureStaticResources(device);
         this.ensureTargets(device, renderW, renderH, format);
-        this.pruneTextureCache(input.textures);
+        if (this.replacedTextures.length) {
+            for (const texture of this.replacedTextures.splice(0)) texture.destroy();
+            this.dropTextureGroups();
+        }
+        const { list: changes, bases } = input.commands.textureChanges;
+        const textures = changes.length ? new Map([...input.textures, ...bases]) : input.textures;
+        this.pruneTextureCache(textures);
+        this.uploadTexturePatches(device, queue, changes);
 
         const drawCount = this.countDrawCommands(input.commands);
         this.ensureUniformCapacity(device, drawCount);
@@ -410,27 +428,19 @@ export class OpenGLBackendExecutor {
         const I = stream.i32;
         const F = stream.f32;
 
-        const changes = stream.redefinitions;
-        const textures = changes.length ? new Map(input.textures) : input.textures;
-        const replacements: (GLTextureObject | undefined)[] = [];
-        for (let j = changes.length - 1; j >= 0; j--) {
-            const { previous } = changes[j];
-            replacements[j] = textures.get(previous.id);
-            textures.set(previous.id, previous);
-        }
         const programTextures: TextureSource = id => {
             const texture = this.resolveTexture(device, queue, textures, id);
             return texture && { view: texture.view, sampler: this.getOrCreateSampler(device, texture) };
         };
-        let change = 0;
+        let change = 0, patchOffset = 0;
         for (let c = 0; c <= stream.count; c++) {
-            while (change < changes.length && changes[change].at === c) {
-                const id = changes[change].previous.id;
-                const next = replacements[change++];
-                if (next) textures.set(id, next);
-                else textures.delete(id);
-                this.textureCache.delete(id);
-                this.dropTextureGroups();
+            for (; change < changes.length && changes[change].at === c; change++) {
+                const next = changes[change];
+                if (isPatch(next)) {
+                    endPass();
+                    this.encodeTexturePatch(device, queue, encoder, textures, next, patchOffset);
+                    patchOffset += patchBytes(next);
+                } else this.redefineTexture(textures, next);
             }
             if (c === stream.count) break;
             const i = c * CMD_I32;
@@ -567,6 +577,10 @@ export class OpenGLBackendExecutor {
         }
 
         endPass();
+        for (const id of bases.keys()) {
+            const texture = input.textures.get(id);
+            if (texture && this.textureCache.get(id)?.version === texture.gpuVersion) texture.dirty = false;
+        }
 
         this.flushCopyTexUniforms(queue);
 
@@ -575,7 +589,7 @@ export class OpenGLBackendExecutor {
         // may be missing due partial list/FFP emulation gaps. If no draws were issued,
         // present the most relevant GL texture directly to avoid a hard black screen.
         if (presentToCanvas && drawsIssued === 0 && !this.offscreenBatchPending) {
-            const fallbackTex = this.resolveFallbackPresentTexture(device, queue, input.textures);
+            const fallbackTex = this.resolveFallbackPresentTexture(device, queue, textures);
             if (fallbackTex) {
                 const targetView = context.getCurrentTexture().createView();
                 this.backend.drawTexture(
@@ -725,6 +739,9 @@ export class OpenGLBackendExecutor {
             tex.texture.destroy();
         }
         this.textureCache.clear();
+        for (const texture of this.replacedTextures.splice(0)) texture.destroy();
+        this.patchBuffer?.destroy();
+        this.patchBuffer = null;
         this.samplerCache.clear();
         this.bindGroupCache.clear();
         this.pipelineCache.clear();
@@ -1215,6 +1232,53 @@ export class OpenGLBackendExecutor {
         this.takeSamplerState(cached, src);
         cached.internalFormat = src.internalFormat;
         return cached;
+    }
+
+    /** Texels of the patches go into one buffer, because a copy out of it keeps its place between the draws. */
+    private uploadTexturePatches(device: GPUDevice, queue: GPUQueue, changes: readonly GLTextureChange[]): void {
+        let size = 0;
+        for (const change of changes) if (isPatch(change)) size += patchBytes(change);
+        if (!size) return;
+        if (this.patchStaging.length < size) this.patchStaging = new Uint8Array(size * 2);
+        if (!this.patchBuffer || this.patchBuffer.size < size) {
+            this.patchBuffer?.destroy();
+            this.patchBuffer = device.createBuffer({ size: size * 2, usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+        }
+        let to = 0;
+        for (const change of changes) {
+            if (!isPatch(change)) continue;
+            const row = change.width * 4, pitch = patchPitch(change.width);
+            for (let y = 0; y < change.height; y++, to += pitch) this.patchStaging.set(change.rgba.subarray(y * row, (y + 1) * row), to);
+        }
+        queue.writeBuffer(this.patchBuffer, 0, this.patchStaging, 0, size);
+    }
+
+    private encodeTexturePatch(
+        device: GPUDevice, queue: GPUQueue, encoder: GPUCommandEncoder, textures: Map<number, GLTextureObject>, patch: GLTexturePatch, offset: number,
+    ): void {
+        const cached = this.resolveTexture(device, queue, textures, patch.id);
+        if (!cached) return;
+        const { x, y, width, height, version } = patch;
+        encoder.copyBufferToTexture(
+            { buffer: this.patchBuffer!, offset, bytesPerRow: patchPitch(width) }, { texture: cached.texture, origin: { x, y } }, { width, height });
+        cached.version = version;
+        textures.set(patch.id, { ...textures.get(patch.id)!, gpuVersion: version });
+    }
+
+    /** Draws before this one keep the texture they were recorded with. */
+    private redefineTexture(textures: Map<number, GLTextureObject>, { id, object, image }: GLTextureDefinition): void {
+        this.programs?.forgetBoundTextures();
+        if (!image) {
+            const current = textures.get(id);
+            if (current && object) textures.set(id, { ...current, ...samplerStateOf(object) });
+            return;
+        }
+        if (object) textures.set(id, object);
+        else textures.delete(id);
+        const cached = this.textureCache.get(id);
+        if (!cached) return;
+        this.textureCache.delete(id);
+        this.replacedTextures.push(cached.texture);
     }
 
     private takeSamplerState(cached: CachedTexture, src: SamplerState): void {

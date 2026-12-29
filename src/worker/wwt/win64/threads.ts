@@ -71,7 +71,7 @@ export class Win64Threads implements GuestKernel {
         private readonly wake: () => void, private readonly wallNow = () => performance.now()) {
         const { imports, memory } = machine;
         this.guest = {
-            memory, kernel: this, processors: 1,
+            memory, kernel: this, processors: 1, upper: 0,
             wait: (objects, all, ms, alertable) => this.wait(objects, all, ms, alertable),
             waitForSection: (section, event) => this.park(WaitReason.CRITICAL_SECTION, [event], false, INFINITE, false, section),
         };

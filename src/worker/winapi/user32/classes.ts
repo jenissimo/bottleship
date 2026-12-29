@@ -83,7 +83,7 @@ const unregister = (wide: boolean) => (guest: UserGuest, name: number, instance:
 const className = (wide: boolean) => (guest: UserGuest, hwnd: number, address: number, capacity: number): number => {
     const window = windows.get(hwnd);
     if (window === undefined) return fail(guest, ERROR_INVALID_WINDOW_HANDLE);
-    return capacity > 0 ? writeText(guest.memory, address, capacity, windowClassName(window), wide) : fail(guest, ERROR_INSUFFICIENT_BUFFER);
+    return capacity > 0 ? writeText(guest.memory, address, capacity, windowClassName(window) || "Static", wide) : fail(guest, ERROR_INSUFFICIENT_BUFFER);
 };
 
 type Long = "atom" | "style" | "lpfnWndProc" | "cbClsExtra" | "cbWndExtra" | "hInstance" | "hIcon" | "hIconSm" | "hCursor" | "hbrBackground" | "lpszMenuName";

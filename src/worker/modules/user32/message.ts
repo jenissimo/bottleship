@@ -8,7 +8,6 @@ import { hasApartmentCalls, pumpApartmentCalls } from "../../core/com/apartment-
 import { type HleDispatcher, ThunkImplementation, FastPathImplementation, ThunkResult, X86Context } from '../../core/thunking/thunk-dispatcher';
 import { Logger, LogCategory } from '../../core/logger';
 import { markRestartable } from '../../core/thunking/restartable';
-import { Marshaler } from '../../core/memory/marshaler';
 import { Mem } from '../../core/memory/mem-accessor';
 import { System } from '../../core/system';
 import { TimeService } from '../../runtime/time';
@@ -19,11 +18,11 @@ import type { SaveValue } from '../../savestate/value-codec';
 import { hypercallDataManager } from '../../core/cpu/hypercall-data';
 import { installHook, uninstallHook, getHooksOfType, getNextHookInChain, hasHooksOfType, pushActiveHook, popActiveHook, currentActiveHook, WH_KEYBOARD, WH_GETMESSAGE, WH_CBT, HC_ACTION, HC_NOREMOVE } from './hooks';
 import { isSentinelWndProc } from './dialog';
-import { guestWndProcOf, sendToPlainDialog } from './window-guest';
-import { applyDefaultSetText, handleSystemControlMessage, isContentChangingMessage } from './dialog-control-messages';
+import { converse, guestWndProcOf, sendToPlainDialog } from './window-guest';
+import { windowGuest32 } from './window-screen';
+import { handleSystemControlMessage, isContentChangingMessage } from './dialog-control-messages';
 import type { Message } from '../../runtime/windowing/message-queue';
 import { WM_DISPLAYCHANGE } from '../../runtime/windowing/window-manager';
-import { getDefDlgProcAddress, getDefWindowProcAddress } from './system-classes';
 import { tryRichEditStreamMessage } from './rich-edit-stream';
 import { eraseControlOverlayRect, repaintDialogAfterContentChange } from './dialog-paint';
 import { handleAnimateMessage } from './animate-control';
@@ -40,7 +39,6 @@ import {
     handleSystemControlKey,
     takePendingControlNotification,
 } from './control-interaction';
-import { encodeAnsi } from '../codepage-utils';
 import { paintTraceEnabled, logPaintMsgDelivered, logPaintPendingBlocked, logPaintTrace } from './paint-trace';
 import { isValidGuestEip } from '../../core/scheduler/scheduler-context';
 import { WAIT_FAILED, WAIT_BLOCKED_NO_SWITCH } from '../../core/scheduler/types';
@@ -50,6 +48,7 @@ import { deliverPendingApcs } from '../kernel32/sync';
 import { exports32 } from '../../winapi/guest32';
 import { POST_EXPORTS } from '../../winapi/user32/messages';
 import { userGuest32 } from '../../winapi/user32/user-guest32';
+import { defaultText, sendText, WM_GETTEXT, WM_GETTEXTLENGTH, WM_SETTEXT } from '../../winapi/user32/window-text';
 
 // Input message ranges (GetInputState).
 const WM_KEYFIRST = 0x0100;
@@ -70,10 +69,7 @@ const WM_TIMER = 0x0113;
 const WM_NCHITTEST = 0x0084;
 const WM_SETCURSOR_MSG = 0x0020;
 const WM_PAINT = 0x000F;
-const WM_SETTEXT_MSG = 0x000C;
 const WM_SIZE = 0x0005;
-const WM_GETTEXT_MSG = 0x000D;
-const WM_GETTEXTLENGTH_MSG = 0x000E;
 const USER_TIMER_MINIMUM = 10;
 
 type TimerMessage = { hwnd: number; message: number; wParam: number; lParam: number; generatedTimer?: boolean; timerEpoch?: number };
@@ -389,74 +385,6 @@ function sendRetrievalSetCursor(
     }
     return invokeWindowMessageSync(
         ctx, mem, msg.hwnd, WM_SETCURSOR_MSG, sc.wParam, sc.lParam, stackCleanup, tag, finish,
-    );
-}
-
-/**
- * Get/SetWindowText, Get/SetDlgItemText and SendMessage(WM_SETTEXT/WM_GETTEXT) all SEND
- * the message to the window procedure — Wine routes every one of them through
- * NtUserMessageCall, and only reads a window's stored text when the window belongs to
- * ANOTHER process. Answering from our own record instead is invisible to a control the
- * guest has SUBCLASSED: it never learns its caption changed (a front-end that renders
- * what its subclass proc saw draws an empty box forever), and a subclass that keeps the
- * string itself and never forwards leaves that record permanently stale, so the two
- * halves must go the same way or they disagree.
- *
- * Returns a suspended-thunk result when a guest procedure owns the window, else null:
- * the caller then applies the default handling itself. Our own DefWindowProc/DefDlgProc
- * thunk is not worth a round trip through the guest to arrive back in the same handler.
- */
-function sendWindowTextMessage(
-    ctx: X86Context,
-    mem: Uint8Array,
-    hwnd: number,
-    message: number,
-    wParam: number,
-    lParam: number,
-    stackCleanup: number,
-    tag: string,
-    onReturn: (wndRet: number) => number | null,
-): ThunkResult | null {
-    const win = windows.get(hwnd);
-    if (!win) return null;
-    const wndProc = win.wndProc >>> 0;
-    if (wndProc === getDefWindowProcAddress() || wndProc === getDefDlgProcAddress()) return null;
-    return invokeWindowMessageSync(
-        ctx, mem, hwnd, message, wParam >>> 0, lParam >>> 0,
-        stackCleanup, tag, onReturn,
-    );
-}
-
-/** SetWindowText / SetDlgItemText: WM_SETTEXT with the caller's own string pointer. */
-export function sendWindowSetText(
-    ctx: X86Context, mem: Uint8Array, hwnd: number, lpString: number,
-    stackCleanup: number, tag: string,
-): ThunkResult | null {
-    return sendWindowTextMessage(
-        ctx, mem, hwnd, WM_SETTEXT_MSG, 0, lpString,
-        stackCleanup, tag, (wndRet) => (wndRet ? 1 : 0),
-    );
-}
-
-/** GetWindowText / GetDlgItemText: WM_GETTEXT fills the caller's buffer and answers
- *  the character count. */
-export function sendWindowGetText(
-    ctx: X86Context, mem: Uint8Array, hwnd: number, cchMax: number, lpString: number,
-    stackCleanup: number, tag: string,
-): ThunkResult | null {
-    return sendWindowTextMessage(
-        ctx, mem, hwnd, WM_GETTEXT_MSG, cchMax, lpString,
-        stackCleanup, tag, (wndRet) => wndRet >>> 0,
-    );
-}
-
-/** GetWindowTextLength: WM_GETTEXTLENGTH. */
-export function sendWindowGetTextLength(
-    ctx: X86Context, mem: Uint8Array, hwnd: number, stackCleanup: number, tag: string,
-): ThunkResult | null {
-    return sendWindowTextMessage(
-        ctx, mem, hwnd, WM_GETTEXTLENGTH_MSG, 0, 0,
-        stackCleanup, tag, (wndRet) => wndRet >>> 0,
     );
 }
 
@@ -2081,7 +2009,7 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
     // direct SendMessage entry points enable it, while wrappers that cannot thread a
     // suspended-thunk result back to the guest (SendMessageTimeout) pass false and only
     // use the JS-handled subset (see note at the call site).
-    const sendMessageImpl = (ctx: X86Context, mem: Uint8Array, args: number[], allowGuestDispatch: boolean): number | ThunkResult => {
+    const sendMessageImpl = (ctx: X86Context, mem: Uint8Array, args: number[], allowGuestDispatch: boolean, wide: boolean): number | ThunkResult => {
         const hWnd = args[0];
         const msg = args[1];
         const wParam = args[2];
@@ -2091,39 +2019,23 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
         const targetWindow = getWindowByHandle(hWnd);
 
         // Route known control messages to JS handler for any window
-        const WM_SETTEXT = 0x000C;
-        const WM_GETTEXT = 0x000D;
-        const WM_GETTEXTLENGTH = 0x000E;
         const WM_SETFONT = 0x0030;
         const WM_GETFONT = 0x0031;
         const WM_ENABLE = 0x000A;
         const WM_SHOWWINDOW = 0x0018;
         const BM_GETCHECK = 0x00F0;
         const BM_SETCHECK = 0x00F1;
-        const readAnsiOrWideString = (ptr: number): string => {
-            if (!ptr) return '';
-            const maxProbeChars = 16;
-            let probed = 0;
-            let zeroHighBytes = 0;
-            for (let i = 0; i < maxProbeChars; i++) {
-                const loIdx = ptr + i * 2;
-                const hiIdx = loIdx + 1;
-                if (hiIdx >= mem.length) break;
-                const lo = mem[loIdx];
-                const hi = mem[hiIdx];
-                if (lo === 0 && hi === 0) break;
-                probed++;
-                if (hi === 0) zeroHighBytes++;
-            }
-            const looksWide = probed > 0 && (zeroHighBytes / probed) >= 0.75;
-            return looksWide ? Marshaler.readWideString(mem, ptr) : Marshaler.readString(mem, ptr);
-        };
-
         if (targetWindow) {
             const animateResult = handleAnimateMessage(hWnd, msg, wParam, lParam, mem);
             if (animateResult !== null) return animateResult;
             const mciWndResult = handleMciWndMessage(ctx, hWnd, msg, wParam, lParam, mem);
             if (mciWndResult !== null) return mciWndResult;
+
+            if (msg === WM_SETTEXT || msg === WM_GETTEXT || msg === WM_GETTEXTLENGTH) {
+                if (!allowGuestDispatch) return defaultText(windowGuest32, hWnd, msg, wParam, lParam, wide) ?? 0;
+                const answer = sendText(windowGuest32, hWnd, msg, wParam, lParam, wide);
+                return typeof answer === 'number' ? answer : converse(ctx, answer, 'SendMessage', 16);
+            }
 
             // System controls: delegate all messages to our built-in control behavior —
             // UNLESS the guest has subclassed the control (SetWindowLong GWL_WNDPROC). Once
@@ -2141,10 +2053,10 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
                     : null;
                 if (stream) return stream;
 
-                const result = handleSystemControlMessage(targetWindow, msg, wParam, lParam, mem);
+                const result = handleSystemControlMessage(targetWindow, msg, wParam, lParam, mem, wide ? 'wide' : 'ansi');
                 // Repaint content changes done outside the HLE modal pump (games that
-                // pump their own messages and SendMessage TBM_SETPOS / LB_ADDSTRING /
-                // WM_SETTEXT etc. at runtime — e.g. TS dialog init from its dlgProc).
+                // pump their own messages and SendMessage TBM_SETPOS / LB_ADDSTRING
+                // etc. at runtime — e.g. TS dialog init from its dlgProc).
                 if (isContentChangingMessage(targetWindow, msg)) {
                     // Drop the control's OLD pixels first. On a guest-painted parent the
                     // repaint below can only STAMP the control — it cannot restore what was
@@ -2160,29 +2072,6 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
 
             // Non-system windows: handle common messages in JS
             switch (msg) {
-                case WM_SETTEXT: {
-                    if (allowGuestDispatch) {
-                        const sent = sendWindowSetText(ctx, mem, hWnd, lParam, 16, 'SendMessage:WM_SETTEXT');
-                        if (sent) return sent;
-                    }
-                    if (lParam) {
-                        applyDefaultSetText(targetWindow, readAnsiOrWideString(lParam));
-                        Logger.log(LogCategory.USER32, `SendMessage WM_SETTEXT hwnd=0x${hWnd.toString(16)} -> "${targetWindow.title}"`);
-                    }
-                    return 1;
-                }
-                case WM_GETTEXT:
-                    if (lParam && wParam > 0) {
-                        const text = targetWindow.title;
-                        const encoded = encodeAnsi(text);
-                        const writeLen = Math.min(encoded.length, wParam - 1);
-                        mem.set(encoded.subarray(0, writeLen), lParam);
-                        mem[lParam + writeLen] = 0;
-                        return writeLen;
-                    }
-                    return 0;
-                case WM_GETTEXTLENGTH:
-                    return targetWindow.title.length;
                 case WM_SETFONT:
                     targetWindow.fontHandle = wParam >>> 0;
                     if (lParam) repaintDialogAfterContentChange(hWnd);
@@ -2231,8 +2120,8 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
 
         return 0;
     };
-    exports['SendMessageW'] = (ctx, mem, args) => sendMessageImpl(ctx, mem, args, true);
-    exports['SendMessageA'] = exports['SendMessageW'];
+    exports['SendMessageW'] = (ctx, mem, args) => sendMessageImpl(ctx, mem, args, true, true);
+    exports['SendMessageA'] = (ctx, mem, args) => sendMessageImpl(ctx, mem, args, true, false);
 
     // BOOL InSendMessage(void) — TRUE when processing a synchronously sent message.
     // NOTE: SendMessage now re-enters the guest WndProc synchronously (via the shared
@@ -2243,7 +2132,7 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
         return 0;
     };
 
-    exports['SendMessageTimeoutA'] = (ctx, mem, args) => {
+    const sendMessageTimeout = (ctx: X86Context, mem: Uint8Array, args: number[], wide: boolean): number => {
         const hWnd = args[0];
         const msg = args[1];
         const wParam = args[2];
@@ -2279,7 +2168,7 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
         // thread a suspended-thunk result back to the guest, so it uses only the JS-handled
         // (DefWindowProc-equivalent) subset. A synchronous guest-WndProc re-entry through the
         // timeout wrapper is a follow-up; the direct SendMessage path handles it.
-        const raw = sendMessageImpl(ctx, mem, [hWnd, msg, wParam, lParam], false);
+        const raw = sendMessageImpl(ctx, mem, [hWnd, msg, wParam, lParam], false, wide);
         const result = (typeof raw === 'number' ? raw : (raw.value ?? 0)) >>> 0;
         if (lpdwResult !== 0) {
             const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
@@ -2288,7 +2177,8 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
         system.scheduler.setLastError(0);
         return 1; // TRUE
     };
-    exports['SendMessageTimeoutW'] = exports['SendMessageTimeoutA'];
+    exports['SendMessageTimeoutA'] = (ctx, mem, args) => sendMessageTimeout(ctx, mem, args, false);
+    exports['SendMessageTimeoutW'] = (ctx, mem, args) => sendMessageTimeout(ctx, mem, args, true);
 
     exports['SendNotifyMessageA'] = (ctx, mem, args) => {
         const hWnd = args[0];

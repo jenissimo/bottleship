@@ -51,6 +51,8 @@ export interface Guest {
     readonly kernel: GuestKernel;
     /** Logical processors of the machine that the program sees. */
     readonly processors: number;
+    /** The upper half of a result with the letter m. Nobody reads it on i386. */
+    upper: number;
     /** Waits for the objects as WaitForMultipleObjectsEx does: the answer, or PARKED. */
     wait(handles: number[], all: boolean, timeoutMs: number, alertable: boolean): number;
     /** Parks the calling thread until `event` hands it the critical section, or lets it try again (see handsSectionsOver). */
@@ -65,7 +67,8 @@ export const PARKED = Number.MIN_SAFE_INTEGER;
  * a colon and the letter of the result:
  *   p pointer or SIZE_T, h handle, u unsigned 32 bits (also BOOL), i signed 32 bits,
  *   m WPARAM or LPARAM, which can be any 64 bits: the function gets the lower half and the upper
- *     half as two parameters. The upper one is 0 on i386.
+ *     half as two parameters. The upper one is 0 on i386. As the result it returns the lower half and
+ *     leaves the upper one in guest.upper.
  * Win64 needs it. The upper half of a register is undefined for a 32-bit argument, and a handle is
  * returned sign-extended.
  */
@@ -73,7 +76,9 @@ export type SharedExport<G extends Guest = Guest> = readonly [signature: string,
 export type SharedExports<G extends Guest = Guest> = Readonly<Record<string, SharedExport<G>>>;
 
 /** The A and W variants of a function that differ only in how they read text. */
-export function ansiAndWide<G extends Guest = Guest>(name: string, signature: string, run: (wide: boolean) => SharedExport<G>[1]): SharedExports<G> {
+export function ansiAndWide<G extends Guest = Guest, Result = number>(
+    name: string, signature: string, run: (wide: boolean) => (guest: G, ...args: number[]) => Result,
+): Record<string, readonly [signature: string, run: (guest: G, ...args: number[]) => Result]> {
     return { [name + "A"]: [signature, run(false)], [name + "W"]: [signature, run(true)] };
 }
 

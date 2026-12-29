@@ -3,6 +3,7 @@
 import type { WebGPUBackend } from "../../src/worker/backends/webgpu/webgpu-backend";
 import { guestGL, referenceGL, SIZE, type ExecutorKind } from "./guest-gl";
 import { SCENES, type Scene } from "./scenes";
+import { TEXTURE_CHANGES } from "./texture-changes";
 
 const FORMAT: GPUTextureFormat = "bgra8unorm";
 const SIMILAR = 12;
@@ -67,7 +68,7 @@ async function run(): Promise<unknown> {
     context.configure({ device, format: FORMAT });
     const backend = { getDevice: () => device, getContext: () => context, getQueue: () => device.queue, getFormat: () => FORMAT } as unknown as WebGPUBackend;
     const results: { name: string; problems: string[] }[] = [];
-    for (const scene of SCENES) {
+    for (const scene of [...SCENES, ...TEXTURE_CHANGES]) {
         const problems: string[] = [];
         try {
             const want = reference(scene);

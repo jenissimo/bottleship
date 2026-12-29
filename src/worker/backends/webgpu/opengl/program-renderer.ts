@@ -163,8 +163,11 @@ export class ProgramRenderer {
     /** The pictures behind the texture names are others from here on. */
     texturesChanged(): void {
         this.textureGroups.clear();
-        this.textureGroup = null;
+        this.forgetBoundTextures();
     }
+
+    /** The next draw asks for its textures again, even with the names of the last one. */
+    forgetBoundTextures(): void { this.textureGroup = null; }
 
     /** Whether the draw was recorded. */
     draw(pass: GPURenderPassEncoder, stream: GLCommandStream, command: number, textures: TextureSource): boolean {

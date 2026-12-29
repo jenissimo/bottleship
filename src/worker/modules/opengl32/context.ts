@@ -10,6 +10,7 @@ import { plainContextOffer, type GLContextOffer } from "./capabilities";
 import { DEFAULT_LIMITS } from "./glsl/builtins";
 import { createGLObjects, type GLBuffer, type GLObjects } from "./objects";
 import { GLFrameData } from "./frame-data";
+import { GLTextureChanges } from "./texture-changes";
 import { GL_MODELVIEW, GL_LESS, GL_ONE, GL_ZERO, GL_FUNC_ADD, GL_ALWAYS, GL_BACK, GL_CCW, GL_SMOOTH,
          GL_FILL, GL_LINEAR, GL_MODULATE, GL_NEAREST, GL_REPEAT, GL_TEXTURE0,
          GL_EYE_LINEAR,
@@ -137,8 +138,11 @@ export const CI_PROGRAM_INDEX_BUFFER = 7;
 export const CI_PROGRAM_INDEX_SIZE = 8;
 /** Where buffers and textures of the draw begin in the links of the batch. */
 export const CI_PROGRAM_LINKS = 10;
+/** Where its textures begin in the links. */
+export const CI_PROGRAM_TEXTURES = 11;
 /** Where the default uniform block is in the bytes of the batch. */
 export const CI_PROGRAM_UNIFORMS = 12;
+export const CI_PROGRAM_TEXTURE_COUNT = 13;
 
 // PROGRAM_DRAW — float state next to CF_ALPHA_REF and the depth range
 export const CF_PROGRAM_BLEND_COLOR = 1; // ..4
@@ -182,7 +186,7 @@ export const DF_STENCIL_TEST = 1 << 10;
 export const DF_SCISSOR = 1 << 11;
 
 export class GLCommandStream {
-    readonly redefinitions: { at: number; previous: GLTextureObject }[] = [];
+    readonly textureChanges = new GLTextureChanges(this);
     count = 0;
     i32: Int32Array;
     f32: Float32Array;
@@ -213,12 +217,12 @@ export class GLCommandStream {
     }
 
     reset(): void {
-        this.redefinitions.length = 0;
+        this.textureChanges.reset();
         this.count = 0;
     }
 
     restore(count: number, i32: Int32Array, f32: Float32Array): void {
-        this.redefinitions.length = 0;
+        this.textureChanges.reset();
         while (this.capacity < count) this.grow();
         this.i32.set(i32.subarray(0, count * CMD_I32));
         this.f32.set(f32.subarray(0, count * CMD_F32));
@@ -878,6 +882,8 @@ export function createOpenGLContext(process: Process): OpenGLContext {
     const textureStack = createMatrixStack(32);
     const objects = createGLObjects();
     const { fixed } = objects.vertexArray;
+    const commands = new GLCommandStream(), frame = new GLFrameData();
+    commands.textureChanges.frame = frame;
 
     const ctx: OpenGLContext = {
         process,
@@ -1023,9 +1029,9 @@ export function createOpenGLContext(process: Process): OpenGLContext {
         listScratch: { address: 0, size: 0 },
         replayingList: false,
 
-        commands: new GLCommandStream(),
+        commands,
         vertArena: new GLVertexArena(),
-        frame: new GLFrameData(),
+        frame,
 
         frameSnapshot: { frameId: 0, drawCalls: 0, presents: 0, texUploads: 0, clearCalls: 0, vertexCount: 0 },
         frameId: 0,

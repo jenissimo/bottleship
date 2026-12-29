@@ -18,6 +18,7 @@ import { Logger, LogCategory } from "../core/logger";
 import { legacyDiskGeometry } from "./kernel32/file-io-volume";
 import type { ThunkImplementation } from "../core/thunking/thunk-dispatcher";
 import { readCrtWString, withCrtReadFault } from "./crt-checked-strings";
+import type { VfsFileHandle } from "../runtime/filesystem/vfs";
 
 export interface CrtPathHost {
     readCString(ptr: number, maxLen: number): string;
@@ -30,6 +31,11 @@ export interface CrtPathHost {
 
 export interface CrtPathFns {
     getcwd(buffer: number, maxLen: number, wide?: boolean): number;
+}
+
+/** The program closed a file it could write: it is committed with the save it belongs to, as after CloseHandle. */
+export function commitClosedFile(file: VfsFileHandle): void {
+    if (file.access & 0x40000000) System.getInstance().fileSystem.holdFlushUnlessRepeated(file.path);
 }
 
 /** _MAX_PATH — the block size _fullpath(NULL, …) grants (it ignores maxLength there). */

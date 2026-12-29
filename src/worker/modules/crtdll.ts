@@ -29,7 +29,12 @@ import { hypercallDataManager } from "../core/cpu/hypercall-data";
 import { LARGE_IO_TRACE_ENABLED, traceLargeRead } from "../core/diagnostics/large-io-trace";
 import { ensureNativeQsort } from "./crt-qsort";
 import { fillStatStruct, STAT32_OFFSETS } from "./crt-vc9-io";
+import { commitClosedFile } from "./crt-path";
 import { unixTimeOf } from "../runtime/filesystem/file-time";
+import { savestateParticipants, savestatesEnabled, stateKeys, type FieldPolicy } from "../savestate/participant";
+import { CaptureRefusal } from "../savestate/object-codecs";
+import type { SaveValue } from "../savestate/value-codec";
+import type { SavedCrtFile } from "./msvcrt";
 
 const formatUnknownError = (err: unknown): string => {
     const forceString = (value: unknown): string => {
@@ -53,6 +58,32 @@ const formatUnknownError = (err: unknown): string => {
     return forceString(err);
 };
 
+export const CRTDLL_BOOT_ADDRESSES = ['errnoAddr', 'pctypeAddr', 'mbCurMaxAddr', 'adjustFdivAddr', 'qsortCodeAddr'] as const;
+
+export const CRTDLL_FIELDS = {
+    name: 'transient', exports: 'host', process: 'host', randSeed: 'save', errnoAddr: 'derive', pctypeAddr: 'derive',
+    mbCurMaxAddr: 'derive', localeAddr: 'save', currentLocale: 'save', adjustFdivAddr: 'derive', qsortCodeAddr: 'derive',
+    crtAllocations: 'save', fdNext: 'save', fds: 'save',
+} as const satisfies Record<string, FieldPolicy>;
+
+export interface CrtdllState {
+    randSeed: number;
+    localeAddr: number;
+    currentLocale: string;
+    crtAllocations: Uint32Array;
+    fdNext: number;
+    files: Array<[number, SavedCrtFile]>;
+    bootAddresses: Array<[string, number]>;
+}
+
+export const CRTDLL_SCHEMA = {
+    module: CRTDLL_FIELDS,
+    bootAddresses: CRTDLL_BOOT_ADDRESSES,
+    allocationRow: ['address', 'bytes'],
+    state: stateKeys<CrtdllState>({ randSeed: true, localeAddr: true, currentLocale: true, crtAllocations: true, fdNext: true, files: true, bootAddresses: true }),
+    file: stateKeys<SavedCrtFile>({ path: true, position: true, access: true, source: true, sequential: true }),
+};
+
 export class Crtdll implements IModule {
     name = "crtdll";
     exports: Record<string, ThunkImplementation> = {};
@@ -70,7 +101,62 @@ export class Crtdll implements IModule {
     private fdNext = 3;
     private fds: Map<number, VfsFileHandle> = new Map();
 
+    private bootAddresses(): Array<[string, number]> {
+        const self = this as unknown as Record<string, number>;
+        return CRTDLL_BOOT_ADDRESSES.map(name => [name, self[name] ?? 0]);
+    }
+
+    captureSavestate(): CrtdllState {
+        const files: Array<[number, SavedCrtFile]> = [...this.fds].map(([fd, h]) => {
+            if (h.kind !== 'file') throw new Error(`crtdll: descriptor ${fd} is not a file`);
+            return [fd, { path: h.path, position: h.position, access: h.access, source: h.source, sequential: h.sequentialFlag ?? false }];
+        });
+        const allocations = new Uint32Array(this.crtAllocations.size * 2);
+        let i = 0;
+        for (const [address, bytes] of this.crtAllocations) { allocations[i++] = address; allocations[i++] = bytes; }
+        return {
+            randSeed: this.randSeed, localeAddr: this.localeAddr, currentLocale: this.currentLocale,
+            crtAllocations: allocations, fdNext: this.fdNext, files, bootAddresses: this.bootAddresses(),
+        };
+    }
+
+    restoreSavestate(s: CrtdllState): void {
+        const booted = new Map(this.bootAddresses());
+        for (const [name, address] of s.bootAddresses) {
+            if (booted.get(name) !== address) {
+                throw new Error(`crtdll: ${name} booted at 0x${(booted.get(name) ?? 0).toString(16)}, the snapshot has it at 0x${address.toString(16)}`);
+            }
+        }
+        this.randSeed = s.randSeed;
+        this.localeAddr = s.localeAddr;
+        this.currentLocale = s.currentLocale;
+        this.crtAllocations.clear();
+        for (let i = 0; i + 1 < s.crtAllocations.length; i += 2) this.crtAllocations.set(s.crtAllocations[i]!, s.crtAllocations[i + 1]!);
+        this.fdNext = s.fdNext;
+        this.fds.clear();
+        for (const [fd, f] of s.files) {
+            const handle: VfsFileHandle = { kind: 'file', path: f.path, position: f.position, access: f.access, source: f.source };
+            if (f.sequential) handle.sequentialFlag = true;
+            this.fds.set(fd, handle);
+        }
+    }
+
+    registerSavestate(): () => void {
+        return savestateParticipants.add({
+            id: 'crtdll', version: 1, order: 8, covers: ['crtdll'], schema: CRTDLL_SCHEMA as unknown as SaveValue,
+            capture: () => {
+                try {
+                    return this.captureSavestate() as unknown as SaveValue;
+                } catch (e) {
+                    throw e instanceof CaptureRefusal ? e : new CaptureRefusal(e instanceof Error ? e.message : String(e));
+                }
+            },
+            restore: (saved) => this.restoreSavestate(saved as unknown as CrtdllState),
+        });
+    }
+
     initialize(process: Process): void {
+        if (savestatesEnabled()) this.registerSavestate();
         this.process = process;
         this.ensureRuntimeStorage();
         this.registerDataExports();
@@ -746,6 +832,7 @@ export class Crtdll implements IModule {
             this.setErrno(9);
             return -1;
         }
+        commitClosedFile(this.fds.get(fd)!);
         this.fds.delete(fd);
         return 0;
     }
