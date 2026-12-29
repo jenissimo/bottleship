@@ -6218,7 +6218,7 @@ export class Scheduler {
 
             if (decision.ready) {
                 this.wakeThread(thread, decision.result);
-                if (decision.consumeAutoReset.length > 0) break;
+                if (decision.consumeAutoReset.some((handle) => aliases.includes(handle))) break;
             }
         }
     }
