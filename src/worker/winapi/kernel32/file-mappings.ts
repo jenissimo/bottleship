@@ -156,10 +156,10 @@ function unmapViewOfFile(guest: FileGuest, address: number): number {
 }
 
 function flushViewOfFile(guest: FileGuest, address: number, size: number): number {
-    const { files, kernel, sections } = guest, view = sections.viewAt(address), end = view ? view.base + view.size : 0;
-    if (!view || address + size > end) return fail(guest, INVALID_ADDRESS);
+    const { files, kernel, sections } = guest, view = sections.viewAt(address, size || 1);
+    if (!view) return fail(guest, INVALID_ADDRESS);
     if (!isWritable(view.protection)) return 1;
-    const done = sections.flushView(files, view, address, size ? address + size : end);
+    const done = sections.flushView(files, view, address, size ? address + size : view.base + view.size);
     if (typeof done === "number") return done ? fail(guest, done) : 1;
     const report = kernel.captureLastError();
     return guest.park(done.then(error => {

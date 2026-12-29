@@ -28,7 +28,7 @@ export const isWritable = (protection: number): boolean => (protection & (PAGE_R
 export const isExecutable = (protection: number): boolean => protection >= PAGE_EXECUTE;
 export const isPrivate = (protection: number): boolean => (protection & (PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY)) !== 0;
 
-/** Whether a section with the protection `given` can have a view with `wanted`, or VirtualProtect can give it to such a view. */
+/** Whether a section with the protection `given` can have a view with `wanted`. For a view and VirtualProtect the rule is the same. */
 export function allows(given: number, wanted: number): boolean {
     let all = PAGE_NOACCESS;
     if (given !== PAGE_NOACCESS) all |= PAGE_READONLY | PAGE_WRITECOPY;
@@ -59,8 +59,8 @@ export function protectionOf(access: number): number {
     return data ? access & EXECUTE ? data << 4 : data : PAGE_NOACCESS;
 }
 
-/** A file up to this size is loaded as a whole for its first view. One that is written has more to lose from two copies. */
-const READ_WHOLE = 1 << 20, WRITE_WHOLE = 64 << 20;
+/** A file up to this size is loaded as a whole for its first view, so that all views share it. It costs little more than a small part. */
+const WHOLE_FILE = 256 << 10;
 const LOAD_BYTES = 1 << 20, FLUSH_BYTES = 256 << 10;
 
 /** Memory of the program for blocks. */
@@ -72,7 +72,7 @@ export interface ViewMemory {
     allocate(size: number, address: number, executable: boolean, reserved: boolean): number;
     free(address: number): void;
     /** For this turn only. */
-    bytes(address: number, size: number): Uint8Array;
+    blockBytes(address: number, size: number): Uint8Array;
     /** The bytes are not those from which code was translated. */
     changed?(address: number, size: number): void;
     /** A view is gone, but not its memory. Takes back what VirtualProtect has done to it. */
@@ -189,13 +189,18 @@ export class Sections implements MappedFiles {
 
     named(name: string): Section | undefined { return this.names.get(name); }
 
-    /** The latest view that has the address. */
-    viewAt(address: number): View | undefined {
-        for (let i = this.views.length - 1; i >= 0; --i) {
-            const view = this.views[i]!;
-            if (address >= view.base && address < view.base + view.size) return view;
+    /** A view that has all of the range. Several can have the same memory, and the one that begins there is meant. */
+    viewAt(address: number, size = 1): View | undefined {
+        let found: View | undefined;
+        for (const view of this.views) {
+            if (found?.base !== address && address >= view.base && address + size <= view.base + view.size) found = view;
         }
-        return undefined;
+        return found;
+    }
+
+    /** Whether VirtualProtect can give this protection to a view that has the address. */
+    admits(address: number, protection: number): boolean {
+        return this.views.some(({ base, size, protection: given }) => address >= base && address < base + size && allows(given, protection));
     }
 
     /** Whether the memory at `address` belongs to a section, with a view or without. */
@@ -275,7 +280,7 @@ export class Sections implements MappedFiles {
     map(files: VirtualFileSystem, section: Section, offset: number, size: number, protection: number, address: number): View | number {
         const contents = section.contents!, executable = isExecutable(protection);
         const block = isPrivate(protection) ? this.copy(files, section, contents, offset, size, address, executable)
-            : this.find(contents, offset, size, address, executable) ?? this.make(files, section, contents, offset, size, address, protection);
+            : this.find(contents, offset, size, address, executable) ?? this.make(files, section, contents, offset, size, address);
         if (typeof block === "number") return block;
         const view: View = { base: block.base + offset - block.offset, size, section, block, protection };
         this.enter(view, block);
@@ -301,7 +306,7 @@ export class Sections implements MappedFiles {
     }
 
     private make(
-        files: VirtualFileSystem, section: Section, contents: Contents, offset: number, size: number, address: number, protection: number,
+        files: VirtualFileSystem, section: Section, contents: Contents, offset: number, size: number, address: number,
     ): Block | number {
         const executable = isExecutable(section.protect), { file } = contents, failed = address ? INVALID_ADDRESS : NOT_ENOUGH_MEMORY;
         if (!file) {
@@ -312,7 +317,7 @@ export class Sections implements MappedFiles {
             if (!base) return failed;
             const block = this.enterBlock(contents, base, whole, 0, executable);
             if (old) {
-                this.fill(block, this.memory.bytes(old.base, whole));
+                this.fill(block, this.memory.blockBytes(old.base, whole));
                 contents.blocks.splice(contents.blocks.indexOf(old), 1);
                 this.memory.free(old.base);
             }
@@ -320,7 +325,7 @@ export class Sections implements MappedFiles {
         }
         const whole = pageEnd(files.getFileSize(file.path));
         let start = 0, length = whole, base = 0;
-        if (!address && whole >= offset + size && whole <= (isWritable(protection) ? WRITE_WHOLE : READ_WHOLE)) {
+        if (!address && whole >= offset + size && whole <= WHOLE_FILE) {
             base = this.memory.allocate(whole, 0, executable, false);
         }
         if (!base) {
@@ -342,7 +347,7 @@ export class Sections implements MappedFiles {
         const base = this.memory.allocate(size, address, executable, false);
         if (!base) return address ? INVALID_ADDRESS : NOT_ENOUGH_MEMORY;
         const block = this.enterBlock(nothing(), base, size, offset, executable);
-        if (source && !source.loading) this.fill(block, this.memory.bytes(source.base + offset - source.offset, size));
+        if (source && !source.loading) this.fill(block, this.memory.blockBytes(source.base + offset - source.offset, size));
         else if (file) block.loading = this.load(files, file, block);
         return block;
     }
@@ -359,7 +364,7 @@ export class Sections implements MappedFiles {
     }
 
     private fill({ base }: Block, bytes: Uint8Array): void {
-        this.memory.bytes(base, bytes.length).set(bytes);
+        this.memory.blockBytes(base, bytes.length).set(bytes);
         this.memory.changed?.(base, bytes.length);
     }
 
@@ -368,7 +373,7 @@ export class Sections implements MappedFiles {
         try {
             for (let at = 0; at < size;) {
                 const start = at, length = Math.min(LOAD_BYTES, size - at), { writes } = block;
-                const count = await files.readInto(cursor, () => this.memory.bytes(base + start, length), 0, length);
+                const count = await files.readInto(cursor, () => this.memory.blockBytes(base + start, length), 0, length);
                 // Somebody has written to the file while it was read. Nobody knows which bytes these are.
                 if (block.writes !== writes) files.setPosition(cursor, offset + at, 0);
                 else if (count) at += count;
@@ -459,20 +464,21 @@ export class Sections implements MappedFiles {
         if (at >= stop) return undefined;
         let end = at + PAGE;
         while (end < stop && end - at < FLUSH_BYTES && this.hasChanged(block, end)) end += PAGE;
-        const pages = this.memory.bytes(block.base + at, Math.min(end, block.size) - at).slice();
+        const pages = this.memory.blockBytes(block.base + at, Math.min(end, block.size) - at).slice();
         return { start: at, pages, bytes: pages.subarray(0, size - at) };
     }
 
     /** Whether the page at `at` differs from the file. */
-    private hasChanged({ base, size, sums }: Block, at: number, page = this.memory.bytes(base + at, Math.min(PAGE, size - at))): boolean {
+    private hasChanged({ base, size, sums }: Block, at: number, page = this.memory.blockBytes(base + at, Math.min(PAGE, size - at))): boolean {
         const { found } = this, i = at / PAGE * 2;
         noteSums(page, found, 0);
         return found[0] !== sums![i] || found[1] !== sums![i + 1];
     }
 
     private noteAll(block: Block): void {
-        const { base, size } = block;
-        noteSums(this.memory.bytes(base, size), block.sums = unknownSums(size), 0);
+        const { base, size } = block, sums = unknownSums(size);
+        noteSums(this.memory.blockBytes(base, size), sums, 0);
+        block.sums = sums;
     }
 
     /** MappedFiles: gives a reader what views have changed and not written yet. */
@@ -480,7 +486,7 @@ export class Sections implements MappedFiles {
         for (const block of this.byPath.get(path.toLowerCase())?.blocks ?? []) {
             if (!block.sums) continue;
             this.eachPage(block, position, bytes, (page, from, part) => {
-                if (this.hasChanged(block, page)) part.set(this.memory.bytes(block.base + from, part.length));
+                if (this.hasChanged(block, page)) part.set(this.memory.blockBytes(block.base + from, part.length));
             });
         }
     }
@@ -494,13 +500,13 @@ export class Sections implements MappedFiles {
                 ++block.writes;
                 const { base, size, sums } = block;
                 if (sums) {
-                    const now = this.memory.bytes(base + page, Math.min(PAGE, size - page)).slice(), changed = this.hasChanged(block, page, now);
+                    const now = this.memory.blockBytes(base + page, Math.min(PAGE, size - page)).slice(), changed = this.hasChanged(block, page, now);
                     // Blocks write whole pages. One that has changed here too keeps its own bytes and writes them later.
                     if (ours && changed) return;
                     now.set(part, from - page);
                     if (!changed) noteSums(now, sums, page / PAGE);
                 }
-                this.memory.bytes(base + from, part.length).set(part);
+                this.memory.blockBytes(base + from, part.length).set(part);
                 this.memory.changed?.(base + from, part.length);
             });
         }

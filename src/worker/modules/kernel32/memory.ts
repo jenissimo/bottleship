@@ -22,7 +22,7 @@ import { profiler } from '../../core/profiler';
 import { guestProcessorCount, guestProcessorMask, GUEST_PROCESSOR_TYPE, GUEST_PROCESSOR_LEVEL, GUEST_PROCESSOR_REVISION } from '../../core/guest-cpu-identity';
 import { hypercallDataManager } from '../../core/cpu/hypercall-data';
 import { toPlainGuestMemory } from '../../core/memory/guest-memory';
-import { allows, Sections } from '../../winapi/kernel32/sections';
+import { Sections } from '../../winapi/kernel32/sections';
 import {
     MEM_HEAP_BASE,
     MEM_THUNK_DATA_BASE,
@@ -2789,10 +2789,10 @@ export const exports: Record<string, ThunkImplementation> = (() => {
         for (const [base, size] of virtualAllocRegions) {
             if (base < end && base + size > alignedAddr && base !== owner?.base) invalid = true;
         }
-        const mapped = sections32.viewAt(alignedAddr);
-        if (mapped && end > mapped.base + mapped.size) invalid = true;
+        const mapped = sections32.viewAt(alignedAddr, alignedSize);
+        if (!mapped && sections32.viewAt(alignedAddr)) invalid = true;
         if (invalid || !region) return fail(ERROR_INVALID_ADDRESS, PAGE_NOACCESS);
-        if (mapped && !allows(mapped.protection, baseProtection)) return fail(ERROR_INVALID_PARAMETER, PAGE_NOACCESS);
+        if (mapped && !sections32.admits(alignedAddr, baseProtection)) return fail(ERROR_INVALID_PARAMETER, PAGE_NOACCESS);
         const mod = process.moduleRegistry?.getModuleContainingAddress(alignedAddr);
         const oldProtect = mapped && region.protection === region.allocationProtect ? mapped.protection : region.protection ?? (mod
             ? imageProtectionRun(mod, alignedAddr).protect : permsToProtect(region.perms));
@@ -3434,7 +3434,7 @@ export const sections32 = new Sections({
         // A view of an older savestate has a block of the heap.
         else freeHeapBlock(System.getInstance().process, address);
     },
-    bytes: (address, size) => System.getInstance().process!.getCurrentMemory().subarray(address, address + size),
+    blockBytes: (address, size) => System.getInstance().process!.getCurrentMemory().subarray(address, address + size),
     changed: invalidateGuestCode,
     unprotect(address, size) {
         const { addressSpace, pageTableManager } = System.getInstance().process!, end = address + size;
@@ -3852,7 +3852,7 @@ const virtualQueryFastPath: FastPathImplementation = (esp: number, view: DataVie
     if (!process) { vqFastDefers++; return null; }
     if (system.scheduler?.findStackReservation(pageBase)) { vqFastDefers++; return null; }
     if (process.moduleRegistry?.getModuleContainingAddress(lpAddress)) { vqFastDefers++; return null; }
-    if (virtualAllocRegions.find(pageBase)) { vqFastDefers++; return null; }
+    if (virtualAllocRegions.find(pageBase) || sections32.viewAt(pageBase)) { vqFastDefers++; return null; }
     if (process.addressSpace.getRegion(pageBase)?.protection !== undefined) { vqFastDefers++; return null; }
     if (decommittedPages.find(pageBase) || freeVirtualPages.find(pageBase)) { vqFastDefers++; return null; }
 

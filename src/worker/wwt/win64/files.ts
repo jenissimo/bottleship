@@ -53,7 +53,7 @@ const viewMemory = (memory: Win64Memory): ViewMemory => ({
         }
     },
     free(address) { memory.free(BigInt(address)); },
-    bytes: (address, size) => memory.bytes(address, size),
+    blockBytes: (address, size) => memory.bytes(address, size),
 });
 
 export function installWin64Files(machine: Win64Machine, system: Pick<System, "fileSystem">, handles: Win64Handles, caller: HandleGuest) {
