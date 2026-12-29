@@ -24,8 +24,9 @@ async function checked(chain: ReturnType<typeof harness>) {
 interface Report { direct3d?: Direct3DStatus; cpu: { eip: number } | null; lastThunks: string[] }
 interface Exit { exited: boolean; crashed: boolean; outcome?: { exitCode: number } }
 
+/** The exit first: a program that has not ended then can still end before the report is made. */
 async function look() {
-    const { report, exitOutcome } = await checked(harness().report().call("exitOutcome"));
+    const { report, exitOutcome } = await checked(harness().call("exitOutcome").report());
     return { ...(report as Report), exit: exitOutcome as Exit };
 }
 
