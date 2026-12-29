@@ -54,12 +54,23 @@ export function readBinkFrameIndex(bytes: Uint8Array, header: BinkHeader): Uint3
     return index;
 }
 
-/** The IDs of the audio tracks in file order: the last of the three dwords per track. */
-export function readBinkTrackIds(bytes: Uint8Array, header: BinkHeader): number[] {
-    const count = header.audioTracks, start = header.tracksAt + count * 8;
-    if (count > MAX_TRACKS || start + count * 4 > bytes.length) return [];
+/** The three dwords of an audio track. */
+export interface BinkTrack {
+    /** The most bytes that one frame decodes to. */
+    maxSize: number;
+    /** The sample rate, and from bit 16 on what the data is. */
+    type: number;
+    /** What the BinkSet... calls name the track by. */
+    id: number;
+}
+
+/** The audio tracks in file order: all their sizes, then all their types, then all their IDs. */
+export function readBinkTracks(bytes: Uint8Array, header: BinkHeader): BinkTrack[] {
+    const count = header.audioTracks, start = header.tracksAt;
+    if (count > MAX_TRACKS || start + count * BYTES_PER_TRACK > bytes.length) return [];
     const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    return Array.from({ length: count }, (_, i) => v.getUint32(start + i * 4, true));
+    const read = (field: number, i: number): number => v.getUint32(start + (field * count + i) * 4, true);
+    return Array.from({ length: count }, (_, i) => ({ maxSize: read(0, i), type: read(1, i), id: read(2, i) }));
 }
 
 /** bink.h BinkGetKeyFrame flags. */
