@@ -1,7 +1,6 @@
 import type { VirtualFileSystem } from "../../runtime/filesystem/vfs";
 import type { Guest } from "../guest";
 import type { FileSharing } from "./file-sharing";
-import type { FileTimeStore } from "./file-times";
 
 export const FILE_NOT_FOUND = 2, PATH_NOT_FOUND = 3, ACCESS_DENIED = 5, INVALID_HANDLE = 6, NOT_ENOUGH_MEMORY = 8;
 export const NOT_SAME_DEVICE = 17, NO_MORE_FILES = 18, SHARING_VIOLATION = 32, NOT_SUPPORTED = 50, FILE_EXISTS = 80;
@@ -28,7 +27,6 @@ export interface FileHandles {
 export interface FileGuest extends Guest {
     readonly files: VirtualFileSystem;
     readonly sharing: FileSharing;
-    readonly times: FileTimeStore;
     readonly handles: FileHandles;
     /**
      * The calling thread waits for `work`, which resolves to the error, 0 for success, or throws what the

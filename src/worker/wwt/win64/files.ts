@@ -2,13 +2,14 @@ import { debugOutputRing } from "../../core/diagnostics/debug-output-ring";
 import { decodeAnsiString, EmulatorConfig, encodeAnsiString } from "../../core/emulator-config-manager";
 import { LogCategory, Logger } from "../../core/logger";
 import type { System } from "../../core/system";
+import { fileTimesOf } from "../../runtime/filesystem/file-time";
 import type { VfsFileHandle } from "../../runtime/filesystem/vfs";
 import { PARKED, type Guest } from "../../winapi/guest";
 import { FILE_ATTRIBUTE_EXPORTS } from "../../winapi/kernel32/attributes";
 import { DIRECTORY_EXPORTS } from "../../winapi/kernel32/directories";
 import { storageError, type FileGuest } from "../../winapi/kernel32/file-guest";
 import { FileSharing, SHARE_DELETE, SHARE_READ, SHARE_WRITE, type Opening } from "../../winapi/kernel32/file-sharing";
-import { fileTimeNow, FileTimeStore, type FileTimes } from "../../winapi/kernel32/file-times";
+
 import { FIND_EXPORTS } from "../../winapi/kernel32/find";
 import { FILE_MOVE_EXPORTS } from "../../winapi/kernel32/moves";
 import { FILE_NAME_EXPORTS, readName } from "../../winapi/kernel32/names";
@@ -26,16 +27,13 @@ const GENERIC_READ = 0x80000000, GENERIC_WRITE = 0x40000000, GENERIC_ALL = 0x100
 const READ_DATA = 1, WRITE_DATA = 2, APPEND_DATA = 4, WRITE_ATTRIBUTES = 0x100, DELETE = 0x10000;
 const CREATE_NEW = 1, CREATE_ALWAYS = 2, OPEN_ALWAYS = 4, TRUNCATE_EXISTING = 5;
 const OVERLAPPED = 0x40000000, SEQUENTIAL_SCAN = 0x08000000, DELETE_ON_CLOSE = 0x04000000;
-const NEVER_UPDATE_TIME = 0xffff_ffff_ffff_ffffn;
+
 
 type Result = number | bigint;
 type Operation = () => Result | Promise<Result>;
 
 interface OpenFile extends Opening {
     handle: VfsFileHandle;
-    times: FileTimes;
-    freezeAccess?: boolean;
-    freezeWrite?: boolean;
     pending?: Promise<Result>;
 }
 
@@ -87,7 +85,7 @@ export function installWin64Files(machine: Win64Machine, system: Pick<System, "f
     }
 
     const guest: FileGuest = {
-        ...caller, files: fs, sharing: new FileSharing(), times: new FileTimeStore(),
+        ...caller, files: fs, sharing: new FileSharing(),
         handles: { add: object => handles.add(object), get: handle => handles.object(handle), close: handle => { handles.close(handle); } },
         settle(work) {
             const { teb } = machine.call;
@@ -133,9 +131,7 @@ export function installWin64Files(machine: Win64Machine, system: Pick<System, "f
         const handle = fs.openSync(full, access, mode);
         if (!handle) return fail(c, fs.classifyOpenFailure(full, mode), INVALID_HANDLE);
         handle.sequentialFlag = !!(flags & SEQUENTIAL_SCAN);
-        const times = guest.times.opened(full, existing);
-        if (existing && (mode === CREATE_ALWAYS || mode === TRUNCATE_EXISTING)) times.write = fileTimeNow();
-        const file: OpenFile = { handle, rights, share, times }, leave = guest.sharing.enter(full, file);
+        const file: OpenFile = { handle, rights, share }, leave = guest.sharing.enter(full, file);
         const h = handles.create("file", file, () => {
             function release() {
                 leave();
@@ -175,8 +171,7 @@ export function installWin64Files(machine: Win64Machine, system: Pick<System, "f
         function done(size: number): Result {
             if (!mounted()) return failure(memory, teb, OPERATION_ABORTED);
             if (size < 0 || (write && size !== length)) return failure(memory, teb, write ? DISK_FULL : IO_ERROR);
-            if (size && write && !file!.freezeWrite) file!.times.write = fileTimeNow();
-            if (size && !write && !file!.freezeAccess) file!.times.access = fileTimeNow();
+
             memory.set32(count, size);
             return 1;
         }
@@ -248,26 +243,20 @@ export function installWin64Files(machine: Win64Machine, system: Pick<System, "f
     kernel("GetFileTime", c => {
         const file = fileOf(c.arg(0));
         if (!file) return fail(c, BAD_HANDLE);
-        const creation = c.arg(1), access = c.arg(2), write = c.arg(3);
+        const creation = c.arg(1), access = c.arg(2), write = c.arg(3), times = fileTimesOf(fs.statEntry(file.handle.path));
         if ((creation && !memory.valid(creation, 8, WRITE)) || (access && !memory.valid(access, 8, WRITE)) ||
             (write && !memory.valid(write, 8, WRITE))) return fail(c, NOACCESS);
-        if (creation) memory.set64(creation, file.times.creation);
-        if (access) memory.set64(access, file.times.access);
-        if (write) memory.set64(write, file.times.write);
+        if (creation) memory.set64(creation, times.creation);
+        if (access) memory.set64(access, times.access);
+        if (write) memory.set64(write, times.write);
         return 1;
     });
     kernel("SetFileTime", c => {
         const file = fileOf(c.arg(0));
         if (!file) return fail(c, BAD_HANDLE);
         if (!(file.handle.access & (GENERIC_WRITE | GENERIC_ALL | WRITE_ATTRIBUTES))) return fail(c, DENIED);
-        const creation = c.arg(1) && memory.u64(c.arg(1));
-        const access = c.arg(2) && memory.u64(c.arg(2));
-        const write = c.arg(3) && memory.u64(c.arg(3));
-        if (creation && creation !== NEVER_UPDATE_TIME) file.times.creation = creation;
-        if (access === NEVER_UPDATE_TIME) file.freezeAccess = true;
-        else if (access) file.times.access = access;
-        if (write === NEVER_UPDATE_TIME) file.freezeWrite = true;
-        else if (write) file.times.write = write;
+        const given = (address: bigint) => address && memory.u64(address);
+        fs.setTimesByHandle(file.handle, { creation: given(c.arg(1)), access: given(c.arg(2)), write: given(c.arg(3)) });
         return 1;
     });
     // The worker has redirected output and no console in its parent process.

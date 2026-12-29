@@ -22,6 +22,8 @@ import { countScanfSlots, scanfCore, scanfText } from "./crt-scanf";
 import { invokeGuestVoidChain } from "./crt-callback-chain";
 import { enterGuestLock, leaveGuestLock } from "./crt-guest-lock";
 import { runGuestRoutine } from "../core/thunking/guest-routine";
+import { System } from "../core/system";
+import { fileTimeNow, fileTimeOfUnix } from "../runtime/filesystem/file-time";
 import type { ThunkImplementation, ThunkResult } from "../core/thunking/thunk-dispatcher";
 import type { Process } from "../core/process";
 
@@ -91,6 +93,7 @@ const EXCEPTION_DATA_WHAT = 0;
 const EXCEPTION_DATA_DOFREE = 4;
 
 /** errno values used below (errno.h). */
+const ENOENT = 2;
 const EACCES = 13;
 const EINVAL = 22;
 const ENOMEM = 12;
@@ -515,13 +518,18 @@ export function registerUcrtExports(exports: Record<string, ThunkImplementation>
 
     // ==================== time: the __time64_t forms ====================
 
-    /**
-     * Setting a file's timestamps. The OPFS-backed VFS records no mtime of its own, so
-     * there is nothing to set and this reports failure rather than claiming success —
-     * callers treat it as an advisory step and continue.
-     */
-    exports["_utime64"] = exports["_utime"] = exports["_utime32"] = () => {
-        host.setErrno(EACCES);
-        return -1;
+    /** `times` is the time of access and the one of the last write. Without it both are now. */
+    const setFileTimes = (size: 4 | 8): ThunkImplementation => (_ctx, _mem, args) => {
+        const { fileSystem } = System.getInstance(), path = host.readCString(args[0] ?? 0, 260), times = args[1] ?? 0;
+        if (!fileSystem.fileExists(path)) {
+            host.setErrno(fileSystem.directoryExists(path) ? EACCES : ENOENT);
+            return -1;
+        }
+        const read = (address: number): bigint => fileTimeOfUnix(BigInt((Mem.readUint32(address) ?? 0) >>> 0)
+            | BigInt(size === 4 ? (Mem.readInt32(address) ?? 0) >> 31 : Mem.readInt32(address + 4) ?? 0) << 32n);
+        fileSystem.setTimes(path, { creation: 0n, access: times ? read(times) : fileTimeNow(), write: times ? read(times + size) : fileTimeNow() });
+        return 0;
     };
+    exports["_utime"] = exports["_utime32"] = setFileTimes(4);
+    exports["_utime64"] = setFileTimes(8);
 }

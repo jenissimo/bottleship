@@ -3,9 +3,10 @@
 
 import { type HleDispatcher, ThunkImplementation, FastPathImplementation } from '../../../core/thunking/thunk-dispatcher';
 import { TimeService } from '../../../runtime/time';
-import { fileTimeOf } from '../../../runtime/filesystem/file-time';
-import { publishFsChange, FILE_NOTIFY_CHANGE_CREATION, FILE_NOTIFY_CHANGE_LAST_ACCESS, FILE_NOTIFY_CHANGE_LAST_WRITE } from '../../../runtime/filesystem/fs-change';
+import { fileTimesOf } from '../../../runtime/filesystem/file-time';
+import type { VfsFileHandle } from '../../../runtime/filesystem/vfs';
 import { Logger, LogCategory } from '../../../core/logger';
+import { Mem } from '../../../core/memory/mem-accessor';
 import { System } from '../../../core/system';
 import { WAIT_BLOCKED_NO_SWITCH, WAIT_IO_COMPLETION } from '../../../core/scheduler/types';
 import { deliverPendingApcs } from '../sync';
@@ -345,13 +346,12 @@ function initTimeFunctions(): void {
 
         const system = System.getInstance();
         const path = system.resourceProvider.getFileHandle(hFile >>> 0)?.vfsHandle?.path;
-        const time = fileTimeOf(path ? system.fileSystem.statEntry(path) : null);
+        const { creation, access, write } = fileTimesOf(path ? system.fileSystem.statEntry(path) : null);
         const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        for (const ptr of [lpCreationTime, lpLastAccessTime, lpLastWriteTime]) {
-            if (ptr && ptr + 8 <= mem.length) {
-                view.setBigUint64(ptr, time, true);
-            }
-        }
+        const give = (ptr: number, time: bigint) => { if (ptr && ptr + 8 <= mem.length) view.setBigUint64(ptr, time, true); };
+        give(lpCreationTime, creation);
+        give(lpLastAccessTime, access);
+        give(lpLastWriteTime, write);
 
         return 1; // TRUE
     };
@@ -518,12 +518,10 @@ function initTimeFunctions(): void {
         Logger.verbose(LogCategory.KERNEL32,
             `SetFileTime(hFile=0x${hFile.toString(16)}, create=${lpCreationTime ? '0x' + lpCreationTime.toString(16) : 'NULL'}, access=${lpLastAccessTime ? '0x' + lpLastAccessTime.toString(16) : 'NULL'}, write=${lpLastWriteTime ? '0x' + lpLastWriteTime.toString(16) : 'NULL'})`);
 
-        // Timestamps are not stored; the change is still published, as NT reports it.
-        const fh = System.getInstance().resourceProvider.getFileHandle(hFile) as { vfsHandle?: { path: string } } | null;
-        if (fh?.vfsHandle) {
-            publishFsChange(fh.vfsHandle.path, (lpCreationTime ? FILE_NOTIFY_CHANGE_CREATION : 0)
-                | (lpLastAccessTime ? FILE_NOTIFY_CHANGE_LAST_ACCESS : 0) | (lpLastWriteTime ? FILE_NOTIFY_CHANGE_LAST_WRITE : 0));
-        }
+        const { resourceProvider, fileSystem } = System.getInstance();
+        const file = (resourceProvider.getFileHandle(hFile) as { vfsHandle?: VfsFileHandle } | null)?.vfsHandle;
+        const given = (address: number) => address === 0 ? 0n : BigInt(Mem.readUint32(address) ?? 0) | BigInt(Mem.readUint32(address + 4) ?? 0) << 32n;
+        if (file) fileSystem.setTimesByHandle(file, { creation: given(lpCreationTime), access: given(lpLastAccessTime), write: given(lpLastWriteTime) });
         return 1; // TRUE
     };
 

@@ -1,5 +1,6 @@
 /** DeleteFile, CopyFile and MoveFile. The storage cannot rename a file, so a move is a copy and a deletion. */
 import { LogCategory, Logger } from "../../core/logger";
+import { fileTimesOf } from "../../runtime/filesystem/file-time";
 import type { VfsEntry, VirtualFileSystem } from "../../runtime/filesystem/vfs";
 import { ansiAndWide, fail, type SharedExports } from "../guest";
 import {
@@ -7,7 +8,6 @@ import {
     NOT_SUPPORTED, OPEN_EXISTING, OPERATION_ABORTED, SHARING_VIOLATION, storageError, type FileGuest,
 } from "./file-guest";
 import { SHARE_DELETE, SHARE_READ, SHARE_WRITE } from "./file-sharing";
-import { fileTimeNow } from "./file-times";
 import { entryAt, readName } from "./names";
 
 const REPLACE_EXISTING = 1, COPY_ALLOWED = 2, WRITE_THROUGH = 8;
@@ -73,20 +73,17 @@ const note = (what: string, error: number): number => {
 };
 
 const deleteFile = (wide: boolean) => (guest: FileGuest, name: number): number => {
-    const { files, sharing, times } = guest, text = readName(guest, name, wide);
+    const { files, sharing } = guest, text = readName(guest, name, wide);
     if (text === undefined) return 0;
     const path = files.resolvePath(text), what = `DeleteFile("${path}")`, entry = entryAt(files, path);
     if (!entry || entry.kind === "dir") return fail(guest, note(what, entry ? ACCESS_DENIED : files.missingError(path)));
     const release = sharing.claim(path);
     if (!release) return fail(guest, note(what, SHARING_VIOLATION));
-    return guest.settle(files.deleteFile(path).then(deleted => {
-        if (deleted) times.forget(path);
-        return note(what, deleted ? 0 : ACCESS_DENIED);
-    }).finally(release));
+    return guest.settle(files.deleteFile(path).then(deleted => note(what, deleted ? 0 : ACCESS_DENIED)).finally(release));
 };
 
 const copyFile = (wide: boolean) => (guest: FileGuest, from: number, to: number, failIfExists: number): number => {
-    const { files, sharing, times } = guest, name = readName(guest, from, wide);
+    const { files, sharing } = guest, name = readName(guest, from, wide);
     const newName = name === undefined ? undefined : readName(guest, to, wide);
     if (name === undefined || newName === undefined) return 0;
     const source = files.resolvePath(name), target = files.resolvePath(newName), what = `CopyFile("${source}", "${target}")`;
@@ -97,16 +94,15 @@ const copyFile = (wide: boolean) => (guest: FileGuest, from: number, to: number,
     const readable = sharing.admits(source, { rights: SHARE_READ, share: SHARE_READ | SHARE_WRITE | SHARE_DELETE });
     const release = readable && source.toLowerCase() !== target.toLowerCase() ? sharing.claim(target) : undefined;
     if (!release) return fail(guest, note(what, SHARING_VIOLATION));
-    const { write } = times.of(entry);
+    const { write } = fileTimesOf(entry);
     return guest.settle(copyContents(files, source, entry.size, target, failIfExists === 0).then(failed => {
-        const now = fileTimeNow();
-        if (!failed) times.give(target, { creation: now, access: now, write });
+        if (!failed) files.setTimes(target, { creation: 0n, access: 0n, write });
         return note(what, failed);
     }).finally(release));
 };
 
 function move(guest: FileGuest, from: number, to: number, flags: number, wide: boolean): number {
-    const { files, sharing, times } = guest, name = readName(guest, from, wide);
+    const { files, sharing } = guest, name = readName(guest, from, wide);
     if (name === undefined) return 0;
     if (flags & ~(REPLACE_EXISTING | COPY_ALLOWED | WRITE_THROUGH)) return fail(guest, NOT_SUPPORTED);
     const newName = readName(guest, to, wide);
@@ -121,15 +117,13 @@ function move(guest: FileGuest, from: number, to: number, flags: number, wide: b
     if (error) return fail(guest, note(what, error));
     const release = sharing.claim(source, target);
     if (!release) return fail(guest, note(what, SHARING_VIOLATION));
-    const generation = files.mountGeneration, kept = times.of(entry), { size } = entry;
+    const generation = files.mountGeneration, kept = fileTimesOf(entry), { size } = entry;
     async function run(): Promise<number> {
         const failed = await copyContents(files, source, size, target, overwrite);
         if (failed) return failed;
         if (files.mountGeneration !== generation) return OPERATION_ABORTED;
-        times.give(target, kept);
-        if (!await files.deleteFile(source)) return ACCESS_DENIED;
-        times.forget(source);
-        return 0;
+        files.setTimes(target, kept);
+        return await files.deleteFile(source) ? 0 : ACCESS_DENIED;
     }
     return guest.settle(run().then(failed => note(what, failed)).finally(release));
 }

@@ -26,6 +26,7 @@ describe("crt-vc9-io", () => {
             fseek: () => 0,
             ftell: () => 42,
             filelength: () => 100,
+            pathOf: () => undefined,
             malloc: (n) => {
                 const p = 0x2000;
                 return p + n;

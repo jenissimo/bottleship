@@ -1,5 +1,6 @@
 import { LogCategory, Logger } from "../../core/logger";
 import { FILE_NOTIFY_CHANGE_ATTRIBUTES, publishFsChange } from "../../runtime/filesystem/fs-change";
+import { fileTimesOf } from "../../runtime/filesystem/file-time";
 import type { VfsEntry } from "../../runtime/filesystem/vfs";
 import { ansiAndWide, fail, type SharedExports } from "../guest";
 import { ARCHIVE, DIRECTORY, INVALID_PARAMETER, NOACCESS, type FileGuest } from "./file-guest";
@@ -11,7 +12,7 @@ const ATTRIBUTE_DATA_BYTES = 36;
 
 /** The entry has been checked to fit. */
 export function giveAttributeData(guest: FileGuest, address: number, entry: VfsEntry): void {
-    const { creation, access, write } = guest.times.of(entry), size = entry.kind === "dir" ? 0 : entry.size;
+    const { creation, access, write } = fileTimesOf(entry), size = entry.kind === "dir" ? 0 : entry.size;
     const to = guest.memory.data();
     to.setUint32(address, entry.kind === "dir" ? DIRECTORY : ARCHIVE, true);
     to.setBigUint64(address + 4, creation, true);

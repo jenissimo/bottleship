@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, spyOn, test } from 'bun:test';
+import { afterAll, afterEach, describe, expect, spyOn, test } from 'bun:test';
 import { System } from '../../src/worker/core/system';
 import { Msvcrt } from '../../src/worker/modules/msvcrt';
 import { CHILD_IO_BYTES, createChildVfsServer } from '../../src/worker/core/child-vfs';
@@ -8,6 +8,7 @@ import {
 } from '../../src/worker/core/child-process';
 import { VirtualFileSystem } from '../../src/worker/runtime/filesystem/vfs';
 import type { ZipArchive, ZipEntry } from '@bottleship/formats/zip';
+import { installFakeOpfs } from './fixtures/fake-opfs';
 
 afterEach(async () => { await stopChildProcesses(); setChildSessionPublisher(undefined); });
 
@@ -408,14 +409,19 @@ describe('helper or session', () => {
 });
 
 describe('child filesystem ownership', () => {
+    const { navigator } = globalThis;
+    afterAll(() => { (globalThis as unknown as { navigator: unknown }).navigator = navigator; });
+
     test('real worker transport preserves bytes, readInto guards, cursors and async contracts', async () => {
         const bytes = Uint8Array.from({ length: 150_000 }, (_, index) => index & 255);
         const vfs = filesystem(bytes);
+        installFakeOpfs();
+        await vfs.initOverlay('test:child-transport');
         const held: string[] = [];
         vfs.holdFlush = path => { held.push(path); };
         vfs.holdFlushUnlessRepeated = path => { held.push(path); };
         const buffer = new SharedArrayBuffer(CHILD_IO_BYTES);
-        const serve = createChildVfsServer(vfs, buffer);
+        const serve = createChildVfsServer(vfs, buffer), times = { creation: 1n, access: 2n, write: 0x1234_5678_9abc_def0n };
         const worker = new Worker(new URL('./fixtures/child-vfs-worker.ts', import.meta.url).href);
         try {
             const result = await new Promise<any>((resolve, reject) => {
@@ -428,7 +434,7 @@ describe('child filesystem ownership', () => {
                 worker.postMessage({ buffer });
             });
             expect(result).toEqual({ type: 'done', isPromise: true, size: 140_000, mismatch: -1,
-                position: 140_000, duplicatePosition: 50, read: 8, cwd: 'C:\\',
+                position: 140_000, duplicatePosition: 50, read: 8, cwd: 'C:\\', times: [times, times],
                 target: [0xee, 0xee, 42, 43, 44, 45, 46, 47, 48, 49, 0xee, 0xee] });
             expect(held).toEqual(['C:\\closed.dat', 'C:\\closed-by-crt.dat']);
         } finally { worker.terminate(); }

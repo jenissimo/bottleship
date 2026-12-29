@@ -40,7 +40,7 @@ import { ensureNativeCBsearch } from "./crt-cbsearch";
 import { LARGE_IO_TRACE_ENABLED, traceLargeRead } from "../core/diagnostics/large-io-trace";
 import { CRT_LOCK_COUNT, registerVc9AbiExports, type Vc9AbiState } from "./crt-vc9-abi";
 import { captureVc9IoStatics, openFindHandleCount, registerVc9IoExports, resetVc9TimeStatics, restoreVc9IoStatics, fillStatStruct, STAT32_OFFSETS, type Vc9IoStatics } from "./crt-vc9-io";
-import { unixTimeOf } from "../runtime/filesystem/file-time";
+import { unixTimesOf } from "../runtime/filesystem/file-time";
 import { registerVc9SetjmpExports } from "./crt-vc9-setjmp";
 import { CI_X87_LEAVES, registerCrtMathExports } from "./crt-math";
 import { captureCrtTimeStatics, registerCrtTimeExports, resetCrtTimeStatics, restoreCrtTimeStatics, type CrtTimeStatics } from "./crt-time";
@@ -1053,6 +1053,7 @@ export class Msvcrt implements IModule {
             ftell: (a: number) => this.ftell(a),
             tell: (a: number) => this.tell(a),
             filelength: (a: number) => this.filelength(a),
+            pathOf: (fd: number) => this.fds.get(fd)?.path,
             malloc: (n: number) => this.malloc(n),
             writeCString: (p: number, v: string) => this.writeCString(p, v),
             memset: (p: number, v: number, n: number) => this.memset(p, v, n),
@@ -2437,7 +2438,7 @@ export class Msvcrt implements IModule {
             return -1;
         }
         fillStatStruct(structPtr, STAT32_OFFSETS, 36, vfs.getFileSize(path), false,
-            (p, v, n) => this.memset(p, v, n), unixTimeOf(vfs.statEntry(path)));
+            (p, v, n) => this.memset(p, v, n), unixTimesOf(vfs.statEntry(path)));
         return 0;
     }
 
