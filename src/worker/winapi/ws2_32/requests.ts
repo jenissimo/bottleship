@@ -32,8 +32,8 @@ export interface SocketRequest {
     readonly socket: number;
     /** Where the OVERLAPPED is, which the program can write to. */
     readonly overlapped: number;
-    /** Of the requests in one lane, the one that was made first ends first. */
-    readonly lane: "read" | "urgent" | "write" | "control";
+    /** Of the requests in one lane, the one that was made first ends first. Without a lane a request waits for no other. */
+    readonly lane?: "read" | "urgent" | "write" | "control";
     readonly purpose?: WsaIoPurpose;
     /** The socket that AcceptEx gives the connection to. */
     readonly target?: number;
@@ -143,7 +143,7 @@ export class SocketRequests {
             observers: [], binding: posts ? ports.of(file) : undefined,
             work: { run: given.begin(own, (leases[1] ?? leases[0]!).table), leases, generation: own.generation },
         };
-        const isNext = ![...live.values()].some(other => !other.over && other.file.id === file.id && other.given.lane === given.lane);
+        const isNext = !given.lane || ![...live.values()].some(other => !other.over && other.file.id === file.id && other.given.lane === given.lane);
         live.delete(overlapped);
         live.set(overlapped, request);
         let outcome: Outcome | undefined;
@@ -251,16 +251,16 @@ export class SocketRequests {
     }
 
     private advance(request: Live, blocked: Set<string>): void {
-        const { given: { socket, lane, target }, file: { id }, connected } = request, { run, leases: [own, other] } = request.work!, key = id + lane;
+        const { given: { socket, lane, target }, file: { id }, connected } = request, { run, leases: [own, other] } = request.work!, key = lane && id + lane;
         if (!own!.table.isValid(socket) || (other && !other.table.isValid(target!))) {
             this.finish(request, connected ? { bytes: 0, status: STATUS_CONNECTION_ABORTED, error: WSA.ECONNABORTED } : { bytes: 0, error: OPERATION_ABORTED }, false);
-        } else if (!blocked.has(key)) {
+        } else if (!key || !blocked.has(key)) {
             try {
                 this.finish(request, run(), false);
             } catch (error) {
                 if (!(error instanceof WsaFailure)) throw error;
-                if (wouldBlock(error)) blocked.add(key);
-                else this.finish(request, { bytes: 0, error: error.code, status: statusOfFailure(error.code, request.type) }, false);
+                if (!wouldBlock(error)) this.finish(request, { bytes: 0, error: error.code, status: statusOfFailure(error.code, request.type) }, false);
+                else if (key) blocked.add(key);
             }
         }
     }

@@ -44,8 +44,9 @@ function acceptEx(
     if (received) probe(memory, received, 4, true);
     probeOverlapped(guest, overlapped);
     const local = buffer + length, remote = local + localRoom;
+    // A client that sends nothing keeps its own request waiting, and nobody else.
     return issue(guest, {
-        socket: listener, target, overlapped, lane: "read", purpose: "accept",
+        socket: listener, target, overlapped, purpose: "accept",
         begin(incoming, targets) {
             let accepted = false;
             return underway(() => {

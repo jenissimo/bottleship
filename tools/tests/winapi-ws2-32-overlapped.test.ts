@@ -10,7 +10,7 @@ import { installFakeOpfs } from "./fixtures/fake-opfs";
 import { guestRigs, type GuestRig } from "./helpers/both-abis";
 import { mountShipped } from "./helpers/shipped-files";
 
-const INET = 2, STREAM = 1, DATAGRAM = 2;
+const INET = 2, STREAM = 1, DATAGRAM = 2, MSG_WAITALL = 8;
 const FAILED = 0xffffffff, NOTHING = 0xa5a5a5a5;
 const PENDING = 0x103, CANCELLED = 0xc0000120, INCOMPLETE = 996, IO_PENDING = 997;
 const LOOPBACK = [127, 0, 0, 1];
@@ -99,8 +99,8 @@ describe("overlapped socket calls", () => {
             return array;
         };
         /** WSARecv into a buffer of its own. */
-        const receive = (socket: number, { length = 8, event = 0, request = overlapped(event), routine = 0 } = {}) => {
-            const buffer = rig.data(length), count = number(NOTHING), flags = number(0);
+        const receive = (socket: number, { length = 8, event = 0, request = overlapped(event), routine = 0, flags: given = 0 } = {}) => {
+            const buffer = rig.data(length), count = number(NOTHING), flags = number(given);
             const said = answer("WSARecv", socket, buffers([buffer, length]), 1, count, flags, request, routine);
             return { said, request, buffer, count: () => rig.memory.u32(count) };
         };
@@ -165,6 +165,17 @@ describe("overlapped socket calls", () => {
             await rig.settle();
             expect([read(first.buffer, 2), read(second.buffer, 1)]).toEqual(["ab", "c"]);
             expect([stateOf(first.request), stateOf(second.request)]).toEqual([[0, 2], [0, 1]]);
+        });
+
+        test("a request for all of its bytes keeps the next one waiting", async () => {
+            const { client, server } = connected(), all = receive(server, { length: 4, flags: MSG_WAITALL }), next = receive(server);
+            rig.call("send", client, text("abc"), 3, 0);
+            await rig.settle();
+            expect([stateOf(all.request), stateOf(next.request)]).toEqual([[PENDING, OLD_COUNT], [PENDING, OLD_COUNT]]);
+            rig.call("send", client, text("de"), 2, 0);
+            await rig.settle();
+            expect([stateOf(all.request), stateOf(next.request)]).toEqual([[0, 4], [0, 1]]);
+            expect([read(all.buffer, 4), read(next.buffer, 1)]).toEqual(["abcd", "e"]);
         });
 
         test("a thread can wait for the result of one request", async () => {
@@ -292,8 +303,10 @@ describe("overlapped socket calls", () => {
                 await rig.settle();
                 expect(receive(server, { request }).said).toEqual([FAILED, IO_PENDING]);
                 expect(take(completions)).toEqual([1, undefined, 3, request]);
-                // The packet is that of the first request, and the OVERLAPPED belongs to the second.
-                expect(stateOf(request)[0]).toBe(0);
+                rig.call("send", client, text("de"), 2, 0);
+                await rig.settle();
+                expect(take(completions)).toEqual([1, undefined, 2, request]);
+                expect(stateOf(request)).toEqual([0, 2]);
             });
         });
 
@@ -334,6 +347,35 @@ describe("overlapped socket calls", () => {
                 expect(rig.memory.bytes(rig.memory.pointer(remote), 16)).toEqual(rig.memory.bytes(own, 16));
                 expect(answer("send", accepted, text("back"), 4, 0)).toEqual([4, 0]);
                 expect(rig.call("recv", client, rig.data(8), 8, 0)).toBe(4);
+            });
+
+            test("a client that sends nothing keeps only its own AcceptEx waiting", async () => {
+                const { listener, name } = listening(), accept = extension("AcceptEx");
+                const accepting = [0, 1].map(() => {
+                    const target = rig.call("socket", INET, STREAM, 0), block = rig.data(8 + 64), request = overlapped();
+                    expect(answer(accept, listener, target, block, 8, 32, 32, 0, request)).toEqual([0, IO_PENDING]);
+                    return { target, block, request };
+                });
+                const clients = [0, 1].map(() => {
+                    const client = rig.call("socket", INET, STREAM, 0);
+                    expect(rig.call("connect", client, name, 16)).toBe(0);
+                    return client;
+                });
+                rig.call("send", clients[1]!, text("two"), 3, 0);
+                await rig.settle();
+                expect(accepting.map(({ request }) => stateOf(request))).toEqual([[PENDING, OLD_COUNT], [0, 3]]);
+                rig.call("send", clients[0]!, text("first"), 5, 0);
+                await rig.settle();
+                expect([stateOf(accepting[0]!.request), read(accepting[0]!.block, 5)]).toEqual([[0, 5], "first"]);
+            });
+
+            test("the packet tells how a call has ended that is over at once", async () => {
+                const { name } = listening(), { socket } = bound(STREAM), completions = bind(socket), request = overlapped();
+                expect(answer(extension("ConnectEx"), socket, name, 16, 0, 0, 0, request)).toEqual([0, IO_PENDING]);
+                await rig.settle();
+                expect(stateOf(request)).toEqual([PENDING, OLD_COUNT]);
+                expect(take(completions)).toEqual([1, undefined, 0, request]);
+                expect(stateOf(request)).toEqual([0, 0]);
             });
 
             test("ConnectEx needs a bound socket, and learns later that nobody listens", async () => {
