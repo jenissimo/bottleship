@@ -33,6 +33,9 @@ const NUMBER_OF_SECTIONS = 2;
 /** Section table sits right after the NT headers; .text starts at the first page. */
 const SECTION_TABLE_OFFSET = NT_HEADERS_OFFSET + 4 + 20 + SIZEOF_OPTIONAL_HEADER32;
 const SIZE_OF_HEADERS = 0x400;
+/** The null entry that ends a table of imports, in the free part of the headers. */
+const IMPORT_TABLE_RVA = 0x200;
+const SIZEOF_IMPORT_DESCRIPTOR = 20;
 const TEXT_RVA = 0x1000;
 const SECTION_ALIGNMENT = 0x1000;
 const FILE_ALIGNMENT = 0x200;
@@ -234,6 +237,10 @@ export function buildHleModuleImage(
     view.setUint32(oh + 0x5c, 16, true);                          // NumberOfRvaAndSizes
     view.setUint32(oh + 0x60, exports.length > 0 ? edataRva : 0, true);   // DataDirectory[EXPORT].VirtualAddress
     view.setUint32(oh + 0x64, exports.length > 0 ? edataSize : 0, true);  // DataDirectory[EXPORT].Size
+    // A DLL of Windows has a table of imports. Mod loaders that patch it take the number of
+    // entries to be Size / 20 - 1, so without a table they read until memory ends.
+    view.setUint32(oh + 0x68, IMPORT_TABLE_RVA, true);            // DataDirectory[IMPORT].VirtualAddress
+    view.setUint32(oh + 0x6c, SIZEOF_IMPORT_DESCRIPTOR, true);    // DataDirectory[IMPORT].Size
 
     writeSection(view, bytes, SECTION_TABLE_OFFSET, ".text", TEXT_RVA, textSize,
         IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ);
