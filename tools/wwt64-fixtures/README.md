@@ -184,6 +184,18 @@ Escape and COM teardown. The two static scenes require byte-exact native RGBA.
 The second run switches from x64 D3D11 to i386 and back to x64 D3D10, then runs
 the module and callback test. Results and PNGs are written under `logs/astra64/`.
 
+The same programs as 32-bit ones need `-X86` in both scripts. Their bundles ask for
+Direct3D 10-11 and report Windows 7. The run compares the static scenes with the same
+native captures and checks input, exit, object lifetime and the numbers of draws and presents.
+
+```powershell
+./tools/wwt64-fixtures/build.ps1 -Standalone -X86
+./tools/wwt64-fixtures/build.ps1 -Standalone -X86 -Game
+./tools/wwt64-fixtures/build.ps1 -Standalone -X86 -Indexed
+./tools/wwt64-fixtures/pack.ps1 -Root $env:BS_WIN64_FIXTURES -X86
+bun tools/wwt64-fixtures/win32.harness.ts
+```
+
 To play the standalone game from the bare emulator, open `?game=dev` on the
 running server and load `G:/playable/astra64/game-d3d11.wgb` with Load File.
 For a single automated run use `bun tools/wwt64-fixtures/wgb.harness.ts game-d3d11`.

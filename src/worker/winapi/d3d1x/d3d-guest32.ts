@@ -15,15 +15,16 @@ const turn = (interval: number) => framePacer.tryReleasePresent(interval) ? unde
 /** Direct3D 10 and 11 for one i386 program, with the functions of each DLL by its name. */
 export function direct3D32(process: Process, source: D3D1xSink | D3D1xDeviceSource) {
     const guest = new ComGuest32(process, "d3d1x");
-    const { stats, exports } = createD3D1x(guest, source, window => deviceWindowClientSize(window) ?? undefined, turn);
-    const dlls: Record<string, Record<string, ThunkImplementation>> = {};
-    for (const [dll, table] of Object.entries(exports)) dlls[dll.replace(".dll", "")] = exports32<ComGuest32>(table, guest);
-    return { stats, dlls };
+    const { stats, exports: tables } = createD3D1x(guest, source, window => deviceWindowClientSize(window) ?? undefined, turn);
+    const exports: Record<string, Record<string, ThunkImplementation>> = {};
+    for (const [dll, table] of Object.entries(tables)) exports[dll.replace(".dll", "")] = exports32<ComGuest32>(table, guest);
+    return { stats, exports };
 }
 
 /** The same on the canvas of the emulator. */
 export function startDirect3D(process: Process) {
     const screen = new D3D1xPresenter(System.getInstance());
     screen.onFailure = error => Logger.error(LogCategory.COM, `Direct3D 10-11: ${error.message}`);
-    return { ...direct3D32(process, screen), dispose: () => screen.dispose() };
+    const { stats, exports } = direct3D32(process, screen);
+    return { exports, status: () => ({ com: { ...stats }, gpu: screen.getCounters() }), dispose: () => screen.dispose() };
 }

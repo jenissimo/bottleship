@@ -165,7 +165,7 @@ import { Imm32 } from "./modules/imm32";
 import { Msimg32 } from "./modules/msimg32";
 import { Wing32 } from "./modules/wing32";
 import { D3dxof } from "./modules/d3dxof";
-import { direct3D10Modules } from "./modules/direct3d10";
+import { Direct3D10 } from "./modules/direct3d10";
 import { Uxtheme } from "./modules/uxtheme";
 import { Wintrust } from "./modules/wintrust";
 import { Crypt32 } from "./modules/crypt32";
@@ -3046,7 +3046,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       const msimg32 = new Msimg32();
       const wing32 = new Wing32();
       const d3dxof = new D3dxof();
-      const direct3d10 = direct3D10Modules();
+      const direct3d10 = new Direct3D10();
       const uxtheme = new Uxtheme();
       const wintrust = new Wintrust();
       const crypt32 = new Crypt32();
@@ -3138,7 +3138,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       msimg32.initialize(process);
       wing32.initialize(process);
       d3dxof.initialize(process);
-      for (const module of direct3d10) module.initialize(process);
+      direct3d10.initialize(process);
       uxtheme.initialize(process);
       wintrust.initialize(process);
       crypt32.initialize(process);
@@ -3227,7 +3227,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       process.registerModule(msimg32.name, msimg32);
       process.registerModule(wing32.name, wing32);
       process.registerModule(d3dxof.name, d3dxof);
-      for (const module of direct3d10) process.registerModule(module.name, module);
+      for (const dll of direct3d10.dlls) process.registerModule(dll.name, dll);
       process.registerModule(uxtheme.name, uxtheme);
       process.registerModule(wintrust.name, wintrust);
       process.registerModule(crypt32.name, crypt32);

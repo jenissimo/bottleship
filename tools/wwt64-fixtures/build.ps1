@@ -9,6 +9,7 @@ param(
     [switch]$Callbacks,
     [switch]$I386,
     [switch]$Standalone,
+    [switch]$X86,
     [switch]$Native,
     [ValidatePattern('^[0-7]+$')][string]$Inputs
 )
@@ -16,6 +17,7 @@ param(
 $ErrorActionPreference = "Stop"
 if ($Game -and ($Indexed -or $Resize)) { throw "Choose -Game, -Indexed or -Resize." }
 if ($Callbacks -and $I386) { throw "Choose either -Callbacks or -I386." }
+if ($X86 -and (!$Standalone -or $Native)) { throw "-X86 builds the standalone fixtures only." }
 if (($Callbacks -or $I386) -and ($Game -or $Indexed -or $Resize)) { throw "Build the probes separately from the Direct3D fixtures." }
 $hlsl = if ($Indexed -or $Resize) { "indexed.hlsl" } else { "triangle.hlsl" }
 if (!$SdkVersion) {
@@ -87,6 +89,8 @@ if ($Callbacks -or $I386) {
     return
 }
 
+$machine = if ($X86) { "x86" } else { "x64" }
+$triple = if ($X86) { "i686-pc-windows-msvc" } else { "x86_64-pc-windows-msvc" }
 foreach ($api in @(
     @{ Name = "d3d10";   Version = 100; Model = "4_0"; Entry = "D3D10CreateDeviceAndSwapChain" },
     @{ Name = "d3d10_1"; Version = 101; Model = "4_1"; Entry = "D3D10CreateDeviceAndSwapChain1" },
@@ -95,6 +99,7 @@ foreach ($api in @(
     $name = $api.Name
     $target = if ($Game) { "game-$name" } elseif ($Resize) { "resize-$name" } elseif ($Indexed) { "indexed-$name" } else { $name }
     if ($Standalone) { $target = "standalone-$target" }
+    if ($X86) { $target += "-x86" }
     $dir = "$PSScriptRoot\out\$target"
     $exe = "$dir.exe"
     New-Item -ItemType Directory -Path $dir -Force | Out-Null
@@ -108,7 +113,7 @@ foreach ($api in @(
     }
 
     $common = $includes + @(
-        "--target=x86_64-pc-windows-msvc", "/nologo", "/O2", "/GS-", "/Zl",
+        "--target=$triple", "/nologo", "/O2", "/GS-", "/Zl",
         "/DD3D_VERSION=$($api.Version)", "/I$dir", "/c"
     )
     $objects = @("$dir\triangle.obj")
@@ -138,8 +143,8 @@ foreach ($api in @(
         "/TC", "/std:c11", "$PSScriptRoot\triangle.c", "/Fo$dir\triangle.obj"
     ))
     Invoke-FixtureTool "$LlvmBin\lld-link.exe" ($objects + @(
-        "/machine:x64", "/subsystem:windows", "/entry:$entry", "/nodefaultlib", "/timestamp:0", "/base:0x400000",
-        "/libpath:$SdkRoot\Lib\$SdkVersion\um\x64", "$name.lib", "dxguid.lib", "/out:$exe"
+        "/machine:$machine", "/subsystem:windows", "/entry:$entry", "/nodefaultlib", "/timestamp:0", "/base:0x400000",
+        "/libpath:$SdkRoot\Lib\$SdkVersion\um\$machine", "$name.lib", "dxguid.lib", "/out:$exe"
     ))
     Test-FixtureImports $exe $expected
     if ($Native) {

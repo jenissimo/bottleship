@@ -14,7 +14,7 @@ import { System } from "../../src/worker/core/system";
 import type { ThunkImplementation } from "../../src/worker/core/thunking/thunk-dispatcher";
 import { ThunkGenerator } from "../../src/worker/core/thunking/thunk-generator";
 import { unimplementedReturnValue } from "../../src/worker/core/thunking/unimplemented-return";
-import { direct3D10Modules } from "../../src/worker/modules/direct3d10";
+import { Direct3D10 } from "../../src/worker/modules/direct3d10";
 import { exports as kernel32 } from "../../src/worker/modules/kernel32/module/module";
 import { windows } from "../../src/worker/modules/user32/shared-state";
 import { E_INVALIDARG, E_POINTER } from "../../src/worker/winapi/com";
@@ -73,7 +73,7 @@ function program() {
         clearDepthStencil(_, flags, depth, stencil) { depthClears.push([flags, depth, stencil]); },
         resizeBuffers: () => 0,
     };
-    const { stats, dlls } = direct3D32(process as never, sink);
+    const { stats, exports } = direct3D32(process as never, sink);
     const answer = (run: ThunkImplementation, args: number[]) => run({ esp: 0x3000 } as never, bytes, args.map(arg => arg >>> 0)) as number;
     const u32 = (at: number) => view.getUint32(at, true);
     /** Every call takes exactly its own arguments from the stack. */
@@ -83,10 +83,10 @@ function program() {
         return answer(handlers.get(`${stub.dllName}:${stub.functionName}`.toLowerCase())!, [object, ...args]);
     };
     return {
-        bytes, view, u32, stats, dlls, frames, draws, clears, depthClears, gpu, freed, generator, invoke,
+        bytes, view, u32, stats, frames, draws, clears, depthClears, gpu, freed, generator, invoke,
         words(at: number, ...values: number[]) { values.forEach((value, i) => view.setUint32(at + i * 4, value, true)); },
         floats(at: number, ...values: number[]) { values.forEach((value, i) => view.setFloat32(at + i * 4, value, true)); },
-        create: (dll: string, name: string, ...args: number[]) => answer(dlls[dll]![name]!, args),
+        create: (dll: string, name: string, ...args: number[]) => answer(exports[dll]![name]!, args),
         call: (object: number, type: Interface, method: string, ...args: number[]) =>
             invoke(object, Object.keys(type.methods).indexOf(method), ...args),
     };
@@ -296,9 +296,9 @@ describe("who finds the DLLs of Direct3D 10-11", () => {
     const names = ["d3d10", "d3d10_1", "d3d11"];
     const config = EmulatorConfig.getInstance(), system = System.getInstance();
     const saved = { osVersion: config.osVersion, process: system.process };
-    let modules: ReturnType<typeof direct3D10Modules> = [];
+    let direct3d = new Direct3D10();
     afterEach(() => {
-        modules[0]?.reset?.();
+        direct3d.reset();
         config.osVersion = saved.osVersion;
         config.direct3d10 = false;
         system.process = saved.process;
@@ -318,9 +318,9 @@ describe("who finds the DLLs of Direct3D 10-11", () => {
         };
         system.process = process as never;
         Mem.bind(() => bytes);
-        modules = direct3D10Modules();
-        for (const module of modules) module.initialize(process as never);
-        for (const module of modules) await module.prepareForBundle?.();
+        direct3d = new Direct3D10();
+        direct3d.initialize(process as never);
+        await direct3d.prepareForBundle();
         materializeHleModuleImages(process);
         const loader = new PELoader(() => bytes, thunkGenerator, APIRegistry.getInstance()) as unknown as
             { importBindingDeps(directories: string[]): { hasThunkedModule(name: string): boolean } };
@@ -334,7 +334,7 @@ describe("who finds the DLLs of Direct3D 10-11", () => {
             const { registered, imports } = await start({}, 6, minor);
             expect([found(), files(), registered, names.filter(name => imports.hasThunkedModule(name))]).toEqual([[], [], [], []]);
             expect(imports.hasThunkedModule("d3d9")).toBe(true);
-            expect(modules.map(module => module.exports)).toEqual([{}, {}, {}]);
+            expect(direct3d.dlls.map(dll => dll.exports)).toEqual([{}, {}, {}]);
             resetHleModuleImages();
         }
     });
@@ -348,8 +348,8 @@ describe("who finds the DLLs of Direct3D 10-11", () => {
             expect(names.filter(name => imports.hasThunkedModule(name))).toEqual(found());
             expect(names.filter(name => !isWithheldDll(name))).toEqual(found());
             seen.push(found());
-            modules[0]!.reset!();
-            expect([files(), modules.map(module => module.exports)]).toEqual([[], [{}, {}, {}]]);
+            direct3d.reset();
+            expect([files(), direct3d.dlls.map(dll => dll.exports)]).toEqual([[], [{}, {}, {}]]);
             resetHleModuleImages();
         }
         expect(seen).toEqual([[], ["d3d10", "d3d10_1"], names]);
