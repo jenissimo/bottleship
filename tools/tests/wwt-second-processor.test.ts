@@ -5,7 +5,7 @@
  * calls, and takes and returns heap blocks. So a lost update, a lost wake-up, a block with two owners
  * or a register that another thread's call left behind changes a total.
  */
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { BottleShipMachine } from "../../src/worker/wwt/machine";
 import { WwtCompiler } from "../../src/worker/wwt/translator";
 import { WwtCpu } from "../../src/worker/wwt/cpu";
@@ -717,6 +717,33 @@ describe("two processors", () => {
         expect(served()).toBeLessThan(12);
     });
 
+    test("its clock is right from the start, also when the answer that starts the thread takes long", async () => {
+        const TIME = DATA + 0xb00, time = TimeService.getInstance(), second = cpu.second as any;
+        assemble(CODE, [
+            [0x68, ...u32(TIME)], { call: PERF_STUB },             // push TIME ; call
+            [0x6a, 0, 0x6a, 0], { call: FINISHED_STUB }, [0xeb, 0xfe],
+        ]);
+        // Afterwards it has the code and asks for nothing. With the clock set anew, earlier answers no longer count.
+        start([SECOND]);
+        await runUntilFinished(1);
+        finished.clear();
+        setClock();
+        // The time in an answer is 100 ms old when it arrives.
+        const setRunning = second.setRunning;
+        second.setRunning = () => {
+            const nowMs = spyOn(time, "nowMs").mockReturnValue(time.nowMs() - 100);
+            try { setRunning.call(second); } finally { nowMs.mockRestore(); }
+        };
+        const before = time.nowMs();
+        try {
+            start([SECOND]);
+            await runUntilFinished(1);
+        } finally { delete second.setRunning; }
+        const shown = Number(view.getBigUint64(TIME, true)) / 1000;
+        expect(shown).toBeGreaterThan(before - 50);
+        expect(shown).toBeLessThanOrEqual(time.nowMs());
+    });
+
     test("threads that get bound to one processor take turns from then on", async () => {
         writeProgram(200_000);
         const started = spyStarts();
@@ -859,8 +886,8 @@ test.skipIf(!oneTsc).each([["the first processor", [MAIN]], ["the second", [SECO
             [0x8b, 0x44, 0x24, 8, 0x2b, 0x04, 0x24, 0x83, 0xc4, 16], // mov eax, [esp+8] ; sub eax, [esp] ; add esp, 16
             [0x6a, 0, 0x50], { call: FINISHED_STUB }, [0xeb, 0xfe],
         ]);
-        // A busy machine makes single rounds longer, or shorter while the second processor's clock still
-        // settles. A counter with another speed is wrong in all of them.
+        // A busy machine makes single rounds longer, or shorter when the tick is late at the start.
+        // A counter with another speed is wrong in all of them.
         const rounds: number[][] = [];
         while (rounds.length < 20 && !rounds.at(-1)?.every(ms => ms > 98 && ms < 105)) {
             view.setUint32(STARTED, 0, true);
