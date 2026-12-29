@@ -221,7 +221,12 @@ export class GuestProcessor {
     }
 
     private now(): number {
-        return this.lastNow = Math.max(this.lastNow, performance.now() + this.clockOffset);
+        const hostMs = performance.now();
+        // An answer can come late, above all the message that starts a thread. The tick goes on meanwhile.
+        if (this.ints[this.control + P.CLOCK_SETTING] === this.clockSetting) {
+            this.clockOffset = Math.max(this.clockOffset, Atomics.load(this.tick, 0) + this.times[P.TICK_ORIGIN] - hostMs);
+        }
+        return this.lastNow = Math.max(this.lastNow, hostMs + this.clockOffset);
     }
 
     /** The clock was set, maybe back. */
