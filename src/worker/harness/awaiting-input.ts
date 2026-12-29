@@ -38,7 +38,7 @@ export interface AwaitingInputThread {
 }
 
 export interface AwaitingInputVerdict {
-    /** Threads blocked on their message queue (GetMessage, WaitMessage, MsgWait*). */
+    /** Threads blocked on their message queue (GetMessage, WaitMessage, MsgWait*, a modal dialog). */
     messageWaiters: number[];
     /** Threads that are neither parked on the queue nor blocked — they may still be
      *  working (a loader thread), so the dialog is not necessarily the whole story. */

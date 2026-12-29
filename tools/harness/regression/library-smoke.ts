@@ -3,7 +3,8 @@
  * lost against earlier runs. Each game gets a new browser profile, the same key presses and
  * the same time after its first frame, so that two runs reach about the same scenes. What ends
  * before its time leaves a picture and a record, because a rare crash may not come back.
- * A message box leaves its text and a picture, and Enter answers it.
+ * A message box leaves its text and a picture, and Enter answers it. A licence or a launcher
+ * gets the button that goes on.
  */
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -48,6 +49,8 @@ const STEP_MS = 5000;
 /** Every second step a click in the corner, where no menu has a button but a film ends, and
  *  one of these keys. */
 const KEYS = ["Enter", "Enter", "Escape"];
+/** What a launcher or a licence calls the button that goes on. */
+const GOES_ON = /^(i (agree|accept)|agree|accept|ok|yes|play|start|run|launch|continue|next)\b/i;
 mkdirSync(out, { recursive: true });
 
 const startLedger = `(async () => {
@@ -79,6 +82,9 @@ const readState = `(async () => {
     return { at: performance.now(), message: h.lastEvent("modalShown"), ended: event("process_exit") ?? event("error"), frames: state?.screen?.presentSerial ?? 0, guest, sound: await h.soundLedger("read") };
 })()`;
 
+/** The buttons of the windows in front of which the program waits for its user. */
+const readButtons = `window.__BS__.harness.rpc("report", [{}], { timeoutMs: 10000 }).then(r => r.awaitingInput?.windows.flatMap(w => w.controls) ?? [], () => [])`;
+
 interface SmokeRun extends SoundRun {
     firstFrameMs: number | null;
     /** Frames shown so far, at every step after the first one. */
@@ -88,6 +94,8 @@ interface SmokeRun extends SoundRun {
     movedThreads: number[];
     /** The message boxes that the program or a DLL of it opened. */
     messages: { caption: string; text: string; ms: number }[];
+    /** The buttons of launchers and licences that the run pressed. */
+    pressed: string[];
     /** The key pressed last before an early end: a menu can take it for "quit". */
     lastKey?: string;
 }
@@ -104,7 +112,7 @@ async function play(bundle: string, game: string): Promise<SmokeRun> {
     const version = await launchOrAttachChrome({ profile, mute: QUIET_SMOKE_RUNS });
     const browser = await CdpSession.connect(version.webSocketDebuggerUrl, { timeoutMs: 8000 });
     let page: CdpSession | undefined;
-    const run: SmokeRun = { game, bundle, seconds, muteApi, firstFrameMs: null, frames: [], processors: null, movedThreads: [], messages: [], sound: null };
+    const run: SmokeRun = { game, bundle, seconds, muteApi, firstFrameMs: null, frames: [], processors: null, movedThreads: [], messages: [], pressed: [], sound: null };
     try {
         page = await CdpSession.connect((await listTargets()).find(target => target.type === "page")!.webSocketDebuggerUrl, { timeoutMs: 8000 });
         if (QUIET_SMOKE_RUNS) {
@@ -153,6 +161,16 @@ async function play(bundle: string, game: string): Promise<SmokeRun> {
             steps++;
             if (steps % Math.ceil(lastStep / 3) === 0 || steps === lastStep) await savePicture(page, join(out!, `${game}-${steps * STEP_MS / 1000}s.png`));
             if (steps % 2 !== 0) continue;
+            // A picture that hardly changes can be a dialog. One that wants several buttons, such as
+            // "I accept" and "Next", gets them in turn.
+            if (state.frames - (run.frames.at(-2) ?? 0) < 5) {
+                const buttons = (await pageEval(page, readButtons, { timeoutMs: 20_000 }) as string[]).filter(label => GOES_ON.test(label));
+                const button = buttons.find(label => !run.pressed.includes(label)) ?? buttons.at(-1);
+                if (button && await pageEval(page, `${call("click", [button])}.then(() => true, () => false)`)) {
+                    run.pressed.push(button);
+                    continue;
+                }
+            }
             await hostClick(page, { x: 2, y: 2 });
             run.lastKey = KEYS[(steps / 2 - 1) % KEYS.length]!;
             await hostKey(page, run.lastKey, 120);
@@ -206,6 +224,7 @@ for (const bundle of bundles) {
     const still = run.frames.length - run.frames.indexOf(run.frames.at(-1)!) - 1;
     console.log(`     ${run.frames.at(-1) ?? 0} frames${still > 0 ? `, none in the last ${still * STEP_MS / 1000} s` : ""}; processors: ${run.processors}${run.movedThreads.length > 0 ? `, threads on the second one: ${run.movedThreads.length}` : ""}`);
     for (const { caption, text, ms } of run.messages) console.log(`     message box after ${Math.round(ms / 1000)} s, ${`"${caption.trim()}": ${text}`.replace(/\s+/g, " ")}`);
+    if (run.pressed.length > 0) console.log(`     buttons pressed: ${run.pressed.map(label => `"${label}"`).join(", ")}`);
     if (run.ended) console.log(`     ${game}.end.json and ${game}-end.png say more${run.lastKey ? `; the last key was ${run.lastKey}` : ""}`);
     for (const line of describeSound(run.sound)) console.log(`     ${line}`);
     if (values.before.length > 0 && !reportSound(run, values.before)) process.exitCode = 1;

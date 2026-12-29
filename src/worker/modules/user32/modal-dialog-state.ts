@@ -38,9 +38,10 @@ export interface PumpScheduler {
 // @transient(generation of the host modal pump timers)
 let pumpEpoch = 0;
 // @transient(host timers of a modal pump, which only runs while a modal dialog is open)
-const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
+const pendingTimers = new Map<ReturnType<typeof setTimeout>, number>();
 
-export function createPumpScheduler(): PumpScheduler {
+/** `threadId` is the guest thread that called DialogBox and waits in it. */
+export function createPumpScheduler(threadId = 0): PumpScheduler {
     const armedEpoch = pumpEpoch;
     let abandoned = false;
     const isLive = (): boolean => !abandoned && armedEpoch === pumpEpoch;
@@ -55,7 +56,7 @@ export function createPumpScheduler(): PumpScheduler {
                 if (!isLive()) return;
                 step();
             }, delayMs);
-            pendingTimers.add(timer);
+            pendingTimers.set(timer, threadId);
         },
     };
 }
@@ -69,10 +70,15 @@ export function hasWaitingModalPump(): boolean {
     return pendingTimers.size > 0;
 }
 
+/** The guest threads that wait in such a pump. */
+export function modalPumpThreadIds(): number[] {
+    return [...new Set(pendingTimers.values())];
+}
+
 /** Process teardown / new bundle load: no pump armed so far may run again. */
 export function resetDialogPumps(): void {
     pumpEpoch++;
-    for (const timer of pendingTimers) clearTimeout(timer);
+    for (const timer of pendingTimers.keys()) clearTimeout(timer);
     pendingTimers.clear();
     activeDialogs.clear();
     resetMessageBoxes();
