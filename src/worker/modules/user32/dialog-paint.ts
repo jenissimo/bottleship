@@ -6,6 +6,7 @@
  */
 import { Logger, LogCategory } from '../../core/logger';
 import { System } from '../../core/system';
+import { messageBoxes, paintMessageBoxFrame } from './message-box-frame';
 import { WindowInfo, windows, isEffectivelyVisible, getAbsoluteWindowPosition, getAncestorClipRect, getChildrenInPaintOrder, hasSystemControlChildren } from './shared-state';
 import { paintChildControls, repaintChildControls, restoreClientUnderStampedControls } from './controls';
 import { registerOwnedPopupRestamper } from './paint-hooks';
@@ -382,6 +383,12 @@ function paintDialogBackground(win: WindowInfo, hdc: number, gdi: GDIContext): v
 /** Non-client dialog frame (WM_NCPAINT approximation for #32770). */
 function paintDialogNcFrame(win: WindowInfo, hdc: number, gdi: GDIContext): void {
     if (win.nativeClassName !== '#32770') return;
+    if (messageBoxes.has(win)) {
+        const ctx = gdi.getDC(hdc);
+        if (ctx) paintMessageBoxFrame(ctx, win);
+        gdi.setOverlayDirty(true);
+        return;
+    }
     const WS_BORDER = 0x00800000;
     const WS_CAPTION = 0x00c00000;
     const WS_THICKFRAME = 0x00040000;

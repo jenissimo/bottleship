@@ -82,7 +82,7 @@ export interface HarnessFacade {
     clearModalAnswers(): void;
     /** Resolver App.tsx consults for a prompt; buttonId to auto-answer, null to defer. */
     autoModalReply(box: { text?: string; caption?: string }): number | null;
-    /** App.tsx publishes a dismisser while its MessageBox modal is mounted (null on close). */
+    /** App.tsx publishes a dismisser while a MessageBox is on screen (null on close). */
     setLiveModal(dismiss: ((button: number) => void) | null, box?: { text?: string; caption?: string }): void;
     /** Answer the modal that is ALREADY on screen. onMessageBox only pre-arms. */
     dismissModal(button?: number | string, required?: boolean): { dismissed: boolean; text?: string };

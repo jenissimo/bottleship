@@ -89,6 +89,26 @@ export function measureMnemonicText(
     return ctx.measureText(parseMnemonicText(raw, processPrefix).display).width;
 }
 
+/** The lines that DrawText makes of a text with DT_EDITCONTROL | DT_WORDBREAK | DT_EXPANDTABS: a word that is too long is cut. */
+export function wrapEditText(text: string, maxWidth: number, widthOf: (line: string) => number): string[] {
+    const lines: string[] = [];
+    for (let line of text.replace(/\r?\n$/, '').replace(/\t/g, '        ').split(/\r\n|\r|\n/)) {
+        while (line !== '' && widthOf(line) > maxWidth) {
+            let fits = 1, tooLong = line.length;
+            while (tooLong - fits > 1) {
+                const middle = (fits + tooLong) >> 1;
+                if (widthOf(line.slice(0, middle)) <= maxWidth) fits = middle;
+                else tooLong = middle;
+            }
+            const space = line.lastIndexOf(' ', fits);
+            lines.push(line.slice(0, space > 0 ? space : fits));
+            line = line.slice(space > 0 ? space + 1 : fits);
+        }
+        lines.push(line);
+    }
+    return lines;
+}
+
 /** GDI TEXTMETRIC fields the control painters lay text out with. */
 export interface GdiTextMetrics {
     /** tmAscent — baseline offset from the top of the text cell. */

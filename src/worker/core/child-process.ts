@@ -486,11 +486,10 @@ export function startChildProcess(vfs: VirtualFileSystem, request: ChildProcessR
                         (failure as Error & { win32Error?: number }).win32Error = message.win32Error;
                     }
                     finish(undefined, failure);
-                } else if ((message.type === 'window_title' && message.visible !== false) || message.type === 'show_message_box') {
-                    // MessageBox is a titled top-level window on Windows; ours is host-served
-                    // DOM with no HWND, so it never reaches the window_title callback. Both are
-                    // the child saying it wants the one screen, and the queued request replays
-                    // to the page on attach.
+                } else if ((message.type === 'window_title' && message.visible !== false) || message.type === 'message_box_shown' || message.type === 'show_message_box') {
+                    // A message box never reaches the window_title callback when it has an owner, or
+                    // when the page draws it. Each is the child saying it wants the one screen, and the
+                    // queued messages replay to the page on attach.
                     const detail = message.type === 'window_title'
                         ? `it opened a titled top-level window (${JSON.stringify(message.title)})`
                         : `it opened a message box (${JSON.stringify(message.caption)}: ${JSON.stringify(message.text)})`;

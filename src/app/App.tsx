@@ -2060,6 +2060,21 @@ export default function App() {
         const request = { ...event.data, id: ++fileDialogSerial.current };
         setFileDialogs(queue => [...queue, request]);
       }
+      if (event.data?.type === "message_box_shown") {
+        // The box is a window of the program. Only the harness has something to do with it here.
+        const { id, text, caption } = event.data;
+        const targetWorker = worker instanceof SessionWorker ? worker.replyTarget(event) : event.target as Worker;
+        const press = (result: number) => targetWorker.postMessage({ type: "message_box_result", id, result });
+        const harness = (window as any).__BS__?.harness;
+        const autoReply = harness?.autoModalReply?.({ text, caption });
+        if (typeof autoReply === "number") press(autoReply);
+        else harness?.setLiveModal?.(press, { text, caption });
+      }
+      if (event.data?.type === "message_box_closed") {
+        (window as any).__BS__?.harness?.setLiveModal?.(null);
+        setMessageBox(box => box?.id === event.data.id ? null : box);
+      }
+      // A 64-bit program has no dialogs of its own yet, so the page draws its message boxes.
       if (event.data?.type === "show_message_box") {
         const { id, text, caption, uType } = event.data;
         const targetWorker = worker instanceof SessionWorker ? worker.replyTarget(event) : event.target as Worker;

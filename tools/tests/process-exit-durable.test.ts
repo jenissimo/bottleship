@@ -3,6 +3,7 @@ import type { ZipArchive } from '@bottleship/formats/zip';
 import { System } from '../../src/worker/core/system';
 import { setStallTickForTests } from '../../src/worker/core/child-vfs';
 import { VirtualFileSystem } from '../../src/worker/runtime/filesystem/vfs';
+import { messageBoxShown, pendingMessageBoxes } from '../../src/worker/runtime/dialog-bridge';
 import { FakeFileHandle, findFakeByName, installFakeOpfs, type FakeDirHandle } from './fixtures/fake-opfs';
 
 const system = System.getInstance();
@@ -164,4 +165,11 @@ test('deleting the file drops the report', async () => {
     await loseBufferedRun();
     await vfs.deleteFile('C:\\full.dat');
     expect(await exitNotice()).toEqual({ type: 'process_exit', exitCode: 0 });
+});
+
+test('a message box that is still open goes with the program', () => {
+    let removed = 0;
+    messageBoxShown('Quit?', 'Game', 4, () => {}, () => { removed++; });
+    system.postProcessExitWhenDurable({ exitCode: 0 });
+    expect([removed, pendingMessageBoxes()]).toEqual([1, []]);
 });

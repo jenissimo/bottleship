@@ -11,6 +11,7 @@ export const WH_KEYBOARD = 2;
 export const WH_GETMESSAGE = 3;
 export const WH_CBT = 5;
 export const HCBT_CREATEWND = 3;
+export const HCBT_ACTIVATE = 5;
 export const HC_ACTION = 0;
 export const HC_NOREMOVE = 3;
 

@@ -3447,6 +3447,11 @@ export class Scheduler {
     /** PostQuitMessage sets the per-thread quit flag (Windows semantics). */
     postQuitForCurrentThread(exitCode: number): void {
         const thread = this.getCurrentThread();
+        if (thread) this.postQuit(thread.id, exitCode);
+    }
+
+    postQuit(threadId: number, exitCode: number): void {
+        const thread = this.threads.get(threadId);
         if (!thread) return;
         thread.quitPosted = true;
         thread.quitExitCode = exitCode;

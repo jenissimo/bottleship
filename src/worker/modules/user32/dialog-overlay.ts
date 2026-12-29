@@ -34,6 +34,7 @@ import {
     getVirtualScreenRect,
 } from './shared-state';
 import { getComboDropdownRect } from './controls';
+import { messageBoxes, messageBoxRect } from './message-box-frame';
 import { presentingDeviceWindow } from '../../runtime/windowing/fullscreen-window';
 import { invokeOverlayRepairRepaint } from './control-interaction';
 import { paintTraceEnabled, logOverlayMutation } from './paint-trace';
@@ -158,7 +159,7 @@ export function noteDialogOverlayCandidate(win: WindowInfo | undefined): void {
     const form = isFloatingOverlayForm(win);
     if (win.nativeClassName !== '#32770' && !hasSystemControlChildren(win) && !form) return;
     if (isScreenOwnerWindow(win.handle)) return;
-    if (!isGameScreenOwned()) return;
+    if (!messageBoxes.has(win) && !isGameScreenOwned()) return;
     if (!win.overlayOnFlipScreen) {
         win.overlayOnFlipScreen = true;
     }
@@ -185,8 +186,9 @@ export function isOverlayFormCandidate(win: WindowInfo): boolean {
         && (win.width < screenRight() || win.height < screenBottom());
 }
 
+/** A message box is one everywhere: the game waits for it, so it has to be seen, whoever has the screen. */
 export function isFloatingOverlayForm(win: WindowInfo): boolean {
-    return isOverlayFormCandidate(win) && floatsOverGameWindow(win) && !ownsGameSurface(win.handle);
+    return messageBoxes.has(win) || isOverlayFormCandidate(win) && floatsOverGameWindow(win) && !ownsGameSurface(win.handle);
 }
 
 export function ownsGameSurface(hwnd: number): boolean {
@@ -306,7 +308,7 @@ export function getWindowVisualBounds(hwnd: number): DialogOverlayRect | null {
         // or a plain empty rect is left oversized until the next unrelated full repaint.
         if (h !== hwnd && !isShown(w)) return;
         const { x, y } = getAbsoluteWindowPosition(w);
-        const own: DialogOverlayRect = { x, y, w: w.width, h: w.height };
+        const own: DialogOverlayRect = messageBoxes.has(w) ? messageBoxRect(w) : { x, y, w: w.width, h: w.height };
         const drawn = clip ? intersectOverlayRects(own, clip) : own;
         if (drawn.w > 0 && drawn.h > 0) {
             minX = Math.min(minX, drawn.x);

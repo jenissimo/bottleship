@@ -4,7 +4,7 @@
  */
 import { afterAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { AddressSpace } from "../../src/worker/core/memory/address-space";
-import { guestCodeInvalidationStats } from "../../src/worker/core/memory/guest-code";
+import { guestCodeInvalidationStats, resetGuestCodeInvalidationState } from "../../src/worker/core/memory/guest-code";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { System } from "../../src/worker/core/system";
 import { registerFastPathFileIOFunctions } from "../../src/worker/modules/kernel32/file-io";
@@ -405,6 +405,7 @@ describe("reading and writing files", () => {
             const space = new AddressSpace(() => Mem.getView()!);
             space.registerRegion({ base: 0x18000, size: 0x1000, perms: "rwx", kind: "HEAP", allowOverlap: true });
             process.addressSpace = space;
+            resetGuestCodeInvalidationState();
             const known = () => guestCodeInvalidationStats().deferred + guestCodeInvalidationStats().ranges, before = known();
             expect(ask("ReadFile", handle, buffer, 4, count, 0)[0]).toBe(1);
             expect(known()).toBe(before);
