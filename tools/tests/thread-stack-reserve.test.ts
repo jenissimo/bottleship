@@ -7,6 +7,9 @@
  * on Windows, and the overflow lands in whatever the allocator placed underneath.
  */
 import { describe, expect, test } from "bun:test";
+import { AddressSpace } from "../../src/worker/core/memory/address-space";
+import { MemoryManager } from "../../src/worker/core/process";
+import { allocateMainStack, mainStackReserve } from "../../src/worker/core/scheduler/main-stack";
 import {
     threadStackReserve, STACK_SIZE_PARAM_IS_A_RESERVATION, CREATE_SUSPENDED,
     STACK_ALLOCATION_GRANULARITY,
@@ -68,5 +71,37 @@ describe("threadStackReserve", () => {
                 }
             }
         }
+    });
+});
+
+function emptyHeap(): MemoryManager {
+    const mem = new Uint8Array(16 * MB);
+    const space = new AddressSpace(() => mem);
+    space.registerRegion({ base: 1 * MB, size: 14 * MB, kind: "HEAP", perms: "rw", owner: "Layout" });
+    const memory = new MemoryManager(space);
+    memory.refreshLayoutBuckets();
+    return memory;
+}
+
+describe("the initial thread's stack", () => {
+    test("is a whole reservation no matter what was allocated before it", () => {
+        for (const earlier of [1, 8, 20, 4096, 40000, 65544]) {
+            const memory = emptyHeap();
+            memory.alloc(earlier, "HEAP");
+            const size = mainStackReserve(1 * MB);
+            const { base, top } = allocateMainStack(memory, size);
+            expect(base).toBeGreaterThan(0);
+            expect(base % STACK_ALLOCATION_GRANULARITY).toBe(0);
+            expect(top % STACK_ALLOCATION_GRANULARITY).toBe(0);
+            expect(top - base).toBe(size);
+        }
+    });
+
+    test("an image reserve is rounded up to the allocation granularity, with a 1 MB floor", () => {
+        expect(mainStackReserve(0)).toBe(1 * MB);
+        expect(mainStackReserve(8 * 1024)).toBe(1 * MB);
+        expect(mainStackReserve(1 * MB)).toBe(1 * MB);
+        expect(mainStackReserve(2 * MB + 1)).toBe(2 * MB + STACK_ALLOCATION_GRANULARITY);
+        expect(mainStackReserve(8 * MB)).toBe(8 * MB);
     });
 });

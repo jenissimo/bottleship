@@ -256,6 +256,7 @@ import { d3d9WasmArena } from "./backends/webgpu/d3d9/d3d9-wasm-arena";
 import { bootMark, dumpBootTimeline } from "./core/boot-timer";
 import { setBootOverlayActive } from "./runtime/boot-status";
 import { ThreadState } from "./core/scheduler/types";
+import { allocateMainStack, mainStackReserve } from "./core/scheduler/main-stack";
 import { libHleManager } from "./core/hle-lib/lib-hle-manager";
 import { hookRegistry } from "./core/hooks";
 import { Galaxy } from "./modules/galaxy";
@@ -1521,13 +1522,13 @@ const loadPeData = async (peData: Uint8Array, skipReset: boolean = false, launch
     // The old 64KB stack at 0x80000-0x90000 was too small for games with deep call
     // stacks (e.g., UT's recursive UObject deserialization during level loading).
     const peStackReserve = module.sizeOfStackReserve || 0;
-    const mainStackSize = Math.max(peStackReserve, 0x100000); // At least 1MB
+    const mainStackSize = mainStackReserve(peStackReserve);
     // Every CreateThread reserves the same, since dwStackSize only names the initial commit.
     system.scheduler?.setImageStackReserve(mainStackSize);
     let stackPointer: number;
     if (system.process?.memory) {
-      const stackBase = system.process.memory.alloc(mainStackSize, 'HEAP');
-      stackPointer = stackBase + mainStackSize;
+      const { base: stackBase, top } = allocateMainStack(system.process.memory, mainStackSize);
+      stackPointer = top;
       Logger.log(LogCategory.SYSTEM,
         `Main thread stack: 0x${stackBase.toString(16)}-0x${stackPointer.toString(16)} (${(mainStackSize / 1024).toFixed(0)}KB, PE requested ${(peStackReserve / 1024).toFixed(0)}KB)`);
     } else {
