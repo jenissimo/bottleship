@@ -52,7 +52,9 @@ for (const mode of ["fast", "protected-flat"] as const) {
                 expect(machine.run(cpu, code)).toBe(machine.stopAddress);
                 return view.getUint32(cpu + GPR, true) + view.getUint32(cpu + GPR + 2 * 4, true) * 2 ** 32;
             };
-            expect((counterAt(61_000) - counterAt(1_000)) / 60_000_000).toBeCloseTo(WWT_CPU_MHZ, 3);
+            // In this order: the counter never goes back.
+            const start = counterAt(1_000);
+            expect((counterAt(61_000) - start) / 60_000_000).toBeCloseTo(WWT_CPU_MHZ, 3);
         } finally { machine.dispose(); }
     });
 }
