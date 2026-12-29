@@ -9,6 +9,7 @@ import {
 } from "./file-guest";
 import { SHARE_ALL, SHARE_DELETE, SHARE_READ } from "./file-sharing";
 import { endsWithBackslash, entryAt, isFileAsDirectory, readName } from "./names";
+import { USER_MAPPED_FILE } from "./sections";
 
 const REPLACE_EXISTING = 1, COPY_ALLOWED = 2, WRITE_THROUGH = 8;
 
@@ -95,7 +96,7 @@ const deleteFile = (wide: boolean) => (guest: FileGuest, address: number): numbe
 };
 
 const copyFile = (wide: boolean) => (guest: FileGuest, from: number, to: number, failIfExists: number): number => {
-    const { files, sharing } = guest, name = readName(guest, from, wide);
+    const { files, sections, sharing } = guest, name = readName(guest, from, wide);
     if (name === undefined) return 0;
     const source = files.resolvePath(name), entry = entryAt(files, source), wrong = unfit(files, name, source, entry);
     if (wrong || !entry) return fail(guest, note(`CopyFile("${source}")`, wrong));
@@ -104,7 +105,7 @@ const copyFile = (wide: boolean) => (guest: FileGuest, from: number, to: number,
     const target = files.resolvePath(newName), what = `CopyFile("${source}", "${target}")`;
     const error = endsWithBackslash(newName) ? obstacle(files, target, 0, PATH_NOT_FOUND) || NOT_A_DIRECTORY : obstacle(files, target, failIfExists ? FILE_EXISTS : 0, ACCESS_DENIED);
     if (error) return fail(guest, note(what, error));
-    const refused = sharing.refusal(source, { rights: SHARE_READ, share: SHARE_ALL });
+    const refused = sharing.refusal(source, { rights: SHARE_READ, share: SHARE_ALL }) || (sections.isMapped(target) ? USER_MAPPED_FILE : 0);
     const release = refused || source.toLowerCase() === target.toLowerCase() ? undefined : sharing.claim(target);
     if (!release) return fail(guest, note(what, refused || SHARING_VIOLATION));
     const { write } = fileTimesOf(entry);
@@ -115,7 +116,7 @@ const copyFile = (wide: boolean) => (guest: FileGuest, from: number, to: number,
 };
 
 function move(guest: FileGuest, from: number, to: number, flags: number, wide: boolean): number {
-    const { files, sharing } = guest, name = readName(guest, from, wide);
+    const { files, sections, sharing } = guest, name = readName(guest, from, wide);
     if (name === undefined) return 0;
     if (flags & ~(REPLACE_EXISTING | COPY_ALLOWED | WRITE_THROUGH)) return fail(guest, NOT_SUPPORTED);
     const source = files.resolvePath(name), entry = entryAt(files, source), wrong = unfit(files, name, source, entry, NOT_SUPPORTED);
@@ -132,10 +133,13 @@ function move(guest: FileGuest, from: number, to: number, flags: number, wide: b
     if (!release) return fail(guest, note(what, SHARING_VIOLATION));
     const generation = files.mountGeneration, kept = fileTimesOf(entry), { size } = entry;
     async function run(): Promise<number> {
+        // Views of the file that is replaced keep showing that one.
+        sections.gone(target);
         const failed = await copyContents(files, source, size, target, overwrite);
         if (failed) return failed;
         if (files.mountGeneration !== generation) return OPERATION_ABORTED;
         files.setTimes(target, kept);
+        sections.moved(files, source, target);
         return await files.deleteFile(source) ? 0 : ACCESS_DENIED;
     }
     return settle(guest, run().then(failed => note(what, failed)).finally(release));

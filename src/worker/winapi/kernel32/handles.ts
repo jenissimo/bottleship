@@ -4,6 +4,7 @@ import {
 } from "../../core/resources/system-resource-provider";
 import { fail, type Guest, type SharedExports } from "../guest";
 import { ACCESS_DENIED, INVALID_HANDLE, INVALID_PARAMETER, NO_SYSTEM_RESOURCES, NOACCESS } from "./file-guest";
+import { sectionRights } from "./sections";
 
 const CALL_NOT_IMPLEMENTED = 120;
 const DUPLICATE_CLOSE_SOURCE = 1, DUPLICATE_SAME_ACCESS = 2;
@@ -107,7 +108,7 @@ function duplicateHandle(
         return into ? fail(guest, INVALID_HANDLE) : closes ? 1 : fail(guest, INVALID_PARAMETER);
     }
 
-    const attributes = attributesOf(guest, source), port = handles.get(source)?.kind === "iocp";
+    const attributes = attributesOf(guest, source), kind = handles.get(source)?.kind, port = kind === "iocp";
     if (!attributes && source < CURRENT_THREAD) return fail(guest, INVALID_HANDLE);
     if (port && !intoOwn) return fail(guest, CALL_NOT_IMPLEMENTED);
     let target = source;
@@ -121,7 +122,8 @@ function duplicateHandle(
     }
     if (replaces || target !== source) {
         const all = port ? IO_COMPLETION_ALL_ACCESS : ALL_ACCESS;
-        const grantedAccess = options & DUPLICATE_SAME_ACCESS ? attributes?.grantedAccess ?? all : grant(access, all);
+        const asked = kind === "file_mapping" ? sectionRights(access) : grant(access, all);
+        const grantedAccess = options & DUPLICATE_SAME_ACCESS ? attributes?.grantedAccess ?? all : asked;
         handles.setAttributes(target, { grantedAccess, flags: inherit ? HANDLE_FLAG_INHERIT : 0 });
     }
     if (to) memory.setPointer(to, target);

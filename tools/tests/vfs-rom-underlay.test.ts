@@ -56,6 +56,18 @@ describe("VFS ROM underlay sizing", () => {
         await vfs.flushAll();
     });
 
+    test("a file in the place of a deleted one has nothing of the shipped file", async () => {
+        installFakeOpfs();
+        await vfs.initOverlay("test:rom-underlay-after-delete");
+        const path = "C:\\engine.ini", CREATE_NEW = 1, CREATE_ALWAYS = 2, OPEN_ALWAYS = 4;
+        for (const disposition of [CREATE_NEW, CREATE_ALWAYS, OPEN_ALWAYS]) {
+            expect(await vfs.deleteFile(path)).toBe(true);
+            vfs.writeSync(vfs.openSync(path, 0x40000000, disposition)!, new Uint8Array(4));
+            expect([disposition, vfs.getFileSize(path), vfs.statEntry(path)?.size]).toEqual([disposition, 4, 4]);
+        }
+        await vfs.flushAll();
+    });
+
     test("fileExists finds rom-only files", () => {
         expect(vfs.fileExists("engine.ini")).toBe(true);
         expect(vfs.fileExists("C:\\missing.dat")).toBe(false);

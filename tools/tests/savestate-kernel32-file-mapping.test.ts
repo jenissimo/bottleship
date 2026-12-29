@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test';
+import { afterAll, afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import { AddressSpace } from '../../src/worker/core/memory/address-space';
 import { Mem } from '../../src/worker/core/memory/mem-accessor';
 import { MemoryManager, type Process } from '../../src/worker/core/process';
@@ -6,12 +6,15 @@ import { SystemResourceProvider } from '../../src/worker/core/resources/system-r
 import { System } from '../../src/worker/core/system';
 import { Advapi32 } from '../../src/worker/modules/advapi32';
 import { exports as fileIo, resetFileIoState } from '../../src/worker/modules/kernel32/file-io';
-import type { VfsFileHandle } from '../../src/worker/runtime/filesystem/vfs';
+import type { VirtualFileSystem } from '../../src/worker/runtime/filesystem/vfs';
 import { registerCoreParticipants } from '../../src/worker/savestate/core-participants';
 import { newObjectGraph, restoreObjectGraph } from '../../src/worker/savestate/object-codecs';
-import { savestateParticipants, type CaptureContext } from '../../src/worker/savestate/participant';
+import { savestateParticipants, type CaptureContext, type RestoreContext } from '../../src/worker/savestate/participant';
 import { decodeValue, encodeValue, type SaveValue } from '../../src/worker/savestate/value-codec';
+import { FileObject } from '../../src/worker/winapi/kernel32/file-object';
+import { installFakeOpfs } from './fixtures/fake-opfs';
 import { preserveMemBinding, preserveSavestateParticipants } from './helpers/scoped-process-state';
+import { contents, mountShipped } from './helpers/shipped-files';
 
 preserveMemBinding();
 preserveSavestateParticipants();
@@ -19,7 +22,9 @@ preserveSavestateParticipants();
 const system = System.getInstance();
 const originalProcess = system.process;
 const originalProvider = system.resourceProvider;
+const originalFiles = system.fileSystem;
 const name = 0x100000;
+const { vaCacheEnable } = globalThis as unknown as { vaCacheEnable: (on: boolean) => void };
 let ram: Uint8Array;
 let addressSpace: AddressSpace;
 let memory: MemoryManager;
@@ -29,7 +34,7 @@ function freshProcess(bytes = new Uint8Array(4 << 20)): void {
     addressSpace = new AddressSpace(() => ram);
     memory = new MemoryManager(addressSpace);
     system.resourceProvider = new SystemResourceProvider();
-    system.process = { addressSpace, memory, resourceProvider: system.resourceProvider } as Process;
+    system.process = { addressSpace, memory, resourceProvider: system.resourceProvider, getCurrentMemory: () => ram } as Process;
     Mem.bind(() => ram, (base, size, perms) => addressSpace.validateRange(base, size, perms));
     resetFileIoState();
 }
@@ -38,30 +43,27 @@ function call(method: string, ...args: number[]) {
     return fileIo[method]!({} as never, ram, args);
 }
 
-function roundTrip(migrateFromV1 = false): void {
-    const participant = savestateParticipants.all().find(p => p.id === 'resources')!;
-    const graph = newObjectGraph();
-    let state = participant.capture(graph as CaptureContext);
-    if (migrateFromV1) {
-        const { fileMappings, ...previous } = state as Record<string, SaveValue>;
-        expect(fileMappings).toEqual({ names: [], views: [] });
-        const migration = savestateParticipants.migrationFor('resources', {
-            version: 1, schemaHash: 'de537d8b445269ef',
-        });
-        expect(migration).toBeDefined();
-        state = migration!.migrate(previous);
-    }
-    const snapshot = encodeValue([state, graph.objects] as SaveValue);
+/** `migrate` makes the state one that an older version has written and this one has read. */
+function roundTrip(migrate = (state: SaveValue): SaveValue => state): void {
+    const [participant, pages] = ['resources', 'kernel32-memory'].map(id => savestateParticipants.all().find(p => p.id === id)!);
+    const graph = newObjectGraph(), blobs: Uint8Array[] = [];
+    const ctx = { ...graph, blob: (bytes: Uint8Array) => String(blobs.push(bytes.slice())) } as CaptureContext;
+    const state = migrate(participant!.capture(ctx));
+    const snapshot = encodeValue([state, pages!.capture(ctx), graph.objects] as SaveValue);
     const savedAddressSpace = addressSpace.captureState();
     const savedMemory = memory.captureState();
     freshProcess(ram.slice());
     addressSpace.restoreState(savedAddressSpace);
     memory.restoreState(savedMemory);
-    const [saved, objects] = decodeValue(snapshot) as [SaveValue, Array<[string, SaveValue]>];
-    participant.restore(saved, restoreObjectGraph(objects));
+    const [saved, savedPages, objects] = decodeValue(snapshot) as [SaveValue, SaveValue, Array<[string, SaveValue]>];
+    const restored = { ...restoreObjectGraph(objects), blob: (key: string) => blobs[Number(key) - 1]! } as RestoreContext;
+    pages!.restore(savedPages, restored);
+    participant!.restore(saved, restored);
 }
 
 beforeEach(() => {
+    // Freed memory has to be free at once.
+    vaCacheEnable(false);
     freshProcess();
     addressSpace.registerRegion({ base: name, size: 2 << 20, kind: 'HEAP', perms: 'rw', owner: 'Layout' });
     memory.refreshLayoutBuckets();
@@ -73,6 +75,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+    vaCacheEnable(true);
     resetFileIoState();
     system.process = originalProcess;
     system.resourceProvider = originalProvider;
@@ -95,16 +98,15 @@ test('restores a named pagefile section and both views after the last handle clo
     expect(system.resourceProvider.getKernelObject(section)).toBeNull();
     expect(Mem.readUint32(a + 16)).toBe(0xabcd1234);
     expect(Mem.readUint32(b + 16)).toBe(0x98765432);
-    expect(allocations()).toContain(a);
-    expect(allocations()).toContain(b);
+    expect([b, allocations().includes(a)]).toEqual([a + 0x10000, true]);
     const reopened = call('OpenFileMappingA', 4, 0, name) as number;
     expect(reopened).toBeGreaterThan(0);
     expect(system.resourceProvider.getKernelObject(reopened)).toMatchObject({ kind: 'file_mapping', file: null, size: 0x20000, protect: 4, name: 'section' });
-    expect(await call('UnmapViewOfFile', a)).toMatchObject({ value: 1 });
-    expect(await call('UnmapViewOfFile', b)).toMatchObject({ value: 1 });
-    expect(allocations()).not.toContain(a);
-    expect(allocations()).not.toContain(b);
+    expect([call('UnmapViewOfFile', a), call('UnmapViewOfFile', b)]).toEqual([1, 1]);
+    // Its contents stay with the last handle.
+    expect(allocations()).toContain(a);
     expect(call('CloseHandle', reopened)).toBe(1);
+    expect(allocations()).not.toContain(a);
     expect(call('OpenFileMappingA', 4, 0, name)).toBe(0);
 });
 
@@ -128,7 +130,7 @@ test('restores independently closable handles from repeated CreateFileMapping ca
     expect(reopened).toBeGreaterThan(0);
     expect(system.resourceProvider.getKernelObject(reopened)).toMatchObject({ name: 'section', size: 0x20000 });
     expect(call('CloseHandle', reopened)).toBe(1);
-    expect(await call('UnmapViewOfFile', view)).toMatchObject({ value: 1 });
+    expect(call('UnmapViewOfFile', view)).toBe(1);
     expect(call('OpenFileMappingA', 4, 0, name)).toBe(0);
 });
 
@@ -136,49 +138,98 @@ function allocations(): number[] {
     return memory.captureState().allocs.map(([base]) => base);
 }
 
-test('restores a file-backed mapping with independent write and copy views', async () => {
-    const path = 'C:\\test.dat';
-    const backing: VfsFileHandle = { kind: 'file', path, source: 'overlay', access: 0xc0000000, position: 91 };
-    const reads = spyOn(system.fileSystem, 'read').mockImplementation(async (_, size) => new Uint8Array(size).fill(3));
-    const writes = spyOn(system.fileSystem, 'write').mockImplementation(async (_, bytes) => bytes.length);
-    const flush = spyOn(system.fileSystem, 'flushFile').mockResolvedValue(undefined);
-    try {
-        const source = system.resourceProvider.registerFileHandle({ vfsHandle: backing, close() {} });
-        const section = call('CreateFileMappingW', source, 0, 4, 0, 0x40000, name + 64) as number;
-        const writeView = await call('MapViewOfFile', section, 2, 0, 0x10000, 64) as number;
-        const copyView = await call('MapViewOfFile', section, 1, 0, 0x20000, 64) as number;
+describe('a mapped file', () => {
+    const { navigator } = globalThis;
+    let games = 0, files: VirtualFileSystem;
+    beforeEach(async () => {
+        installFakeOpfs();
+        files = await mountShipped('test:savestate-file-mapping-' + ++games, { 'test.dat': new Array(0x40000).fill(3) });
+        Object.assign(system, { fileSystem: files });
+    });
+    afterEach(() => { Object.assign(system, { fileSystem: originalFiles }); });
+    afterAll(() => { (globalThis as unknown as { navigator: unknown }).navigator = navigator; });
+
+    /** A named section of the file. No handle of the file is open. */
+    function section(): number {
+        const source = system.resourceProvider.registerFileHandle(new FileObject(files.openSync('C:\\test.dat', 0xc0000000, 3)!));
+        const handle = call('CreateFileMappingW', source, 0, 4, 0, 0x40000, name + 64) as number;
         expect(call('CloseHandle', source)).toBe(1);
+        return handle;
+    }
+    const bytesAt = async (at: number, count: number) => (await contents(files, 'C:\\test.dat'))!.slice(at, at + count);
+
+    test('comes back with independent write and copy views', async () => {
+        const handle = section();
+        const writeView = await call('MapViewOfFile', handle, 2, 0, 0x10000, 64) as number;
+        const copyView = await call('MapViewOfFile', handle, 1, 0, 0x20000, 64) as number;
         Mem.writeUint32(writeView, 0xa1b2c3d4);
         Mem.writeUint32(copyView, 0x11223344);
-        expect(backing.position).toBe(91);
-        const alias = call('OpenFileMappingA', 4, 0, name) as number;
-        roundTrip();
+        const alias = call('OpenFileMappingA', 4, 0, name) as number, reads = spyOn(files, 'readInto'), writes = spyOn(files, 'writeSync');
+        try {
+            roundTrip();
 
-        expect(system.resourceProvider.getKernelObject(alias)).toBe(system.resourceProvider.getKernelObject(section));
-        expect(Mem.readUint32(writeView)).toBe(0xa1b2c3d4);
-        expect(Mem.readUint32(copyView)).toBe(0x11223344);
-        expect(reads).toHaveBeenCalledTimes(2);
-        expect(writes).not.toHaveBeenCalled();
-        expect(await call('FlushViewOfFile', copyView, 4)).toMatchObject({ value: 1 });
-        expect(await call('UnmapViewOfFile', copyView)).toMatchObject({ value: 1 });
-        expect(writes).not.toHaveBeenCalled();
-        expect(await call('FlushViewOfFile', writeView, 4)).toMatchObject({ value: 1 });
-        expect(writes).toHaveBeenCalledTimes(1);
-        expect(writes.mock.calls[0]).toEqual([
-            { ...backing, position: 0x10000 },
-            new Uint8Array([0xd4, 0xc3, 0xb2, 0xa1]),
-        ]);
-    } finally {
-        reads.mockRestore();
-        writes.mockRestore();
-        flush.mockRestore();
-    }
+            expect(system.resourceProvider.getKernelObject(alias)).toBe(system.resourceProvider.getKernelObject(handle));
+            expect([Mem.readUint32(writeView), Mem.readUint32(copyView)]).toEqual([0xa1b2c3d4, 0x11223344]);
+            // A new view shows what the older one has changed and not written yet.
+            expect(Mem.readUint32(call('MapViewOfFile', handle, 4, 0, 0x10000, 64) as number)).toBe(0xa1b2c3d4);
+            expect([call('FlushViewOfFile', copyView, 4), call('UnmapViewOfFile', copyView)]).toEqual([1, 1]);
+            expect(reads).not.toHaveBeenCalled();
+            expect(writes).not.toHaveBeenCalled();
+            expect(call('FlushViewOfFile', writeView, 4)).toBe(1);
+            expect(writes.mock.calls.map(([{ path }, bytes]) => [path, bytes.length])).toEqual([['C:\\test.dat', 0x1000]]);
+        } finally {
+            reads.mockRestore();
+            writes.mockRestore();
+        }
+        expect([await bytesAt(0xffff, 6), await bytesAt(0x20000, 4)]).toEqual([[3, 0xd4, 0xc3, 0xb2, 0xa1, 3], [3, 3, 3, 3]]);
+    });
+
+    test('of schema v2 keeps its views, which had memory of their own', async () => {
+        const handle = section(), writeView = memory.alloc(64), copyView = memory.alloc(64);
+        ram.fill(3, writeView, writeView + 64);
+        Mem.writeUint32(writeView, 0xa1b2c3d4);
+        Mem.writeUint32(copyView, 0x11223344);
+
+        roundTrip(asV2(handle, ref => [[writeView, ref, 64, 0x10000, 2, true], [copyView, ref, 64, 0x20000, 1, false]]));
+
+        const reader = await call('MapViewOfFile', handle, 4, 0, 0x20000, 64) as number;
+        expect([Mem.readUint32(writeView), Mem.readUint32(copyView), Mem.readUint32(reader)]).toEqual([0xa1b2c3d4, 0x11223344, 0x03030303]);
+        expect([call('UnmapViewOfFile', writeView), call('UnmapViewOfFile', copyView)]).toEqual([1, 1]);
+        expect(allocations()).not.toContain(writeView);
+        expect(allocations()).not.toContain(copyView);
+        expect([await bytesAt(0xffff, 6), await bytesAt(0x20000, 4)]).toEqual([[3, 0xd4, 0xc3, 0xb2, 0xa1, 3], [3, 3, 3, 3]]);
+    });
+});
+
+/** The state as version 2 had it. It listed the handles of sections with a name, and all views. */
+const asV2 = (handle: number, views: (section: number) => SaveValue[]) => (state: SaveValue): SaveValue => {
+    const { fileMappings, ...rest } = state as Record<string, SaveValue>, [[ref]] = (fileMappings as { sections: [[number, number]] }).sections;
+    const migration = savestateParticipants.migrationFor('resources', { version: 2, schemaHash: '1796a780e89b3c64' });
+    return migration!.migrate({ ...rest, fileMappings: { names: [[handle, ref]], views: views(ref) } } as SaveValue);
+};
+
+test('restores a section of schema v2 without a file', async () => {
+    const handle = call('CreateFileMappingA', 0xffffffff, 0, 4, 0, 0x20000, name) as number, a = memory.alloc(64), b = memory.alloc(64);
+    Mem.writeUint32(a, 0xabcd1234);
+    Mem.writeUint32(b, 0x98765432);
+
+    roundTrip(asV2(handle, ref => [[a, ref, 64, 0, 2, false], [b, ref, 64, 0x10000, 4, false]]));
+
+    expect([Mem.readUint32(a), Mem.readUint32(b)]).toEqual([0xabcd1234, 0x98765432]);
+    expect(call('CloseHandle', handle)).toBe(1);
+    const reopened = call('OpenFileMappingA', 4, 0, name) as number;
+    expect(call('MapViewOfFile', reopened, 4, 0, 0, 0x20000)).toBeGreaterThan(0);
+    expect([call('UnmapViewOfFile', a), call('UnmapViewOfFile', b)]).toEqual([1, 1]);
 });
 
 test('restores existing resource slots from schema v1 without mappings', () => {
     const event = { kind: 'event', manualReset: true, signaled: false };
     const handle = system.resourceProvider.registerKernelObject(event);
-    roundTrip(true);
+    roundTrip(state => {
+        const { fileMappings, ...previous } = state as Record<string, SaveValue>;
+        expect(fileMappings).toEqual({ sections: [], contents: [], blocks: [], views: [] });
+        return savestateParticipants.migrationFor('resources', { version: 1, schemaHash: 'de537d8b445269ef' })!.migrate(previous);
+    });
     expect(system.resourceProvider.getKernelObject(handle)).toEqual(event);
     expect(call('OpenFileMappingA', 4, 0, name)).toBe(0);
 });

@@ -40,7 +40,7 @@ beforeEach(async () => {
     system.fileSystem = vfs;
     system.scheduler = new Scheduler();
     system.process = {
-        getCurrentMemory: () => mem, memory: { alloc: () => VIEW }, resetGeneration: 0,
+        getCurrentMemory: () => mem, memory: { alloc: () => VIEW, getSize: () => undefined }, resetGeneration: 0,
         addressSpace: { validateRange: (at: number, size: number) => at > 0 && at + size <= mem.length, getRegion: () => null },
     };
     resetFileIoState();
