@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { WsaSocketTable, WsaFailure, WSA, ipv4Address, ipv6Address, FD_OOB } from "../../src/worker/modules/wsa-network";
-import { makeSocketExports, WsaStartupCount, writeWsaData } from "../../src/worker/modules/wsa-stub-shared";
+import { makeSocketExports, WsaStartupCount } from "../../src/worker/modules/wsa-stub-shared";
 import { getWsaOverlapped, wsaStatusError } from "../../src/worker/modules/wsa-overlapped";
 import { LanNetwork } from "../../src/worker/net/lan-network";
 import { encodeDatagram, decodeDatagram, parseIpv6, PROTO_UDP6 } from "../../src/worker/net/netplay-wire";
@@ -649,10 +649,6 @@ describe("Winsock stream and IPX contracts", () => {
         const packet = h.table.receive(rx, 100);
         expect(packet.from.flags).toBe(3); expect(packet.data.length).toBe(32); expect(packet.data[0]).toBe(0xff); expect(packet.data[5]).toBe(34);
         expect([...packet.data.slice(30)]).toEqual([0xaa, 0xbb]);
-    });
-    test("WSADATA vendor pointer has the x86 alignment padding", () => {
-        const memory = new Uint8Array(512).fill(0xa5); writeWsaData(32, 0x202, memory);
-        expect([...memory.slice(32 + 396, 32 + 400)]).toEqual([0, 0, 0, 0]);
     });
 });
 

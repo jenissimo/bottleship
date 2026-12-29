@@ -8,7 +8,7 @@ import { ACCESS_DENIED, INVALID_HANDLE, INVALID_PARAMETER, NO_SYSTEM_RESOURCES, 
 const CALL_NOT_IMPLEMENTED = 120;
 const DUPLICATE_CLOSE_SOURCE = 1, DUPLICATE_SAME_ACCESS = 2;
 /** STANDARD_RIGHTS_ALL and every right that is particular to a kind of object. */
-const ALL_ACCESS = 0x001fffff;
+export const ALL_ACCESS = 0x001fffff;
 
 /** What GetCurrentProcess and GetCurrentThread return. */
 export const CURRENT_PROCESS = 0xffffffff, CURRENT_THREAD = 0xfffffffe;

@@ -10,8 +10,6 @@ import { savestatesEnabled } from "../savestate/participant";
 import { registerWinsockSavestate } from "./wsa-savestate";
 import { ThunkImplementation } from "../core/thunking/thunk-dispatcher";
 import {
-    makeWsaStartup,
-    makeWsaCleanup,
     getWsaProcessState,
     type WsaProcessState,
     WsaSocketTable,
@@ -20,12 +18,7 @@ import {
     createDnsStubs,
     createProtoServStubs,
     createAsyncLookupStubs,
-    makeSelect,
-    makeFdIsSet,
-    WSAEFAULT,
 } from "./wsa-stub-shared";
-
-const SOCKET_ERROR = -1;
 
 export class Wsock32 implements IModule {
     name = "wsock32";
@@ -51,27 +44,14 @@ export class Wsock32 implements IModule {
                 ((value >>> 24) & 0xff)
             ) >>> 0;
         };
-        const getLastError = () => state.getError() >>> 0;
-        const setLastError = (_ctx: unknown, _mem: unknown, args: number[]) => {
-            state.setError((args[0] ?? 0) | 0);
-            return 0;
-        };
         const setError = state.setError;
-        const startup = makeWsaStartup(setError, WSAEFAULT, SOCKET_ERROR, state.counter);
         const socketExports = makeSocketExports(this.socketTable, setError, state.counter, process, true);
         const dns = createDnsStubs(process, setError);
         const protoServ = createProtoServStubs(process, setError);
         const asyncLookup = createAsyncLookupStubs(setError, process);
-        const selectImpl = makeSelect(this.socketTable, setError, state.counter);
-        const fdIsSet = makeFdIsSet();
 
         const wsaAsyncSelect = socketExports.WSAAsyncSelect!;
 
-        this.exports["WSAStartup"] = startup;
-        const cleanup = makeWsaCleanup(state.counter, setError);
-        this.exports["WSACleanup"] = cleanup;
-        this.exports["WSAGetLastError"] = getLastError;
-        this.exports["WSASetLastError"] = setLastError;
         const publicSockets = new Set(wsock32Module.functions.map(fn => fn.name));
         Object.assign(this.exports, Object.fromEntries(Object.entries(socketExports).filter(([name]) => publicSockets.has(name))));
         this.exports["gethostbyname"] = dns.gethostbyname;
@@ -89,8 +69,6 @@ export class Wsock32 implements IModule {
         this.exports["getprotobynumber"] = protoServ.getprotobynumber;
         this.exports["getservbyname"] = protoServ.getservbyname;
         this.exports["getservbyport"] = protoServ.getservbyport;
-        this.exports["select"] = selectImpl;
-        this.exports["__WSAFDIsSet"] = fdIsSet;
         this.exports["sendto"] = socketExports.sendto!;
         this.exports["recvfrom"] = socketExports.recvfrom!;
         this.exports["shutdown"] = socketExports.shutdown!;
@@ -124,7 +102,7 @@ export class Wsock32 implements IModule {
         this.exports["ord_15"] = htons;
         this.exports["ord_16"] = socketExports.recv!;
         this.exports["ord_17"] = socketExports.recvfrom!;
-        this.exports["ord_18"] = selectImpl;
+        this.exports["ord_18"] = socketExports.select!;
         this.exports["ord_19"] = socketExports.send!;
         this.exports["ord_20"] = socketExports.sendto!;
         this.exports["ord_21"] = socketExports.setsockopt!;
@@ -145,15 +123,15 @@ export class Wsock32 implements IModule {
         this.exports["ord_106"] = asyncLookup.WSAAsyncGetServByPort;
         this.exports["ord_107"] = asyncLookup.WSAAsyncGetServByName;
         this.exports["ord_108"] = asyncLookup.WSACancelAsyncRequest;      // WSACancelAsyncRequest
-        this.exports["ord_111"] = getLastError; // WSAGetLastError
-        this.exports["ord_112"] = setLastError; // WSASetLastError
-        this.exports["ord_115"] = startup; // WSAStartup
-        this.exports["ord_116"] = cleanup; // WSACleanup
+        this.exports["ord_111"] = socketExports.WSAGetLastError!; // WSAGetLastError
+        this.exports["ord_112"] = socketExports.WSASetLastError!; // WSASetLastError
+        this.exports["ord_115"] = socketExports.WSAStartup!; // WSAStartup
+        this.exports["ord_116"] = socketExports.WSACleanup!; // WSACleanup
         this.exports["ord_1107"] = socketExports.WSARecvEx!;
         this.exports["ord_1140"] = socketExports.TransmitFile!;
         this.exports["ord_1141"] = socketExports.AcceptEx!;
         this.exports["ord_1142"] = socketExports.GetAcceptExSockaddrs!;
-        this.exports["ord_151"] = fdIsSet; // __WSAFDIsSet
+        this.exports["ord_151"] = socketExports.__WSAFDIsSet!; // __WSAFDIsSet
         installWsaBlockingHooks(this.exports, wsock32Module, state, process);
     }
 

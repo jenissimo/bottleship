@@ -13,7 +13,9 @@ const SO_SNDBUF = 0x1001, SO_RCVBUF = 0x1002, SO_SNDTIMEO = 0x1005, SO_RCVTIMEO 
 const SO_MAX_MSG_SIZE = 0x2003, SO_PROTOCOL_INFOA = 0x2004, SO_PROTOCOL_INFOW = 0x2005;
 const SO_UPDATE_ACCEPT_CONTEXT = 0x700b, SO_CONNECT_TIME = 0x700c, SO_UPDATE_CONNECT_CONTEXT = 0x7010;
 const TCP_NODELAY = 1, IPV6_V6ONLY = 27;
-const IP_HDRINCL = 2, IP_TOS = 3, IP_TTL = 4, IPV6_UNICAST_HOPS = 4, IPV6_TCLASS = 39;
+const IP_HDRINCL = 2, IP_TOS = 3, IPV6_TCLASS = 39;
+/** IP_TTL and IPV6_UNICAST_HOPS. */
+const HOPS = 4;
 const IP_MULTICAST_IF = 9, IP_ADD_MEMBERSHIP = 12, IP_DROP_MEMBERSHIP = 13;
 const IPX_PTYPE = 0x4000, IPX_FILTERPTYPE = 0x4001, IPX_STOPFILTERPTYPE = 0x4003, IPX_EXTENDED_ADDRESS = 0x4004, IPX_RECVHDR = 0x4005;
 const IPX_MAXSIZE = 0x4006, IPX_ADDRESS = 0x4007, IPX_MAX_ADAPTER_NUM = 0x400d, IPX_RECEIVE_BROADCAST = 0x400f;
@@ -32,7 +34,6 @@ const isTcpSwitch = (socket: SocketState, level: number, option: number): boolea
     isInternet(socket) && ((level === SOL_SOCKET && option === SO_KEEPALIVE) || (level === IPPROTO_TCP && option === TCP_NODELAY));
 /** Options of the headers of a raw socket, which IPv4 and IPv6 number differently. */
 const isIp = ({ af }: SocketState, level: number): boolean => (af === INET && level === IPPROTO_IP) || (af === INET6 && level === IPPROTO_IPV6);
-const isHops = (option: number): boolean => option === IP_TTL || option === IPV6_UNICAST_HOPS;
 const isServiceType = ({ af }: SocketState, option: number): boolean => option === (af === INET ? IP_TOS : IPV6_TCLASS);
 
 const number = (value: number): Uint8Array => new Uint8Array(new Uint32Array([value]).buffer);
@@ -113,10 +114,10 @@ function setIp(socket: SocketState, option: number, value: number): Answer {
         socket.headerInclude = !!value;
         return KEEPS_ERROR;
     }
-    if ((!isHops(option) && !isServiceType(socket, option)) || socket.type !== RAW) reject(WSA.ENOPROTOOPT);
+    if ((option !== HOPS && !isServiceType(socket, option)) || socket.type !== RAW) reject(WSA.ENOPROTOOPT);
     // -1 gives IPv6 its default back.
-    if (value > 255 || value < (isHops(option) && socket.af === INET6 ? -1 : 0)) reject(WSA.EINVAL);
-    if (isHops(option)) socket.ipTtl = value; else socket.ipTos = value;
+    if (value > 255 || value < (option === HOPS && socket.af === INET6 ? -1 : 0)) reject(WSA.EINVAL);
+    if (option === HOPS) socket.ipTtl = value; else socket.ipTos = value;
     socket.ipOptionsChanged = true;
     return KEEPS_ERROR;
 }
@@ -124,7 +125,7 @@ function setIp(socket: SocketState, option: number, value: number): Answer {
 function ipOption(socket: SocketState, option: number): number {
     if (option === IP_HDRINCL) return socket.type === RAW ? +socket.headerInclude : reject(WSA.EINVAL);
     if (socket.type !== RAW) return reject(WSA.ENOPROTOOPT);
-    return isHops(option) ? socket.ipTtl : isServiceType(socket, option) ? socket.ipTos : reject(WSA.ENOPROTOOPT);
+    return option === HOPS ? socket.ipTtl : isServiceType(socket, option) ? socket.ipTos : reject(WSA.ENOPROTOOPT);
 }
 
 const setsockopt: SocketFunction = (guest, handle, level, option, from, length) => {

@@ -156,6 +156,7 @@ export class Win64Threads implements GuestKernel {
     /** Who waits for a message waits for the queue, not here. */
     wakeMessageWaiters(): void {}
     get handsSectionsOver(): boolean { return true; }
+    getLastError(): number { return this.machine.memory.u32(this.machine.call.teb + 0x68n); }
     setLastError(code: number): void { this.machine.memory.set32(this.machine.call.teb + 0x68n, code); }
     captureLastError(): (code: number) => void {
         const { machine } = this, { teb } = machine.call;
@@ -258,23 +259,6 @@ export class Win64Threads implements GuestKernel {
             if (ms !== INFINITE) t.timer = this.timers.add(ms, false, TimerKind.SLEEP_TIMEOUT, t.id, this.clock.nowMs());
         }));
         return PARKED;
-    }
-
-    /** An async import may finish from external I/O or from this thread's guest deadline. */
-    deadline(ms: number, expire: () => void): () => void {
-        const t = this.current();
-        if (t.timer !== undefined || t.notify) throw new Error("Thread already waiting");
-        const timer = this.timers.add(ms, false, TimerKind.SLEEP_TIMEOUT, t.id, this.clock.nowMs());
-        t.timer = timer;
-        t.notify = result => {
-            t.notify = undefined;
-            if (result === WAIT_TIMEOUT) expire();
-        };
-        return () => {
-            if (t.timer !== timer) return;
-            this.timers.cancel(timer);
-            t.timer = t.notify = undefined;
-        };
     }
 
     snapshot() {

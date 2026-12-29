@@ -16,9 +16,9 @@ const NOTHING = new Uint8Array(0);
 // @transient(empty, and nobody writes to it)
 const NO_DATA: DataView = new DataView(NOTHING.buffer);
 
-/** Without a region map (unit tests) every address but NULL belongs to the program. */
+/** Without a region map (unit tests) all of memory but NULL belongs to the program. */
 const admitted = (address: number, size: number, perms: "r" | "rw"): boolean =>
-    System.getInstance().process?.addressSpace ? isValidUserAddress(address, size, perms) : address !== 0;
+    System.getInstance().process?.addressSpace ? isValidUserAddress(address, size, perms) : address !== 0 && address + size <= (Mem.getView()?.length ?? 0);
 
 /**
  * Whether the CPU would let the program write there itself. The region map can refuse more, and what
@@ -51,7 +51,7 @@ export class Guest32 implements Guest {
     upper = 0;
     private call!: X86Context;
     private cleanup = 0;
-    private deferred: ThunkResult | Promise<number> | null = null;
+    private deferred: ThunkResult | Promise<number> | Promise<ThunkResult> | null = null;
 
     get kernel() { return System.getInstance().scheduler; }
     get processors() { return guestProcessorCount(); }
@@ -64,11 +64,11 @@ export class Guest32 implements Guest {
     }
 
     /** What the dispatcher gets for the value that a shared function returned. */
-    answer(value: number): number | ThunkResult | Promise<number> {
+    answer(value: number): number | ThunkResult | Promise<number> | Promise<ThunkResult> {
         return value === PARKED ? this.deferred! : value;
     }
 
-    protected defer(result: ThunkResult | Promise<number>): number {
+    protected defer(result: ThunkResult | Promise<number> | Promise<ThunkResult>): number {
         this.deferred = result;
         return PARKED;
     }

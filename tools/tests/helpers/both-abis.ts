@@ -19,6 +19,9 @@ import { createMessageExports } from "../../../src/worker/modules/user32/message
 import { resetUser32SharedState } from "../../../src/worker/modules/user32/shared-state";
 import { createWindowExports } from "../../../src/worker/modules/user32/window";
 import { installUser32WindowObservers } from "../../../src/worker/modules/user32/window-observers";
+import { WsaSocketTable } from "../../../src/worker/modules/wsa-network";
+import { getWsaProcessState } from "../../../src/worker/modules/wsa-stub-shared";
+import { LanNetwork } from "../../../src/worker/net/lan-network";
 import type { VirtualFileSystem } from "../../../src/worker/runtime/filesystem/vfs";
 import { InputManager } from "../../../src/worker/runtime/input/input-manager";
 import { TimeService } from "../../../src/worker/runtime/time";
@@ -29,6 +32,8 @@ import { CLIPBOARD_EXPORTS } from "../../../src/worker/winapi/user32/clipboard";
 import { DPI_AWARENESS_EXPORTS, METRIC_EXPORTS } from "../../../src/worker/winapi/user32/metrics";
 import { USER_ATOM_EXPORTS, resetUserAtoms } from "../../../src/worker/winapi/user32/user-atoms";
 import { userGuest32 } from "../../../src/worker/winapi/user32/user-guest32";
+import { SocketGuest32 } from "../../../src/worker/winapi/ws2_32/socket-guest32";
+import { SOCKET_EXPORTS } from "../../../src/worker/winapi/ws2_32/sockets";
 import { WwtCompiler } from "../../../src/worker/wwt/translator";
 import type { Win64Handler, Win64Result } from "../../../src/worker/wwt/win64/abi";
 import { installWin64Desktop } from "../../../src/worker/wwt/win64/desktop";
@@ -38,6 +43,7 @@ import { Win64Handles } from "../../../src/worker/wwt/win64/handles";
 import { installWin64Kernel } from "../../../src/worker/wwt/win64/kernel";
 import { Win64Machine } from "../../../src/worker/wwt/win64/machine";
 import { Win64Threads } from "../../../src/worker/wwt/win64/threads";
+import { installWin64Winsock } from "../../../src/worker/wwt/win64/winsock";
 import { DIR, OPT, TEXT, fixture } from "../fixtures/amd64-pe";
 import { preserveMemBinding } from "./scoped-process-state";
 
@@ -70,7 +76,8 @@ export interface GuestRig {
     readonly kernel: GuestKernel;
     readonly me: number;
     readonly windows: WindowManager;
-    /** A kernel32 or user32 call of the first thread, or of the one whose code runs. Negative arguments are sign-extended. */
+    readonly sockets: WsaSocketTable;
+    /** A kernel32, user32 or ws2_32 call of the first thread, or of the one whose code runs. Negative arguments are sign-extended. */
     call(name: string, ...args: number[]): number;
     /** `call` for a function that returns a pointer: `call` tells only the lower half. */
     pointer(name: string, ...args: number[]): number;
@@ -225,7 +232,11 @@ function i386(files?: VirtualFileSystem): GuestRig {
     const { windowManager: windows } = Object.assign(system, desktop(() => (sched as any).currentThreadId));
     installUser32WindowObservers(windows);
     sched.onThreadTerminated = tid => windows.threadEnded(tid);
-    const handlers = { ...HANDLERS32, ...createMessageExports(), ...createWindowExports() };
+    const winsock = getWsaProcessState(system.process);
+    const handlers = {
+        ...HANDLERS32, ...createMessageExports(), ...createWindowExports(),
+        ...exports32(SOCKET_EXPORTS, new SocketGuest32(winsock.table, winsock.setError, winsock.counter)),
+    };
     const procedures = new Procedures(PROCEDURE32, 4), codes: Procedure[] = [];
     // How many procedures run on the stack of each thread.
     const depths = new Map<number, number>(), depthOf = (id: number) => depths.get(id) ?? 0;
@@ -258,6 +269,11 @@ function i386(files?: VirtualFileSystem): GuestRig {
             return false;
         }
         const thunk = (typeof result === "number" ? { value: result } : result) as Partial<ThunkResult>;
+        if (thunk.reissue) return make(id, runner, call);
+        for (const write of thunk.deferredWrites ?? []) {
+            if ("bytes" in write) mem.set(write.bytes, write.address);
+            else for (let i = 0; i < write.size; ++i) mem[write.address + i] = write.value >>> 8 * i;
+        }
         if (thunk.blockedNoSwitch) {
             const thread = threads.get(id)!;
             runner.wait = {
@@ -326,7 +342,7 @@ function i386(files?: VirtualFileSystem): GuestRig {
     add(1, ThreadState.RUNNING);
     (sched as any).currentThreadId = 1;
     return {
-        memory: memory32, kernel: sched, me: 1, windows,
+        memory: memory32, kernel: sched, me: 1, windows, sockets: winsock.table,
         call(name, ...args) {
             const runner = runnerOf(once([name, ...args]));
             advance((sched as any).currentThreadId, runner);
@@ -373,7 +389,7 @@ function i386(files?: VirtualFileSystem): GuestRig {
         window(options) { return procedures.create(this, options); },
         closeWindow(hwnd) { this.call("DestroyWindow", hwnd); },
         endThread(id) { (sched as any).terminateThread(id, 0); },
-        dispose() {},
+        dispose() { winsock.reset(); },
     };
 }
 
@@ -390,11 +406,13 @@ function amd64(files?: VirtualFileSystem): GuestRig {
     const user = installWin64Desktop(machine, screen, threads.guest, heap);
     threads.onExit = user.endThread;
     const disk = files && installWin64Files(machine, { fileSystem: files }, handles, threads.guest);
+    const sockets = handles.sockets = new WsaSocketTable(new LanNetwork());
+    const network = installWin64Winsock(machine, threads.guest, handles, heap);
     const { imports, memory } = machine;
     const words = (value: bigint) => new Uint8Array(new BigUint64Array([value]).buffer);
     const word = (value: number) => BigInt.asUintN(64, BigInt(value));
 
-    const find = (name: string) => (imports.resolve("kernel32.dll", name) ?? imports.resolve("user32.dll", name))!;
+    const find = (name: string) => (imports.resolve("kernel32.dll", name) ?? imports.resolve("user32.dll", name) ?? imports.resolve("ws2_32.dll", name))!;
 
     // The first thread gives its turn away for ever. Another one finds its script in `jobs`.
     const turn = imports.thunk(() => machine.suspend({ kind: "sleep", milliseconds: 0 }));
@@ -445,7 +463,7 @@ function amd64(files?: VirtualFileSystem): GuestRig {
     };
     threads.run();
     return {
-        memory, kernel: threads, me: main.tid, windows,
+        memory, kernel: threads, me: main.tid, windows, sockets,
         call(name, ...args) { return Number(BigInt.asUintN(32, invoke(name, args.map(word)))); },
         pointer(name, ...args) { return Number(invoke(name, args.map(word))); },
         lastError: () => memory.u32(machine.call.teb + 0x68n),
@@ -490,6 +508,7 @@ function amd64(files?: VirtualFileSystem): GuestRig {
         endThread: user.endThread,
         dispose() {
             user.dispose();
+            network.dispose();
             disk?.dispose();
             threads.dispose();
         },

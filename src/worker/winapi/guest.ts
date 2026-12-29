@@ -41,7 +41,7 @@ export interface GuestMemory {
 
 /** What WinAPI behaviour asks of the scheduler that runs the calling thread. */
 export type GuestKernel = Pick<Scheduler,
-    "syncObjects" | "setLastError" | "captureLastError" | "getCurrentThreadId" | "getThreadStateById" | "isThreadAlive" | "reportFatalGuard" |
+    "syncObjects" | "getLastError" | "setLastError" | "captureLastError" | "getCurrentThreadId" | "getThreadStateById" | "isThreadAlive" | "reportFatalGuard" |
     "createEvent" | "setEvent" | "resetEvent" | "pulseEvent" | "hasWaitersForHandle" |
     "createMutex" | "releaseMutex" | "createSemaphore" | "releaseSemaphore" |
     "registerCriticalSectionOwner" | "clearCriticalSectionOwner" | "getCriticalSectionOwner" |

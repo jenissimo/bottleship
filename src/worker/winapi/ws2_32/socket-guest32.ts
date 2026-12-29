@@ -25,7 +25,7 @@ export class SocketGuest32 extends Guest32 implements SocketGuest {
 
     finishLater(work: Promise<Answer>, _failed: number, report: Report): number {
         // The dispatcher writes the output when the calling thread goes on.
-        return this.defer(work.then(({ value, error, output = [] }): ThunkResult => {
+        return this.defer(work.then<ThunkResult>(({ value, error, output = [] }) => {
             if (error !== undefined) report(error);
             return { value, deferredWrites: deferredOutput(output) };
         }));
