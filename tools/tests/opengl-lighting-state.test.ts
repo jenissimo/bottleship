@@ -1,12 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { createOpenGLContext, applyColorMaterial, VERT_FLOATS, VERT_SECONDARY_COLOR } from "../../src/worker/modules/opengl32/context";
+import { createRasterImageExports } from "../../src/worker/modules/opengl32/raster-images";
 import { createStateExports } from "../../src/worker/modules/opengl32/state";
 import * as GL from "../../src/worker/modules/opengl32/constants";
 
 function rig() {
     const mem = new Uint8Array(4096);
     const ctx = createOpenGLContext({ getCurrentMemory: () => mem } as never);
-    const exports = createStateExports(ctx);
+    const exports = { ...createStateExports(ctx), ...createRasterImageExports(ctx) };
     const dv = new DataView(mem.buffer);
     const call = (name: string, ...args: number[]) => exports[name]!(null as never, mem, args);
     const vector = (values: number[], integer = false) => {

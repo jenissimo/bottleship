@@ -36,6 +36,8 @@ export const enum PipelineFlag {
     TWO_SIDED = 2048,
     /** glDepthRange with near behind far. */
     DEPTH_REVERSED = 4096,
+    /** The last STIPPLE_ROWS words are the pattern of glPolygonStipple. */
+    STIPPLED = 8192,
 }
 
 export const TOPOLOGIES = ["point-list", "line-list", "line-strip", "triangle-list", "triangle-strip"] as const satisfies readonly GPUPrimitiveTopology[];

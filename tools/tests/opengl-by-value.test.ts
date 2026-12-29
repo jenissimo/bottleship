@@ -37,8 +37,7 @@ function outcome(calls: (r: Rig) => void): unknown {
 
 /** Handlers that take no notice of their 64-bit argument, and why. */
 const UNREAD: Readonly<Record<string, string>> = {
-    glMap1d: "stub", glMap2d: "stub", glEvalCoord1d: "stub", glEvalCoord2d: "stub", glRectd: "stub",
-    gluSphere: "stub", gluCylinder: "stub", gluDisk: "stub", gluPartialDisk: "stub",
+    glMap1d: "stub", glMap2d: "stub", glEvalCoord1d: "stub", glEvalCoord2d: "stub",
     glClientWaitSync: "a fence is signalled from the start",
 };
 /** Arguments that get a handler as far as its number. */
@@ -51,6 +50,7 @@ test("a handler reads both dwords of every 64-bit argument, and nothing behind i
     const glu = new Glu32();
     glu.initialize({ getCurrentMemory: () => r.mem, getModule: () => r.gl } as never);
     r.call("glFenceSync", 0x9117, 0);
+    const quadric = Number(glu.exports.gluNewQuadric!({} as never, r.mem, []));
     for (const [descriptor, module] of [[opengl32Module, r.gl], [openglIcdModule, r.gl], [glu32Module, glu]] as const) {
         for (const { name, params } of descriptor.functions) {
             const wide: number[] = [], dwords: number[] = [];
@@ -61,6 +61,7 @@ test("a handler reads both dwords of every 64-bit argument, and nothing behind i
             }
             if (!wide.length) continue;
             FIRST[name]?.forEach((value, i) => { dwords[i] = value; });
+            if (params[0].name === "quad") dwords[0] = quadric;
             const read = new Set<number>();
             const args = new Proxy(dwords, { get: (target, key) => { if (typeof key === "string" && /^\d+$/.test(key)) read.add(Number(key)); return Reflect.get(target, key); } });
             module.exports[name]!({ esp: 0 } as never, r.mem, args as never);

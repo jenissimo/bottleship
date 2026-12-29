@@ -9,6 +9,7 @@ import { TEXTURE_CHANGES } from "./texture-changes";
 import { TEXTURE_FORMATS } from "./texture-formats";
 import { TEXTURE_LEVELS } from "./texture-levels";
 import { vertexByVertex } from "./vertex-by-vertex";
+import { WINDOW_PIXELS } from "./window-pixels";
 
 const FORMAT: GPUTextureFormat = "bgra8unorm";
 const SIMILAR = 12;
@@ -85,7 +86,7 @@ async function run(): Promise<unknown> {
         getMaxTextureSize: () => device.limits.maxTextureDimension2D,
     }) as unknown as WebGPUBackend;
     const results: { name: string; problems: string[] }[] = [];
-    for (const scene of [...SCENES, ...TEXTURE_CHANGES, ...TEXTURE_LEVELS, ...TEXTURE_FORMATS, ...ASSEMBLY_PROGRAMS, ...FIXED_FUNCTIONS, ...IN_PLAIN_CONTEXTS, ...OTHER_WAYS]) {
+    for (const scene of [...SCENES, ...TEXTURE_CHANGES, ...TEXTURE_LEVELS, ...TEXTURE_FORMATS, ...ASSEMBLY_PROGRAMS, ...FIXED_FUNCTIONS, ...WINDOW_PIXELS, ...IN_PLAIN_CONTEXTS, ...OTHER_WAYS]) {
         const problems: string[] = [];
         try {
             const want = reference(scene);

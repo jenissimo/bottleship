@@ -196,6 +196,8 @@ export const DF_COLOR_MASK_B = 1 << 8;
 export const DF_COLOR_MASK_A = 1 << 9;
 export const DF_STENCIL_TEST = 1 << 10;
 export const DF_SCISSOR = 1 << 11;
+/** The rows of the pattern (polygon-stipple.ts) follow the vertices of the draw. */
+export const DF_POLYGON_STIPPLE = 1 << 12;
 
 export class GLCommandStream {
     readonly textureChanges = new GLTextureChanges(this);
