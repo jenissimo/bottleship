@@ -107,6 +107,8 @@ export interface GuestExitInfo {
   crashed?: boolean;
   fault?: CrashFault;
   unsavedFiles?: string[];
+  /** It crashed with two guest processors, so the next start gives it one. */
+  nextWithOneProcessor?: boolean;
 }
 
 /** Format a guest exit/crash fault into plain text for the clipboard / a bug report. */
