@@ -11,6 +11,7 @@ const SIZES = {
     sysErrlist: 4 * CRT_ERROR_TEXTS.length,
     errorTexts: CRT_ERROR_TEXT_BYTES,
     wideErrorText: 2 * CRT_ERROR_BUFFER_UNITS,
+    wideTokenCursor: 4,
 };
 
 export type CrtGuestDataField = keyof typeof SIZES;

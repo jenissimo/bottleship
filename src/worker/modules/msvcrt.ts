@@ -30,6 +30,7 @@ import { VaListReader, ArrayVaListReader, encodeAnsi, formatCLazy, variadicArgs,
 import type { PrintfDialect } from "./crt-format-number";
 import { countScanfSlots, scanfCore, scanfText } from "./crt-scanf";
 import { getCodePageDecoder } from "./codepage-utils";
+import { characterType } from "./kernel32/locale";
 import { invalidateLocaleCache, retireLocaleStubTable } from "./kernel32/locale-data";
 import { retireMbwcStubTable } from "./kernel32/codepage-lut";
 import { EmulatorConfig } from "../core/emulator-config-manager";
@@ -45,7 +46,8 @@ import { unixTimeOf } from "../runtime/filesystem/file-time";
 import { registerVc9SetjmpExports } from "./crt-vc9-setjmp";
 import { CI_X87_LEAVES, registerCrtMathExports } from "./crt-math";
 import { captureCrtTimeStatics, registerCrtTimeExports, resetCrtTimeStatics, restoreCrtTimeStatics, type CrtTimeStatics } from "./crt-time";
-import { registerCrtStringExports, type CrtStringState } from "./crt-string";
+import { registerCrtStringExports } from "./crt-string";
+import { registerCrtTextSearchExports, type CrtTextSearchState } from "./crt-text-search";
 import { registerCrtMbExports } from "./crt-mb";
 import { registerCrtSignalExports, NO_SIGNALS, type CrtSignalState, type CrtSignalStatics } from "./crt-signal";
 import { NARROW, WIDE } from "./crt-text";
@@ -358,7 +360,7 @@ export class Msvcrt implements IModule {
     private guestDataAddr = 0;
     private readonly exceptionClasses = new CrtExceptions({ alloc: bytes => this.malloc(bytes), free: at => this.free(at) });
     private readonly crtAllocations = new Map<number, number>();
-    private stringState: CrtStringState | null = null;
+    private stringState: CrtTextSearchState | null = null;
     private signalState: CrtSignalState | null = null;
     private vc9AbiState: Vc9AbiState | null = null;
 
@@ -723,10 +725,13 @@ export class Msvcrt implements IModule {
         });
 
         // --- String functions (see crt-string.ts) ---
-        this.stringState = registerCrtStringExports(exports, {
-            readCString: (p, max) => this.readCString(p, max),
+        registerCrtStringExports(exports, {
             compareCString: (a, b, ci, n) => this.compareCString(a, b, ci, n),
             setErrno: (e) => { this.setErrno(e); },
+        });
+        this.stringState = registerCrtTextSearchExports(exports, {
+            setErrno: (e) => { this.setErrno(e); },
+            wideTokenCursor: () => this.guestData("wideTokenCursor"),
         });
 
         registerCrtMbExports(exports, {
@@ -742,9 +747,8 @@ export class Msvcrt implements IModule {
         registerCrtNumberTextExports(exports, { process: this.process, setErrno: e => this.setErrno(e) });
         registerCrtConvExports(exports, {
             process: this.process,
-            readCString: (p, max) => this.readCString(p, max),
             writeCString: (p, v) => this.writeCString(p, v),
-            writeUint16: (addr, value) => this.writeUint16(addr, value),
+            setErrno: (e) => { this.setErrno(e); },
             hasCLocale: () => this.currentLocale === "C",
             caseLowerTableAddr: () => this.caseLowerTableAddr,
             caseUpperTableAddr: () => this.caseUpperTableAddr,
@@ -938,11 +942,11 @@ export class Msvcrt implements IModule {
         exports["iscntrl"] = (ctx, mem, args) => this.ischartype(args[0] ?? 0, CTYPE_MASK.iscntrl);
         exports["isxdigit"] = (ctx, mem, args) => this.ischartype(args[0] ?? 0, CTYPE_MASK.isxdigit);
         exports["isleadbyte"] = () => 0;
-        exports["iswalpha"] = (ctx, mem, args) => this.iswctype(args[0] ?? 0, 0x0100 | 0x0001 | 0x0002);
-        exports["iswdigit"] = (ctx, mem, args) => this.iswctype(args[0] ?? 0, 0x0004);
-        exports["iswalnum"] = (ctx, mem, args) => this.iswctype(args[0] ?? 0, 0x0100 | 0x0001 | 0x0002 | 0x0004);
-        exports["iswpunct"] = (ctx, mem, args) => this.iswctype(args[0] ?? 0, 0x0010);
-        exports["iswgraph"] = (ctx, mem, args) => this.iswctype(args[0] ?? 0, 0x0100 | 0x0001 | 0x0002 | 0x0004 | 0x0010);
+        const wideType = (unit: number, mask: number): number => ((unit & 0xffff) === 0xffff ? 0 : characterType(unit) & mask);
+        for (const [name, mask] of Object.entries(CTYPE_MASK)) exports[`isw${name.slice(2)}`] = (ctx, mem, args) => wideType(args[0] ?? 0, mask);
+        exports["iswctype"] = (ctx, mem, args) => wideType(args[0] ?? 0, args[1] ?? 0);
+        exports["__isascii"] = (ctx, mem, args) => ((args[0] ?? 0) >>> 0 < 0x80 ? 1 : 0);
+        exports["iswascii"] = (ctx, mem, args) => ((args[0] ?? 0) & 0xffff) < 0x80 ? 1 : 0;
 
         // --- Memory ---
         exports["_msize"] = (ctx, mem, args) => this.msize(args[0] ?? 0);
@@ -1039,8 +1043,6 @@ export class Msvcrt implements IModule {
             exitProcess: (c) => this.exitProcess(c),
             terminateProcess: (c, r) => this.terminateProcess(c, r),
             getcwd: (b, m) => pathFns.getcwd(b, m),
-            computeCtypeFlags: (ch) => this.computeCtypeFlags(ch),
-            ischartype: (ch, mask) => this.ischartype(ch, mask),
             lockTable: () => this.lockTable ||= this.allocateLockTable(),
         });
 
@@ -4140,11 +4142,6 @@ export class Msvcrt implements IModule {
     /** The CRT returns the bits that match, not 1. */
     private ischartype(ch: number, mask: number): number {
         return this.computeCtypeFlags(ch & 0xff) & mask;
-    }
-
-    private iswctype(ch: number, mask: number): number {
-        const code = ch & 0xffff;
-        return code > 0xff ? 0 : this.computeCtypeFlags(code) & mask;
     }
 
     // ==================== Memory (new) ====================

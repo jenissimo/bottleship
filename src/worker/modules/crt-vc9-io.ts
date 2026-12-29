@@ -8,7 +8,7 @@ import type { VfsEntry } from "../runtime/filesystem/vfs";
 import { VFS_FILE_TIME_UNIX_SECONDS, unixTimeOf } from "../runtime/filesystem/file-time";
 import type { ThunkImplementation } from "../core/thunking/thunk-dispatcher";
 import { int64Argument, returnInt64 } from "./crt-int64";
-import { readCrtWString, withCrtReadFault } from "./crt-checked-strings";
+import { readCrtWString, withCrtAccessFault } from "./crt-checked-strings";
 
 export interface Vc9IoHost {
     process: { v86: unknown };
@@ -428,7 +428,7 @@ export function registerVc9IoExports(exports: Record<string, ThunkImplementation
     ] as const) {
         const fill = fillFindLayout(layout);
         const prefix = wide ? "_w" : "_";
-        exports[`${prefix}findfirst${suffix}`] = withCrtReadFault((_ctx, _mem, args) => findFirstImpl(args[0] ?? 0, args[1] ?? 0, fill, wide));
+        exports[`${prefix}findfirst${suffix}`] = withCrtAccessFault((_ctx, _mem, args) => findFirstImpl(args[0] ?? 0, args[1] ?? 0, fill, wide));
         exports[`${prefix}findnext${suffix}`] = (_ctx, _mem, args) => findNextImpl(args[0] ?? 0, args[1] ?? 0, fill);
     }
 

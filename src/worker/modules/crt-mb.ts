@@ -4,6 +4,7 @@
  */
 import { ThunkImplementation } from "../core/thunking/thunk-dispatcher";
 import { Mem } from "../core/memory/mem-accessor";
+import { CTYPE_MASK } from "./crt-char-stubs";
 
 export interface CrtMbHost {
     readCString(ptr: number, maxLen: number): string;
@@ -235,16 +236,26 @@ export function registerCrtMbExports(exports: Record<string, ThunkImplementation
         return ptr >>> 0;
     };
 
-    exports["_ismbcspace"] = (_c, _m, a) => host.ischartype(a[0] ?? 0, 0x0008);
-    exports["_ismbcdigit"] = (_c, _m, a) => host.ischartype(a[0] ?? 0, 0x0004);
-    // _ismbcalpha: a single-byte value classifies like isalpha (_ALPHA = 0x0103). A value
-    // above 0xFF is a double-byte character; no SBCS code page has one, and classifying a
-    // DBCS one needs the page's Unicode mapping (Wine: iswalpha(mbc_to_wc(c))), so refuse it.
-    exports["_ismbcalpha"] = (_c, _m, a) => {
-        const ch = (a[0] ?? 0) >>> 0;
-        if (ch <= 0xff) return host.ischartype(ch, 0x0103);
+    // A value above 0xFF is a double-byte character; no SBCS code page has one, and classifying
+    // a DBCS one needs the page's Unicode mapping, so refuse it.
+    for (const type of ["space", "digit", "alpha", "alnum", "lower", "upper", "print", "punct", "graph"] as const) {
+        exports[`_ismbc${type}`] = (_c, _m, a) => {
+            const ch = (a[0] ?? 0) >>> 0;
+            if (ch <= 0xff) return host.ischartype(ch, CTYPE_MASK[`is${type}`]);
+            requireSbcs();
+            return 0;
+        };
+    }
+
+    // One byte per character: what the byte functions do is what these have to do.
+    exports["_mbscpy"] = exports["strcpy"]!;
+    exports["_mbscat"] = exports["strcat"]!;
+    exports["_mbslwr_s"] = exports["_strlwr_s"]!;
+    exports["_mbsupr_s"] = exports["_strupr_s"]!;
+    /** The number of the character at `text`. */
+    exports["_mbsnextc"] = (_c, _m, a) => {
         requireSbcs();
-        return 0;
+        return a[0] ? byte(a[0]) : 0;
     };
 
     exports["_setmbcp"] = (_c, _m, a) => host.setMbcp(a[0] ?? 0);

@@ -224,7 +224,18 @@ export const msvcrtModule: ModuleDescriptor = {
         // declaration is not a missing feature: the import cannot be bound and the whole
         // image fails to load. The 64-bit values occupy two stack slots each.
         makeFunc("wcsrchr", 2),
-        makeFunc("strcoll", 2),
+        // Text search and comparison, see crt-text-search.ts
+        ...makeFuncs(2, "wcscspn", "wcsspn", "wcspbrk", "wcstok", "strnlen", "wcsnlen", "_strset", "_wcsset",
+            "strcoll", "_stricoll", "wcscoll", "_wcsicoll", "_mbscoll", "_mbsicoll"),
+        ...makeFuncs(3, "wcstok_s", "_mbstok_s", "_strnset", "_wcsnset", "strxfrm", "wcsxfrm",
+            "_strncoll", "_strnicoll", "_wcsncoll", "_wcsnicoll"),
+        ...makeFuncs(1, "_strrev", "_wcsrev"),
+        ...makeFuncs(5, "mbstowcs_s", "wcstombs_s"),
+        ...makeFuncs(1, "btowc", "wctob", "iswupper", "iswlower", "iswprint", "iswcntrl", "iswxdigit", "iswascii", "__isascii"),
+        makeFunc("mblen", 2),
+        ...makeFuncs(2, "_mbscpy", "_mbscat", "_mbslwr_s", "_mbsupr_s"),
+        ...makeFuncs(4, "_mbsnbcpy_s", "_mbsncpy_s"),
+        ...makeFuncs(1, "_mbsnextc", "_ismbcalnum", "_ismbclower", "_ismbcupper", "_ismbcprint", "_ismbcpunct", "_ismbcgraph"),
         makeFunc("towlower", 1),
         makeFunc("towupper", 1),
         makeFunc("iswalnum", 1),
