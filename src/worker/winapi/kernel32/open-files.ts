@@ -192,7 +192,17 @@ function getFileInformationByHandleEx(guest: FileGuest, handle: number, kind: nu
     return 1;
 }
 
+const TYPE_DISK = 1, TYPE_CHARACTERS = 2, TYPE_PIPE = 3;
+
+function getFileType(guest: FileGuest, handle: number): number {
+    if (guest.handles.file(handle)) return TYPE_DISK;
+    // GetStdHandle gives 0 to a program without input, and 0 is no handle.
+    if (handle && guest.device?.(handle)) return TYPE_CHARACTERS;
+    return guest.handles.get(handle)?.kind === "socket" ? TYPE_PIPE : fail(guest, INVALID_HANDLE);
+}
+
 export const OPEN_FILE_EXPORTS: SharedExports<FileGuest> = {
+    GetFileType: ["h:u", getFileType],
     SetFilePointer: ["hipu:u", setFilePointer], SetFilePointerEx: ["hqpu:u", setFilePointerEx],
     _llseek: ["hiu:u", (guest, handle, distance, origin) => setFilePointer(guest, handle, distance, 0, origin)],
     SetEndOfFile: ["h:u", (guest, handle) => setEndOfFile(guest, handle)], FlushFileBuffers: ["h:u", flushFileBuffers],

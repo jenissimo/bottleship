@@ -8,8 +8,9 @@ import {
 } from "../../core/scheduler/types";
 import { WaitEngine } from "../../core/scheduler/wait-engine";
 import { TimeService } from "../../runtime/time";
-import { PARKED, type Guest, type GuestKernel } from "../../winapi/guest";
+import { PARKED, type GuestKernel } from "../../winapi/guest";
 import { CRITICAL_SECTION_EXPORTS, takeCriticalSection } from "../../winapi/kernel32/critical-section";
+import { CURRENT_THREAD, HANDLE_EXPORTS, standardHandles, type HandleGuest } from "../../winapi/kernel32/handles";
 import { resetEvent, setEvent, SYNC_EXPORTS } from "../../winapi/kernel32/sync";
 import { getTickCount, TIME_EXPORTS } from "../../winapi/kernel32/time";
 import { WWT_WALL_QUANTUM_MS, wwtSliceMs } from "../wall-clock";
@@ -19,7 +20,7 @@ import type { Win64Context, Win64Machine } from "./machine";
 import { WRITE } from "./memory";
 import { defineShared } from "./shared";
 
-const INVALID_HANDLE = 6, INVALID_PARAMETER = 87, CURRENT_THREAD = 0xfffffffe, FIRST_TID = 0x14;
+const INVALID_HANDLE = 6, INVALID_PARAMETER = 87, FIRST_TID = 0x14;
 const BACKGROUND_BEGIN = 0x10000, BACKGROUND_END = 0x20000;
 const error = (c: Win64Call, code: number, result = 0) => {
     c.memory.set32(c.teb + 0x68n, code);
@@ -56,7 +57,7 @@ export class Win64Threads implements GuestKernel {
     private readonly sectionOwners = new Map<number, number>();
     private readonly sectionEvents = new Map<number, number>();
     /** The running program as WinAPI behaviour shared with i386 sees it. */
-    readonly guest: Guest;
+    readonly guest: HandleGuest;
     private started = false;
     private continuation?: Thread;
     private quantumEnd = 0;
@@ -72,10 +73,19 @@ export class Win64Threads implements GuestKernel {
         private readonly wake: () => void, private readonly wallNow = () => performance.now()) {
         const { imports, memory } = machine;
         this.guest = {
-            memory, kernel: this, processors: 1, upper: 0,
+            memory, kernel: this, processors: 1, upper: 0, handles, standard: standardHandles(),
+            park: work => {
+                machine.suspendAsync(work);
+                return PARKED;
+            },
+            fault(address, size) {
+                memory.usable(address, size);
+                return 0;
+            },
             wait: (objects, all, ms, alertable) => this.wait(objects, all, ms, alertable),
             waitForSection: (section, event) => this.park(WaitReason.CRITICAL_SECTION, [event], false, INFINITE, false, section),
         };
+        handles.threads = this;
         this.timers.bind(TimerKind.SLEEP_TIMEOUT, (tid, _arg, id) => {
             const t = this.threads.get(tid);
             if (!t || t.timer !== id) return;
@@ -88,13 +98,8 @@ export class Win64Threads implements GuestKernel {
         const api = (name: string, fn: Win64Handler) => imports.define("kernel32.dll", name, fn);
         const getThread = (c: Win64Call) => {
             const handle = c.handle(0);
-            return handle === CURRENT_THREAD ? this.current() : handles.get<Thread>(handle, "thread");
+            return handle === CURRENT_THREAD ? this.current() : handles.data<Thread>(handle, "thread");
         };
-        api("CloseHandle", c => {
-            const closed = handles.close(c.handle(0));
-            if (typeof closed === "boolean") return closed ? 1 : error(c, INVALID_HANDLE);
-            machine.suspendAsync(closed.then(() => 1));
-        });
         api("CreateThread", c => {
             this.current();
             const out = c.arg(5);
@@ -143,7 +148,7 @@ export class Win64Threads implements GuestKernel {
         });
         api("ExitThread", c => machine.suspend({ kind: "thread-exit", exitCode: c.u32(0) }));
         defineShared(imports, "kernel32.dll", this.guest, {
-            ...SYNC_EXPORTS, ...CRITICAL_SECTION_EXPORTS, ...TIME_EXPORTS, SetEvent: ["h:u", setEvent], ResetEvent: ["h:u", resetEvent],
+            ...SYNC_EXPORTS, ...CRITICAL_SECTION_EXPORTS, ...TIME_EXPORTS, ...HANDLE_EXPORTS, SetEvent: ["h:u", setEvent], ResetEvent: ["h:u", resetEvent],
         });
         defineShared(imports, "winmm.dll", this.guest, { timeGetTime: [":u", getTickCount] });
     }
@@ -183,7 +188,7 @@ export class Win64Threads implements GuestKernel {
         this.signalled(handle, result.ok);
         return result;
     }
-    hasWaitersForHandle(handle: number): boolean { return this.waits.getHandleWaiters(handle).length > 0; }
+    hasWaitersForHandle(handle: number): boolean { return this.waitersOf(handle).length > 0; }
 
     registerCriticalSectionOwner(section: number, threadId: number): void { this.sectionOwners.set(section, threadId); }
     getCriticalSectionOwner(section: number): number | null { return this.sectionOwners.get(section) ?? null; }
@@ -192,15 +197,24 @@ export class Win64Threads implements GuestKernel {
     unregisterCsLockSemaphore(section: number): void { this.sectionEvents.delete(section); }
     getCsLockSemaphore(section: number): number { return this.sectionEvents.get(section) ?? 0; }
 
+    /** Who waits through any handle of the object that `handle` names. */
+    private waitersOf(handle: number): number[] {
+        return this.syncObjects.aliasesOf(handle).flatMap(alias => this.waits.getHandleWaiters(alias));
+    }
+
     /** After a change of the object, completes the waits that it now satisfies. */
     private signalled(handle: number, changed = true): boolean {
-        if (changed) for (const id of this.waits.getHandleWaiters(handle)) {
+        if (changed) this.completeWaits(this.waitersOf(handle));
+        return changed;
+    }
+
+    private completeWaits(ids: Iterable<number>): void {
+        for (const id of ids) {
             const t = this.threads.get(id);
             if (!t?.waitInfo) continue;
             const decision = this.syncObjects.tryWait(t.waitInfo.handles, t.waitInfo.waitAll, id, this.threadOf);
             if (decision.ready) t.notify!(decision.result);
         }
-        return changed;
     }
 
     private readonly threadOf = (id: number) => this.threads.get(id) ?? null;
@@ -223,7 +237,7 @@ export class Win64Threads implements GuestKernel {
 
     /** The handle from the thread's creation may be closed, and the first thread never had one. */
     private handleOf(t: Thread): number {
-        if (this.handles.get<Thread>(t.handle, "thread") !== t) t.handle = this.handles.add(t.object);
+        if (this.handles.data<Thread>(t.handle, "thread") !== t) t.handle = this.handles.add(t.object);
         return t.handle;
     }
 
@@ -280,6 +294,8 @@ export class Win64Threads implements GuestKernel {
         return t;
     }
 
+    currentObject(): Thread["object"] { return this.current().object; }
+
     private current(): Thread {
         const context = this.machine.activeContext;
         if (!this.stats.created) return this.add(context, 0);
@@ -331,7 +347,7 @@ export class Win64Threads implements GuestKernel {
                 this.timers.poll(this.clock.nowMs());
                 this.onExit?.(t.id);
                 for (const mutex of this.syncObjects.releaseAllMutexesForThread(t.id)) this.signalled(mutex);
-                this.signalled(t.handle);
+                this.completeWaits(this.waits.waitersFor(handle => this.handles.get(handle) === t.object));
                 this.threads.delete(t.id);
                 machine.releaseThread(t.context);
                 if (!this.threads.size) return { kind: "exit", exitCode: edge.exitCode } as const;

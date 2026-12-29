@@ -55,6 +55,8 @@ export interface Guest {
     readonly processors: number;
     /** The upper half of a result with the letter m. Nobody reads it on i386. */
     upper: number;
+    /** The access violation of a program that made Windows write `size` bytes at `address` without a probe. */
+    fault(address: number, size: number): number;
     /** Waits for the objects as WaitForMultipleObjectsEx does: the answer, or PARKED. */
     wait(handles: number[], all: boolean, timeoutMs: number, alertable: boolean): number;
     /** Parks the calling thread until `event` hands it the critical section, or lets it try again (see handsSectionsOver). */

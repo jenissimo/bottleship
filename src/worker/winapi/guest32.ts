@@ -5,6 +5,7 @@ import { Mem } from "../core/memory/mem-accessor";
 import { dispatchThreadApcs } from "../core/scheduler/apc-dispatch";
 import { WAIT_BLOCKED_NO_SWITCH } from "../core/scheduler/types";
 import { System } from "../core/system";
+import { raiseGuestAccessViolation } from "../core/thunking/guest-fault";
 import type { ThunkImplementation, ThunkResult, X86Context } from "../core/thunking/thunk-dispatcher";
 import { getCPU } from "../core/thunking/thunk-utils";
 import { invokeShared, PARKED, parametersOf, type Guest, type GuestMemory, type SharedExport, type SharedExports } from "./guest";
@@ -74,6 +75,12 @@ export class Guest32 implements Guest {
 
     private sleep(): number {
         return this.defer({ value: 0, blockedNoSwitch: true, stackCleanup: this.cleanup });
+    }
+
+    fault(address: number, size: number): number {
+        let at = address;
+        while (at < address + size && this.memory.writable(at, 1)) ++at;
+        return this.defer(raiseGuestAccessViolation(this.call, System.getInstance().process!.getCurrentMemory(), at, "w", this.cleanup));
     }
 
     wait(handles: number[], all: boolean, timeoutMs: number, alertable: boolean): number {

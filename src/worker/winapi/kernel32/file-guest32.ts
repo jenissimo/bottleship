@@ -5,13 +5,14 @@ import { System } from "../../core/system";
 import { ConsoleDeviceHandle, isWindowsDevice } from "../../modules/kernel32/file-io-console";
 import { postFileIoCompletion } from "../../modules/kernel32/sync";
 import { Guest32 } from "../guest32";
-import type { Device, FileGuest, FileHandles } from "./file-guest";
-import { FileObject } from "./file-object";
+import type { Device, FileGuest } from "./file-guest";
 import { FileSharing } from "./file-sharing";
+import { standardHandles } from "./handles";
+import { Handles32 } from "./handles32";
 
 const lineOf = (bytes: Uint8Array): string => decodeAnsi(bytes).replace(/\r?\n$/, "");
 
-/** What GetStdHandle returns: 0 for the input, into which nobody types, 1 for the output and 2 for errors. */
+/** What standardHandles() name: 0 for the input, into which nobody types, 1 for the output and 2 for errors. */
 const STANDARD: readonly Device[] = [
     { read: () => 0, write: () => undefined },
     { read: () => undefined, write(bytes) { Logger.log(LogCategory.SYSTEM, `[GUEST STDOUT] ${lineOf(bytes)}`); return bytes.length; } },
@@ -20,16 +21,8 @@ const STANDARD: readonly Device[] = [
 
 export class FileGuest32 extends Guest32 implements FileGuest {
     readonly sharing = new FileSharing();
-    readonly handles: FileHandles = {
-        add: object => System.getInstance().resourceProvider.registerKernelObject(object),
-        get: handle => System.getInstance().resourceProvider.getKernelObject(handle),
-        close: handle => { System.getInstance().resourceProvider.unregisterKernelObject(handle); },
-        addFile: file => System.getInstance().resourceProvider.registerFileHandle(file),
-        file: handle => {
-            const { resourceProvider } = System.getInstance(), file = resourceProvider.getFileHandle(handle);
-            return file instanceof FileObject ? file : resourceProvider.getDirectoryHandle(handle) ?? undefined;
-        },
-    };
+    readonly handles = new Handles32(this);
+    standard = standardHandles();
     get files() { return System.getInstance().fileSystem; }
 
     park(work: Promise<number>): number { return this.defer(work); }
@@ -55,5 +48,5 @@ export class FileGuest32 extends Guest32 implements FileGuest {
     }
 }
 
-// @transient(calls in progress, and open files: resetFileIoState forgets them)
+// @transient(calls in progress, open files and standard handles: resetFileIoState forgets them)
 export const fileGuest32 = new FileGuest32();

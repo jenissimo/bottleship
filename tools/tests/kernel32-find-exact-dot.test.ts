@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test, type Mock } from "bun:test";
 import { System } from "../../src/worker/core/system";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { exports as api } from "../../src/worker/modules/kernel32/file-io";
@@ -7,7 +7,8 @@ import type { ZipArchive, ZipEntry } from "@bottleship/formats/zip";
 
 const PATH = 0x100, DATA = 0x400;
 let mem: Uint8Array, view: DataView, vfs: VirtualFileSystem, lastError: number;
-let objects: Map<number, unknown>;
+const { resourceProvider } = System.getInstance();
+let registered: Mock<typeof resourceProvider.registerKernelObject>;
 const restore: Array<() => void> = [];
 
 function first(pattern: string, wide: boolean): number {
@@ -35,7 +36,7 @@ function checkDirectory(pattern: string, expected: string, wide: boolean): void 
     expect(api[wide ? "FindNextFileW" : "FindNextFileA"]!(null as any, mem, [handle, DATA])).toBe(0);
     expect(lastError).toBe(18);
     expect(api.FindClose!(null as any, mem, [handle])).toBe(1);
-    expect(objects.has(handle)).toBe(false);
+    expect(resourceProvider.getKernelObject(handle)).toBeNull();
 }
 function enumerate(pattern: string, wide: boolean): string[] {
     const handle = first(pattern, wide);
@@ -68,21 +69,15 @@ beforeEach(() => {
     vfs.mountRom(null as unknown as ZipArchive, "rom", new Map(entries));
     expect(vfs.setCurrentDirectory("C:\\Parent\\Game")).toBe(true);
     const system = System.getInstance() as any;
-    const oldFs = system.fileSystem, oldResources = system.resourceProvider;
+    const oldFs = system.fileSystem;
     const oldLastError = system.scheduler.setLastError;
-    objects = new Map();
-    let next = 0x30000;
+    registered = spyOn(resourceProvider, "registerKernelObject");
     system.fileSystem = vfs;
-    system.resourceProvider = {
-        registerKernelObject(o: unknown) { const h = next += 4; objects.set(h, o); return h; },
-        getKernelObject(h: number) { return objects.get(h); },
-        unregisterKernelObject(h: number) { return objects.delete(h); },
-    };
     lastError = 0;
     system.scheduler.setLastError = (e: number) => { lastError = e; };
     restore.push(() => {
         system.fileSystem = oldFs;
-        system.resourceProvider = oldResources;
+        registered.mockRestore();
         system.scheduler.setLastError = oldLastError;
     });
 });
@@ -114,7 +109,7 @@ for (const wide of [false, true]) {
                 expect(first(pattern, wide)).toBe(-1);
                 expect(lastError).toBe(2);
             }
-            expect(objects.size).toBe(0);
+            expect(registered).not.toHaveBeenCalled();
         });
         test("root rejection is independent of writable overlay root metadata", () => {
             const original = vfs.statEntry.bind(vfs);
@@ -126,7 +121,7 @@ for (const wide of [false, true]) {
             expect(lastError).toBe(2);
             expect(first("C:/Parent/..", wide)).toBe(-1);
             expect(lastError).toBe(2);
-            expect(objects.size).toBe(0);
+            expect(registered).not.toHaveBeenCalled();
         });
         test("DOS wildcards retain dot entries and narrower masks retain file results", () => {
             for (const pattern of ["*", "*.*"]) {

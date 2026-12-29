@@ -8,7 +8,6 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { System } from "../../src/worker/core/system";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { Advapi32 } from "../../src/worker/modules/advapi32";
-import { exports as processApi } from "../../src/worker/modules/kernel32/process/process";
 import { Scheduler } from "../../src/worker/core/scheduler/scheduler";
 import { ThreadState } from "../../src/worker/core/scheduler/types";
 import { SystemResourceProvider } from "../../src/worker/core/resources/system-resource-provider";
@@ -157,7 +156,7 @@ describe("DuplicateHandle and other producers after reuse / with a full table", 
         try { return run(); } finally { system.scheduler = saved.scheduler; system.process = saved.process; }
     };
     const dup = (mem: Uint8Array, source: number) =>
-        processApi.DuplicateHandle!({ esp: 0 } as never, mem, [CURRENT_PROCESS, source, CURRENT_PROCESS, OUT, 0, 0, 2]);
+        fileIo.DuplicateHandle!({ esp: 0 } as never, mem, [CURRENT_PROCESS, source, CURRENT_PROCESS, OUT, 0, 0, 2]);
     const value = (r: unknown) => (typeof r === "number" ? r : (r as { value: number }).value) >>> 0;
 
     test("GetCurrentThread() duplicates the running thread even when its creation handle now names an event", () => {
@@ -175,7 +174,7 @@ describe("DuplicateHandle and other producers after reuse / with a full table", 
         expect((s as any).threadFromHandle(h)?.id).toBe(a.t.id);
     });
 
-    test("with every slot held, DuplicateHandle fails with ERROR_NO_SYSTEM_RESOURCES and writes nothing", () => {
+    test("with every slot held, DuplicateHandle fails with ERROR_NO_SYSTEM_RESOURCES and returns no handle", () => {
         const { s, mem, create } = setup();
         const a = create();
         (s as any).currentThreadId = a.t.id;
@@ -186,7 +185,7 @@ describe("DuplicateHandle and other producers after reuse / with a full table", 
         s.setLastError = (code: number) => { errors.push(code); };
         for (const source of [CURRENT_THREAD, held[0]!, a.h]) {
             expect(value(withSystem(s, mem, () => dup(mem, source)))).toBe(0);
-            expect(new DataView(mem.buffer).getUint32(OUT, true)).toBe(0xdeadbeef);
+            expect(new DataView(mem.buffer).getUint32(OUT, true)).toBe(0);
         }
         expect(errors.filter(e => e === 1450).length).toBe(3);
     });

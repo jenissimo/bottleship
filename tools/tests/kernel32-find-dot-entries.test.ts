@@ -49,16 +49,7 @@ describe("FindFirstFile reports . and .. outside a drive root", () => {
         view = new DataView(mem.buffer);
         Mem.bind(() => mem);
         const system = System.getInstance() as any;
-        const rp = system.resourceProvider;
         const fs = system.fileSystem;
-        const objects = new Map<number, unknown>();
-        let next = 0x30000;
-        system.resourceProvider = {
-            ...rp,
-            registerKernelObject: (o: unknown) => { objects.set(next += 4, o); return next; },
-            getKernelObject: (h: number) => objects.get(h),
-            unregisterKernelObject: (h: number) => objects.delete(h),
-        };
         const fake = {
             currentDir: "C:\\TEMP\\DBPDATA\\",
             resolvePath(p: string): string {
@@ -74,7 +65,7 @@ describe("FindFirstFile reports . and .. outside a drive root", () => {
             missingError: () => 3,
         };
         system.fileSystem = fake;
-        restore.push(() => { system.resourceProvider = rp; system.fileSystem = fs; });
+        restore.push(() => { system.fileSystem = fs; });
     });
     afterEach(() => { while (restore.length) restore.pop()!(); });
 

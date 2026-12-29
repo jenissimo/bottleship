@@ -3201,8 +3201,8 @@ export class Scheduler {
 
         this.onThreadTerminated?.(threadId);
 
-        // Wake threads waiting on this thread handle
-        this.wakeWaitingThreadsForHandle(thread.handle);
+        // Every handle of the thread is signalled, not only the one from its creation.
+        if (kobj) this.wakeSatisfiedWaiters(this.waitEngine.waitersFor(handle => this.resourceProvider.getKernelObject(handle) === kobj));
 
         // Enqueue for deferred reaping (preserves the Thread record until the stack is out)
         this.reapQueue.push({ threadId });
@@ -6214,6 +6214,11 @@ export class Scheduler {
         const waiterIds = aliases.length > 1
             ? [...new Set(aliases.flatMap(handle => this.waitEngine.getHandleWaiters(handle)))]
             : this.waitEngine.getHandleWaiters(triggerHandle);
+        this.wakeSatisfiedWaiters(waiterIds, aliases);
+    }
+
+    /** `signalled` are the handles of the object that has changed. One waiter takes the signal of an auto-reset event. */
+    private wakeSatisfiedWaiters(waiterIds: Iterable<number>, signalled: readonly number[] = []): void {
         for (const threadId of waiterIds) {
             const thread = this.threads.get(threadId);
             if (!thread || thread.state !== ThreadState.WAITING || !thread.waitInfo) continue;
@@ -6231,7 +6236,7 @@ export class Scheduler {
 
             if (decision.ready) {
                 this.wakeThread(thread, decision.result);
-                if (decision.consumeAutoReset.some((handle) => aliases.includes(handle))) break;
+                if (decision.consumeAutoReset.some((handle) => signalled.includes(handle))) break;
             }
         }
     }

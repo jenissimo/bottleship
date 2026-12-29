@@ -117,7 +117,7 @@ function transfer(guest: FileGuest, write: boolean, handle: number, buffer: numb
         // A handle for overlapped requests has no position, so each of them has to name one.
         const relative = offset === AT_POSITION ? !file.overlapped : offset === AT_END && write;
         if (offset < 0 ? !relative : offset > Number.MAX_SAFE_INTEGER) return fail(guest, INVALID_PARAMETER, failed);
-        if (event && (guest.handles.get(event) as { kind?: string } | undefined)?.kind !== "event") return fail(guest, INVALID_HANDLE, failed);
+        if (event && guest.handles.get(event)?.kind !== "event") return fail(guest, INVALID_HANDLE, failed);
     }
     if (length && !(write ? memory.readable(buffer, length) : memory.writable(buffer, length))) {
         return fail(guest, write ? INVALID_USER_BUFFER : NOACCESS, failed);

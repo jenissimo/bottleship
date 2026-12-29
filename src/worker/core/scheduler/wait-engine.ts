@@ -115,6 +115,13 @@ export class WaitEngine {
         return set ? Array.from(set) : [];
     }
 
+    /** Who waits for one of the handles that `names` accepts. */
+    waitersFor(names: (handle: number) => boolean): Set<number> {
+        const ids = new Set<number>();
+        for (const [handle, waiters] of this.handleWaiters) if (names(handle)) for (const id of waiters) ids.add(id);
+        return ids;
+    }
+
     /**
      * Get the first message waiter matching a specific thread ID (or any).
      */
