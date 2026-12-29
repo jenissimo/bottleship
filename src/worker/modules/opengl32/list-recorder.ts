@@ -20,7 +20,8 @@ export type ListRecorder = (ctx: OpenGLContext, args: number[]) => void;
  *  @transient(constant) */
 const AT_ONCE: ReadonlySet<string> = new Set([
     "glNewList", "glEndList",
-    "glVertexPointer", "glNormalPointer", "glColorPointer", "glTexCoordPointer", "glIndexPointer", "glEdgeFlagPointer", "glInterleavedArrays",
+    "glVertexPointer", "glNormalPointer", "glColorPointer", "glTexCoordPointer", "glIndexPointer", "glEdgeFlagPointer", "glSecondaryColorPointer",
+    "glFogCoordPointer", "glInterleavedArrays",
     "glEnableClientState", "glDisableClientState", "glPushClientAttrib", "glPopClientAttrib",
     "glClientActiveTexture", "glClientActiveTextureARB", "glLockArraysEXT", "glUnlockArraysEXT",
     "glPixelStorei", "glPixelStoref", "glReadPixels", "glFinish", "glFlush",
@@ -31,7 +32,7 @@ const AT_ONCE_FAMILIES = /^(?:wgl|gl(?:Get|Is|Delete|Gen(?!erate)))/;
 
 const TYPE_SIZE: Readonly<Record<string, number>> = { b: 1, ub: 1, s: 2, us: 2, i: 4, ui: 4, f: 4, d: 8 };
 
-const ATTRIBUTE_VECTOR = /^gl(?:Vertex|Normal|Color|TexCoord|RasterPos|EvalCoord|Index|(MultiTexCoord|VertexAttribI?))([1-4]?)N?(ub|us|ui|b|s|i|f|d)v(?:ARB)?$/;
+const ATTRIBUTE_VECTOR = /^gl(?:Vertex|Normal|(?:Secondary)?Color|FogCoord|TexCoord|RasterPos|EvalCoord|Index|(MultiTexCoord|VertexAttribI?))([1-4]?)N?(ub|us|ui|b|s|i|f|d)v(?:ARB)?$/;
 
 /** A pointer argument (from the end when negative) and the bytes the call reads behind it. */
 type Extent = readonly [arg: number, bytes: number | ((args: number[]) => number)];

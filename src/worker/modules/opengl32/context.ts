@@ -8,7 +8,7 @@ import { WebGPUBackend } from "../../backends/webgpu/webgpu-backend";
 import { GLCvaState, createCvaState } from "./client-arrays";
 import { plainContextOffer, type GLContextOffer } from "./capabilities";
 import { DEFAULT_LIMITS } from "./glsl/builtins";
-import { createGLObjects, type GLBuffer, type GLObjects } from "./objects";
+import { createGLObjects, MAX_TEXTURE_COORDS, type GLBuffer, type GLObjects } from "./objects";
 import { GLFrameData } from "./frame-data";
 import { GLTextureChanges } from "./texture-changes";
 import { TEXTURE_TARGETS, TextureTarget, type GLTextureObject } from "./texture-object";
@@ -554,7 +554,8 @@ export interface OpenGLContext {
     matrixMode: number;
     modelviewStack: GLMatrixStack;
     projectionStack: GLMatrixStack;
-    textureStack: GLMatrixStack;
+    /** By texture unit. */
+    textureStacks: GLMatrixStack[];
 
     // Current matrix getter
     currentStack(): GLMatrixStack;
@@ -692,7 +693,10 @@ export interface OpenGLContext {
     immediatePrimMode: number;
     currentColor: Float32Array;
     currentNormal: Float32Array;
-    currentTexCoord: Float32Array[]; // per texture unit
+    /** By MAX_TEXTURE_COORDS; the fixed functions read the first two. */
+    currentTexCoord: Float32Array[];
+    currentSecondaryColor: Float32Array;
+    currentFogCoord: number;
 
     // Client arrays
     vertexArray: GLArrayPointer;
@@ -818,11 +822,13 @@ export interface GLLightState {
     quadraticAttenuation: number;
 }
 
-function createMatrixStack(maxDepth: number): GLMatrixStack {
+export function createMatrixStack(maxDepth: number): GLMatrixStack {
     const initial = new Float32Array(16);
     mat4Identity(initial);
     return { stack: [initial], top: 0, maxDepth };
 }
+
+export const createTexCoord = (): Float32Array => new Float32Array([0, 0, 0, 1]);
 
 function createLightDefault(index: number): GLLightState {
     return {
@@ -868,7 +874,7 @@ export function mat4Multiply(out: Float32Array, a: Float32Array, b: Float32Array
 export function createOpenGLContext(process: Process): OpenGLContext {
     const modelviewStack = createMatrixStack(32);
     const projectionStack = createMatrixStack(32);
-    const textureStack = createMatrixStack(32);
+    const textureStacks = Array.from({ length: TEXTURE_UNITS }, () => createMatrixStack(32));
     const objects = createGLObjects();
     const { fixed } = objects.vertexArray;
     const commands = new GLCommandStream(), frame = new GLFrameData();
@@ -888,13 +894,13 @@ export function createOpenGLContext(process: Process): OpenGLContext {
         matrixMode: GL_MODELVIEW,
         modelviewStack,
         projectionStack,
-        textureStack,
+        textureStacks,
 
         currentStack() {
             switch (this.matrixMode) {
                 case GL_MODELVIEW: return this.modelviewStack;
                 case 0x1701: return this.projectionStack; // GL_PROJECTION
-                case 0x1702: return this.textureStack; // GL_TEXTURE
+                case 0x1702: return this.textureStacks[this.activeTextureUnit]; // GL_TEXTURE
                 default: return this.modelviewStack;
             }
         },
@@ -1001,7 +1007,9 @@ export function createOpenGLContext(process: Process): OpenGLContext {
         immediatePrimMode: 0,
         currentColor: new Float32Array([1, 1, 1, 1]),
         currentNormal: new Float32Array([0, 0, 1]),
-        currentTexCoord: [new Float32Array([0, 0, 0, 1]), new Float32Array([0, 0, 0, 1])],
+        currentTexCoord: Array.from({ length: MAX_TEXTURE_COORDS }, createTexCoord),
+        currentSecondaryColor: new Float32Array([0, 0, 0, 1]),
+        currentFogCoord: 0,
 
         vertexArray: fixed.vertex,
         normalArray: fixed.normal,

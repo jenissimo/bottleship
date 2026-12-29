@@ -10,8 +10,8 @@ import {
     GL_POLYGON_OFFSET_POINT, GL_POLYGON_OFFSET_LINE, GL_POLYGON_OFFSET_FILL, GL_POLYGON_OFFSET_FACTOR, GL_POLYGON_OFFSET_UNITS,
     GL_TEXTURE_1D, GL_TEXTURE_2D, GL_TEXTURE_3D, GL_TEXTURE_CUBE_MAP, GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T, GL_TEXTURE_GEN_R, GL_TEXTURE_GEN_Q,
     GL_MULTISAMPLE, GL_SAMPLE_ALPHA_TO_COVERAGE, GL_SAMPLE_COVERAGE, GL_CLIP_PLANE0, GL_CLIP_PLANE5, GL_LIGHT0,
-    GL_VERTEX_ARRAY, GL_NORMAL_ARRAY, GL_COLOR_ARRAY, GL_TEXTURE_COORD_ARRAY,
-    GL_CURRENT_COLOR, GL_CURRENT_NORMAL, GL_CURRENT_TEXTURE_COORDS, GL_DEPTH_CLEAR_VALUE, GL_STENCIL_CLEAR_VALUE,
+    GL_VERTEX_ARRAY, GL_NORMAL_ARRAY, GL_COLOR_ARRAY, GL_TEXTURE_COORD_ARRAY, GL_SECONDARY_COLOR_ARRAY, GL_FOG_COORD_ARRAY,
+    GL_CURRENT_COLOR, GL_CURRENT_NORMAL, GL_CURRENT_TEXTURE_COORDS, GL_CURRENT_SECONDARY_COLOR, GL_CURRENT_FOG_COORD, GL_DEPTH_CLEAR_VALUE, GL_STENCIL_CLEAR_VALUE,
     GL_LINE_STIPPLE_PATTERN, GL_LINE_STIPPLE_REPEAT, GL_COLOR_MATERIAL_FACE, GL_COLOR_MATERIAL_PARAMETER,
     GL_LIGHT_MODEL_AMBIENT, GL_LIGHT_MODEL_TWO_SIDE, GL_LIGHT_MODEL_LOCAL_VIEWER, GL_LIGHT_MODEL_COLOR_CONTROL, GL_SINGLE_COLOR,
     GL_PERSPECTIVE_CORRECTION_HINT, GL_POINT_SMOOTH_HINT, GL_LINE_SMOOTH_HINT, GL_POLYGON_SMOOTH_HINT, GL_FOG_HINT, GL_TEXTURE_COMPRESSION_HINT, GL_DONT_CARE,
@@ -174,7 +174,9 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
             case GL_VERTEX_ARRAY: return ctx.vertexArray.enabled;
             case GL_NORMAL_ARRAY: return ctx.normalArray.enabled;
             case GL_COLOR_ARRAY: return ctx.colorArray.enabled;
-            case GL_TEXTURE_COORD_ARRAY: return ctx.texCoordArrays[ctx.clientActiveTextureUnit]?.enabled ?? false;
+            case GL_TEXTURE_COORD_ARRAY: return ctx.texCoordArrays[ctx.clientActiveTextureUnit].enabled;
+            case GL_SECONDARY_COLOR_ARRAY: return ctx.objects.vertexArray.fixed.secondaryColor.enabled;
+            case GL_FOG_COORD_ARRAY: return ctx.objects.vertexArray.fixed.fogCoord.enabled;
             case GL_FOG: case GL_LIGHTING: case GL_COLOR_MATERIAL: case GL_NORMALIZE: case GL_RESCALE_NORMAL:
             case GL_CULL_FACE: case GL_DEPTH_TEST: case GL_STENCIL_TEST: case GL_ALPHA_TEST: case GL_SCISSOR_TEST:
             case GL_BLEND: case GL_DITHER: case GL_INDEX_LOGIC_OP: case GL_COLOR_LOGIC_OP: case GL_AUTO_NORMAL:
@@ -238,7 +240,7 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
             case GL_TEXTURE_BINDING_3D: return ctx.textureUnits[ctx.activeTextureUnit].bound[TextureTarget.D3];
             case GL_MODELVIEW_STACK_DEPTH: return ctx.modelviewStack.top + 1;
             case GL_PROJECTION_STACK_DEPTH: return ctx.projectionStack.top + 1;
-            case GL_TEXTURE_STACK_DEPTH: return ctx.textureStack.top + 1;
+            case GL_TEXTURE_STACK_DEPTH: return ctx.textureStacks[ctx.activeTextureUnit].top + 1;
             case GL_COLOR_WRITEMASK: return [ctx.colorMaskR ? 1 : 0, ctx.colorMaskG ? 1 : 0, ctx.colorMaskB ? 1 : 0, ctx.colorMaskA ? 1 : 0];
             case GL_UNPACK_ALIGNMENT: return ctx.unpackAlignment;
             case GL_UNPACK_ROW_LENGTH: return ctx.unpackRowLength;
@@ -280,6 +282,7 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
         switch (pname) {
             case GL_CURRENT_COLOR: return ctx.currentColor;
             case GL_CURRENT_NORMAL: return ctx.currentNormal;
+            case GL_CURRENT_SECONDARY_COLOR: return ctx.currentSecondaryColor;
             case GL_DEPTH_RANGE: return [ctx.depthRangeNear, ctx.depthRangeFar];
             case GL_DEPTH_CLEAR_VALUE: return ctx.clearDepth;
             case GL_COLOR_CLEAR_VALUE: return [ctx.clearR, ctx.clearG, ctx.clearB, ctx.clearA];
@@ -296,10 +299,11 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
         switch (pname) {
             case GL_MODELVIEW_MATRIX: return top(ctx.modelviewStack);
             case GL_PROJECTION_MATRIX: return top(ctx.projectionStack);
-            case GL_TEXTURE_MATRIX: return top(ctx.textureStack);
+            case GL_TEXTURE_MATRIX: return top(ctx.textureStacks[ctx.activeTextureUnit]);
             case GL_TRANSPOSE_MODELVIEW_MATRIX: return transposed(top(ctx.modelviewStack));
             case GL_TRANSPOSE_PROJECTION_MATRIX: return transposed(top(ctx.projectionStack));
-            case GL_TRANSPOSE_TEXTURE_MATRIX: return transposed(top(ctx.textureStack));
+            case GL_TRANSPOSE_TEXTURE_MATRIX: return transposed(top(ctx.textureStacks[ctx.activeTextureUnit]));
+            case GL_CURRENT_FOG_COORD: return ctx.currentFogCoord;
             case GL_CURRENT_TEXTURE_COORDS: return ctx.currentTexCoord[ctx.activeTextureUnit] ?? null;
             case GL_CURRENT_RASTER_POSITION: return [ctx.rasterPosX, ctx.rasterPosY, ctx.rasterPosZ, ctx.rasterPosW];
             case GL_FOG_DENSITY: return ctx.fogDensity;

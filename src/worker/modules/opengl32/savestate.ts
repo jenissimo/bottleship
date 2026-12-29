@@ -7,7 +7,7 @@ import { gammaService } from "../../core/gamma-service";
 import { pushF64 } from "./by-value";
 import { createOpenGLExecutor } from "./remote-executor";
 import {
-    CMD_F32, CMD_I32, DEFAULT_TEXTURE_STORAGE_ID, LEGACY_CMD_F32, TEXTURE_UNITS, VERT_FLOATS, createTextureUnit, resetOpenGLContext,
+    CMD_F32, CMD_I32, DEFAULT_TEXTURE_STORAGE_ID, LEGACY_CMD_F32, TEXTURE_UNITS, VERT_FLOATS, createMatrixStack, createTexCoord, createTextureUnit, resetOpenGLContext,
     type GLDisplayList, type GLLightState, type GLListCommand, type GLMatrixStack,
     type GLTexGenState, type GLTextureUnit, type OpenGLContext,
 } from "./context";
@@ -20,10 +20,10 @@ import { resetWglState, type WGLContextBinding, type WglContextEntry, type WglSt
 import { captureGluState, restoreGluState, type GluQuadric, type GluState } from "../glu32";
 import { plainContextOffer } from "./capabilities";
 import { GL_FUNC_ADD } from "./constants";
-import { createGLObjects, type GLObjects } from "./objects";
+import { createGLObjects, MAX_TEXTURE_COORDS, type GLObjects } from "./objects";
 import {
     GL_ARRAY_POINTER_FIELDS, GL_BUFFER_FIELDS, GL_EXECUTABLE_FIELDS, GL_OBJECTS_FIELDS, GL_PROGRAM_FIELDS, GL_SHADER_FIELDS,
-    GL_VERTEX_ARRAY_FIELDS, objectsOfOldState, restoreObjects, saveObjects,
+    GL_VERTEX_ARRAY_FIELDS, objectsOfOldState, restoreObjects, saveObjects, withEveryFixedArray,
 } from "./savestate-objects";
 
 export const OPENGL_CONTEXT_FIELDS = {
@@ -38,7 +38,7 @@ export const OPENGL_CONTEXT_FIELDS = {
     matrixMode: "save",
     modelviewStack: "save",
     projectionStack: "save",
-    textureStack: "save",
+    textureStacks: "save",
     currentStack: "host",
     currentMatrix: "host",
     enableFlags: "save",
@@ -138,6 +138,8 @@ export const OPENGL_CONTEXT_FIELDS = {
     currentColor: "save",
     currentNormal: "save",
     currentTexCoord: "save",
+    currentSecondaryColor: "save",
+    currentFogCoord: "save",
     // Those of the current vertex array object.
     vertexArray: "derive",
     normalArray: "derive",
@@ -383,6 +385,23 @@ function withDoublesAsDwords(commands: SaveValue): SaveValue {
     }) as unknown as SaveValue;
 }
 
+/** Version 12 had two sets of texture coordinates and one texture matrix, and neither secondary colours nor fog coordinates. */
+export function migrateTwoCoordinateSets(state: SaveValue): SaveValue {
+    const saved = state as unknown as OpenGLSavedState;
+    const { textureStack, ...context } = saved.context;
+    const coordinates = context.currentTexCoord as Float32Array[];
+    return {
+        ...saved,
+        context: {
+            ...context,
+            objects: withEveryFixedArray(context.objects),
+            textureStacks: [textureStack, ...Array.from({ length: TEXTURE_UNITS - 1 }, () => createMatrixStack(32))],
+            currentTexCoord: [...coordinates, ...Array.from({ length: MAX_TEXTURE_COORDS - coordinates.length }, createTexCoord)],
+            currentSecondaryColor: new Float32Array([0, 0, 0, 1]), currentFogCoord: 0,
+        },
+    } as unknown as SaveValue;
+}
+
 /** Version 11 had one binding for all targets and drew only from 2D textures, all of them RGBA8. */
 export function migrateSingleTarget(state: SaveValue): SaveValue {
     const saved = state as unknown as OpenGLSavedState;
@@ -394,7 +413,7 @@ export function migrateSingleTarget(state: SaveValue): SaveValue {
         return [id, { ...texture, target: images.length || bound.has(id) || id >= DEFAULT_TEXTURE_STORAGE_ID ? TextureTarget.D2 : null, images }];
     });
     const textureUnits = units.map(({ boundTexture = 0, ...unit }) => ({ ...unit, bound: [boundTexture, 0, 0, 0] }));
-    return { ...saved, context: { ...saved.context, textures, textureUnits } } as unknown as SaveValue;
+    return migrateTwoCoordinateSets({ ...saved, context: { ...saved.context, textures, textureUnits } } as unknown as SaveValue);
 }
 
 /** Version 10 knew one image per texture and no levels, so what drew then draws with that image alone. */
@@ -560,7 +579,7 @@ const encodeImage = record(GL_TEXTURE_IMAGE_FIELDS, { data: encodePixels });
 const CONTEXT_ENCODERS: Readonly<Record<string, Encoder>> = {
     modelviewStack: record(GL_MATRIX_STACK_FIELDS),
     projectionStack: record(GL_MATRIX_STACK_FIELDS),
-    textureStack: record(GL_MATRIX_STACK_FIELDS),
+    textureStacks: listOf(record(GL_MATRIX_STACK_FIELDS)),
     lights: listOf(record(GL_LIGHT_FIELDS)),
     textureUnits: listOf(record(GL_TEXTURE_UNIT_FIELDS)),
     objects: value => saveObjects(value as GLObjects),
