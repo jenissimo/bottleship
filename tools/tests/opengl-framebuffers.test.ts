@@ -2,9 +2,11 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { openglIcdModule } from "../../src/worker/api/openglicd.api";
 import {
     CF_CLEAR_R, CI_CLEAR_MASK, CI_COPY_TEX_FLAGS, CI_COPY_TEX_ID, CI_COPY_TEX_SOURCE_ID, CI_COPY_TEX_SOURCE_IMAGE, CI_FLAGS, CI_TARGET_COMPONENTS, CI_TARGET_DEPTH_ID,
-    CI_TARGET_HEIGHT, CI_TARGET_OUTPUTS, CI_TARGET_OUTPUT_COUNT, CI_TARGET_WIDTH, CI_TYPE, CMD_F32, CMD_I32, COPY_FROM_IMAGE, COPY_REPLACING, DF_COLOR_MASK_A, DF_COLOR_MASK_R,
-    DF_DEPTH_TEST, DF_STENCIL_TEST, GLDrawCommandType,
+    CI_TARGET_HEIGHT, CI_TARGET_OUTPUTS, CI_TARGET_OUTPUT_COUNT, CI_TARGET_WIDTH, CI_TYPE, CI_BLIT_MASK, CI_PROGRAM_PIPELINE, CI_SCISSOR_H, CI_SCISSOR_X, BLIT_FROM_WINDOW, BLIT_LINEAR, BLIT_SCISSOR, CMD_F32, CMD_I32, COPY_FROM_IMAGE, COPY_REPLACING, DF_COLOR_MASK_A, DF_COLOR_MASK_R,
+    DF_COVERAGE_SHIFT, DF_DEPTH_TEST, DF_STENCIL_TEST, GLDrawCommandType,
 } from "../../src/worker/modules/opengl32/context";
+import type { GLPipelinePacket } from "../../src/worker/modules/opengl32/frame-data";
+import { PipelineWord } from "../../src/worker/modules/opengl32/pipeline-key";
 import { openGLRig } from "./helpers/opengl-rig";
 import { preserveMemBinding } from "./helpers/scoped-process-state";
 
@@ -345,6 +347,150 @@ test("copies come out of the object that is bound for reading, and not from an i
     g.call("glReadBuffer", 0);
     g.call("glCopyTexSubImage2D", TEXTURE_2D, 0, 0, 0, 1, 1, 4, 4);
     expect(g.error()).toBe(INVALID_OPERATION);
+});
+
+describe("images with samples", () => {
+    const samplesOf = (g: ReturnType<typeof newerContext>, format: number, count: number, size = 8): number => {
+        const id = g.name("Renderbuffers");
+        g.call("glBindRenderbuffer", RENDERBUFFER, id);
+        g.call("glRenderbufferStorageMultisample", RENDERBUFFER, count, format, size, size);
+        return id;
+    };
+
+    test("have four of them or one, whatever a program asks for", () => {
+        const g = newerContext();
+        expect(g.integer(0x8D57)).toBe(4);
+        for (const [asked, given] of [[0, 0], [1, 4], [3, 4], [4, 4]]) {
+            samplesOf(g, RGBA8, asked);
+            expect([g.renderbuffer(0x8CAB), g.error()]).toEqual([given, 0]);
+        }
+        const { renderbuffer } = g.ctx.objects, before = renderbuffer!.images[0];
+        for (const count of [-1, 5]) {
+            g.call("glRenderbufferStorageMultisample", RENDERBUFFER, count, RGBA8, 8, 8);
+            expect(g.error()).toBe(INVALID_VALUE);
+        }
+        g.call("glRenderbufferStorageMultisample", RENDERBUFFER, 2, RGBA8, 8, 8);
+        expect(renderbuffer!.images[0]).toBe(before);
+        g.call("glRenderbufferStorage", RENDERBUFFER, RGBA8, 8, 8);
+        expect(renderbuffer!.images[0]!.samples).toBe(0);
+    });
+
+    test("make an object that nothing but glBlitFramebuffer reads, and only with images of their kind", async () => {
+        const g = newerContext(), colors = samplesOf(g, RGBA8, 4), depth = samplesOf(g, DEPTH24_STENCIL8, 4), single = g.storage(DEPTH24_STENCIL8, 8, 8);
+        expect([g.integer(0x80A8), g.integer(0x80A9)]).toEqual([0, 0]);
+        g.object();
+        g.attachStorage(COLOR, colors);
+        g.attachStorage(DEPTH_STENCIL, single);
+        expect([g.status(), g.integer(0x80A9)]).toEqual([0x8D56, 0]);
+        g.attachStorage(DEPTH_STENCIL, depth);
+        expect([g.status(), g.integer(0x80A8), g.integer(0x80A9), g.error()]).toEqual([COMPLETE, 1, 4, 0]);
+        await g.call("glReadPixels", 0, 0, 1, 1, RGBA, UNSIGNED_BYTE, PIXELS);
+        expect(g.error()).toBe(INVALID_OPERATION);
+        g.texture(8, 8);
+        g.call("glCopyTexSubImage2D", TEXTURE_2D, 0, 0, 0, 0, 0, 4, 4);
+        expect(g.error()).toBe(INVALID_OPERATION);
+    });
+
+    test("lose what glSampleCoverage and alpha take away, which the window has nothing of", () => {
+        const g = newerContext(), colors = samplesOf(g, RGBA8, 4);
+        // The two ways that draws take, with a program and without one.
+        const coverage = (): number => {
+            g.triangle();
+            const { pipelines } = g.ctx.frame as unknown as { pipelines: readonly GLPipelinePacket[] }, used = g.records().at(-1)!.I[CI_PROGRAM_PIPELINE];
+            const byProgram = pipelines.find(({ id }) => id === used)!.key[PipelineWord.COVERAGE];
+            g.call("glDrawPixels", 1, 1, RGBA, UNSIGNED_BYTE, PIXELS);
+            expect(g.records().at(-1)!.I[CI_FLAGS] >>> DF_COVERAGE_SHIFT).toBe(byProgram);
+            return byProgram;
+        };
+        g.call("glRasterPos2f", 0, 0);
+        g.call("glEnable", 0x80A0);
+        g.call("glSampleCoverage", bits(0.5), 0);
+        g.call("glEnable", 0x809E);
+        expect(coverage()).toBe(0);
+        g.object();
+        g.attachStorage(COLOR, colors);
+        expect(coverage()).toBe(1 | 0b1100 << 1);
+        g.call("glSampleCoverage", bits(0.25), 1);
+        g.call("glDisable", 0x809E);
+        expect(coverage()).toBe(0b0001 << 1);
+        g.call("glDisable", 0x809D);
+        expect(coverage()).toBe(0);
+    });
+});
+
+describe("glBlitFramebuffer", () => {
+    const BITS = 0x4000, DEPTH_BIT = 0x0100, STENCIL_BIT = 0x0400, NEAREST = 0x2600, LINEAR = 0x2601, SAME = [0, 0, 8, 8, 0, 0, 8, 8];
+    /** Reads an object with colour and depth, draws to one with colour alone. */
+    function pair() {
+        const g = newerContext(), colors = g.texture(8, 8), depth = g.storage(DEPTH24_STENCIL8, 8, 8), other = g.texture(8, 8), from = g.object();
+        g.attach(COLOR, colors);
+        g.attachStorage(DEPTH_STENCIL, depth);
+        const to = g.object();
+        g.attach(COLOR, other);
+        g.call("glBindFramebuffer", READ, from);
+        const blit = (mask: number, filter = NEAREST, places: readonly number[] = SAME): number => { g.call("glBlitFramebuffer", ...places, mask, filter); return g.error(); };
+        return { ...g, colors, depth, from, to, blit };
+    }
+
+    test("refuses what does not fit, in the order of the specification", () => {
+        const g = pair();
+        expect([g.blit(BITS | 1), g.blit(BITS, 0x2700), g.blit(BITS | DEPTH_BIT, LINEAR)]).toEqual([INVALID_VALUE, INVALID_ENUM, INVALID_OPERATION]);
+        g.call("glBegin", 4);
+        g.call("glBlitFramebuffer", ...SAME, BITS, NEAREST);
+        g.call("glEnd");
+        expect(g.error()).toBe(INVALID_OPERATION);
+        const incomplete = g.name("Framebuffers");
+        g.call("glBindFramebuffer", DRAW, incomplete);
+        expect(g.blit(BITS)).toBe(INVALID_FRAMEBUFFER);
+        g.call("glBindRenderbuffer", RENDERBUFFER, g.name("Renderbuffers"));
+        g.call("glRenderbufferStorageMultisample", RENDERBUFFER, 4, RGBA8, 8, 8);
+        g.attachStorage(COLOR, g.integer(0x8CA7));
+        // Samples can be joined, but not in another size. The direction does not matter.
+        expect([g.blit(BITS, NEAREST, [0, 0, 8, 8, 0, 0, 8, 4]), g.blit(BITS, NEAREST, [0, 0, 4, 8, 8, 8, 4, 0])]).toEqual([INVALID_OPERATION, 0]);
+        expect(g.types()).toEqual([GLDrawCommandType.TARGET, GLDrawCommandType.BLIT]);
+    });
+
+    test("is one record behind that of its target, with the buffers that both sides have", () => {
+        const g = pair();
+        g.call("glScissor", 1, 2, 3, 4);
+        expect(g.blit(BITS, LINEAR, [1, 2, 3, 4, 8, 7, 6, 5])).toBe(0);
+        g.call("glEnable", 0x0C11);
+        // Nothing to write the depth to.
+        expect([g.blit(DEPTH_BIT), g.blit(BITS | DEPTH_BIT | STENCIL_BIT)]).toEqual([0, 0]);
+        expect(g.types()).toEqual([GLDrawCommandType.TARGET, GLDrawCommandType.BLIT, GLDrawCommandType.BLIT]);
+        const [, { I: first }, { I: second }] = g.records();
+        expect([...first.subarray(CI_BLIT_MASK, CI_BLIT_MASK + 14)]).toEqual([BITS, BLIT_LINEAR, 1, 2, 3, 4, 8, 7, 6, 5, g.colors, 0, 0, 0]);
+        expect([...second.subarray(CI_BLIT_MASK, CI_BLIT_MASK + 14)]).toEqual([BITS, BLIT_SCISSOR, ...SAME, g.colors, 0, 0, 0]);
+        expect([...second.subarray(CI_SCISSOR_X, CI_SCISSOR_H + 1)]).toEqual([1, 2, 3, 4]);
+    });
+
+    test("takes everything to the window and back, and nothing where one side has no buffer or no pixels", () => {
+        const g = pair(), all = BITS | DEPTH_BIT | STENCIL_BIT;
+        g.call("glBindFramebuffer", DRAW, 0);
+        expect(g.blit(all)).toBe(0);
+        const { I: out } = g.records().at(-1)!;
+        expect([...out.subarray(CI_BLIT_MASK + 10, CI_BLIT_MASK + 14), out[CI_BLIT_MASK]]).toEqual([g.colors, 0, -g.depth, 0, all]);
+        g.call("glBindFramebuffer", READ, 0);
+        g.call("glBindFramebuffer", DRAW, g.from);
+        expect(g.blit(all)).toBe(0);
+        const { I: back } = g.records().at(-1)!, count = g.ctx.commands.count;
+        expect([...back.subarray(CI_BLIT_MASK, CI_BLIT_MASK + 2), ...back.subarray(CI_BLIT_MASK + 10, CI_BLIT_MASK + 14)]).toEqual([all, BLIT_FROM_WINDOW, 0, 0, 0, 0]);
+        g.call("glDrawBuffer", 0);
+        expect([g.blit(BITS), g.blit(DEPTH_BIT, NEAREST, [0, 0, 0, 8, 0, 0, 8, 8]), g.blit(0)]).toEqual([0, 0, 0]);
+        g.call("glDrawBuffer", COLOR);
+        g.call("glReadBuffer", 0);
+        expect([g.blit(BITS), g.ctx.commands.count]).toEqual([0, count]);
+    });
+
+    test("runs at once while a list is compiled", () => {
+        const g = pair();
+        g.call("glNewList", 1, 0x1300);
+        expect(g.blit(BITS)).toBe(0);
+        g.call("glEndList");
+        const { count } = g.ctx.commands;
+        g.call("glCallList", 1);
+        expect([g.types().at(-1), g.ctx.commands.count]).toEqual([GLDrawCommandType.BLIT, count]);
+    });
 });
 
 test("glReadPixels asks the renderer for the part of an image that is there", async () => {

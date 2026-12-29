@@ -21,7 +21,7 @@ import {
     CI_VP_X, CI_VP_Y, CMD_F32, CMD_I32, DF_ALPHA_TEST, DF_SCISSOR, DF_STENCIL_TEST, GLDrawCommandType, VERT_FLOATS, type OpenGLContext,
 } from "./context";
 import { updateDerived } from "./derived-values";
-import { isCulled, isNowhere, writtenComponents, type GLDrawTarget } from "./draw-target";
+import { coverageOf, isCulled, isNowhere, writtenComponents, type GLDrawTarget } from "./draw-target";
 import { BUFFER_PADDING, FRAME_BYTES, UNIFORM_ALIGNMENT, type GLFrameData } from "./frame-data";
 import { useDrawTarget } from "./framebuffers";
 import { fail, type GLBuffer } from "./objects";
@@ -113,6 +113,8 @@ function describeState(ctx: OpenGLContext, executable: GLExecutable, topology: T
     key[PipelineWord.COLOR_FORMATS] = target.colorFormats;
     key[PipelineWord.COLOR_MASKS] = writtenComponents(ctx, target);
     key[PipelineWord.DEPTH_FORMAT] = target.depthFormat;
+    key[PipelineWord.SAMPLES] = target.samples;
+    key[PipelineWord.COVERAGE] = coverageOf(ctx, target);
     key[PipelineWord.PROGRAM] = executable.id;
     key[PipelineWord.TOPOLOGY] = topology;
     key[PipelineWord.ALPHA_FUNC] = enableFlags.has(GL_ALPHA_TEST) ? ctx.alphaFunc - GL_NEVER : 7;

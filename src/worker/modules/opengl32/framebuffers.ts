@@ -8,7 +8,7 @@ import { Mem } from "../../core/memory/mem-accessor";
 import { capabilitiesOf, maxTextureSize } from "./capabilities";
 import {
     GL_COLOR_ATTACHMENT0, GL_DEPTH_COMPONENT, GL_DEPTH_STENCIL, GL_INVALID_ENUM, GL_INVALID_FRAMEBUFFER_OPERATION, GL_INVALID_OPERATION, GL_INVALID_VALUE,
-    GL_LINEAR, GL_NONE, GL_STENCIL_INDEX, GL_TEXTURE, GL_TEXTURE_1D, GL_TEXTURE_CUBE_MAP_POSITIVE_X, MAX_COLOR_ATTACHMENTS,
+    GL_LINEAR, GL_NONE, GL_STENCIL_INDEX, GL_TEXTURE, GL_TEXTURE_1D, GL_TEXTURE_CUBE_MAP_POSITIVE_X, MAX_COLOR_ATTACHMENTS, MAX_SAMPLES,
 } from "./constants";
 import {
     CI_COPY_TEX_DST_X, CI_COPY_TEX_DST_Y, CI_COPY_TEX_FLAGS, CI_COPY_TEX_FORMAT, CI_COPY_TEX_H, CI_COPY_TEX_ID, CI_COPY_TEX_IMAGE, CI_COPY_TEX_SOURCE_ID,
@@ -28,7 +28,7 @@ const GL_DEPTH_ATTACHMENT = 0x8D00, GL_STENCIL_ATTACHMENT = 0x8D20, GL_DEPTH_STE
 const COLOR_ATTACHMENT_NAMES = 16;
 
 const COMPLETE = 0x8CD5, INCOMPLETE_ATTACHMENT = 0x8CD6, INCOMPLETE_MISSING_ATTACHMENT = 0x8CD7, INCOMPLETE_DRAW_BUFFER = 0x8CDB,
-    INCOMPLETE_READ_BUFFER = 0x8CDC, UNSUPPORTED = 0x8CDD;
+    INCOMPLETE_READ_BUFFER = 0x8CDC, UNSUPPORTED = 0x8CDD, INCOMPLETE_MULTISAMPLE = 0x8D56;
 
 const DEPTH = 1, STENCIL = 2;
 /** Which of the two a format has. */
@@ -81,15 +81,16 @@ function examine(ctx: OpenGLContext, framebuffer: GLFramebuffer): GLDrawTarget |
     const output = color[drawBuffer - GL_COLOR_ATTACHMENT0] ?? null;
     if (drawBuffer !== GL_NONE && !output) return INCOMPLETE_DRAW_BUFFER;
     if (readBuffer !== GL_NONE && !color[readBuffer - GL_COLOR_ATTACHMENT0]) return INCOMPLETE_READ_BUFFER;
-    const { width, height } = imageOf(ctx, attachments[0])!;
+    const images = attachments.map(attachment => imageOf(ctx, attachment)!), [{ width, height, samples }] = images;
+    if (images.some(image => image.samples !== samples)) return INCOMPLETE_MULTISAMPLE;
     // A pass has images of one size, and one image for depth and stencil.
-    if (attachments.some(attachment => { const image = imageOf(ctx, attachment)!; return image.width !== width || image.height !== height; })) return UNSUPPORTED;
+    if (images.some(image => image.width !== width || image.height !== height)) return UNSUPPORTED;
     if (depth && stencil && !sameImage(depth, stencil)) return UNSUPPORTED;
     const depthStencil = depth ?? stencil;
     return {
         width, height, outputs: output ? [output] : [], depthStencil, hasDepth: depth !== null, hasStencil: stencil !== null,
         colorFormats: output ? ColorFormat.RGBA8 : ColorFormat.NONE, components: output ? colorComponents(imageOf(ctx, output)!.internalFormat) : 0,
-        depthFormat: depthStencil ? DepthFormat.DEPTH24_STENCIL8 : DepthFormat.NONE,
+        depthFormat: depthStencil ? DepthFormat.DEPTH24_STENCIL8 : DepthFormat.NONE, samples,
         attachments, versions: attachments.map(({ texture }) => texture.version),
     };
 }
@@ -102,7 +103,8 @@ function isCurrent({ textures }: OpenGLContext, { attachments, versions }: GLDra
     return true;
 }
 
-function targetOf(ctx: OpenGLContext, framebuffer: GLFramebuffer): GLDrawTarget | number {
+/** What a frame buffer is for draws, or the status of one that is not complete. */
+export function targetOf(ctx: OpenGLContext, framebuffer: GLFramebuffer): GLDrawTarget | number {
     if (framebuffer.target && isCurrent(ctx, framebuffer.target)) return framebuffer.target;
     const target = examine(ctx, framebuffer);
     framebuffer.target = typeof target === "number" ? null : target;
@@ -144,13 +146,13 @@ export function drawSize(ctx: OpenGLContext): { readonly width: number; readonly
     return typeof target === "number" ? guestDrawableSize(ctx.drawableDC) : target;
 }
 
-/** Where pixels are read from: an image, or null for the window; undefined after an error. */
+/** Where pixels are read from: an image, or null for the window; undefined after an error. Only glBlitFramebuffer reads an image with samples. */
 export function readSource(ctx: OpenGLContext): GLAttachment | null | undefined {
     const { readFramebuffer } = ctx.objects;
     if (!readFramebuffer.name) return null;
-    const complete = typeof targetOf(ctx, readFramebuffer) !== "number", source = readFramebuffer.color[readFramebuffer.readBuffer - GL_COLOR_ATTACHMENT0];
-    if (complete && source) return source;
-    fail(ctx, complete ? GL_INVALID_OPERATION : GL_INVALID_FRAMEBUFFER_OPERATION);
+    const target = targetOf(ctx, readFramebuffer), source = readFramebuffer.color[readFramebuffer.readBuffer - GL_COLOR_ATTACHMENT0], isComplete = typeof target !== "number";
+    if (isComplete && !target.samples && source) return source;
+    fail(ctx, isComplete ? GL_INVALID_OPERATION : GL_INVALID_FRAMEBUFFER_OPERATION);
     return undefined;
 }
 
@@ -248,6 +250,11 @@ export function framebufferState(ctx: OpenGLContext, pname: number): number | nu
         case 0x8CA6: return drawFramebuffer.name; // GL_DRAW_FRAMEBUFFER_BINDING
         case 0x8CAA: return readFramebuffer.name; // GL_READ_FRAMEBUFFER_BINDING
         case 0x8CA7: return renderbuffer ? -renderbuffer.id : 0; // GL_RENDERBUFFER_BINDING
+        // GL_SAMPLE_BUFFERS, GL_SAMPLES
+        case 0x80A8: case 0x80A9: {
+            const target = targetOf(ctx, drawFramebuffer), samples = typeof target === "number" ? 0 : target.samples;
+            return pname === 0x80A9 ? samples : Math.min(1, samples);
+        }
     }
     // GL_RED_BITS to GL_STENCIL_BITS
     const component = pname - 0x0D52;
@@ -323,6 +330,28 @@ export function createFramebufferExports(ctx: OpenGLContext): Record<string, Thu
         return attach(framebuffer, point, { texture, index: level * sidesOf(target) + side });
     }
 
+    /** Gives the bound renderbuffer a new image. */
+    function setStorage(target: number, samples: number, internalFormat: number, width: number, height: number): number {
+        const { renderbuffer } = ctx.objects, { textureChanges } = ctx.commands, isDepth = depthStencilOf(internalFormat) !== 0;
+        if (target !== GL_RENDERBUFFER) return fail(ctx, GL_INVALID_ENUM);
+        if (samples < 0 || samples > MAX_SAMPLES || width < 0 || height < 0 || Math.max(width, height) > maxTextureSize(ctx)) return fail(ctx, GL_INVALID_VALUE);
+        // A number of components is a format for textures only.
+        if (!isDepth && !(internalFormat > 4 && colorComponents(internalFormat)) && !isOtherColorFormat(internalFormat)) return fail(ctx, GL_INVALID_ENUM);
+        if (!renderbuffer) return fail(ctx, GL_INVALID_OPERATION);
+        if (samples) samples = MAX_SAMPLES;
+        const old = renderbuffer.images[0];
+        if (old?.width === width && old.height === height && old.internalFormat === internalFormat && old.samples === samples) return 0;
+        if (!width || !height) textureChanges.setImage(renderbuffer, 0, null);
+        else if (isDepth) textureChanges.setImage(renderbuffer, 0, { width, height, internalFormat, layout: DEPTH_LAYOUT, samples, data: null });
+        else if (samples) textureChanges.setImage(renderbuffer, 0, { width, height, internalFormat, samples, data: null });
+        else {
+            const data = new Uint8Array(width * height * 4);
+            applyInternalFormatComponents(data, internalFormat);
+            textureChanges.setImage(renderbuffer, 0, { width, height, internalFormat, data });
+        }
+        return 0;
+    }
+
     const eachName = (args: readonly number[], use: (name: number) => void): number => {
         if ((args[0] | 0) < 0) return fail(ctx, GL_INVALID_VALUE);
         for (let i = 0; i < args[0]; i++) use(Mem.readUint32((args[1] >>> 0) + i * 4) ?? 0);
@@ -390,25 +419,8 @@ export function createFramebufferExports(ctx: OpenGLContext): Record<string, Thu
             detachFrom(readFramebuffer, texture);
             letGoOf({ texture, index: 0 });
         }),
-        glRenderbufferStorage: (_c, _m, args) => {
-            const internalFormat = args[1] >>> 0, width = args[2] | 0, height = args[3] | 0, { renderbuffer } = ctx.objects, { textureChanges } = ctx.commands;
-            const isDepth = depthStencilOf(internalFormat) !== 0;
-            if (args[0] !== GL_RENDERBUFFER) return fail(ctx, GL_INVALID_ENUM);
-            if (width < 0 || height < 0 || Math.max(width, height) > maxTextureSize(ctx)) return fail(ctx, GL_INVALID_VALUE);
-            // A number of components is a format for textures only.
-            if (!isDepth && !(internalFormat > 4 && colorComponents(internalFormat)) && !isOtherColorFormat(internalFormat)) return fail(ctx, GL_INVALID_ENUM);
-            if (!renderbuffer) return fail(ctx, GL_INVALID_OPERATION);
-            const old = renderbuffer.images[0];
-            if (old?.width === width && old.height === height && old.internalFormat === internalFormat) return 0;
-            if (!width || !height) textureChanges.setImage(renderbuffer, 0, null);
-            else if (isDepth) textureChanges.setImage(renderbuffer, 0, { width, height, internalFormat, layout: DEPTH_LAYOUT, data: null });
-            else {
-                const data = new Uint8Array(width * height * 4);
-                applyInternalFormatComponents(data, internalFormat);
-                textureChanges.setImage(renderbuffer, 0, { width, height, internalFormat, data });
-            }
-            return 0;
-        },
+        glRenderbufferStorage: (_c, _m, args) => setStorage(args[0] >>> 0, 0, args[1] >>> 0, args[2] | 0, args[3] | 0),
+        glRenderbufferStorageMultisample: (_c, _m, args) => setStorage(args[0] >>> 0, args[1] | 0, args[2] >>> 0, args[3] | 0, args[4] | 0),
         glGetRenderbufferParameteriv: (_c, _m, args) => {
             const pname = args[1] >>> 0, { renderbuffer } = ctx.objects, size = pname - 0x8D50; // GL_RENDERBUFFER_RED_SIZE, then those up to the stencil
             const isSize = size >= 0 && size < 6;
@@ -416,7 +428,8 @@ export function createFramebufferExports(ctx: OpenGLContext): Record<string, Thu
             if (args[0] !== GL_RENDERBUFFER || !(isSize || pname === 0x8CAB || (pname >= 0x8D42 && pname <= 0x8D44))) return fail(ctx, GL_INVALID_ENUM);
             if (!renderbuffer) return fail(ctx, GL_INVALID_OPERATION);
             const image = renderbuffer.images[0] ?? null;
-            const value = isSize ? image && componentBits(image)[size] : pname === 0x8D42 ? image?.width : pname === 0x8D43 ? image?.height : pname === 0x8D44 ? image?.internalFormat ?? 0x1908 : 0;
+            const value = isSize ? image && componentBits(image)[size] : pname === 0x8CAB ? image?.samples
+                : pname === 0x8D42 ? image?.width : pname === 0x8D43 ? image?.height : image?.internalFormat ?? 0x1908;
             writeInts(args[2] >>> 0, [value ?? 0]);
             return 0;
         },

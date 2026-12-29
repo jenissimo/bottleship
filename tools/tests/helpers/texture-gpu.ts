@@ -62,6 +62,13 @@ export function textureGpu() {
             const work: (() => void)[] = [];
             return {
                 work, finish: () => work,
+                // Only what clears a new image.
+                beginRenderPass: ({ colorAttachments: [color], depthStencilAttachment: depth }: { colorAttachments: { view: FakeView }[]; depthStencilAttachment?: { view: FakeView } }) => {
+                    const { texture, base, layer } = (color ?? depth!).view;
+                    if (!texture.canBeTarget) throw new Error("not a view to draw to");
+                    work.push(() => texture.images[base][layer].fill(0));
+                    return { end() {} };
+                },
                 copyTextureToTexture: (from: Place, to: Place, size: Extent) => {
                     const { texture, mipLevel = 0, origin } = from;
                     if (texture.format !== to.texture.format) throw new Error("a copy between formats");
@@ -98,7 +105,7 @@ export function renderBatch(gpu: ReturnType<typeof textureGpu>, store: TextureSt
         if (c === commands.count) break;
         const i = c * CMD_I32, I = commands.i32;
         if (I[i + CI_TYPE] === GLDrawCommandType.COPY_TEX_IMAGE) {
-            const view = store.target(I[i + CI_COPY_TEX_ID], I[i + CI_COPY_TEX_IMAGE], (I[i + CI_COPY_TEX_FLAGS] & COPY_REPLACING) !== 0, open) as unknown as FakeView | null;
+            const view = store.target(I[i + CI_COPY_TEX_ID], I[i + CI_COPY_TEX_IMAGE], (I[i + CI_COPY_TEX_FLAGS] & COPY_REPLACING) !== 0, open)?.view as unknown as FakeView | undefined;
             if (view && (!view.texture.canBeTarget || view.layers !== 1 || view.dimension !== "2d")) throw new Error("not a view to draw to");
             if (view) encoder.work.push(() => view.texture.images[view.base][view.layer].fill(COPIED));
         } else if (I[i + CI_TYPE] === GLDrawCommandType.DRAW) {

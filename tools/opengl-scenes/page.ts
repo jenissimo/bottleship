@@ -3,6 +3,7 @@
 import type { WebGPUBackend } from "../../src/worker/backends/webgpu/webgpu-backend";
 import { ASSEMBLY_PROGRAMS } from "./assembly-programs";
 import { FIXED_FUNCTIONS } from "./fixed-functions";
+import { BLITS } from "./blits";
 import { FRAMEBUFFERS, intoImages } from "./framebuffers";
 import { guestGL, referenceGL, SIZE, type ExecutorKind } from "./guest-gl";
 import { SCENES, type Scene } from "./scenes";
@@ -89,7 +90,7 @@ async function run(): Promise<unknown> {
         getMaxTextureSize: () => device.limits.maxTextureDimension2D,
     }) as unknown as WebGPUBackend;
     const results: { name: string; problems: string[] }[] = [];
-    for (const scene of [...SCENES, ...TEXTURE_CHANGES, ...TEXTURE_LEVELS, ...TEXTURE_FORMATS, ...ASSEMBLY_PROGRAMS, ...FIXED_FUNCTIONS, ...WINDOW_PIXELS, ...FRAMEBUFFERS, ...INTO_IMAGES, ...IN_PLAIN_CONTEXTS, ...OTHER_WAYS]) {
+    for (const scene of [...SCENES, ...TEXTURE_CHANGES, ...TEXTURE_LEVELS, ...TEXTURE_FORMATS, ...ASSEMBLY_PROGRAMS, ...FIXED_FUNCTIONS, ...WINDOW_PIXELS, ...FRAMEBUFFERS, ...BLITS, ...INTO_IMAGES, ...IN_PLAIN_CONTEXTS, ...OTHER_WAYS]) {
         const problems: string[] = [];
         try {
             const want = reference(scene);

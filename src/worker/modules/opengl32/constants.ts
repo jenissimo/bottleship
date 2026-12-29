@@ -600,5 +600,7 @@ export const MAX_VERTEX_ATTRIBS = DEFAULT_LIMITS.MaxVertexAttribs;
 export const MAX_TEXTURE_COORDS = DEFAULT_LIMITS.MaxTextureCoords;
 export const MAX_UNIFORM_BUFFER_BINDINGS = 36;
 export const MAX_COLOR_ATTACHMENTS = 8;
+/** GL_MAX_SAMPLES. WebGPU has one sample for a pixel, or four. */
+export const MAX_SAMPLES = 4;
 /** GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, the coarsest one a WebGPU device may ask for. */
 export const UNIFORM_OFFSET_ALIGNMENT = 256;

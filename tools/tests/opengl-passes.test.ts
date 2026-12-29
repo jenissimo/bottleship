@@ -15,7 +15,7 @@ function recorder() {
 }
 const image = (given: Partial<PassTarget> = {}): PassTarget => ({
     colors: [{} as GPUTextureView], depthStencil: {} as GPUTextureView, format: "rgba8unorm", components: 15, guestW: 4, guestH: 4, scale: 1, renderW: 4, renderH: 4,
-    bottomUp: true, images: [], hasColor: true, hasDepthStencil: true, ...given,
+    bottomUp: true, samples: 0, images: [], hasColor: true, hasDepthStencil: true, ...given,
 });
 
 test("draws to one target share a pass, which ends for commands in between and for another target", () => {
@@ -41,6 +41,18 @@ test("the first pass of a target that has nothing begins with black and the fart
     expect(loads()).toEqual([["clear", "clear", "clear"], ["load", "load", "load"]]);
     const [{ colorAttachments: [color], depthStencilAttachment }] = log as [{ colorAttachments: GPURenderPassColorAttachment[]; depthStencilAttachment: GPURenderPassDepthStencilAttachment }];
     expect([color.clearValue, depthStencilAttachment.depthClearValue, depthStencilAttachment.stencilClearValue]).toEqual([{ r: 0, g: 0, b: 0, a: 1 }, 1, 0]);
+});
+
+test("a target gets what a pass begins with when a command reads it before any draw, and only then", () => {
+    const { log, passes, loads, begun } = recorder(), window = image({ hasColor: false, hasDepthStencil: false }), other = image();
+    passes.use(other);
+    passes.begin(other);
+    passes.fill(window);
+    passes.fill(window);
+    passes.begin(other);
+    expect(loads()).toEqual([["load", "load", "load"], ["clear", "clear", "clear"], ["load", "load", "load"]]);
+    expect(log.filter(entry => entry === "end").length).toBe(2);
+    expect([passes.target, window.hasColor, window.hasDepthStencil, begun()]).toEqual([other, true, true, 2]);
 });
 
 test("a clear touches the buffers it names, and components that the image has", () => {

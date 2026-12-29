@@ -3,16 +3,16 @@
 import type { SceneGL } from "./guest-gl";
 import { buffer, clear, FLAT, floats, FULL, PLACE, POSITION, texture, type Scene } from "./scenes";
 
-type Four = readonly [number, number, number, number];
+export type Four = readonly [number, number, number, number];
 const WHOLE: Four = [1, 1, 0, 0];
 const SHOW = "in vec2 position; uniform vec4 place; out vec2 at; void main() { gl_Position = vec4(position * place.xy + place.zw, 0.0, 1.0); at = position * 0.5 + 0.5; }";
 const PICTURE = "in vec2 at; uniform sampler2D picture; uniform float level; out vec4 result; void main() { result = textureLod(picture, at, level); }";
 /** Where a fragment is, and which way its triangle faces. */
 const FRAGMENTS = "out vec4 result; void main() { result = vec4(fract(gl_FragCoord.xy / 16.0), gl_FrontFacing ? 1.0 : 0.25, 1.0); }";
-const TILTED = "in vec2 position; uniform vec4 place; void main() { gl_Position = vec4(position, dot(place.xyz, vec3(position, 1.0)), 1.0); }";
+export const TILTED = "in vec2 position; uniform vec4 place; void main() { gl_Position = vec4(position, dot(place.xyz, vec3(position, 1.0)), 1.0); }";
 
 /** Draws the square of attribute 0 with a program of its own. */
-function painter(gl: SceneGL, vertex: string, fragment: string): (place: Four, set?: (program: WebGLProgram) => void) => void {
+export function painter(gl: SceneGL, vertex: string, fragment: string): (place: Four, set?: (program: WebGLProgram) => void) => void {
     const program = gl.program(vertex, fragment, POSITION);
     return (place, set) => {
         gl.useProgram(program);
@@ -23,7 +23,7 @@ function painter(gl: SceneGL, vertex: string, fragment: string): (place: Four, s
 }
 
 /** The window cleared, the square in a buffer, and ways to draw. */
-function start(gl: SceneGL) {
+export function start(gl: SceneGL) {
     clear(gl);
     buffer(gl, floats(...FULL));
     gl.enableVertexAttribArray(0);
@@ -45,7 +45,7 @@ function start(gl: SceneGL) {
 }
 
 /** An image without texels, which no draw filters, and more levels of it. */
-function image(gl: SceneGL, width: number, height: number, format: number = gl.RGBA8, levels = 1): WebGLTexture {
+export function image(gl: SceneGL, width: number, height: number, format: number = gl.RGBA8, levels = 1): WebGLTexture {
     const name = gl.createTexture()!;
     gl.bindTexture(gl.TEXTURE_2D, name);
     const pixels = format === gl.R8 ? gl.RED : format === gl.RG8 ? gl.RG : format === gl.RGB8 ? gl.RGB : gl.RGBA;
@@ -57,7 +57,7 @@ function image(gl: SceneGL, width: number, height: number, format: number = gl.R
     return name;
 }
 
-function storage(gl: SceneGL, format: number, width: number, height: number): WebGLRenderbuffer {
+export function storage(gl: SceneGL, format: number, width: number, height: number): WebGLRenderbuffer {
     const name = gl.createRenderbuffer()!;
     gl.bindRenderbuffer(gl.RENDERBUFFER, name);
     gl.renderbufferStorage(gl.RENDERBUFFER, format, width, height);
@@ -65,14 +65,14 @@ function storage(gl: SceneGL, format: number, width: number, height: number): We
 }
 
 /** A bound object with an image of a texture. */
-function drawInto(gl: SceneGL, picture: WebGLTexture | null, width: number, height: number, level = 0, target: number = gl.TEXTURE_2D): WebGLFramebuffer {
+export function drawInto(gl: SceneGL, picture: WebGLTexture | null, width: number, height: number, level = 0, target: number = gl.TEXTURE_2D): WebGLFramebuffer {
     const name = gl.createFramebuffer()!;
     gl.bindFramebuffer(gl.FRAMEBUFFER, name);
     if (picture) gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, target, picture, level);
     gl.viewport(0, 0, width, height);
     return name;
 }
-function complete(gl: SceneGL): void {
+export function complete(gl: SceneGL): void {
     const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
     if (status !== gl.FRAMEBUFFER_COMPLETE) throw new Error(`the frame buffer is not complete: 0x${status.toString(16)}`);
 }
@@ -323,7 +323,7 @@ const SCENES: readonly Scene[] = [{
 }];
 
 /** Every object that is bound begins a batch, so that nothing of the batch before is known any more. */
-const inBatches = (scene: Scene): Scene => ({
+export const inBatches = (scene: Scene): Scene => ({
     ...scene, name: `${scene.name}, in batches of their own`,
     guest: ({ gl }) => scene.draw(new Proxy(gl, {
         get: (target, name) => name !== "bindFramebuffer" ? Reflect.get(target, name)

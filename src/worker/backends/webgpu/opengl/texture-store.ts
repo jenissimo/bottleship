@@ -7,10 +7,10 @@ import { EmulatorConfig } from "../../../core/emulator-config-manager";
 import {
     GL_LINEAR, GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR_MIPMAP_NEAREST, GL_MIRRORED_REPEAT, GL_NEAREST_MIPMAP_LINEAR, GL_REPEAT,
 } from "../../../modules/opengl32/constants";
-import { baseInternalFormat, writeBorder, type BaseFormat } from "../../../modules/opengl32/texture";
+import { baseInternalFormat, internalFormatHasAlpha, writeBorder, type BaseFormat } from "../../../modules/opengl32/texture";
 import { isPatch, type GLTextureChanges, type GLTextureDefinition, type GLTexturePatch } from "../../../modules/opengl32/texture-changes";
 import {
-    keepTexels, levelsInUse, mipChainOf, parametersOf, placeInChain, sameChain, samplingFlags, TextureTarget,
+    isRendererOnly, keepTexels, levelsInUse, mipChainOf, parametersOf, placeInChain, sameChain, samplingFlags, TextureTarget,
     type GLTextureImage, type GLTextureObject, type GLTextureParameters, type MipChain,
 } from "../../../modules/opengl32/texture-object";
 import { copySize, DEPTH_LAYOUT, isBlocks, rowBytes, rowCount, unpackTexels, writeRectangle, type TexelLayout } from "../../../modules/opengl32/texel-layout";
@@ -31,6 +31,18 @@ export interface DrawTexture {
     /** The images that samples come from: the first, and the one behind the last. */
     readonly from: number;
     readonly to: number;
+}
+
+/** An image as commands between the draws use it. */
+export interface StoredImage {
+    readonly texture: GPUTexture;
+    readonly mipLevel: number;
+    readonly side: number;
+    /** Of this image alone. */
+    readonly view: GPUTextureView;
+    readonly width: number;
+    readonly height: number;
+    readonly samples: number;
 }
 
 interface StoredTexture {
@@ -137,31 +149,35 @@ export class TextureStore {
         else this.redefine(change, open);
     }
 
-    /** The view of an image that the next commands of `open` write to, `whole` when nothing of it stays. Null when the image has no
+    /** An image that the next commands of `open` write to, `whole` when nothing of it stays. Null when the image has no
      *  place on the GPU, because none is there at the base level. */
-    target(id: number, index: number, whole: boolean, open: OpenEncoder): GPUTextureView | null {
+    target(id: number, index: number, whole: boolean, open: OpenEncoder): StoredImage | null {
         const place = this.locate(id, index, open, whole);
         if (!place) return null;
-        const { stored, image, view } = place;
+        const { stored, image } = place;
         stored.versions[index - stored.chain.first * stored.chain.sides] = image.version;
         image.data = null;
-        return view;
+        return this.imageAt(stored, index, image);
     }
 
     /** An image as the commands before the next ones of `open` leave it. */
-    source(id: number, index: number, open: OpenEncoder): { view: GPUTextureView; width: number; height: number } | null {
+    source(id: number, index: number, open: OpenEncoder): StoredImage | null {
         const place = this.locate(id, index, open, false);
-        return place && { view: place.view, width: place.image.width, height: place.image.height };
+        return place && this.imageAt(place.stored, index, place.image);
     }
 
-    private locate(id: number, index: number, open: OpenEncoder, made: boolean): { stored: StoredTexture; image: GLTextureImage; view: GPUTextureView } | null {
+    private imageAt(stored: StoredTexture, index: number, { width, height, samples }: GLTextureImage): StoredImage {
+        const { first, sides } = stored.chain, mipLevel = Math.floor(index / sides) - first, side = index % sides;
+        return { texture: stored.texture, mipLevel, side, view: this.view(stored, mipLevel, 1, side), width, height, samples };
+    }
+
+    private locate(id: number, index: number, open: OpenEncoder, made: boolean): { stored: StoredTexture; image: GLTextureImage } | null {
         const object = this.objectOf(id), stored = object && this.update(object, open, made ? index : -1), image = object?.images[index];
         if (!stored || !image || placeInChain(stored.chain, index, image) < 0) {
             this.lost ||= !!image;
             return null;
         }
-        const { first, sides } = stored.chain;
-        return { stored, image, view: this.view(stored, Math.floor(index / sides) - first, 1, index % sides) };
+        return { stored, image };
     }
 
     /** The image at the base level, whether the texture is complete or not. */
@@ -170,10 +186,10 @@ export class TextureStore {
         return stored && image ? { view: this.view(stored, object.baseLevel - stored.chain.first, 1), width: image.width, height: image.height } : null;
     }
 
-    /** RGBA8 of an image, or of a part of it. Null for depth, and for blocks as well: nothing here ever writes those, so the front has them. */
+    /** RGBA8 of an image, or of a part of it. Null for depth and samples, and for blocks as well: nothing here ever writes those, so the front has them. */
     async read(id: number, index: number, part?: ReadbackRect): Promise<Uint8Array | null> {
         const image = this.objectOf(id)?.images[index], holder = image && holderOf(this.stored.get(id), index, image.version);
-        if (!holder || holder.chain.layout !== "rgba8unorm") return null;
+        if (!holder || holder.chain.layout !== "rgba8unorm" || image.samples) return null;
         const region = part ?? { x: 0, y: 0, width: image.width, height: image.height }, { height } = region, { mipLevel } = placeOf(holder, index);
         let texels: Uint8Array | null = null;
         await readTextureRegion(this.device, {
@@ -213,8 +229,8 @@ export class TextureStore {
             const at = placeInChain(chain, index, image);
             if (!image || at < 0 || index === made || this.settle(stored, index, image)) continue;
             if (image.data) this.upload(stored, index, image, image.data);
-            // A new texture has the depth that an image of depth begins with.
-            else if (image.layout !== DEPTH_LAYOUT) {
+            else if (isRendererOnly(image)) this.clear(stored, index, image, open);
+            else {
                 incomplete = true;
                 this.lost ||= !fresh;
                 continue;
@@ -235,6 +251,18 @@ export class TextureStore {
         return stored;
     }
 
+    /** What a new image has when no texels come for it: black, or the farthest depth. */
+    private clear(stored: StoredTexture, index: number, image: GLTextureImage, open?: OpenEncoder): void {
+        const encoder = open ? open() : this.device.createCommandEncoder(), { view } = this.imageAt(stored, index, image);
+        encoder.beginRenderPass(image.layout === DEPTH_LAYOUT ? {
+            colorAttachments: [],
+            depthStencilAttachment: {
+                view, depthLoadOp: "clear", depthStoreOp: "store", depthClearValue: 1, stencilLoadOp: "clear", stencilStoreOp: "store", stencilClearValue: 0,
+            },
+        } : { colorAttachments: [{ view, loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: internalFormatHasAlpha(image.internalFormat) ? 0 : 1 } }] }).end();
+        if (!open) this.device.queue.submit([encoder.finish()]);
+    }
+
     private upload(stored: StoredTexture, index: number, { layout, width, height, internalFormat }: GLTextureImage, data: Uint8Array): void {
         const { layout: wanted } = stored.chain, texels = layout === wanted ? data : unpackTexels(data, width, height, internalFormat);
         this.device.queue.writeTexture(placeOf(stored, index), texels as Uint8Array<ArrayBuffer>, { bytesPerRow: rowBytes(wanted, width) }, copySize(wanted, width, height));
@@ -250,9 +278,9 @@ export class TextureStore {
 
     /** A GPU texture of another shape, with the images of the old one that did not change. */
     private rebuild({ id, images }: GLTextureObject, chain: MipChain, old: StoredTexture | undefined, open?: OpenEncoder): StoredTexture {
-        const { device } = this, { layout, width, height, count, sides } = chain;
+        const { device } = this, { layout, width, height, count, sides, samples } = chain;
         const texture = device.createTexture({
-            size: { width, height, depthOrArrayLayers: sides }, mipLevelCount: count, format: layout,
+            size: { width, height, depthOrArrayLayers: sides }, mipLevelCount: count, format: layout, sampleCount: samples || 1,
             usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC | (isBlocks(layout) ? 0 : GPUTextureUsage.RENDER_ATTACHMENT),
         });
         const stored: StoredTexture = { chain, texture, versions: new Array<number>(count * sides).fill(0), views: new Map(), spares: [], seen: 0, bound: null };

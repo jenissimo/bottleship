@@ -232,7 +232,7 @@ function plainUnits(random: Random, count: number): PlainUnit[][] {
         ({ ...(unit ? random.pick(pairs) : pairs[i % pairs.length]), constant: random.numbers(4), texels: random.texels() })));
 }
 
-function plainEnvironments(count: number): GuestScene {
+function plainEnvironments(count: number): Scene {
     const random = new Random(count), units = plainUnits(random, count), shape = vertices(random);
     return {
         name: `fixed functions: ${count === 1 ? "every texture environment with every format" : `${count} texture environments in a row`}`,
@@ -298,7 +298,7 @@ function combinationText({ operation, sources, operands, scale }: Combination, u
     return `${lines.join(" ")} r = clamp(${glsl(scale)} * (${COMBINATIONS[operation]}), 0.0, 1.0);`;
 }
 
-function combinations(count: number, crossbar: boolean): GuestScene {
+function combinations(count: number, crossbar: boolean): Scene {
     const random = new Random(crossbar ? 80 : 90 + count), units = combineUnits(random, count, crossbar), shape = vertices(random);
     return {
         name: `fixed functions: combinations of ${count} texture${count > 1 ? "s" : ""}${crossbar ? ", each unit with those of all" : ""}`,
@@ -420,7 +420,7 @@ function litVertexText({ lights, materials, scene, localViewer, separate, unit, 
     ].join("\n");
 }
 
-function lighting(): GuestScene {
+function lighting(): Scene {
     const random = new Random(5), states = Array.from({ length: PICTURES }, (_, i) => litState(random, i)), shape = vertices(random, i => (i & 8) !== 0), texels = random.texels();
     return {
         name: "fixed functions: lights, materials and both sides", tolerance: 2,
@@ -535,7 +535,7 @@ function cube(gl: SceneGL, unit: number, faces: readonly Uint8Array[]): void {
     for (const parameter of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_CUBE_MAP, parameter, gl.NEAREST);
 }
 
-function placedTextures(): GuestScene {
+function placedTextures(): Scene {
     const random = new Random(9), states = Array.from({ length: PICTURES }, (_, i) => placedState(random, i)), shape = vertices(random);
     const flat = random.texels(), faces = Array.from({ length: 6 }, () => random.texels().map(value => value >> 1));
     return {
@@ -682,7 +682,8 @@ function withoutFaces(): Scene {
     };
 }
 
-export const FIXED_FUNCTIONS: readonly Scene[] = [    ...bothWays({
+export const FIXED_FUNCTIONS: readonly Scene[] = [
+    ...bothWays({
         name: "fixed functions: a texture matrix on one unit, generated coordinates and a matrix on the other",
         tolerance: 1,
         draw(gl) {

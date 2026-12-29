@@ -56,7 +56,7 @@ test("the actual GPU pipeline descriptor maps secondary RGB to its packed byte r
     try {
         let descriptor: GPURenderPipelineDescriptor | undefined;
         const device = { createRenderPipeline(value: GPURenderPipelineDescriptor) { descriptor = value; return {}; } } as unknown as GPUDevice;
-        const cfg: OpenGLPipelineConfig = { colorFormat: "bgra8unorm", hasDepthStencil: true, topology: "triangle-list", blendEnabled: false, blendSrc: 1, blendDst: 0,
+        const cfg: OpenGLPipelineConfig = { colorFormat: "bgra8unorm", hasDepthStencil: true, samples: 0, coverage: 0, topology: "triangle-list", blendEnabled: false, blendSrc: 1, blendDst: 0,
             depthTest: true, depthWrite: false, depthFunc: 0, cullEnabled: false, cullFace: 0, frontFace: GL_CCW,
             colorMaskR: true, colorMaskG: true, colorMaskB: true, colorMaskA: true,
             stencilTest: false, stencilFunc: 0, stencilMask: 255, stencilWriteMask: 255, stencilFail: 0, stencilZFail: 0, stencilZPass: 0 };

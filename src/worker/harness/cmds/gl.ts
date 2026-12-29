@@ -25,6 +25,7 @@ import {
     CI_SCISSOR_X, CI_SCISSOR_Y, CI_SCISSOR_W, CI_SCISSOR_H,
     CI_VP_X, CI_VP_Y, CI_VP_W, CI_VP_H, CI_CLEAR_MASK, CI_COPY_TEX_ID, CI_COPY_TEX_IMAGE, CI_COPY_TEX_FLAGS, CI_COPY_TEX_SOURCE_ID, CI_COPY_TEX_SOURCE_IMAGE, COPY_FROM_IMAGE,
     CI_TARGET_WIDTH, CI_TARGET_HEIGHT, CI_TARGET_DEPTH_ID, CI_TARGET_DEPTH_IMAGE, CI_TARGET_OUTPUT_COUNT, CI_TARGET_OUTPUTS,
+    CI_BLIT_MASK, CI_BLIT_FLAGS, CI_BLIT_FROM, CI_BLIT_TO, CI_BLIT_COLOR_ID, CI_BLIT_COLOR_IMAGE, CI_BLIT_DEPTH_ID, CI_BLIT_DEPTH_IMAGE, BLIT_FROM_WINDOW, BLIT_LINEAR, BLIT_SCISSOR,
     CI_TEXENV0, CI_TEXENV1, CI_COMBINE0_RGB, CI_COMBINE0_ALPHA, CI_COMBINE1_RGB, CI_COMBINE1_ALPHA,
     CF_ENV_COLOR0, CF_ENV_COLOR1,
     CI_BLEND_SRC, CI_BLEND_DST, CI_ALPHA_FUNC, CI_DEPTH_FUNC,
@@ -118,7 +119,7 @@ export function countGLPasses({ count, i32, textureChanges }: Pick<GLFrameCaptur
         const type = i32[k * CMD_I32 + CI_TYPE];
         if (type === GLDrawCommandType.CLEAR || type === GLDrawCommandType.COPY_TEX_IMAGE) { all++; open = false; continue; }
         if (type === GLDrawCommandType.TARGET) open = false;
-        if (type !== GLDrawCommandType.DRAW && type !== GLDrawCommandType.PROGRAM_DRAW) continue;
+        if (type !== GLDrawCommandType.DRAW && type !== GLDrawCommandType.PROGRAM_DRAW && type !== GLDrawCommandType.BLIT) continue;
         if (open && rectangles.has(k)) { afterRectangles++; open = false; }
         if (!open) all++;
         open = true;
@@ -185,6 +186,16 @@ export function registerGlCommands(svc: HarnessService): void {
                     // Pairs of texture and image.
                     outputs: [...I.subarray(at, at + 2 * I[i + CI_TARGET_OUTPUT_COUNT])], depthStencil: [I[i + CI_TARGET_DEPTH_ID], I[i + CI_TARGET_DEPTH_IMAGE]],
                 } : { k, cmd: "TARGET", window: true });
+                continue;
+            }
+            if (type === GLDrawCommandType.BLIT) {
+                const blit = I[i + CI_BLIT_FLAGS];
+                commands.push({
+                    k, cmd: "BLIT", mask: "0x" + I[i + CI_BLIT_MASK].toString(16), linear: (blit & BLIT_LINEAR) !== 0,
+                    from: [...I.subarray(i + CI_BLIT_FROM, i + CI_BLIT_TO)], to: [...I.subarray(i + CI_BLIT_TO, i + CI_BLIT_COLOR_ID)], scissor: blit & BLIT_SCISSOR ? [...I.subarray(i + CI_SCISSOR_X, i + CI_SCISSOR_X + 4)] : null,
+                    source: blit & BLIT_FROM_WINDOW ? "window"
+                        : { color: [I[i + CI_BLIT_COLOR_ID], I[i + CI_BLIT_COLOR_IMAGE]], depthStencil: [I[i + CI_BLIT_DEPTH_ID], I[i + CI_BLIT_DEPTH_IMAGE]] },
+                });
                 continue;
             }
             if (type === GLDrawCommandType.CLEAR) {
