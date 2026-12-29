@@ -220,7 +220,7 @@ describe("D3D9 SM3 texture instructions", () => {
         expect(sample).toContain("textureSampleGrad(tex0, samp, uv");
     });
 
-    test("comparison texldl supplies the explicit level required by WGSL", () => {
+    test("comparison texldl uses the WGSL base-level overload", () => {
         const coord = source(RegType.INPUT, 0);
         const sampler = source(RegType.SAMPLER, 0);
         const instructionToEmit = instruction(Op.TEXLDL, [coord, sampler], destination(0));
@@ -238,8 +238,8 @@ describe("D3D9 SM3 texture instructions", () => {
             { comparisonSamplers: new Map([[0, { clampDref: true }]]) },
         );
         const wgsl = emitter.toString();
-        expect(wgsl).toContain("textureSampleCompareLevel(tex0, samp, (in.tex0).xy, clamp(((in.tex0).z), 0.0, 1.0), (in.tex0).w)");
-        expect(wgsl).not.toContain("textureSampleCompareLevel(tex0, samp, (in.tex0).xy, clamp(((in.tex0).z), 0.0, 1.0))");
+        expect(wgsl).toContain("textureSampleCompareLevel(tex0, samp, (in.tex0).xy, clamp(((in.tex0).z), 0.0, 1.0))");
+        expect(wgsl).not.toContain("(in.tex0).w");
     });
 
     test("keeps the direct emitTexOp seam usable by stage emitters", () => {
