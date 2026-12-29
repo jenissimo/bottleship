@@ -84,6 +84,7 @@ import {
 } from './list-view-control';
 import { hitTestTab, selectTabFromUser, handleTabKey, tabInvalidateRect } from './tab-control';
 import { requestSubclassedControlPaint } from './owner-draw';
+import { pointOf } from './window-geometry';
 
 const WM_MOUSEMOVE   = 0x0200;
 const WM_LBUTTONDOWN = 0x0201;
@@ -1316,10 +1317,7 @@ export function handleSystemControlClassMouse(
         return false;
     }
 
-    // lParam holds SIGNED client coords relative to this control (they go negative
-    // while the mouse is captured outside it).
-    const clientX = (lParam << 16) >> 16;
-    const clientY = lParam >> 16;
+    const { x: clientX, y: clientY } = pointOf(lParam);
     const { x: absX, y: absY } = getAbsoluteWindowPosition(control);
     const hostHwnd = control.parent ?? control.handle;
 
