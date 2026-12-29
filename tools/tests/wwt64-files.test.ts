@@ -2,10 +2,12 @@ import { afterAll, describe, expect, test } from "bun:test";
 import type { ZipArchive, ZipEntry } from "@bottleship/formats/zip";
 import { VirtualFileSystem } from "../../src/worker/runtime/filesystem/vfs";
 import { TimeService } from "../../src/worker/runtime/time";
+import { WHOLE_FILE_BYTES } from "../../src/worker/winapi/kernel32/moves";
 import { WwtCompiler } from "../../src/worker/wwt/translator";
 import { installWin64Files } from "../../src/worker/wwt/win64/files";
 import { Win64Handles } from "../../src/worker/wwt/win64/handles";
 import { Win64Machine } from "../../src/worker/wwt/win64/machine";
+import { Win64Threads } from "../../src/worker/wwt/win64/threads";
 import { installWin64Time } from "../../src/worker/wwt/win64/time";
 import { installFakeOpfs } from "./fixtures/fake-opfs";
 
@@ -26,7 +28,8 @@ async function harness(existing?: string) {
     const machine = new Win64Machine(compiler, { guestMiB: 8, nativeMiB: 8, memory64: false });
     const { memory, imports, call } = machine;
     const handles = new Win64Handles();
-    const files = installWin64Files(machine, { fileSystem: fs }, handles);
+    const threads = new Win64Threads(machine, handles, () => {});
+    const files = installWin64Files(machine, { fileSystem: fs }, handles, threads.guest);
     installWin64Time(machine);
     const stack = memory.allocate(65536) + 65536n;
     const teb = memory.allocate(4096);
@@ -121,7 +124,9 @@ describe("WWT Win64 file lifetime", () => {
     for (const edge of ["readInto", "replaceFile", "flushFile"] as const) {
         test(`a forced remount after ${edge} cannot redirect the rest of a move to another container`, async () => {
             const { gameId, fs, files, handles, api, string, error } = await harness();
-            expect(await fs.replaceFile("slot.dat", Uint8Array.of(1))).toBe(true);
+            // Only a file too large for one replacement is copied in pieces, and then flushed.
+            const size = edge === "flushFile" ? WHOLE_FILE_BYTES + 1 : 1;
+            expect(await fs.replaceFile("slot.dat", new Uint8Array(size).fill(1))).toBe(true);
             const gate = barrier();
             const { readInto, replaceFile, flushFile } = fs;
             if (edge === "readInto") fs.readInto = pauseAfter(readInto.bind(fs), gate);
@@ -145,7 +150,7 @@ describe("WWT Win64 file lifetime", () => {
             await files.drain();
             await fs.initOverlay(gameId);
             await fs.ensureOverlayIndex();
-            expect(await contents(fs, "slot.dat")).toEqual([1]);
+            expect(fs.getFileSize("slot.dat")).toBe(size);
             if (edge === "readInto") expect(fs.fileExists("moved.dat")).toBe(false);
             await fs.initOverlay(next);
             await fs.ensureOverlayIndex();

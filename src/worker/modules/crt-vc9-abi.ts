@@ -22,7 +22,6 @@ export interface Vc9CrtHost {
     exitProcess(code: number): ThunkResult;
     terminateProcess(code: number, reason: string): ThunkResult;
     getcwd(buffer: number, maxLen: number): number;
-    memmove(dest: number, src: number, count: number): number;
     computeCtypeFlags(ch: number): number;
     ischartype(ch: number, mask: number): number;
     /** The CRT's _locktable: CRT_LOCK_COUNT SRW locks in guest memory. */
@@ -199,18 +198,6 @@ export function registerVc9AbiExports(exports: Record<string, ThunkImplementatio
         Mem.writeUint8(dest + length, 0);
         return truncated ? 80 : 0;
     };
-
-
-    exports["memmove_s"] = (_ctx, _mem, args) => {
-        const dest = args[0] ?? 0;
-        const destSize = args[1] ?? 0;
-        const src = args[2] ?? 0;
-        const count = args[3] ?? 0;
-        if (count > destSize) { invalidParam(); return 22; }
-        host.memmove(dest, src, count);
-        return 0;
-    };
-
 
     exports["_getdrive"] = () => 3;
 

@@ -1,7 +1,8 @@
 import type { WebGPUBackend } from "../../backends/webgpu/webgpu-backend";
 import { OpenGLBackendExecutor } from "../../backends/webgpu/opengl/opengl-backend-executor";
-import { GLCommandStream, type GLTextureObject } from "./context";
-import { latestImages, type GLTextureChange } from "./texture-changes";
+import { GLCommandStream } from "./context";
+import type { GLTextureChange } from "./texture-changes";
+import { keepTexels, type GLTextureObject } from "./texture-object";
 import type { GLWorkExecutorAudit } from "./work-digest";
 import type { GLFramePacket } from "./frame-data";
 import type { RenderPacketReply } from "../../render/split/render-packets";
@@ -10,12 +11,11 @@ import { getPresentRect, type PublishedPresentRect } from "../../backends/webgpu
 export type OpenGLPacket =
     | { type: "frame"; width: number; height: number; present: boolean; audit: boolean;
         count: number; i32: Int32Array; f32: Float32Array; vertices: Float32Array;
+        /** The textures as they are after the batch. Images without texels are here already, or `textureChanges` has them. */
         changed: GLTextureObject[]; removed: number[]; resetTextures?: boolean;
-        /** See GLTextureChanges. An image that is null in `changed` follows from the first image and the changes,
-         *  one that is null in `bases` is still here from the last batch. */
         textureChanges?: { list: GLTextureChange[]; bases: Map<number, GLTextureObject> };
         programs?: GLFramePacket | null }
-    | { type: "texture-read"; id: number }
+    | { type: "texture-read"; id: number; level: number }
     | { type: "read"; x: number; y: number; width: number; height: number }
     | { type: "seed"; rgba: Uint8Array; width: number; height: number }
     | { type: "drop" };
@@ -28,6 +28,7 @@ export interface OpenGLFrameReply {
     rect: PublishedPresentRect | null;
     /** Buffers or programs that the frame counted on were not there. */
     objectsLost?: boolean;
+    texturesLost?: boolean;
 }
 
 type Renderer = { executor: OpenGLBackendExecutor; commands: GLCommandStream; textures: Map<number, GLTextureObject> };
@@ -48,7 +49,7 @@ export async function replayOpenGLPacket(
         return { value: true, transfer: [] };
     }
     if (!renderer) {
-        renderer = { executor: new OpenGLBackendExecutor(backend), commands: new GLCommandStream(), textures: new Map() };
+        renderer = { executor: new OpenGLBackendExecutor(backend, true), commands: new GLCommandStream(), textures: new Map() };
         renderers.set(slot, renderer);
     }
 
@@ -58,15 +59,15 @@ export async function replayOpenGLPacket(
         return { value: true, transfer: [] };
     }
     if (packet.type === "read" || packet.type === "texture-read") {
-        const rgba = packet.type === "texture-read" ? await executor.readTexture(packet.id) : await executor.readPixels(packet.x, packet.y, packet.width, packet.height);
+        const rgba = packet.type === "texture-read" ? await executor.readTexture(packet.id, packet.level) : await executor.readPixels(packet.x, packet.y, packet.width, packet.height);
         return { value: rgba, transfer: rgba?.buffer instanceof ArrayBuffer ? [rgba.buffer] : [] };
     }
 
     if (packet.resetTextures) textures.clear();
     const textureChanges = packet.textureChanges;
-    if (textureChanges) for (const [id, base] of textureChanges.bases) base.data ??= textures.get(id)?.data ?? null;
+    if (textureChanges) for (const [id, base] of textureChanges.bases) keepTexels(base, textures.get(id));
     for (const id of packet.removed) textures.delete(id);
-    for (const tex of packet.changed) textures.set(tex.id, tex);
+    for (const texture of packet.changed) textures.set(texture.id, keepTexels(texture, textures.get(texture.id)));
     commands.restore(packet.count, packet.i32, packet.f32);
     if (textureChanges) commands.textureChanges.restore(textureChanges.list, textureChanges.bases);
     executor.setDrawableSize(packet.width, packet.height);
@@ -74,14 +75,11 @@ export async function replayOpenGLPacket(
         ? { encodedDraws: 0, encodedVertices: 0, submissions: 0, fallback: false }
         : undefined;
     if (canvas && packet.present) backend.ensureCanvasConfigured();
-    let objectsLost = false;
+    let objectsLost = false, texturesLost = false;
     executor.onObjectsLost = () => { objectsLost = true; };
+    executor.onTexturesLost = () => { texturesLost = true; };
     const submitted = executor.executeFrame({ commands, vertArena: packet.vertices, textures, programs: packet.programs }, audit, packet.present);
-    if (textureChanges) for (const [id, data] of latestImages(textureChanges)) {
-        const texture = textures.get(id);
-        if (texture) texture.data ??= data;
-    }
     const bitmap = submitted && packet.present ? canvas?.transferToImageBitmap() ?? null : null;
-    const value: OpenGLFrameReply = { submitted, bitmap, audit, space: executor.getRenderSpace(), rect: bitmap ? getPresentRect() : null, objectsLost };
+    const value: OpenGLFrameReply = { submitted, bitmap, audit, space: executor.getRenderSpace(), rect: bitmap ? getPresentRect() : null, objectsLost, texturesLost };
     return { value, transfer: bitmap ? [bitmap] : [] };
 }

@@ -19,7 +19,7 @@ export function installWin64Runtime(machine: Win64Machine, system: System, scree
     const handles = new Win64Handles();
     const heap = installWin64Kernel(machine, system, handles);
     const threads = new Win64Threads(machine, handles, wake);
-    const files = installWin64Files(machine, system, handles);
+    const files = installWin64Files(machine, system, handles, threads.guest);
     installWin64Time(machine);
     const network = installWin64Winsock(machine, threads, handles, heap);
     installWin64Crypt32(machine, system, handles, heap);

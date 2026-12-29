@@ -7,17 +7,22 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { OpenGLBackendExecutor } from "../../src/worker/backends/webgpu/opengl/opengl-backend-executor";
 import {
-    CI_COPY_TEX_ID, CI_PROGRAM_TEXTURE_COUNT, CI_PROGRAM_TEXTURES, CI_TEX_ID0, CMD_I32, createOpenGLContext, GLDrawCommandType, type GLTextureObject,
+    CI_COPY_TEX_ID, CI_PROGRAM_TEXTURE_COUNT, CI_PROGRAM_TEXTURES, CI_TEX_ID0, CMD_I32, createOpenGLContext, GLDrawCommandType,
 } from "../../src/worker/modules/opengl32/context";
 import { countGLPasses } from "../../src/worker/harness/cmds/gl";
 import { createImmediateExports } from "../../src/worker/modules/opengl32/immediate";
 import { Glu32 } from "../../src/worker/modules/glu32";
 import { createStateExports } from "../../src/worker/modules/opengl32/state";
 import { createTextureExports } from "../../src/worker/modules/opengl32/texture";
-import { isPatch, latestImages } from "../../src/worker/modules/opengl32/texture-changes";
-import { OpenGLRemoteExecutor } from "../../src/worker/modules/opengl32/remote-executor";
+import { isPatch, type GLTextureDefinition } from "../../src/worker/modules/opengl32/texture-changes";
+import { levelsInUse, mipChainOf, type GLTextureObject } from "../../src/worker/modules/opengl32/texture-object";
+import { connectExecutor, OpenGLRemoteExecutor } from "../../src/worker/modules/opengl32/remote-executor";
 import { replayOpenGLPacket } from "../../src/worker/modules/opengl32/render-packets";
 import * as GL from "../../src/worker/modules/opengl32/constants";
+import { useWebGpuFlags } from "./helpers/scoped-globals";
+import { COPIED, newStore, renderBatch, textureGpu, type Sampled } from "./helpers/texture-gpu";
+
+useWebGpuFlags("GPUBufferUsage", "GPUTextureUsage");
 
 const POINTER = 0x1000;
 
@@ -32,18 +37,19 @@ function guest() {
         ctx, call, parameter, changes: ctx.commands.textureChanges,
         bind: (id: number) => call("glBindTexture", GL.GL_TEXTURE_2D, id),
         /** Every texel gets the same value in all four components. */
-        image(width: number, height: number, value: number) {
+        image(width: number, height: number, value: number, level = 0) {
             mem.fill(value, POINTER, POINTER + width * height * 4);
-            call("glTexImage2D", GL.GL_TEXTURE_2D, 0, GL.GL_RGBA, width, height, 0, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, POINTER);
+            call("glTexImage2D", GL.GL_TEXTURE_2D, level, GL.GL_RGBA, width, height, 0, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, POINTER);
         },
-        patch(x: number, y: number, width: number, height: number, value: number) {
+        patch(x: number, y: number, width: number, height: number, value: number, level = 0) {
             mem.fill(value, POINTER, POINTER + Math.abs(width * height) * 4);
-            call("glTexSubImage2D", GL.GL_TEXTURE_2D, 0, x, y, width, height, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, POINTER);
+            call("glTexSubImage2D", GL.GL_TEXTURE_2D, level, x, y, width, height, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, POINTER);
         },
         remove(id: number) {
             mem.set([id, 0, 0, 0], POINTER);
             call("glDeleteTextures", 1, POINTER);
         },
+        copy: (level: number, width: number, height: number) => { call("glCopyTexImage2D", GL.GL_TEXTURE_2D, level, GL.GL_RGBA, 0, 0, width, height, 0); },
         draw: (id: number) => { ctx.commands.i32[ctx.commands.alloc(GLDrawCommandType.DRAW) * CMD_I32 + CI_TEX_ID0] = id; },
         triangle() {
             call("glBegin", GL.GL_TRIANGLES);
@@ -52,7 +58,8 @@ function guest() {
         },
     };
 }
-const texels = (data: Uint8Array | null | undefined) => data && Array.from(data).filter((_, i) => i % 4 === 0);
+const first = (data: Uint8Array | null | undefined) => data && Array.from(data).filter((_, i) => i % 4 === 0);
+const texels = (texture: GLTextureObject | null | undefined, level = 0) => first(texture?.images[level]?.data);
 
 describe("the list of changes", () => {
     test("is empty as long as a texture changes before its first draw", () => {
@@ -82,10 +89,10 @@ describe("the list of changes", () => {
         image(1, 1, 3);
         draw(1);
         remove(1);
-        expect(texels(changes.bases.get(1)!.data)).toEqual([1, 1]);
+        expect(texels(changes.bases.get(1))).toEqual([1, 1]);
         expect(changes.list.map(change => isPatch(change)
-            ? [change.at, "patch", change.x, change.width, texels(change.rgba)]
-            : [change.at, change.image ? "image" : "parameters", change.object?.wrapS, texels(change.object?.data)])).toEqual([
+            ? [change.at, "patch", change.x, change.width, first(change.texels)]
+            : [change.at, change.image ? "image" : "parameters", change.object?.wrapS, texels(change.object)])).toEqual([
             [1, "patch", 1, 1, [2]],
             [2, "parameters", GL.GL_CLAMP_TO_EDGE, null],
             [3, "image", GL.GL_CLAMP_TO_EDGE, [3]],
@@ -97,37 +104,47 @@ describe("the list of changes", () => {
         expect(changes.bases.size).toBe(0);
     });
 
-    test("joins the changes between two draws", () => {
-        const { bind, changes, draw, image, parameter, patch } = guest();
+    test("joins the parameters and images between two draws", () => {
+        const { bind, changes, draw, image, parameter } = guest();
         bind(1);
         image(2, 1, 1);
         draw(1);
         parameter(GL.GL_TEXTURE_MAG_FILTER, GL.GL_NEAREST);
-        image(2, 1, 2);
-        patch(0, 0, 1, 1, 3);
-        parameter(GL.GL_TEXTURE_WRAP_T, GL.GL_CLAMP_TO_EDGE);
+        image(1, 1, 2);
+        image(1, 1, 3, 3);
         parameter(GL.GL_TEXTURE_WRAP_T, GL.GL_CLAMP_TO_EDGE);
         expect(changes.list).toHaveLength(1);
-        expect(changes.list[0]).toMatchObject({ at: 1, image: true, object: { magFilter: GL.GL_NEAREST, wrapT: GL.GL_CLAMP_TO_EDGE, gpuVersion: 3 } });
-        expect(texels((changes.list[0] as { object: GLTextureObject }).object.data)).toEqual([3, 2]);
-        expect(texels(changes.bases.get(1)!.data)).toEqual([1, 1]);
+        const { at, image: images, object } = changes.list[0] as GLTextureDefinition;
+        expect([at, images, object!.magFilter, object!.wrapT]).toEqual([1, true, GL.GL_NEAREST, GL.GL_CLAMP_TO_EDGE]);
+        expect([texels(object), texels(object, 3)]).toEqual([[2], [3]]);
+        expect(texels(changes.bases.get(1))).toEqual([1, 1]);
     });
 
     test("leaves the image to the renderer that already has it, and counts copies of the framebuffer as uses", () => {
         const { bind, changes, ctx, draw, image, patch } = guest();
         bind(1);
         image(2, 1, 1);
-        const texture = ctx.textures.get(1)!, before = texture.data;
-        texture.dirty = false;
+        const picture = ctx.textures.get(1)!.images[0]!, before = picture.data;
+        picture.dirty = false;
         ctx.commands.i32[ctx.commands.alloc(GLDrawCommandType.COPY_TEX_IMAGE) * CMD_I32 + CI_COPY_TEX_ID] = 1;
         patch(0, 0, 1, 1, 2);
-        expect(changes.bases.get(1)!.data).toBeNull();
+        expect(changes.bases.get(1)!.images[0]!.data).toBeNull();
         expect(changes.list).toHaveLength(1);
-        expect(texture.data).toBe(before);
+        expect(picture.data).toBe(before);
         draw(1);
-        patch(0, 0, 2, 1, 3);
-        expect(changes.list[1]).toMatchObject({ at: 2, image: true });
-        expect([...latestImages(changes)].map(([id, data]) => [id, texels(data)])).toEqual([[1, [3, 3]]]);
+        image(2, 1, 3);
+        expect(changes.list[1]).toMatchObject({ at: 2, width: 2, height: 1 });
+        expect(first(picture.data)).toEqual([3, 3]);
+    });
+
+    test("has a rectangle of an image that the renderer has even before the first draw", () => {
+        const { bind, changes, ctx, image, patch } = guest();
+        bind(1);
+        image(2, 1, 1);
+        ctx.textures.get(1)!.images[0]!.dirty = false;
+        patch(1, 0, 1, 1, 2);
+        expect(changes.list).toMatchObject([{ at: 0, id: 1, x: 1, width: 1 }]);
+        expect(ctx.textures.get(1)!.images[0]!.dirty).toBe(false);
     });
 
     test("counts the textures of a draw with a program as used", () => {
@@ -157,10 +174,20 @@ describe("the list of changes", () => {
         bind(1);
         image(1, 1, 1);
         draw(1);
-        ctx.process.getCurrentMemory().fill(2, POINTER, POINTER + 4);
-        glu.exports["gluBuild2DMipmaps"]!(null as never, null as never, [GL.GL_TEXTURE_2D, GL.GL_RGBA, 1, 1, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, POINTER]);
-        expect(changes.list).toMatchObject([{ at: 1, image: true, object: { data: new Uint8Array(4).fill(2) } }]);
-        expect(texels(changes.bases.get(1)!.data)).toEqual([1]);
+        const build = (width: number, height: number, values: number[]) => {
+            ctx.process.getCurrentMemory().set(values.flatMap(value => [value, value, value, value]), POINTER);
+            return glu.exports["gluBuild2DMipmaps"]!(null as never, null as never, [GL.GL_TEXTURE_2D, GL.GL_RGBA, width, height, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, POINTER]);
+        };
+        build(2, 2, [2, 4, 6, 8]);
+        const { at, object } = changes.list[0] as GLTextureDefinition;
+        expect([changes.list.length, at, texels(object), texels(object, 1)]).toEqual([1, 1, [2, 4, 6, 8], [5]]);
+        expect(texels(changes.bases.get(1))).toEqual([1]);
+        // Edges go to the nearest power of two.
+        build(3, 1, [10, 20, 40]);
+        const { images } = ctx.textures.get(1)!;
+        expect(images.map(image => image && [image.width, image.height])).toEqual([[4, 1], [2, 1], [1, 1]]);
+        expect(first(images[0]!.data)).toEqual([10, 17, 27, 40]);
+        expect(build(0, 4, [1])).toBe(100901);
     });
 
     test("separates draws that would otherwise become one", () => {
@@ -192,20 +219,80 @@ describe("the list of changes", () => {
         patch(2, 0, 0, 1, 9);
         expect(ctx.error).toBe(0);
         expect(changes.list).toEqual([]);
-        expect(texels(ctx.textures.get(1)!.data)).toEqual([1, 1, 1, 1]);
+        ctx.error = 0;
+        patch(0, 0, 1, 1, 9, 1);
+        expect(ctx.error).toBe(GL.GL_INVALID_OPERATION);
+        expect(texels(ctx.textures.get(1))).toEqual([1, 1, 1, 1]);
     });
 });
 
-describe("the changes in a packet", () => {
+describe("the levels of a texture", () => {
+    const chainOf = (texture: GLTextureObject | undefined) => {
+        const chain = texture && mipChainOf(texture), use = chain && levelsInUse(texture, chain);
+        return [chain && [chain.first, chain.count, chain.width, chain.height], use && [use.base, use.count]];
+    };
+
+    test("make it complete when the filter reads them", () => {
+        const { bind, ctx, image, parameter } = guest();
+        bind(1);
+        const texture = ctx.textures.get(1)!;
+        expect(chainOf(texture)).toEqual([null, null]);
+        image(4, 2, 1);
+        // The filter of a new texture reads every level.
+        expect(chainOf(texture)).toEqual([[0, 1, 4, 2], null]);
+        parameter(GL.GL_TEXTURE_MAX_LEVEL, 0);
+        expect(chainOf(texture)[1]).toEqual([0, 1]);
+        parameter(GL.GL_TEXTURE_MAX_LEVEL, 1000);
+        image(2, 1, 2, 1);
+        image(1, 1, 3, 2);
+        expect(chainOf(texture)).toEqual([[0, 3, 4, 2], [0, 3]]);
+        parameter(GL.GL_TEXTURE_MIN_FILTER, GL.GL_LINEAR);
+        expect(chainOf(texture)[1]).toEqual([0, 1]);
+        image(2, 2, 2, 1);
+        parameter(GL.GL_TEXTURE_MIN_FILTER, GL.GL_LINEAR_MIPMAP_LINEAR);
+        expect(chainOf(texture)).toEqual([[0, 1, 4, 2], null]);
+    });
+
+    test("start at the base level and keep the larger ones in the same storage", () => {
+        const { bind, ctx, image, parameter } = guest();
+        bind(1);
+        for (const [level, size] of [4, 2, 1].entries()) image(size, size, level + 1, level);
+        parameter(GL.GL_TEXTURE_BASE_LEVEL, 1);
+        expect(chainOf(ctx.textures.get(1))).toEqual([[0, 3, 4, 4], [1, 2]]);
+        parameter(GL.GL_TEXTURE_BASE_LEVEL, 3);
+        expect(chainOf(ctx.textures.get(1))).toEqual([null, null]);
+        parameter(GL.GL_TEXTURE_BASE_LEVEL, 2);
+        parameter(GL.GL_TEXTURE_MAX_LEVEL, 1);
+        expect(chainOf(ctx.textures.get(1))[1]).toBeNull();
+        parameter(GL.GL_TEXTURE_BASE_LEVEL, -1);
+        expect([ctx.error, ctx.textures.get(1)!.baseLevel]).toEqual([GL.GL_INVALID_VALUE, 2]);
+    });
+
+    test("end with an image of no size, and lose their border", () => {
+        const { bind, call, ctx, image } = guest();
+        bind(1);
+        image(2, 2, 1);
+        ctx.process.getCurrentMemory().set(Array.from({ length: 16 * 4 }, (_, i) => i >> 2), POINTER);
+        call("glTexImage2D", GL.GL_TEXTURE_2D, 0, GL.GL_RGBA, 4, 4, 1, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, POINTER);
+        expect(texels(ctx.textures.get(1))).toEqual([5, 6, 9, 10]);
+        image(0, 0, 1);
+        expect(ctx.textures.get(1)!.images).toEqual([null]);
+    });
+});
+
+/** The same frames with the renderer next to the guest and behind packets. */
+describe.each(["here", "in the render worker"])("a renderer %s", place => {
     const spies: { mockRestore(): void }[] = [];
     afterEach(() => { for (const spy of spies.splice(0)) spy.mockRestore(); });
 
-    /** A render worker without a graphics card: it keeps what executeFrame finds. */
-    function split() {
-        const game = guest();
-        const sent: number[] = [], seen: { textures: Map<number, GLTextureObject>; bases: Map<number, GLTextureObject> }[] = [];
-        spies.push(spyOn(OpenGLBackendExecutor.prototype, "executeFrame").mockImplementation(({ textures, commands }) => {
-            seen.push({ textures, bases: structuredClone(commands.textureChanges.bases) as Map<number, GLTextureObject> });
+    function setup() {
+        const game = guest(), gpu = textureGpu(), { ctx } = game, sent: number[] = [];
+        const packets = place !== "here", store = newStore(gpu, packets);
+        let shown: Sampled[] = [], behind: ReadonlyMap<number, GLTextureObject> = ctx.textures;
+        spies.push(spyOn(OpenGLBackendExecutor.prototype, "executeFrame").mockImplementation(function (this: OpenGLBackendExecutor, { textures, commands }) {
+            behind = textures;
+            shown = renderBatch(gpu, store, textures, commands);
+            if (store.lost) this.onTexturesLost?.();
             return true;
         }));
         const backend = {} as never;
@@ -215,54 +302,208 @@ describe("the changes in a packet", () => {
                 return (await replayOpenGLPacket(backend, null, at, structuredClone(packet, { transfer }))).value;
             },
         };
-        const executor = new OpenGLRemoteExecutor(backend, Promise.resolve(client as never), () => true);
+        const executor = packets ? new OpenGLRemoteExecutor(backend, Promise.resolve(client as never), () => true) : Object.create(OpenGLBackendExecutor.prototype) as OpenGLBackendExecutor;
         executor.setDrawableSize(4, 4);
+        connectExecutor(ctx, executor);
+        ctx.executor = executor;
         return {
-            ...game, sent, seen,
-            async frame() {
-                const { ctx } = game;
+            ...game, gpu, store, sent, texelsBehind: () => [...behind.values()].flatMap(({ images }) => images).reduce((sum, image) => sum + (image?.data?.length ?? 0), 0),
+            /** Runs the batch and returns what its draws saw. */
+            async frame(): Promise<Sampled[]> {
                 await executor.executeFrame({ commands: ctx.commands, vertArena: ctx.vertArena.data, usedVertices: 0, textures: ctx.textures }, undefined, false);
                 ctx.commands.reset();
+                return shown;
             },
         };
     }
 
-    test("leave both sides with the same image", async () => {
-        const { bind, ctx, draw, frame, image, parameter, patch, seen } = split();
+    test("shows every draw the texture of its moment", async () => {
+        const { bind, ctx, draw, frame, image, parameter, patch, remove } = setup();
         bind(1);
+        parameter(GL.GL_TEXTURE_MIN_FILTER, GL.GL_LINEAR);
         image(2, 1, 1);
         draw(1);
         patch(0, 0, 1, 1, 2);
-        await frame();
-        expect(texels(seen[0].textures.get(1)!.data)).toEqual([2, 1]);
-
+        draw(1);
+        expect(await frame()).toEqual([[[1, 1]], [[2, 1]]]);
         draw(1);
         patch(1, 0, 1, 1, 3);
         draw(1);
         parameter(GL.GL_TEXTURE_WRAP_S, GL.GL_CLAMP_TO_EDGE);
-        await frame();
-        expect(texels(seen[1].bases.get(1)!.data)).toEqual([2, 1]);
-        expect(seen[1].textures.get(1)).toMatchObject({ wrapS: GL.GL_CLAMP_TO_EDGE, gpuVersion: 3 });
-
         draw(1);
         image(1, 1, 4);
-        await frame();
-        for (const [i, expected] of [[1, [4]], [2, [4]]] as const) expect(texels(seen[i].textures.get(1)!.data)).toEqual([...expected]);
-        expect(texels(ctx.textures.get(1)!.data)).toEqual([4]);
-        expect(ctx.textures.get(1)!.dirty).toBe(false);
+        draw(1);
+        image(1, 1, 5);
+        expect(await frame()).toEqual([[[2, 1]], [[2, 3]], [[2, 3]], [[4]]]);
+        expect(texels(ctx.textures.get(1))).toEqual([5]);
+        draw(1);
+        remove(1);
+        draw(1);
+        bind(1);
+        parameter(GL.GL_TEXTURE_MIN_FILTER, GL.GL_LINEAR);
+        image(1, 1, 6);
+        draw(1);
+        expect(await frame()).toEqual([[[5]], null, [[6]]]);
+        draw(1);
+        expect(await frame()).toEqual([[[6]]]);
     });
 
-    test("send only the rectangle of an image that the worker has", async () => {
-        const { bind, draw, frame, image, patch, seen, sent } = split();
+    test("has every level, and keeps the ones that stay when others come or go", async () => {
+        const { bind, draw, frame, gpu, image, parameter, patch } = setup();
         bind(1);
-        image(32, 32, 1);
+        image(4, 4, 1);
         draw(1);
-        await frame();
-        const commands = sent[0] - 32 * 32 * 4;
+        expect(await frame()).toEqual([null]);
+        image(2, 2, 2, 1);
+        image(1, 1, 3, 2);
         draw(1);
-        patch(0, 0, 1, 1, 2);
+        patch(0, 0, 1, 1, 7, 1);
+        draw(1);
+        const full = [Array<number>(16).fill(1), [2, 2, 2, 2], [3]];
+        expect(await frame()).toEqual([full, [full[0], [7, 2, 2, 2], [3]]]);
+        const before = gpu.counts.written;
+        draw(1);
+        image(2, 2, 5, 1);
+        draw(1);
+        parameter(GL.GL_TEXTURE_BASE_LEVEL, 1);
+        draw(1);
+        expect(await frame()).toEqual([[full[0], [7, 2, 2, 2], [3]], [full[0], [5, 5, 5, 5], [3]], [[5, 5, 5, 5], [3]]]);
+        image(3, 3, 9);
+        draw(1);
+        expect(await frame()).toEqual([[[5, 5, 5, 5], [3]]]);
+        // Level 1 went as a rectangle, and level 0 does not fit the others any more.
+        expect(gpu.counts.written - before).toBe(0);
         await frame();
-        expect(sent[1]).toBe(commands + 4);
-        expect(texels(seen[1].textures.get(1)!.data)!.slice(0, 2)).toEqual([2, 1]);
+        expect([gpu.counts.live, gpu.counts.bytes]).toEqual([1, 5 * 4]);
     });
+
+    test("keeps the levels that do not fit the base image", async () => {
+        const { bind, draw, frame, gpu, image, parameter, patch } = setup();
+        bind(1);
+        for (const [level, size] of [4, 2, 1].entries()) image(size, size, level + 1, level);
+        draw(1);
+        await frame();
+        image(8, 8, 9);
+        draw(1);
+        patch(0, 0, 1, 1, 7, 1);
+        draw(1);
+        expect(await frame()).toEqual([null, null]);
+        parameter(GL.GL_TEXTURE_BASE_LEVEL, 1);
+        draw(1);
+        expect(await frame()).toEqual([[[7, 2, 2, 2], [3]]]);
+        parameter(GL.GL_TEXTURE_BASE_LEVEL, 0);
+        image(4, 4, 4);
+        draw(1);
+        expect(await frame()).toEqual([[Array<number>(16).fill(4), [7, 2, 2, 2], [3]]]);
+        await frame();
+        expect([gpu.counts.live, gpu.counts.bytes]).toEqual([1, 21 * 4]);
+    });
+
+    test("moves to other levels with what the same batch wrote into them", async () => {
+        const { bind, draw, frame, image, parameter, patch } = setup();
+        bind(1);
+        parameter(GL.GL_TEXTURE_MIN_FILTER, GL.GL_LINEAR);
+        for (const [level, size] of [4, 2, 1].entries()) image(size, size, level + 1, level);
+        draw(1);
+        await frame();
+        image(8, 8, 9);
+        draw(1);
+        await frame();
+        patch(0, 0, 1, 1, 7, 1);
+        draw(1);
+        parameter(GL.GL_TEXTURE_BASE_LEVEL, 1);
+        draw(1);
+        patch(1, 1, 1, 1, 8, 1);
+        draw(1);
+        expect(await frame()).toEqual([[Array<number>(64).fill(9)], [[7, 2, 2, 2]], [[7, 2, 2, 8]]]);
+    });
+
+    test("keeps a copy of the framebuffer that nobody else has", async () => {
+        const { bind, copy, ctx, draw, frame, image, parameter, patch } = setup();
+        bind(1);
+        parameter(GL.GL_TEXTURE_MIN_FILTER, GL.GL_LINEAR);
+        image(2, 1, 1);
+        draw(1);
+        copy(0, 2, 1);
+        draw(1);
+        expect(await frame()).toEqual([[[1, 1]], [[COPIED, COPIED]]]);
+        expect(ctx.textures.get(1)!.images[0]!.data).toBeNull();
+        patch(1, 0, 1, 1, 3);
+        draw(1);
+        copy(0, 1, 1);
+        draw(1);
+        expect(await frame()).toEqual([[[COPIED, 3]], [[COPIED]]]);
+    });
+
+    test("gets everything again when it lost its textures, black where only it had the image", async () => {
+        const { bind, copy, draw, frame, image, parameter, store } = setup();
+        for (const id of [1, 2]) {
+            bind(id);
+            parameter(GL.GL_TEXTURE_MIN_FILTER, GL.GL_LINEAR);
+            image(1, 1, id);
+        }
+        copy(0, 1, 1);
+        draw(1);
+        draw(2);
+        expect(await frame()).toEqual([[[1]], [[COPIED]]]);
+        (store as unknown as { stored: Map<number, unknown> }).stored.clear();
+        draw(1);
+        draw(2);
+        await frame();
+        draw(1);
+        draw(2);
+        expect(await frame()).toEqual([[[1]], [[0]]]);
+        expect(store.lost).toBe(false);
+    });
+
+    test("has room for rectangles only as long as they come", async () => {
+        const { bind, draw, frame, gpu, image, parameter, patch } = setup();
+        bind(1);
+        parameter(GL.GL_TEXTURE_MIN_FILTER, GL.GL_LINEAR);
+        image(64, 64, 1);
+        draw(1);
+        await frame();
+        const rectangles = async (count: number) => {
+            for (let i = 0; i < count; i++) patch(0, 0, 64, 63, i);
+            draw(1);
+            await frame();
+        };
+        await rectangles(40);
+        await rectangles(39);
+        await rectangles(1);
+        expect(gpu.counts.buffers).toEqual([1 << 20, 1 << 16]);
+        for (let i = 0; i < 240; i++) await frame();
+        await rectangles(1);
+        expect(gpu.counts.buffers).toHaveLength(3);
+    });
+
+    if (place !== "here") {
+        test("gets only what is new and keeps no second copy", async () => {
+            const { bind, draw, frame, image, parameter, patch, sent, texelsBehind } = setup();
+            bind(1);
+            image(32, 32, 1);
+            for (let level = 1; level < 6; level++) image(32 >> level, 32 >> level, 1, level);
+            draw(1);
+            await frame();
+            const levels = (32 * 32 + 16 * 16 + 8 * 8 + 4 * 4 + 2 * 2 + 1) * 4, commands = sent[0] - levels;
+            expect(texelsBehind()).toBe(0);
+            draw(1);
+            patch(0, 0, 1, 1, 2);
+            await frame();
+            image(16, 16, 3, 1);
+            draw(1);
+            await frame();
+            parameter(GL.GL_TEXTURE_WRAP_S, GL.GL_CLAMP_TO_EDGE);
+            draw(1);
+            await frame();
+            draw(1);
+            await frame();
+            expect(sent.slice(1).map(bytes => bytes - commands)).toEqual([4, 16 * 16 * 4, 0, 0]);
+            // Nothing draws with the new texture yet, so the renderer has to keep the texels.
+            bind(2);
+            image(8, 8, 1);
+            await frame();
+            expect(texelsBehind()).toBe(8 * 8 * 4);
+        });
+    }
 });

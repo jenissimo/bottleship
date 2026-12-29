@@ -459,6 +459,7 @@ export function registerUcrtExports(exports: Record<string, ThunkImplementation>
         if (total > oldSize) host.memset(grown + oldSize, 0, total - oldSize);
         return grown;
     };
+    exports["_recalloc_crt"] = exports["_recalloc"]!;
 
     // ==================== vcruntime140 ====================
 

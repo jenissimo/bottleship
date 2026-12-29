@@ -10,10 +10,11 @@ import { gammaService } from "../../src/worker/core/gamma-service";
 import { OpenGLBackendExecutor } from "../../src/worker/backends/webgpu/opengl/opengl-backend-executor";
 import { CF_POLYGON_OFFSET_FACTOR, CF_POLYGON_OFFSET_UNITS, CMD_F32, LEGACY_CMD_F32, createOpenGLContext, VERT_FLOATS, type OpenGLContext } from "../../src/worker/modules/opengl32/context";
 import { createCvaState } from "../../src/worker/modules/opengl32/client-arrays";
+import { levelsInUse, mipChainOf } from "../../src/worker/modules/opengl32/texture-object";
 import { createWglState } from "../../src/worker/modules/opengl32/wgl";
 import {
     GL_CVA_ATTRIB_FIELDS, GL_CVA_FIELDS, GL_DISPLAY_LIST_FIELDS, GL_LIGHT_FIELDS,
-    GL_MATRIX_STACK_FIELDS, GL_TEXGEN_FIELDS, GL_TEXTURE_FIELDS, GL_TEXTURE_UNIT_FIELDS, OPENGL_CONTEXT_FIELDS,
+    GL_MATRIX_STACK_FIELDS, GL_TEXGEN_FIELDS, GL_TEXTURE_FIELDS, GL_TEXTURE_IMAGE_FIELDS, GL_TEXTURE_UNIT_FIELDS, OPENGL_CONTEXT_FIELDS,
     WGL_BINDING_FIELDS, WGL_CONTEXT_FIELDS, WGL_STATE_FIELDS,
 } from "../../src/worker/modules/opengl32/savestate";
 import { GL_ARRAY_POINTER_FIELDS } from "../../src/worker/modules/opengl32/savestate-objects";
@@ -33,6 +34,7 @@ const GL_PROJECTION = 0x1701;
 const GL_VIEWPORT = 0x0BA2;
 const GL_MODELVIEW_MATRIX = 0x0BA6;
 const GL_TEXTURE_MIN_FILTER = 0x2801;
+const GL_TEXTURE_MAX_LEVEL = 0x813D;
 const GL_LINEAR = 0x2601;
 const GL_LIGHT0 = 0x4000;
 const GL_SPOT_EXPONENT = 0x1205;
@@ -99,6 +101,15 @@ function withoutObjects(context: Record<string, SaveValue>): void {
     Object.assign(context, { vertexArray, normalArray, colorArray, texCoordArrays });
 }
 
+/** Takes a saved context back to the time when a texture was one image. */
+function withSingleImages(context: Record<string, SaveValue>): void {
+    for (const [, texture] of context.textures as unknown as [number, Record<string, SaveValue>][]) {
+        const [image] = texture.images as Record<string, SaveValue>[];
+        for (const name of ["images", "baseLevel", "maxLevel", "minLod", "maxLod"]) delete texture[name];
+        Object.assign(texture, { width: 0, height: 0, internalFormat: GL_RGBA, data: null, gpuVersion: 1 }, image);
+    }
+}
+
 function buildScene(r: Rig): void {
     const { call, mem } = r;
     mem.fill(0x11, PIX, PIX + 64);
@@ -122,6 +133,7 @@ function buildScene(r: Rig): void {
     call("glBindTexture", GL_TEXTURE_2D, first);
     call("glTexImage2D", GL_TEXTURE_2D, 0, GL_RGBA, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, PIX);
     call("glTexParameteri", GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    call("glTexParameteri", GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
     call("glTexSubImage2D", GL_TEXTURE_2D, 0, 1, 1, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, PIX_SUB);
     call("glNewList", 1, GL_COMPILE);
     call("glBegin", GL_TRIANGLES);
@@ -223,9 +235,9 @@ describe("opengl32 savestate participant", () => {
         expect(readInts(b, GL_VIEWPORT, 4)).toEqual([0, 0, 320, 240]);
         expect(readFloats(b, GL_MODELVIEW_MATRIX, 16)).toEqual(readFloats(a, GL_MODELVIEW_MATRIX, 16));
         expect(readFloats(b, GL_MODELVIEW_MATRIX, 16)[0]).toBe(2);
-        expect(b.ctx.textures.get(1)!.data).toEqual(a.ctx.textures.get(1)!.data);
-        expect(b.ctx.textures.get(1)!.data).not.toBe(a.ctx.textures.get(1)!.data);
-        expect(b.ctx.textures.get(1)!.dirty).toBe(true);
+        expect(b.ctx.textures.get(1)!.images[0]!.data).toEqual(a.ctx.textures.get(1)!.images[0]!.data);
+        expect(b.ctx.textures.get(1)!.images[0]!.data).not.toBe(a.ctx.textures.get(1)!.images[0]!.data);
+        expect(b.ctx.textures.get(1)!.images[0]!.dirty).toBe(true);
         expect(b.ctx.lights[0]!.spotExponent).toBe(7);
     });
 
@@ -268,6 +280,7 @@ describe("opengl32 savestate participant", () => {
         const r = makeRig();
         buildScene(r);
         expect(Object.keys(r.ctx.textures.get(1)!).sort()).toEqual(Object.keys(GL_TEXTURE_FIELDS).sort());
+        expect(Object.keys(r.ctx.textures.get(1)!.images[0]!).sort()).toEqual(Object.keys(GL_TEXTURE_IMAGE_FIELDS).sort());
         expect(Object.keys(r.ctx.displayLists.get(1)!).sort()).toEqual(Object.keys(GL_DISPLAY_LIST_FIELDS).sort());
         const wgl = (r.gl as unknown as Internals).wgl;
         expect(Object.keys([...wgl.contexts.values()][0]!).sort()).toEqual(Object.keys(WGL_CONTEXT_FIELDS).sort());
@@ -288,7 +301,7 @@ describe("opengl32 savestate participant", () => {
         expect(pixelBlobs()).toHaveLength(1);
         const firstCopy = pixelBlobs()[0]!;
         const firstBytes = [...firstCopy];
-        expect(firstCopy).not.toBe(r.ctx.textures.get(1)!.data);
+        expect(firstCopy).not.toBe(r.ctx.textures.get(1)!.images[0]!.data);
 
         seen.length = 0;
         r.participant.capture(io as never);
@@ -296,7 +309,7 @@ describe("opengl32 savestate participant", () => {
         expect(pixelBlobs()[0]).toBe(firstCopy);
 
         r.call("glTexSubImage2D", GL_TEXTURE_2D, 0, 0, 0, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, PIX);
-        r.ctx.textures.get(1)!.data![60] ^= 0xff;
+        r.ctx.textures.get(1)!.images[0]!.data![60] ^= 0xff;
         expect([...firstCopy]).toEqual(firstBytes);
 
         seen.length = 0;
@@ -561,6 +574,7 @@ describe("opengl32 savestate participant", () => {
         const old = structuredClone(saved) as { context: Record<string, SaveValue>; wgl: { contexts: [number, Record<string, SaveValue>][] } };
         delete old.context.offer;
         withoutObjects(old.context);
+        withSingleImages(old.context);
         old.context.stringCache = [[0x1F02, 0x5000]];
         for (const [, entry] of old.wgl.contexts) delete entry.offer;
         const migration = savestateParticipants.migrationFor("opengl32", { version: 5, schemaHash: "2ca1f5508ce65350" })!;
@@ -581,6 +595,7 @@ describe("opengl32 savestate participant", () => {
         const { saved, graph } = capture(r);
         const old = structuredClone(saved) as { context: Record<string, SaveValue> };
         withoutObjects(old.context);
+        withSingleImages(old.context);
         const migration = savestateParticipants.migrationFor("opengl32", { version: 6, schemaHash: "7d0494a4dff2a740" })!;
         const restored = makeRig();
         restoreInto(restored, migration.migrate(old as unknown as SaveValue), graph);
@@ -596,6 +611,7 @@ describe("opengl32 savestate participant", () => {
         const { saved, graph } = capture(r);
         const old = structuredClone(saved) as unknown as { context: { displayLists: [number, Record<string, SaveValue>][]; listScratch?: SaveValue } };
         delete old.context.listScratch;
+        withSingleImages(old.context as unknown as Record<string, SaveValue>);
         for (const [, list] of old.context.displayLists) list.prebaked = [{ kind: "verts", mode: GL_TRIANGLES, count: 3, flatVerts: "a blob" }];
         const migration = savestateParticipants.migrationFor("opengl32", { version: 7, schemaHash: "ee465be233d41992" })!;
         const restored = makeRig();
@@ -615,6 +631,7 @@ describe("opengl32 savestate participant", () => {
         const old = structuredClone(saved) as unknown as { context: Record<string, SaveValue> & { textureUnits: SaveValue[] } };
         for (const name of ["blendSrcAlpha", "blendDstAlpha", "blendEquationRgb", "blendEquationAlpha", "blendColor", "stencilBack"]) delete old.context[name];
         old.context.textureUnits.length = 2;
+        withSingleImages(old.context);
         (old.context.objects as unknown as { reserved: number[][] }).reserved.length = 3;
         for (const [, texture] of old.context.textures as unknown as [number, Record<string, SaveValue>][]) delete texture.maxAnisotropy;
         const migration = savestateParticipants.migrationFor("opengl32", { version: 8, schemaHash: "db466857e009e4d3" })!;
@@ -638,6 +655,7 @@ describe("opengl32 savestate participant", () => {
         r.call("glTexCoord1dv", PIX);
         const { saved, graph } = capture(r);
         const old = structuredClone(saved) as unknown as { context: { displayLists: [number, { commands: { args: number[] }[] }][]; compilingCommands: { args: number[] }[] } };
+        withSingleImages(old.context as unknown as Record<string, SaveValue>);
         const [vector, indexed, scalar] = old.context.displayLists[0]![1].commands;
         expect(scalar!.args).toEqual([0, 0x40080000]);
         vector!.args = [1.5, -2];
@@ -650,10 +668,27 @@ describe("opengl32 savestate participant", () => {
         expect(restored.ctx.compilingCommands).toEqual(r.ctx.compilingCommands);
     });
 
-    test("the schema is version 10 with a pinned hash", () => {
+    test("a version 10 save draws with its one image, whatever the filter asks for", () => {
         const r = makeRig();
-        expect(r.participant.version).toBe(10);
-        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 10, schemaHash: "fb415f824edae212" });
+        r.call("glBindTexture", GL_TEXTURE_2D, 1);
+        r.call("glTexImage2D", GL_TEXTURE_2D, 0, GL_RGBA, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, PIX);
+        r.call("glBindTexture", GL_TEXTURE_2D, 2);
+        const { saved, graph } = capture(r);
+        const old = structuredClone(saved) as { context: Record<string, SaveValue> };
+        withSingleImages(old.context);
+        const migration = savestateParticipants.migrationFor("opengl32", { version: 10, schemaHash: "fb415f824edae212" })!;
+        const restored = makeRig();
+        restoreInto(restored, migration.migrate(old as unknown as SaveValue), graph);
+        const texture = restored.ctx.textures.get(1)!;
+        expect(texture.images).toMatchObject([{ width: 4, height: 4, internalFormat: GL_RGBA, dirty: true }]);
+        expect(levelsInUse(texture, mipChainOf(texture)!)).toEqual({ base: 0, count: 1 });
+        expect(restored.ctx.textures.get(2)).toMatchObject({ images: [], maxLevel: 1000 });
+    });
+
+    test("the schema is version 11 with a pinned hash", () => {
+        const r = makeRig();
+        expect(r.participant.version).toBe(11);
+        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 11, schemaHash: "f314dee905f5052d" });
     });
 });
 

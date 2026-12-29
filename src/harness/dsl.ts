@@ -412,7 +412,7 @@ export class HarnessChain {
     /** drawState opts into bounded per-emission lighting/material + pre-fog normals. */
     glFrame(opts?: { timeoutMs?: number; drawState?: boolean; maxDrawStates?: number }): this { return this.push("glFrame", [opts]); }
     glTextures(): this { return this.push("glTextures", []); }
-    glDumpTexture(id: number): this { return this.push("glDumpTexture", [id]); }
+    glDumpTexture(id: number, level = 0): this { return this.push("glDumpTexture", [id, level]); }
 
     // ── Glide (3dfx) ──
     /** Live Glide render state: the combine units, the resident TMU textures and the

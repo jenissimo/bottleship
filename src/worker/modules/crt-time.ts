@@ -1,32 +1,30 @@
 /**
- * CRT time/date functions (time, _ftime, difftime, gmtime, mktime, _strdate,
- * _strtime and the wide variants).
+ * CRT time/date functions (time, _ftime, difftime, gmtime, mktime, asctime, _strdate,
+ * _strtime, their 32- and 64-bit, wide and *_s forms, and the time zone variables).
  *
  * Coupling to Msvcrt is only via CrtTimeHost: v86 handle (difftime returns via
- * the FPU), process allocator (gmtime's static struct-tm scratch), and the
- * string/word writers. The scratch buffers are module statics, reset with the
+ * the FPU), process allocator (gmtime's static struct-tm scratch), the word
+ * writer and the time zone. The scratch buffers are module statics, reset with the
  * process (resetCrtTimeStatics). These CRT entry points are wall-clock
  * (Date.now()/new Date()).
  */
 
 import { Mem } from "../core/memory/mem-accessor";
 import { fpuPush } from "../core/fpu-helper";
-import { getCPU } from "../core/thunking/thunk-utils";
-import { cpuViews } from "../core/cpu/cpu-views";
 import { TimeService } from "../runtime/time";
 import { System } from "../core/system";
 import { WAIT_BLOCKED_NO_SWITCH } from "../core/scheduler/types";
 import type { ThunkImplementation } from "../core/thunking/thunk-dispatcher";
 import type { Process } from "../core/process";
+import { returnInt64 } from "./crt-int64";
 import { clearCrtText, NARROW, WIDE, writeCrtText, type CrtText } from "./crt-text";
+import type { MsvcrtTimezoneState } from "./msvcrt-timezone";
 
 export interface CrtTimeHost {
     process: Process;
     writeUint16(addr: number, value: number): void;
-    writeCString(ptr: number, value: string): void;
     setErrno(code: number): void;
-    /** The CRT's _timezone, in minutes. */
-    timezoneMinutes(): number;
+    timezone(): MsvcrtTimezoneState;
 }
 
 const EINVAL = 22;
@@ -40,24 +38,56 @@ const MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Se
  * weekday is part of it — callers that parse the result by COLUMN read garbage
  * without it, and ctime is specified as asctime(localtime(t)).
  */
-export function formatAsctime(
-    wday: number,
-    mon: number,
-    mday: number,
-    hour: number,
-    min: number,
-    sec: number,
-    year: number,
-): string {
-    const hh = String(hour).padStart(2, "0");
-    const mm = String(min).padStart(2, "0");
-    const ss = String(sec).padStart(2, "0");
-    return `${WDAY_NAMES[wday] ?? "???"} ${MONTH_NAMES[mon] ?? "???"} ${String(mday).padStart(2, " ")} ${hh}:${mm}:${ss} ${year}\n`;
+function asctimeText([sec, min, hour, day, month, year, weekday]: readonly number[]): string {
+    const two = (value: number | undefined, fill = "0"): string => String(value).padStart(2, fill);
+    return `${WDAY_NAMES[weekday!] ?? "???"} ${MONTH_NAMES[month!] ?? "???"} ${two(day, " ")} ${two(hour)}:${two(min)}:${two(sec)} ${year! + 1900}\n`;
+}
+/** struct tm: sec, min, hour, mday, mon, year, wday, yday, isdst. */
+const TM_FIELDS = 9;
+/** 23:59:59 on December 31, 3000, UTC: the last time the CRT converts. */
+const LAST_TIME = 32535215999;
+/** The text of asctime with its line feed and its terminator. */
+const TIME_TEXT_UNITS = 26;
+
+/** The time_t at `ptr`, or null where the CRT refuses it: no pointer, before 1970, after the year 3000. */
+function readTime(ptr: number, bits: 32 | 64): number | null {
+    const low = ptr ? Mem.readInt32(ptr) : null, high = bits === 64 ? Mem.readInt32(ptr + 4) : 0;
+    if (low === null || high === null) return null;
+    const seconds = bits === 64 ? high * 0x100000000 + (low >>> 0) : low;
+    return seconds >= 0 && seconds <= LAST_TIME ? seconds : null;
+}
+
+function timeFields(seconds: number, utc: boolean): number[] {
+    const t = new Date(seconds * 1000);
+    const [sec, min, hour, day, month, year, weekday] = utc
+        ? [t.getUTCSeconds(), t.getUTCMinutes(), t.getUTCHours(), t.getUTCDate(), t.getUTCMonth(), t.getUTCFullYear(), t.getUTCDay()] as const
+        : [t.getSeconds(), t.getMinutes(), t.getHours(), t.getDate(), t.getMonth(), t.getFullYear(), t.getDay()] as const;
+    // Counted in UTC, where every day has 24 hours.
+    const yearDay = (Date.UTC(year, month, day) - Date.UTC(year, 0, 1)) / 86400000;
+    // Never daylight saving time, which is also what _daylight says (windows-timezone.ts).
+    return [sec, min, hour, day, month, year - 1900, weekday, yearDay, 0];
+}
+
+function readTm(ptr: number): number[] | null {
+    const fields: number[] = [];
+    for (let i = 0; ptr && i < TM_FIELDS; i++) fields.push(Mem.readInt32(ptr + i * 4) ?? 0);
+    return ptr ? fields : null;
+}
+
+function writeTm(ptr: number, fields: readonly number[]): void {
+    fields.forEach((value, i) => Mem.writeUint32(ptr + i * 4, value >>> 0));
+}
+
+/** The checks of asctime_s: a date of the calendar, a time of the day, a weekday. */
+function isRealTime([sec, min, hour, day, month, year, weekday]: number[]): boolean {
+    const within = (value: number | undefined, first: number, last: number): boolean => value! >= first && value! <= last;
+    return within(sec, 0, 59) && within(min, 0, 59) && within(hour, 0, 23) && within(month, 0, 11) && within(year, 0, 8099)
+        && within(day, 1, new Date(Date.UTC(year! + 1900, month! + 1, 0)).getUTCDate()) && within(weekday, 0, 6);
 }
 
 /**
- * The CRT's static scratch buffers (the struct tm gmtime/localtime return, the string
- * ctime returns). They live in guest memory that Process.reset() rewinds, so they must
+ * The CRT's static scratch buffers (the struct tm gmtime and localtime return, the text of
+ * ctime and asctime). They live in guest memory that Process.reset() rewinds, so they must
  * be forgotten with it — a kept address would have the next process's ctime write into
  * whatever now owns those bytes. Cleared via resetCrtTimeStatics from msvcrt's
  * reregisterExports, since registration itself does not run again.
@@ -67,28 +97,25 @@ let gmtimeBuf = 0;
 // @participant(msvcrt)
 let localtimeBuf = 0;
 // @participant(msvcrt)
-let ctimeBuf = 0;
+let textBuf = 0;
+// @participant(msvcrt)
+let wideTextBuf = 0;
 
-export interface CrtTimeStatics { gmtimeBuf: number; localtimeBuf: number; ctimeBuf: number }
+export interface CrtTimeStatics { gmtimeBuf: number; localtimeBuf: number; textBuf: number; wideTextBuf: number }
 
 export function captureCrtTimeStatics(): CrtTimeStatics {
-    return { gmtimeBuf, localtimeBuf, ctimeBuf };
+    return { gmtimeBuf, localtimeBuf, textBuf, wideTextBuf };
 }
 
 export function restoreCrtTimeStatics(s: CrtTimeStatics): void {
-    gmtimeBuf = s.gmtimeBuf;
-    localtimeBuf = s.localtimeBuf;
-    ctimeBuf = s.ctimeBuf;
+    ({ gmtimeBuf, localtimeBuf, textBuf, wideTextBuf } = s);
 }
 
 export function resetCrtTimeStatics(): void {
-    gmtimeBuf = 0;
-    localtimeBuf = 0;
-    ctimeBuf = 0;
+    gmtimeBuf = localtimeBuf = textBuf = wideTextBuf = 0;
 }
-
 export function registerCrtTimeExports(exports: Record<string, ThunkImplementation>, host: CrtTimeHost): void {
-    exports["time"] = (_c, _m, a) => {
+    exports["time"] = exports["_time32"] = (_c, _m, a) => {
         const ptr = a[0] ?? 0;
         const seconds = Math.floor(Date.now() / 1000) >>> 0;
         if (ptr) Mem.writeUint32(ptr, seconds);
@@ -128,7 +155,7 @@ export function registerCrtTimeExports(exports: Record<string, ThunkImplementati
         if (time64) Mem.writeUint32(ptr + 4, Math.floor(seconds / 0x100000000));
         const rest = ptr + (time64 ? 8 : 4);
         host.writeUint16(rest, now % 1000);
-        host.writeUint16(rest + 2, host.timezoneMinutes() & 0xffff);
+        host.writeUint16(rest + 2, Math.trunc((Mem.readInt32(host.timezone().timezone) ?? 0) / 60) & 0xffff);
         // The browser reports the current offset, daylight saving included, and not whether it is in effect.
         host.writeUint16(rest + 4, 0);
         return 0;
@@ -136,7 +163,7 @@ export function registerCrtTimeExports(exports: Record<string, ThunkImplementati
     exports["_ftime"] = exports["_ftime32"] = exports["_ftime32_s"] = ftime(false);
     exports["_ftime64"] = exports["_ftime64_s"] = ftime(true);
 
-    exports["difftime"] = (_c, _m, a) => {
+    exports["difftime"] = exports["_difftime32"] = (_c, _m, a) => {
         // Win32 time_t is 32-bit; difftime(time_t t1, time_t t0) — the first two
         // u32 args are the two time_t values (not halves of one double).
         const t1 = (a[0] ?? 0) >>> 0;
@@ -145,149 +172,127 @@ export function registerCrtTimeExports(exports: Record<string, ThunkImplementati
         return 0;
     };
 
-    exports["localtime"] = (_c, _m, a) => {
-        const timePtr = a[0] ?? 0;
-        if (!timePtr) return 0;
-        const seconds = Mem.readUint32(timePtr) ?? 0;
-        const date = new Date(seconds * 1000);
-        if (!localtimeBuf) {
-            localtimeBuf = host.process.memory.alloc(36, "THUNK_DATA", "rw");
+    const alloc = (bytes: number): number => host.process.memory.alloc(bytes, "THUNK_DATA", "rw");
+    const refuse = (result: number): number => { host.setErrno(EINVAL); return result; };
+
+    exports["_time64"] = (_c, _m, a) => {
+        const ptr = (a[0] ?? 0) >>> 0, seconds = Math.floor(Date.now() / 1000);
+        if (ptr) {
+            Mem.writeUint32(ptr, seconds >>> 0);
+            Mem.writeUint32(ptr + 4, Math.floor(seconds / 0x100000000));
         }
-        const buf = localtimeBuf;
-        Mem.writeUint32(buf + 0, date.getSeconds());
-        Mem.writeUint32(buf + 4, date.getMinutes());
-        Mem.writeUint32(buf + 8, date.getHours());
-        Mem.writeUint32(buf + 12, date.getDate());
-        Mem.writeUint32(buf + 16, date.getMonth());
-        Mem.writeUint32(buf + 20, date.getFullYear() - 1900);
-        Mem.writeUint32(buf + 24, date.getDay());
-        const start = new Date(date.getFullYear(), 0, 1);
-        const yday = Math.floor((date.getTime() - start.getTime()) / 86400000);
-        Mem.writeUint32(buf + 28, yday);
-        Mem.writeUint32(buf + 32, 0);
-        return buf >>> 0;
+        return returnInt64(host.process.v86, seconds);
     };
 
-    // ctime's scratch is NOT the localtime struct-tm buffer: ctime is
-    // asctime(localtime(t)), so one shared buffer would have the text overwrite the
-    // tm it was formatted from.
-    exports["ctime"] = (_c, _m, a) => {
-        const timePtr = a[0] ?? 0;
-        if (!timePtr) return 0;
-        const seconds = Mem.readUint32(timePtr) ?? 0;
-        const date = new Date(seconds * 1000);
-        if (Number.isNaN(date.getTime())) return 0;
-        if (!ctimeBuf) ctimeBuf = host.process.memory.alloc(32, "THUNK_DATA", "rw");
-        host.writeCString(
-            ctimeBuf,
-            formatAsctime(date.getDay(), date.getMonth(), date.getDate(), date.getHours(), date.getMinutes(), date.getSeconds(), date.getFullYear()),
-        );
-        return ctimeBuf >>> 0;
+    const convert = (utc: boolean, bits: 32 | 64): ThunkImplementation => (_c, _m, a) => {
+        const seconds = readTime((a[0] ?? 0) >>> 0, bits);
+        if (seconds === null) return refuse(0);
+        const buffer = utc ? gmtimeBuf ||= alloc(TM_FIELDS * 4) : localtimeBuf ||= alloc(TM_FIELDS * 4);
+        writeTm(buffer, timeFields(seconds, utc));
+        return buffer >>> 0;
     };
+    exports["gmtime"] = exports["_gmtime32"] = convert(true, 32);
+    exports["_gmtime64"] = convert(true, 64);
+    exports["localtime"] = exports["_localtime32"] = convert(false, 32);
+    exports["_localtime64"] = convert(false, 64);
 
-    /** Fill the shared `struct tm` from a UTC epoch-seconds value and return it. */
-    const writeGmtime = (seconds: number): number => {
-        const date = new Date(seconds * 1000);
-        if (!gmtimeBuf) {
-            gmtimeBuf = host.process.memory.alloc(36, "THUNK_DATA", "rw");
-        }
-        const buf = gmtimeBuf;
-        // struct tm: sec, min, hour, mday, mon, year, wday, yday, isdst
-        Mem.writeUint32(buf + 0, date.getUTCSeconds());
-        Mem.writeUint32(buf + 4, date.getUTCMinutes());
-        Mem.writeUint32(buf + 8, date.getUTCHours());
-        Mem.writeUint32(buf + 12, date.getUTCDate());
-        Mem.writeUint32(buf + 16, date.getUTCMonth());
-        Mem.writeUint32(buf + 20, date.getUTCFullYear() - 1900);
-        Mem.writeUint32(buf + 24, date.getUTCDay());
-        const start = new Date(Date.UTC(date.getUTCFullYear(), 0, 1));
-        const yday = Math.floor((date.getTime() - start.getTime()) / 86400000);
-        Mem.writeUint32(buf + 28, yday);
-        Mem.writeUint32(buf + 32, 0); // isdst
-        return buf >>> 0;
+    /** errno_t _gmtime64_s(struct tm*, const __time64_t*) and its relatives. A time that is refused leaves -1 in every field. */
+    const convertChecked = (utc: boolean, bits: 32 | 64): ThunkImplementation => (_c, _m, a) => {
+        const tm = (a[0] ?? 0) >>> 0, seconds = readTime((a[1] ?? 0) >>> 0, bits);
+        if (tm) writeTm(tm, seconds === null ? new Array<number>(TM_FIELDS).fill(-1) : timeFields(seconds, utc));
+        return tm && seconds !== null ? 0 : refuse(EINVAL);
     };
+    exports["_gmtime32_s"] = convertChecked(true, 32);
+    exports["_gmtime64_s"] = convertChecked(true, 64);
+    exports["_localtime32_s"] = convertChecked(false, 32);
+    exports["_localtime64_s"] = convertChecked(false, 64);
 
-    exports["gmtime"] = (_c, _m, a) => {
-        const timePtr = a[0] ?? 0;
-        if (!timePtr) return 0;
-        return writeGmtime(Mem.readUint32(timePtr) ?? 0);
+    // ctime is asctime(localtime(t)), and both return the same static text. It is never in the
+    // buffer of the struct tm it is made from.
+    type TimeSource = (ptr: number) => number[] | null;
+    const localFields = (bits: 32 | 64): TimeSource => (ptr) => {
+        const seconds = readTime(ptr, bits);
+        return seconds === null ? null : timeFields(seconds, false);
     };
-
-    // VS2015+ links the __time64_t forms by default: same conversion, but the time_t
-    // argument is 64-bit, so reading only the low word dates every timestamp wrongly
-    // once the high word is in use.
-    exports["_gmtime64"] = (_c, _m, a) => {
-        const timePtr = a[0] ?? 0;
-        if (!timePtr) return 0;
-        const lo = Mem.readUint32(timePtr) ?? 0;
-        const hi = Mem.readUint32(timePtr + 4) ?? 0;
-        return writeGmtime(lo + hi * 0x100000000);
+    const staticText = (form: CrtText, source: TimeSource): ThunkImplementation => (ctx, mem, a) => {
+        const tm = source((a[0] ?? 0) >>> 0);
+        if (!tm) return refuse(0);
+        // A struct tm with a year of more digits than four has a longer text.
+        const text = asctimeText(tm).slice(0, TIME_TEXT_UNITS - 1);
+        const buffer = form === WIDE ? wideTextBuf ||= alloc(TIME_TEXT_UNITS * 2) : textBuf ||= alloc(TIME_TEXT_UNITS);
+        return writeCrtText(ctx, mem, form, buffer, form.units(text)) ?? buffer >>> 0;
     };
-
-    /** Local-time epoch seconds for a `struct tm`, or -1 when it is unrepresentable. */
-    const mktimeSeconds = (tmPtr: number): number => {
-        const sec = Mem.readUint32(tmPtr + 0) ?? 0;
-        const min = Mem.readUint32(tmPtr + 4) ?? 0;
-        const hour = Mem.readUint32(tmPtr + 8) ?? 0;
-        const mday = Mem.readUint32(tmPtr + 12) ?? 0;
-        const mon = Mem.readUint32(tmPtr + 16) ?? 0;
-        const year = (Mem.readUint32(tmPtr + 20) ?? 0) + 1900;
-        const date = new Date(year, mon, mday, hour, min, sec);
-        const ms = date.getTime();
-        return Number.isNaN(ms) ? -1 : Math.floor(ms / 1000);
+    /** errno_t asctime_s(buffer, size, const struct tm*) and its relatives. */
+    const checkedText = (form: CrtText, source: TimeSource): ThunkImplementation => (ctx, mem, a) => {
+        const buffer = (a[0] ?? 0) >>> 0, size = (a[1] ?? 0) >>> 0;
+        if (!buffer || !size) return refuse(EINVAL);
+        const tm = size < TIME_TEXT_UNITS ? null : source((a[2] ?? 0) >>> 0);
+        if (!tm || !isRealTime(tm)) return clearCrtText(ctx, mem, form, buffer) ?? refuse(EINVAL);
+        return writeCrtText(ctx, mem, form, buffer, form.units(asctimeText(tm))) ?? 0;
     };
+    for (const [form, prefix] of [[NARROW, "_"], [WIDE, "_w"]] as const) {
+        exports[`${prefix}ctime32`] = staticText(form, localFields(32));
+        exports[`${prefix}ctime64`] = staticText(form, localFields(64));
+        exports[`${prefix}ctime32_s`] = checkedText(form, localFields(32));
+        exports[`${prefix}ctime64_s`] = checkedText(form, localFields(64));
+    }
+    exports["ctime"] = exports["_ctime32"]!;
+    exports["_wctime"] = exports["_wctime32"]!;
+    exports["asctime"] = staticText(NARROW, readTm);
+    exports["_wasctime"] = staticText(WIDE, readTm);
+    exports["asctime_s"] = checkedText(NARROW, readTm);
+    exports["_wasctime_s"] = checkedText(WIDE, readTm);
 
-    exports["mktime"] = (_c, _m, a) => {
-        const tmPtr = a[0] ?? 0;
-        if (!tmPtr) return -1;
-        return mktimeSeconds(tmPtr) >>> 0;
+    /**
+     * The seconds a struct tm stands for, or -1. Its fields may be outside their ranges
+     * ("day 40"), and afterwards the struct holds the fields of that time, weekday included.
+     */
+    const makeTime = (tmPtr: number, utc: boolean, last: number): number => {
+        const tm = readTm(tmPtr);
+        if (!tm || tm[5]! < 69) return refuse(-1);
+        const [sec, min, hour, day, month, year] = tm as [number, number, number, number, number, number];
+        const ms = utc ? Date.UTC(year + 1900, month, day, hour, min, sec) : new Date(year + 1900, month, day, hour, min, sec).getTime();
+        const seconds = Math.floor(ms / 1000);
+        if (!(seconds >= 0 && seconds <= last)) return refuse(-1);
+        writeTm(tmPtr, timeFields(seconds, utc));
+        return seconds;
     };
+    const make32 = (utc: boolean): ThunkImplementation => (_c, _m, a) => makeTime((a[0] ?? 0) >>> 0, utc, 0x7fffffff) >>> 0;
+    const make64 = (utc: boolean): ThunkImplementation => (_c, _m, a) =>
+        returnInt64(host.process.v86, makeTime((a[0] ?? 0) >>> 0, utc, LAST_TIME));
+    exports["mktime"] = exports["_mktime32"] = make32(false);
+    exports["_mktime64"] = make64(false);
+    exports["_mkgmtime"] = exports["_mkgmtime32"] = make32(true);
+    exports["_mkgmtime64"] = make64(true);
 
-    /** __time64_t result: the low half in EAX, the high half in EDX. */
-    exports["_mktime64"] = (_c, _m, a) => {
-        const tmPtr = a[0] ?? 0;
-        const cpu = getCPU(host.process.v86);
-        if (!tmPtr) {
-            if (cpu?.reg32) cpu.reg32[2] = -1;
-            return 0xffffffff;
-        }
-        const seconds = mktimeSeconds(tmPtr);
-        if (cpu?.reg32) cpu.reg32[2] = seconds < 0 ? -1 : Math.floor(seconds / 0x100000000) | 0;
-        return seconds >>> 0;
+    // The variables behind the time zone: their addresses, and since VC8 checked copies of their values.
+    const zone = host.timezone;
+    exports["__p__timezone"] = exports["__timezone"] = () => zone().timezone;
+    exports["__p__daylight"] = exports["__daylight"] = () => zone().daylight;
+    exports["__p__dstbias"] = exports["__dstbias"] = () => zone().dstbias;
+    exports["__p__tzname"] = exports["__tzname"] = () => zone().tzname;
+    const copyOf = (address: () => number): ThunkImplementation => (_c, _m, a) => {
+        const out = (a[0] ?? 0) >>> 0;
+        if (!out) return refuse(EINVAL);
+        Mem.writeUint32(out, Mem.readUint32(address()) ?? 0);
+        return 0;
     };
-
-    /** Same fields, read as UTC rather than local time — that is the whole of _mkgmtime. */
-    const mkgmtimeSeconds = (tmPtr: number): number => {
-        const ms = Date.UTC(
-            (Mem.readUint32(tmPtr + 20) ?? 0) + 1900,
-            Mem.readUint32(tmPtr + 16) ?? 0,
-            Mem.readUint32(tmPtr + 12) ?? 0,
-            Mem.readUint32(tmPtr + 8) ?? 0,
-            Mem.readUint32(tmPtr + 4) ?? 0,
-            Mem.readUint32(tmPtr + 0) ?? 0,
-        );
-        return Number.isNaN(ms) ? -1 : Math.floor(ms / 1000);
+    exports["_get_timezone"] = copyOf(() => zone().timezone);
+    exports["_get_daylight"] = copyOf(() => zone().daylight);
+    exports["_get_dstbias"] = copyOf(() => zone().dstbias);
+    /** errno_t _get_tzname(size_t *needed, char *buffer, size_t size, int index); without a buffer it only counts. */
+    exports["_get_tzname"] = (ctx, mem, a) => {
+        const needed = (a[0] ?? 0) >>> 0, buffer = (a[1] ?? 0) >>> 0, size = (a[2] ?? 0) >>> 0, index = a[3] ?? 0;
+        if ((buffer === 0) !== (size === 0)) return refuse(EINVAL);
+        const fault = buffer ? clearCrtText(ctx, mem, NARROW, buffer) : undefined;
+        if (fault) return fault;
+        if (!needed || (index !== 0 && index !== 1)) return refuse(EINVAL);
+        const units = NARROW.units(zone().name(index));
+        Mem.writeUint32(needed, units.length + 1);
+        if (!buffer) return 0;
+        if (units.length >= size) return ERANGE;
+        return writeCrtText(ctx, mem, NARROW, buffer, units) ?? 0;
     };
-
-    exports["_mkgmtime"] = (_c, _m, a) => {
-        const tmPtr = a[0] ?? 0;
-        if (!tmPtr) return 0xffffffff;
-        return mkgmtimeSeconds(tmPtr) >>> 0;
-    };
-
-    exports["_mkgmtime64"] = (_c, _m, a) => {
-        const tmPtr = a[0] ?? 0;
-        const cpu = getCPU(host.process.v86);
-        const setHigh = (v: number): void => { if (cpu) cpuViews(cpu).reg32[2] = v; };
-        if (!tmPtr) {
-            setHigh(-1);
-            return 0xffffffff;
-        }
-        const seconds = mkgmtimeSeconds(tmPtr);
-        setHigh(seconds < 0 ? -1 : Math.floor(seconds / 0x100000000) | 0);
-        return seconds >>> 0;
-    };
-
     /**
      * difftime over __time64_t: each argument is a 64-bit value in TWO u32 slots, so the
      * halves must be recombined — reading them as two time_t values (what the 32-bit form

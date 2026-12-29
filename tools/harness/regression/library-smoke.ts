@@ -1,7 +1,8 @@
 /**
  * Runs bundles one after another, records what each game really played and names what it
  * lost against earlier runs. Each game gets a new browser profile, the same key presses and
- * the same time after its first frame, so that two runs reach about the same scenes.
+ * the same time after its first frame, so that two runs reach about the same scenes. What ends
+ * before its time leaves a picture and a record, because a rare crash may not come back.
  */
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -71,7 +72,7 @@ const readState = `(async () => {
     [...document.querySelectorAll("button")].find(b => b.textContent.trim() === "Not now")?.click();
     const h = window.__BS__?.harness;
     if (!h) return null;
-    const event = name => { const e = h.lastEvent(name); return e ? name + " " + JSON.stringify(e).slice(0, 300) : undefined; };
+    const event = name => { const e = h.lastEvent(name); return e ? (name + " " + (e.fault?.reason ?? JSON.stringify(e))).slice(0, 300) : undefined; };
     const state = await h.rpc("state", [["screen"]], { timeoutMs: 3000 }).catch(() => null);
     const guest = await h.rpc("guestProcessors", [], { timeoutMs: 3000 }).catch(() => null);
     return { at: performance.now(), ended: event("process_exit") ?? event("error"), frames: state?.screen?.presentSerial ?? 0, guest, sound: await h.soundLedger("read") };
@@ -84,14 +85,23 @@ interface SmokeRun extends SoundRun {
     /** What the guest had, and its threads that ran on the second processor at some step. */
     processors: number | null;
     movedThreads: number[];
+    /** The key pressed last before an early end: a menu can take it for "quit". */
+    lastKey?: string;
 }
+
+const LOG_LINES = 60_000;
+/** What explains an early end, by the name of the harness command. */
+const END_RECORD: [name: string, args: unknown[]][] = [
+    ["report", [{}]], ["faults", [30]], ["backtrace", []], ["guestProcessors", []], ["wwtJitStats", [{}]],
+    ["logStats", [LOG_LINES, 60]], ["logsSince", ["start", { count: LOG_LINES }]],
+];
 
 async function play(bundle: string, game: string): Promise<SmokeRun> {
     const profile = mkdtempSync(join(tmpdir(), "bs-library-smoke-"));
     const version = await launchOrAttachChrome({ profile, mute: QUIET_SMOKE_RUNS });
     const browser = await CdpSession.connect(version.webSocketDebuggerUrl, { timeoutMs: 8000 });
     let page: CdpSession | undefined;
-    const run = { game, bundle, seconds, muteApi, firstFrameMs: null as number | null, frames: [] as number[], processors: null as number | null, movedThreads: [] as number[], ended: undefined as string | undefined, audioClock: undefined as number | undefined, sound: null as SoundRecord | null };
+    const run: SmokeRun = { game, bundle, seconds, muteApi, firstFrameMs: null, frames: [], processors: null, movedThreads: [], sound: null };
     try {
         page = await CdpSession.connect((await listTargets()).find(target => target.type === "page")!.webSocketDebuggerUrl, { timeoutMs: 8000 });
         if (QUIET_SMOKE_RUNS) {
@@ -107,6 +117,8 @@ async function play(bundle: string, game: string): Promise<SmokeRun> {
         if (muteApi) await pageEval(page, muteApiInPage);
         if (processors !== undefined) await pageEval(page, `window.__BS__.harness.setWorkerFlag("__guestProcessors", ${processors})`);
         if (values.chaos) await pageEval(page, `window.__BS__.harness.setWorkerFlag("__processorChaos", true)`);
+        await pageEval(page, call("logRing", [LOG_LINES]));
+        await pageEval(page, call("markLog", ["start"]));
         await pageEval(page, `void window.loadApp(${JSON.stringify("/__wgb/?path=" + encodeURIComponent(bundle))}, {})`);
         const start = Date.now();
         let steps = 0, clock: { at: number; audio: number } | null = null;
@@ -132,8 +144,10 @@ async function play(bundle: string, game: string): Promise<SmokeRun> {
             if (steps % Math.ceil(lastStep / 3) === 0 || steps === lastStep) await savePicture(page, join(out!, `${game}-${steps * STEP_MS / 1000}s.png`));
             if (steps % 2 !== 0) continue;
             await hostClick(page, { x: 2, y: 2 });
-            await hostKey(page, KEYS[(steps / 2 - 1) % KEYS.length]!, 120);
+            run.lastKey = KEYS[(steps / 2 - 1) % KEYS.length]!;
+            await hostKey(page, run.lastKey, 120);
         }
+        if (run.ended) await saveEnd(page, join(out!, game));
     } catch (error) {
         run.ended ??= String(error).slice(0, 300);
     } finally {
@@ -143,6 +157,20 @@ async function play(bundle: string, game: string): Promise<SmokeRun> {
         await removeProfile(profile);
     }
     return run;
+}
+
+function call(name: string, args: unknown[]): string {
+    return `window.__BS__.harness.rpc(${JSON.stringify(name)}, ${JSON.stringify(args)}, { timeoutMs: 40000 })`;
+}
+
+/** The worker still answers after the program has ended. */
+async function saveEnd(page: CdpSession, file: string): Promise<void> {
+    await savePicture(page, `${file}-end.png`);
+    const record: Record<string, unknown> = {};
+    for (const [name, args] of END_RECORD) {
+        record[name] = await pageEval(page, call(name, args), { timeoutMs: 45_000 }).catch(error => `not available: ${error}`);
+    }
+    writeFileSync(`${file}.end.json`, JSON.stringify(record, null, 1));
 }
 
 async function savePicture(page: CdpSession, file: string): Promise<void> {
@@ -167,6 +195,7 @@ for (const bundle of bundles) {
     console.log(`\n${game}: ${run.ended ? `ended: ${run.ended}` : `ran ${seconds} s`}, first frame after ${run.firstFrameMs} ms, audio clock at ${Math.round((run.audioClock ?? 0) * 100)}%`);
     const still = run.frames.length - run.frames.indexOf(run.frames.at(-1)!) - 1;
     console.log(`     ${run.frames.at(-1) ?? 0} frames${still > 0 ? `, none in the last ${still * STEP_MS / 1000} s` : ""}; processors: ${run.processors}${run.movedThreads.length > 0 ? `, threads on the second one: ${run.movedThreads.length}` : ""}`);
+    if (run.ended) console.log(`     ${game}.end.json and ${game}-end.png say more${run.lastKey ? `; the last key was ${run.lastKey}` : ""}`);
     for (const line of describeSound(run.sound)) console.log(`     ${line}`);
     if (values.before.length > 0 && !reportSound(run, values.before)) process.exitCode = 1;
 }

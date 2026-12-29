@@ -9,6 +9,7 @@ import { Scheduler } from "../../../src/worker/core/scheduler/scheduler";
 import { ThreadState, type Thread, type V86Cpu } from "../../../src/worker/core/scheduler/types";
 import { System } from "../../../src/worker/core/system";
 import type { ThunkImplementation } from "../../../src/worker/core/thunking/thunk-dispatcher";
+import { exports as files32 } from "../../../src/worker/modules/kernel32/file-io";
 import { exports as heap32 } from "../../../src/worker/modules/kernel32/memory";
 import { exports as sync } from "../../../src/worker/modules/kernel32/sync";
 import { resetDpiAwareness } from "../../../src/worker/modules/user32/dpi-awareness";
@@ -17,6 +18,7 @@ import { createMessageExports } from "../../../src/worker/modules/user32/message
 import { resetUser32SharedState } from "../../../src/worker/modules/user32/shared-state";
 import { createWindowExports } from "../../../src/worker/modules/user32/window";
 import { installUser32WindowObservers } from "../../../src/worker/modules/user32/window-observers";
+import type { VirtualFileSystem } from "../../../src/worker/runtime/filesystem/vfs";
 import { InputManager } from "../../../src/worker/runtime/input/input-manager";
 import { WindowManager } from "../../../src/worker/runtime/windowing/window-manager";
 import type { GuestKernel, GuestMemory } from "../../../src/worker/winapi/guest";
@@ -27,6 +29,7 @@ import { USER_ATOM_EXPORTS, resetUserAtoms } from "../../../src/worker/winapi/us
 import { userGuest32 } from "../../../src/worker/winapi/user32/user-guest32";
 import { WwtCompiler } from "../../../src/worker/wwt/translator";
 import { installWin64Desktop } from "../../../src/worker/wwt/win64/desktop";
+import { installWin64Files } from "../../../src/worker/wwt/win64/files";
 import { WRITE } from "../../../src/worker/wwt/win64/memory";
 import { Win64Handles } from "../../../src/worker/wwt/win64/handles";
 import { installWin64Kernel } from "../../../src/worker/wwt/win64/kernel";
@@ -70,13 +73,15 @@ export interface GuestRig {
     window(options?: WindowOptions): number;
     closeWindow(hwnd: number): void;
     peer(name: string, ...args: number[]): Promise<Peer>;
+    /** A call of a thread of its own that may wait for the storage: what it returned, and the last error of that thread. */
+    finish(name: string, ...args: number[]): Promise<{ result: number; error: number }>;
     /** The end of a peer, or what comes of it when the peer has ended by itself. */
     endThread(id: number): void;
     dispose(): void;
 }
 
 const HANDLERS32: Record<string, ThunkImplementation> = {
-    ...heap32, ...sync, ...exports32(CLIPBOARD_EXPORTS, userGuest32),
+    ...heap32, ...sync, ...files32, ...exports32(CLIPBOARD_EXPORTS, userGuest32),
     ...exports32({ ...METRIC_EXPORTS, ...DPI_AWARENESS_EXPORTS, ...USER_ATOM_EXPORTS }),
 };
 
@@ -127,8 +132,9 @@ class Procedures {
 /** Where the i386 stubs are that callbacks return to. */
 const STUBS = 0xf0000000;
 
-function i386(): GuestRig {
+function i386(files?: VirtualFileSystem): GuestRig {
     const mem = new Uint8Array(0x30000), system = System.getInstance() as any;
+    if (files) system.fileSystem = files;
     const view = new DataView(mem.buffer);
     Mem.bind(() => mem);
     const sched = system.scheduler = new Scheduler();
@@ -182,12 +188,13 @@ function i386(): GuestRig {
         } satisfies Partial<Thread> as Thread);
         view.setUint32(espOf(id), 0x00401000, true);
     };
-    const as = (rig: GuestRig, id: number, name: string, args: number[]): number | undefined => {
+    const as = (rig: GuestRig, id: number, name: string, args: number[]): number | Promise<number> | undefined => {
         (sched as any).currentThreadId = id;
         if (depth > 0) view.setUint32(espOf(id), STUBS + 0x10, true);
         const context = { eax: 0, ecx: 0, edx: 0, ebx: 0, esp: espOf(id), ebp: 0, esi: 0, edi: 0, eip: 0, eflags: 0x202 };
         const result = handlers[name]!(context, mem, args.map(arg => arg >>> 0));
         if (typeof result === "number") return result >>> 0;
+        if (result instanceof Promise) return result.then(value => (value as number) >>> 0);
         const thunk = result as { blockedNoSwitch?: boolean; suspendedForCallback?: boolean; value: number };
         if (!thunk.suspendedForCallback) return thunk.blockedNoSwitch ? undefined : thunk.value >>> 0;
         let value: number | null = null;
@@ -208,7 +215,7 @@ function i386(): GuestRig {
         memory: memory32, kernel: sched, me: 1, windows,
         call(name, ...args) {
             const result = as(this, 1, name, args);
-            if (result === undefined) throw new Error(`${name} parked the first thread`);
+            if (typeof result !== "number") throw new Error(`${name} parked the first thread`);
             return result;
         },
         pointer(name, ...args) { return this.call(name, ...args); },
@@ -229,6 +236,10 @@ function i386(): GuestRig {
             (sched as any).currentThreadId = 1;
             return { id, result: async () => value ?? (thread.state === ThreadState.READY ? thread.context!.eax >>> 0 : undefined) };
         },
+        async finish(name, ...args) {
+            const { id, result } = await this.peer(name, ...args);
+            return { result: (await result())!, error: threads.get(id)!.lastError };
+        },
         window(options) { return procedures.create(this, options); },
         closeWindow(hwnd) { this.call("DestroyWindow", hwnd); },
         endThread(id) { (sched as any).terminateThread(id, 0); },
@@ -239,7 +250,7 @@ function i386(): GuestRig {
 const compiler = await WwtCompiler.fromBytes(await Bun.file("public/wwt-provider/wwt_abi11.wasm").arrayBuffer(), "fast");
 const BASE = 0x400000n, PEER = 0x40, JUMP = 0x50, PROCEDURE = BASE + 0x1060n, RETURN = BASE + 0x1010n;
 
-function amd64(): GuestRig {
+function amd64(files?: VirtualFileSystem): GuestRig {
     const machine = new Win64Machine(compiler, { memory64: false, guestMiB: 16, nativeMiB: 8 });
     const handles = new Win64Handles();
     const heap = installWin64Kernel(machine, {} as System, handles);
@@ -248,6 +259,7 @@ function amd64(): GuestRig {
     const screen = Object.assign(System.getInstance() as any, desktop(() => machine.activeContext.tid)), windows: WindowManager = screen.windowManager;
     const user = installWin64Desktop(machine, screen, threads.guest, heap);
     threads.onExit = user.endThread;
+    const disk = files && installWin64Files(machine, { fileSystem: files }, handles, threads.guest);
     const { imports, memory } = machine;
     const words = (value: bigint) => new Uint8Array(new BigUint64Array([value]).buffer);
     const word = (value: number) => BigInt.asUintN(64, BigInt(value));
@@ -256,13 +268,17 @@ function amd64(): GuestRig {
 
     // The first thread gives its turn away for ever. A peer finds its call in `jobs`.
     const turn = imports.thunk(() => machine.suspend({ kind: "sleep", milliseconds: 0 }));
-    const jobs: { name: string; args: number[]; result?: number }[] = [];
+    const jobs: { name: string; args: number[]; result?: number; error?: number }[] = [];
     const run = imports.thunk(c => {
         const job = jobs[c.u32(0)]!;
         c.setReg(0, find(job.name));
         return {
             address: BASE + 0x1000n + BigInt(JUMP), args: job.args.map(word),
-            complete: value => { job.result = Number(BigInt.asUintN(32, value)); return 0; },
+            complete: value => {
+                job.result = Number(BigInt.asUintN(32, value));
+                job.error = memory.u32(c.teb + 0x68n);
+                return 0;
+            },
         };
     });
     const image = fixture();
@@ -325,32 +341,39 @@ function amd64(): GuestRig {
             await settle();
             return { id: memory.u32(id), result: async () => { await settle(); return job.result; } };
         },
+        async finish(name, ...args) {
+            const index = jobs.length, { result } = await this.peer(name, ...args), job = jobs[index]!;
+            // The storage answers in turns of its own.
+            while (await result() === undefined) await new Promise(resolve => setTimeout(resolve, 0));
+            return { result: job.result!, error: job.error! };
+        },
         window(options) { return procedures.create(this, options); },
         closeWindow(hwnd) { this.call("DestroyWindow", hwnd); },
         endThread: user.endThread,
         dispose() {
             user.dispose();
+            disk?.dispose();
             threads.dispose();
         },
     };
 }
 
-/** Call inside describe(): the i386 guest replaces singletons of the emulator. */
-export function guestRigs(): readonly (readonly [string, () => GuestRig])[] {
+/** Call inside describe(): the i386 guest replaces singletons of the emulator. A guest given a file system can use the file functions. */
+export function guestRigs(): readonly (readonly [string, (files?: VirtualFileSystem) => GuestRig])[] {
     preserveMemBinding();
-    const system = System.getInstance() as any, { scheduler, process, windowManager, inputManager, hostViewSelector, hostViewRect } = system;
+    const system = System.getInstance() as any, { scheduler, process, fileSystem, windowManager, inputManager, hostViewSelector, hostViewRect } = system;
     const live: GuestRig[] = [];
     afterAll(() => {
         for (const rig of live) rig.dispose();
-        Object.assign(system, { scheduler, process, windowManager, inputManager, hostViewSelector, hostViewRect });
+        Object.assign(system, { scheduler, process, fileSystem, windowManager, inputManager, hostViewSelector, hostViewRect });
     });
-    return ([["i386", i386], ["AMD64", amd64]] as const).map(([name, create]) => [name, () => {
+    return ([["i386", i386], ["AMD64", amd64]] as const).map(([name, create]) => [name, files => {
         // One worker runs one program, so these are the state of the module.
         resetUser32SharedState();
         resetUserAtoms();
         resetUser32Classes();
         resetDpiAwareness();
-        const rig = create();
+        const rig = create(files);
         live.push(rig);
         return rig;
     }]);

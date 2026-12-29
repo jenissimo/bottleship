@@ -1,14 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { System } from "../../src/worker/core/system";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
-import { registerFileIoFindExports } from "../../src/worker/modules/kernel32/file-io-find";
+import { exports as api } from "../../src/worker/modules/kernel32/file-io";
 import { VirtualFileSystem } from "../../src/worker/runtime/filesystem/vfs";
 import type { ZipArchive, ZipEntry } from "@bottleship/formats/zip";
-import type { ThunkImplementation } from "../../src/worker/core/thunking/thunk-dispatcher";
 
 const PATH = 0x100, DATA = 0x400;
-const api: Record<string, ThunkImplementation> = {};
-registerFileIoFindExports(api);
 let mem: Uint8Array, view: DataView, vfs: VirtualFileSystem, lastError: number;
 let objects: Map<number, unknown>;
 const restore: Array<() => void> = [];

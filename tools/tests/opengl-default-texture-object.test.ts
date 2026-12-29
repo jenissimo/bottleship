@@ -14,8 +14,8 @@
 import { describe, expect, test } from "bun:test";
 import { createTextureExports } from "../../src/worker/modules/opengl32/texture";
 import {
-    boundTextureStorageId, createTextureUnit, DEFAULT_TEXTURE_STORAGE_ID, GLCommandStream,
-    type GLTextureObject, type OpenGLContext,
+    boundTextureStorageId, createOpenGLContext, DEFAULT_TEXTURE_STORAGE_ID,
+    type OpenGLContext,
 } from "../../src/worker/modules/opengl32/context";
 
 const GL_TEXTURE_2D = 0x0DE1;
@@ -37,20 +37,7 @@ function makeCtx() {
         mem[PIXELS_PTR + i * 4 + 2] = 0x20;
         mem[PIXELS_PTR + i * 4 + 3] = 0xFF;
     }
-    const ctx = {
-        process: { getCurrentMemory: () => mem },
-        textures: new Map<number, GLTextureObject>(),
-        textureUnits: [createTextureUnit(), createTextureUnit()],
-        activeTextureUnit: 0,
-        commands: new GLCommandStream(),
-        nextTextureId: 1,
-        unpackAlignment: 4,
-        unpackRowLength: 0,
-        unpackSkipPixels: 0,
-        unpackSkipRows: 0,
-        frameSnapshot: { texUploads: 0 },
-        error: 0,
-    } as unknown as OpenGLContext;
+    const ctx = createOpenGLContext({ getCurrentMemory: () => mem } as never);
     return { ctx, exports: createTextureExports(ctx), mem };
 }
 
@@ -65,7 +52,7 @@ describe("GL default texture object (name 0)", () => {
         exports['glTexImage2D']!(0 as never, 0 as never,
             [GL_TEXTURE_2D, 0, GL_RGB, W, H, 0, GL_RGBA, GL_UNSIGNED_BYTE, PIXELS_PTR] as never);
 
-        const tex = boundTex(ctx);
+        const tex = boundTex(ctx)?.images[0];
         expect(tex).toBeDefined();
         expect(tex!.width).toBe(W);
         expect(tex!.height).toBe(H);
@@ -85,7 +72,7 @@ describe("GL default texture object (name 0)", () => {
         const id = boundTextureStorageId(ctx.textureUnits[0]);
         expect(id).toBe(DEFAULT_TEXTURE_STORAGE_ID);
         expect(id).not.toBe(0);
-        expect(ctx.textures.get(id)?.data).not.toBeNull();
+        expect(ctx.textures.get(id)?.images[0]?.data).toBeDefined();
     });
 
     test("glTexParameter applies to the default object", () => {
@@ -103,10 +90,10 @@ describe("GL default texture object (name 0)", () => {
             [GL_TEXTURE_2D, 0, GL_RGB, W, H, 0, GL_RGBA, GL_UNSIGNED_BYTE, PIXELS_PTR] as never);
 
         exports['glBindTexture']!(0 as never, 0 as never, [GL_TEXTURE_2D, 7] as never);
-        expect(boundTex(ctx)!.data).toBeNull();          // freshly named, never uploaded
-        expect(ctx.textures.get(DEFAULT_TEXTURE_STORAGE_ID)!.data).not.toBeNull();
+        expect(boundTex(ctx)!.images).toEqual([]);       // freshly named, never uploaded
+        expect(ctx.textures.get(DEFAULT_TEXTURE_STORAGE_ID)!.images).toHaveLength(1);
 
         exports['glBindTexture']!(0 as never, 0 as never, [GL_TEXTURE_2D, 0] as never);
-        expect(boundTex(ctx)!.data).not.toBeNull();      // rebinding 0 finds it again
+        expect(boundTex(ctx)!.images).toHaveLength(1);   // rebinding 0 finds it again
     });
 });

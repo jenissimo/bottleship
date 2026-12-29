@@ -38,9 +38,10 @@ describe("an open FindFirstFile handle in a savestate", () => {
         Mem.bind(() => mem);
         const system = System.getInstance() as unknown as Record<string, any>;
         const fs = system.fileSystem;
-        const { listDirectory } = fs;
+        const { listDirectory, directoryExists } = fs;
         fs.listDirectory = () => listing;
-        undo.push(() => { fs.listDirectory = listDirectory; });
+        fs.directoryExists = (path: string) => path === "C:\\Data";
+        undo.push(() => { Object.assign(fs, { listDirectory, directoryExists }); });
         const rp = system.resourceProvider;
         objects = new Map();
         let id = 0x30000;

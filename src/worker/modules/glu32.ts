@@ -15,8 +15,11 @@ import { Mem } from "../core/memory/mem-accessor";
 import { System } from "../core/system";
 import type { OpenGL32 } from "./opengl32";
 import { bitsToF64, pushF64 } from "./opengl32/by-value";
-import { mat4Multiply } from "./opengl32/context";
-import { setTextureImage } from "./opengl32/texture";
+import { GL_TEXTURE_2D } from "./opengl32/constants";
+import { maxTextureSize } from "./opengl32/capabilities";
+import { boundTextureStorageId, mat4Multiply } from "./opengl32/context";
+import { halveTexels, scaleTexels } from "./opengl32/mipmaps";
+import { applyInternalFormatComponents, convertPixelsToRGBA8, resolveTexImage2DInternalFormat, textureObject } from "./opengl32/texture";
 
 // ---- f64 argument reader (each double = 2 DWORD slots in stdcall) ----
 
@@ -75,34 +78,15 @@ function multiplyCurrentMatrix(process: Process, temp: Float32Array): void {
     cur.set(result);
 }
 
-// ---- Pixel format helpers ----
+// ---- Mipmaps ----
 
-const GL_UNSIGNED_BYTE = 0x1401;
-const GL_RGBA = 0x1908;
-const GL_RGB = 0x1907;
-const GL_BGR = 0x80E0;
-const GL_BGRA = 0x80E1;
-const GL_LUMINANCE = 0x1909;
-const GL_LUMINANCE_ALPHA = 0x190A;
-const GL_ALPHA = 0x1906;
-const GL_TEXTURE_2D = 0x0DE1;
-
-function srcBpp(format: number): number {
-    switch (format) {
-        case GL_RGBA: case GL_BGRA: return 4;
-        case GL_RGB: case GL_BGR: return 3;
-        case GL_LUMINANCE: case GL_ALPHA: return 1;
-        case GL_LUMINANCE_ALPHA: return 2;
-        default: return 4;
-    }
+/** The power of two that GLU scales an edge of an image to. */
+function nearestTextureSize(size: number, largest: number): number {
+    const lower = 2 ** Math.floor(Math.log2(size));
+    return Math.min(size >= lower * 1.5 ? lower * 2 : lower, largest);
 }
 
-function nextPow2(v: number): number {
-    let n = 1;
-    while (n < v) n <<= 1;
-    return n;
-}
-
+const GLU_INVALID_VALUE = 100901;
 // ---- GLU error strings ----
 
 const GLU_ERRORS: Record<number, string> = {
@@ -282,111 +266,38 @@ export class Glu32 implements IModule {
         //                       GLenum format, GLenum type, const void* data)
         this.exports["gluBuild2DMipmaps"] = (_ctx, _mem, args) => {
             const target = args[0] >>> 0;
-            const internalFormat = args[1] | 0;
+            const internalFormat = resolveTexImage2DInternalFormat(args[1] | 0);
             const width = args[2] | 0;
             const height = args[3] | 0;
             const format = args[4] >>> 0;
             const type = args[5] >>> 0;
             const dataPtr = args[6] >>> 0;
 
-            if (target !== GL_TEXTURE_2D || width <= 0 || height <= 0 || dataPtr === 0) return 0;
+            if (target !== GL_TEXTURE_2D || dataPtr === 0) return 0;
+            if (width < 1 || height < 1) return GLU_INVALID_VALUE;
 
             const gl32 = process.getModule("opengl32") as OpenGL32 | undefined;
             const ctx = gl32?.getContext();
             if (!ctx) return 0;
 
-            const texId = ctx.textureUnits[ctx.activeTextureUnit].boundTexture;
-            if (texId === 0) return 0;
+            let texels = convertPixelsToRGBA8(process.getCurrentMemory(), dataPtr, width, height, format, type,
+                ctx.unpackAlignment, ctx.unpackRowLength, ctx.unpackSkipPixels, ctx.unpackSkipRows);
+            applyInternalFormatComponents(texels, internalFormat);
+            const largest = maxTextureSize(ctx);
+            let w = nearestTextureSize(width, largest), h = nearestTextureSize(height, largest);
+            if (w !== width || h !== height) texels = scaleTexels(texels, width, height, w, h);
 
-            let tex = ctx.textures.get(texId);
-            if (!tex) {
-                tex = {
-                    id: texId, width: 0, height: 0, internalFormat: GL_RGBA,
-                    data: null, wrapS: 0x2901, wrapT: 0x2901,
-                    minFilter: 0x2601, magFilter: 0x2601, maxAnisotropy: 1,
-                    dirty: false, gpuVersion: 0,
-                };
-                ctx.textures.set(texId, tex);
+            const texture = textureObject(ctx, boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit]));
+            for (let level = 0; ; level++) {
+                ctx.commands.textureChanges.setImage(texture, level, { width: w, height: h, internalFormat, data: texels });
+                if (w === 1 && h === 1) break;
+                texels = halveTexels(texels, w, h);
+                w = Math.max(1, w >> 1);
+                h = Math.max(1, h >> 1);
             }
-
-            // Read source pixels and convert to RGBA8
-            const mem = process.getCurrentMemory();
-            const bpp = srcBpp(format);
-            const pw2 = nextPow2(width);
-            const ph2 = nextPow2(height);
-
-            // Read source into RGBA
-            const srcRGBA = new Uint8Array(width * height * 4);
-            const byteOff = mem.byteOffset;
-            if (type === GL_UNSIGNED_BYTE) {
-                for (let y = 0; y < height; y++) {
-                    for (let x = 0; x < width; x++) {
-                        const si = dataPtr + (y * width + x) * bpp;
-                        const di = (y * width + x) * 4;
-                        switch (format) {
-                            case GL_RGBA:
-                                srcRGBA[di] = mem[si]; srcRGBA[di + 1] = mem[si + 1];
-                                srcRGBA[di + 2] = mem[si + 2]; srcRGBA[di + 3] = mem[si + 3];
-                                break;
-                            case GL_BGRA:
-                                srcRGBA[di] = mem[si + 2]; srcRGBA[di + 1] = mem[si + 1];
-                                srcRGBA[di + 2] = mem[si]; srcRGBA[di + 3] = mem[si + 3];
-                                break;
-                            case GL_RGB:
-                                srcRGBA[di] = mem[si]; srcRGBA[di + 1] = mem[si + 1];
-                                srcRGBA[di + 2] = mem[si + 2]; srcRGBA[di + 3] = 255;
-                                break;
-                            case GL_BGR:
-                                srcRGBA[di] = mem[si + 2]; srcRGBA[di + 1] = mem[si + 1];
-                                srcRGBA[di + 2] = mem[si]; srcRGBA[di + 3] = 255;
-                                break;
-                            case GL_LUMINANCE: {
-                                const l = mem[si];
-                                srcRGBA[di] = srcRGBA[di + 1] = srcRGBA[di + 2] = l;
-                                srcRGBA[di + 3] = 255;
-                                break;
-                            }
-                            case GL_ALPHA:
-                                srcRGBA[di] = srcRGBA[di + 1] = srcRGBA[di + 2] = 0;
-                                srcRGBA[di + 3] = mem[si];
-                                break;
-                            case GL_LUMINANCE_ALPHA: {
-                                const l2 = mem[si];
-                                srcRGBA[di] = srcRGBA[di + 1] = srcRGBA[di + 2] = l2;
-                                srcRGBA[di + 3] = mem[si + 1];
-                                break;
-                            }
-                            default:
-                                srcRGBA[di] = mem[si]; srcRGBA[di + 1] = mem[si + 1];
-                                srcRGBA[di + 2] = mem[si + 2]; srcRGBA[di + 3] = bpp >= 4 ? mem[si + 3] : 255;
-                                break;
-                        }
-                    }
-                }
-            }
-
-            // Scale to power-of-2 if needed using bilinear
-            let level0: Uint8Array;
-            let w0 = width, h0 = height;
-            if (pw2 !== width || ph2 !== height) {
-                level0 = bilinearScale(srcRGBA, width, height, pw2, ph2);
-                w0 = pw2;
-                h0 = ph2;
-            } else {
-                level0 = srcRGBA;
-            }
-
-            // Set level 0
-            setTextureImage(ctx, tex, w0, h0, internalFormat, level0);
             ctx.frameSnapshot.texUploads++;
-
-            // We only upload level 0 — WebGPU can generate mipmaps via compute or we skip them.
-            // Most games using gluBuild2DMipmaps just want the base texture loaded correctly.
-
-            Logger.verbose(LogCategory.SYSTEM, `GLU32: gluBuild2DMipmaps tex=${texId} ${width}x${height} -> ${w0}x${h0}`);
             return 0;
         };
-
         // ==================== gluScaleImage ====================
         this.exports["gluScaleImage"] = () => {
             Logger.verbose(LogCategory.SYSTEM, "GLU32: gluScaleImage stub");
@@ -602,37 +513,6 @@ export class Glu32 implements IModule {
         this.errorStringPtrs.clear();
         this.gluStringPtr = 0;
     }
-}
-
-// ---- Bilinear scale (RGBA8) ----
-
-function bilinearScale(src: Uint8Array, sw: number, sh: number, dw: number, dh: number): Uint8Array {
-    const dst = new Uint8Array(dw * dh * 4);
-    const xr = sw / dw;
-    const yr = sh / dh;
-    for (let dy = 0; dy < dh; dy++) {
-        const sy = dy * yr;
-        const y0 = Math.floor(sy);
-        const y1 = Math.min(y0 + 1, sh - 1);
-        const fy = sy - y0;
-        for (let dx = 0; dx < dw; dx++) {
-            const sx = dx * xr;
-            const x0 = Math.floor(sx);
-            const x1 = Math.min(x0 + 1, sw - 1);
-            const fx = sx - x0;
-            const di = (dy * dw + dx) * 4;
-            for (let c = 0; c < 4; c++) {
-                const tl = src[(y0 * sw + x0) * 4 + c];
-                const tr = src[(y0 * sw + x1) * 4 + c];
-                const bl = src[(y1 * sw + x0) * 4 + c];
-                const br = src[(y1 * sw + x1) * 4 + c];
-                const top = tl + (tr - tl) * fx;
-                const bot = bl + (br - bl) * fx;
-                dst[di + c] = top + (bot - top) * fy;
-            }
-        }
-    }
-    return dst;
 }
 
 // ---- 4x4 matrix inversion (column-major f64) ----

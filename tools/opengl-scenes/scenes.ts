@@ -13,6 +13,8 @@ export interface Scene {
     guest?(guest: Guest): void | Promise<void>;
     /** Largest difference of a colour value, 0 to 255. */
     readonly tolerance?: number;
+    /** The picture depends on the resolution, so that twice as many pixels show something else. */
+    readonly oneScale?: boolean;
     /** Frames that the renderer could not draw as a whole. */
     readonly lost?: number;
 }

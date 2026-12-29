@@ -4,6 +4,7 @@ import type { WebGPUBackend } from "../../src/worker/backends/webgpu/webgpu-back
 import { guestGL, referenceGL, SIZE, type ExecutorKind } from "./guest-gl";
 import { SCENES, type Scene } from "./scenes";
 import { TEXTURE_CHANGES } from "./texture-changes";
+import { TEXTURE_LEVELS } from "./texture-levels";
 
 const FORMAT: GPUTextureFormat = "bgra8unorm";
 const SIMILAR = 12;
@@ -68,11 +69,12 @@ async function run(): Promise<unknown> {
     context.configure({ device, format: FORMAT });
     const backend = { getDevice: () => device, getContext: () => context, getQueue: () => device.queue, getFormat: () => FORMAT } as unknown as WebGPUBackend;
     const results: { name: string; problems: string[] }[] = [];
-    for (const scene of [...SCENES, ...TEXTURE_CHANGES]) {
+    for (const scene of [...SCENES, ...TEXTURE_CHANGES, ...TEXTURE_LEVELS]) {
         const problems: string[] = [];
         try {
             const want = reference(scene);
             for (const kind of ["direct", "packet", "scaled"] as const) {
+                if (kind === "scaled" && scene.oneScale) continue;
                 const problem = await ours(device, backend, scene, kind, want);
                 if (problem) problems.push(`${kind}: ${problem}`);
             }
