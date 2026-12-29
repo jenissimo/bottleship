@@ -139,8 +139,10 @@ describe("messages between threads on both ABIs", () => {
         test("an answer that comes too late reaches nobody", async () => {
             start();
             const gate = rig.call("CreateEventA", 0, 0, 0, 0), owner = rig.thread(loop()), done: number[] = [];
-            const hwnd = window(owner, function* () { done.push(yield ["WaitForSingleObject", gate, INFINITE]); return 3; });
-            expect((await rig.finish("SendMessageTimeoutA", hwnd, WM_USER, 0, 0, 0, 5, 0)).error).toBe(ERROR_TIMEOUT);
+            let begun = false;
+            const hwnd = window(owner, function* () { begun = true; done.push(yield ["WaitForSingleObject", gate, INFINITE]); return 3; });
+            // On a busy machine the time can be over before the procedure has begun, and then the message is taken back.
+            while (!begun) expect((await rig.finish("SendMessageTimeoutA", hwnd, WM_USER, 0, 0, 0, 5, 0)).error).toBe(ERROR_TIMEOUT);
             rig.call("SetEvent", gate);
             await rig.settle();
             expect(done).toEqual([0]);

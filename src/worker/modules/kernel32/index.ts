@@ -30,6 +30,7 @@ import { exports as time } from './time/time';
 import { exports as tls } from './tls';
 import { exports as util } from './util';
 import { exports as vista_runtime, resetVistaRuntimeState } from './vista-runtime';
+import { exports as processStatus } from './process/process-status';
 import { exports as vista_system, resetVistaSystemState } from './process/vista-system';
 import { resetActCtxState } from './process/actctx';
 import { getVirtualProcessManager } from './process/virtual-process-manager';
@@ -87,6 +88,7 @@ export class Kernel32 implements IModule {
         // vista-runtime functions
         Object.assign(this.exports, vista_runtime);
         // Vista+ thread / process / system queries
+        Object.assign(this.exports, processStatus);
         Object.assign(this.exports, vista_system);
     }
 
