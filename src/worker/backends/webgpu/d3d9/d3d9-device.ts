@@ -4774,6 +4774,7 @@ export class D3D9Device {
             return 0;
         }
         this.textures.unlockFromBytes(index, bytes, { readOnly, noDirtyUpdate });
+        if (!readOnly && !noDirtyUpdate) this.arenaSamplerBankGeneration++; // content change: the resolved stage window must re-run ensureTexture
         return 0;
     }
 
@@ -6099,6 +6100,7 @@ export class D3D9Device {
         }
 
         this.textures.unlock(index, memory, { readOnly, noDirtyUpdate });
+        if (!readOnly && !noDirtyUpdate) this.arenaSamplerBankGeneration++; // content change: the resolved stage window must re-run ensureTexture
         // A published write-back is the observable half of "the app draws its own video"
         // (see noteD3D9TextureUpload). read-only unlocks publish nothing and are not one.
         if (!readOnly) noteD3D9TextureUpload();
