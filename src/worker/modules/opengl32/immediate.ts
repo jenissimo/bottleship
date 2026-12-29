@@ -2,7 +2,7 @@ import { ThunkImplementation, WriteBufHandler } from "../../core/thunking/thunk-
 import {
     OpenGLContext, GLDrawCommandType, mat4Multiply, VERT_FLOATS, VERT_FOG_DIST,
     CMD_I32, CMD_F32,
-    CI_MODE, CI_VERT_OFFSET, CI_VERT_COUNT, CI_FLAGS, CI_DEPTH_FUNC, CI_BLEND_SRC, CI_BLEND_DST,
+    CI_MODE, CI_VERT_OFFSET, CI_VERT_COUNT, CI_FLAGS, CI_DEPTH_FUNC, CI_BLEND_SRC, CI_BLEND_DST, CI_OTHER_COLOR_MASKS,
     CI_ALPHA_FUNC, CI_CULL_FACE, CI_FRONT_FACE, CI_TEX_ID0, CI_TEX_ID1, CI_TEXENV0, CI_TEXENV1,
     CI_SHADE_MODEL, CI_FOG_MODE, CI_POLYGON_MODE, CI_STENCIL_FUNC, CI_STENCIL_REF, CI_STENCIL_MASK,
     CI_STENCIL_FAIL, CI_STENCIL_ZFAIL, CI_STENCIL_ZPASS, CI_STENCIL_WRITE_MASK,
@@ -10,7 +10,7 @@ import {
     CF_ALPHA_REF, CF_FOG_R, CF_FOG_G, CF_FOG_B, CF_FOG_A, CF_FOG_DENSITY, CF_FOG_START, CF_FOG_END,
     CF_DEPTH_RANGE_NEAR, CF_DEPTH_RANGE_FAR, CF_POLYGON_OFFSET_FACTOR, CF_POLYGON_OFFSET_UNITS,
     DF_DEPTH_TEST, DF_DEPTH_MASK, DF_BLEND, DF_ALPHA_TEST, DF_CULL, DF_FOG,
-    DF_COLOR_MASK_R, DF_STENCIL_TEST, DF_SCISSOR, DF_POLYGON_STIPPLE, DF_COVERAGE_SHIFT,
+    DF_COLOR_MASK_R, DF_STENCIL_TEST, DF_SCISSOR, DF_POLYGON_STIPPLE, DF_COVERAGE_SHIFT, DF_OTHER_BLENDS_SHIFT,
     writeTexEnvSlots, boundTextureStorageId, applyColorMaterial,
 } from "./context";
 import {
@@ -26,7 +26,7 @@ import { transformTextureCoordinates } from "./texture-coordinates";
 import { TextureTarget } from "./texture-object";
 import { Logger, LogCategory } from "../../core/logger";
 import { fillInherited, guestViews } from "./client-arrays";
-import { coverageOf, isCulled, isNowhere, writtenComponents } from "./draw-target";
+import { coverageOf, isCulled, isNowhere, OUTPUT_BITS, writtenComponents } from "./draw-target";
 import { captureGLDrawEmissionIfArmed, type GLDrawEmissionCapture } from "./frame-capture";
 import { useDrawTarget } from "./framebuffers";
 import { afterImmediateMaterialChange, applyLightingFlat, beforeImmediateMaterialChange, immediateMaterialIndex, resetImmediateMaterials } from "./lighting";
@@ -347,10 +347,11 @@ function pushGLDrawCommand(ctx: OpenGLContext, mode: number, vertOffset: number,
     const fc = ctx.fogColor;
     const en = ctx.enableFlags;
 
-    let flags = (writtenComponents(ctx, target) & 15) * DF_COLOR_MASK_R | coverageOf(ctx, target) << DF_COVERAGE_SHIFT;
+    const written = writtenComponents(ctx, target), blended = ctx.blendedOutputs & target.outputSet;
+    let flags = (written & 15) * DF_COLOR_MASK_R | coverageOf(ctx, target) << DF_COVERAGE_SHIFT | blended >>> 1 << DF_OTHER_BLENDS_SHIFT;
     if (target.hasDepth && en.has(0x0B71)) flags |= DF_DEPTH_TEST;
     if (ctx.depthMask) flags |= DF_DEPTH_MASK;
-    if (en.has(0x0BE2)) flags |= DF_BLEND;
+    if (blended & 1) flags |= DF_BLEND;
     if (en.has(0x0BC0)) flags |= DF_ALPHA_TEST;
     if (en.has(0x0B44)) flags |= DF_CULL;
     if (en.has(0x0B60)) flags |= DF_FOG;
@@ -382,6 +383,7 @@ function pushGLDrawCommand(ctx: OpenGLContext, mode: number, vertOffset: number,
     I[i + CI_TEXENV0] = unit0.texEnvMode;
     I[i + CI_TEXENV1] = unit1.texEnvMode;
     writeTexEnvSlots(I, F, i, f, unit0, unit1);
+    I[i + CI_OTHER_COLOR_MASKS] = written >>> OUTPUT_BITS;
     I[i + CI_SHADE_MODEL] = ctx.shadeModel;
     I[i + CI_FOG_MODE] = ctx.fogMode;
     I[i + CI_POLYGON_MODE] = ctx.polygonModeFront;

@@ -103,14 +103,14 @@ test('selection pass does not contribute raster draw metadata and cancelled requ
 
 test('packet diagnostics distinguish shadow write masks and preserve blend/alpha/depth/stencil after ctx changes', () => {
     const ctx = context();
-    ctx.colorMaskR = ctx.colorMaskG = ctx.colorMaskB = ctx.colorMaskA = false;
+    ctx.colorMasks = 0;
     ctx.enableFlags.add(0x0B90); ctx.enableFlags.add(0x0B71); // STENCIL_TEST, DEPTH_TEST
     ctx.stencilFunc = 0x0202; ctx.stencilRef = 7; ctx.stencilMask = 0xff00ff00;
     ctx.stencilFail = 0x1e00; ctx.stencilZFail = 0x1e02; ctx.stencilZPass = 0x1e03; ctx.stencilWriteMask = 0xffffffff;
     armGLFrameCapture({}, ctx);
     emitDrawCommandFlat(ctx, GL_TRIANGLES, triangle(), 3);
-    ctx.colorMaskR = ctx.colorMaskG = ctx.colorMaskB = ctx.colorMaskA = true;
-    ctx.enableFlags.add(0x0BE2); ctx.enableFlags.add(0x0BC0); // BLEND, ALPHA_TEST
+    ctx.colorMasks = -1;
+    ctx.blendedOutputs = 1; ctx.enableFlags.add(0x0BC0); // ALPHA_TEST
     ctx.blendSrc = 0x0302; ctx.blendDst = 0x0303; ctx.alphaFunc = 0x0204; ctx.alphaRef = 0.25;
     ctx.depthFunc = 0x0203; ctx.depthMask = false;
     emitDrawCommandFlat(ctx, GL_TRIANGLES, triangle([1, 1, 1, 1]), 3);

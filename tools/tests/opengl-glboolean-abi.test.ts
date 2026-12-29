@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { GL_TRIANGLES } from "../../src/worker/modules/opengl32/constants";
 import { CI_FLAGS, createOpenGLContext, DF_DEPTH_MASK } from "../../src/worker/modules/opengl32/context";
+import { colorMaskOf } from "../../src/worker/modules/opengl32/draw-buffers";
 import { createImmediateExports } from "../../src/worker/modules/opengl32/immediate";
 import { createStateExports } from "../../src/worker/modules/opengl32/state";
 import { registerWriteBufferGLStateFunctions } from "../../src/worker/modules/opengl32/wbuf-state";
@@ -27,7 +28,7 @@ test("color masks read GLboolean from the low byte of each DWORD", () => {
     const { ctx, call } = fixture();
     for (const { raw, mask } of colorCases) {
         call("glColorMask", raw);
-        expect([ctx.colorMaskR, ctx.colorMaskG, ctx.colorMaskB, ctx.colorMaskA]).toEqual(mask);
+        expect(colorMaskOf(ctx, 0).map(Boolean)).toEqual(mask);
     }
 });
 
@@ -67,7 +68,7 @@ test("raw WBUF state calls use the same GLboolean width as direct calls", () => 
     for (const { raw, mask } of colorCases) {
         words.set(raw, 1);
         handlers.glColorMask(bytes, words, 4);
-        expect([ctx.colorMaskR, ctx.colorMaskG, ctx.colorMaskB, ctx.colorMaskA]).toEqual(mask);
+        expect(colorMaskOf(ctx, 0).map(Boolean)).toEqual(mask);
     }
     words[1] = 0x100;
     handlers.glDepthMask(bytes, words, 4);

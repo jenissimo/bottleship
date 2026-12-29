@@ -35,7 +35,7 @@ export const enum PipelineWord {
 export const enum PipelineFlag {
     /** The target has its lowest row first, as images have it and the window does not. */
     BOTTOM_UP = 1,
-    BLEND = 16, DEPTH_TEST = 32, DEPTH_WRITE = 64, STENCIL_TEST = 128,
+    DEPTH_TEST = 32, DEPTH_WRITE = 64, STENCIL_TEST = 128,
     CULL_FRONT = 256, CULL_BACK = 512, FRONT_CW = 1024,
     /** Back faces take gl_BackColor. */
     TWO_SIDED = 2048,
@@ -43,6 +43,8 @@ export const enum PipelineFlag {
     DEPTH_REVERSED = 4096,
     /** The last STIPPLE_ROWS words are the pattern of glPolygonStipple. */
     STIPPLED = 8192,
+    /** The first of eight, one for each output. */
+    BLEND = 1 << 14, EVERY_BLEND = 0xFF << 14,
 }
 
 export const TOPOLOGIES = ["point-list", "line-list", "line-strip", "triangle-list", "triangle-strip"] as const satisfies readonly GPUPrimitiveTopology[];

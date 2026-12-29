@@ -207,6 +207,7 @@ export function guestGL(backend: WebGPUBackend, kind: ExecutorKind, context?: "p
             call("glDrawBuffer", 0);
             call("glReadBuffer", 0);
         },
+        drawBuffers: (buffers: number[]) => call("glDrawBuffers", buffers.length, put(Int32Array.from(buffers))),
         createFramebuffer: generate("Framebuffers"), createRenderbuffer: generate("Renderbuffers"), deleteFramebuffer: remove("Framebuffers"), deleteRenderbuffer: remove("Renderbuffers"),
         createBuffer: generate("Buffers"), createTexture: generate("Textures"), createVertexArray: generate("VertexArrays"),
         deleteBuffer: remove("Buffers"), deleteTexture: remove("Textures"), deleteVertexArray: remove("VertexArrays"),

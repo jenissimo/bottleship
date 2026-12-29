@@ -13,10 +13,10 @@ import type { GLClientAttributeRecord } from "./attribute-stack";
 import { everyVertexArray, heldBuffers } from "./buffers";
 import { GL_BACK } from "./constants";
 import type { GLArrayPointer, OpenGLContext } from "./context";
-import type { GLAttachment } from "./draw-target";
+import { windowTarget, type GLAttachment } from "./draw-target";
 import type { ShaderStage } from "./glsl";
 import {
-    createFramebuffer, createVertexArray, fixedArraysOf, useVertexArray, type GLBuffer, type GLFramebuffer, type GLNames, type GLObjects, type GLProgram, type GLShader,
+    createFramebuffer, createVertexArray, drawBuffersOf, fixedArraysOf, useVertexArray, type GLBuffer, type GLFramebuffer, type GLNames, type GLObjects, type GLProgram, type GLShader,
     type GLVertexArray,
 } from "./objects";
 import { compile, compileUnit, createProgram, link } from "./programs";
@@ -51,7 +51,7 @@ export const GL_FRAMEBUFFER_FIELDS = {
     color: "save",
     depth: "save",
     stencil: "save",
-    drawBuffer: "save",
+    drawBuffers: "save",
     readBuffer: "save",
     target: "derive",
 } as const satisfies Record<keyof GLFramebuffer, FieldPolicy>;
@@ -206,7 +206,7 @@ interface SavedAssembly extends Pick<GLAssembly, "errorPosition" | "errorString"
 
 /** Id 0 for a deleted texture, which leaves its place in the frame buffer object incomplete. */
 type SavedAttachment = [texture: number, index: number] | null;
-interface SavedFramebuffer extends Pick<GLFramebuffer, "name" | "drawBuffer" | "readBuffer"> {
+interface SavedFramebuffer extends Pick<GLFramebuffer, "name" | "drawBuffers" | "readBuffer"> {
     color: SavedAttachment[];
     depth: SavedAttachment;
     stencil: SavedAttachment;
@@ -271,19 +271,20 @@ function restoreAssembly(objects: GLObjects, { errorPosition, errorString, progr
 
 type Textures = ReadonlyMap<number, GLTextureObject>;
 
-function saveFramebuffer({ name, color, depth, stencil, drawBuffer, readBuffer }: GLFramebuffer, textures: Textures): SavedFramebuffer {
+function saveFramebuffer({ name, color, depth, stencil, drawBuffers, readBuffer }: GLFramebuffer, textures: Textures): SavedFramebuffer {
     const saved = (attachment: GLAttachment | null): SavedAttachment =>
         attachment && [textures.get(attachment.texture.id) === attachment.texture ? attachment.texture.id : 0, attachment.index];
-    return { name, color: color.map(saved), depth: saved(depth), stencil: saved(stencil), drawBuffer, readBuffer };
+    return { name, color: color.map(saved), depth: saved(depth), stencil: saved(stencil), drawBuffers: drawBuffers.slice(), readBuffer };
 }
 
-function restoreFramebuffer(framebuffer: GLFramebuffer, { color, depth, stencil, drawBuffer, readBuffer }: SavedFramebuffer, textures: Textures): void {
+function restoreFramebuffer(framebuffer: GLFramebuffer, { color, depth, stencil, drawBuffers, readBuffer }: SavedFramebuffer, textures: Textures): void {
     const restored = (saved: SavedAttachment): GLAttachment | null => saved && { texture: textures.get(saved[0]) ?? createTexture(0, TextureTarget.D2), index: saved[1] };
     color.forEach((saved, i) => { framebuffer.color[i] = restored(saved); });
     framebuffer.depth = restored(depth);
     framebuffer.stencil = restored(stencil);
-    framebuffer.drawBuffer = drawBuffer;
+    framebuffer.drawBuffers.set(drawBuffers);
     framebuffer.readBuffer = readBuffer;
+    if (!framebuffer.name) framebuffer.target = windowTarget(drawBuffers[0]);
 }
 
 export function saveObjects(objects: GLObjects, textures: Textures): SaveValue {
@@ -435,11 +436,18 @@ export function withAssembly(value: SaveValue): SaveValue {
 
 /** Gives a save from before version 23 the window alone, with the buffers that glDrawBuffer and glReadBuffer had chosen. */
 export function withFramebuffers(value: SaveValue, drawBuffer = GL_BACK, readBuffer = GL_BACK): SaveValue {
-    const saved = value as unknown as SavedObjects;
+    const saved = value as unknown as SavedObjects, { drawBuffers: _, ...window } = saveFramebuffer(createFramebuffer(0), new Map());
     return {
-        ...saved, reserved: [...saved.reserved, [], []], framebuffers: [saveFramebuffer({ ...createFramebuffer(0), drawBuffer, readBuffer }, new Map())],
+        ...saved, reserved: [...saved.reserved, [], []], framebuffers: [{ ...window, drawBuffer, readBuffer }],
         drawFramebuffer: 0, readFramebuffer: 0, renderbuffers: [], renderbuffer: 0,
     } as unknown as SaveValue;
+}
+
+/** Gives a save from before version 25 a buffer for each output of its frame buffer objects. */
+export function withDrawBuffers(value: SaveValue): SaveValue {
+    const saved = value as Record<string, SaveValue>;
+    const framebuffers = (saved.framebuffers as Record<string, SaveValue>[]).map(({ drawBuffer, ...framebuffer }) => ({ ...framebuffer, drawBuffers: drawBuffersOf(drawBuffer as number) }));
+    return { ...saved, framebuffers };
 }
 
 /** Gives a save from before version 19 a stack without client attributes. */

@@ -228,9 +228,9 @@ export class OpenGLBlitter {
         return layout;
     }
 
-    private pipelineFor({ format, components, depthStencil, colors }: PassTarget, shape: BlitShape, stencilBit: number): GPURenderPipeline {
+    private pipelineFor({ format, components, depthStencil, colors, outputSet }: PassTarget, shape: BlitShape, stencilBit: number): GPURenderPipeline {
         const { part, linear, from, to } = shape, isColor = part === BlitPart.COLOR;
-        const name = [part, +linear, from, to, format, colors.length, isColor ? components : 0, +!!depthStencil, stencilBit].join("|");
+        const name = [part, +linear, from, to, format, outputSet, isColor ? components : 0, +!!depthStencil, stencilBit].join("|");
         let pipeline = this.pipelines.get(name);
         if (!pipeline) {
             const { device } = this, module = device.createShaderModule({ label: "OpenGL blit", code: blitShader(shape) });
@@ -240,7 +240,7 @@ export class OpenGLBlitter {
                 vertex: { module, entryPoint: "vertexMain" },
                 fragment: {
                     module, entryPoint: "fragmentMain", constants: part === BlitPart.STENCIL ? { stencilBit } : {},
-                    targets: colors.map((_, output) => ({ format, writeMask: isColor ? components >>> output * OUTPUT_BITS & last : 0 })),
+                    targets: colors.map((view, output) => view && ({ format, writeMask: isColor ? components >>> output * OUTPUT_BITS & last : 0 })),
                 },
                 multisample: { count: to || 1 },
                 depthStencil: depthStencil ? {

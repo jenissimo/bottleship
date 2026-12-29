@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { assembleProgram, PROGRAM_LIMITS, type AssembledProgram, type ProgramLimits } from "../../src/worker/modules/opengl32/arb";
-import { compileShader, linkProgram, vertexModuleText, type ShaderStage, type ShaderUnit } from "../../src/worker/modules/opengl32/glsl";
+import { broadcastText, compileShader, linkProgram, vertexModuleText, type ShaderStage, type ShaderUnit } from "../../src/worker/modules/opengl32/glsl";
 import { probeOfflineWgslValidator, validateWgslOffline } from "../d3d9-parity/wgsl-validator";
 import { ASSEMBLY_CASES } from "../glsl-differential/assembly-cases";
 import { useProcessTestTimeout } from "./helpers/process-test-timeout";
@@ -44,7 +44,7 @@ describe.skipIf(!capability.available)("ARB assembly programs become valid WGSL"
     for (const { name, source, vertex: vertexText } of ASSEMBLY_CASES) test(name, () => {
         const { program, log } = linkProgram([unitOf("vertex", vertexText!), unitOf("fragment", source)]);
         expect(program, log).not.toBeNull();
-        for (const text of [vertexModuleText(program!, []), program!.fragment.text]) {
+        for (const text of [vertexModuleText(program!, []), program!.fragment.text, broadcastText(program!.fragment, 8)]) {
             const result = validateWgslOffline(text, capability);
             expect(result.status, `${result.diagnostics ?? result.reason}\n${text}`).toBe("passed");
         }
@@ -117,7 +117,9 @@ describe("errors name their place", () => {
         ["fragment", "TEMP t; TEX t, t, texture[0], 2D; TEX t, t, texture[0], ^3D; END", "texture[0] is read as 2D and as 3D"],
         ["fragment", "TEMP t; TEX t, t, texture[^16], 2D; END", "texture unit 16 is out of range, the highest is 15"],
         ["fragment", "TEMP t; TEX t, t, texture[0], ^SHADOW2D; END", '"SHADOW2D" is not a texture target'],
-        ["fragment", "OPTION ^ARB_draw_buffers; END", "option ARB_draw_buffers is not supported"],
+        ["fragment", "OPTION ^NV_fragment_program2; END", "option NV_fragment_program2 is not supported"],
+        ["fragment", "MOV result.color^[1], 1; END", 'expected ",", found "["'],
+        ["fragment", "OPTION ARB_draw_buffers; MOV result.color[^8], 1; END", "draw buffer 8 is out of range, the highest is 7"],
         ["fragment", "OPTION ARB_fog_exp; OPTION ^ARB_fog_linear; END", "options ARB_fog_exp and ARB_fog_linear exclude each other"],
         ["fragment", "TEMP t; ^OPTION ARB_fog_exp; END", 'unknown instruction "OPTION"'],
         ["vertex", "OPTION ARB_position_invariant; MOV result.^position, 1; END",

@@ -7,12 +7,12 @@ import { gammaService } from "../../core/gamma-service";
 import { pushF64 } from "./by-value";
 import { createOpenGLExecutor } from "./remote-executor";
 import {
-    CMD_F32, CMD_I32, DEFAULT_TEXTURE_STORAGE_ID, LEGACY_CMD_F32, TEXTURE_UNITS, VERT_FLOATS, createMatrixStack, createTexCoord, createTextureGeneration,
+    CMD_F32, CMD_I32, DEFAULT_TEXTURE_STORAGE_ID, LEGACY_CMD_F32, LEGACY_CMD_I32, TEXTURE_UNITS, VERT_FLOATS, createMatrixStack, createTexCoord, createTextureGeneration,
     createOpenGLContext, createTextureUnit, GLDrawCommandType, resetOpenGLContext,
     type GLDisplayList, type GLLightState, type GLListCommand, type GLMatrixStack,
     type GLTexGenState, type GLTextureGeneration, type GLTextureUnit, type OpenGLContext,
 } from "./context";
-import { WINDOW_TARGET } from "./draw-target";
+import { EVERY_OUTPUT, ofEveryOutput, WINDOW_TARGET } from "./draw-target";
 import { DEPTH_LAYOUT, type TexelLayout } from "./texel-layout";
 import { createTexture, isRendererOnly, nextTextureVersion, TextureTarget, textureTargetOf, type GLTextureImage, type GLTextureObject, type GLTextureParameters } from "./texture-object";
 import type { GLCvaAttrib, GLCvaState } from "./client-arrays";
@@ -23,13 +23,13 @@ import { resetWglState, type WGLContextBinding, type WglContextEntry, type WglSt
 import { captureGluState, restoreGluState, type GluState } from "../glu32";
 import { GLU_FLAT, GLU_INSIDE, GLU_LINE, GLU_POINT, GLU_SILHOUETTE, NEW_QUADRIC, type GluQuadric } from "./glu-quadrics";
 import { plainContextOffer } from "./capabilities";
-import { GL_FRAGMENT_DEPTH, GL_FUNC_ADD, GL_TEXTURE_GEN_Q, GL_TEXTURE_GEN_R, GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T, MAX_TEXTURE_COORDS } from "./constants";
+import { GL_BACK, GL_BLEND, GL_FRAGMENT_DEPTH, GL_FUNC_ADD, GL_TEXTURE_GEN_Q, GL_TEXTURE_GEN_R, GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T, MAX_TEXTURE_COORDS } from "./constants";
 import { PROGRAM_MATRICES } from "./assembly-programs";
 import { ATTRIBUTE_NAMES, PIXEL_STORE_NAMES, type GLAttributeRecord, type GLAttributeStack, type GLClientAttributeRecord } from "./attribute-stack";
-import { createGLObjects, type GLObjects } from "./objects";
+import { createGLObjects, drawBuffersOf, type GLObjects } from "./objects";
 import {
     GL_ARRAY_POINTER_FIELDS, GL_ASSEMBLY_FIELDS, GL_ASSEMBLY_PROGRAM_FIELDS, GL_ASSEMBLY_TARGET_FIELDS, GL_ATTACHMENT_FIELDS, GL_BUFFER_FIELDS, GL_EXECUTABLE_FIELDS, GL_FRAMEBUFFER_FIELDS, GL_OBJECTS_FIELDS, GL_PROGRAM_FIELDS, GL_SHADER_FIELDS,
-    GL_VERTEX_ARRAY_FIELDS, objectsOfOldState, restoreObjects, saveObjects, withAssembly, withClientAttributes, withEveryFixedArray, withFramebuffers,
+    GL_VERTEX_ARRAY_FIELDS, objectsOfOldState, restoreObjects, saveObjects, withAssembly, withClientAttributes, withDrawBuffers, withEveryFixedArray, withFramebuffers,
 } from "./savestate-objects";
 
 export const OPENGL_CONTEXT_FIELDS = {
@@ -120,10 +120,8 @@ export const OPENGL_CONTEXT_FIELDS = {
     packSkipRows: "save",
     packImageHeight: "save",
     packSkipImages: "save",
-    colorMaskR: "save",
-    colorMaskG: "save",
-    colorMaskB: "save",
-    colorMaskA: "save",
+    colorMasks: "save",
+    blendedOutputs: "save",
     activeTextureUnit: "save",
     clientActiveTextureUnit: "save",
     textureUnits: "save",
@@ -217,7 +215,7 @@ export const OPENGL_CONTEXT_FIELDS = {
     clearIndex: "save",
     indexMask: "save",
     clearAccum: "save",
-    drawBuffer: "save",
+    drawBuffers: "save",
     readBuffer: "save",
     sampleCoverage: "save",
     sampleCoverageInvert: "save",
@@ -464,12 +462,31 @@ function withParameters(state: SaveValue, ...names: (keyof GLTextureParameters)[
     return { ...saved, context: { ...saved.context, textures } } as unknown as SaveValue;
 }
 
+/** What versions up to 24 kept of the outputs: one buffer, and switches for all of them. */
+function withOutputs({ colorMaskR, colorMaskG, colorMaskB, colorMaskA, drawBuffer, ...state }: Record<string, SaveValue>, blends: boolean): Record<string, SaveValue> {
+    const components = [colorMaskR, colorMaskG, colorMaskB, colorMaskA].reduce((bits: number, on, i) => on ? bits | 1 << i : bits, 0);
+    return { ...state, colorMasks: ofEveryOutput(components), blendedOutputs: blends ? EVERY_OUTPUT : 0, drawBuffers: drawBuffersOf(drawBuffer as number) };
+}
+
+/** Version 24 had one colour output, and blending among the switches of glEnable: the second one in a record of glPushAttrib. */
+export function migrateSingleOutput(state: SaveValue): SaveValue {
+    const saved = state as unknown as OpenGLSavedState, { context } = saved, flags = context.enableFlags as number[];
+    const { records, ...stack } = context.attributeStack as { records: (Record<string, SaveValue> & { enabled: Uint8Array })[] };
+    return {
+        ...saved,
+        context: {
+            ...withOutputs(context, flags.includes(GL_BLEND)), enableFlags: flags.filter(name => name !== GL_BLEND), objects: withDrawBuffers(context.objects),
+            attributeStack: { ...stack, records: records.map(record => ({ ...withOutputs(record, record.enabled[1] !== 0), enabled: record.enabled.filter((_, i) => i !== 1) })) },
+        },
+    } as unknown as SaveValue;
+}
+
 /** Version 23 had one sample for every pixel. */
 export function migrateSingleSamples(state: SaveValue): SaveValue {
     const saved = state as unknown as OpenGLSavedState;
     const textures = (saved.context.textures as [number, Record<string, SaveValue>][]).map(([id, texture]) =>
         [id, { ...texture, images: (texture.images as (Record<string, SaveValue> | null)[]).map(image => image && { ...image, samples: 0 }) }]);
-    return { ...saved, context: { ...saved.context, textures } } as unknown as SaveValue;
+    return migrateSingleOutput({ ...saved, context: { ...saved.context, textures } } as unknown as SaveValue);
 }
 
 /** Version 22 drew to the window only. */
@@ -494,9 +511,9 @@ export function migrateWithoutStacks(state: SaveValue): SaveValue {
     const added = Object.fromEntries(([
         "unpackImageHeight", "unpackSkipImages", "packImageHeight", "packSkipImages", "materialFrontIndexes", "materialBackIndexes", "currentIndex", "edgeFlag",
         "rasterColor", "rasterSecondaryColor", "rasterIndex", "rasterTexCoord", "rasterDistance", "polygonStipple", "attributeStack", "clearIndex", "indexMask", "clearAccum",
-        "drawBuffer", "readBuffer", "sampleCoverage", "sampleCoverageInvert", "pixelTransfer", "pixelMaps", "mapGrid",
+        "readBuffer", "sampleCoverage", "sampleCoverageInvert", "pixelTransfer", "pixelMaps", "mapGrid",
     ] as const).map(name => [name, fresh[name]]));
-    return migrateUndrawnQuadrics({ ...saved, context: { ...saved.context, ...added, objects: withClientAttributes(withEveryFixedArray(saved.context.objects)) } } as unknown as SaveValue);
+    return migrateUndrawnQuadrics({ ...saved, context: { ...saved.context, ...added, drawBuffer: GL_BACK, objects: withClientAttributes(withEveryFixedArray(saved.context.objects)) } } as unknown as SaveValue);
 }
 
 /** Version 18 took the fog from the depth of a fragment only, and no texture unit had a bias. */
@@ -892,6 +909,16 @@ function restoreCva(saved: SaveValue): GLCvaState {
     };
 }
 
+/** The slots of saved command records. Those of an old state are shorter, and get zeros for what they did not have. */
+function recordsOf(blob: RestoreContext["blob"], id: string, count: number, slots: number, legacySlots: number): Int32Array {
+    const words = new Int32Array(blob(id).slice().buffer);
+    if (words.length === count * slots) return words;
+    if (words.length !== count * legacySlots) throw new Error("opengl32: invalid command stream length");
+    const records = new Int32Array(count * slots);
+    for (let i = 0; i < count; i++) records.set(words.subarray(i * legacySlots, (i + 1) * legacySlots), i * slots);
+    return records;
+}
+
 export function restoreOpenGL(
     ctx: OpenGLContext, wgl: WglState, state: OpenGLSavedState, blob: RestoreContext["blob"], debt: OpenGLRestoreDebt,
 ): void {
@@ -913,20 +940,8 @@ export function restoreOpenGL(
                 const s = saved as Record<string, SaveValue>;
                 const count = s.count as number;
                 if (count > 0) {
-                    const i32 = copyBytes(blob, s.i32 as string, count * CMD_I32 * 4, "command stream");
-                    const bytes = blob(s.f32 as string).slice();
-                    let floats: Float32Array;
-                    if (bytes.byteLength === count * LEGACY_CMD_F32 * 4) {
-                        const legacy = new Float32Array(bytes.buffer);
-                        floats = new Float32Array(count * CMD_F32);
-                        for (let i = 0; i < count; i++) {
-                            floats.set(legacy.subarray(i * LEGACY_CMD_F32, (i + 1) * LEGACY_CMD_F32), i * CMD_F32);
-                        }
-                    } else {
-                        if (bytes.byteLength !== count * CMD_F32 * 4) throw new Error("opengl32: invalid command stream length");
-                        floats = new Float32Array(bytes.buffer);
-                    }
-                    ctx.commands.restore(count, new Int32Array(i32.buffer), floats);
+                    const i32 = recordsOf(blob, s.i32 as string, count, CMD_I32, LEGACY_CMD_I32), f32 = recordsOf(blob, s.f32 as string, count, CMD_F32, LEGACY_CMD_F32);
+                    ctx.commands.restore(count, i32, new Float32Array(f32.buffer));
                     const types = Array.from({ length: count }, (_, c) => ctx.commands.typeAt(c));
                     if (!types.includes(GLDrawCommandType.TARGET)) ctx.commands.target = WINDOW_TARGET;
                 }

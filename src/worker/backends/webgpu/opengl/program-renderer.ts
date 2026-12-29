@@ -14,8 +14,8 @@ import {
     CMD_F32, CMD_I32, DF_ALPHA_TEST, DF_STENCIL_TEST, GLDrawCommandType, type GLCommandStream,
 } from "../../../modules/opengl32/context";
 import {
-    BIND_GROUP_TEXTURES, BIND_GROUP_UNIFORMS, BINDING_DEFAULT_BLOCK, BINDING_DRIVER, BINDING_FIRST_BLOCK, STAGE_BIT, vertexModuleText,
-    type ComponentClass,
+    BIND_GROUP_TEXTURES, BIND_GROUP_UNIFORMS, BINDING_DEFAULT_BLOCK, BINDING_DRIVER, BINDING_FIRST_BLOCK, broadcastText, STAGE_BIT,
+    vertexModuleText, type ComponentClass,
 } from "../../../modules/opengl32/glsl";
 import { RecentModules } from "../shared/shader-modules";
 import { mapBlendFactor, mapBlendOperation, mapCompareFunc, mapStencilOp, multisampleState } from "./gl-state-map";
@@ -404,16 +404,20 @@ export class ProgramRenderer {
             const plain = operation === "min" || operation === "max";
             return { operation, srcFactor: plain ? "one" : mapBlendFactor(key[word]), dstFactor: plain ? "one" : mapBlendFactor(key[word + 1]) };
         };
+        const isFloat = (output: number): boolean => packet.outputs[packet.broadcast ? 0 : output] === "float";
         const targets: (GPUColorTargetState | null)[] = [], last = (1 << OUTPUT_BITS) - 1;
         for (let formats = key[PipelineWord.COLOR_FORMATS], masks = key[PipelineWord.COLOR_MASKS]; formats; formats >>>= OUTPUT_BITS, masks >>>= OUTPUT_BITS) {
+            const output = targets.length;
             targets.push((formats & last) === ColorFormat.NONE ? null : {
                 format: (formats & last) === ColorFormat.WINDOW ? this.target!.format : "rgba8unorm",
                 // Without an output of the shader the colour is undefined: it stays.
-                writeMask: packet.output === "float" ? masks & last : 0,
-                ...(flags & PipelineFlag.BLEND ? { blend: { color: blend(PipelineWord.BLEND_SRC_RGB), alpha: blend(PipelineWord.BLEND_SRC_ALPHA) } } : {}),
+                writeMask: isFloat(output) ? masks & last : 0,
+                ...(flags & PipelineFlag.BLEND << output ? { blend: { color: blend(PipelineWord.BLEND_SRC_RGB), alpha: blend(PipelineWord.BLEND_SRC_ALPHA) } } : {}),
             });
         }
         const stipple = flags & PipelineFlag.STIPPLED ? key.subarray(-STIPPLE_ROWS) : null;
+        const copies = packet.broadcast && targets.length > 1 ? targets.length : 1, copiesName = copies > 1 ? ` to ${copies}` : "";
+        const fragmentText = (): string => copies > 1 ? broadcastText(packet.fragment, copies) : packet.fragment.text;
         const topology = TOPOLOGIES[key[PipelineWord.TOPOLOGY]];
         const stripIndex = key[PipelineWord.STRIP_INDEX];
         const triangles = topology.startsWith("triangle");
@@ -422,8 +426,8 @@ export class ProgramRenderer {
             vertex: { module: shader(`vertex ${classes.join()}`, () => vertexModuleText(packet, classes)), entryPoint: "vertexMain", constants: constants(packet.vertex.overrides), buffers },
             fragment: {
                 module: stipple
-                    ? shader("stippled fragment", () => stippledShader(packet.fragment.text, stipple, scale, height), stippleName(stipple, scale, height))
-                    : shader("fragment", () => packet.fragment.text),
+                    ? shader(`stippled fragment${copiesName}`, () => stippledShader(fragmentText(), stipple, scale, height), stippleName(stipple, scale, height))
+                    : shader(`fragment${copiesName}`, fragmentText),
                 entryPoint: "fragmentMain", constants: constants(packet.fragment.overrides),
                 targets,
             },
@@ -433,7 +437,7 @@ export class ProgramRenderer {
                 cullMode: flags & PipelineFlag.CULL_FRONT ? "front" : flags & PipelineFlag.CULL_BACK ? "back" : "none",
                 ...(stripIndex ? { stripIndexFormat: stripIndex === 2 ? "uint16" as const : "uint32" as const } : {}),
             },
-            multisample: multisampleState(key[PipelineWord.SAMPLES], key[PipelineWord.COVERAGE], packet.output === "float"),
+            multisample: multisampleState(key[PipelineWord.SAMPLES], key[PipelineWord.COVERAGE], isFloat(0)),
             depthStencil: key[PipelineWord.DEPTH_FORMAT] === 0 ? undefined : {
                 format: this.target!.depthFormat,
                 depthWriteEnabled: (flags & PipelineFlag.DEPTH_WRITE) !== 0,
@@ -460,7 +464,7 @@ function sameBlocks(links: Int32Array, a: number, b: number, count: number, movi
 
 /** GL has factors for the colour and for its alpha, WebGPU one constant: a pipeline that uses both gets the colour. */
 function blendConstant(key: Int32Array): BlendConstant {
-    const uses = (first: number): boolean => (key[PipelineWord.FLAGS] & PipelineFlag.BLEND) !== 0
+    const uses = (first: number): boolean => (key[PipelineWord.FLAGS] & PipelineFlag.EVERY_BLEND) !== 0
         && [PipelineWord.BLEND_SRC_RGB, PipelineWord.BLEND_DST_RGB, PipelineWord.BLEND_SRC_ALPHA, PipelineWord.BLEND_DST_ALPHA]
             .some(word => key[word] === first || key[word] === first + 1);
     return uses(GL_CONSTANT_COLOR) ? BlendConstant.COLOR : uses(GL_CONSTANT_ALPHA) ? BlendConstant.ALPHA : BlendConstant.NONE;

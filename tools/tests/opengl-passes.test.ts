@@ -14,7 +14,7 @@ function recorder() {
     return { log, passes, loads, begun: () => begun };
 }
 const image = (given: Partial<PassTarget> = {}): PassTarget => ({
-    colors: [{} as GPUTextureView], depthStencil: {} as GPUTextureView, format: "rgba8unorm", components: 15, guestW: 4, guestH: 4, scale: 1, renderW: 4, renderH: 4,
+    colors: [{} as GPUTextureView], outputSet: 1, depthStencil: {} as GPUTextureView, format: "rgba8unorm", components: 15, guestW: 4, guestH: 4, scale: 1, renderW: 4, renderH: 4,
     bottomUp: true, samples: 0, images: [], hasColor: true, hasDepthStencil: true, ...given,
 });
 

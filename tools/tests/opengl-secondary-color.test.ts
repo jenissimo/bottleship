@@ -13,11 +13,11 @@ interface ExecutorProbe {
     pipelineCache: Map<string, GPURenderPipeline>;
     prepareDrawData(arena: Float32Array, offset: number, count: number, mode: number, polygon: number): Packed;
     getOrCreatePipeline(device: GPUDevice, cfg: OpenGLPipelineConfig): GPURenderPipeline;
-    buildShaderCode(): string;
+    buildShaderCode(everyOutput?: boolean): string;
 }
 function executor(): ExecutorProbe {
     return Object.assign(Object.create(OpenGLBackendExecutor.prototype), {
-        vertexScratch: new Float32Array(0), expandScratch: new Float32Array(0), pipelineCache: new Map(),
+        vertexScratch: new Float32Array(0), expandScratch: new Float32Array(0), pipelineCache: new Map(), otherModules: { get: (_name: string, make: () => unknown) => make() },
     }) as ExecutorProbe;
 }
 function vertex(arena: Float32Array, index: number, secondary: number[]) {
@@ -55,10 +55,9 @@ test("the actual GPU pipeline descriptor maps secondary RGB to its packed byte r
     g.GPUColorWrite = { RED: 1, GREEN: 2, BLUE: 4, ALPHA: 8, ALL: 15 };
     try {
         let descriptor: GPURenderPipelineDescriptor | undefined;
-        const device = { createRenderPipeline(value: GPURenderPipelineDescriptor) { descriptor = value; return {}; } } as unknown as GPUDevice;
-        const cfg: OpenGLPipelineConfig = { colorFormat: "bgra8unorm", hasDepthStencil: true, samples: 0, coverage: 0, topology: "triangle-list", blendEnabled: false, blendSrc: 1, blendDst: 0,
+        const device = { createShaderModule: () => ({}), createRenderPipeline(value: GPURenderPipelineDescriptor) { descriptor = value; return {}; } } as unknown as GPUDevice;
+        const cfg: OpenGLPipelineConfig = { colorFormat: "bgra8unorm", outputSet: 1, blended: 0, colorMasks: -1, hasDepthStencil: true, samples: 0, coverage: 0, topology: "triangle-list", blendSrc: 1, blendDst: 0,
             depthTest: true, depthWrite: false, depthFunc: 0, cullEnabled: false, cullFace: 0, frontFace: GL_CCW,
-            colorMaskR: true, colorMaskG: true, colorMaskB: true, colorMaskA: true,
             stencilTest: false, stencilFunc: 0, stencilMask: 255, stencilWriteMask: 255, stencilFail: 0, stencilZFail: 0, stencilZPass: 0 };
         const probe = executor();
         const defaultPipeline = probe.getOrCreatePipeline(device, cfg);
@@ -69,6 +68,10 @@ test("the actual GPU pipeline descriptor maps secondary RGB to its packed byte r
         expect(offsetPipeline).not.toBe(defaultPipeline);
         expect(descriptor!.depthStencil!.depthBias).toBe(-2);
         expect(descriptor!.depthStencil!.depthBiasSlopeScale).toBe(-1);
+        expect(probe.getOrCreatePipeline(device, cfg)).toBe(defaultPipeline);
+        // Buffers of the outputs 0 and 2, blending for 2, and no alpha there.
+        probe.getOrCreatePipeline(device, { ...cfg, outputSet: 5, blended: 4, colorMasks: 0x70F });
+        expect(Array.from(descriptor!.fragment!.targets, target => target && [target.format, target.writeMask, target.blend !== undefined])).toEqual([["bgra8unorm", 15, false], null, ["bgra8unorm", 7, true]]);
         expect(probe.getOrCreatePipeline(device, cfg)).toBe(defaultPipeline);
         const buffers = Array.from(descriptor!.vertex.buffers!);
         expect(buffers[0]!.arrayStride).toBe(64);
@@ -133,6 +136,8 @@ test("emitted WGSL adds specular after both textures and before fog while leavin
 
 test("the complete GL shader passes the available real WGSL validator", () => {
     const validator = probeOfflineWgslValidator();
-    const result = validateWgslOffline(executor().buildShaderCode(), validator);
-    expect(result.status, result.diagnostics ?? result.reason).toBe(validator.available ? "passed" : "skipped");
+    for (const everyOutput of [false, true]) {
+        const result = validateWgslOffline(executor().buildShaderCode(everyOutput), validator);
+        expect(result.status, result.diagnostics ?? result.reason).toBe(validator.available ? "passed" : "skipped");
+    }
 });
