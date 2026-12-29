@@ -279,4 +279,13 @@ describe("WGL extensions string", () => {
         expect(m.wgl.swapIntervals).toEqual({});
         expect(m.wgl.currentHglrc).toBe(0);
     });
+
+    test("a function the context does not offer stays absent, although the module registers it under both names", () => {
+        const names = ["wglChoosePixelFormatARB", "wglCreateContextAttribsARB", "glCreateShader", "glVertexAttribPointer", "glLockArraysEXT"];
+        const both = Object.fromEntries(["opengl32", "openglicd"].flatMap((dll, d) =>
+            names.map((name, n) => [`${dll}:${name}`.toLowerCase(), 0x21000100 + (d * names.length + n) * 16])));
+        const h = makeHarness(both);
+        h.makeCurrent();
+        expect(names.filter(name => h.gpa(name))).toEqual(["glLockArraysEXT"]);
+    });
 });
