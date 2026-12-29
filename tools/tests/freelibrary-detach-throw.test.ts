@@ -9,6 +9,9 @@ type CallbackResources = {
     trackPendingCallback(id: number, owner: number, frame: number, source: string): boolean;
 };
 
+/** The routine through which the loader calls DllMain. */
+const GUARD = 0x2500;
+
 for (const failure of ["return stubs", "pending slots"] as const) {
     test(`FreeLibrary retains DLL ownership and rethrows when real callback setup exhausts ${failure}`, async () => {
         const system = System.getInstance();
@@ -50,6 +53,7 @@ for (const failure of ["return stubs", "pending slots"] as const) {
         };
         system.process = {
             moduleRegistry: registry, loader, resetGeneration: 0, dispatcher: { callbackManager: manager },
+            thunkGenerator: { getDataExportAddress: () => GUARD },
             addressSpace: { validateRange: (p: number, n: number) => p > 0 && p + n <= mem.length },
         } as never;
         for (let i = 0; i < mod.name.length; i++) mem[0x100 + i] = mod.name.charCodeAt(i);
@@ -72,8 +76,8 @@ for (const failure of ["return stubs", "pending slots"] as const) {
             expect(pins).toBe(0);
             // The late exception has already installed the guest frame. It must propagate,
             // not masquerade as a normal FALSE return or a CPU restoration.
-            expect(cpu.reg32[4]).toBe(failure === "return stubs" ? 0xc000 : 0xbff0);
-            expect(cpu.instruction_pointer[0]).toBe(failure === "return stubs" ? 0x3000 : mod.baseAddress + mod.entryPoint);
+            expect(cpu.reg32[4]).toBe(failure === "return stubs" ? 0xc000 : 0xbfec);
+            expect(cpu.instruction_pointer[0]).toBe(failure === "return stubs" ? 0x3000 : GUARD);
             expect(cpu.is_jumping).toBe(failure === "pending slots");
             expect(view.getUint32(0xc000, true)).toBe(0x2000);
             expect(manager.getPendingSlotSummary().count).toBe(failure === "return stubs" ? 0 : manager.getPendingSlotSummary().max);

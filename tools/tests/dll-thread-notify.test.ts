@@ -7,7 +7,7 @@
  * turn. The calls are a return chain on the thread's stack, so these pin the exact words a
  * stdcall DllMain sees.
  */
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { SHIPPING_JIT, applyCodegenSwitches } from "../jit-config/shipping.mjs";
@@ -17,6 +17,7 @@ import {
 import type { LoadedPEModule, ModuleRegistry } from "../../src/worker/core/module-registry";
 import { Scheduler } from "../../src/worker/core/scheduler/scheduler";
 import { ThreadState } from "../../src/worker/core/scheduler/types";
+import { System } from "../../src/worker/core/system";
 import { SEH_CATCH_COMPLETION_FUNCID } from "../../src/worker/core/thunking/thunk-memory-manager";
 
 const mod = (name: string, base: number, entry: number, extra: Partial<LoadedPEModule> = {}): LoadedPEModule => ({
@@ -478,12 +479,18 @@ describe("scheduler: thread start and exit", () => {
 
 describe("dispatcher: a load's DLL_PROCESS_ATTACH waits for another thread's notification calls", () => {
     const B = 0x30000000, ENTRY = B + 0x100;
+    /** The routine through which the loader calls DllMain. */
+    const GUARD = 0x21000000;
+    const system = System.getInstance(), previous = { process: system.process, scheduler: system.scheduler };
+    afterEach(() => { Object.assign(system, previous); });
     function fixture() {
         // eslint-disable-next-line @typescript-eslint/no-require-imports
         const { ThunkDispatcher } = require("../../src/worker/core/thunking/thunk-dispatcher");
         const d = new ThunkDispatcher({ add_listener() {} } as any, { getStubById: () => undefined } as any) as any;
         const ram = new WebAssembly.Memory({ initial: 1, maximum: 3 });
         const notify = new DllThreadNotify();
+        system.process = { thunkGenerator: { getDataExportAddress: () => GUARD } } as never;
+        system.scheduler = { dllNotify: notify } as never;
         let tid = 2;
         const calls: number[][] = [];
         const completions: Array<(ret: number) => number | null> = [];
@@ -531,7 +538,7 @@ describe("dispatcher: a load's DLL_PROCESS_ATTACH waits for another thread's not
         expect(f.d.pendingAsyncRestores.length).toBe(1);
         f.notify.release(1);
         f.poll();
-        expect(f.calls).toEqual([[ENTRY, B, 1, 0]]);
+        expect(f.calls).toEqual([[GUARD, ENTRY, B, 1, 0]]);
         expect(f.d.pendingAsyncRestores.length).toBe(0);
         expect(f.completions[0]!(1)).toBe(B);
         expect(f.notify.loaderBusyFor(1)).toBe(false);
@@ -564,12 +571,12 @@ describe("dispatcher: a load's DLL_PROCESS_ATTACH waits for another thread's not
         f.setThread(2); f.poll(); f.poll();
         expect(f.calls).toEqual([]);
         f.setThread(1); f.poll();
-        expect(f.calls).toEqual([[A + 0x100, A, 1, 0]]);
+        expect(f.calls).toEqual([[GUARD, A + 0x100, A, 1, 0]]);
         f.setThread(2); f.poll();
         expect(f.calls.length).toBe(1);
         expect(f.completions[0]!(1)).toBe(A);
         f.poll();
-        expect(f.calls).toEqual([[A + 0x100, A, 1, 0], [ENTRY, B, 1, 0]]);
+        expect(f.calls).toEqual([[GUARD, A + 0x100, A, 1, 0], [GUARD, ENTRY, B, 1, 0]]);
         expect(f.completions[1]!(1)).toBe(B);
         expect(f.d.pendingAsyncRestores.length).toBe(0);
         expect(f.notify.holder()).toBe(-1);
@@ -585,13 +592,13 @@ describe("dispatcher: a load's DLL_PROCESS_ATTACH waits for another thread's not
         f.setThread(1);
         f.load(1, C);
         f.poll();
-        expect(f.calls).toEqual([[C + 0x100, C, 1, 0]]);
+        expect(f.calls).toEqual([[GUARD, C + 0x100, C, 1, 0]]);
         expect(f.completions[0]!(1)).toBe(C);
         f.setThread(2); f.poll();
         expect(f.calls.length).toBe(1);
         f.notify.release(1);
         f.poll();
-        expect(f.calls).toEqual([[C + 0x100, C, 1, 0], [ENTRY, B, 1, 0]]);
+        expect(f.calls).toEqual([[GUARD, C + 0x100, C, 1, 0], [GUARD, ENTRY, B, 1, 0]]);
     });
 
     test("a load from inside the owner's own notification call runs at once (reentrant)", () => {
@@ -599,6 +606,6 @@ describe("dispatcher: a load's DLL_PROCESS_ATTACH waits for another thread's not
         f.notify.acquire(2);
         f.load(2);
         f.poll();
-        expect(f.calls).toEqual([[ENTRY, B, 1, 0]]);
+        expect(f.calls).toEqual([[GUARD, ENTRY, B, 1, 0]]);
     });
 });

@@ -15,11 +15,14 @@ import type { Process } from "../process";
 import type { ThunkResult } from "../thunking/thunk-dispatcher";
 import { Mem } from "../memory/mem-accessor";
 import type { DllInitEntry } from "../pe-loader";
+import { ERROR_DLL_INIT_FAILED, initializeDlls } from "../dll-init";
 import type { GuestCall } from "../thunking/guest-routine";
 import { resolveHleExportAddress } from "../thunking/export-resolver";
 
 const S_OK = 0x00000000;
 const REGDB_E_CLASSNOTREG = 0x80040154;
+/** HRESULT_FROM_WIN32(ERROR_DLL_INIT_FAILED) */
+const HRESULT_DLL_INIT_FAILED = 0x8007045a;
 const COCREATEINSTANCE_STACK_CLEANUP = 20;
 
 /** IClassFactory — {00000001-0000-0000-C000-000000000046} */
@@ -154,7 +157,7 @@ export function* createNativeInprocInRoutine(
             if (!loadLibrary) return REGDB_E_CLASSNOTREG;
             Mem.writeBytes(scratch + pathOffset, pathBytes);
             const loaded = yield { fn: loadLibrary, args: [scratch + pathOffset], tag: "inproc.LoadLibraryW" };
-            if (!loaded) return REGDB_E_CLASSNOTREG;
+            if (!loaded) return System.getInstance().scheduler.getLastError() === ERROR_DLL_INIT_FAILED ? HRESULT_DLL_INIT_FAILED : REGDB_E_CLASSNOTREG;
         }
 
         const getClassObject = process.moduleRegistry.getExportAddress(moduleName, "DllGetClassObject");
@@ -193,16 +196,15 @@ function runDllMainChain(
     process: Process,
     ctx: { esp: number; returnAddr?: number },
     stackCleanup: number,
+    moduleBase: number,
     dllInits: DllInitEntry[],
     mem: Uint8Array,
     args: InprocCoCreateArgs,
     dllPath: string,
     dllGetClassObject: number,
 ): ThunkResult | null {
-    // Each queued DLL_PROCESS_ATTACH holds the loader for other threads until it returned or
-    // will not run; settleDllInits marks the rest on every path that does not run them.
     const callbackManager = process.dispatcher.callbackManager;
-    if (!callbackManager) { settleDllInits(dllInits, 0); return null; }
+    if (!callbackManager) { settleDllInits(dllInits); return null; }
 
     const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
     // Prefer the return address pinned by tryInprocCoCreateInstance (captured before any async
@@ -213,46 +215,26 @@ function runDllMainChain(
         stackCleanup,
         "inproc-DllMain",
     );
-    if (!frameId) { settleDllInits(dllInits, 0); return null; }
+    if (!frameId) { settleDllInits(dllInits); return null; }
 
-    let initIndex = 0;
-    const chainDllMain = (_ret: number): number | null => {
-        settleDllInits(dllInits, initIndex, initIndex + 1);
-        initIndex++;
-        if (initIndex < dllInits.length) {
-            const next = dllInits[initIndex]!;
-            Logger.log(LogCategory.COM,
-                `inproc: DllMain chain ${next.name} @ 0x${next.entryPoint.toString(16)}`);
-            callbackManager.invokeCallback(
-                next.entryPoint,
-                [next.baseAddress, 1, 0],
-                0,
-                chainDllMain,
-                false,
-                "inproc-DllMain",
-                frameId,
-            );
-            return null;
+    let callbackId = 0;
+    const started = initializeDlls(process, moduleBase, dllInits, (fn, fnArgs, complete) => {
+        ({ callbackId } = callbackManager.invokeCallback(fn, fnArgs, 0, complete, false, "inproc-DllMain", frameId));
+        return callbackId !== 0;
+    }, loaded => {
+        if (!loaded) {
+            if (args.ppv) Mem.writeUint32(args.ppv, 0);
+            return HRESULT_DLL_INIT_FAILED;
         }
         beginGuestCreateChain(
             process, callbackManager, frameId, mem, args, dllPath, dllGetClassObject,
         );
         return null;
-    };
-
-    const first = dllInits[0]!;
-    Logger.log(LogCategory.COM,
-        `inproc: DllMain chain start ${first.name} @ 0x${first.entryPoint.toString(16)} (${dllInits.length} total)`);
-    const { callbackId } = callbackManager.invokeCallback(
-        first.entryPoint,
-        [first.baseAddress, 1, 0],
-        0,
-        chainDllMain,
-        false,
-        "inproc-DllMain",
-        frameId,
-    );
-    if (callbackId === 0) settleDllInits(dllInits, 0);
+    });
+    if (!started) {
+        callbackManager.abandonSuspendedFrame(frameId);
+        return null;
+    }
 
     return {
         value: S_OK,
@@ -262,10 +244,10 @@ function runDllMainChain(
     };
 }
 
-/** DllMain(DLL_PROCESS_ATTACH) of dllInits[from..to) returned or will not run. */
-function settleDllInits(dllInits: DllInitEntry[], from: number, to = dllInits.length): void {
+/** DllMain(DLL_PROCESS_ATTACH) of these DLLs will not run. */
+function settleDllInits(dllInits: DllInitEntry[]): void {
     const notify = System.getInstance().scheduler?.dllNotify;
-    for (let i = from; i < Math.min(to, dllInits.length); i++) notify?.noteDllAttached(dllInits[i]!.baseAddress);
+    for (const init of dllInits) notify?.noteDllAttached(init.baseAddress);
 }
 
 /** Continue an in-flight suspended thunk; DllMain completeThunk returns null to stay suspended. */
@@ -531,7 +513,7 @@ async function loadDllThenCreate(
     const getClassObject = process.moduleRegistry.getExportAddress(module.name, "DllGetClassObject");
     if (!getClassObject) {
         Logger.warn(LogCategory.COM, `inproc: ${dllPath} has no DllGetClassObject export`);
-        settleDllInits(dllInits, 0);
+        settleDllInits(dllInits);
         return null;
     }
 
@@ -546,7 +528,7 @@ async function loadDllThenCreate(
             const chainCtx = { esp, returnAddr };
             const r = dllInits.length > 0
                 ? runDllMainChain(
-                    process, chainCtx, COCREATEINSTANCE_STACK_CLEANUP, dllInits,
+                    process, chainCtx, COCREATEINSTANCE_STACK_CLEANUP, module.baseAddress, dllInits,
                     mem, args, dllPath, getClassObject,
                 )
                 : startGuestCreateChain(process, chainCtx, mem, args, dllPath, getClassObject);
