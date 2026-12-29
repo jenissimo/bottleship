@@ -322,6 +322,25 @@ describe("messages between threads on both ABIs", () => {
             expect(heard.sort()).toEqual([["mine", sender.id], ["theirs", owner.id]]);
         });
 
+        if (abi === "i386") test("GetMessage of a thread that is gone takes no messages", async () => {
+            start();
+            const left = async (id: number) => {
+                rig.windows.postMessage(NOBODY, WM_USER, 0, 0, 0, 0, id);
+                await rig.settle();
+                return rig.windows.getMessage(id)?.message;
+            };
+            const ended = await rig.peer("GetMessageA", rig.data(64), 0, 0, 0);
+            rig.endThread(ended.id);
+            await rig.settle();
+            expect(await left(ended.id)).toBe(WM_USER);
+
+            const before = await rig.peer("GetMessageA", rig.data(64), 0, 0, 0);
+            // Another program, which numbers its threads anew. A wait for messages looks around after 4 ms.
+            start();
+            await new Promise(resolve => setTimeout(resolve, 10));
+            expect(await left(before.id)).toBe(WM_USER);
+        });
+
         test("nobody answers for a window that does not exist", async () => {
             start();
             for (const [name, ...rest] of [["SendMessageA"], ["SendMessageTimeoutA", 0, 10, 0], ["SendNotifyMessageA"], ["SendMessageCallbackA", 0, 0]] as Call[]) {

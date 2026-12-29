@@ -112,7 +112,7 @@ describe("winsock idle participant", () => {
         try {
             const covered = savestateParticipants.coveredModules();
             expect([covered.has("wsock32"), covered.has("ws2_32")]).toEqual([true, true]);
-            expect(savestateParticipants.schemas().winsock).toEqual({ version: 2, schemaHash: "43ca4e1da044c1db" });
+            expect(savestateParticipants.schemas().winsock).toEqual({ version: 3, schemaHash: "e3d692c19297dda9" });
             const participant = savestateParticipants.all().find(p => p.id === "winsock")!;
             expect(participant.order).toBe(77);
             expect(participant.capture({} as never)).toEqual(s.capture() as unknown as SaveValue);

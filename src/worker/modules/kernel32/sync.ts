@@ -15,6 +15,7 @@ import { IO_COMPLETION_MODIFY_STATE } from '../../core/resources/system-resource
 import { WAIT_FAILED, WAIT_TIMEOUT, WAIT_BLOCKED_NO_SWITCH, WAIT_IO_COMPLETION, TimerKind } from '../../core/scheduler/types';
 import { Mem } from '../../core/memory/mem-accessor';
 import { dispatchThreadApcs } from '../../core/scheduler/apc-dispatch';
+import { startTimer } from '../../runtime/long-timer';
 import { TimeService } from '../../runtime/time';
 import { setTimerHandler, TIMER_PHASE_DUE, TIMER_PHASE_EVERY } from '../../core/scheduler/timer-wheel';
 import {
@@ -177,11 +178,11 @@ export function waitForCompletionPacket(portHandle: number, timeoutMs: number): 
     if (!key) return Promise.resolve(IO_COMPLETION_ABANDONED);
     return new Promise((resolve) => {
         let settled = false;
-        let timer: ReturnType<typeof setTimeout> | null = null;
+        let stopTimer = () => {};
         const finish = (wake: IoCompletionWake) => {
             if (settled) return;
             settled = true;
-            if (timer !== null) clearTimeout(timer);
+            stopTimer();
             const list = ioCompletionWaiters.get(key);
             const at = list?.indexOf(finish) ?? -1;
             if (list && at >= 0) list.splice(at, 1);
@@ -192,18 +193,17 @@ export function waitForCompletionPacket(portHandle: number, timeoutMs: number): 
         if (!list) ioCompletionWaiters.set(key, (list = []));
         list.push(finish);
         if (timeoutMs !== 0xffffffff) {  // 0xFFFFFFFF = INFINITE
-            timer = setTimeout(() => finish(null), timeoutMs);
+            stopTimer = startTimer(timeoutMs, () => finish(null));
             return;
         }
         // An INFINITE wait is legitimate, but a packet we forget to post turns it into a
         // silent hang with every thread parked. Say so once, so the next one names itself.
-        timer = setTimeout(() => {
-            if (settled) return;
-            timer = null;  // the wait continues; only the warning was one-shot
+        // The wait goes on after it.
+        stopTimer = startTimer(10_000, () => {
             Logger.warn(LogCategory.KERNEL32,
                 `GetQueuedCompletionStatus: a thread has waited 10s on port 0x${portHandle.toString(16)} — ` +
                 `if the guest is stuck, an I/O completion is not being posted for some operation`);
-        }, 10_000);
+        });
     });
 }
 

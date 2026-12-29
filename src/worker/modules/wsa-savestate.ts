@@ -15,7 +15,7 @@ export const WSOCK32_FIELDS = {
 } as const satisfies Record<string, FieldPolicy>;
 
 export const WS2_32_FIELDS = {
-    name: 'transient', exports: 'host', socketTable: 'host', wsaState: 'host', resetAddrInfo: 'host',
+    name: 'transient', exports: 'host', socketTable: 'host', wsaState: 'host',
 } as const satisfies Record<string, FieldPolicy>;
 
 export const WINSOCK_PROCESS_FIELDS = {
@@ -159,7 +159,8 @@ export function restoreWinsockSavestate(process: Process, state: WsaProcessState
 
 export function registerWinsockSavestate(process: Process, state: WsaProcessState): () => void {
     return savestateParticipants.add({
-        id: 'winsock', version: 2, order: 77, covers: ['wsock32', 'ws2_32'], schema: WINSOCK_SCHEMA as unknown as SaveValue,
+        id: 'winsock', version: 3, order: 77, covers: ['wsock32', 'ws2_32'], schema: WINSOCK_SCHEMA as unknown as SaveValue,
+        migrations: { 2: { schemaHash: '43ca4e1da044c1db', migrate: saved => saved } },
         capture: () => {
             try {
                 return captureWinsockSavestate(process, state) as unknown as SaveValue;

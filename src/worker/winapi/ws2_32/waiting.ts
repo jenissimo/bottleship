@@ -1,5 +1,6 @@
 /** How a call on a blocking socket waits: it is tried anew whenever the sockets of the program have changed. */
 import { WSA, WsaFailure, type WsaPacket, type WsaSocketTable } from "../../modules/wsa-network";
+import { startTimer } from "../../runtime/long-timer";
 import { reject } from "./socket-guest";
 
 const wouldBlock = (error: unknown): boolean => error instanceof WsaFailure && error.code === WSA.EWOULDBLOCK;
@@ -26,15 +27,15 @@ export function waitOperation<T>(
     const generation = table.generation, signal = table.blockingSignal;
     if (signal?.aborted) reject(WSA.EINTR);
     return new Promise<T>((resolve, fail) => {
-        let settled = false, checking = false, timer: ReturnType<typeof setTimeout> | undefined;
+        let settled = false, checking = false;
         let pollTimer: ReturnType<typeof setTimeout> | undefined;
-        let unsubscribe = () => {};
+        let unsubscribe = () => {}, stopTimer = () => {};
         const finish = (error?: unknown, value?: T) => {
             if (settled) return;
             settled = true;
             unsubscribe();
             signal?.removeEventListener("abort", abort);
-            clearTimeout(timer);
+            stopTimer();
             clearTimeout(pollTimer);
             if (error) fail(error); else resolve(value!);
         };
@@ -54,10 +55,10 @@ export function waitOperation<T>(
         };
         signal?.addEventListener("abort", abort, { once: true });
         unsubscribe = table.subscribe(check);
-        if (timeout) timer = setTimeout(() => {
+        if (timeout) stopTimer = startTimer(timeout, () => {
             const result = partial?.();
             if (result !== undefined) finish(undefined, result); else finish(new WsaFailure(WSA.ETIMEDOUT));
-        }, timeout);
+        });
         check();
     });
 }

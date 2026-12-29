@@ -13,7 +13,6 @@ import { ThunkImplementation } from "../core/thunking/thunk-dispatcher";
 import { System } from "../core/system";
 import { deliverPendingApcs } from "./kernel32/sync";
 import { Mem } from "../core/memory/mem-accessor";
-import { Marshaler } from "../core/memory/marshaler";
 import { hypercallDataManager } from "../core/cpu/hypercall-data";
 import { WAIT_BLOCKED_NO_SWITCH } from "../core/scheduler/types";
 import {
@@ -21,10 +20,6 @@ import {
     makeSocketExports,
     getWsaProcessState,
     type WsaProcessState,
-    inetAddr,
-    createDnsStubs,
-    createProtoServStubs,
-    createAddrInfoStubs,
     createAsyncLookupStubs,
 } from "./wsa-stub-shared";
 
@@ -40,32 +35,14 @@ export class Ws2_32 implements IModule {
     exports: Record<string, ThunkImplementation> = {};
     private socketTable!: WsaSocketTable;
     private wsaState?: WsaProcessState;
-    private resetAddrInfo: (() => void) | null = null;
 
     initialize(process: Process): void {
         const state = this.wsaState = getWsaProcessState(process);
         if (savestatesEnabled()) registerWinsockSavestate(process, state);
         this.socketTable = state.table;
 
-        const htons = (_ctx: unknown, _mem: unknown, args: number[]) => {
-            const value = args[0] ?? 0;
-            return ((value & 0xff) << 8) | ((value >>> 8) & 0xff);
-        };
-        const htonl = (_ctx: unknown, _mem: unknown, args: number[]) => {
-            const value = args[0] ?? 0;
-            return (
-                ((value & 0xff) << 24) |
-                ((value & 0xff00) << 8) |
-                ((value >>> 8) & 0xff00) |
-                ((value >>> 24) & 0xff)
-            ) >>> 0;
-        };
         const setError = state.setError;
         const socketExports = makeSocketExports(this.socketTable, setError, state.counter, process);
-        const dns = createDnsStubs(process, setError);
-        const protoServ = createProtoServStubs(process, setError);
-        const addrInfo = createAddrInfoStubs(process, setError);
-        this.resetAddrInfo = addrInfo.reset;
         const asyncLookup = createAsyncLookupStubs(setError, process);
 
         const requireStarted = (): boolean => {
@@ -76,22 +53,6 @@ export class Ws2_32 implements IModule {
 
         const publicSockets = new Set(ws2_32Module.functions.map(fn => fn.name));
         Object.assign(this.exports, Object.fromEntries(Object.entries(socketExports).filter(([name]) => publicSockets.has(name))));
-        this.exports["htons"] = htons;
-        this.exports["htonl"] = htonl;
-        this.exports["ntohs"] = htons;
-        this.exports["ntohl"] = htonl;
-        this.exports["inet_addr"] = inetAddr;
-        this.exports["inet_ntoa"] = dns.inetNtoa;
-        this.exports["gethostbyname"] = dns.gethostbyname;
-        this.exports["gethostbyaddr"] = dns.gethostbyaddr;
-        this.exports["gethostname"] = dns.gethostname;
-        this.exports["getprotobyname"] = protoServ.getprotobyname;
-        this.exports["getprotobynumber"] = protoServ.getprotobynumber;
-        this.exports["getservbyname"] = protoServ.getservbyname;
-        this.exports["getservbyport"] = protoServ.getservbyport;
-        this.exports["getaddrinfo"] = addrInfo.getaddrinfo;
-        this.exports["freeaddrinfo"] = addrInfo.freeaddrinfo;
-        this.exports["getnameinfo"] = addrInfo.getnameinfo;
         this.exports["WSAAsyncSelect"] = socketExports.WSAAsyncSelect!;
         this.exports["WSAAsyncGetHostByAddr"] = asyncLookup.WSAAsyncGetHostByAddr;
         this.exports["WSAAsyncGetHostByName"] = asyncLookup.WSAAsyncGetHostByName;
@@ -107,36 +68,36 @@ export class Ws2_32 implements IModule {
         // Ordinal exports — authoritative ws2_32.dll layout: the Berkeley socket functions
         // occupy ordinals 1-23, same numbering wsock32.dll uses (kept in sync so an ordinal
         // import from either DLL gets the same arg count / stack cleanup).
-        this.exports["ord_1"] = socketExports.accept!;        // accept
-        this.exports["ord_2"] = socketExports.bind!;          // bind
-        this.exports["ord_3"] = socketExports.closesocket!;   // closesocket
-        this.exports["ord_4"] = socketExports.connect!;       // connect
-        this.exports["ord_5"] = socketExports.getpeername!;   // getpeername
-        this.exports["ord_6"] = socketExports.getsockname!;   // getsockname
-        this.exports["ord_7"] = socketExports.getsockopt!;    // getsockopt
-        this.exports["ord_8"] = htonl;                        // htonl
-        this.exports["ord_9"] = htons;                        // htons
-        this.exports["ord_10"] = socketExports.ioctlsocket!;  // ioctlsocket
-        this.exports["ord_11"] = inetAddr;                    // inet_addr
-        this.exports["ord_12"] = dns.inetNtoa;                // inet_ntoa
-        this.exports["ord_13"] = socketExports.listen!;       // listen
-        this.exports["ord_14"] = htonl;                       // ntohl (symmetric byte swap)
-        this.exports["ord_15"] = htons;                       // ntohs (symmetric byte swap)
-        this.exports["ord_16"] = socketExports.recv!;         // recv
-        this.exports["ord_17"] = socketExports.recvfrom!;     // recvfrom
-        this.exports["ord_18"] = socketExports.select!;       // select
-        this.exports["ord_19"] = socketExports.send!;         // send
-        this.exports["ord_20"] = socketExports.sendto!;       // sendto
-        this.exports["ord_21"] = socketExports.setsockopt!;   // setsockopt
-        this.exports["ord_22"] = socketExports.shutdown!;     // shutdown
-        this.exports["ord_23"] = socketExports.socket!;       // socket
-        this.exports["ord_51"] = dns.gethostbyaddr;  // gethostbyaddr
-        this.exports["ord_52"] = dns.gethostbyname;  // gethostbyname
-        this.exports["ord_53"] = protoServ.getprotobyname;   // getprotobyname
-        this.exports["ord_54"] = protoServ.getprotobynumber; // getprotobynumber
-        this.exports["ord_55"] = protoServ.getservbyname;    // getservbyname
-        this.exports["ord_56"] = protoServ.getservbyport;    // getservbyport
-        this.exports["ord_57"] = dns.gethostname;    // gethostname
+        this.exports["ord_1"] = socketExports.accept!;
+        this.exports["ord_2"] = socketExports.bind!;
+        this.exports["ord_3"] = socketExports.closesocket!;
+        this.exports["ord_4"] = socketExports.connect!;
+        this.exports["ord_5"] = socketExports.getpeername!;
+        this.exports["ord_6"] = socketExports.getsockname!;
+        this.exports["ord_7"] = socketExports.getsockopt!;
+        this.exports["ord_8"] = socketExports.htonl!;
+        this.exports["ord_9"] = socketExports.htons!;
+        this.exports["ord_10"] = socketExports.ioctlsocket!;
+        this.exports["ord_11"] = socketExports.inet_addr!;
+        this.exports["ord_12"] = socketExports.inet_ntoa!;
+        this.exports["ord_13"] = socketExports.listen!;
+        this.exports["ord_14"] = socketExports.ntohl!;
+        this.exports["ord_15"] = socketExports.ntohs!;
+        this.exports["ord_16"] = socketExports.recv!;
+        this.exports["ord_17"] = socketExports.recvfrom!;
+        this.exports["ord_18"] = socketExports.select!;
+        this.exports["ord_19"] = socketExports.send!;
+        this.exports["ord_20"] = socketExports.sendto!;
+        this.exports["ord_21"] = socketExports.setsockopt!;
+        this.exports["ord_22"] = socketExports.shutdown!;
+        this.exports["ord_23"] = socketExports.socket!;
+        this.exports["ord_51"] = socketExports.gethostbyaddr!;
+        this.exports["ord_52"] = socketExports.gethostbyname!;
+        this.exports["ord_53"] = socketExports.getprotobyname!;
+        this.exports["ord_54"] = socketExports.getprotobynumber!;
+        this.exports["ord_55"] = socketExports.getservbyname!;
+        this.exports["ord_56"] = socketExports.getservbyport!;
+        this.exports["ord_57"] = socketExports.gethostname!;
         this.exports["ord_101"] = this.exports["WSAAsyncSelect"]!;
         this.exports["ord_102"] = asyncLookup.WSAAsyncGetHostByAddr;
         this.exports["ord_103"] = asyncLookup.WSAAsyncGetHostByName;
@@ -240,6 +201,5 @@ export class Ws2_32 implements IModule {
 
     reset(): void {
         this.wsaState?.reset();
-        this.resetAddrInfo?.();
     }
 }

@@ -1,3 +1,4 @@
+import { startTimer } from "../../runtime/long-timer";
 import { DP } from "./session";
 
 export interface SendCompletion {
@@ -12,7 +13,7 @@ export interface SendAdmission { hr: number; id: number; }
 export interface SendQueueLimits { jobs?: number; bytes?: number; }
 interface Job extends QueuedSend {
     id: number; bytes: number; created: number; phase: "queued" | "sending" | "processing" | "completed" | "done";
-    controller: AbortController; timer?: ReturnType<typeof setTimeout>; settled: Promise<void>; settle(): void; completion?: SendCompletion;
+    controller: AbortController; stopTimer?: () => void; settled: Promise<void>; settle(): void; completion?: SendCompletion;
 }
 export class DirectPlaySendQueue {
     private jobs = new Map<number, Job>();
@@ -50,7 +51,7 @@ export class DirectPlaySendQueue {
         const controller = new AbortController();
         const job: Job = { ...send, signal: controller.signal, controller, id, bytes, created: this.clock(), phase: "queued", settled, settle };
         this.jobs.set(id, job); this.bytes += bytes;
-        if (send.timeout) job.timer = setTimeout(() => this.finish(job, DP.TIMEOUT), send.timeout);
+        if (send.timeout) job.stopTimer = startTimer(send.timeout, () => this.finish(job, DP.TIMEOUT));
         if (send.eager) {
             const epoch = this.epoch, result = this.dispatch(job);
             if (typeof result === "number") this.finish(job, result);
@@ -90,13 +91,13 @@ export class DirectPlaySendQueue {
         if (this.drainTimer) clearTimeout(this.drainTimer); this.drainTimer = undefined;
         if (this.completionRetry) clearTimeout(this.completionRetry); this.completionRetry = undefined;
         const jobs = [...this.jobs.values()]; this.jobs.clear(); this.completions = []; this.bytes = 0;
-        for (const job of jobs) { if (job.timer) clearTimeout(job.timer); job.phase = "done"; job.data = () => null; job.settle(); }
+        for (const job of jobs) { job.stopTimer?.(); job.phase = "done"; job.data = () => null; job.settle(); }
         for (const job of jobs) job.controller.abort();
     }
     private finish(job: Job, hr: number): void {
         if (job.phase === "done" || job.phase === "completed") return;
         const epoch = this.epoch;
-        job.phase = "completed"; if (job.timer) clearTimeout(job.timer); job.timer = undefined;
+        job.phase = "completed"; job.stopTimer?.();
         this.bytes -= job.bytes; job.data = () => null;
         if (hr === DP.CANCELLED || hr === DP.TIMEOUT) job.controller.abort();
         if (epoch !== this.epoch) return;
