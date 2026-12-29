@@ -5,6 +5,7 @@
  * Byte offsets: 0 magic, 4 size, 8 frames, 12 largest frame, 16 frames again, 20 width,
  * 24 height, 28/32 frame rate as a fraction, 36 video flags, 40 audio track count; then three
  * dwords per track and one offset per frame plus the end, whose bit 0 marks a key frame.
+ * Revision `k` has one more dword before the tracks.
  */
 
 export const BINK_HEADER_BYTES = 44;
@@ -20,6 +21,8 @@ export interface BinkHeader {
     frameRateDiv: number;
     videoFlags: number;
     audioTracks: number;
+    /** Where the three dwords per track begin. */
+    tracksAt: number;
 }
 
 /** Null when the bytes are not a Bink 1 stream. */
@@ -35,19 +38,28 @@ export function parseBinkHeader(bytes: Uint8Array): BinkHeader | null {
         frameRateDiv: v.getUint32(32, true) || 1,
         videoFlags: v.getUint32(36, true),
         audioTracks: v.getUint32(40, true),
+        tracksAt: BINK_HEADER_BYTES + (bytes[3] === 0x6b /* k */ ? 4 : 0),
     };
 }
 
 /** The frame offsets of a whole stream (frames + 1 of them), or null when the table is cut short. */
 export function readBinkFrameIndex(bytes: Uint8Array, header: BinkHeader): Uint32Array | null {
     if (header.audioTracks > MAX_TRACKS) return null;
-    const start = BINK_HEADER_BYTES + header.audioTracks * BYTES_PER_TRACK;
+    const start = header.tracksAt + header.audioTracks * BYTES_PER_TRACK;
     const count = header.frames + 1;
     if (start + count * 4 > bytes.length) return null;
     const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const index = new Uint32Array(count);
     for (let i = 0; i < count; i++) index[i] = v.getUint32(start + i * 4, true);
     return index;
+}
+
+/** The IDs of the audio tracks in file order: the last of the three dwords per track. */
+export function readBinkTrackIds(bytes: Uint8Array, header: BinkHeader): number[] {
+    const count = header.audioTracks, start = header.tracksAt + count * 8;
+    if (count > MAX_TRACKS || start + count * 4 > bytes.length) return [];
+    const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    return Array.from({ length: count }, (_, i) => v.getUint32(start + i * 4, true));
 }
 
 /** bink.h BinkGetKeyFrame flags. */
@@ -89,6 +101,10 @@ const BINK_OPEN_FRAME_RATE = 0x00001000;
 const BINK_OPEN_IO_PROCESSOR = 0x02000000;
 const BINK_OPEN_IO_SIZE = 0x01000000;
 export const BINK_OPEN_NO_FRAME_BUFFERS = 0x00000400;
+/** Play the tracks BinkSetSoundTrack named instead of the first one. */
+export const BINK_OPEN_SOUND_TRACK = 0x00004000;
+/** BinkSetSoundTrack keeps this many. */
+export const MAX_SELECTED_TRACKS = 32;
 /** Decode the alpha plane; in a file header, the stream has one. */
 export const BINK_OPEN_ALPHA = 0x00100000;
 const BINK_OPEN_GRAYSCALE = 0x00020000;
@@ -114,15 +130,20 @@ export interface BinkOpenOptions {
     /** In place of the rate in the file. */
     frameRate: { rate: number; div: number } | null;
     ioSize: number;
+    /** What BinkSetSoundTrack named; null when it was not called. */
+    tracks: readonly number[] | null;
 }
 
-/** `read` gives a dword of the struct. The program's own file functions are not used: `ownIo` says that it has some. */
-export function readBinkOpenOptions(flags: number, read: (offset: number) => number): BinkOpenOptions & { ownIo: boolean } {
+/** `read` gives a dword of the struct, `readList` some at an address. The program's own file functions are not used: `ownIo` says that it has some. */
+export function readBinkOpenOptions(
+    flags: number, read: (offset: number) => number, readList: (address: number, count: number) => number[],
+): BinkOpenOptions & { ownIo: boolean } {
     const rate = flags & BINK_OPEN_FRAME_RATE ? read(BOO.FrameRate) : NOT_SET, ioSize = flags & BINK_OPEN_IO_SIZE ? read(BOO.IOBufferSize) : NOT_SET;
     return {
         fileOffset: flags & BINK_OPEN_FILE_OFFSET ? read(BOO.FileOffset) + read(BOO.FileOffset + 4) * 2 ** 32 : null,
         frameRate: rate !== NOT_SET ? { rate, div: read(BOO.FrameRateDiv) || 1 } : null,
         ioSize: ioSize !== NOT_SET ? ioSize : 0,
+        tracks: flags & BINK_OPEN_SOUND_TRACK ? readList(read(BOO.TrackNums), Math.min(MAX_SELECTED_TRACKS, read(BOO.TotTracks))) : null,
         ownIo: (flags & BINK_OPEN_IO_PROCESSOR) !== 0 && read(BOO.UserOpen) !== 0,
     };
 }

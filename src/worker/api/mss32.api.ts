@@ -47,6 +47,7 @@ export const mss32Module: ModuleDescriptor = {
         
         // Sample initialization and control
         makeFunc("_AIL_init_sample@4", 1),              // @4 = 1 arg
+        makeFunc("_AIL_init_sample@8", 2),              // Miles 9: sample, format
         makeFunc("_AIL_start_sample@4", 1),              // @4 = 1 arg
         makeFunc("_AIL_stop_sample@4", 1),               // @4 = 1 arg
         makeFunc("_AIL_resume_sample@4", 1),             // @4 = 1 arg
@@ -143,7 +144,8 @@ export const mss32Module: ModuleDescriptor = {
         makeFunc("_AIL_minimum_sample_buffer_size@12", 3),
         makeFunc("_AIL_set_sample_type@12", 3),
         makeFunc("_AIL_sample_buffer_ready@4", 1),
-        makeFunc("_AIL_sample_buffer_info@20", 5),
+        makeFunc("_AIL_sample_buffer_info@20", 5),      // up to Miles 6: sample, pos0*, len0*, pos1*, len1*
+        makeFunc("_AIL_sample_buffer_info@24", 6),      // Miles 9: sample, buffer, pos*, len*, head*, tail*
         makeFunc("_AIL_set_sample_user_data@12", 3),
         makeFunc("_AIL_register_EOB_callback@8", 2),     // (HSAMPLE, AILSAMPLECB), returns previous callback
         makeFunc("_AIL_register_EOS_callback@8", 2),     // (HSAMPLE, AILSAMPLECB)

@@ -1,22 +1,25 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { CTRL_PAN, CTRL_VOLUME, createAudioRingBuffer, getCtrl } from "../../src/audio/audio-ring-buffer";
 import { videoEngine } from "../../src/video/video-engine";
 import { EmulatorConfig } from "../../src/worker/core/emulator-config-manager";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { System } from "../../src/worker/core/system";
-import { BOO, BINK_HEADER_BYTES, BINK_OPEN_FILE_OFFSET, readBinkOpenOptions } from "../../src/worker/modules/bink-header";
+import { BOO, BINK_HEADER_BYTES, BINK_OPEN_FILE_OFFSET, BINK_OPEN_SOUND_TRACK, readBinkOpenOptions } from "../../src/worker/modules/bink-header";
+import { binkPanCentibels, binkVolumeCentibels } from "../../src/worker/modules/bink-sound";
 import { BINK_LAYOUT_V19 } from "../../src/worker/modules/bink-struct";
 import { BinkW32 } from "../../src/worker/modules/binkw32";
 
-const NAME = 0x20, OPTIONS = 0x80, BINK = 0x1000, ERROR = 0x3000, FILE_HANDLE = 0x44;
+const NAME = 0x20, OPTIONS = 0x80, TRACKS = 0xc0, BINK = 0x1000, ERROR = 0x3000, FILE_HANDLE = 0x44;
 const FRAME_RATE = 0x1000, IO_SIZE = 0x01000000, IO_PROCESSOR = 0x02000000, FROM_HANDLE = 0x00800000;
 const undo: (() => void)[] = [];
 afterEach(() => { for (const u of undo.splice(0)) u(); });
 
-/** 12 frames of 64x48 at 30 per second, with `body` bytes behind the header. */
-function stream(body: number): Uint8Array {
+/** 12 frames of 64x48 at 30 per second, with `body` bytes behind the header; the audio tracks begin them. */
+function stream(body: number, trackIds: number[] = []): Uint8Array {
     const bytes = new Uint8Array(BINK_HEADER_BYTES + body).fill(0xee, BINK_HEADER_BYTES), view = new DataView(bytes.buffer);
     bytes.set([0x42, 0x49, 0x4b, 0x69]);
-    for (const [at, value] of [[4, bytes.length - 8], [8, 12], [20, 64], [24, 48], [28, 30], [32, 1], [36, 0], [40, 0]] as const) view.setUint32(at, value, true);
+    for (const [at, value] of [[4, bytes.length - 8], [8, 12], [20, 64], [24, 48], [28, 30], [32, 1], [36, 0], [40, trackIds.length]] as const) view.setUint32(at, value, true);
+    trackIds.forEach((id, i) => view.setUint32(BINK_HEADER_BYTES + trackIds.length * 8 + i * 4, id, true));
     return bytes;
 }
 
@@ -26,6 +29,7 @@ function setup(file: Uint8Array) {
     const allocated = [ERROR, BINK];
     module.initialize({ memory: { alloc: (size: number) => size === 256 ? allocated[0] : allocated[1], free() {} } } as never);
     Object.assign(module, { getMemory: () => mem, ensureLayout: async () => {}, layout: BINK_LAYOUT_V19 });
+    const ring = createAudioRingBuffer(4096, { channels: 2, sampleRate: 44100, bitsPerSample: 16 } as never, false);
     const opened: Uint8Array[] = [], guest = { path: "movies.pak", position: 7 };
     let decoded = 0;
     const spies = [
@@ -47,7 +51,7 @@ function setup(file: Uint8Array) {
         } as never),
         spyOn(videoEngine, "open").mockImplementation(async bytes => { opened.push(bytes); return 1; }),
         spyOn(videoEngine, "getInfo").mockReturnValue({ width: 64, height: 48, frameCount: 12, currentFrame: 1, fps: 30 } as never),
-        spyOn(videoEngine, "getAudioSab").mockReturnValue(null as never),
+        spyOn(videoEngine, "getAudioSab").mockReturnValue(ring),
         spyOn(videoEngine, "doFrame").mockImplementation(() => { decoded++; return true; }),
     ];
     undo.push(() => { for (const spy of spies) spy.mockRestore(); });
@@ -56,6 +60,8 @@ function setup(file: Uint8Array) {
     return {
         module, call, u32, opened, guest,
         decoded: () => decoded,
+        heard: () => ({ volume: getCtrl(ring, CTRL_VOLUME), pan: getCtrl(ring, CTRL_PAN) }),
+        tracks: (...ids: number[]): number => { ids.forEach((id, i) => view.setUint32(TRACKS + i * 4, id, true)); return TRACKS; },
         options: (values: Partial<Record<keyof typeof BOO, number>>): number => {
             mem.fill(0xff, OPTIONS, OPTIONS + 36);
             for (const [name, value] of Object.entries(values)) view.setUint32(OPTIONS + BOO[name as keyof typeof BOO], value, true);
@@ -72,12 +78,13 @@ function setup(file: Uint8Array) {
 describe("BinkOpenWithOptions", () => {
     test("reads a field of the options only when its flag is set", () => {
         const asked: number[] = [], read = (offset: number): number => { asked.push(offset); return offset + 1; };
-        expect(readBinkOpenOptions(0x2000, read)).toEqual({ fileOffset: null, frameRate: null, ioSize: 0, ownIo: false });
+        const list = (address: number, count: number): number[] => [address, count], nothing = { fileOffset: null, frameRate: null, ioSize: 0, ownIo: false, tracks: null };
+        expect(readBinkOpenOptions(0x2000, read, list)).toEqual(nothing);
         expect(asked).toEqual([]);
-        expect(readBinkOpenOptions(BINK_OPEN_FILE_OFFSET | FRAME_RATE | IO_SIZE | IO_PROCESSOR, read))
-            .toEqual({ fileOffset: 1 + 5 * 2 ** 32, frameRate: { rate: 9, div: 13 }, ioSize: 17, ownIo: true });
+        expect(readBinkOpenOptions(BINK_OPEN_FILE_OFFSET | FRAME_RATE | IO_SIZE | IO_PROCESSOR | BINK_OPEN_SOUND_TRACK, read, list))
+            .toEqual({ fileOffset: 1 + 5 * 2 ** 32, frameRate: { rate: 9, div: 13 }, ioSize: 17, ownIo: true, tracks: [29, 25] });
         // -1 is what the library's own defaults say.
-        expect(readBinkOpenOptions(FRAME_RATE | IO_SIZE, () => 0xffffffff)).toEqual({ fileOffset: null, frameRate: null, ioSize: 0, ownIo: false });
+        expect(readBinkOpenOptions(FRAME_RATE | IO_SIZE, () => 0xffffffff, list)).toEqual(nothing);
     });
 
     test("opens a file as BinkOpen does, and says why it cannot", async () => {
@@ -151,6 +158,81 @@ describe("Bink's decode threads", () => {
         expect(decoded()).toBe(2);
         for (const microseconds of [0, 1000, 0xffffffff]) expect(call("_BinkDoFrameAsyncWait@8", BINK, microseconds)).toBe(1);
         expect(call("_BinkDoFrameAsync@12", 0, 0, 1)).toBe(0);
+    });
+});
+
+describe("the sound of a Bink movie", () => {
+    const SILENT = { volume: -10000, pan: 0 }, FULL = { volume: 0, pan: 0 };
+
+    test("has the volumes and pans that the library gives DirectSound", () => {
+        expect([0, 258, 259, 0x4000, 0x7fff, 0x8000, 0x10000, -1].map(binkVolumeCentibels)).toEqual([-10000, -10000, -4208, -609, 0, 0, 0, -10000]);
+        expect([-1, 0, 0x4000, 0x7e00, 0x8000, 0x8200, 0xc000, 0x10000, 0x20000].map(binkPanCentibels)).toEqual([-10000, -10000, -595, 0, 0, 0, 595, 10000, 10000]);
+    });
+
+    test("takes volume and pan with a track from 1.5 on, and without one before", async () => {
+        const { call, heard } = setup(stream(100, [7]));
+        await call("_BinkOpen@8", NAME, 0);
+        expect(heard()).toEqual(FULL);
+        call("_BinkSetVolume@12", BINK, 7, 0x4000);
+        call("_BinkSetPan@12", BINK, 7, 0x4000);
+        expect(heard()).toEqual({ volume: -609, pan: -595 });
+        call("_BinkSetVolume@12", BINK, 0, 0);
+        call("_BinkSetPan@12", BINK, 0, 0);
+        expect(heard()).toEqual({ volume: -609, pan: -595 });
+        call("_BinkSetVolume@8", BINK, 0x7fff);
+        call("_BinkSetPan@8", BINK, 0xc000);
+        expect(heard()).toEqual({ volume: 0, pan: 595 });
+        expect(call("_BinkSetVolume@8", 0, 0)).toBe(0);
+    });
+
+    test("is for a track under the old name of BinkSetVolume too, where the shipped library has it so", async () => {
+        const { module, call, heard } = setup(stream(100, [7]));
+        await call("_BinkOpen@8", NAME, 0);
+        Object.assign(module, { soundAbi: { volumeTakesTrack: true, defaultTracks: [0] } });
+        call("_BinkSetVolume@8", BINK, 0, 0);
+        expect(heard()).toEqual(FULL);
+        call("_BinkSetVolume@8", BINK, 7, 0);
+        expect(heard()).toEqual(SILENT);
+    });
+
+    test("goes off and on without losing its volume", async () => {
+        const { call, heard } = setup(stream(100, [0]));
+        await call("_BinkOpen@8", NAME, 0);
+        call("_BinkSetVolume@8", BINK, 0x4000);
+        expect(call("_BinkSetSoundOnOff@8", BINK, 0)).toBe(0);
+        expect(heard()).toEqual(SILENT);
+        expect(call("_BinkSetSoundOnOff@8", BINK, 1)).toBe(1);
+        expect(heard()).toEqual({ volume: -609, pan: 0 });
+        expect(call("_BinkSetSoundOnOff@8", BINK, 2)).toBe(1);
+        expect(call("_BinkSetSoundOnOff@8", 0, 1)).toBe(0);
+    });
+
+    test("comes from the tracks that BinkSetSoundTrack named, for one movie and when the flag asks for them", async () => {
+        const { module, call, heard, tracks, options } = setup(stream(100, [0, 3]));
+        const open = async (flags: number): Promise<unknown> => { await call("_BinkOpen@8", NAME, flags); return heard(); };
+        expect(await open(BINK_OPEN_SOUND_TRACK)).toEqual(FULL);
+        call("_BinkSetSoundTrack@8", 0, 0);
+        expect(await open(BINK_OPEN_SOUND_TRACK)).toEqual(SILENT);
+        expect(call("_BinkSetSoundOnOff@8", BINK, 1)).toBe(0);
+        expect(await open(BINK_OPEN_SOUND_TRACK)).toEqual(FULL);
+        call("_BinkSetSoundTrack@8", 2, tracks(5, 3));
+        expect(await open(BINK_OPEN_SOUND_TRACK)).toEqual(FULL);
+        call("_BinkSetSoundTrack@4", 5);
+        expect(await open(BINK_OPEN_SOUND_TRACK)).toEqual(SILENT);
+        call("_BinkSetSoundTrack@4", 5);
+        expect(await open(0)).toEqual(FULL);
+        await call("_BinkOpenWithOptions@12", NAME, options({ TotTracks: 1, TrackNums: tracks(9) }), BINK_OPEN_SOUND_TRACK);
+        expect(heard()).toEqual(SILENT);
+        // The release that takes one track begins with none.
+        Object.assign(module, { soundAbi: { volumeTakesTrack: false, defaultTracks: [] } });
+        expect(await open(BINK_OPEN_SOUND_TRACK)).toEqual(SILENT);
+    });
+
+    test("does not exist in a movie without tracks", async () => {
+        const { call, heard } = setup(stream(100));
+        await call("_BinkOpen@8", NAME, 0);
+        expect(call("_BinkSetSoundOnOff@8", BINK, 1)).toBe(0);
+        expect(heard()).toEqual(SILENT);
     });
 });
 

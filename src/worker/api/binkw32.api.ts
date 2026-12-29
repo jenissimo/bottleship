@@ -71,17 +71,14 @@ export const binkw32Module: ModuleDescriptor = {
         makeFunc("_BinkOpenMiles@4", 1),          // HDIGDRIVER
         makeFunc("_BinkOpenDirectSound@4", 1),    // LPDIRECTSOUND (0 = let Bink open one)
         makeFunc("_BinkOpenXAudio2@4", 1),        // IXAudio2* (0 = let Bink open one)
-        // Bink >= 1.9 gave BinkSetVolume a track parameter, and BOTH generations ship. The
-        // decoration is the contract either way — a stdcall export pops exactly what its
-        // `@N` says, and every real binkw32 we have (0.8i, 1.0v, 1.5v) exports `@8` and
-        // RET 8s. Overriding `@8` to pop 12 drifts ESP by 4 in a caller that pushed 8, and
-        // the caller's own RET then jumps into whatever dword the drift exposed: TLJ's
-        // dx_module landed in its heap data and died with no trace back to here.
-        makeFunc("_BinkSetVolume@12", 3),         // 1.9+: handle, trackid, volume
-        makeFunc("_BinkSetVolume@8", 2),          // pre-1.9: handle, volume
-        makeFunc("_BinkSetPan@12", 3),            // handle, trackid, pan
+        // One 1.5 release takes three arguments under the old name: bink-struct.ts, setVolumePops.
+        makeFunc("_BinkSetVolume@12", 3),         // from 1.5: handle, trackid, volume
+        makeFunc("_BinkSetVolume@8", 2),          // up to 1.1: handle, volume
+        makeFunc("_BinkSetPan@12", 3),            // from 1.5: handle, trackid, pan
+        makeFunc("_BinkSetPan@8", 2),             // up to 1.1: handle, pan
         makeFunc("_BinkSetSoundOnOff@8", 2),      // handle, onoff
-        makeFunc("_BinkSetSoundTrack@8", 2),      // tracks, trackIds
+        makeFunc("_BinkSetSoundTrack@8", 2),      // from 1.5: count, trackIds
+        makeFunc("_BinkSetSoundTrack@4", 1),      // up to 1.1: trackid
         makeFunc("_BinkSetVideoOnOff@8", 2),      // handle, onoff
 
         // I/O
