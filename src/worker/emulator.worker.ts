@@ -2066,7 +2066,12 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     bootMark("overlay-opened");
     await system.fileSystem.ensureOverlayIndex();
     const readStoredText = storedTextReader(bundle.manifest.emulator?.codepage ?? 0);
-    if (readStoredText) await system.fileSystem.restoreStoredNames(readStoredText);
+    if (readStoredText) {
+      const readName = (name: string) => readStoredText(name.replace(/\//g, "\\")).replace(/\\/g, "/");
+      await system.fileSystem.restoreStoredNames(readStoredText);
+      bundle.archive.renameEntries(readName);
+      bundle.manifest.entrypoint = readName(bundle.manifest.entrypoint);
+    }
     // Filled after manifest config is applied; AOT versioning depends on CPU flags.
     let aotPrepared: Promise<{ loaded: number; key: string } | { error: string; key?: string }> | null = null;
     // Install the per-game persist/ephemeral policy (#12): ephemeral writes stay in memory, never OPFS.
@@ -2078,7 +2083,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     bootMark("overlay-init-done");
 
     const romRoot = bundle.manifest.rom ?? "assets";
-    const romIndex = buildRomIndex(bundle.archive, romRoot, readStoredText);
+    const romIndex = buildRomIndex(bundle.archive, romRoot);
     system.fileSystem.mountRom(bundle.archive, romRoot, romIndex);
     // Always set the CD redirect (null clears a prior game's redirect — no cross-game leak).
     const cdPath = bundle.manifest.emulator?.cdPath ?? null;

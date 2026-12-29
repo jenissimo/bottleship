@@ -10,16 +10,21 @@ export type StoredTextReader = (text: string) => string;
 
 /**
  * Reads stored text as the program meant it; text that was right all along stays. Null for a page
- * where nothing changed. Give it whole paths, not their components: a backslash can be the second
- * byte of a character.
+ * where nothing changed. Give it whole paths with backslashes, not their components: a backslash
+ * can be the second byte of a character.
  */
 export function storedTextReader(codePage: number): StoredTextReader | null {
     const page = doubleBytePage(codePage);
     if (!page) return null;
     return text => {
         if (!/[^\0-\x7f]/.test(text)) return text;
-        const bytes = encodeAnsiString(text, 1252) as Uint8Array<ArrayBuffer>;
-        if (getCodePageDecoder(1252).decode(bytes) !== text || !page.isValid(bytes)) return text;
+        const bytes = encodeAnsiString(text, 1252) as Uint8Array<ArrayBuffer>, western = getCodePageDecoder(1252).decode(bytes);
+        for (let i = 0; i < text.length; i++) {
+            // ISO 8859-1, which some archive readers use, differs in the C1 controls.
+            if (text.charCodeAt(i) < 0x100) bytes[i] = text.charCodeAt(i);
+            else if (text[i] !== western[i]) return text;
+        }
+        if (!page.isValid(bytes)) return text;
         const read = page.decode(bytes);
         // One sign such as a copyright mark is a half-width kana too, and no name is made of user-defined characters.
         const single = read.length === text.length && !/[^\0-\x7f]{2}/.test(text);

@@ -75,7 +75,7 @@ export class RegistryPersistence {
 
             if (readText) {
                 state.keys = Object.fromEntries(Object.entries(state.keys).map(([path, values]) => [readText(path),
-                    Object.fromEntries(Object.entries(values).map(([key, { name, type, data }]) => [readText(key),
+                    Object.fromEntries(Object.values(values).map(({ name, type, data }) => [readText(name),
                         { name: readText(name), type, data: typeof data === "string" ? readText(data) : data }]))]));
             }
 

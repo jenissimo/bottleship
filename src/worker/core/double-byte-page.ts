@@ -4,8 +4,6 @@
  * call per page; what Windows maps otherwise is listed here, so the tables depend neither on the
  * browser nor on its version of an encoding.
  */
-import type { CodePageDecoder } from './emulator-config-manager';
-
 /** An inclusive range of character codes. */
 type Codes = readonly [first: number, last: number];
 
@@ -70,7 +68,16 @@ const FIRST_TRAIL = 0x40, LAST_TRAIL = 0xFE, SEPARATOR = 0x0A, REPLACEMENT = 0xF
 const FIRST_UNDEFINED = 0xF8F0, LAST_UNDEFINED = 0xF8FF;
 const inRanges = (value: number, ranges: readonly Codes[]) => ranges.some(([first, last]) => value >= first && value <= last);
 
-export class DoubleBytePage implements CodePageDecoder {
+/**
+ * In text that goes back to the guest, a byte that is no character stands as this unit plus the
+ * byte: programs copy and join strings by bytes, half a character at a time as well. No text has
+ * such a unit on its own.
+ */
+const RAW_BYTE = 0xDC00;
+const isRawByte = (text: string, at: number, unit: number): boolean =>
+    unit >= RAW_BYTE + 0x80 && unit <= RAW_BYTE + 0xFF && (text.charCodeAt(at - 1) & 0xFC00) !== 0xD800;
+
+export class DoubleBytePage {
     /** Character code (a byte, or lead byte << 8 | trail byte) to its unit; 0 for a code that is no character. */
     readonly units = new Uint16Array(0x10000);
     /** Unit to its character code; 0 for a unit the page does not have. */
@@ -119,18 +126,17 @@ export class DoubleBytePage implements CodePageDecoder {
         return this.leads[byte] === 1;
     }
 
-    decode(input?: BufferSource): string {
-        if (!input) return '';
-        const bytes = ArrayBuffer.isView(input) ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength) : new Uint8Array(input);
+    /** As MultiByteToWideChar does it, or with `raw` so that `encode` can give all bytes back. */
+    decode(bytes: Uint8Array, raw = false): string {
         const { units, leads, defaultUnit } = this, out = new Uint16Array(bytes.length);
         let length = 0;
         for (let i = 0; i < bytes.length; i++) {
             const byte = bytes[i]!;
             if (!leads[byte]) { out[length++] = units[byte]!; continue; }
             // A lead byte takes the byte after it along, character or not, but never a NUL.
-            const trail = bytes[i + 1] ?? 0;
-            if (trail) i++;
-            out[length++] = (trail && units[byte << 8 | trail]) || defaultUnit;
+            const trail = bytes[i + 1] ?? 0, unit = trail && units[byte << 8 | trail]!;
+            if (unit || (trail && !raw)) i++;
+            out[length++] = unit || (raw ? RAW_BYTE + byte : defaultUnit);
         }
         let text = '';
         for (let at = 0; at < length; at += 4096) {
@@ -152,20 +158,16 @@ export class DoubleBytePage implements CodePageDecoder {
     }
 
     /** The bytes of `text`; a unit that the page does not have becomes the character code `fallback`. */
-    encode(text: string, fallback = 0x3F): Uint8Array {
-        const codes = this.codes, length = text.length;
-        let size = length;
+    encode(text: string, fallback = 0x3F, raw = false): Uint8Array {
+        const codes = this.codes, length = text.length, bytes = new Uint8Array(length * 2);
+        let size = 0;
         for (let i = 0; i < length; i++) {
             const unit = text.charCodeAt(i);
-            if ((codes[unit] || (unit && fallback)) > 0xFF) size++;
+            const code = codes[unit] || (unit && (raw && isRawByte(text, i, unit) ? unit - RAW_BYTE : fallback));
+            if (code > 0xFF) bytes[size++] = code >> 8;
+            bytes[size++] = code;
         }
-        const bytes = new Uint8Array(size);
-        for (let i = 0, at = 0; i < length; i++) {
-            const unit = text.charCodeAt(i), code = codes[unit] || (unit && fallback);
-            if (code > 0xFF) bytes[at++] = code >> 8;
-            bytes[at++] = code;
-        }
-        return bytes;
+        return bytes.slice(0, size);
     }
 
     canEncode(text: string): boolean {

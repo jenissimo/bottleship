@@ -478,12 +478,10 @@ describe("WideCharToMultiByte reports substitution honestly on a multi-byte page
         ["WideCharToMultiByte"]!(ctx, mem, args);
 
     test("a code point the page cannot encode sets lpUsedDefaultChar", () => {
-        // CP932 (Shift-JIS) is multi-byte, so codePageToByteLut has no reverse table for it —
-        // the branch that used to write FALSE without ever testing anything. Hiragana A has
-        // no single-byte encoding, so encodeAnsiString substitutes and the round trip differs.
+        // A multi-byte page has no byte LUT, so the thunk has to look in the page itself.
         EmulatorConfig.getInstance().ansiCodePage = 932;
         const mem = fresh();
-        putWide(mem, SRC, "AあB");
+        putWide(mem, SRC, "A가B");
         new DataView(mem.buffer).setUint32(USED, 0xdeadbeef, true);
         callThunk(mem, [932, 0, SRC, 3, DST, 64, 0, USED]);
         expect(new DataView(mem.buffer).getUint32(USED, true)).toBe(1);

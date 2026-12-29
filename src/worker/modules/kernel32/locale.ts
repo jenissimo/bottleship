@@ -387,7 +387,7 @@ export const exports: Record<string, ThunkImplementation> = {
         const terminator = cbMultiByte === -1 ? mem.indexOf(0, lpMultiByteStr) : -1;
         const end = cbMultiByte !== -1 ? lpMultiByteStr + cbMultiByte : terminator < 0 ? mem.length : terminator + 1;
         const bytes = mem.subarray(lpMultiByteStr, end);
-        const wideStr = getCodePageDecoder(effectiveCp).decode(asBufferSource(bytes));
+        const wideStr = doubleBytePage(effectiveCp)?.decode(bytes) ?? getCodePageDecoder(effectiveCp).decode(asBufferSource(bytes));
         if ((dwFlags & MB_ERR_INVALID_CHARS) && !isValidText(bytes, wideStr, effectiveCp)) {
             setLastError(ERROR_NO_UNICODE_TRANSLATION);
             return 0;
@@ -1661,10 +1661,7 @@ export function registerFastPathLocaleFunctions(dispatcher: HleDispatcher): void
         // Any single-byte code page is a 256-entry table (built once from that page's own
         // decoder); UTF-8 keeps its ASCII-subset path below. Naming individual pages here
         // is what left every non-Western title on the allocating slow path.
-        const config = EmulatorConfig.getInstance();
-        const effectiveCp = codePage === 0 ? config.ansiCodePage
-                          : codePage === 1 ? config.oemCodePage
-                          : codePage;
+        const effectiveCp = resolveCodePage(codePage);
         localeFastPathStats.lastCodePage = effectiveCp;
         const cpLut = effectiveCp === 65001 ? null : codePageToUnicodeLut(effectiveCp);
         if (!cpLut && effectiveCp !== 65001) {
@@ -1769,10 +1766,7 @@ export function registerFastPathLocaleFunctions(dispatcher: HleDispatcher): void
         }
         if (cchWC < 0 && cchWC !== -1) { localeFastPathStats.wctmbBail.badLength++; return null; }
 
-        const config = EmulatorConfig.getInstance();
-        const effectiveCp = codePage === 0 ? config.ansiCodePage
-                          : codePage === 1 ? config.oemCodePage
-                          : codePage;
+        const effectiveCp = resolveCodePage(codePage);
         const rev = codePageToByteLut(effectiveCp);
         if (!rev) { localeFastPathStats.wctmbBail.noCodePageLut++; return null; }
 

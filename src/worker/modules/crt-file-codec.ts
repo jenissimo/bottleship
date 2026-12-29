@@ -20,7 +20,7 @@ export function decodeCrtFileChar(bytes: Uint8Array, codePage: number): number |
     if (codePage === 0) return bytes.length === 1 ? bytes[0] : null;
     if (codePage === 1361) return null; // Johab has no browser decoder; never substitute CP1252.
     const page = doubleBytePage(codePage);
-    if (page) return page.isValid(bytes) ? page.decode(asBufferSource(bytes)).charCodeAt(0) : null;
+    if (page) return page.isValid(bytes) ? page.decode(bytes).charCodeAt(0) : null;
     let s: string;
     try {
         s = (codePage === 65001 ? strictUtf8 : getCodePageDecoder(codePage)).decode(asBufferSource(bytes));

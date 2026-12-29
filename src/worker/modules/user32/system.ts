@@ -2607,7 +2607,7 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
 
     exports['CharNextA'] = (_ctx, mem, args) => charNext(mem, getAnsiCodePage(), args[0]! >>> 0);
     // LPSTR CharNextExA(WORD CodePage, LPCSTR lpCurrentChar, DWORD dwFlags)
-    exports['CharNextExA'] = (_ctx, mem, args) => charNext(mem, args[0]! & 0xFFFF, args[1]! >>> 0);
+    exports['CharNextExA'] = (_ctx, mem, args) => charNext(mem, (args[0]! & 0xFFFF) || getAnsiCodePage(), args[1]! >>> 0);
 
     // LPWSTR CharNextW(LPCWSTR lpsz) — one UTF-16 code unit, and a pointer that stops
     // ON the terminator rather than walking past it (a caller's loop ends on == prev).
@@ -2621,7 +2621,7 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
     // LPSTR CharPrevA(LPCSTR start, LPCSTR current)
     exports['CharPrevA'] = (_ctx, mem, args) => charPrev(mem, getAnsiCodePage(), args[0]! >>> 0, args[1]! >>> 0);
     // LPSTR CharPrevExA(WORD CodePage, LPCSTR lpStart, LPCSTR lpCurrentChar, DWORD dwFlags)
-    exports['CharPrevExA'] = (_ctx, mem, args) => charPrev(mem, args[0]! & 0xFFFF, args[1]! >>> 0, args[2]! >>> 0);
+    exports['CharPrevExA'] = (_ctx, mem, args) => charPrev(mem, (args[0]! & 0xFFFF) || getAnsiCodePage(), args[1]! >>> 0, args[2]! >>> 0);
 
     // LPWSTR CharPrevW(LPCWSTR start, LPCWSTR current)
     exports['CharPrevW'] = (_ctx, _mem, args) => {

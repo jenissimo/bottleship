@@ -5,6 +5,7 @@
  */
 import type { ThunkImplementation, X86Context } from "../core/thunking/thunk-dispatcher";
 import { EmulatorConfig, getCodePageDecoder } from "../core/emulator-config-manager";
+import { doubleBytePage } from "../core/double-byte-page";
 import { type ArrayVaListReader, formatCLazy, variadicArgs, VaListReader } from "./crt-format";
 import { CrtAccessFault, readCrtWString, withCrtAccessFault } from "./crt-checked-strings";
 import { readCrtUint8 } from "./crt-guest-access";
@@ -114,12 +115,20 @@ function readCrtFormatString(ptr: number, wide: boolean, precision: number | nul
     // A private streaming decoder keeps an access fault from retaining decoder state.
     const codepage = getCodePageDecoder(EmulatorConfig.getInstance().ansiCodePage);
     const decoder = codepage instanceof TextDecoder ? new TextDecoder(codepage.encoding) : null;
-    const byte = new Uint8Array(1);
+    const byte = new Uint8Array(1), page = doubleBytePage(EmulatorConfig.getInstance().ansiCodePage);
     let text = "";
     for (let i = 0; i < 0x100000; i++) {
         const address = ptr + i, value = readCrtUint8(address);
         if (value === null) throw new CrtAccessFault(address);
         if (value === 0) return (text + (decoder?.decode() ?? "")).slice(0, precision);
+        if (page?.isLead(value)) {
+            const trail = readCrtUint8(address + 1);
+            if (trail === null) throw new CrtAccessFault(address + 1);
+            text += page.decode(Uint8Array.of(value, trail)).charAt(0);
+            if (trail) i++;
+            if (text.length >= precision) return text;
+            continue;
+        }
         byte[0] = value;
         text += decoder ? decoder.decode(byte, {stream: true}) : codepage.decode(byte);
         if (text.length >= precision) return text.slice(0, precision);

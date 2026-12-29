@@ -209,9 +209,13 @@ export function isKnownCodePage(codePage: number): boolean {
     return codePage in CP_TO_ENCODING || codePage in CP_TO_LUT || doubleBytePage(codePage) !== null;
 }
 
+const asBytes = (input?: BufferSource): Uint8Array =>
+    !input ? new Uint8Array(0) : ArrayBuffer.isView(input) ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength) : new Uint8Array(input);
+
 /**
  * Get a decoder for the given Windows code page.
- * Falls back to windows-1252 for unknown code pages.
+ * Falls back to windows-1252 for unknown code pages. Bytes that are no character of a
+ * double-byte page survive the way back through `encodeAnsiString`.
  * Uses a LUT-backed decoder for DOS code pages the browser doesn't support.
  */
 export function getCodePageDecoder(codePage: number): CodePageDecoder {
@@ -221,8 +225,11 @@ export function getCodePageDecoder(codePage: number): CodePageDecoder {
         if (lut) {
             decoder = new LutDecoder(lut);
         } else {
+            const page = doubleBytePage(codePage);
             // A byte order mark is a character to MultiByteToWideChar.
-            decoder = doubleBytePage(codePage) ?? new TextDecoder(CP_TO_ENCODING[codePage] ?? 'windows-1252', { ignoreBOM: true });
+            decoder = page
+                ? { decode: input => page.decode(asBytes(input), true) }
+                : new TextDecoder(CP_TO_ENCODING[codePage] ?? 'windows-1252', { ignoreBOM: true });
         }
         decoderCache.set(codePage, decoder);
     }
@@ -264,7 +271,7 @@ export function encodeAnsiString(str: string, codePage: number): Uint8Array {
         return new TextEncoder().encode(str);
     }
     const doubleByte = doubleBytePage(codePage);
-    if (doubleByte) return doubleByte.encode(str);
+    if (doubleByte) return doubleByte.encode(str, undefined, true);
     let table = encoderCache.get(codePage);
     if (!table) {
         table = buildReverseTable(codePage);

@@ -3033,7 +3033,8 @@ class OpfsOverlay {
             };
             if (handle.move) return handle.move(to.dirHandle, to.name);
             const copy = await (await to.dirHandle.getFileHandle(to.name, { create: true })).createWritable();
-            await (await handle.getFile()).stream().pipeTo(copy);
+            await copy.write(await handle.getFile());
+            await copy.close();
             await from.dirHandle.removeEntry(from.name);
         });
     }

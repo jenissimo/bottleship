@@ -13,7 +13,6 @@ import { CachedSource, computeAdaptiveMaxBytes } from "./cached-source";
 import { SabIoSource } from "./sab-io-source";
 import { Logger, LogCategory } from "../../core/logger";
 import { WgbCache } from "./wgb-cache";
-import type { StoredTextReader } from "./stored-text";
 import { shouldPersistBundleUrl } from "./wgb-cache-policy";
 
 /**
@@ -549,8 +548,7 @@ export function checkAudioIndex(manifest: Pick<WgbManifest, "audioIndex">, archi
     if (orphan) throw new Error(`This bundle's audio member ${orphan.name} has no valid row in ${ref.member}.`);
 }
 
-/** `readName` corrects the names of the archive in place, so that every later reader sees the same ones. */
-export function buildRomIndex(archive: ZipArchive, romRoot: string, readName?: StoredTextReader | null): Map<string, ZipEntry> {
+export function buildRomIndex(archive: ZipArchive, romRoot: string): Map<string, ZipEntry> {
     const normalized = normalizeZipPath(romRoot);
     const prefix = normalized.endsWith("/") ? normalized : `${normalized}/`;
     const index = new Map<string, ZipEntry>();
@@ -562,9 +560,7 @@ export function buildRomIndex(archive: ZipArchive, romRoot: string, readName?: S
     for (const entry of archive.listEntries()) {
         const entryName = normalizeZipPath(entry.name);
         if (!entryName.startsWith(prefix) || entry.isDirectory || isWgbLayerMember(entry.name) || entryName === WGB_BLOCK_INDEX_ENTRY || entryName === WGB_AUDIO_INDEX_ENTRY) continue;
-        const stored = entryName.slice(prefix.length);
-        const rel = readName ? readName(stored.replace(/\//g, "\\")).replace(/\\/g, "/") : stored;
-        if (rel !== stored) entry.name = prefix + rel;
+        const rel = entryName.slice(prefix.length);
         index.set(rel, entry);
     }
     if (index.size === 0) {

@@ -336,6 +336,17 @@ export class ZipArchive {
         return Array.from(this.entries.values());
     }
 
+    /** Each entry gets the name that `read` makes of its own, unless another entry has it. */
+    renameEntries(read: (name: string) => string): void {
+        const entries = new Map<string, ZipEntry>();
+        for (const entry of this.entries.values()) {
+            const name = read(entry.name);
+            if (!this.entries.has(name)) entry.name = name;
+            entries.set(entry.name, entry);
+        }
+        this.entries = entries;
+    }
+
     async init(): Promise<void> {
         const size = this.source.size;
         const tailSize = Math.min(size, MAX_EOCD_SEARCH);
