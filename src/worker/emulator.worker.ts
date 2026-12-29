@@ -2423,6 +2423,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     system.onReExecRequest = requestSelfReExec;
     system.executableName = exeName;
     system.executablePath = executablePath;
+    system.fileSystem.programDir = executablePath.slice(0, executablePath.lastIndexOf("\\") + 1);
     // The shim engine matches a process to its database entry when it starts: this boot's
     // image selects its own VirtualRegistry redirects (seeds and persisted keys above are the
     // hive's real contents and were never redirected).
