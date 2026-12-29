@@ -1084,7 +1084,7 @@ export function runModalDialog(
         return result.callbackId !== 0;
     };
 
-    const pumpScheduler = createPumpScheduler();
+    const pumpScheduler = createPumpScheduler(pumpThreadId);
     const schedulePump = (delayMs: number): void => pumpScheduler.schedule(pumpStep, delayMs);
     /**
      * The pump can no longer deliver messages. DialogBoxParam's caller is suspended in

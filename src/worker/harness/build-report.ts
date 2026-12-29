@@ -5,6 +5,7 @@
 
 import { serializeCpu, serializeThreads, proc, symbolize, guestMem, sys } from "./serialize";
 import { assessAwaitingInput, type AwaitingInputThread, type AwaitingInputVerdict } from "./awaiting-input";
+import { modalPumpThreadIds } from "../modules/user32/modal-dialog-state";
 import { windows } from "../modules/user32/shared-state";
 import { faultRecorder } from "../core/memory/fault-recorder";
 import { getWasmGrowthStats, type WasmGrowthStats } from "../core/cpu/cpu-views";
@@ -326,7 +327,7 @@ function moduleAtEip(eip: number): string | null {
 
 function buildAwaitingInput(threads: ReturnType<typeof serializeThreads>): AwaitingInputVerdict | null {
     const list = (threads as { threads?: AwaitingInputThread[] } | null)?.threads ?? [];
-    return assessAwaitingInput(list, sys().windowManager?.messageWaiterThreadIds() ?? [], windows);
+    return assessAwaitingInput(list, [...sys().windowManager?.messageWaiterThreadIds() ?? [], ...modalPumpThreadIds()], windows);
 }
 
 /** Build the harness-grade incident report while guest state is still live. */

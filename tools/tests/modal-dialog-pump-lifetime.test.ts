@@ -13,6 +13,7 @@ import {
     activeDialogs,
     createPumpScheduler,
     hasWaitingModalPump,
+    modalPumpThreadIds,
     resetDialogPumps,
 } from '../../src/worker/modules/user32/modal-dialog-state';
 import { finalizeWindowDestroy, registerRemovedTimerHook } from '../../src/worker/modules/user32/shared-state';
@@ -108,6 +109,14 @@ describe('modal dialog pump lifetime', () => {
         pump.schedule(() => {}, 8);
         resetDialogPumps();
         expect(hasWaitingModalPump()).toBe(false);
+    });
+
+    test('the report names the threads that wait in a dialog', async () => {
+        const outer = createPumpScheduler(1), inner = createPumpScheduler(1), other = createPumpScheduler(4);
+        for (const pump of [outer, inner, other]) pump.schedule(() => {}, 0);
+        expect(modalPumpThreadIds()).toEqual([1, 4]);
+        await tick();
+        expect(modalPumpThreadIds()).toEqual([]);
     });
 
     test('teardown clears the active-dialog registry', () => {
