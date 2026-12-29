@@ -26,10 +26,6 @@ describe("crt-vc9-io", () => {
             fseek: () => 0,
             ftell: () => 42,
             filelength: () => 100,
-            malloc: (n) => {
-                const p = 0x2000;
-                return p + n;
-            },
             writeCString: (ptr, value) => {
                 for (let i = 0; i < value.length; i++) mem[ptr + i] = value.charCodeAt(i) & 0xff;
                 mem[ptr + value.length] = 0;
@@ -47,28 +43,6 @@ describe("crt-vc9-io", () => {
         // the real one. The old entry scanned an empty string: every fscanf consumed nothing
         // and The Longest Journey's speech headers parsed as garbage (no voice-over).
         expect(exports["fscanf"]).toBeUndefined();
-    });
-
-    test("asctime formats struct tm", () => {
-        const tm = 0x100;
-        Mem.writeUint32(tm + 0, 5);
-        Mem.writeUint32(tm + 4, 30);
-        Mem.writeUint32(tm + 8, 14);
-        Mem.writeUint32(tm + 12, 12);
-        Mem.writeUint32(tm + 16, 5);
-        Mem.writeUint32(tm + 20, 126);
-        const ptr = exports["asctime"]!(null as any, mem, [tm]);
-        expect(ptr).toBeGreaterThan(0);
-        const text = host.readCString(ptr);
-        expect(text).toContain("Jun");
-        expect(text).toContain("2026");
-    });
-
-    test("_time64 writes timer and returns low dword", () => {
-        const timer = 0x200;
-        const lo = exports["_time64"]!(null as any, mem, [timer]);
-        expect(lo).toBeGreaterThan(0);
-        expect(Mem.readUint32(timer)).toBe(lo);
     });
 
     test("_findfirst64i32 writes bounded finddata64i32 layout", () => {

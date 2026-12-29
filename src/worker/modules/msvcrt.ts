@@ -15,6 +15,7 @@ import { scanCString, scanWString, findString } from './crt-string-scan';
 import type { Vc6LocaleSnapshot } from "./crt-cpp-locale-vc6";
 import { System } from "../core/system";
 import { shutdownProcess } from "./kernel32/process/process";
+import { VIRTUAL_CURRENT_PROCESS_ID } from "./kernel32/process/virtual-process-manager";
 import { exports as fileIo } from "./kernel32/file-io";
 import { VfsFileHandle, type VirtualFileSystem } from "../runtime/filesystem/vfs";
 import {
@@ -39,7 +40,7 @@ import { ensureNativeQsort } from "./crt-qsort";
 import { ensureNativeCBsearch } from "./crt-cbsearch";
 import { LARGE_IO_TRACE_ENABLED, traceLargeRead } from "../core/diagnostics/large-io-trace";
 import { CRT_LOCK_COUNT, registerVc9AbiExports, type Vc9AbiState } from "./crt-vc9-abi";
-import { captureVc9IoStatics, openFindHandleCount, registerVc9IoExports, resetVc9TimeStatics, restoreVc9IoStatics, fillStatStruct, STAT32_OFFSETS, type Vc9IoStatics } from "./crt-vc9-io";
+import { captureVc9IoStatics, openFindHandleCount, registerVc9IoExports, restoreVc9IoStatics, fillStatStruct, STAT32_OFFSETS, type Vc9IoStatics } from "./crt-vc9-io";
 import { unixTimeOf } from "../runtime/filesystem/file-time";
 import { registerVc9SetjmpExports } from "./crt-vc9-setjmp";
 import { CI_X87_LEAVES, registerCrtMathExports } from "./crt-math";
@@ -60,6 +61,8 @@ import { registerCrtCheckedPathExports } from "./crt-checked-path";
 import { commitClosedFile, registerCrtPathExports } from "./crt-path";
 import { registerCrtSeh3Exports } from "./crt-seh3";
 import { registerCrtCheckedCopyExports } from "./crt-checked-copy";
+import { crtErrorText, CRT_ERROR_BUFFER_UNITS, registerCrtErrorTextExports } from "./crt-error-text";
+import { allocateCrtGuestData, crtGuestDataAddress, type CrtGuestDataField } from "./crt-guest-data";
 import { registerCrtNumberTextExports } from "./crt-number-text";
 import { registerCrtVc8Exports } from "./crt-vc8";
 import { CTYPE_MASK } from "./crt-char-stubs";
@@ -114,6 +117,7 @@ export const MSVCRT_BOOT_ADDRESSES = [
     'commodeAddr', 'acmdlnAddr', 'arg0Addr', 'argvVectorAddr', 'argcAddr', 'argvPtrVarAddr', 'dosErrnoAddr', 'mbctypeAddr',
     'ehPrologAddr', 'environVarAddr', 'iobAddr', 'pioinfoAddr', 'badioinfoAddr', 'lcCodepageAddr', 'osVerVarsAddr',
     'acmdlnVarAddr', 'adjustFdivAddr', 'hugeValAddr', 'qsortCodeAddr', 'bsearchCodeAddr', 'exceptionClassesAddr',
+    'guestDataAddr',
 ] as const;
 
 export const MSVCRT_FIELDS = {
@@ -127,6 +131,7 @@ export const MSVCRT_FIELDS = {
     controlFpDnBits: 'save', tempnamCounter: 'save', exitHandlers: 'save', exitChainRunning: 'transient', fdNext: 'save', fds: 'save',
     fdHandles: 'transient', handleFds: 'transient', dbgStrCap: 'transient', acmdlnVarAddr: 'derive', adjustFdivAddr: 'derive',
     hugeValAddr: 'derive', qsortCodeAddr: 'derive', bsearchCodeAddr: 'derive', exceptionClassesAddr: 'derive', exceptionClasses: 'host', crtAllocations: 'save',
+    guestDataAddr: 'derive',
     localeAddr: 'save', currentLocale: 'save', lconvAddr: 'save', fileStreams: 'save', nextFilePtr: 'save', useRealFileStructs: 'save',
     sbhThreshold: 'save', stringState: 'host', vc9AbiState: 'host', signalState: 'host',
 } as const satisfies Record<string, FieldPolicy>;
@@ -182,8 +187,8 @@ export const MSVCRT_SCHEMA = {
     environmentBlock: ['ptr', 'values'],
     signals: stateKeys<CrtSignalStatics>({ handlers: true, purecallHandler: true }),
     signalRow: ['signal', 'handler'],
-    time: stateKeys<CrtTimeStatics>({ gmtimeBuf: true, localtimeBuf: true, ctimeBuf: true }),
-    vc9Io: stateKeys<Vc9IoStatics>({ nextFindHandle: true, asctimeBuf: true, localtime64Buf: true }),
+    time: stateKeys<CrtTimeStatics>({ gmtimeBuf: true, localtimeBuf: true, textBuf: true, wideTextBuf: true }),
+    vc9Io: stateKeys<Vc9IoStatics>({ nextFindHandle: true }),
     state: stateKeys<MsvcrtState>({
         randSeed: true, envpVectorAddr: true, tmpnamBuf: true, appType: true, userMathErrHandler: true, newHandlerPtr: true,
         newMode: true, strerrorBuf: true, lockTable: true, sbhThreshold: true, signals: true, crtDbgFlag: true, controlFpDnBits: true, tempnamCounter: true, exitHandlers: true,
@@ -198,6 +203,16 @@ export const MSVCRT_SCHEMA = {
 /** What a snapshot of version 3 or older does not have. */
 // @transient(constant)
 const ADDED_IN_4 = { sbhThreshold: 0, signals: NO_SIGNALS as unknown as SaveValue };
+
+/** A snapshot of version 5 or older as one of version 6, where the time functions share fewer buffers. */
+function migrateTimeBuffers(saved: SaveValue, added: Record<string, SaveValue> = {}): SaveValue {
+    const old = saved as Record<string, Record<string, SaveValue>>;
+    const { gmtimeBuf, localtimeBuf, ctimeBuf } = old.time!;
+    return {
+        ...old, ...added, vc9Io: { nextFindHandle: old.vc9Io!.nextFindHandle! },
+        time: { gmtimeBuf: gmtimeBuf!, localtimeBuf: localtimeBuf!, textBuf: ctimeBuf!, wideTextBuf: 0 },
+    };
+}
 
 export class Msvcrt implements IModule {
     name = "msvcrt";
@@ -340,6 +355,7 @@ export class Msvcrt implements IModule {
     private qsortCodeAddr = 0;
     private bsearchCodeAddr = 0;
     private exceptionClassesAddr = 0;
+    private guestDataAddr = 0;
     private readonly exceptionClasses = new CrtExceptions({ alloc: bytes => this.malloc(bytes), free: at => this.free(at) });
     private readonly crtAllocations = new Map<number, number>();
     private stringState: CrtStringState | null = null;
@@ -470,12 +486,14 @@ export class Msvcrt implements IModule {
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'msvcrt', version: 5, order: 7, covers: ['msvcrt'], schema: MSVCRT_SCHEMA as unknown as SaveValue,
+            id: 'msvcrt', version: 7, order: 7, covers: ['msvcrt'], schema: MSVCRT_SCHEMA as unknown as SaveValue,
             migrations: {
-                1: { schemaHash: '1f2216ea6607ed22', migrate: saved => ({ ...(saved as Record<string, SaveValue>), files: [], streams: [], lockTable: 0, ...ADDED_IN_4 }) },
-                2: { schemaHash: '50c26570761fd01a', migrate: saved => ({ ...(saved as Record<string, SaveValue>), lockTable: 0, ...ADDED_IN_4 }) },
-                3: { schemaHash: '38e054dda3e267b5', migrate: saved => ({ ...(saved as Record<string, SaveValue>), ...ADDED_IN_4 }) },
-                4: { schemaHash: 'b1242f7b447a004f', migrate: saved => saved },
+                1: { schemaHash: '1f2216ea6607ed22', migrate: saved => migrateTimeBuffers(saved, { files: [], streams: [], lockTable: 0, ...ADDED_IN_4 }) },
+                2: { schemaHash: '50c26570761fd01a', migrate: saved => migrateTimeBuffers(saved, { lockTable: 0, ...ADDED_IN_4 }) },
+                3: { schemaHash: '38e054dda3e267b5', migrate: saved => migrateTimeBuffers(saved, ADDED_IN_4) },
+                4: { schemaHash: 'b1242f7b447a004f', migrate: saved => migrateTimeBuffers(saved) },
+                5: { schemaHash: 'badf0eddc3dac6e5', migrate: saved => migrateTimeBuffers(saved) },
+                6: { schemaHash: 'dd68b34ff8a9738f', migrate: saved => saved },
             },
             capture: () => {
                 try {
@@ -507,9 +525,11 @@ export class Msvcrt implements IModule {
         exports["calloc"] = (ctx, mem, args) => this.calloc(args[0] ?? 0, args[1] ?? 0);
         exports["_calloc_dbg"] = (ctx, mem, args) => this.calloc(args[0] ?? 0, args[1] ?? 0);
         exports["_calloc"] = (ctx, mem, args) => this.calloc(args[0] ?? 0, args[1] ?? 0);
+        exports["_calloc_crt"] = exports["calloc"];
         exports["realloc"] = (ctx, mem, args) => this.realloc(args[0] ?? 0, args[1] ?? 0);
         exports["_realloc_dbg"] = (ctx, mem, args) => this.realloc(args[0] ?? 0, args[1] ?? 0);
         exports["_realloc"] = (ctx, mem, args) => this.realloc(args[0] ?? 0, args[1] ?? 0);
+        exports["_realloc_crt"] = exports["realloc"];
 
         exports["memset"] = (ctx, mem, args) => this.memset(args[0] ?? 0, args[1] ?? 0, args[2] ?? 0);
         exports["memcpy"] = (ctx, mem, args) => this.memcpy(args[0] ?? 0, args[1] ?? 0, args[2] ?? 0);
@@ -561,9 +581,8 @@ export class Msvcrt implements IModule {
         registerCrtTimeExports(exports, {
             process: this.process,
             writeUint16: (addr, value) => this.writeUint16(addr, value),
-            writeCString: (ptr, value) => this.writeCString(ptr, value),
             setErrno: (e) => { this.setErrno(e); },
-            timezoneMinutes: () => Math.trunc(((Mem.readUint32(this.timezoneState!.timezone) ?? 0) | 0) / 60),
+            timezone: () => this.timezoneState!,
         });
 
         // /GZ stack-check stub — no-op in HLE (release builds omit calls).
@@ -696,7 +715,12 @@ export class Msvcrt implements IModule {
             setErrno: (e) => { this.setErrno(e); },
         });
 
-        registerCrtCheckedCopyExports(exports, { setErrno: (e) => { this.setErrno(e); } });
+        registerCrtCheckedCopyExports(exports, {
+            setErrno: (e) => { this.setErrno(e); },
+            memcpy: (d, s, n) => this.memcpy(d, s, n),
+            memmove: (d, s, n) => this.memmove(d, s, n),
+            memset: (d, v, n) => this.memset(d, v, n),
+        });
 
         // --- String functions (see crt-string.ts) ---
         this.stringState = registerCrtStringExports(exports, {
@@ -892,8 +916,14 @@ export class Msvcrt implements IModule {
         exports["fputwc"] = (ctx, mem, args) => this.writeFileValue(args[0] ?? 0, args[1] ?? 0, true);
         exports["ungetwc"] = (ctx, mem, args) => this.ungetwc(args[0] ?? 0, args[1] ?? 0);
         exports["tmpfile"] = () => this.tmpfile();
-        exports["_strerror"] = (ctx, mem, args) => this.strerrorWithPrefix(args[0] ?? 0);
-        exports["strerror"] = (ctx, mem, args) => this.strerror(args[0] ?? 0);
+        registerCrtErrorTextExports(exports, {
+            errno: () => this.errno(),
+            setErrno: (e) => { this.setErrno(e); },
+            readCString: (p, max) => this.readCString(p, max),
+            narrowBuffer: () => this.strerrorBuf ||= this.process.memory.alloc(CRT_ERROR_BUFFER_UNITS, "THUNK_DATA", "rw"),
+            guestData: (field) => this.guestData(field),
+        });
+        exports["_getpid"] = () => VIRTUAL_CURRENT_PROCESS_ID;
 
         // --- Character classification ---
         exports["isalpha"] = (ctx, mem, args) => this.ischartype(args[0] ?? 0, CTYPE_MASK.isalpha);
@@ -1009,7 +1039,6 @@ export class Msvcrt implements IModule {
             exitProcess: (c) => this.exitProcess(c),
             terminateProcess: (c, r) => this.terminateProcess(c, r),
             getcwd: (b, m) => pathFns.getcwd(b, m),
-            memmove: (d, s, c) => this.memmove(d, s, c),
             computeCtypeFlags: (ch) => this.computeCtypeFlags(ch),
             ischartype: (ch, mask) => this.ischartype(ch, mask),
             lockTable: () => this.lockTable ||= this.allocateLockTable(),
@@ -1106,7 +1135,6 @@ export class Msvcrt implements IModule {
         // Zero addresses so ensureRuntimeStorage re-allocates after reset freed the memory
         // — including the CRT's static time scratch, which lives in other modules.
         resetCrtTimeStatics();
-        resetVc9TimeStatics();
         resetCrtConvStatics();
         this.timezoneState = null;
         this.errnoAddr = 0;
@@ -1139,6 +1167,7 @@ export class Msvcrt implements IModule {
         this.qsortCodeAddr = 0;
         this.bsearchCodeAddr = 0;
         this.exceptionClassesAddr = 0;
+        this.guestDataAddr = 0;
         this.localeAddr = 0;
         this.lconvAddr = 0;
 
@@ -1434,9 +1463,21 @@ export class Msvcrt implements IModule {
         if (this.exceptionClassesAddr === 0) this.exceptionClassesAddr = this.exceptionClasses.publish(this.process);
         this.exceptionClasses.registerDataExports(this.process);
 
+        tg.registerDataExport("msvcrt", "_sys_nerr", this.guestData("sysNerr"));
+        tg.registerDataExport("msvcrt", "_sys_errlist", this.guestData("sysErrlist"));
+
         Logger.log(LogCategory.SYSTEM,
             `MSVCRT data exports: _acmdln var=0x${this.acmdlnVarAddr.toString(16)} -> str=0x${this.acmdlnAddr.toString(16)}, ` +
             `_adjust_fdiv=0x${this.adjustFdivAddr.toString(16)}, _environ=0x${this.environVarAddr.toString(16)}`);
+    }
+
+    private guestData(field: CrtGuestDataField): number {
+        this.guestDataAddr ||= allocateCrtGuestData(bytes => this.process.memory.alloc(bytes, "THUNK_DATA", "rw"));
+        return crtGuestDataAddress(this.guestDataAddr, field);
+    }
+
+    private errno(): number {
+        return this.errnoAddr ? (Mem.readInt32(this.errnoAddr) ?? 0) : 0;
     }
 
     private setErrno(value: number): boolean {
@@ -1512,42 +1553,15 @@ export class Msvcrt implements IModule {
         return Msvcrt.DBCS_CODE_PAGES.has(cp) ? cp : 0;
     }
 
-    private strerrorMessage(errnoVal: number): string {
-        switch (errnoVal) {
-            case 1: return "Operation not permitted";
-            case 2: return "No such file or directory";
-            case 5: return "Input/output error";
-            case 9: return "Bad file descriptor";
-            case 12: return "Cannot allocate memory";
-            case 13: return "Permission denied";
-            case 17: return "File exists";
-            case 18: return "No more files";
-            case 22: return "Invalid argument";
-            case 28: return "No space left on device";
-            case 34: return "Result too large";
-            default: return `Unknown error (${errnoVal})`;
-        }
-    }
-
     private allocateLockTable(): number {
         const bytes = 4 * CRT_LOCK_COUNT, table = this.process.memory.alloc(bytes, "THUNK_DATA", "rw");
         Mem.writeBytes(table, new Uint8Array(bytes));
         return table;
     }
 
-    private strerror(errnum: number): number {
-        const msg = this.strerrorMessage(errnum);
-        if (!this.strerrorBuf) {
-            this.strerrorBuf = this.process.memory.alloc(128, "THUNK_DATA", "rw");
-        }
-        this.writeCString(this.strerrorBuf, msg);
-        return this.strerrorBuf >>> 0;
-    }
-
     private perror(prefixPtr: number): void {
         const prefix = prefixPtr ? this.readCString(prefixPtr, 512) : "";
-        const errnoVal = this.errnoAddr ? (Mem.readUint32(this.errnoAddr) ?? 0) : 0;
-        const msg = this.strerrorMessage(errnoVal);
+        const msg = crtErrorText(this.errno());
         const line = prefix ? `${prefix}: ${msg}` : msg;
         Logger.warn(LogCategory.SYSTEM, `perror: ${line}`);
     }
@@ -3475,20 +3489,6 @@ export class Msvcrt implements IModule {
     /** Normal termination removes the temporary files tmpfile created and nobody closed. */
     async cleanupProcessFiles(): Promise<void> {
         await Promise.all(Array.from(this.temporaryFiles.keys(), (path) => this.deleteTemporaryFile(path)));
-    }
-
-    /** _strerror: "<prefix>: <message>\n", or "<message>\n" for a NULL prefix (prefix <= 94 chars). */
-    private strerrorWithPrefix(prefixPtr: number): number {
-        const errnum = this.errnoAddr ? (Mem.readInt32(this.errnoAddr) ?? 0) : 0;
-        let prefix = "";
-        if (prefixPtr) {
-            prefix = this.readCString(prefixPtr, 95);
-            if (prefix.length > 94) throw new Error("_strerror: prefix exceeds 94 characters");
-        }
-        const text = `${prefix ? `${prefix}: ` : ""}${this.strerrorMessage(errnum)}\n`;
-        if (!this.strerrorBuf) this.strerrorBuf = this.process.memory.alloc(128, "THUNK_DATA", "rw");
-        this.writeCString(this.strerrorBuf, text);
-        return this.strerrorBuf >>> 0;
     }
 
     private readFileValue(filePtr: number, wide: boolean): number | Promise<ThunkResult> {
