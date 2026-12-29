@@ -4,6 +4,7 @@ import type { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { guestViews } from "./client-arrays";
 import { GL_FLOAT, GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE, MAX_UNIFORM_BUFFER_BINDINGS } from "./constants";
 import type { OpenGLContext } from "./context";
+import { matrixUniformRuns, type DerivedRun } from "./derived-values";
 import {
     componentOffsets, STAGE_BIT, typeName, type GlslType, type LinkedProgram, type ShaderStage, type UniformEntry,
 } from "./glsl";
@@ -56,6 +57,8 @@ export interface GLExecutable {
     /** Texture unit of each texture slot. */
     readonly units: Int32Array;
     readonly blockBindings: Int32Array;
+    /** What the default block takes from the context before every draw. */
+    readonly derived: readonly DerivedRun[];
     /** Changes with `words`. */
     version: number;
     /** Changes with `units` and `blockBindings`. */
@@ -109,6 +112,7 @@ export function createExecutable(
         words, floats: new Float32Array(words.buffer),
         units: new Int32Array(program.textures.length),
         blockBindings: Int32Array.from(program.blocks, ({ initialBinding }) => initialBinding),
+        derived: matrixUniformRuns(uniforms),
         version: 1, bindingVersion: 1,
     };
     for (const { name, values } of program.initialValues) {

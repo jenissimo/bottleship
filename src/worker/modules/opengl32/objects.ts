@@ -1,6 +1,7 @@
 /** The objects a program creates by name, what is bound of them, and how a call reports an error. */
 
 import { Mem } from "../../core/memory/mem-accessor";
+import { createGLAssembly, type GLAssembly } from "./assembly-programs";
 import type { GLArrayPointer, OpenGLContext } from "./context";
 import { guestViews } from "./client-arrays";
 import { GL_FLOAT, GL_NO_ERROR, MAX_UNIFORM_BUFFER_BINDINGS } from "./constants";
@@ -143,6 +144,7 @@ export interface GLObjects {
     /** Shaders and programs share their names. */
     readonly shaders: GLNames<GLShader | GLProgram>;
     program: GLProgram | null;
+    readonly assembly: GLAssembly;
     /** Nothing but names: a fence is signalled from the start. */
     readonly fences: GLNames<never>;
 }
@@ -181,6 +183,7 @@ export function createGLObjects(): GLObjects {
         attributeClasses: new Uint8Array(MAX_VERTEX_ATTRIBS),
         shaders: new GLNames(),
         program: null,
+        assembly: createGLAssembly(),
         fences: new GLNames(),
     };
 }

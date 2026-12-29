@@ -5,6 +5,10 @@
 
 import type { FieldPolicy } from "../../savestate/participant";
 import type { SaveValue } from "../../savestate/value-codec";
+import { assembleProgram } from "./arb";
+import {
+    createAssemblyProgram, createGLAssembly, reserveVectors, type GLAssembly, type GLAssemblyProgram, type GLAssemblyTarget,
+} from "./assembly-programs";
 import type { GLArrayPointer, OpenGLContext } from "./context";
 import type { ShaderStage } from "./glsl";
 import {
@@ -26,8 +30,32 @@ export const GL_OBJECTS_FIELDS = {
     attributeClasses: "save",
     shaders: "save",
     program: "save",
+    assembly: "save",
     fences: "save",
 } as const satisfies Record<keyof GLObjects, FieldPolicy>;
+
+export const GL_ASSEMBLY_FIELDS = {
+    vertex: "save",
+    fragment: "save",
+    programs: "save",
+    errorPosition: "save",
+    errorString: "save",
+    links: "derive",
+} as const satisfies Record<keyof GLAssembly, FieldPolicy>;
+
+export const GL_ASSEMBLY_TARGET_FIELDS = {
+    standard: "save",
+    program: "save",
+    environment: "save",
+} as const satisfies Record<keyof GLAssemblyTarget, FieldPolicy>;
+
+export const GL_ASSEMBLY_PROGRAM_FIELDS = {
+    name: "save",
+    stage: "save",
+    source: "save",
+    assembled: "derive",
+    locals: "save",
+} as const satisfies Record<keyof GLAssemblyProgram, FieldPolicy>;
 
 /** The bytes are guest memory, which is saved anyway. */
 export const GL_BUFFER_FIELDS = {
@@ -106,6 +134,7 @@ export const GL_EXECUTABLE_FIELDS = {
     floats: "derive",
     units: "save",
     blockBindings: "save",
+    derived: "derive",
     version: "derive",
     bindingVersion: "derive",
 } as const satisfies Record<keyof GLExecutable, FieldPolicy>;
@@ -133,6 +162,13 @@ interface SavedProgram extends Pick<GLProgram, "name" | "linked" | "validated" |
     };
 }
 
+interface SavedAssemblyProgram extends Pick<GLAssemblyProgram, "name" | "stage" | "source"> { locals: Uint32Array }
+interface SavedAssembly extends Pick<GLAssembly, "errorPosition" | "errorString"> {
+    /** Of both targets, the default ones first. */
+    programs: SavedAssemblyProgram[];
+    targets: { stage: ShaderStage; program: number; environment: Uint32Array }[];
+}
+
 interface SavedObjects {
     /** Names without an object, in the order of `namesOf`. */
     reserved: number[][];
@@ -147,9 +183,38 @@ interface SavedObjects {
     shaders: (Pick<GLShader, "name" | "type" | "source" | "compiledSource" | "deleted">)[];
     programs: SavedProgram[];
     program: number;
+    assembly: SavedAssembly;
 }
 
-const namesOf = ({ buffers, vertexArrays, shaders, fences }: GLObjects) => [buffers, vertexArrays, shaders, fences] as GLNames<unknown>[];
+const namesOf = ({ buffers, vertexArrays, shaders, fences, assembly }: GLObjects) =>
+    [buffers, vertexArrays, shaders, fences, assembly.programs] as GLNames<unknown>[];
+
+const targetsOf = ({ vertex, fragment }: GLAssembly): GLAssemblyTarget[] => [vertex, fragment];
+
+const saveAssembly = (assembly: GLAssembly): SavedAssembly => ({
+    errorPosition: assembly.errorPosition, errorString: assembly.errorString,
+    programs: [...targetsOf(assembly).map(({ standard }) => standard), ...assembly.programs]
+        .map(({ name, stage, source, locals }) => ({ name, stage, source, locals: locals.words.slice() })),
+    targets: targetsOf(assembly).map(({ standard, program, environment }) =>
+        ({ stage: standard.stage, program: program.name, environment: environment.words.slice() })),
+});
+
+function restoreAssembly(assembly: GLAssembly, { errorPosition, errorString, programs, targets }: SavedAssembly): void {
+    for (const { name, stage, source, locals } of programs) {
+        const program = name ? createAssemblyProgram(name, stage) : assembly[stage].standard;
+        if (name) assembly.programs.set(name, program);
+        program.source = source;
+        program.assembled = source ? assembleProgram(stage, source).program : null;
+        reserveVectors(program.locals, locals.length / 4);
+        program.locals.words.set(locals);
+    }
+    for (const { stage, program, environment } of targets) {
+        assembly[stage].program = assembly.programs.get(program) ?? assembly[stage].standard;
+        assembly[stage].environment.words.set(environment);
+    }
+    assembly.errorPosition = errorPosition;
+    assembly.errorString = errorString;
+}
 
 export function saveObjects(objects: GLObjects): SaveValue {
     const vertexArrays = [objects.defaultVertexArray, ...objects.vertexArrays];
@@ -181,6 +246,7 @@ export function saveObjects(objects: GLObjects): SaveValue {
             executable: program.executable && saveExecutable(program.executable),
         })),
         program: objects.program?.name ?? 0,
+        assembly: saveAssembly(objects.assembly),
     };
     return saved as unknown as SaveValue;
 }
@@ -255,6 +321,7 @@ export function restoreObjects(ctx: OpenGLContext, value: SaveValue): void {
     }
     const current = objects.shaders.get(saved.program);
     objects.program = current?.kind === "program" ? current : null;
+    restoreAssembly(objects.assembly, saved.assembly);
     namesOf(objects).forEach((names, i) => { for (const name of saved.reserved[i]) names.reserve(name); });
 }
 
@@ -264,6 +331,12 @@ export function objectsOfOldState(objects: GLObjects, context: Readonly<Record<s
     const arrays = [context.vertexArray, context.normalArray, context.colorArray, ...context.texCoordArrays as SaveValue[]];
     saved.vertexArrays[0].fixed = arrays.map(array => ({ ...array as unknown as SavedFixedArray, buffer: -1 }));
     return saved as unknown as SaveValue;
+}
+
+/** Gives a save from before version 14 the state of assembly programs that nobody touched. */
+export function withAssembly(value: SaveValue): SaveValue {
+    const saved = value as unknown as SavedObjects;
+    return { ...saved, reserved: [...saved.reserved, []], assembly: saveAssembly(createGLAssembly()) } as unknown as SaveValue;
 }
 
 /** Gives a save from before version 13, which had two sets of coordinates and nothing behind them, every array. */

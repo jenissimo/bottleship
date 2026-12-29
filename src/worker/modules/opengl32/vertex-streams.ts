@@ -27,7 +27,8 @@ export interface ProgramInput {
 }
 
 export function inputsOf({ attributes, vertexInputs }: LinkedProgram): ProgramInput[] {
-    const legacy = new Set(attributes.filter(({ name }) => name.startsWith("gl_")).map(({ location }) => location));
+    // `vertex.attrib[n]` of an assembly program is a generic attribute.
+    const legacy = new Set(attributes.filter(({ name }) => /^gl_(?!arb)/.test(name)).map(({ location }) => location));
     return vertexInputs.map(({ attribute, components }) => ({ attribute, components, legacy: legacy.has(attribute) }));
 }
 

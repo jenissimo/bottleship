@@ -43,7 +43,9 @@ const UNREAD: Readonly<Record<string, string>> = {
     glClientWaitSync: "a fence is signalled from the start",
 };
 /** Arguments that get a handler as far as its number. */
-const FIRST: Readonly<Record<string, readonly number[]>> = { glTexGend: [0x2000, 0x2500], glWaitSync: [1, 0] };
+const FIRST: Readonly<Record<string, readonly number[]>> = {
+    glTexGend: [0x2000, 0x2500], glWaitSync: [1, 0], glProgramEnvParameter4dARB: [0x8620, 0], glProgramLocalParameter4dARB: [0x8620, 0],
+};
 
 test("a handler reads both dwords of every 64-bit argument, and nothing behind its last one", () => {
     const r = openGLRig(openglIcdModule.functions.map(({ name }) => name));
