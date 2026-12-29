@@ -5,10 +5,14 @@ import { createGLAssembly, type GLAssembly } from "./assembly-programs";
 import type { GLClientAttributeStack } from "./attribute-stack";
 import type { GLArrayPointer, OpenGLContext } from "./context";
 import { guestViews } from "./client-arrays";
-import { GL_FLOAT, GL_NO_ERROR, GL_UNSIGNED_BYTE, MAX_TEXTURE_COORDS, MAX_UNIFORM_BUFFER_BINDINGS, MAX_VERTEX_ATTRIBS } from "./constants";
+import {
+    GL_BACK, GL_COLOR_ATTACHMENT0, GL_FLOAT, GL_NO_ERROR, GL_UNSIGNED_BYTE, MAX_COLOR_ATTACHMENTS, MAX_TEXTURE_COORDS, MAX_UNIFORM_BUFFER_BINDINGS, MAX_VERTEX_ATTRIBS,
+} from "./constants";
+import { WINDOW_TARGET, type GLAttachment, type GLDrawTarget } from "./draw-target";
 import type { GLExecutable } from "./uniforms";
 import type { ShaderUnit } from "./glsl";
 import type { GLBufferCopy } from "./frame-data";
+import type { GLTextureObject } from "./texture-object";
 
 export interface GLBuffer {
     readonly name: number;
@@ -101,6 +105,19 @@ export interface GLProgram {
     deleted: boolean;
 }
 
+/** Name 0 is the window, which has no attachments. */
+export interface GLFramebuffer {
+    readonly name: number;
+    readonly color: (GLAttachment | null)[];
+    depth: GLAttachment | null;
+    stencil: GLAttachment | null;
+    /** glDrawBuffer and glReadBuffer of this object; the context shows those of the bound ones. */
+    drawBuffer: number;
+    readBuffer: number;
+    /** What draws write to, null after a change until something asks. */
+    target: GLDrawTarget | null;
+}
+
 /** One name space of objects. A generated name is taken, but names no object until its first bind. */
 export class GLNames<T> {
     private next = 1;
@@ -150,6 +167,13 @@ export interface GLObjects {
     readonly assembly: GLAssembly;
     /** Nothing but names: a fence is signalled from the start. */
     readonly fences: GLNames<never>;
+    readonly framebuffers: GLNames<GLFramebuffer>;
+    readonly defaultFramebuffer: GLFramebuffer;
+    drawFramebuffer: GLFramebuffer;
+    readFramebuffer: GLFramebuffer;
+    /** Textures of the context with the name as an id below zero. */
+    readonly renderbuffers: GLNames<GLTextureObject>;
+    renderbuffer: GLTextureObject | null;
 }
 
 const fixedArray = (size = 4): GLArrayPointer => ({ size, type: GL_FLOAT, stride: 0, pointer: 0, buffer: null, address: 0, enabled: false });
@@ -169,8 +193,16 @@ export function createVertexArray(name: number): GLVertexArray {
     };
 }
 
+export function createFramebuffer(name: number): GLFramebuffer {
+    const buffer = name ? GL_COLOR_ATTACHMENT0 : GL_BACK;
+    return {
+        name, color: Array.from({ length: MAX_COLOR_ATTACHMENTS }, () => null), depth: null, stencil: null,
+        drawBuffer: buffer, readBuffer: buffer, target: name ? null : WINDOW_TARGET,
+    };
+}
+
 export function createGLObjects(): GLObjects {
-    const defaultVertexArray = createVertexArray(0);
+    const defaultVertexArray = createVertexArray(0), defaultFramebuffer = createFramebuffer(0);
     const attributeBits = new Uint32Array(MAX_VERTEX_ATTRIBS * 4);
     const attributeFloats = new Float32Array(attributeBits.buffer);
     for (let i = 0; i < MAX_VERTEX_ATTRIBS; i++) attributeFloats[i * 4 + 3] = 1;
@@ -189,6 +221,12 @@ export function createGLObjects(): GLObjects {
         program: null,
         assembly: createGLAssembly(),
         fences: new GLNames(),
+        framebuffers: new GLNames(),
+        defaultFramebuffer,
+        drawFramebuffer: defaultFramebuffer,
+        readFramebuffer: defaultFramebuffer,
+        renderbuffers: new GLNames(),
+        renderbuffer: null,
     };
 }
 

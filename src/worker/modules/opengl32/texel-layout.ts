@@ -13,7 +13,9 @@ import {
 } from "./constants";
 
 /** Named by the GPU format that takes the texels as they are. */
-export type TexelLayout = "rgba8unorm" | "bc1-rgba-unorm" | "bc2-rgba-unorm" | "bc3-rgba-unorm";
+export type TexelLayout = "rgba8unorm" | "bc1-rgba-unorm" | "bc2-rgba-unorm" | "bc3-rgba-unorm" | typeof DEPTH_LAYOUT;
+/** Depth and stencil, which only the renderer has: an image with it never has texels here. */
+export const DEPTH_LAYOUT = "depth24plus-stencil8";
 
 /** The layout that texels of a compressed format are kept in. */
 export function compressedLayout(internalFormat: number): TexelLayout {
@@ -25,7 +27,7 @@ export function compressedLayout(internalFormat: number): TexelLayout {
     }
 }
 
-export const isBlocks = (layout: TexelLayout): boolean => layout !== "rgba8unorm";
+export const isBlocks = (layout: TexelLayout): boolean => layout !== "rgba8unorm" && layout !== DEPTH_LAYOUT;
 
 /** A row of texels, or of blocks. */
 export const rowBytes = (layout: TexelLayout, width: number): number =>

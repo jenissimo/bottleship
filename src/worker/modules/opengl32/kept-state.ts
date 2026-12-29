@@ -9,6 +9,7 @@ import {
     GL_DRAW_BUFFER, GL_FLOAT, GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE, GL_READ_BUFFER, GL_UNSIGNED_INT, GL_UNSIGNED_SHORT, MAX_PIXEL_MAP_TABLE,
 } from "./constants";
 import type { OpenGLContext } from "./context";
+import { setDrawBuffer, setReadBuffer } from "./framebuffers";
 import { fail } from "./objects";
 import { argument, component, SUFFIX_TYPES } from "./vertex-arrays";
 
@@ -25,11 +26,6 @@ const GL_PIXEL_MAP_I_TO_I_SIZE = 0x0CB0;
 const INDEX_MAPS = 2;
 /** Maps that an index chooses from. */
 const MAPS_BY_INDEX = 6;
-
-/** Colour buffers of a window with a back buffer and without a right side: GL_NONE, GL_FRONT_LEFT, GL_BACK_LEFT, GL_FRONT, GL_BACK, GL_LEFT, GL_FRONT_AND_BACK. */
-const BUFFERS: readonly number[] = [0, 0x0400, 0x0402, 0x0404, 0x0405, 0x0406, 0x0408];
-/** GL_FRONT_RIGHT, GL_BACK_RIGHT, GL_RIGHT and four auxiliary buffers. */
-const MISSING_BUFFERS: readonly number[] = [0x0401, 0x0403, 0x0407, 0x0409, 0x040A, 0x040B, 0x040C];
 
 /** State that GL keeps as integers; null for a name this file does not know. */
 export function keptIntegers(ctx: OpenGLContext, pname: number): number | readonly number[] | null {
@@ -107,17 +103,12 @@ export function createKeptStateExports(ctx: OpenGLContext): Record<string, Thunk
             return 0;
         },
         glDrawBuffer: (_c, _m, args) => {
-            const buffer = args[0] >>> 0;
-            if (!BUFFERS.includes(buffer)) return fail(ctx, MISSING_BUFFERS.includes(buffer) ? GL_INVALID_OPERATION : GL_INVALID_ENUM);
-            ctx.drawBuffer = buffer;
-            return 0;
+            const error = setDrawBuffer(ctx, args[0] >>> 0);
+            return error ? fail(ctx, error) : 0;
         },
         glReadBuffer: (_c, _m, args) => {
-            const buffer = args[0] >>> 0;
-            // The last one, GL_FRONT_AND_BACK, is not one buffer to read from.
-            if (!BUFFERS.slice(0, -1).includes(buffer)) return fail(ctx, MISSING_BUFFERS.includes(buffer) ? GL_INVALID_OPERATION : GL_INVALID_ENUM);
-            ctx.readBuffer = buffer;
-            return 0;
+            const error = setReadBuffer(ctx, args[0] >>> 0);
+            return error ? fail(ctx, error) : 0;
         },
         glPolygonStipple: (_c, _m, args) => {
             const pattern = readBits(ctx, args[0] >>> 0, 32, 32);

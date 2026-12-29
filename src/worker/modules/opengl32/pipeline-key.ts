@@ -23,13 +23,16 @@ export const enum PipelineWord {
     STENCIL_READ_MASK, STENCIL_WRITE_MASK,
     /** Bits of the floats. */
     OFFSET_FACTOR, OFFSET_UNITS,
+    /** The target: ColorFormat and written components of every output (OUTPUT_BITS each), and DepthFormat. */
+    COLOR_FORMATS, COLOR_MASKS, DEPTH_FORMAT,
     STREAMS,
     /** Strides of the streams, one word for each vertex input (packVertexInput), one of TEXTURE_FLAG for each texture. */
     LAYOUT,
 }
 
 export const enum PipelineFlag {
-    COLOR_MASK = 15,
+    /** The target has its lowest row first, as images have it and the window does not. */
+    BOTTOM_UP = 1,
     BLEND = 16, DEPTH_TEST = 32, DEPTH_WRITE = 64, STENCIL_TEST = 128,
     CULL_FRONT = 256, CULL_BACK = 512, FRONT_CW = 1024,
     /** Back faces take gl_BackColor. */

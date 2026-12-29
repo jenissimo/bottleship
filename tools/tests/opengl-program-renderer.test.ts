@@ -208,3 +208,29 @@ test("the slope of a polygon offset follows the resolution, other pipelines do n
     g.frame(undefined, { scale: 2 });
     expect(g.made.pipelines.map(({ depthStencil }) => depthStencil!.depthBiasSlopeScale)).toEqual([0, 2, 4]);
 });
+
+test("a pipeline is made for the images that a frame buffer object has", () => {
+    const g = makeRenderer(), RENDERBUFFER = 0x8D41, FRAMEBUFFER = 0x8D40;
+    const generate = (kind: string): number => { g.call(`glGen${kind}`, 1, SCRATCH); return g.view.getUint32(SCRATCH, true); };
+    const last = (): GPURenderPipelineDescriptor => { g.draw(); g.frame(); g.next(); return g.made.pipelines.at(-1)!; };
+    g.call("glEnable", 0x0B44);
+    const window = last();
+    expect([window.primitive!.frontFace, window.depthStencil!.format, [...window.fragment!.targets].map(target => target!.format)]).toEqual(["ccw", "depth24plus-stencil8", ["bgra8unorm"]]);
+
+    g.call("glBindFramebuffer", FRAMEBUFFER, generate("Framebuffers"));
+    g.call("glBindRenderbuffer", RENDERBUFFER, generate("Renderbuffers"));
+    g.call("glRenderbufferStorage", RENDERBUFFER, 0x8051, 8, 8);
+    g.call("glFramebufferRenderbuffer", FRAMEBUFFER, 0x8CE0, RENDERBUFFER, 1);
+    const image = last();
+    // Its lowest row comes first, so everything is upside down, and it has no alpha.
+    expect([image.primitive!.frontFace, image.depthStencil, image.vertex.constants]).toEqual(["cw", undefined, { ...window.vertex.constants, bsYFlip: -1 }]);
+    expect([...image.fragment!.targets].map(target => [target!.format, target!.writeMask])).toEqual([["rgba8unorm", 7]]);
+
+    g.call("glBindRenderbuffer", RENDERBUFFER, generate("Renderbuffers"));
+    g.call("glRenderbufferStorage", RENDERBUFFER, 0x81A6, 8, 8);
+    g.call("glFramebufferRenderbuffer", FRAMEBUFFER, 0x8D00, RENDERBUFFER, 2);
+    g.call("glDrawBuffer", 0);
+    const depth = last();
+    expect([depth.depthStencil!.format, [...depth.fragment?.targets ?? []]]).toEqual(["depth24plus-stencil8", []]);
+    expect(g.call("glGetError")).toBe(0);
+});

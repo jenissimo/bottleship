@@ -21,20 +21,23 @@ export interface Scene {
     readonly blocks?: boolean;
     /** Frames that the renderer could not draw as a whole. */
     readonly lost?: number;
+    /** Our side draws into the image of a frame buffer object, which takes the place of the window. */
+    readonly intoImage?: boolean;
 }
 
-const POSITION = { position: 0 }, COLORED = { position: 0, color: 1 };
+export const POSITION = { position: 0 };
+const COLORED = { position: 0, color: 1 };
 const PASS_COLOR = "in vec2 position; in vec4 color; out vec4 tint; void main() { gl_Position = vec4(position, 0.0, 1.0); tint = color; }";
 const SHOW_COLOR = "in vec4 tint; out vec4 result; void main() { result = tint; }";
-const PLACE = "in vec2 position; uniform vec4 place; void main() { gl_Position = vec4(position * place.xy + place.zw, 0.0, 1.0); }";
-const FLAT = "uniform vec4 shade; out vec4 result; void main() { result = shade; }";
+export const PLACE = "in vec2 position; uniform vec4 place; void main() { gl_Position = vec4(position * place.xy + place.zw, 0.0, 1.0); }";
+export const FLAT = "uniform vec4 shade; out vec4 result; void main() { result = shade; }";
 
 /** Both triangles of a rectangle, counterclockwise. */
 const rectangle = (x0: number, y0: number, x1: number, y1: number): number[] => [x0, y0, x1, y0, x1, y1, x0, y0, x1, y1, x0, y1];
-const FULL = rectangle(-1, -1, 1, 1);
-const floats = (...values: number[]): Float32Array => Float32Array.from(values);
+export const FULL = rectangle(-1, -1, 1, 1);
+export const floats = (...values: number[]): Float32Array => Float32Array.from(values);
 
-function clear(gl: SceneGL, r = 0.125, g = 0.25, b = 0.375, a = 1): void {
+export function clear(gl: SceneGL, r = 0.125, g = 0.25, b = 0.375, a = 1): void {
     gl.clearColor(r, g, b, a);
     gl.clearDepth(1);
     gl.clearStencil(0);
@@ -42,7 +45,7 @@ function clear(gl: SceneGL, r = 0.125, g = 0.25, b = 0.375, a = 1): void {
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
 }
 
-function buffer(gl: SceneGL, data: ArrayBufferView | number, target: number = gl.ARRAY_BUFFER): WebGLBuffer {
+export function buffer(gl: SceneGL, data: ArrayBufferView | number, target: number = gl.ARRAY_BUFFER): WebGLBuffer {
     const name = gl.createBuffer()!;
     gl.bindBuffer(target, name);
     gl.bufferData(target, data as Float32Array, gl.STATIC_DRAW);
@@ -68,7 +71,7 @@ function shapes(gl: SceneGL): (shade: readonly number[], place?: readonly number
 }
 
 /** A texture of `size` squared texels without levels. */
-function texture(gl: SceneGL, size: number, texel: (x: number, y: number) => number[], filter: number, wrap: number): WebGLTexture {
+export function texture(gl: SceneGL, size: number, texel: (x: number, y: number) => number[], filter: number, wrap: number): WebGLTexture {
     const name = gl.createTexture()!;
     gl.bindTexture(gl.TEXTURE_2D, name);
     const data = new Uint8Array(size * size * 4);

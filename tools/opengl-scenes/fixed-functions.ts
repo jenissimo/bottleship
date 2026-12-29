@@ -649,8 +649,40 @@ function sameDepth(): Scene {
     };
 }
 
-export const FIXED_FUNCTIONS: readonly Scene[] = [
-    ...bothWays({
+/** Two triangles, two lines and two points, and which of them GL_FRONT_AND_BACK leaves. */
+function withoutFaces(): Scene {
+    const pixel = (at: number): number => (at + 0.5) / 32 - 1;
+    const figures = [
+        [4, [-0.75, -0.75, 0, -0.75, -0.75, 0, 0.75, 0.75, 0, 0.75, 0.75, 0]],
+        [1, [pixel(4), pixel(40), pixel(60), pixel(40), pixel(50), pixel(2), pixel(50), pixel(30)]],
+        [0, [pixel(8), pixel(52), pixel(20), pixel(9)]],
+    ] as const;
+    return {
+        name: "fixed functions: lines and points have no faces to cull",
+        draw(gl) {
+            clear(gl);
+            gl.useProgram(gl.program("in vec2 position; void main() { gl_Position = vec4(position, 0.0, 1.0); gl_PointSize = 1.0; }", "out vec4 result; void main() { result = vec4(1.0, 0.5, 0.25, 1.0); }", { position: 0 }));
+            gl.enableVertexAttribArray(0);
+            for (const [mode, positions] of figures.slice(1)) {
+                gl.clientPointer(0, 2, gl.FLOAT, false, 0, Float32Array.from(positions));
+                gl.drawArrays(mode, 0, positions.length / 2);
+            }
+        },
+        guest({ gl, call }) {
+            clear(gl);
+            gl.enable(gl.CULL_FACE);
+            gl.cullFace(gl.FRONT_AND_BACK);
+            call("glColor3f", word(1), word(0.5), word(0.25));
+            for (const [mode, positions] of figures) {
+                call("glBegin", mode);
+                for (let i = 0; i < positions.length; i += 2) call("glVertex2f", word(positions[i]), word(positions[i + 1]));
+                call("glEnd");
+            }
+        },
+    };
+}
+
+export const FIXED_FUNCTIONS: readonly Scene[] = [    ...bothWays({
         name: "fixed functions: a texture matrix on one unit, generated coordinates and a matrix on the other",
         tolerance: 1,
         draw(gl) {
@@ -757,8 +789,8 @@ export const FIXED_FUNCTIONS: readonly Scene[] = [
             at(0.5, 0.5);
         },
     }),
-    plainEnvironments(1), plainEnvironments(2),
+    ...bothWays(plainEnvironments(1)), ...bothWays(plainEnvironments(2)),
     ...bothWays(combinations(1, false)), ...bothWays(combinations(2, false)), combinations(2, true),
-    ...bothWays(lighting()), placedTextures(), laterBlending(),
+    ...bothWays(withoutFaces()), ...bothWays(lighting()), placedTextures(), laterBlending(),
     halfFixed(true), halfFixed(false), sameDepth(),
 ];

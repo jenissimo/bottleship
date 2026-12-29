@@ -13,8 +13,9 @@ import {
     keepTexels, levelsInUse, mipChainOf, parametersOf, placeInChain, sameChain, samplingFlags, TextureTarget,
     type GLTextureImage, type GLTextureObject, type GLTextureParameters, type MipChain,
 } from "../../../modules/opengl32/texture-object";
-import { copySize, isBlocks, rowBytes, rowCount, unpackTexels, writeRectangle, type TexelLayout } from "../../../modules/opengl32/texel-layout";
+import { copySize, DEPTH_LAYOUT, isBlocks, rowBytes, rowCount, unpackTexels, writeRectangle, type TexelLayout } from "../../../modules/opengl32/texel-layout";
 import { readTextureRegion } from "../shared/gpu-readback";
+import type { ReadbackRect } from "./opengl-readback";
 
 /** What a draw binds. */
 export interface DrawTexture {
@@ -27,6 +28,9 @@ export interface DrawTexture {
     /** The colour behind its edges, if the flags ask for one. */
     readonly border: Float32Array;
     readonly lodBias: number;
+    /** The images that samples come from: the first, and the one behind the last. */
+    readonly from: number;
+    readonly to: number;
 }
 
 interface StoredTexture {
@@ -136,16 +140,28 @@ export class TextureStore {
     /** The view of an image that the next commands of `open` write to, `whole` when nothing of it stays. Null when the image has no
      *  place on the GPU, because none is there at the base level. */
     target(id: number, index: number, whole: boolean, open: OpenEncoder): GPUTextureView | null {
-        const object = this.objectOf(id), stored = object && this.update(object, open, whole ? index : -1);
-        const image = object?.images[index], at = stored ? placeInChain(stored.chain, index, image) : -1;
-        if (!stored || !image || at < 0) {
+        const place = this.locate(id, index, open, whole);
+        if (!place) return null;
+        const { stored, image, view } = place;
+        stored.versions[index - stored.chain.first * stored.chain.sides] = image.version;
+        image.data = null;
+        return view;
+    }
+
+    /** An image as the commands before the next ones of `open` leave it. */
+    source(id: number, index: number, open: OpenEncoder): { view: GPUTextureView; width: number; height: number } | null {
+        const place = this.locate(id, index, open, false);
+        return place && { view: place.view, width: place.image.width, height: place.image.height };
+    }
+
+    private locate(id: number, index: number, open: OpenEncoder, made: boolean): { stored: StoredTexture; image: GLTextureImage; view: GPUTextureView } | null {
+        const object = this.objectOf(id), stored = object && this.update(object, open, made ? index : -1), image = object?.images[index];
+        if (!stored || !image || placeInChain(stored.chain, index, image) < 0) {
             this.lost ||= !!image;
             return null;
         }
-        stored.versions[at] = image.version;
-        image.data = null;
         const { first, sides } = stored.chain;
-        return this.view(stored, Math.floor(index / sides) - first, 1, index % sides);
+        return { stored, image, view: this.view(stored, Math.floor(index / sides) - first, 1, index % sides) };
     }
 
     /** The image at the base level, whether the texture is complete or not. */
@@ -154,14 +170,14 @@ export class TextureStore {
         return stored && image ? { view: this.view(stored, object.baseLevel - stored.chain.first, 1), width: image.width, height: image.height } : null;
     }
 
-    /** Null for blocks as well: nothing here ever writes those, so the front has them. */
-    async read(id: number, index: number): Promise<Uint8Array | null> {
+    /** RGBA8 of an image, or of a part of it. Null for depth, and for blocks as well: nothing here ever writes those, so the front has them. */
+    async read(id: number, index: number, part?: ReadbackRect): Promise<Uint8Array | null> {
         const image = this.objectOf(id)?.images[index], holder = image && holderOf(this.stored.get(id), index, image.version);
-        if (!holder || isBlocks(holder.chain.layout)) return null;
-        const { width, height } = image, { mipLevel } = placeOf(holder, index);
+        if (!holder || holder.chain.layout !== "rgba8unorm") return null;
+        const region = part ?? { x: 0, y: 0, width: image.width, height: image.height }, { height } = region, { mipLevel } = placeOf(holder, index);
         let texels: Uint8Array | null = null;
         await readTextureRegion(this.device, {
-            owner: this, texture: holder.texture, region: { x: 0, y: 0, width, height }, mipLevel, layer: index % holder.chain.sides,
+            owner: this, texture: holder.texture, region, mipLevel, layer: index % holder.chain.sides,
             stillCurrent: () => holderOf(this.stored.get(id), index, image.version) === holder,
         }, (rows, stride, rowBytes) => {
             texels = new Uint8Array(rowBytes * height);
@@ -196,12 +212,13 @@ export class TextureStore {
         for (const [index, image] of object.images.entries()) {
             const at = placeInChain(chain, index, image);
             if (!image || at < 0 || index === made || this.settle(stored, index, image)) continue;
-            if (!image.data) {
+            if (image.data) this.upload(stored, index, image, image.data);
+            // A new texture has the depth that an image of depth begins with.
+            else if (image.layout !== DEPTH_LAYOUT) {
                 incomplete = true;
                 this.lost ||= !fresh;
                 continue;
             }
-            this.upload(stored, index, image, image.data);
             stored.versions[at] = image.version;
             this.settle(stored, index, image);
         }
@@ -213,6 +230,7 @@ export class TextureStore {
             view: this.view(stored, levels.base, levels.count), sampler: this.sampler(object),
             format: baseInternalFormat(object.images[object.baseLevel * chain.sides]!.internalFormat), flags: samplingFlags(object),
             border, lodBias: object.lodBias,
+            from: (chain.first + levels.base) * chain.sides, to: (chain.first + levels.base + levels.count) * chain.sides,
         };
         return stored;
     }

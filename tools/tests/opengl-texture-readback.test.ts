@@ -4,8 +4,8 @@ import {createTextureExports} from '../../src/worker/modules/opengl32/texture';
 import {createQueryExports} from '../../src/worker/modules/opengl32/query';
 import {createStateExports} from '../../src/worker/modules/opengl32/state';
 import {
-    createOpenGLContext, GLCommandStream, GLDrawCommandType, CMD_I32,
-    CI_TYPE, CI_COPY_TEX_ID, CI_COPY_TEX_REPLACING, CI_COPY_TEX_FORMAT,
+    createOpenGLContext, GLCommandStream, GLDrawCommandType, CMD_I32, COPY_REPLACING,
+    CI_TYPE, CI_COPY_TEX_ID, CI_COPY_TEX_FLAGS, CI_COPY_TEX_FORMAT,
     CI_COPY_TEX_X, CI_COPY_TEX_Y, CI_COPY_TEX_W, CI_COPY_TEX_H,
     CI_COPY_TEX_DST_X, CI_COPY_TEX_DST_Y, CI_COPY_TEX_IMAGE,
     type OpenGLContext,
@@ -193,14 +193,14 @@ test('glCopyTexImage2D and glCopyTexSubImage2D enqueue GPU copy commands without
     const I = ctx.commands.i32;
     expect(I[CI_TYPE]).toBe(GLDrawCommandType.COPY_TEX_IMAGE);
     expect(I[CI_COPY_TEX_ID]).toBe(11);
-    expect(I[CI_COPY_TEX_REPLACING]).toBe(1);
+    expect(I[CI_COPY_TEX_FLAGS]).toBe(COPY_REPLACING);
     expect(I[CI_COPY_TEX_FORMAT]).toBe(GL_RGB);
     expect([I[CI_COPY_TEX_X], I[CI_COPY_TEX_Y], I[CI_COPY_TEX_W], I[CI_COPY_TEX_H]]).toEqual([10, 20, 128, 64]);
 
     const o = CMD_I32;
     expect(I[o + CI_TYPE]).toBe(GLDrawCommandType.COPY_TEX_IMAGE);
     expect(I[o + CI_COPY_TEX_ID]).toBe(11);
-    expect(I[o + CI_COPY_TEX_REPLACING]).toBe(0);
+    expect(I[o + CI_COPY_TEX_FLAGS]).toBe(0);
     expect(I[o + CI_COPY_TEX_FORMAT]).toBe(GL_RGB);
     expect([I[o + CI_COPY_TEX_X], I[o + CI_COPY_TEX_Y], I[o + CI_COPY_TEX_W], I[o + CI_COPY_TEX_H]]).toEqual([30, 40, 32, 16]);
     expect([I[o + CI_COPY_TEX_DST_X], I[o + CI_COPY_TEX_DST_Y]]).toEqual([4, 8]);
@@ -278,13 +278,13 @@ test('GPU encoder clips the source before offsetting the destination and preserv
         },
     };
     const executor = Object.assign(Object.create(OpenGLBackendExecutor.prototype), {
-        offscreenGuestW: 4, offscreenGuestH: 4, offscreenView: {}, renderScale: 1,
         copyTexUniformCursor: 0, copyTexUniformStaging: new Uint8Array(512),
         ensureCopyTexResources() {},
     });
+    const window = { colors: [{}], guestW: 4, guestH: 4, scale: 1, hasColor: true };
     for (let i = 0; i < ctx.commands.count; i++) {
         executor.encodeCopyTexImage({createBindGroup: () => ({})}, {}, {target: () => ({})}, () => encoder,
-            ctx.commands.i32, i * CMD_I32, true);
+            ctx.commands.i32, i * CMD_I32, window);
     }
     expect(ops).toEqual(['clear', 'load']);
     expect(scissors).toEqual([[2, 1, 4, 4], [4, 2, 3, 1]]);

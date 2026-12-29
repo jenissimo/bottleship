@@ -3,9 +3,6 @@ import { Mem } from "../../core/memory/mem-accessor";
 import { isValidAddress } from "../../core/memory/address-guard";
 import {
     OpenGLContext, boundTextureStorageId, textureStorageId,
-    GLDrawCommandType, CMD_I32,
-    CI_COPY_TEX_ID, CI_COPY_TEX_REPLACING, CI_COPY_TEX_FORMAT, CI_COPY_TEX_X, CI_COPY_TEX_Y,
-    CI_COPY_TEX_W, CI_COPY_TEX_H, CI_COPY_TEX_DST_X, CI_COPY_TEX_DST_Y, CI_COPY_TEX_IMAGE,
 } from "./context";
 import {
     GL_RGBA, GL_RGBA4, GL_RGB5_A1, GL_RGBA8,
@@ -34,6 +31,7 @@ import { bitsToF32 } from "./by-value";
 import { capabilitiesOf, maxTextureSize } from "./capabilities";
 import { canConvert, decodePixels, encodePixels, packStore, pixelError, pixelLayout, unpackStore } from "./client-pixels";
 import { GL_MAX_TEXTURE_MAX_ANISOTROPY, GL_TEXTURE_MAX_ANISOTROPY } from "./extensions";
+import { detachFrom, readSource, recordCopy } from "./framebuffers";
 import { fail } from "./objects";
 import { compressedBytes, compressedLayout, isBlocks, unpackTexels } from "./texel-layout";
 import {
@@ -90,7 +88,8 @@ export function baseInternalFormat(internalFormat: number): BaseFormat {
     }
 }
 
-function isCopyTexImageInternalFormat(format: number, version: number): boolean {
+/** Whether a format keeps colours between 0 and 1 and is not compressed: what glCopyTexImage makes. */
+export function isNormalizedColorFormat(format: number, version: number): boolean {
     if (version >= 30 && [GL_RED, GL_RG, GL_R8, GL_R16, GL_RG8, GL_RG16].includes(format)) return true;
     return [
         1, 2, 3, 4,
@@ -290,7 +289,11 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
             const id = Mem.readUint32(ptr + j * 4)! >>> 0;
             if (id === 0) continue; // the default object is not deletable
             const tex = ctx.textures.get(id);
-            if (tex) ctx.commands.textureChanges.remove(tex);
+            if (tex) {
+                detachFrom(ctx.objects.drawFramebuffer, tex);
+                detachFrom(ctx.objects.readFramebuffer, tex);
+                ctx.commands.textureChanges.remove(tex);
+            }
             ctx.textures.delete(id);
             for (const { bound } of ctx.textureUnits) bound.forEach((name, target) => { if (name === id) bound[target] = 0; });
         }
@@ -540,41 +543,37 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
         }
         const place = placeOf(target, level);
         if (!place) return 0;
+        const source = readSource(ctx);
+        if (source === undefined) return 0;
         const { texture, index } = place, changes = ctx.commands.textureChanges;
         const replacing = "format" in copyTo;
+        // Nobody can say what such a copy gives, and the GPU refuses it.
+        const ontoItself = source?.texture === texture && source.index === index;
         if (replacing) {
             if (copyTo.border !== 0 || !canHaveSize(place, width, height)) return fail(ctx, GL_INVALID_VALUE);
-            if (!isCopyTexImageInternalFormat(copyTo.format, capabilitiesOf(ctx.offer).version)) return fail(ctx, GL_INVALID_ENUM);
+            if (!isNormalizedColorFormat(copyTo.format, capabilitiesOf(ctx.offer).version)) return fail(ctx, GL_INVALID_ENUM);
             const image = texture.images[index], internalFormat = copyTo.format;
             if (width === 0 || height === 0) {
                 changes.setImage(texture, index, null);
                 return 0;
             }
-            if (!ctx.executor) {
+            const isSame = image?.width === width && image.height === height && image.internalFormat === internalFormat;
+            if (ontoItself && isSame) return 0;
+            if (!ctx.executor || ontoItself) {
                 const data = new Uint8Array(width * height * 4);
                 applyInternalFormatComponents(data, internalFormat);
                 changes.setImage(texture, index, { width, height, internalFormat, data });
                 return 0;
             }
             // The copy has its own place in the command stream and can go into the same storage.
-            if (image?.width === width && image.height === height && image.internalFormat === internalFormat) changes.leaveToRenderer(texture, index);
+            if (isSame) changes.leaveToRenderer(texture, index);
             else changes.setImage(texture, index, { width, height, internalFormat, data: null });
         } else {
-            if (!isInside(place, copyTo.x, copyTo.y, width, height) || !ctx.executor) return 0;
+            if (!isInside(place, copyTo.x, copyTo.y, width, height) || !ctx.executor || ontoItself) return 0;
             unpackImages(texture);
             changes.leaveToRenderer(texture, index);
         }
-        const i = ctx.commands.alloc(GLDrawCommandType.COPY_TEX_IMAGE) * CMD_I32, I = ctx.commands.i32;
-        I[i + CI_COPY_TEX_ID] = texture.id;
-        I[i + CI_COPY_TEX_IMAGE] = index;
-        I[i + CI_COPY_TEX_REPLACING] = replacing ? 1 : 0;
-        I[i + CI_COPY_TEX_FORMAT] = texture.images[index]!.internalFormat;
-        I[i + CI_COPY_TEX_X] = x;
-        I[i + CI_COPY_TEX_Y] = y;
-        I[i + CI_COPY_TEX_W] = width;
-        I[i + CI_COPY_TEX_H] = height;
-        I[i + CI_COPY_TEX_DST_X] = replacing ? 0 : copyTo.x;
-        I[i + CI_COPY_TEX_DST_Y] = replacing ? 0 : copyTo.y;
+        recordCopy(ctx, source, texture, index, replacing, x, y, width, height, replacing ? 0 : copyTo.x, replacing ? 0 : copyTo.y);
         return 0;
     }
     exports['glCopyTexImage2D'] = (_c, _m, args) => copyFramebuffer(
