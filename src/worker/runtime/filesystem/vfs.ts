@@ -752,6 +752,16 @@ export class VirtualFileSystem {
     }
 
     /**
+     * The Win32 error for a resolved path where nothing is: ERROR_INVALID_NAME, ERROR_PATH_NOT_FOUND or
+     * ERROR_FILE_NOT_FOUND. NT follows the path name by name and stops at the first that is wrong or missing.
+     */
+    missingError(fullPath: string): number {
+        const wrong = fullPath.search(/[*?<>|"]/);
+        if (wrong >= 0) return this.parentDirectoryExists(fullPath.slice(0, wrong + 1)) ? 123 : 3;
+        return this.parentDirectoryExists(fullPath) ? 2 : 3;
+    }
+
+    /**
      * Map a failed open to a Win32 error code (GetLastError after INVALID_HANDLE_VALUE).
      */
     classifyOpenFailure(path: string, disposition: number): number {
@@ -787,28 +797,23 @@ export class VirtualFileSystem {
      * Synchronous CreateDirectory — registers the directory in overlay index immediately
      * (Windows-visible before the call returns). OPFS persistence is scheduled async.
      */
-    createDirectorySync(path: string, track?: (work: Promise<void>) => void): { ok: true } | { ok: false; error: number } {
+    createDirectorySync(path: string): { ok: true } | { ok: false; error: number } {
         const full = normalizePath(this.resolvePath(path));
         if (/^[A-Za-z]:\\$/.test(full)) {
+            return { ok: false, error: 5 }; // ERROR_ACCESS_DENIED — drive root
+        }
+        if (this.overlay?.hasFile(full) || this.hasRomFile(full) || this.directoryExists(full)) {
             return { ok: false, error: 183 }; // ERROR_ALREADY_EXISTS
         }
-        if (!this.parentDirectoryExists(full)) {
-            return { ok: false, error: 3 }; // ERROR_PATH_NOT_FOUND
-        }
-        if (this.overlay?.hasFile(full)) {
-            return { ok: false, error: 183 }; // path is a file
-        }
-        if (this.directoryExists(full)) {
-            return { ok: false, error: 183 }; // ERROR_ALREADY_EXISTS
-        }
+        const error = this.missingError(full);
+        if (error !== 2) return { ok: false, error };
         if (!this.overlay) {
             return { ok: false, error: 5 }; // ERROR_ACCESS_DENIED
         }
         this.overlay.registerDirectorySync(full);
-        const commit = this.overlay.ensureDirectory(full).catch((e) => {
+        this.overlay.ensureDirectory(full).catch((e) => {
             Logger.error(LogCategory.SYSTEM, `VFS: ensureDirectory("${full}") failed: ${e}`);
         });
-        track?.(commit);
         publishFsChange(full, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_ACTION_ADDED);
         return { ok: true };
     }
@@ -1590,7 +1595,8 @@ export class VirtualFileSystem {
             return { ok: false, error: 5 }; // ERROR_ACCESS_DENIED — drive root
         }
         if (!this.directoryExists(full)) {
-            return { ok: false, error: 2 }; // ERROR_FILE_NOT_FOUND
+            if (this.fileExists(full)) return { ok: false, error: 267 }; // ERROR_DIRECTORY
+            return { ok: false, error: this.missingError(full) };
         }
         if ((this.listDirectory(full) ?? []).length > 0) {
             return { ok: false, error: 145 }; // ERROR_DIR_NOT_EMPTY

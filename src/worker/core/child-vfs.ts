@@ -9,24 +9,24 @@ const CHUNK = 64 * 1024;
 const methods = new Set([
     'open', 'openSync', 'read', 'readSync', 'write', 'writeSync', 'tell', 'setPosition',
     'duplicateHandle', 'flushFile', 'holdFlush', 'holdFlushUnlessRepeated', 'flushAll', 'truncateAt', 'fileExists', 'hasRomFile',
-    'resolveStoredFile', 'getFileSize', 'directoryExists', 'listDirectory', 'statEntry',
-    'createDirectory', 'createDirectorySync', 'deleteFile', 'removeDirectory',
-    'classifyOpenFailure', 'parentDirectoryExists', 'ensureParentDirsSync', 'ensureDirTreeSync',
+    'resolveStoredFile', 'getFileSize', 'directoryExists', 'listDirectory', 'statEntry', 'unsavedOverlayFiles',
+    'createDirectory', 'createDirectorySync', 'deleteFile', 'removeDirectory', 'replaceFile',
+    'classifyOpenFailure', 'missingError', 'parentDirectoryExists', 'ensureParentDirsSync', 'ensureDirTreeSync',
     'resolveRomMediaPath',
 ]);
 const pathMethods = new Set([
     'open', 'openSync', 'flushFile', 'holdFlush', 'holdFlushUnlessRepeated', 'truncateAt', 'fileExists', 'hasRomFile',
     'resolveStoredFile', 'getFileSize', 'directoryExists', 'listDirectory', 'statEntry',
-    'createDirectory', 'createDirectorySync', 'deleteFile', 'removeDirectory',
-    'classifyOpenFailure', 'parentDirectoryExists', 'ensureParentDirsSync', 'ensureDirTreeSync',
+    'createDirectory', 'createDirectorySync', 'deleteFile', 'removeDirectory', 'replaceFile',
+    'classifyOpenFailure', 'missingError', 'parentDirectoryExists', 'ensureParentDirsSync', 'ensureDirTreeSync',
     'resolveRomMediaPath',
 ]);
 // @transient(constant set)
 const mutators = new Set([
-    'write', 'writeSync', 'truncateAt', 'deleteFile', 'removeDirectory',
+    'write', 'writeSync', 'truncateAt', 'deleteFile', 'removeDirectory', 'replaceFile',
     'createDirectory', 'createDirectorySync', 'ensureParentDirsSync', 'ensureDirTreeSync',
 ]);
-const asyncMethods = new Set(['open', 'createDirectory', 'deleteFile', 'removeDirectory', 'truncateAt']);
+const asyncMethods = new Set(['open', 'createDirectory', 'deleteFile', 'removeDirectory', 'replaceFile', 'truncateAt']);
 
 type RemoteHandle = VfsFileHandle & { childHandle: number };
 type Request = { method: string; args: unknown[] };
@@ -405,9 +405,9 @@ export function createChildVfsClient(
             target.set(bytes, offset);
             return bytes.length;
         },
-        readInto: async (handle: VfsFileHandle, target: Uint8Array, offset: number, length: number) => {
+        readInto: async (handle: VfsFileHandle, target: Uint8Array | (() => Uint8Array), offset: number, length: number) => {
             const bytes = read(handle, length);
-            target.set(bytes, offset);
+            (typeof target === 'function' ? target() : target).set(bytes, offset);
             return bytes.length;
         },
         // Promise-returning methods retain their contract even though the transport is blocking.

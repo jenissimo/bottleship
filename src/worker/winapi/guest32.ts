@@ -48,7 +48,7 @@ export class Guest32 implements Guest {
     upper = 0;
     private call!: X86Context;
     private cleanup = 0;
-    private deferred: ThunkResult | null = null;
+    private deferred: ThunkResult | Promise<number> | null = null;
 
     get kernel() { return System.getInstance().scheduler; }
     get processors() { return guestProcessorCount(); }
@@ -61,11 +61,11 @@ export class Guest32 implements Guest {
     }
 
     /** What the dispatcher gets for the value that a shared function returned. */
-    answer(value: number): number | ThunkResult {
+    answer(value: number): number | ThunkResult | Promise<number> {
         return value === PARKED ? this.deferred! : value;
     }
 
-    private defer(result: ThunkResult): number {
+    protected defer(result: ThunkResult | Promise<number>): number {
         this.deferred = result;
         return PARKED;
     }

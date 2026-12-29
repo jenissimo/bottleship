@@ -2,132 +2,41 @@ import { debugOutputRing } from "../../core/diagnostics/debug-output-ring";
 import { decodeAnsiString, EmulatorConfig, encodeAnsiString } from "../../core/emulator-config-manager";
 import { LogCategory, Logger } from "../../core/logger";
 import type { System } from "../../core/system";
-import { fileTimeOf } from "../../runtime/filesystem/file-time";
-import type { VfsEntry, VfsFileHandle, VirtualFileSystem } from "../../runtime/filesystem/vfs";
+import type { VfsFileHandle } from "../../runtime/filesystem/vfs";
+import { PARKED, type Guest } from "../../winapi/guest";
+import { FILE_ATTRIBUTE_EXPORTS } from "../../winapi/kernel32/attributes";
+import { DIRECTORY_EXPORTS } from "../../winapi/kernel32/directories";
+import { storageError, type FileGuest } from "../../winapi/kernel32/file-guest";
+import { FileSharing, SHARE_DELETE, SHARE_READ, SHARE_WRITE, type Opening } from "../../winapi/kernel32/file-sharing";
+import { fileTimeNow, FileTimeStore, type FileTimes } from "../../winapi/kernel32/file-times";
+import { FIND_EXPORTS } from "../../winapi/kernel32/find";
+import { FILE_MOVE_EXPORTS } from "../../winapi/kernel32/moves";
+import { FILE_NAME_EXPORTS, readName } from "../../winapi/kernel32/names";
 import type { Win64Call, Win64Handler } from "./abi";
 import type { Win64Handles } from "./handles";
 import type { Win64Machine } from "./machine";
 import { READ, WRITE, Win64AccessViolation, type Win64Memory } from "./memory";
-import { win64FileTime } from "./time";
+import { defineShared } from "./shared";
 
 const INVALID_HANDLE = -1n;
 const INVALID_DWORD = 0xffffffff;
-const NO_FILE = 2, NO_PATH = 3, DENIED = 5, BAD_HANDLE = 6, NOT_ENOUGH_MEMORY = 8;
-const NOT_SAME_DEVICE = 17, NO_MORE_FILES = 18, SHARING_VIOLATION = 32, NOT_SUPPORTED = 50;
-const FILE_EXISTS = 80, INVALID_PARAMETER = 87, DISK_FULL = 112, INVALID_NAME = 123, NEGATIVE_SEEK = 131;
-const ALREADY_EXISTS = 183, NAME_TOO_LONG = 206, OPERATION_ABORTED = 995, NOACCESS = 998, IO_ERROR = 1117;
+const DENIED = 5, BAD_HANDLE = 6, SHARING_VIOLATION = 32, NOT_SUPPORTED = 50, FILE_EXISTS = 80, INVALID_PARAMETER = 87;
+const DISK_FULL = 112, NEGATIVE_SEEK = 131, ALREADY_EXISTS = 183, OPERATION_ABORTED = 995, NOACCESS = 998, IO_ERROR = 1117;
 const GENERIC_READ = 0x80000000, GENERIC_WRITE = 0x40000000, GENERIC_ALL = 0x10000000;
 const READ_DATA = 1, WRITE_DATA = 2, APPEND_DATA = 4, WRITE_ATTRIBUTES = 0x100, DELETE = 0x10000;
-const SHARE_READ = 1, SHARE_WRITE = 2, SHARE_DELETE = 4;
-const CREATE_NEW = 1, CREATE_ALWAYS = 2, OPEN_EXISTING = 3, OPEN_ALWAYS = 4, TRUNCATE_EXISTING = 5;
+const CREATE_NEW = 1, CREATE_ALWAYS = 2, OPEN_ALWAYS = 4, TRUNCATE_EXISTING = 5;
 const OVERLAPPED = 0x40000000, SEQUENTIAL_SCAN = 0x08000000, DELETE_ON_CLOSE = 0x04000000;
-const DIRECTORY = 0x10, ARCHIVE = 0x20;
-const MOVE_REPLACE = 1, MOVE_COPY_ALLOWED = 2, MOVE_WRITE_THROUGH = 8;
 const NEVER_UPDATE_TIME = 0xffff_ffff_ffff_ffffn;
 
 type Result = number | bigint;
 type Operation = () => Result | Promise<Result>;
 
-interface FileTimes {
-    creation: bigint;
-    access: bigint;
-    write: bigint;
-}
-
-interface OpenFile {
+interface OpenFile extends Opening {
     handle: VfsFileHandle;
-    rights: number;
-    share: number;
     times: FileTimes;
     freezeAccess?: boolean;
     freezeWrite?: boolean;
     pending?: Promise<Result>;
-}
-
-interface Search {
-    entries: VfsEntry[];
-    next: number;
-}
-
-function nameAt(memory: Win64Memory, pointer: bigint, wide: boolean): string {
-    if (!pointer) return "";
-    const step = wide ? 2 : 1;
-    let result = "";
-    for (let i = 0; i < 32768; ++i) {
-        const view = memory.view(pointer + BigInt(i * step), step);
-        const unit = wide ? view.getUint16(0, true) : view.getUint8(0);
-        if (!unit) {
-            return wide ? result : decodeAnsiString(memory.bytes(pointer, i), 0, i, EmulatorConfig.getInstance().ansiCodePage);
-        }
-        if (wide) result += String.fromCharCode(unit);
-    }
-    return "";
-}
-
-function putName(memory: Win64Memory, ptr: bigint, capacity: number, wide: boolean, text: string): number {
-    const encoded = wide ? undefined : encodeAnsiString(text, EmulatorConfig.getInstance().ansiCodePage);
-    const count = encoded?.byteLength ?? text.length;
-    if (count >= capacity) return count + 1;
-    if (encoded) {
-        const bytes = memory.bytes(ptr, count + 1, WRITE);
-        bytes.set(encoded);
-        bytes[count] = 0;
-    } else {
-        const view = memory.view(ptr, (count + 1) * 2, WRITE);
-        for (let i = 0; i < count; ++i) view.setUint16(i * 2, text.charCodeAt(i), true);
-        view.setUint16(count * 2, 0, true);
-    }
-    return count;
-}
-
-// A DOS trailing ".*" also matches a name with no extension. A mask is guest input,
-// so use a bounded wildcard matcher instead of interpolating it into a RegExp.
-function matchesMask(mask: string, name: string): boolean {
-    if (mask === "*" || mask === "*.*") return true;
-    if (mask === "*.") return !name.includes(".");
-    let i = 0, j = 0, star = -1, retry = 0;
-    while (i < name.length) {
-        if (mask[j] === "*") {
-            star = j++;
-            retry = i;
-        } else if (mask[j] === "?" || mask[j] === name[i]) {
-            ++i;
-            ++j;
-        } else if (star !== -1) {
-            j = star + 1;
-            i = ++retry;
-        } else return false;
-    }
-    while (mask[j] === "*") ++j;
-    return j === mask.length || mask.slice(j) === ".*";
-}
-
-function findEntries(fs: VirtualFileSystem, pattern: string): VfsEntry[] | number {
-    if (!pattern || /[\\/]$/.test(pattern)) return NO_FILE;
-    if (!/[?*]/.test(pattern)) {
-        const entry = fs.statEntry(pattern);
-        return entry ? [entry] : fs.classifyOpenFailure(pattern, OPEN_EXISTING);
-    }
-    const slash = Math.max(pattern.lastIndexOf("\\"), pattern.lastIndexOf("/"));
-    const split = slash >= 0 ? slash + 1 : /^[a-z]:/i.test(pattern) ? 2 : 0;
-    const dir = fs.resolvePath(pattern.slice(0, split) || ".");
-    if (!fs.directoryExists(dir)) return NO_PATH;
-    const mask = pattern.slice(split).toLowerCase();
-    const entries: VfsEntry[] = [];
-    if (dir.length > 3 && (mask === "*" || mask === "*.*")) {
-        for (const name of [".", ".."]) {
-            entries.push({ path: dir, name, kind: "dir", size: 0, source: "overlay" });
-        }
-    }
-    for (const entry of fs.listDirectory(dir)) {
-        if (matchesMask(mask, entry.name.toLowerCase())) entries.push(entry);
-    }
-    return entries.length ? entries : NO_FILE;
-}
-
-function initialTimes(entry: VfsEntry | null): FileTimes {
-    const time = entry ? fileTimeOf(entry) : win64FileTime();
-    return { creation: time, access: time, write: time };
 }
 
 function permissions(access: number): number {
@@ -143,27 +52,16 @@ function failure(memory: Win64Memory, teb: bigint, error: number, result: Result
     return result;
 }
 
-function errorCode(error: unknown) {
+function errorCode(error: unknown): number {
     if (error instanceof Win64AccessViolation) return NOACCESS;
-    if (error instanceof RangeError) return NOT_ENOUGH_MEMORY;
-    switch ((error as { name?: string })?.name) {
-        case "AbortError": return OPERATION_ABORTED;
-        case "QuotaExceededError": return DISK_FULL;
-        case "NotFoundError": return NO_FILE;
-        case "NotAllowedError": return DENIED;
-        case "NoModificationAllowedError": return SHARING_VIOLATION;
-        default: return IO_ERROR;
-    }
+    return storageError(error);
 }
 
-export function installWin64Files(machine: Win64Machine, system: Pick<System, "fileSystem">, handles: Win64Handles) {
+export function installWin64Files(machine: Win64Machine, system: Pick<System, "fileSystem">, handles: Win64Handles, caller: Guest) {
     const { memory } = machine;
     const fs = system.fileSystem, generation = fs.mountGeneration;
     const mounted = () => fs.mountGeneration === generation;
-    const opens = new Map<string, Set<OpenFile>>();
-    const timestamps = new Map<string, FileTimes>();
     const standard = new Map<number, bigint>();
-    const mutations = new Set<string>();
     const inFlight = new Set<Promise<unknown>>();
     let disposed = false;
 
@@ -188,8 +86,20 @@ export function installWin64Files(machine: Win64Machine, system: Pick<System, "f
         });
     }
 
+    const guest: FileGuest = {
+        ...caller, files: fs, sharing: new FileSharing(), times: new FileTimeStore(),
+        handles: { add: object => handles.add(object), get: handle => handles.object(handle), close: handle => { handles.close(handle); } },
+        settle(work) {
+            const { teb } = machine.call;
+            machine.suspendAsync(track(work.catch(storageError).then(error => error ? failure(memory, teb, error) : 1)));
+            return PARKED;
+        },
+    };
+    defineShared(machine.imports, "kernel32.dll", guest, {
+        ...FILE_NAME_EXPORTS, ...DIRECTORY_EXPORTS, ...FILE_ATTRIBUTE_EXPORTS, ...FIND_EXPORTS, ...FILE_MOVE_EXPORTS,
+    });
+
     const fileOf = (handle: bigint) => handles.get<OpenFile>(handle, "file");
-    const pathOf = (c: Win64Call, wide: boolean, index = 0) => nameAt(memory, c.arg(index), wide);
     const fail = (c: Win64Call, error: number, result: Result = 0) => failure(memory, c.teb, error, result);
 
     // An async read owns its file object's cursor until it completes. Other handles,
@@ -206,9 +116,9 @@ export function installWin64Files(machine: Win64Machine, system: Pick<System, "f
     }
 
     function open(c: Win64Call, wide: boolean) {
-        const path = pathOf(c, wide);
-        if (!path) return fail(c, INVALID_NAME, INVALID_HANDLE);
-        const full = fs.resolvePath(path), key = full.toLowerCase();
+        const path = readName(guest, c.ptr(0), wide);
+        if (path === undefined) return INVALID_HANDLE;
+        const full = fs.resolvePath(path);
         const access = c.u32(1), share = c.u32(2), mode = c.u32(4), flags = c.u32(5);
         if (mode < CREATE_NEW || mode > TRUNCATE_EXISTING || (share & ~7) ||
             (mode === TRUNCATE_EXISTING && !(access & (GENERIC_WRITE | GENERIC_ALL)))) {
@@ -218,25 +128,17 @@ export function installWin64Files(machine: Win64Machine, system: Pick<System, "f
         const existing = fs.statEntry(full);
         if (existing && mode === CREATE_NEW) return fail(c, FILE_EXISTS, INVALID_HANDLE);
         if (existing?.kind === "dir" || fs.directoryExists(full)) return fail(c, DENIED, INVALID_HANDLE);
-        if (mutations.has(key)) return fail(c, SHARING_VIOLATION, INVALID_HANDLE);
         const rights = permissions(access);
-        const active = opens.get(key) ?? new Set<OpenFile>();
-        for (const other of active) {
-            if ((rights & ~other.share) || (other.rights & ~share)) return fail(c, SHARING_VIOLATION, INVALID_HANDLE);
-        }
+        if (!guest.sharing.admits(full, { rights, share })) return fail(c, SHARING_VIOLATION, INVALID_HANDLE);
         const handle = fs.openSync(full, access, mode);
         if (!handle) return fail(c, fs.classifyOpenFailure(full, mode), INVALID_HANDLE);
         handle.sequentialFlag = !!(flags & SEQUENTIAL_SCAN);
-        const times = timestamps.get(key) ?? initialTimes(existing);
-        if (existing && (mode === CREATE_ALWAYS || mode === TRUNCATE_EXISTING)) times.write = win64FileTime();
-        timestamps.set(key, times);
-        const file: OpenFile = { handle, rights, share, times };
-        active.add(file);
-        opens.set(key, active);
+        const times = guest.times.opened(full, existing);
+        if (existing && (mode === CREATE_ALWAYS || mode === TRUNCATE_EXISTING)) times.write = fileTimeNow();
+        const file: OpenFile = { handle, rights, share, times }, leave = guest.sharing.enter(full, file);
         const h = handles.create("file", file, () => {
             function release() {
-                active.delete(file);
-                if (!active.size) opens.delete(key);
+                leave();
                 if ((rights & SHARE_WRITE) && mounted()) {
                     return fs.flushFile(full).catch(error => {
                         Logger.warn(LogCategory.SYSTEM, `Win64: flushFile("${full}") failed: ${error}`);
@@ -273,8 +175,8 @@ export function installWin64Files(machine: Win64Machine, system: Pick<System, "f
         function done(size: number): Result {
             if (!mounted()) return failure(memory, teb, OPERATION_ABORTED);
             if (size < 0 || (write && size !== length)) return failure(memory, teb, write ? DISK_FULL : IO_ERROR);
-            if (size && write && !file!.freezeWrite) file!.times.write = win64FileTime();
-            if (size && !write && !file!.freezeAccess) file!.times.access = win64FileTime();
+            if (size && write && !file!.freezeWrite) file!.times.write = fileTimeNow();
+            if (size && !write && !file!.freezeAccess) file!.times.access = fileTimeNow();
             memory.set32(count, size);
             return 1;
         }
@@ -317,120 +219,8 @@ export function installWin64Files(machine: Win64Machine, system: Pick<System, "f
         }, rejected);
     }
 
-    function fillFind(c: Win64Call, out: bigint, entry: VfsEntry, wide: boolean): number {
-        const bytes = memory.bytes(out, wide ? 592 : 320, WRITE);
-        bytes.fill(0);
-        const times = timestamps.get(entry.path.toLowerCase()) ?? initialTimes(entry);
-        const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-        view.setUint32(0, entry.kind === "dir" ? DIRECTORY : ARCHIVE, true);
-        view.setBigUint64(4, times.creation, true);
-        view.setBigUint64(12, times.access, true);
-        view.setBigUint64(20, times.write, true);
-        view.setUint32(28, Math.floor(entry.size / 0x100000000), true);
-        view.setUint32(32, entry.size, true);
-        if (putName(memory, out + 44n, 260, wide, entry.name) > 260) {
-            fail(c, NAME_TOO_LONG);
-            return 0;
-        }
-        return 1;
-    }
-
-    // Keep paths stable across the copy + delete required by a CoW overlay.
-    function changePath(c: Win64Call, wide: boolean, move: boolean, flags: number) {
-        const teb = c.teb;
-        const path = pathOf(c, wide), to = move ? pathOf(c, wide, 1) : "";
-        if (flags & ~(MOVE_REPLACE | MOVE_COPY_ALLOWED | MOVE_WRITE_THROUGH)) return fail(c, NOT_SUPPORTED);
-        if (!path || (move && !to)) return fail(c, INVALID_NAME);
-        const src = fs.resolvePath(path), key = src.toLowerCase();
-        const dest = move ? fs.resolvePath(to) : "", target = dest.toLowerCase();
-        const entry = fs.statEntry(src);
-        if (!entry) return fail(c, fs.classifyOpenFailure(src, OPEN_EXISTING));
-        if (entry.kind === "dir") return fail(c, move ? NOT_SUPPORTED : DENIED);
-        if (mutations.has(key) || mutations.has(target) || opens.has(key) || opens.has(target)) {
-            return fail(c, SHARING_VIOLATION);
-        }
-        if (move) {
-            if (target === key) return 1;
-            if (target[0] !== key[0] && !(flags & MOVE_COPY_ALLOWED)) return fail(c, NOT_SAME_DEVICE);
-            if (!fs.parentDirectoryExists(dest)) return fail(c, NO_PATH);
-            const existing = fs.statEntry(dest);
-            if (existing && !(flags & MOVE_REPLACE)) return fail(c, ALREADY_EXISTS);
-            if (existing?.kind === "dir" || fs.directoryExists(dest)) return fail(c, DENIED);
-        }
-        async function change(): Promise<Result> {
-            if (move) {
-                const input = fs.openSync(src, GENERIC_READ, OPEN_EXISTING);
-                if (!input) return failure(memory, teb, fs.classifyOpenFailure(src, OPEN_EXISTING));
-                const bytes = new Uint8Array(fs.getFileSize(src));
-                if (await fs.readInto(input, bytes, 0, bytes.length) !== bytes.length) return failure(memory, teb, IO_ERROR);
-                if (!mounted()) return failure(memory, teb, OPERATION_ABORTED);
-                if (!await fs.replaceFile(dest, bytes, !!(flags & MOVE_REPLACE))) return failure(memory, teb, DENIED);
-                if (!mounted()) return failure(memory, teb, OPERATION_ABORTED);
-                timestamps.set(target, timestamps.get(key) ?? initialTimes(entry));
-                if (flags & MOVE_WRITE_THROUGH) await fs.flushFile(dest);
-            }
-            if (!mounted()) return failure(memory, teb, OPERATION_ABORTED);
-            if (!await fs.deleteFile(src)) return failure(memory, teb, DENIED);
-            timestamps.delete(key);
-            return 1;
-        }
-        mutations.add(key);
-        if (move) mutations.add(target);
-        machine.suspendAsync(track(change().catch(e => failure(memory, teb, errorCode(e))).finally(() => {
-            mutations.delete(key);
-            if (move) mutations.delete(target);
-        })));
-    }
-
-    for (const wide of [false, true]) {
-        const suffix = wide ? "W" : "A";
-        kernel("CreateFile" + suffix, c => open(c, wide), INVALID_HANDLE);
-        kernel("CreateDirectory" + suffix, c => {
-            const path = pathOf(c, wide);
-            if (!path) return fail(c, NO_PATH);
-            if (fs.statEntry(path)) return fail(c, ALREADY_EXISTS);
-            const result = fs.createDirectorySync(path, track);
-            return result.ok ? 1 : fail(c, result.error);
-        });
-        kernel("GetCurrentDirectory" + suffix, c => {
-            const cwd = fs.currentDir;
-            return putName(memory, c.arg(1), c.u32(0), wide, cwd.length > 3 ? cwd.replace(/\\$/, "") : cwd);
-        });
-        kernel("SetCurrentDirectory" + suffix, c => {
-            const path = pathOf(c, wide);
-            return path && fs.setCurrentDirectory(path) ? 1 : fail(c, NO_PATH);
-        });
-        kernel("GetFileAttributes" + suffix, c => {
-            const path = pathOf(c, wide);
-            if (!path) return fail(c, INVALID_NAME, INVALID_DWORD);
-            const entry = fs.statEntry(path);
-            if (entry) return entry.kind === "dir" ? DIRECTORY : ARCHIVE;
-            if (fs.directoryExists(path)) return DIRECTORY;
-            return fail(c, fs.classifyOpenFailure(path, OPEN_EXISTING), INVALID_DWORD);
-        }, INVALID_DWORD);
-        kernel("FindFirstFile" + suffix, c => {
-            const entries = findEntries(fs, pathOf(c, wide));
-            if (typeof entries === "number") return fail(c, entries, INVALID_HANDLE);
-            if (!fillFind(c, c.arg(1), entries[0], wide)) return INVALID_HANDLE;
-            return handles.create("find", { entries, next: 1 });
-        }, INVALID_HANDLE);
-        kernel("FindNextFile" + suffix, c => {
-            const search = handles.get<Search>(c.arg(0), "find");
-            if (!search) return fail(c, BAD_HANDLE);
-            if (search.next >= search.entries.length) return fail(c, NO_MORE_FILES);
-            if (!fillFind(c, c.arg(1), search.entries[search.next], wide)) return 0;
-            ++search.next;
-            return 1;
-        });
-        kernel("DeleteFile" + suffix, c => changePath(c, wide, false, 0));
-        kernel("MoveFile" + suffix, c => changePath(c, wide, true, MOVE_COPY_ALLOWED));
-        kernel("MoveFileEx" + suffix, c => changePath(c, wide, true, c.u32(2)));
-    }
-    kernel("FindClose", c => {
-        const handle = c.arg(0);
-        if (!handles.get<Search>(handle, "find")) return fail(c, BAD_HANDLE);
-        return +handles.close(handle);
-    });
+    kernel("CreateFileA", c => open(c, false), INVALID_HANDLE);
+    kernel("CreateFileW", c => open(c, true), INVALID_HANDLE);
     kernel("ReadFile", c => transfer(c, false));
     kernel("WriteFile", c => transfer(c, true));
     kernel("SetFilePointer", c => seek(c, false), INVALID_DWORD);

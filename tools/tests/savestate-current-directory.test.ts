@@ -3,8 +3,9 @@ import type { ZipArchive, ZipEntry } from "@bottleship/formats/zip";
 import { System } from "../../src/worker/core/system";
 import type { ThunkImplementation } from "../../src/worker/core/thunking/thunk-dispatcher";
 import { registerCrtPathExports } from "../../src/worker/modules/crt-path";
-import { registerFileIoFindExports } from "../../src/worker/modules/kernel32/file-io-find";
-import { registerFileIoPathExports } from "../../src/worker/modules/kernel32/file-io-path";
+import { exports as fileIo } from "../../src/worker/modules/kernel32/file-io";
+import { preserveMemBinding } from "./helpers/scoped-process-state";
+import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { VirtualFileSystem } from "../../src/worker/runtime/filesystem/vfs";
 import { MemoryChunkStore } from "../../src/worker/savestate/chunk-store";
 import { decodeSavestate, encodeSavestate } from "../../src/worker/savestate/container";
@@ -17,6 +18,7 @@ const GAME = "C:\\mods\\Game Two\\";
 const PATH = 0x100, OUT = 0x400, FIND = 0x800;
 
 describe("the current directory in a savestate", () => {
+    preserveMemBinding();
     const system = System.getInstance();
     const flags = globalThis as { __savestates?: boolean };
     const fileSystem = system.fileSystem;
@@ -33,6 +35,7 @@ describe("the current directory in a savestate", () => {
         vfs.setCurrentDirectory("C:\\");
         system.fileSystem = vfs;
         mem = new Uint8Array(2 * RAM_CHUNK_SIZE);
+        Mem.bind(() => mem);
     };
     const text = (at: number): string => {
         let s = "";
@@ -55,9 +58,7 @@ describe("the current directory in a savestate", () => {
 
     beforeEach(async () => {
         flags.__savestates = true;
-        exports = {};
-        registerFileIoPathExports(exports);
-        registerFileIoFindExports(exports);
+        exports = { ...fileIo };
         registerCrtPathExports(exports, {
             readCString: text, writeCString: () => undefined, malloc: () => 0,
             setErrno: () => true, nextTempnamSeq: () => 1,
