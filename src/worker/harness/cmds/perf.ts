@@ -1465,6 +1465,7 @@ export function registerPerfCommands(svc: HarnessService): void {
         return snapshot ? { ...snapshot, samples: Array.from(snapshot.samples) } : null;
     });
 
+    svc.register("wwtHeat", args => (cpu() as any)?.heat?.(!!args[0]) ?? null);
     svc.register("wwtJitStats", () => cpu()?.getTranslationStats?.() ?? null);
 
     svc.register("frameReport", (args) => {

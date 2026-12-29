@@ -1,3 +1,4 @@
+import type { HeatSource } from "./heat-sampler";
 import { publishWwtWallTick } from "./wall-clock-tick";
 
 export const WWT_WALL_QUANTUM_MS = 20;
@@ -50,6 +51,21 @@ export class WwtWallClock {
             this.dispose();
             throw error;
         }
+    }
+
+    recordHeat(source: HeatSource): void { this.worker?.postMessage({ heat: source }); }
+
+    takeHeat(): Promise<unknown> {
+        const { worker } = this;
+        return new Promise(resolve => {
+            const listener = ({ data }: MessageEvent) => {
+                if (!data?.heat) return;
+                worker!.removeEventListener("message", listener);
+                resolve(data.heat);
+            };
+            worker!.addEventListener("message", listener);
+            worker!.postMessage("heat");
+        });
     }
 
     setRunning(running: boolean): void {

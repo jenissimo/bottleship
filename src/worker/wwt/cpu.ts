@@ -562,6 +562,11 @@ export class WwtCpu {
         return readCallSamples(this.machine.abi.cpu, this.words, this.cpu, this.peAotGeneration, after);
     }
 
+    heat(on: boolean): unknown {
+        const clock = this.machine.wallClock;
+        return on ? clock?.recordHeat((this.machine as unknown as { heatSource(cpu: number): never }).heatSource(this.cpu)) : clock?.takeHeat();
+    }
+
     getTranslationStats() {
         const { EVENT_COUNTERS, EVENT_COUNT, SIZE } = this.machine.abi.cpu;
         const eventCounters = EVENT_COUNTERS >= 0 && EVENT_COUNT > 0 && EVENT_COUNTERS + EVENT_COUNT * 4 <= SIZE

@@ -10,6 +10,7 @@ import type { PeAotStatus } from "./pe-aot-progress";
 import type { BundlePeAot } from "./pe-aot-layer";
 import { WwtWallClock } from "./wall-clock";
 import { locateTrap, trapAddress, WwtTrapMap } from "./traps";
+import type { HeatSource } from "./heat-sampler";
 import { holdsCode, IdleTranslations, type CodeSnapshot } from "./idle-translations";
 import { x87Math } from "./x87-math";
 
@@ -100,6 +101,8 @@ export class BottleShipMachine implements WwtMachine {
     private tableUsed = 2;
     private parkExit?: { address: number; publish: (cpu: number, pc: number) => void };
     private parkTrampoline?: WebAssembly.Module;
+    /** Not 0 while this worker's CPU runs translated code. */
+    private readonly runningAddr: number;
     readonly natives: Record<string, WebAssembly.ImportValue> = {};
     private readonly lookupL1;
     private readonly bytes;
@@ -167,6 +170,7 @@ export class BottleShipMachine implements WwtMachine {
         this.words = new Uint32Array(this.memory.buffer);
         this.cursor = this.storeMap + PAGE_COUNT;
         this.tickAddr = this.nativeAlloc(4);
+        this.runningAddr = this.nativeAlloc(4);
         if (this.abi.version === 11) {
             this.wallClock = new WwtWallClock(this.memory, this.tickAddr);
             if (compiler.memTraps) this.traps = new WwtTrapMap();
@@ -1238,6 +1242,11 @@ export class BottleShipMachine implements WwtMachine {
         return new PeCallRecorder(new Int32Array(this.memory.buffer), this.cpus, CALL_TARGETS, CALL_TARGET_SLOTS);
     }
 
+    heatSource(cpu: number): HeatSource {
+        const { GPR, EIP } = this.abi.cpu;
+        return { memory: this.memory.buffer as unknown as SharedArrayBuffer, running: this.runningAddr, esp: cpu + GPR + 16, eip: cpu + EIP, guestLimit: this.guestLimit };
+    }
+
     /** The access that a trap in translated code stands for. */
     trapFault(cpu: number, entry: number, offset: number): { code: number; eip: number; address: number } | undefined {
         const site = this.traps?.at(entry, offset);
@@ -1293,6 +1302,8 @@ export class BottleShipMachine implements WwtMachine {
                     eip = pc;
                 }
                 let result: number;
+                const running = this.runningAddr >>> 2, outer = this.words[running];
+                this.words[running] = 1;
                 try {
                     result = this.kernelRun(cpu, eip) >>> 0;
                 } catch (error) {
@@ -1305,6 +1316,7 @@ export class BottleShipMachine implements WwtMachine {
                     if (eip === this.stopAddress || eip === this.yieldAddress) return eip;
                     continue;
                 } finally {
+                    this.words[running] = outer;
                     this.flushSmc(cpu);
                 }
                 const resume = this.restartAfterSmc;
