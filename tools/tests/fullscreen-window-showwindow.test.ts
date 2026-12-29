@@ -66,6 +66,23 @@ test('a mode-set on an already-visible window posts no WM_SHOWWINDOW', () => {
     expect(posted.filter((m) => m.msg === WM_SHOWWINDOW)).toHaveLength(0);
 });
 
+// A launcher's game often creates its window hidden and leaves showing it to the fullscreen device.
+// The parent gives such a child the screen only when it hears of a visible window.
+test('a mode-set tells the host once that the window has become visible', () => {
+    sharedWindows.set(HWND, makeWindow(false));
+    const told: unknown[] = [];
+    System.getInstance().setHostWindowTitleCallback((title, visible) => { told.push([title, visible]); });
+    try {
+        withRecordedMessages(() => {
+            resizeFullscreenWindowToMode(HWND, 640, 480, 'test');
+            resizeFullscreenWindowToMode(HWND, 800, 600, 'test');
+        });
+    } finally {
+        System.getInstance().setHostWindowTitleCallback(() => {});
+    }
+    expect(told).toEqual([['test', true]]);
+});
+
 const WM_SIZE = 0x0005;
 
 // Reset at the size the window already has changes no client rect, so it owes no WM_SIZE.
