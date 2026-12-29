@@ -68,7 +68,8 @@ export const PARKED = Number.MIN_SAFE_INTEGER;
  * One exported function: its signature and its behaviour. The signature has a letter per argument,
  * a colon and the letter of the result:
  *   p pointer or SIZE_T, h handle, u unsigned 32 bits (also BOOL), i signed 32 bits,
- *   q LARGE_INTEGER by value, which takes two arguments on i386. A number is exact up to 2^53,
+ *   q LARGE_INTEGER by value, which takes two arguments or two registers on i386. A number is exact
+ *     up to 2^53,
  *   m WPARAM or LPARAM, which can be any 64 bits: the function gets the lower half and the upper
  *     half as two parameters. The upper one is 0 on i386. As the result it returns the lower half and
  *     leaves the upper one in guest.upper.
@@ -127,6 +128,12 @@ export const handleValue = (low: number, high: number): number => high === (low 
 export function readHandle(memory: GuestMemory, address: number): number {
     const low = memory.u32(address);
     return memory.pointerSize === 4 ? low : handleValue(low, memory.u32(address + 4));
+}
+
+/** A 64-bit number that a double holds exactly. */
+export function setLarge(memory: GuestMemory, address: number, value: number): void {
+    memory.setU32(address, value >>> 0);
+    memory.setU32(address + 4, Math.floor(value / 0x100000000));
 }
 
 const PAGE = 0x1000;

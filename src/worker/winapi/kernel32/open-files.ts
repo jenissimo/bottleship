@@ -2,7 +2,7 @@
 import { volumeSerialNumber } from "../../modules/kernel32/file-io-volume";
 import { fileTimesOf } from "../../runtime/filesystem/file-time";
 import type { VfsEntry, VfsFileHandle, VirtualFileSystem } from "../../runtime/filesystem/vfs";
-import { fail, type SharedExports } from "../guest";
+import { fail, setLarge, type SharedExports } from "../guest";
 import { giveAttributeData } from "./attributes";
 import {
     ACCESS_DENIED, ARCHIVE, BAD_LENGTH, DIRECTORY, INVALID_HANDLE, INVALID_PARAMETER, NEGATIVE_SEEK, NOACCESS, OPERATION_ABORTED, enqueue, settle,
@@ -75,14 +75,9 @@ function setFilePointerEx(guest: FileGuest, handle: number, distance: number, ou
     if (!file) return 0;
     if (out && !guest.memory.usable(out, 8)) return fail(guest, NOACCESS);
     return seek(guest, file, distance, origin, Number.MAX_SAFE_INTEGER, 0, position => {
-        if (out) giveSize(guest, out, position);
+        if (out) setLarge(guest.memory, out, position);
         return 1;
     });
-}
-
-function giveSize({ memory }: FileGuest, address: number, size: number): void {
-    memory.setU32(address, size >>> 0);
-    memory.setU32(address + 4, Math.floor(size / 0x100000000));
 }
 
 /** `done` when `change`, which needs a handle that may write, has succeeded. It waits for the requests before it. */
@@ -120,7 +115,7 @@ function getFileSizeEx(guest: FileGuest, handle: number, out: number): number {
     const entry = query(guest, handle);
     if (!entry) return 0;
     if (!guest.memory.usable(out, 8)) return fail(guest, NOACCESS);
-    giveSize(guest, out, entry.size);
+    setLarge(guest.memory, out, entry.size);
     return 1;
 }
 
@@ -189,8 +184,8 @@ function getFileInformationByHandleEx(guest: FileGuest, handle: number, kind: nu
         memory.setU32(out + 36, 0);
         return 1;
     }
-    giveSize(guest, out, entry.size); // AllocationSize
-    giveSize(guest, out + 8, entry.size);
+    setLarge(guest.memory, out, entry.size); // AllocationSize
+    setLarge(guest.memory, out + 8, entry.size);
     memory.setU32(out + 16, 1);
     to.setUint8(out + 20, +guest.sharing.isDoomed(entry.path));
     to.setUint8(out + 21, +directory);

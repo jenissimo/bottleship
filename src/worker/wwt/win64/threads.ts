@@ -11,6 +11,7 @@ import { TimeService } from "../../runtime/time";
 import { PARKED, type Guest, type GuestKernel } from "../../winapi/guest";
 import { CRITICAL_SECTION_EXPORTS, takeCriticalSection } from "../../winapi/kernel32/critical-section";
 import { resetEvent, setEvent, SYNC_EXPORTS } from "../../winapi/kernel32/sync";
+import { getTickCount, TIME_EXPORTS } from "../../winapi/kernel32/time";
 import { WWT_WALL_QUANTUM_MS, wwtSliceMs } from "../wall-clock";
 import type { Win64Call, Win64Handler } from "./abi";
 import type { Win64Handles } from "./handles";
@@ -142,8 +143,9 @@ export class Win64Threads implements GuestKernel {
         });
         api("ExitThread", c => machine.suspend({ kind: "thread-exit", exitCode: c.u32(0) }));
         defineShared(imports, "kernel32.dll", this.guest, {
-            ...SYNC_EXPORTS, ...CRITICAL_SECTION_EXPORTS, SetEvent: ["h:u", setEvent], ResetEvent: ["h:u", resetEvent],
+            ...SYNC_EXPORTS, ...CRITICAL_SECTION_EXPORTS, ...TIME_EXPORTS, SetEvent: ["h:u", setEvent], ResetEvent: ["h:u", resetEvent],
         });
+        defineShared(imports, "winmm.dll", this.guest, { timeGetTime: [":u", getTickCount] });
     }
 
     /** Who waits for a message waits for the queue, not here. */
