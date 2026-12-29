@@ -11,13 +11,16 @@ import {
 } from "./assembly-programs";
 import type { GLClientAttributeRecord } from "./attribute-stack";
 import { everyVertexArray, heldBuffers } from "./buffers";
+import { GL_BACK } from "./constants";
 import type { GLArrayPointer, OpenGLContext } from "./context";
+import type { GLAttachment } from "./draw-target";
 import type { ShaderStage } from "./glsl";
 import {
-    createVertexArray, fixedArraysOf, useVertexArray, type GLBuffer, type GLNames, type GLObjects, type GLProgram, type GLShader,
+    createFramebuffer, createVertexArray, fixedArraysOf, useVertexArray, type GLBuffer, type GLFramebuffer, type GLNames, type GLObjects, type GLProgram, type GLShader,
     type GLVertexArray,
 } from "./objects";
 import { compile, compileUnit, createProgram, link } from "./programs";
+import { createTexture, TextureTarget, type GLTextureObject } from "./texture-object";
 import { restoreUniforms, savedUniforms, type GLExecutable } from "./uniforms";
 
 export const GL_OBJECTS_FIELDS = {
@@ -35,7 +38,28 @@ export const GL_OBJECTS_FIELDS = {
     program: "save",
     assembly: "save",
     fences: "save",
+    framebuffers: "save",
+    defaultFramebuffer: "save",
+    drawFramebuffer: "save",
+    readFramebuffer: "save",
+    renderbuffers: "save",
+    renderbuffer: "save",
 } as const satisfies Record<keyof GLObjects, FieldPolicy>;
+
+export const GL_FRAMEBUFFER_FIELDS = {
+    name: "save",
+    color: "save",
+    depth: "save",
+    stencil: "save",
+    drawBuffer: "save",
+    readBuffer: "save",
+    target: "derive",
+} as const satisfies Record<keyof GLFramebuffer, FieldPolicy>;
+
+export const GL_ATTACHMENT_FIELDS = {
+    texture: "save",
+    index: "save",
+} as const satisfies Record<keyof GLAttachment, FieldPolicy>;
 
 export const GL_ASSEMBLY_FIELDS = {
     vertex: "save",
@@ -180,6 +204,14 @@ interface SavedAssembly extends Pick<GLAssembly, "errorPosition" | "errorString"
     targets: { stage: ShaderStage; program: number; environment: Uint32Array }[];
 }
 
+/** Id 0 for a deleted texture, which leaves its place in the frame buffer object incomplete. */
+type SavedAttachment = [texture: number, index: number] | null;
+interface SavedFramebuffer extends Pick<GLFramebuffer, "name" | "drawBuffer" | "readBuffer"> {
+    color: SavedAttachment[];
+    depth: SavedAttachment;
+    stencil: SavedAttachment;
+}
+
 interface SavedObjects {
     /** Names without an object, in the order of `namesOf`. */
     reserved: number[][];
@@ -197,10 +229,17 @@ interface SavedObjects {
     programs: SavedProgram[];
     program: number;
     assembly: SavedAssembly;
+    /** The default one first. */
+    framebuffers: SavedFramebuffer[];
+    drawFramebuffer: number;
+    readFramebuffer: number;
+    /** Their images are saved with the textures. */
+    renderbuffers: number[];
+    renderbuffer: number;
 }
 
-const namesOf = ({ buffers, vertexArrays, shaders, fences, assembly }: GLObjects) =>
-    [buffers, vertexArrays, shaders, fences, assembly.programs] as GLNames<unknown>[];
+const namesOf = ({ buffers, vertexArrays, shaders, fences, assembly, framebuffers, renderbuffers }: GLObjects) =>
+    [buffers, vertexArrays, shaders, fences, assembly.programs, framebuffers, renderbuffers] as GLNames<unknown>[];
 
 const targetsOf = ({ vertex, fragment }: GLAssembly): GLAssemblyTarget[] => [vertex, fragment];
 
@@ -230,7 +269,24 @@ function restoreAssembly(objects: GLObjects, { errorPosition, errorString, progr
     assembly.errorString = errorString;
 }
 
-export function saveObjects(objects: GLObjects): SaveValue {
+type Textures = ReadonlyMap<number, GLTextureObject>;
+
+function saveFramebuffer({ name, color, depth, stencil, drawBuffer, readBuffer }: GLFramebuffer, textures: Textures): SavedFramebuffer {
+    const saved = (attachment: GLAttachment | null): SavedAttachment =>
+        attachment && [textures.get(attachment.texture.id) === attachment.texture ? attachment.texture.id : 0, attachment.index];
+    return { name, color: color.map(saved), depth: saved(depth), stencil: saved(stencil), drawBuffer, readBuffer };
+}
+
+function restoreFramebuffer(framebuffer: GLFramebuffer, { color, depth, stencil, drawBuffer, readBuffer }: SavedFramebuffer, textures: Textures): void {
+    const restored = (saved: SavedAttachment): GLAttachment | null => saved && { texture: textures.get(saved[0]) ?? createTexture(0, TextureTarget.D2), index: saved[1] };
+    color.forEach((saved, i) => { framebuffer.color[i] = restored(saved); });
+    framebuffer.depth = restored(depth);
+    framebuffer.stencil = restored(stencil);
+    framebuffer.drawBuffer = drawBuffer;
+    framebuffer.readBuffer = readBuffer;
+}
+
+export function saveObjects(objects: GLObjects, textures: Textures): SaveValue {
     // A deleted buffer lives on in the vertex arrays that hold it.
     const buffers = [...new Set([...objects.buffers, ...everyVertexArray(objects).flatMap(heldBuffers)])];
     const place = (buffer: GLBuffer | null): number => buffer ? buffers.indexOf(buffer) : -1;
@@ -262,6 +318,11 @@ export function saveObjects(objects: GLObjects): SaveValue {
         })),
         program: objects.program?.name ?? 0,
         assembly: saveAssembly(objects.assembly),
+        framebuffers: [objects.defaultFramebuffer, ...objects.framebuffers].map(framebuffer => saveFramebuffer(framebuffer, textures)),
+        drawFramebuffer: objects.drawFramebuffer.name,
+        readFramebuffer: objects.readFramebuffer.name,
+        renderbuffers: [...objects.renderbuffers].map(({ id }) => -id),
+        renderbuffer: objects.renderbuffer ? -objects.renderbuffer.id : 0,
     };
     return saved as unknown as SaveValue;
 }
@@ -287,7 +348,7 @@ function restoreExecutable(ctx: OpenGLContext, { name }: GLProgram, saved: NonNu
     return executable;
 }
 
-/** Into the fresh objects of a reset context, whose offer is already the saved one. */
+/** Into the fresh objects of a reset context, whose offer and textures are already the saved ones. */
 export function restoreObjects(ctx: OpenGLContext, value: SaveValue): void {
     const saved = value as unknown as SavedObjects;
     const { objects } = ctx;
@@ -344,12 +405,23 @@ export function restoreObjects(ctx: OpenGLContext, value: SaveValue): void {
     const current = objects.shaders.get(saved.program);
     objects.program = current?.kind === "program" ? current : null;
     restoreAssembly(objects, saved.assembly);
+
+    const { framebuffers, defaultFramebuffer, renderbuffers } = objects;
+    for (const name of saved.renderbuffers) renderbuffers.set(name, ctx.textures.get(-name)!);
+    objects.renderbuffer = renderbuffers.get(saved.renderbuffer);
+    for (const entry of saved.framebuffers) {
+        const framebuffer = entry.name ? createFramebuffer(entry.name) : defaultFramebuffer;
+        restoreFramebuffer(framebuffer, entry, ctx.textures);
+        if (entry.name) framebuffers.set(entry.name, framebuffer);
+    }
+    objects.drawFramebuffer = framebuffers.get(saved.drawFramebuffer) ?? defaultFramebuffer;
+    objects.readFramebuffer = framebuffers.get(saved.readFramebuffer) ?? defaultFramebuffer;
     namesOf(objects).forEach((names, i) => { for (const name of saved.reserved[i]) names.reserve(name); });
 }
 
 /** Before version 7 there were no objects: the fixed-function arrays were fields of the context. */
 export function objectsOfOldState(objects: GLObjects, context: Readonly<Record<string, SaveValue>>): SaveValue {
-    const saved = saveObjects(objects) as unknown as SavedObjects;
+    const saved = saveObjects(objects, new Map()) as unknown as SavedObjects;
     const arrays = [context.vertexArray, context.normalArray, context.colorArray, ...context.texCoordArrays as SaveValue[]];
     saved.vertexArrays[0].fixed = arrays.map(array => ({ ...array as unknown as SavedFixedArray, buffer: -1 }));
     return saved as unknown as SaveValue;
@@ -359,6 +431,15 @@ export function objectsOfOldState(objects: GLObjects, context: Readonly<Record<s
 export function withAssembly(value: SaveValue): SaveValue {
     const saved = value as unknown as SavedObjects;
     return { ...saved, reserved: [...saved.reserved, []], assembly: saveAssembly(createGLAssembly()) } as unknown as SaveValue;
+}
+
+/** Gives a save from before version 23 the window alone, with the buffers that glDrawBuffer and glReadBuffer had chosen. */
+export function withFramebuffers(value: SaveValue, drawBuffer = GL_BACK, readBuffer = GL_BACK): SaveValue {
+    const saved = value as unknown as SavedObjects;
+    return {
+        ...saved, reserved: [...saved.reserved, [], []], framebuffers: [saveFramebuffer({ ...createFramebuffer(0), drawBuffer, readBuffer }, new Map())],
+        drawFramebuffer: 0, readFramebuffer: 0, renderbuffers: [], renderbuffer: 0,
+    } as unknown as SaveValue;
 }
 
 /** Gives a save from before version 19 a stack without client attributes. */

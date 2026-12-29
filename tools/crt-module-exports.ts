@@ -26,11 +26,12 @@ export function crtModuleExports(): CrtModuleExports {
     let next = FIRST_ALLOCATION;
     const alloc = (bytes: number): number => { const at = next; next += (bytes + 15) & ~15; return at; };
     Mem.bind(() => memory);
-    const generator: Pick<ThunkGenerator, "generateStubDll" | "allocateRawCodeArea" | "registerDataExport"> = {
+    const generator: Pick<ThunkGenerator, "generateStubDll" | "allocateRawCodeArea" | "getDataExportAddress" | "registerDataExport"> = {
         generateStubDll: (_module, functions) => ({
             stubCode: new Uint8Array(1), baseAddress: alloc(1), exportTable: new Map(functions.map(({ name }) => [name.toLowerCase(), alloc(1)])),
         }) as unknown as ReturnType<ThunkGenerator["generateStubDll"]>,
         allocateRawCodeArea: alloc,
+        getDataExportAddress: () => undefined,
         registerDataExport: (module, name) => {
             let names = variables.get(module.toLowerCase());
             if (!names) variables.set(module.toLowerCase(), (names = new Set()));

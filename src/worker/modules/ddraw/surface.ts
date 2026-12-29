@@ -56,6 +56,7 @@ import {
     DDERR_WASSTILLDRAWING,
 } from "./constants";
 import { bytesToGuid, readRect, Rect, absToRel, readU16Abs, readU32Abs, surfaceAt } from "./helpers";
+import { isBlockCompressedFormat } from "../../backends/webgpu/shared/texture-formats";
 import { writeSurfaceDescV1 } from "./structs";
 import { DirectDrawSurfaceObject, DirectDrawSurfaceState, Direct3DTextureObject, Direct3DTexture2Object, DirectDrawGammaControlObject, DirectDrawClipperObject, Direct3DDevice3Object, isBitmapTexture, isRenderSurface } from "./com-objects";
 import { writePixelFormat, writeSurfaceDesc } from "./structs";
@@ -220,12 +221,16 @@ const consumeActiveLeaseWriteState = (
     const changed = !leaseRegionUnchanged(mem, base, snapshot, size);
     // When we skipped GPU→CPU on WRITEONLY, shrink dirtyRegion to the guest's
     // actual writes so a later upload cannot stomp still-correct GPU pixels.
-    if (changed && isRenderSurface(state) && state.width > 0 && state.height > 0) {
+    // That diff counts rows of pixels; a row of a block-compressed surface holds four of them,
+    // so there the whole locked rect counts as written.
+    if (changed && isBlockCompressedFormat(state.format.fourCC ?? 0)) {
+        unionSurfaceDirtyRegion(state, lease.rect ?? buildFullRect(state));
+    } else if (changed && isRenderSurface(state) && state.width > 0 && state.height > 0) {
         const bpp = Math.max(1, Math.floor(state.format.bpp / 8));
         const pitch = Math.max(state.pitch, state.width * bpp);
         // Only a writable lease reaches here, so the class is never in doubt.
         const lcDirty = lockCostProfiler.now();
-        const box = dirtyBoxFromLeaseDiff(mem, base, snapshot, pitch, bpp, state.width, state.height);
+        const box = dirtyBoxFromLeaseDiff(mem, base, snapshot, pitch, bpp, lease.rect ?? buildFullRect(state));
         lockCostProfiler.add(LP.udirty, lcDirty, LC.write);
         if (box) {
             // Earlier writes may still await upload when presents are coalesced: keep them.
@@ -240,16 +245,16 @@ const consumeActiveLeaseWriteState = (
     return { hadLease: true, wasReadOnly: false, changed };
 };
 
-/** Bounding box of bytes that differ from the pre-Lock snapshot (pitch-aware). */
+/** Bounding box, on the surface, of the pixels of the locked rect that differ from the pre-Lock snapshot. */
 function dirtyBoxFromLeaseDiff(
     mem: Uint8Array,
     base: number,
     snapshot: Uint8Array,
     pitch: number,
     bpp: number,
-    width: number,
-    height: number
+    locked: Rect
 ): Rect | null {
+    const width = locked.right - locked.left, height = locked.bottom - locked.top;
     const rowBytes = width * bpp;
     let top = -1;
     let bottom = 0;
@@ -280,7 +285,7 @@ function dirtyBoxFromLeaseDiff(
         if (rowRight > right) right = rowRight;
     }
     if (top < 0) return null;
-    return { left, top, right, bottom };
+    return { left: locked.left + left, top: locked.top + top, right: locked.left + right, bottom: locked.top + bottom };
 }
 
 /** True when attached surface caps satisfy requested DDSCAPS (DirectDraw semantics). */

@@ -30,6 +30,10 @@ interface SceneExtras {
     clientPointer(location: number, size: number, type: number, normalized: boolean, stride: number, data: Data, offset?: number): void;
     /** Ends a batch: what follows is a later submit. */
     submit(): void;
+    /** Every level of the bound 2D texture, without texels. WebGL2 draws only into those of texStorage2D. */
+    levels(count: number, format: number, width: number, height: number): void;
+    /** Without a draw buffer and a read buffer, which OpenGL wants for a frame buffer object without colours. */
+    drawNothing(): void;
     /** Only our side has it. */
     texParameterfv(target: number, name: number, values: Float32Array): void;
 }
@@ -66,6 +70,8 @@ export function referenceGL(): SceneGL {
             gl.bindBuffer(gl.ARRAY_BUFFER, bound);
         },
         submit: () => gl.flush(),
+        levels: (count, format, width, height) => gl.texStorage2D(gl.TEXTURE_2D, count, format, width, height),
+        drawNothing: () => gl.drawBuffers([gl.NONE]),
         texParameterfv() { throw new Error("WebGL2 has no texParameterfv"); },
     };
     return Object.assign(gl, extras);
@@ -73,7 +79,7 @@ export function referenceGL(): SceneGL {
 
 /** Arguments that are not integers: `i` integer, `f` float, `d` double. */
 const SIGNATURES: Readonly<Record<string, string>> = {
-    clearColor: "ffff", blendColor: "ffff", clearDepth: "d", depthRange: "dd", polygonOffset: "ff", alphaFunc: "if", lineWidth: "f", texParameterf: "iif",
+    clearColor: "ffff", blendColor: "ffff", clearDepth: "d", depthRange: "dd", polygonOffset: "ff", alphaFunc: "if", lineWidth: "f", texParameterf: "iif", sampleCoverage: "fi",
     uniform1f: "if", uniform2f: "iff", uniform3f: "ifff", uniform4f: "iffff", vertexAttrib2f: "iff", vertexAttrib4f: "iffff",
     color4f: "ffff", vertex2f: "ff",
 };
@@ -98,13 +104,15 @@ export interface Guest {
     lose(told: boolean): void;
     /** Bytes that the batch so far takes along. */
     batchBytes(): number;
+    /** glReadPixels of RGBA bytes, after everything so far. */
+    read(x: number, y: number, width: number, height: number): Promise<Uint8Array>;
     /** Waits for the renderer's answers to every batch so far. */
     answered(): Promise<unknown>;
     /** `lost` counts frames without their objects, `lostTextures` those without texels. */
     finish(): Promise<{ pixels: Uint8Array; lost: number; lostTextures: number; draws: number; encoded: number }>;
 }
 
-export function guestGL(backend: WebGPUBackend, kind: ExecutorKind, context?: "plain" | "plain with programs"): Guest {
+export function guestGL(backend: WebGPUBackend, kind: ExecutorKind, context?: "plain" | "plain with programs", intoImage = false): Guest {
     const rig = openGLRig(openglIcdModule.functions.map(({ name }) => name));
     const { call, mem, view, writeText } = rig;
     Object.assign(globalThis, { __gl32Contexts: !context, __glPlainPrograms: context === "plain with programs" });
@@ -192,6 +200,14 @@ export function guestGL(backend: WebGPUBackend, kind: ExecutorKind, context?: "p
             call("glVertexAttribPointer", location, size, type, +normalized, stride, store(data) + offset);
         },
         submit,
+        levels(count: number, format: number, width: number, height: number) {
+            for (let level = 0; level < count; level++) call("glTexImage2D", 0x0DE1, level, format, width >> level, height >> level, 0, 0x1908, 0x1401, 0);
+        },
+        drawNothing() {
+            call("glDrawBuffer", 0);
+            call("glReadBuffer", 0);
+        },
+        createFramebuffer: generate("Framebuffers"), createRenderbuffer: generate("Renderbuffers"), deleteFramebuffer: remove("Framebuffers"), deleteRenderbuffer: remove("Renderbuffers"),
         createBuffer: generate("Buffers"), createTexture: generate("Textures"), createVertexArray: generate("VertexArrays"),
         deleteBuffer: remove("Buffers"), deleteTexture: remove("Textures"), deleteVertexArray: remove("VertexArrays"),
         bufferData(target: number, data: Data | number, usage: number) {
@@ -225,6 +241,20 @@ export function guestGL(backend: WebGPUBackend, kind: ExecutorKind, context?: "p
         get: (known, name: string) => known[name] ?? (WebGL2RenderingContext as unknown as Record<string, number>)[name] ?? plain(name),
     }) as unknown as SceneGL;
 
+    let image = 0;
+    if (intoImage) {
+        const { TEXTURE_2D, RGBA, UNSIGNED_BYTE, FRAMEBUFFER, RENDERBUFFER } = gl;
+        image = gl.createTexture() as unknown as number;
+        gl.bindTexture(TEXTURE_2D, image as never);
+        gl.texImage2D(TEXTURE_2D, 0, RGBA, SIZE, SIZE, 0, RGBA, UNSIGNED_BYTE, null);
+        gl.bindTexture(TEXTURE_2D, null);
+        gl.bindRenderbuffer(RENDERBUFFER, gl.createRenderbuffer());
+        gl.renderbufferStorage(RENDERBUFFER, gl.DEPTH24_STENCIL8, SIZE, SIZE);
+        gl.bindFramebuffer(FRAMEBUFFER, gl.createFramebuffer());
+        gl.framebufferTexture2D(FRAMEBUFFER, gl.COLOR_ATTACHMENT0, TEXTURE_2D, image as never, 0);
+        gl.framebufferRenderbuffer(FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, RENDERBUFFER, 1 as never);
+    }
+
     return {
         gl, call, store, lend: data => put(data),
         lose(told) {
@@ -235,12 +265,18 @@ export function guestGL(backend: WebGPUBackend, kind: ExecutorKind, context?: "p
             forgetTextures(ctx.textures.values());
         },
         batchBytes: () => ctx.frame.used,
+        async read(x, y, width, height) {
+            submit();
+            const at = store(new Uint8Array(width * height * 4)), args = [x, y, width, height, gl.RGBA, gl.UNSIGNED_BYTE, at];
+            await (rig.gl.exports.glReadPixels as (...args: unknown[]) => unknown)({ esp: 0 }, mem, args);
+            return mem.slice(at, at + width * height * 4);
+        },
         answered: () => Promise.all(pending),
         async finish() {
             if (ctx.commands.count) submit();
             const last = executor;
             await Promise.all(pending);
-            const pixels = await last.readPixels(0, 0, SIZE, SIZE);
+            const pixels = image ? await last.readTexture(image, 0) : await last.readPixels(0, 0, SIZE, SIZE);
             last.destroy();
             if (!pixels) throw new Error("no pixels");
             return { pixels, lost, lostTextures, draws, encoded };

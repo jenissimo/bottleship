@@ -3,6 +3,8 @@
 import type { WebGPUBackend } from "../../src/worker/backends/webgpu/webgpu-backend";
 import { ASSEMBLY_PROGRAMS } from "./assembly-programs";
 import { FIXED_FUNCTIONS } from "./fixed-functions";
+import { BLITS } from "./blits";
+import { FRAMEBUFFERS, intoImages } from "./framebuffers";
 import { guestGL, referenceGL, SIZE, type ExecutorKind } from "./guest-gl";
 import { SCENES, type Scene } from "./scenes";
 import { TEXTURE_CHANGES } from "./texture-changes";
@@ -50,7 +52,7 @@ async function ours(device: GPUDevice, backend: WebGPUBackend, scene: Scene, kin
     device.pushErrorScope("validation");
     let problem: string | null = null;
     try {
-        const guest = guestGL(backend, kind, scene.context);
+        const guest = guestGL(backend, kind, scene.context, scene.intoImage);
         if (scene.guest) await scene.guest(guest);
         else scene.draw(guest.gl);
         const error = guest.call("glGetError");
@@ -74,6 +76,8 @@ const FREE = ["strip, fan and loop", "quads and polygons", "formats that WebGPU 
 const IN_PLAIN_CONTEXTS = [...ASSEMBLY_PROGRAMS, ...FIXED_FUNCTIONS.filter(({ name, context }) => !context && !name.includes("fog"))].map((scene): Scene => ({ ...scene, name: `${scene.name}: in a plain context`, context: "plain with programs" }));
 const OTHER_WAYS = vertexByVertex(FIXED_FUNCTIONS.filter(({ name }) => !/a texture matrix on one unit|glPushAttrib/.test(name)), [...ASSEMBLY_PROGRAMS, ...SCENES.filter(({ name }) => FREE.includes(name))]);
 
+const INTO_IMAGES = intoImages([...SCENES, ...TEXTURE_CHANGES, ...ASSEMBLY_PROGRAMS, ...FIXED_FUNCTIONS, ...WINDOW_PIXELS]);
+
 async function run(): Promise<unknown> {
     const adapter = await navigator.gpu?.requestAdapter();
     if (!adapter) throw new Error("no WebGPU adapter");
@@ -86,12 +90,13 @@ async function run(): Promise<unknown> {
         getMaxTextureSize: () => device.limits.maxTextureDimension2D,
     }) as unknown as WebGPUBackend;
     const results: { name: string; problems: string[] }[] = [];
-    for (const scene of [...SCENES, ...TEXTURE_CHANGES, ...TEXTURE_LEVELS, ...TEXTURE_FORMATS, ...ASSEMBLY_PROGRAMS, ...FIXED_FUNCTIONS, ...WINDOW_PIXELS, ...IN_PLAIN_CONTEXTS, ...OTHER_WAYS]) {
+    for (const scene of [...SCENES, ...TEXTURE_CHANGES, ...TEXTURE_LEVELS, ...TEXTURE_FORMATS, ...ASSEMBLY_PROGRAMS, ...FIXED_FUNCTIONS, ...WINDOW_PIXELS, ...FRAMEBUFFERS, ...BLITS, ...INTO_IMAGES, ...IN_PLAIN_CONTEXTS, ...OTHER_WAYS]) {
         const problems: string[] = [];
         try {
             const want = reference(scene);
             for (const kind of ["direct", "packet", "scaled"] as const) {
-                if (kind === "scaled" && scene.oneScale) continue;
+                // The resolution of an image is that of the program.
+                if (kind === "scaled" && (scene.oneScale || scene.intoImage)) continue;
                 for (const blocks of scene.blocks && hasBlocks ? [true, false] : [hasBlocks]) {
                     const problem = await ours(device, backendWith(blocks), scene, kind, want);
                     if (problem) problems.push(`${kind}${blocks === hasBlocks ? "" : " without formats for blocks"}: ${problem}`);

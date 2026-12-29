@@ -198,7 +198,7 @@ describe("OpenGL remote executor", () => {
         const executor = new OpenGLRemoteExecutor(fakeBackend, Promise.resolve(client), () => true);
         const ctx = glContext();
         const texture = createTexture(5, TextureTarget.D2);
-        texture.images = [{ width: 1, height: 1, internalFormat: 4, layout: "rgba8unorm", data: new Uint8Array(4), dirty: true, version: nextTextureVersion() }];
+        texture.images = [{ width: 1, height: 1, internalFormat: 4, layout: "rgba8unorm", samples: 0, data: new Uint8Array(4), dirty: true, version: nextTextureVersion() }];
         ctx.textures.set(5, texture);
         const input = () => ({ commands: ctx.commands, vertArena: ctx.vertArena.data, usedVertices: 0, textures: ctx.textures });
         const first = executor.executeFrame(input());

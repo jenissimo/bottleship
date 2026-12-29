@@ -13,11 +13,10 @@ import {
 } from "./constants";
 import {
     CF_DEPTH_RANGE_FAR, CF_DEPTH_RANGE_NEAR, CF_ENV_COLOR0, CF_ENV_COLOR1, CF_POLYGON_OFFSET_FACTOR, CF_POLYGON_OFFSET_UNITS, CI_COMBINE0_ALPHA, CI_COMBINE0_RGB, CI_COMBINE1_ALPHA,
-    CI_COMBINE1_RGB, CI_COPY_TEX_DST_X, CI_COPY_TEX_DST_Y, CI_COPY_TEX_FORMAT, CI_COPY_TEX_H, CI_COPY_TEX_ID, CI_COPY_TEX_IMAGE, CI_COPY_TEX_REPLACING, CI_COPY_TEX_W, CI_COPY_TEX_X,
-    CI_COPY_TEX_Y, CI_FLAGS, CI_POLYGON_MODE, CI_TEXENV0, CI_TEXENV1, CI_TEX_ID0, CI_TEX_ID1, CI_VP_H, CI_VP_W, CI_VP_X, CI_VP_Y, CMD_I32, COMBINER_WORD_DEFAULT, DF_CULL,
-    GLDrawCommandType, VERT_FLOATS, VERT_FOG_DIST, VERT_SECONDARY_COLOR, type OpenGLContext,
+    CI_COMBINE1_RGB, CI_FLAGS, CI_POLYGON_MODE, CI_TEXENV0, CI_TEXENV1, CI_TEX_ID0, CI_TEX_ID1, CI_VP_H, CI_VP_W, CI_VP_X, CI_VP_Y, COMBINER_WORD_DEFAULT, DF_CULL, VERT_FLOATS, VERT_FOG_DIST, VERT_SECONDARY_COLOR, type OpenGLContext,
 } from "./context";
-import { guestDrawableSize } from "./drawable";
+import type { GLAttachment } from "./draw-target";
+import { drawSize, readSource, recordCopy } from "./framebuffers";
 import { arenaReserve, emitFinishedTriangles } from "./immediate";
 import { fail } from "./objects";
 import { stubWarn } from "./state";
@@ -32,7 +31,7 @@ const CORNER_X = [0, 2, 2, 0, 2, 0], CORNER_Y = [1, 1, 3, 1, 3, 3];
 /** Writes `count` rectangles, moved by x and y in the window, and returns where their vertices begin. All vertices have what glRasterPos kept. */
 function placeRectangles(ctx: OpenGLContext, edges: ArrayLike<number>, count: number, x: number, y: number): number {
     const { rasterColor, rasterSecondaryColor, rasterTexCoord: [first, second], enableFlags } = ctx;
-    const { width, height } = guestDrawableSize(ctx.drawableDC);
+    const { width, height } = drawSize(ctx);
     const base = arenaReserve(ctx, count * CORNERS), out = ctx.vertArena.data;
     const z = Math.min(1, Math.max(0, ctx.rasterPosZ)) * 2 - 1, sum = enableFlags.has(GL_COLOR_SUM) || enableFlags.has(GL_LIGHTING) ? 1 : 0;
     for (let r = 0, at = base; r < count; r++) for (let corner = 0; corner < CORNERS; corner++, at += VERT_FLOATS) {
@@ -50,9 +49,9 @@ function placeRectangles(ctx: OpenGLContext, edges: ArrayLike<number>, count: nu
     return base;
 }
 
-/** The draw record of such rectangles. Their depth is one of the window, and the viewport is the whole drawable. */
+/** The draw record of such rectangles. Their depth is one of the window, and the viewport is all that draws write to. */
 function finishRectangles(ctx: OpenGLContext, I: Int32Array, F: Float32Array, i: number, f: number): void {
-    const { width, height } = guestDrawableSize(ctx.drawableDC);
+    const { width, height } = drawSize(ctx);
     I[i + CI_FLAGS] &= ~DF_CULL;
     I[i + CI_POLYGON_MODE] = GL_FILL;
     I[i + CI_VP_X] = I[i + CI_VP_Y] = 0;
@@ -171,20 +170,12 @@ function drawImage(ctx: OpenGLContext, width: number, height: number): void {
     emitFinishedTriangles(ctx, base, CORNERS, finishImage);
 }
 
-/** Copies pixels of the window into the texture, in the order of the draws. */
-function copyWindow(ctx: OpenGLContext, x: number, y: number, width: number, height: number): void {
+/** Copies pixels of the window, or of an image, into the texture, in the order of the draws. */
+function copyPixels(ctx: OpenGLContext, source: GLAttachment | null, x: number, y: number, width: number, height: number): void {
     const texture = imageTexture(ctx), { textureChanges } = ctx.commands, image = texture.images[0];
     if (image?.width === width && image.height === height) textureChanges.leaveToRenderer(texture, 0);
     else textureChanges.setImage(texture, 0, { width, height, internalFormat: GL_RGBA, data: null });
-    const i = ctx.commands.alloc(GLDrawCommandType.COPY_TEX_IMAGE) * CMD_I32, I = ctx.commands.i32;
-    I[i + CI_COPY_TEX_ID] = IMAGE_TEXTURE;
-    I[i + CI_COPY_TEX_REPLACING] = 1;
-    I[i + CI_COPY_TEX_FORMAT] = GL_RGBA;
-    I[i + CI_COPY_TEX_X] = x;
-    I[i + CI_COPY_TEX_Y] = y;
-    I[i + CI_COPY_TEX_W] = width;
-    I[i + CI_COPY_TEX_H] = height;
-    I[i + CI_COPY_TEX_IMAGE] = I[i + CI_COPY_TEX_DST_X] = I[i + CI_COPY_TEX_DST_Y] = 0;
+    recordCopy(ctx, source, texture, 0, true, x, y, width, height);
 }
 
 export function createRasterImageExports(ctx: OpenGLContext): Record<string, ThunkImplementation> {
@@ -209,8 +200,9 @@ export function createRasterImageExports(ctx: OpenGLContext): Record<string, Thu
             if (type !== GL_COLOR && type !== GL_DEPTH && type !== GL_STENCIL) return fail(ctx, GL_INVALID_ENUM);
             if (width < 0 || height < 0) return fail(ctx, GL_INVALID_VALUE);
             if (type !== GL_COLOR) return stubWarn("glCopyPixels of the depth or stencil buffer");
-            if (!isDrawn(width, height) || !ctx.executor) return 0;
-            copyWindow(ctx, args[0] | 0, args[1] | 0, width, height);
+            const source = readSource(ctx);
+            if (source === undefined || !isDrawn(width, height) || !ctx.executor) return 0;
+            copyPixels(ctx, source, args[0] | 0, args[1] | 0, width, height);
             drawImage(ctx, width, height);
             return 0;
         },

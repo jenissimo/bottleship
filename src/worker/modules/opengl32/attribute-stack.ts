@@ -17,6 +17,7 @@ import {
 import {
     applyColorMaterial, textureStorageId, type GLArrayPointer, type GLLightState, type GLTextureGeneration, type GLTextureUnit, type OpenGLContext,
 } from "./context";
+import { restoreBuffers } from "./framebuffers";
 import {
     ARRAY_BUFFER_SLOT, createVertexArray, fail, PIXEL_PACK_BUFFER_SLOT, PIXEL_UNPACK_BUFFER_SLOT, useVertexArray, type GLBuffer, type GLVertexArray,
 } from "./objects";
@@ -406,6 +407,7 @@ function popAttributes(ctx: OpenGLContext): number {
         || ctx.viewportW !== record.viewportW || ctx.viewportH !== record.viewportH);
     copyGroups(ctx, record, mask, units);
     if (moved) setViewport(ctx, ctx.viewportX, ctx.viewportY, ctx.viewportW, ctx.viewportH);
+    if (mask & (Group.COLOR_BUFFER | Group.PIXEL_MODE)) restoreBuffers(ctx);
     restoreSwitches(ctx, record, mask);
     if (mask & Group.TEXTURE) restoreTextures(ctx, record);
     if (mask & Group.CURRENT) {

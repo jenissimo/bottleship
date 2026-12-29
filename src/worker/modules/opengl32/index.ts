@@ -31,6 +31,8 @@ import { createVertexArrayExports } from "./vertex-arrays";
 import { createProgramExports } from "./programs";
 import { createAssemblyExports } from "./assembly-programs";
 import { createSyncExports } from "./sync";
+import { createFramebufferExports } from "./framebuffers";
+import { createBlitExports } from "./blit-framebuffer";
 import { registerWriteBufferGLStateFunctions } from "./wbuf-state";
 import { GL_COMPILE } from "./constants";
 import { resetImmediateMaterials } from "./lighting";
@@ -38,8 +40,8 @@ import { DRIVER_MODULE } from "./capabilities";
 import { savestateParticipants, savestatesEnabled } from "../../savestate/participant";
 import type { SaveValue } from "../../savestate/value-codec";
 import {
-    OPENGL32_SCHEMA, captureOpenGL, createRestoreDebt, migrateBakedLists, migrateBorderless, migrateDepthFog, migrateOneByteOrder, migrateSharedGeneration, migrateSharedSides, migrateSingleImages, migrateSingleTarget, migrateTwoCoordinateSets,
-    migrateUndrawnQuadrics, migrateUnswizzled, migrateWithoutAssembly, migrateWithoutObjects, migrateWithoutOffers, migrateWithoutStacks, prepareOpenGL, restoreOpenGL, settleRestoreDebt,
+    OPENGL32_SCHEMA, captureOpenGL, createRestoreDebt, migrateBakedLists, migrateBorderless, migrateDepthFog, migrateOneByteOrder, migrateSharedGeneration, migrateSharedSides, migrateSingleImages, migrateSingleSamples, migrateSingleTarget, migrateTwoCoordinateSets,
+    migrateUndrawnQuadrics, migrateUnswizzled, migrateWithoutAssembly, migrateWithoutFramebuffers, migrateWithoutObjects, migrateWithoutOffers, migrateWithoutStacks, prepareOpenGL, restoreOpenGL, settleRestoreDebt,
     type OpenGLSavedState,
 } from "./savestate";
 
@@ -53,7 +55,7 @@ export class OpenGL32 implements IModule {
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'opengl32', version: 22, order: 59, covers: ['opengl32', 'glu32'], schema: OPENGL32_SCHEMA as unknown as SaveValue,
+            id: 'opengl32', version: 24, order: 59, covers: ['opengl32', 'glu32'], schema: OPENGL32_SCHEMA as unknown as SaveValue,
             migrations: {
                 4: { schemaHash: 'd6f14fb250731270', migrate: migrateWithoutOffers },
                 5: { schemaHash: '2ca1f5508ce65350', migrate: migrateWithoutOffers },
@@ -75,6 +77,8 @@ export class OpenGL32 implements IModule {
                 // The layout is the same; resumePrimitive knows the vertices of an open primitive by their size.
                 20: { schemaHash: '40b764712609abe7', migrate: migrateUndrawnQuadrics },
                 21: { schemaHash: '5302a886ea5c90c8', migrate: migrateUndrawnQuadrics },
+                22: { schemaHash: '5302a886ea5c90c8', migrate: migrateWithoutFramebuffers },
+                23: { schemaHash: 'a8e679f3c083979d', migrate: migrateSingleSamples },
             },
             prepare: () => prepareOpenGL(this.context),
             capture: (io) => {
@@ -120,6 +124,7 @@ export class OpenGL32 implements IModule {
         const objectExports = {
             ...createBufferExports(this.context), ...createVertexArrayExports(this.context), ...createProgramExports(this.context),
             ...createAssemblyExports(this.context), ...createSyncExports(this.context),
+            ...createFramebufferExports(this.context), ...createBlitExports(this.context),
         };
         Object.assign(this.exports, objectExports);
 

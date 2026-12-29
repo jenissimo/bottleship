@@ -6,7 +6,8 @@
  *
  * Two runs of one game never reach exactly the same scenes. Several earlier runs settle what
  * is a loss: only what every one of them played is expected again, at the lowest level and
- * the shortest time any of them had.
+ * the shortest time any of them had. A run that was measured for less time than they were has
+ * to play as much less.
  */
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
@@ -41,12 +42,13 @@ export function compareSound(before: SoundRun[], after: SoundRun): Finding[] {
     const loss = (text: string) => findings.push({ level: "loss", text });
     const note = (text: string) => findings.push({ level: "note", text });
 
-    const known = before.flatMap(run => isMeasured(run.sound) && !isSlow(run) ? [run.sound] : []);
-    if (known.length === 0) return [{ level: "loss", text: "no usable earlier run to compare with" }];
+    const earlier = before.flatMap(run => isMeasured(run.sound) && !isSlow(run) ? [run.sound] : []);
+    if (earlier.length === 0) return [{ level: "loss", text: "no usable earlier run to compare with" }];
     const now = after.sound;
     if (!isMeasured(now)) return [{ level: "loss", text: `no sound was measured (${after.sound ? `audio context ${after.sound.contextState}` : "no record"})` }];
     const clock = `the audio clock ran at ${Math.round((after.audioClock ?? 1) * 100)}% of real time (a busy PC, or a mixer that is too slow)`;
     if (isSlow(after)) return [{ level: "loss", text: `not comparable: ${clock}` }];
+    const known = earlier.map(record => inTheTimeOf(now, record)), isShorter = earlier.some(record => record.measuredMs > now.measuredMs);
     if (known.some(record => record.volume !== now.volume || record.muted !== now.muted)) {
         return [{ level: "loss", text: `not comparable: master volume ${now.volume}${now.muted ? " (muted)" : ""} differs from the earlier run` }];
     }
@@ -99,13 +101,20 @@ export function compareSound(before: SoundRun[], after: SoundRun): Finding[] {
     function lostLevel(what: string, rows: Pick<SoundCounts, "heardMs" | "rmsMilli">[], row: Pick<SoundCounts, "heardMs" | "rmsMilli">): void {
         const time = least(rows, "heardMs"), level = least(rows, "rmsMilli");
         if (time < STEADY_MS) return;
-        if (row.heardMs < time * MUCH_LESS) loss(`${what} was heard for ${secondsOf(row.heardMs)}, before for ${secondsOf(time)}`);
+        if (row.heardMs < time * MUCH_LESS) loss(`${what} was heard for ${secondsOf(row.heardMs)}, before for ${secondsOf(time)}${isShorter ? " in as much time" : ""}`);
         if (row.heardMs >= STEADY_MS && row.rmsMilli < level * MUCH_LESS) loss(`${what} got quieter: RMS ${row.rmsMilli}, before ${level} (thousandths of full scale)`);
     }
 }
 
 function isMeasured(record: SoundRecord | null): record is SoundRecord {
     return record !== null && record.measuredMs > 0;
+}
+
+/** What an earlier run would have played had it been as short as `now`. */
+function inTheTimeOf(now: SoundRecord, record: SoundRecord): SoundRecord {
+    const share = Math.min(1, now.measuredMs / record.measuredMs);
+    const shorter = <T extends { heardMs: number }>(row: T): T => ({ ...row, heardMs: row.heardMs * share });
+    return { ...record, output: shorter(record.output), apis: record.apis.map(shorter), sounds: record.sounds.map(shorter) };
 }
 
 function isSlow(run: SoundRun): boolean {

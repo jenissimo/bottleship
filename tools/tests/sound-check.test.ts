@@ -50,6 +50,14 @@ describe("a loss is named", () => {
         expect(losses([record()], run(after))).toEqual(["MCI got quieter: RMS 70, before 150 (thousandths of full scale)"]);
     });
 
+    test("much less sound than the shorter time of the run explains", () => {
+        const after = record({ output: sound(11_000, 180), apis: { MCI: sound(11_000, 150), DirectSound: sound(3_000, 200) }, sounds: [] }, { measuredMs: 40_000 });
+        expect(losses([record()], run(after))).toEqual([
+            "the mixed output was heard for 11.0 s, before for 31.0 s in as much time",
+            "MCI was heard for 11.0 s, before for 30.0 s in as much time",
+        ]);
+    });
+
     test("one more broken or mute file among temporary files, whose names change every run", () => {
         const temp = (n: number, row: SoundCounts): [SoundApi, string, SoundCounts] => ["MCI", `C:\\TEMP\\gm_ttt_${n}\\a${n}.mp3`, row];
         const before = record({ sounds: [temp(1, sound(9_000, 100)), temp(2, sound(9_000, 100))], failures: [["MCI", "C:\\TEMP\\gm_ttt_1\\a5.mp3", "bad file"]] });
@@ -112,6 +120,14 @@ describe("ordinary differences between two runs pass", () => {
         });
         expect(losses([record()], run(after))).toEqual([]);
         expect(notes([record()], run(after))).toEqual(["MCI C:\\GAME\\MUSIC\\01.mp3 was not played: it was started 4 times before, never now"]);
+    });
+
+    test("a run that was measured for less time, or for more", () => {
+        const half = record({ output: sound(29_000, 180), apis: { MCI: sound(28_000, 150), DirectSound: sound(4_000, 200) }, sounds: [] }, { measuredMs: 40_000 });
+        expect(losses([record()], run(half))).toEqual([]);
+        expect(losses([half], run(record()))).toEqual([]);
+        // A longer run owes no more than the earlier one played.
+        expect(losses([half], run({ ...half, measuredMs: 80_000 }))).toEqual([]);
     });
 
     test("a file that already failed before, by whatever path", () => {

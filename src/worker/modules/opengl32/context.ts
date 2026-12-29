@@ -10,6 +10,7 @@ import { plainContextOffer, type GLContextOffer } from "./capabilities";
 import { DEFAULT_LIMITS } from "./glsl/builtins";
 import { PROGRAM_MATRICES } from "./assembly-programs";
 import type { GLAttributeStack } from "./attribute-stack";
+import { WINDOW_TARGET, type GLDrawTarget } from "./draw-target";
 import { createGLObjects, type GLBuffer, type GLObjects } from "./objects";
 import { GLFrameData } from "./frame-data";
 import type { ProgramFeed } from "./program-draw";
@@ -22,7 +23,7 @@ import { GL_MODELVIEW, GL_LESS, GL_ONE, GL_ZERO, GL_FUNC_ADD, GL_ALWAYS, GL_BACK
          GL_DOT3_RGB, GL_DOT3_RGBA, GL_DOT3_RGB_EXT, GL_DOT3_RGBA_EXT,
          GL_TEXTURE, GL_CONSTANT, GL_PRIMARY_COLOR, GL_PREVIOUS,
          GL_SRC_COLOR, GL_ONE_MINUS_SRC_COLOR, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA,
-         GL_COMBINE, GL_FRAGMENT_DEPTH, GL_RENDER, NAME_STACK_MAX_DEPTH,
+         GL_BLEND, GL_COMBINE, GL_FRAGMENT_DEPTH, GL_RENDER, NAME_STACK_MAX_DEPTH,
          GL_MATRIX0, GL_COLOR_MATERIAL, GL_FRONT, GL_AMBIENT, GL_DIFFUSE, GL_SPECULAR,
          GL_EMISSION, GL_AMBIENT_AND_DIFFUSE, GL_DITHER, GL_MULTISAMPLE,
          MAX_TEXTURE_COORDS,
@@ -59,6 +60,10 @@ export const enum GLDrawCommandType {
     COPY_TEX_IMAGE = 4,
     /** With a program; what the record points at is in GLFrameData. */
     PROGRAM_DRAW = 5,
+    /** What the draws and clears from here on write to; a batch begins with the window. */
+    TARGET = 6,
+    /** Pixels of one frame buffer into the target. */
+    BLIT = 7,
 }
 
 // ---- Flat (SoA) command stream ----
@@ -125,7 +130,8 @@ export const CI_CLEAR_MASK = 1;
 export const CI_CLEAR_STENCIL = 2;
 
 export const CI_COPY_TEX_ID = 1;
-export const CI_COPY_TEX_REPLACING = 2;
+/** COPY_* bits. */
+export const CI_COPY_TEX_FLAGS = 2;
 export const CI_COPY_TEX_FORMAT = 3;
 export const CI_COPY_TEX_X = 4;
 export const CI_COPY_TEX_Y = 5;
@@ -134,6 +140,47 @@ export const CI_COPY_TEX_H = 7;
 export const CI_COPY_TEX_DST_X = 8;
 export const CI_COPY_TEX_DST_Y = 9;
 export const CI_COPY_TEX_IMAGE = 10;
+/** The image to copy from, with COPY_FROM_IMAGE. */
+export const CI_COPY_TEX_SOURCE_ID = 11;
+export const CI_COPY_TEX_SOURCE_IMAGE = 12;
+
+/** Nothing of the image stays but what is copied. */
+export const COPY_REPLACING = 1;
+/** The pixels are those of an image and not of the window. */
+export const COPY_FROM_IMAGE = 2;
+
+// TARGET
+/** 0 for the window; the other slots then say nothing. */
+export const CI_TARGET_WIDTH = 1;
+export const CI_TARGET_HEIGHT = 2;
+/** Texture with the image for depth and stencil, 0 for none. */
+export const CI_TARGET_DEPTH_ID = 3;
+export const CI_TARGET_DEPTH_IMAGE = 4;
+/** Components of the outputs, see GLDrawTarget. */
+export const CI_TARGET_COMPONENTS = 5;
+export const CI_TARGET_OUTPUT_COUNT = 6;
+/** Pairs: texture, image. */
+export const CI_TARGET_OUTPUTS = 7;
+
+// BLIT; the scissor box lies where DRAW has it
+/** GL_*_BUFFER_BIT of what both sides have. */
+export const CI_BLIT_MASK = 1;
+/** BLIT_* bits. */
+export const CI_BLIT_FLAGS = 2;
+/** Two corners of the source, then two of the target: x, y, x, y. */
+export const CI_BLIT_FROM = 3;
+export const CI_BLIT_TO = 7;
+/** Textures and images to read, 0 where the mask or the window needs none. */
+export const CI_BLIT_COLOR_ID = 11;
+export const CI_BLIT_COLOR_IMAGE = 12;
+export const CI_BLIT_DEPTH_ID = 13;
+export const CI_BLIT_DEPTH_IMAGE = 14;
+
+/** Colours are filtered. */
+export const BLIT_LINEAR = 1;
+export const BLIT_SCISSOR = 2;
+/** The pixels are those of the window and not of images. */
+export const BLIT_FROM_WINDOW = 4;
 
 // PROGRAM_DRAW; flags, stencil reference, scissor and viewport lie where DRAW has them
 /** Number of its description (pipeline-key.ts). */
@@ -190,6 +237,7 @@ export const DF_BLEND = 1 << 2;
 export const DF_ALPHA_TEST = 1 << 3;
 export const DF_CULL = 1 << 4;
 export const DF_FOG = 1 << 5;
+/** Red to alpha are four bits in a row. */
 export const DF_COLOR_MASK_R = 1 << 6;
 export const DF_COLOR_MASK_G = 1 << 7;
 export const DF_COLOR_MASK_B = 1 << 8;
@@ -198,10 +246,14 @@ export const DF_STENCIL_TEST = 1 << 10;
 export const DF_SCISSOR = 1 << 11;
 /** The rows of the pattern (polygon-stipple.ts) follow the vertices of the draw. */
 export const DF_POLYGON_STIPPLE = 1 << 12;
+/** From here on up: coverageOf the target. */
+export const DF_COVERAGE_SHIFT = 13;
 
 export class GLCommandStream {
     readonly textureChanges = new GLTextureChanges(this);
     count = 0;
+    /** The target of the last TARGET record; null while it is not known, after restore(). */
+    target: GLDrawTarget | null = WINDOW_TARGET;
     i32: Int32Array;
     f32: Float32Array;
     private capacity: number;
@@ -233,6 +285,7 @@ export class GLCommandStream {
     reset(): void {
         this.textureChanges.reset();
         this.count = 0;
+        this.target = WINDOW_TARGET;
     }
 
     restore(count: number, i32: Int32Array, f32: Float32Array): void {
@@ -241,6 +294,7 @@ export class GLCommandStream {
         this.i32.set(i32.subarray(0, count * CMD_I32));
         this.f32.set(f32.subarray(0, count * CMD_F32));
         this.count = count;
+        this.target = null;
     }
 
     private grow(): void {
@@ -446,9 +500,9 @@ export const COMBINER_WORD_DEFAULT = (COMBINER_FN_MODULATE
     | (COMBINER_SRC_CONSTANT << 12) | (COMBINER_OP_SRC_ALPHA << 14)) | 0;
 
 /**
- * Write the combiner + env-colour slots of one DRAW record. Units NOT in GL_COMBINE
- * get the neutral word and a zero constant so two draws that differ only in combiner
- * state they never consult still merge.
+ * Write the combiner + env-colour slots of one DRAW record. A unit that does not combine
+ * gets the neutral word, and one that uses no constant colour a zero one, so two draws that
+ * differ only in state they never consult still merge.
  */
 export function writeTexEnvSlots(
     I: Int32Array, F: Float32Array, i: number, f: number,
@@ -462,21 +516,10 @@ function writeOneTexEnvSlot(
     I: Int32Array, F: Float32Array,
     rgbSlot: number, alphaSlot: number, colorSlot: number, unit: GLTextureUnit,
 ): void {
-    if (unit.texEnvMode === GL_COMBINE) {
-        I[rgbSlot] = packCombinerRgb(unit);
-        I[alphaSlot] = packCombinerAlpha(unit);
-        F[colorSlot] = unit.envColor[0];
-        F[colorSlot + 1] = unit.envColor[1];
-        F[colorSlot + 2] = unit.envColor[2];
-        F[colorSlot + 3] = unit.envColor[3];
-    } else {
-        I[rgbSlot] = COMBINER_WORD_DEFAULT;
-        I[alphaSlot] = COMBINER_WORD_DEFAULT;
-        F[colorSlot] = 0;
-        F[colorSlot + 1] = 0;
-        F[colorSlot + 2] = 0;
-        F[colorSlot + 3] = 0;
-    }
+    const combines = unit.texEnvMode === GL_COMBINE, hasConstant = combines || unit.texEnvMode === GL_BLEND;
+    I[rgbSlot] = combines ? packCombinerRgb(unit) : COMBINER_WORD_DEFAULT;
+    I[alphaSlot] = combines ? packCombinerAlpha(unit) : COMBINER_WORD_DEFAULT;
+    for (let k = 0; k < 4; k++) F[colorSlot + k] = hasConstant ? unit.envColor[k] : 0;
 }
 
 // ---- Matrix stack ----

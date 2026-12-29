@@ -15,10 +15,10 @@ import {
     CI_SCISSOR_X, CI_SCISSOR_Y, CI_SCISSOR_W, CI_SCISSOR_H, CI_VP_X, CI_VP_Y, CI_VP_W, CI_VP_H,
     CI_CLEAR_MASK, CI_CLEAR_STENCIL,
     CF_CLEAR_R, CF_CLEAR_G, CF_CLEAR_B, CF_CLEAR_A, CF_CLEAR_DEPTH,
-    DF_COLOR_MASK_R, DF_COLOR_MASK_G, DF_COLOR_MASK_B, DF_COLOR_MASK_A, DF_SCISSOR, DF_STENCIL_TEST,
+    DF_COLOR_MASK_R, DF_SCISSOR, DF_STENCIL_TEST,
 } from "./context";
 import {
-    GL_LINEAR, GL_COLOR_BUFFER_BIT, GL_TRIANGLES,
+    GL_LINEAR, GL_COLOR_BUFFER_BIT, GL_DEPTH_BUFFER_BIT, GL_TRIANGLES,
     GL_STENCIL_BUFFER_BIT, GL_ALWAYS, GL_KEEP, GL_REPLACE,
     GL_PACK_ROW_LENGTH, GL_PACK_SKIP_PIXELS, GL_PACK_SKIP_ROWS,
     GL_INVALID_ENUM, GL_INVALID_VALUE,
@@ -49,6 +49,8 @@ import { isValidAddress } from "../../core/memory/address-guard";
 import { bitsToF32, bitsToF64 } from "./by-value";
 import { capabilitiesOf } from "./capabilities";
 import { canConvert, encodePixels, packStore, pixelError, pixelLayout } from "./client-pixels";
+import { writtenComponents, type GLDrawTarget } from "./draw-target";
+import { readImage, readSource, useDrawTarget } from "./framebuffers";
 import { fail } from "./objects";
 import { setUnitCapability } from "./texture-coordinates";
 import { createSelectionExports, setClipPlane } from "./selection";
@@ -136,9 +138,7 @@ function readF32x3(mem: Uint8Array, ptr: number, out: Float32Array): void {
  * restrict the affected colour channels and stencil bits. The viewport covers
  * the scissor rectangle.
  */
-function emitScissorClear(ctx: OpenGLContext, mask: number): void {
-    // Same rule pushGLDrawCommand applies: nothing rasterizes outside GL_RENDER.
-    if (ctx.renderMode !== GL_RENDER) return;
+function emitScissorClear(ctx: OpenGLContext, mask: number, target: GLDrawTarget): void {
     const base = arenaReserve(ctx, 6);
     const arena = ctx.vertArena;
     const d = arena.data;
@@ -155,12 +155,7 @@ function emitScissorClear(ctx: OpenGLContext, mask: number): void {
     arena.used = base + 6 * VERT_FLOATS;
 
     let flags = DF_SCISSOR;
-    if (mask & GL_COLOR_BUFFER_BIT) {
-        if (ctx.colorMaskR) flags |= DF_COLOR_MASK_R;
-        if (ctx.colorMaskG) flags |= DF_COLOR_MASK_G;
-        if (ctx.colorMaskB) flags |= DF_COLOR_MASK_B;
-        if (ctx.colorMaskA) flags |= DF_COLOR_MASK_A;
-    }
+    if (mask & GL_COLOR_BUFFER_BIT) flags |= (writtenComponents(ctx, target) & 15) * DF_COLOR_MASK_R;
     if (mask & GL_STENCIL_BUFFER_BIT) flags |= DF_STENCIL_TEST;
 
     const stream = ctx.commands;
@@ -199,6 +194,10 @@ function emitScissorClear(ctx: OpenGLContext, mask: number): void {
     ctx.frameSnapshot.drawCalls++;
     ctx.frameSnapshot.vertexCount += 6;
 }
+
+/** What glClear cannot clear, because the target has no such buffer. */
+const missingBuffers = ({ colorFormats, hasDepth, hasStencil }: GLDrawTarget): number =>
+    (colorFormats ? 0 : GL_COLOR_BUFFER_BIT) | (hasDepth ? 0 : GL_DEPTH_BUFFER_BIT) | (hasStencil ? 0 : GL_STENCIL_BUFFER_BIT);
 
 export function setViewport(ctx: OpenGLContext, x: number, y: number, w: number, h: number): void {
     ctx.viewportX = x;
@@ -496,13 +495,15 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
             // code may clear after the visible scene; emitting that clear here
             // would erase it even though its non-rendering draws are suppressed.
             if (ctx.renderMode !== GL_RENDER) return 0;
-            let clearMask = args[0] | 0;
+            const target = useDrawTarget(ctx);
+            if (!target) return 0;
+            let clearMask = args[0] & ~missingBuffers(target);
             if (ctx.enableFlags.has(GL_SCISSOR_TEST)) {
                 if (ctx.scissorW <= 0 || ctx.scissorH <= 0) return 0;
                 const scissoredMask = clearMask & (GL_COLOR_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
                 if (scissoredMask) {
                     if ((scissoredMask & GL_COLOR_BUFFER_BIT) || (ctx.stencilWriteMask & 0xff)) {
-                        emitScissorClear(ctx, scissoredMask);
+                        emitScissorClear(ctx, scissoredMask, target);
                     }
                     clearMask &= ~scissoredMask;
                 }
@@ -733,6 +734,8 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
             const dst = args[6] >>> 0;
             const error = pixelError(ctx, format, type);
             if (error) return fail(ctx, error);
+            const source = readSource(ctx);
+            if (source === undefined) return 0;
             if (!dst || width <= 0 || height <= 0 || !canConvert(format, type)) return 0;
             if (format === GL_DEPTH_COMPONENT) return stubWarn("glReadPixels of the depth buffer");
 
@@ -746,8 +749,9 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
             };
             const executor = ctx.executor;
             if (!executor) { stubWarn("glReadPixels with no GL executor"); return writePixels(null); }
-            ctx.presenter?.flushForReadback();
             legacyReadbackCounters.openglReadPixels++;
+            if (source) return readImage(ctx, source, x, y, width, height).then(writePixels);
+            ctx.presenter?.flushForReadback();
 
             return executor.readPixels(x, y, width, height).then((rgba: Uint8Array | null) => {
                 if (!rgba) stubWarn("glReadPixels: nothing rendered yet");

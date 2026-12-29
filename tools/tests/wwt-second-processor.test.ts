@@ -810,10 +810,11 @@ describe("two processors", () => {
     }, 60_000);
 
     test("an exception there that nobody handles is reported with its thread, and the others go on", async () => {
-        const rounds = 1_000_000, SITE = 0x240000, failures: unknown[] = [];
+        const rounds = 1_000_000, SITE = 0x240000, REPORTED = DATA + 0xb00, failures: unknown[] = [];
         mem.set([0x8b, 0x06], SITE);                               // mov eax, [esi]
         assemble(CODE, [
             threadId, [0x83, 0xf8, SECOND], { op: JE, to: "second" },
+            "wait", [0xf3, 0x90, 0x83, 0x3d, ...u32(REPORTED), 0], { op: JE, to: "wait" }, // pause ; cmp [REPORTED], 0 ; je wait
             [0xbb, ...u32(rounds)],                                // mov ebx, rounds
             "round", countRound, [0x4b], { op: JNE, to: "round" }, // dec ebx ; jnz round
             [0x6a, 0, 0x6a, 1], { call: FINISHED_STUB }, [0xeb, 0xfe],
@@ -824,6 +825,7 @@ describe("two processors", () => {
         onFailure = error => {
             failures.push([(error as Error).message, scheduler.getCurrentThreadId(), cpu.instruction_pointer[0], cpu.reg32[6], cpu.segment_offsets[4]]);
             scheduler.terminateThread(SECOND, 0xc0000005);
+            view.setUint32(REPORTED, 1, true);
         };
         start([MAIN, SECOND]);
         await runUntilFinished(1);

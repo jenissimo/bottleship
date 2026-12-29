@@ -86,3 +86,20 @@ describe("scissorRect", () => {
         }
     });
 });
+
+describe("an image, whose lowest row is the first", () => {
+    test("needs no flip", () => {
+        expect(viewportRect(50, 100, 300, 200, G.w, G.h, 1, 640, 480, true)).toEqual({ x: 50, y: 100, w: 300, h: 200 });
+        expect(scissorRect(50, 100, 300, 200, G.w, G.h, 1, 640, 480, true)).toEqual({ x: 50, y: 100, w: 300, h: 200 });
+    });
+    test("cuts a scissor box at its own edges", () => {
+        expect(scissorRect(-10, -20, 30, 50, G.w, G.h, 1, 640, 480, true)).toEqual({ x: 0, y: 0, w: 20, h: 30 });
+        expect(scissorRect(600, 470, 100, 100, G.w, G.h, 1, 640, 480, true)).toEqual({ x: 600, y: 470, w: 40, h: 10 });
+        expect(scissorRect(0, 480, 10, 10, G.w, G.h, 1, 640, 480, true)).toBeNull();
+    });
+});
+
+test("a scissor box that begins outside of the window keeps the part inside only", () => {
+    expect(scissorRect(-10, -20, 30, 50, G.w, G.h, 1, 640, 480)).toEqual({ x: 0, y: 450, w: 20, h: 30 });
+    expect(scissorRect(-30, 0, 20, 20, G.w, G.h, 1, 640, 480)).toBeNull();
+});

@@ -7,7 +7,7 @@ import type { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { Mem } from "../../core/memory/mem-accessor";
 import type { OpenGLContext } from "./context";
 import {
-    GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE, GL_MAP_READ_BIT, GL_MAP_WRITE_BIT, GL_OUT_OF_MEMORY, MAX_UNIFORM_BUFFER_BINDINGS,
+    GL_BACK, GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE, GL_MAP_READ_BIT, GL_MAP_WRITE_BIT, GL_OUT_OF_MEMORY, MAX_UNIFORM_BUFFER_BINDINGS,
     UNIFORM_OFFSET_ALIGNMENT,
 } from "./constants";
 import {
@@ -106,7 +106,13 @@ export function releaseObjects(ctx: OpenGLContext): void {
     for (const buffer of new Set([...ctx.objects.buffers, ...everyVertexArray(ctx.objects).flatMap(heldBuffers)])) freeStorage(ctx, buffer);
     if (ctx.listScratch.address) ctx.process.memory.free(ctx.listScratch.address);
     ctx.listScratch = { address: 0, size: 0 };
+    // What is left of renderbuffers.
+    for (const texture of ctx.textures.values()) if (texture.id < 0) {
+        ctx.commands.textureChanges.remove(texture);
+        ctx.textures.delete(texture.id);
+    }
     ctx.objects = createGLObjects();
+    ctx.drawBuffer = ctx.readBuffer = GL_BACK;
     ctx.attributeStack.depth = 0;
     ctx.frame.forget();
     useVertexArray(ctx, ctx.objects.defaultVertexArray);

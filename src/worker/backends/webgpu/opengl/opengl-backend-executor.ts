@@ -10,16 +10,18 @@
 
 import { OpenGLFrameInput } from "./opengl-types";
 import type { GLWorkExecutorAudit } from "../../../modules/opengl32/work-digest";
-import { mapBlendFactor, mapCompareFunc, mapStencilOp } from "./gl-state-map";
+import { mapBlendFactor, mapCompareFunc, mapStencilOp, multisampleState } from "./gl-state-map";
 import { OpenGLPipelineConfig, pipelineConfigKey, polygonOffsetDepthBias } from "./opengl-pipeline-factory";
 import { RecentModules } from "../shared/shader-modules";
 import { STIPPLE_ROWS, stippledShader, stippleName } from "../../../modules/opengl32/polygon-stipple";
 import { ProgramRenderer, type TextureSource } from "./program-renderer";
-import { TextureStore, type DrawTexture } from "./texture-store";
+import { TextureStore, type DrawTexture, type StoredImage } from "./texture-store";
+import { canSample, OpenGLPasses, writesTo, type PassTarget } from "./opengl-passes";
+import { BlitPart, OpenGLBlitter, type BlitSource } from "./opengl-blit";
 import { EmulatorConfig } from "../../../core/emulator-config-manager";
 import { registerBackendQualitySupport } from "../shared/quality-capabilities";
 import { resolveInternalScaleFactor } from "../shared/internal-resolution";
-import { colorSeedPixels, readbackSourceRect, resolveReadback } from "./opengl-readback";
+import { colorSeedPixels, readbackSourceRect, resolveReadback, type ReadbackRect } from "./opengl-readback";
 import { readTextureRegion, releaseReadbackStaging } from "../shared/gpu-readback";
 import { scissorRect, viewportRect } from "./opengl-render-space";
 import { registerGpuDeviceObserver } from "../../../core/gpu/gpu-device-lifecycle";
@@ -32,8 +34,11 @@ import {
     CI_STENCIL_FAIL, CI_STENCIL_ZFAIL, CI_STENCIL_ZPASS, CI_STENCIL_WRITE_MASK,
     CI_SCISSOR_X, CI_SCISSOR_Y, CI_SCISSOR_W, CI_SCISSOR_H, CI_VP_X, CI_VP_Y, CI_VP_W, CI_VP_H,
     CI_CLEAR_MASK, CI_CLEAR_STENCIL, CI_PROGRAM_COUNT, CI_PROGRAM_INSTANCES,
-    CI_COPY_TEX_ID, CI_COPY_TEX_REPLACING, CI_COPY_TEX_FORMAT, CI_COPY_TEX_X, CI_COPY_TEX_Y,
+    CI_COPY_TEX_ID, CI_COPY_TEX_FLAGS, CI_COPY_TEX_FORMAT, CI_COPY_TEX_X, CI_COPY_TEX_Y,
     CI_COPY_TEX_W, CI_COPY_TEX_H, CI_COPY_TEX_DST_X, CI_COPY_TEX_DST_Y, CI_COPY_TEX_IMAGE,
+    CI_COPY_TEX_SOURCE_ID, CI_COPY_TEX_SOURCE_IMAGE, COPY_FROM_IMAGE, COPY_REPLACING,
+    CI_TARGET_WIDTH, CI_TARGET_HEIGHT, CI_TARGET_DEPTH_ID, CI_TARGET_DEPTH_IMAGE, CI_TARGET_COMPONENTS, CI_TARGET_OUTPUT_COUNT, CI_TARGET_OUTPUTS,
+    CI_BLIT_FLAGS, CI_BLIT_COLOR_ID, CI_BLIT_COLOR_IMAGE, CI_BLIT_DEPTH_ID, CI_BLIT_DEPTH_IMAGE, BLIT_FROM_WINDOW,
     CF_ALPHA_REF, CF_FOG_R, CF_FOG_G, CF_FOG_B, CF_FOG_A, CF_FOG_DENSITY, CF_FOG_START, CF_FOG_END,
     CF_DEPTH_RANGE_NEAR, CF_DEPTH_RANGE_FAR, CF_POLYGON_OFFSET_FACTOR, CF_POLYGON_OFFSET_UNITS,
     CI_COMBINE0_RGB, CI_COMBINE0_ALPHA, CI_COMBINE1_RGB, CI_COMBINE1_ALPHA,
@@ -44,22 +49,23 @@ import {
     COMBINER_OP_ONE_MINUS_SRC_COLOR, COMBINER_OP_SRC_ALPHA, COMBINER_OP_ONE_MINUS_SRC_ALPHA,
     CF_CLEAR_R, CF_CLEAR_G, CF_CLEAR_B, CF_CLEAR_A, CF_CLEAR_DEPTH,
     DF_DEPTH_TEST, DF_DEPTH_MASK, DF_BLEND, DF_ALPHA_TEST, DF_CULL, DF_FOG, DF_POLYGON_STIPPLE,
-    DF_COLOR_MASK_R, DF_COLOR_MASK_G, DF_COLOR_MASK_B, DF_COLOR_MASK_A, DF_STENCIL_TEST, DF_SCISSOR,
+    DF_COLOR_MASK_R, DF_COLOR_MASK_G, DF_COLOR_MASK_B, DF_COLOR_MASK_A, DF_STENCIL_TEST, DF_SCISSOR, DF_COVERAGE_SHIFT,
 } from "../../../modules/opengl32/context";
 import {
     GL_ADD,
     GL_ALWAYS,
     GL_BACK,
+    GL_BLEND,
     GL_CCW,
     GL_COLOR_BUFFER_BIT,
     GL_COMBINE,
+    GL_CW,
     GL_DECAL,
     GL_DEPTH_BUFFER_BIT,
     GL_EQUAL,
     GL_EXP,
     GL_EXP2,
     GL_FRONT,
-    GL_FRONT_AND_BACK,
     GL_GEQUAL,
     GL_GREATER,
     GL_LEQUAL,
@@ -118,6 +124,7 @@ export class OpenGLBackendExecutor {
     private readonly backend: WebGPUBackend;
     private programs: ProgramRenderer | null = null;
     private textures: TextureStore | null = null;
+    private blitter: OpenGLBlitter | null = null;
 
     private offscreenTexture: GPUTexture | null = null;
     private offscreenView: GPUTextureView | null = null;
@@ -217,6 +224,7 @@ export class OpenGLBackendExecutor {
                 this.programs = null;
                 this.dropPipelines();
                 this.textures = null;
+                this.blitter = null;
                 this.resetCopyTexResources();
                 this.bindGroupCache.clear();
                 this.whiteTexture = null;
@@ -352,6 +360,8 @@ export class OpenGLBackendExecutor {
         this.uniformCursor = 0;
         this.copyTexUniformCursor = 0;
         this.vertexUploadCursor = 0;
+        if (this.blitter?.device !== device) this.blitter = null;
+        this.blitter?.begin();
 
         this.applyColorSeed(queue, renderW, renderH);
         if (input.programs) {
@@ -360,85 +370,54 @@ export class OpenGLBackendExecutor {
         }
 
         const encoder = device.createCommandEncoder();
-        let renderPass: GPURenderPassEncoder | null = null;
-        let colorHasContent = this.offscreenInitialized;
-        let depthStencilHasContent = this.depthStencilInitialized;
+        const windowTarget: PassTarget = {
+            colors: [this.offscreenView], depthStencil: this.depthView, format, components: 15, guestW, guestH, scale, renderW, renderH, bottomUp: false,
+            samples: 0, images: [], hasColor: this.offscreenInitialized, hasDepthStencil: this.depthStencilInitialized,
+        };
+        const passes = new OpenGLPasses(encoder, windowTarget, () => this.programs?.newPass());
+        /** Where the record of the images is that draws write to, -1 for the window. */
+        let imageRecord = -1;
         let drawsIssued = 0;
-
-        const endPass = (): void => {
-            if (!renderPass) return;
-            renderPass.end();
-            renderPass = null;
-        };
-
-        const beginDrawPass = (): GPURenderPassEncoder => {
-            if (renderPass) return renderPass;
-            renderPass = encoder.beginRenderPass({
-                colorAttachments: [{
-                    view: this.offscreenView!,
-                    loadOp: colorHasContent ? "load" : "clear",
-                    clearValue: { r: 0, g: 0, b: 0, a: 1 },
-                    storeOp: "store",
-                }],
-                depthStencilAttachment: {
-                    view: this.depthView!,
-                    depthLoadOp: depthStencilHasContent ? "load" : "clear",
-                    depthClearValue: 1,
-                    depthStoreOp: "store",
-                    stencilLoadOp: depthStencilHasContent ? "load" : "clear",
-                    stencilClearValue: 0,
-                    stencilStoreOp: "store",
-                },
-            });
-            // Viewport is set per-draw in the DRAW handler (OpenGL Y-flip).
-            this.programs?.newPass();
-            colorHasContent = true;
-            depthStencilHasContent = true;
-            return renderPass;
-        };
 
         const stream = input.commands;
         const I = stream.i32;
         const F = stream.f32;
 
-        const programTextures: TextureSource = id => textures.texture(id);
-        const betweenDraws = (): GPUCommandEncoder => { endPass(); return encoder; };
+        const sampled = (id: number): DrawTexture | null => {
+            const texture = textures.texture(id);
+            return texture && passes.target && canSample(passes.target, id, texture) ? texture : null;
+        };
+        const programTextures: TextureSource = sampled;
         let change = 0;
         for (let c = 0; c <= stream.count; c++) {
             for (; change < changes.length && changes[change].at === c; change++) {
-                textures.apply(changes[change], betweenDraws);
+                textures.apply(changes[change], passes.open);
                 this.programs?.forgetBoundTextures();
+                // The images can be in another GPU texture now.
+                if (imageRecord >= 0 && passes.target?.images.includes(changes[change].id) !== false) passes.use(this.imageTarget(textures, passes.open, I, imageRecord));
             }
             if (c === stream.count) break;
             const i = c * CMD_I32;
             const f = c * CMD_F32;
             switch (I[i + CI_TYPE]) {
                 case GLDrawCommandType.CLEAR: {
-                    endPass();
-                    if (this.encodeClearPass(
-                        encoder,
-                        I[i + CI_CLEAR_MASK] >>> 0,
-                        F[f + CF_CLEAR_R],
-                        F[f + CF_CLEAR_G],
-                        F[f + CF_CLEAR_B],
-                        F[f + CF_CLEAR_A],
-                        F[f + CF_CLEAR_DEPTH],
-                        I[i + CI_CLEAR_STENCIL] >>> 0,
-                        colorHasContent,
-                        depthStencilHasContent,
-                    )) {
-                        colorHasContent = true;
-                        depthStencilHasContent = true;
-                    }
+                    passes.clear(
+                        I[i + CI_CLEAR_MASK] >>> 0, F[f + CF_CLEAR_R], F[f + CF_CLEAR_G], F[f + CF_CLEAR_B], F[f + CF_CLEAR_A],
+                        F[f + CF_CLEAR_DEPTH], I[i + CI_CLEAR_STENCIL] >>> 0,
+                    );
+                    break;
+                }
+                case GLDrawCommandType.TARGET: {
+                    imageRecord = I[i + CI_TARGET_WIDTH] ? i : -1;
+                    passes.use(imageRecord < 0 ? windowTarget : this.imageTarget(textures, passes.open, I, i));
                     break;
                 }
                 case GLDrawCommandType.DRAW: {
-                    const vertCount = I[i + CI_VERT_COUNT];
-                    if (vertCount <= 0) break;
+                    const vertCount = I[i + CI_VERT_COUNT], { target } = passes;
+                    if (vertCount <= 0 || !target) break;
                     const flags = I[i + CI_FLAGS];
                     const cullEnabled = (flags & DF_CULL) !== 0;
                     const cullFace = I[i + CI_CULL_FACE] >>> 0;
-                    if (cullEnabled && cullFace === GL_FRONT_AND_BACK) break;
 
                     const prepared = this.prepareDrawData(
                         input.vertArena, I[i + CI_VERT_OFFSET], vertCount,
@@ -449,8 +428,8 @@ export class OpenGLBackendExecutor {
                     if (vertexOffset < 0) break;
 
                     const id0 = I[i + CI_TEX_ID0], id1 = I[i + CI_TEX_ID1];
-                    const tex0 = id0 ? textures.texture(id0) : null;
-                    const tex1 = id1 ? textures.texture(id1) : null;
+                    const tex0 = id0 ? sampled(id0) : null;
+                    const tex1 = id1 ? sampled(id1) : null;
                     const sampler0 = tex0?.sampler ?? this.getDefaultSampler(device);
                     const sampler1 = tex1?.sampler ?? this.getDefaultSampler(device);
 
@@ -461,15 +440,20 @@ export class OpenGLBackendExecutor {
                     const uniformOffset = this.allocateUniformSlot();
                     if (uniformOffset < 0) break;
 
-                    this.writeUniforms(queue, uniformOffset, guestW, guestH, I, F, i, f, tex0, tex1);
+                    this.writeUniforms(queue, uniformOffset, target, I, F, i, f, tex0, tex1);
 
                     const stencilTest = (flags & DF_STENCIL_TEST) !== 0;
                     const offsetFill = prepared.topology === "triangle-list" && (flags & DF_DEPTH_TEST) !== 0;
                     const units = F[f + CF_POLYGON_OFFSET_UNITS];
-                    const slope = Math.fround(F[f + CF_POLYGON_OFFSET_FACTOR] * scale);
+                    const slope = Math.fround(F[f + CF_POLYGON_OFFSET_FACTOR] * target.scale);
                     const depthBias = offsetFill ? polygonOffsetDepthBias(units) : 0;
                     const depthBiasSlopeScale = offsetFill && Number.isFinite(slope) ? slope : 0;
+                    const isClockwise = (I[i + CI_FRONT_FACE] >>> 0) !== GL_CCW;
                     const pipelineCfg: OpenGLPipelineConfig = {
+                        colorFormat: target.colors.length ? target.format : null,
+                        hasDepthStencil: target.depthStencil !== null,
+                        samples: target.samples,
+                        coverage: flags >>> DF_COVERAGE_SHIFT,
                         topology: prepared.topology,
                         blendEnabled: (flags & DF_BLEND) !== 0,
                         blendSrc: I[i + CI_BLEND_SRC] >>> 0,
@@ -481,7 +465,8 @@ export class OpenGLBackendExecutor {
                         depthBiasSlopeScale,
                         cullEnabled,
                         cullFace,
-                        frontFace: I[i + CI_FRONT_FACE] >>> 0,
+                        // The other row order turns every triangle around.
+                        frontFace: isClockwise !== target.bottomUp ? GL_CW : GL_CCW,
                         colorMaskR: (flags & DF_COLOR_MASK_R) !== 0,
                         colorMaskG: (flags & DF_COLOR_MASK_G) !== 0,
                         colorMaskB: (flags & DF_COLOR_MASK_B) !== 0,
@@ -498,11 +483,11 @@ export class OpenGLBackendExecutor {
                     const behind = I[i + CI_VERT_OFFSET] + vertCount * VERT_FLOATS;
                     const stipple = (flags & DF_POLYGON_STIPPLE) !== 0
                         ? new Int32Array(input.vertArena.buffer, input.vertArena.byteOffset + behind * 4, STIPPLE_ROWS) : null;
-                    const pipeline = this.getOrCreatePipeline(device, pipelineCfg, stipple, scale, guestH);
+                    const pipeline = this.getOrCreatePipeline(device, pipelineCfg, stipple, target.scale, target.bottomUp ? null : guestH);
                     const bindGroup = this.getOrCreateBindGroup(device, sampler0, view0, sampler1, view1);
-                    const pass = beginDrawPass();
-                    if (!this.applyScissor(pass, I, i, flags, guestW, guestH, scale, renderW, renderH)) break;
-                    if (!this.applyViewport(pass, I, i, guestW, guestH, scale, renderW, renderH)) break;
+                    const pass = passes.begin(target);
+                    if (!this.applyScissor(pass, I, i, flags, target)) break;
+                    if (!this.applyViewport(pass, I, i, target)) break;
 
                     this.programs?.newPass();
                     pass.setPipeline(pipeline);
@@ -517,17 +502,30 @@ export class OpenGLBackendExecutor {
                     break;
                 }
                 case GLDrawCommandType.PROGRAM_DRAW: {
+                    const { target } = passes;
+                    if (!target) break;
                     this.readDepthRange(F, f);
-                    const pass = beginDrawPass();
-                    if (!this.applyScissor(pass, I, i, I[i + CI_FLAGS], guestW, guestH, scale, renderW, renderH)) break;
-                    if (!this.applyViewport(pass, I, i, guestW, guestH, scale, renderW, renderH)) break;
+                    const pass = passes.begin(target);
+                    if (!this.applyScissor(pass, I, i, I[i + CI_FLAGS], target)) break;
+                    if (!this.applyViewport(pass, I, i, target)) break;
                     if (!this.programs?.draw(pass, stream, c, programTextures)) break;
                     if (audit) { audit.encodedDraws++; audit.encodedVertices += I[i + CI_PROGRAM_COUNT] * I[i + CI_PROGRAM_INSTANCES]; }
                     drawsIssued++;
                     break;
                 }
                 case GLDrawCommandType.COPY_TEX_IMAGE: {
-                    this.encodeCopyTexImage(device, queue, textures, betweenDraws, I, i, colorHasContent);
+                    this.encodeCopyTexImage(device, queue, textures, passes.open, I, i, windowTarget);
+                    if (imageRecord >= 0 && passes.target?.images.includes(I[i + CI_COPY_TEX_ID])) passes.use(this.imageTarget(textures, passes.open, I, imageRecord));
+                    break;
+                }
+                case GLDrawCommandType.BLIT: {
+                    const { target } = passes;
+                    if (!target) break;
+                    if (I[i + CI_BLIT_FLAGS] & BLIT_FROM_WINDOW) passes.fill(windowTarget);
+                    this.blitter ??= new OpenGLBlitter(device);
+                    this.blitter.blit(passes, target, I, i, part => this.blitSource(textures, passes.open, I, i, part, target, windowTarget));
+                    this.programs?.newPass();
+                    drawsIssued++;
                     break;
                 }
                 case GLDrawCommandType.VIEWPORT:
@@ -537,7 +535,7 @@ export class OpenGLBackendExecutor {
             }
         }
 
-        endPass();
+        passes.end();
         textures.end();
 
         this.flushCopyTexUniforms(queue);
@@ -574,25 +572,13 @@ export class OpenGLBackendExecutor {
             }
         }
 
-        if (!colorHasContent) {
-            this.encodeClearPass(
-                encoder,
-                GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT,
-                0,
-                0,
-                0,
-                1,
-                1,
-                0,
-                false,
-                false,
-            );
-            colorHasContent = true;
-            depthStencilHasContent = true;
+        if (!windowTarget.hasColor) {
+            passes.use(windowTarget);
+            passes.clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT, 0, 0, 0, 1, 1, 0);
         }
 
-        this.offscreenInitialized = colorHasContent;
-        this.depthStencilInitialized = depthStencilHasContent;
+        this.offscreenInitialized = windowTarget.hasColor;
+        this.depthStencilInitialized = windowTarget.hasDepthStencil;
 
         if (presentToCanvas) {
             const targetView = context.getCurrentTexture().createView();
@@ -695,6 +681,8 @@ export class OpenGLBackendExecutor {
         releaseReadbackStaging(this);
         this.textures?.destroy();
         this.textures = null;
+        this.blitter?.destroy();
+        this.blitter = null;
         this.bindGroupCache.clear();
         this.dropPipelines();
 
@@ -802,7 +790,7 @@ export class OpenGLBackendExecutor {
         this.depthTexture = device.createTexture({
             size: { width, height, depthOrArrayLayers: 1 },
             format: DEPTH_FORMAT,
-            usage: GPUTextureUsage.RENDER_ATTACHMENT,
+            usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
         });
         this.depthView = this.depthTexture.createView();
 
@@ -847,9 +835,10 @@ export class OpenGLBackendExecutor {
         return pixels;
     }
 
-    async readTexture(id: number, index: number): Promise<Uint8Array | null> {
-        return this.textures?.read(id, index) ?? null;
+    async readTexture(id: number, index: number, part?: ReadbackRect): Promise<Uint8Array | null> {
+        return this.textures?.read(id, index, part) ?? null;
     }
+
     seedColor(rgba: Uint8Array, width: number, height: number): void {
         this.colorSeed = width > 0 && height > 0 && rgba.length === width * height * 4 ? { rgba, width, height } : null;
     }
@@ -917,6 +906,12 @@ export class OpenGLBackendExecutor {
                     break;
                 case GLDrawCommandType.DRAW:
                     parts.push(`DRAW(v=${I[i + CI_VERT_COUNT]})`);
+                    break;
+                case GLDrawCommandType.BLIT:
+                    parts.push('BLIT');
+                    break;
+                case GLDrawCommandType.TARGET:
+                    parts.push(`TARGET(${I[i + CI_TARGET_WIDTH]}x${I[i + CI_TARGET_HEIGHT]})`);
                     break;
                 default:
                     parts.push(`?${I[i + CI_TYPE]}`);
@@ -1177,10 +1172,9 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         open: () => GPUCommandEncoder,
         I: Int32Array,
         i: number,
-        colorHasContent: boolean,
+        window: PassTarget,
     ): void {
-        const texId = I[i + CI_COPY_TEX_ID] >>> 0;
-        const replacing = I[i + CI_COPY_TEX_REPLACING] !== 0;
+        const flags = I[i + CI_COPY_TEX_FLAGS], replacing = (flags & COPY_REPLACING) !== 0;
         const internalFormat = I[i + CI_COPY_TEX_FORMAT] >>> 0;
         const x = I[i + CI_COPY_TEX_X] | 0;
         const y = I[i + CI_COPY_TEX_Y] | 0;
@@ -1188,17 +1182,17 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         const height = I[i + CI_COPY_TEX_H] | 0;
         const dstX = I[i + CI_COPY_TEX_DST_X] | 0;
         const dstY = I[i + CI_COPY_TEX_DST_Y] | 0;
-        const view = textures.target(texId, I[i + CI_COPY_TEX_IMAGE], replacing, open);
+        const view = textures.target(I[i + CI_COPY_TEX_ID], I[i + CI_COPY_TEX_IMAGE], replacing, open)?.view;
         if (!view) return;
-        const guestW = this.offscreenGuestW > 0 ? this.offscreenGuestW : (this.offscreenSize?.width ?? 0);
-        const guestH = this.offscreenGuestH > 0 ? this.offscreenGuestH : (this.offscreenSize?.height ?? 0);
+        const fromImage = (flags & COPY_FROM_IMAGE) !== 0;
+        const source = fromImage ? textures.source(I[i + CI_COPY_TEX_SOURCE_ID], I[i + CI_COPY_TEX_SOURCE_IMAGE], open)
+            : window.hasColor ? { view: window.colors[0], width: window.guestW, height: window.guestH } : null;
         const left = Math.max(x, 0);
         const bottom = Math.max(y, 0);
-        const clippedW = Math.min(x + width, guestW) - left;
-        const clippedH = Math.min(y + height, guestH) - bottom;
+        const clippedW = Math.min(x + width, source?.width ?? 0) - left;
+        const clippedH = Math.min(y + height, source?.height ?? 0) - bottom;
         const format = baseInternalFormat(internalFormat);
-        const canDraw = clippedW > 0 && clippedH > 0 && guestW > 0 && guestH > 0 && !!this.offscreenView && colorHasContent;
-        if (!replacing && !canDraw) return;
+        if (!replacing && (!source || clippedW <= 0 || clippedH <= 0)) return;
 
         const pass = open().beginRenderPass({
             colorAttachments: [{
@@ -1208,7 +1202,7 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
                 storeOp: "store",
             }],
         });
-        if (canDraw) {
+        if (source && clippedW > 0 && clippedH > 0) {
             this.ensureCopyTexResources(device);
             const offset = this.copyTexUniformCursor;
             this.copyTexUniformCursor += 256;
@@ -1225,23 +1219,24 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
             }
             const f32 = new Float32Array(this.copyTexUniformStaging.buffer, this.copyTexUniformStaging.byteOffset + offset, 8);
             const u32 = new Uint32Array(this.copyTexUniformStaging.buffer, this.copyTexUniformStaging.byteOffset + offset, 8);
-            f32[0] = left / guestW;
-            f32[1] = (guestH - bottom) / guestH;
-            f32[2] = (left + clippedW) / guestW;
-            f32[3] = (guestH - (bottom + clippedH)) / guestH;
+            const row = (up: number): number => (fromImage ? up : source.height - up) / source.height;
+            f32[0] = left / source.width;
+            f32[1] = row(bottom);
+            f32[2] = (left + clippedW) / source.width;
+            f32[3] = row(bottom + clippedH);
             u32[4] = format;
 
-            const useNearest = this.renderScale === 1;
-            if (!this.copyTexBindGroup || this.copyTexBindGroupView !== this.offscreenView || this.copyTexBindGroupNearest !== useNearest) {
+            const useNearest = fromImage || window.scale === 1;
+            if (!this.copyTexBindGroup || this.copyTexBindGroupView !== source.view || this.copyTexBindGroupNearest !== useNearest) {
                 this.copyTexBindGroup = device.createBindGroup({
                     layout: this.copyTexBindGroupLayout!,
                     entries: [
                         { binding: 0, resource: { buffer: this.copyTexUniformBuffer!, offset: 0, size: 32 } },
-                        { binding: 1, resource: this.offscreenView! },
+                        { binding: 1, resource: source.view },
                         { binding: 2, resource: useNearest ? this.copyTexSamplerNearest! : this.copyTexSamplerLinear! },
                     ],
                 });
-                this.copyTexBindGroupView = this.offscreenView!;
+                this.copyTexBindGroupView = source.view;
                 this.copyTexBindGroupNearest = useNearest;
             }
             const vx = (replacing ? 0 : dstX) + (left - x);
@@ -1255,11 +1250,52 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         pass.end();
     }
 
+    /** The images of a TARGET record. Null when one of them is not there: then nothing can be drawn. */
+    private imageTarget(textures: TextureStore, open: () => GPUCommandEncoder, I: Int32Array, i: number): PassTarget | null {
+        const images: number[] = [], colors: GPUTextureView[] = [], depthId = I[i + CI_TARGET_DEPTH_ID];
+        const imageOf = (id: number, index: number): StoredImage | null => {
+            images.push(id, index);
+            return textures.target(id, index, false, open);
+        };
+        let samples = 0;
+        for (let k = 0, at = i + CI_TARGET_OUTPUTS; k < I[i + CI_TARGET_OUTPUT_COUNT]; k++, at += 2) {
+            const image = imageOf(I[at], I[at + 1]);
+            if (!image) return null;
+            colors.push(image.view);
+            samples = image.samples;
+        }
+        const depthStencil = depthId ? imageOf(depthId, I[i + CI_TARGET_DEPTH_IMAGE]) : null;
+        if (depthId && !depthStencil) return null;
+        if (depthStencil) samples = depthStencil.samples;
+        const guestW = I[i + CI_TARGET_WIDTH], guestH = I[i + CI_TARGET_HEIGHT];
+        return {
+            colors, depthStencil: depthStencil?.view ?? null, format: "rgba8unorm", components: I[i + CI_TARGET_COMPONENTS], guestW, guestH, scale: 1, renderW: guestW, renderH: guestH,
+            bottomUp: true, samples, images, hasColor: true, hasDepthStencil: true,
+        };
+    }
+
+    /** The image that a BLIT record reads. */
+    private blitSource(
+        textures: TextureStore, open: () => GPUCommandEncoder, I: Int32Array, i: number, part: BlitPart, target: PassTarget, window: PassTarget,
+    ): BlitSource | null {
+        const isColor = part === BlitPart.COLOR;
+        if (I[i + CI_BLIT_FLAGS] & BLIT_FROM_WINDOW) {
+            const { guestW: width, guestH: height, scale } = window;
+            return {
+                texture: (isColor ? this.offscreenTexture : this.depthTexture)!, mipLevel: 0, side: 0, width, height, scale, samples: 0, bottomUp: false,
+                mustCopy: !isColor || target === window,
+            };
+        }
+        const id = I[i + (isColor ? CI_BLIT_COLOR_ID : CI_BLIT_DEPTH_ID)], index = I[i + (isColor ? CI_BLIT_COLOR_IMAGE : CI_BLIT_DEPTH_IMAGE)];
+        const image = textures.source(id, index, open);
+        return image && { ...image, scale: 1, bottomUp: true, mustCopy: writesTo(target, id, index, index + 1) };
+    }
+
     private resolveFallbackPresentTexture(
         store: TextureStore, textures: ReadonlyMap<number, GLTextureObject>,
     ): { id: number; view: GPUTextureView; width: number; height: number } | null {
         // Texture 1 is common for simple fixed-function video quads; otherwise the one that changed last.
-        const hasPicture = (texture: GLTextureObject): boolean => texture.target !== TextureTarget.CUBE && !!texture.images[texture.baseLevel];
+        const hasPicture = (texture: GLTextureObject): boolean => texture.id > 0 && texture.target !== TextureTarget.CUBE && !!texture.images[texture.baseLevel];
         let best = textures.get(1);
         if (!best || !hasPicture(best)) {
             best = undefined;
@@ -1334,14 +1370,14 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         this.stippledModules.clear();
     }
 
-    private getOrCreatePipeline(device: GPUDevice, cfg: OpenGLPipelineConfig, stipple: Int32Array | null, scale: number, guestH: number): GPURenderPipeline {
+    private getOrCreatePipeline(device: GPUDevice, cfg: OpenGLPipelineConfig, stipple: Int32Array | null, scale: number, height: number | null): GPURenderPipeline {
         const cache = stipple ? this.stippledPipelines : this.pipelineCache;
-        const pattern = stipple ? stippleName(stipple, scale, guestH) : "", key = pipelineConfigKey(cfg) + pattern;
+        const pattern = stipple ? stippleName(stipple, scale, height) : "", key = pipelineConfigKey(cfg) + pattern;
         const cached = cache.get(key);
         if (cached) return cached;
         if (stipple && cache.size >= MAX_STIPPLED_PIPELINES) cache.clear();
         const module = stipple
-            ? this.stippledModules.get(pattern, () => device.createShaderModule({ code: stippledShader(this.buildShaderCode(), stipple, scale, guestH) }))
+            ? this.stippledModules.get(pattern, () => device.createShaderModule({ code: stippledShader(this.buildShaderCode(), stipple, scale, height) }))
             : this.shaderModule!;
 
         const colorWriteMask =
@@ -1401,18 +1437,15 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
             fragment: {
                 module,
                 entryPoint: "fs_main",
-                targets: [{
-                    format: this.targetFormat ?? "bgra8unorm",
-                    blend,
-                    writeMask: colorWriteMask,
-                }],
+                targets: cfg.colorFormat ? [{ format: cfg.colorFormat, blend, writeMask: colorWriteMask }] : [],
             },
             primitive: {
                 topology: cfg.topology,
                 frontFace,
                 cullMode,
             },
-            depthStencil: {
+            multisample: multisampleState(cfg.samples, cfg.coverage, cfg.colorFormat !== null),
+            depthStencil: !cfg.hasDepthStencil ? undefined : {
                 format: DEPTH_FORMAT,
                 // In OpenGL depth writes happen only when depth test is enabled.
                 depthWriteEnabled: cfg.depthTest && cfg.depthWrite,
@@ -1432,8 +1465,7 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
     private writeUniforms(
         queue: GPUQueue,
         offset: number,
-        guestW: number,
-        guestH: number,
+        { guestW, guestH, bottomUp }: PassTarget,
         I: Int32Array,
         F: Float32Array,
         i: number,
@@ -1498,7 +1530,9 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         if (tex0) this.uniformScratchF32.set(tex0.border, 36);
         if (tex1) this.uniformScratchF32.set(tex1.border, 40);
 
-        // 112..144 — GL_TEXTURE_ENV_COLOR per unit (vec4 alignment leaves 100..112 pad)
+        this.uniformScratchU32[27] = bottomUp ? 1 : 0;
+
+        // 112..144 — GL_TEXTURE_ENV_COLOR per unit
         for (let k = 0; k < 4; k++) {
             this.uniformScratchF32[28 + k] = this.clamp01(F[f + CF_ENV_COLOR0 + k]);
             this.uniformScratchF32[32 + k] = this.clamp01(F[f + CF_ENV_COLOR1 + k]);
@@ -1513,11 +1547,7 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         I: Int32Array,
         i: number,
         flags: number,
-        guestW: number,
-        guestH: number,
-        scale: number,
-        renderW: number,
-        renderH: number,
+        { guestW, guestH, scale, renderW, renderH, bottomUp }: PassTarget,
     ): boolean {
         if ((flags & DF_SCISSOR) === 0) {
             pass.setScissorRect(0, 0, renderW, renderH);
@@ -1526,7 +1556,7 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
 
         const r = scissorRect(
             I[i + CI_SCISSOR_X], I[i + CI_SCISSOR_Y], I[i + CI_SCISSOR_W], I[i + CI_SCISSOR_H],
-            guestW, guestH, scale, renderW, renderH);
+            guestW, guestH, scale, renderW, renderH, bottomUp);
         if (!r) return false;
         pass.setScissorRect(r.x, r.y, r.w, r.h);
         return true;
@@ -1537,10 +1567,10 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
      * shaders work in the GUEST viewport, so the geometry needs no change, only the rectangle.
      */
     private applyViewport(
-        pass: GPURenderPassEncoder, I: Int32Array, i: number, guestW: number, guestH: number, scale: number, renderW: number, renderH: number,
+        pass: GPURenderPassEncoder, I: Int32Array, i: number, { guestW, guestH, scale, renderW, renderH, bottomUp }: PassTarget,
     ): boolean {
         const width = I[i + CI_VP_W] > 0 ? I[i + CI_VP_W] : guestW, height = I[i + CI_VP_H] > 0 ? I[i + CI_VP_H] : guestH;
-        const vp = viewportRect(I[i + CI_VP_X], I[i + CI_VP_Y], width, height, guestW, guestH, scale, renderW, renderH);
+        const vp = viewportRect(I[i + CI_VP_X], I[i + CI_VP_Y], width, height, guestW, guestH, scale, renderW, renderH, bottomUp);
         if (vp) pass.setViewport(vp.x, vp.y, vp.w, vp.h, this.depthRangeMin, this.depthRangeMax);
         return vp !== null;
     }
@@ -1564,47 +1594,6 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         this.depthRangeReversed = near > far;
         this.depthRangeMin = this.depthRangeReversed ? far : near;
         this.depthRangeMax = this.depthRangeReversed ? near : far;
-    }
-
-    private encodeClearPass(
-        encoder: GPUCommandEncoder,
-        mask: number,
-        r: number,
-        g: number,
-        b: number,
-        a: number,
-        depth: number,
-        stencil: number,
-        colorHasContent: boolean,
-        depthStencilHasContent: boolean,
-    ): boolean {
-        if (!this.offscreenView || !this.depthView) return false;
-        const clearColor = (mask & GL_COLOR_BUFFER_BIT) !== 0;
-        const clearDepth = (mask & GL_DEPTH_BUFFER_BIT) !== 0;
-        const clearStencil = (mask & GL_STENCIL_BUFFER_BIT) !== 0;
-        if (!clearColor && !clearDepth && !clearStencil) return false;
-
-        const pass = encoder.beginRenderPass({
-            colorAttachments: [{
-                view: this.offscreenView,
-                loadOp: clearColor ? "clear" : (colorHasContent ? "load" : "clear"),
-                clearValue: clearColor
-                    ? { r: this.clamp01(r), g: this.clamp01(g), b: this.clamp01(b), a: this.clamp01(a) }
-                    : { r: 0, g: 0, b: 0, a: 1 },
-                storeOp: "store",
-            }],
-            depthStencilAttachment: {
-                view: this.depthView,
-                depthLoadOp: clearDepth ? "clear" : (depthStencilHasContent ? "load" : "clear"),
-                depthClearValue: clearDepth ? this.clamp01(depth) : 1,
-                depthStoreOp: "store",
-                stencilLoadOp: clearStencil ? "clear" : (depthStencilHasContent ? "load" : "clear"),
-                stencilClearValue: clearStencil ? (stencil >>> 0) : 0,
-                stencilStoreOp: "store",
-            },
-        });
-        pass.end();
-        return true;
     }
 
     private getWeakId<T extends object>(map: WeakMap<T, number>, obj: T): number {
@@ -1658,7 +1647,7 @@ struct Uniforms {
     comb1Alpha: u32,        // 96..100
     texFormat0: u32,        // 100..104
     texFormat1: u32,        // 104..108
-    _pad4: u32,             // 108..112
+    bottomUp: u32,          // 108..112
     envColor0: vec4f,       // 112..128
     envColor1: vec4f,       // 128..144
     border0: vec4f,         // 144..160
@@ -1807,6 +1796,11 @@ fn applyTexEnv(
                        min(incoming.a + texel.a, 1.0), format == ${BaseFormat.INTENSITY}u);
         return vec4f(select(incoming.rgb, min(incoming.rgb + texel.rgb, vec3f(1.0)), hasRgb), a);
     }
+    if (mode == ${GL_BLEND}u) {
+        let a = select(select(incoming.a, incoming.a * texel.a, hasAlpha),
+                       mix(incoming.a, konst.a, texel.a), format == ${BaseFormat.INTENSITY}u);
+        return vec4f(select(incoming.rgb, mix(incoming.rgb, konst.rgb, texel.rgb), hasRgb), a);
+    }
     // GL_MODULATE / default
     return vec4f(select(incoming.rgb, incoming.rgb * texel.rgb, hasRgb),
                  select(incoming.a, incoming.a * texel.a, hasAlpha));
@@ -1847,7 +1841,7 @@ fn vs_main(input: VertexIn) -> VertexOut {
     // mirrors it for a reversed glDepthRange, whose sorted pair the viewport carries.
     let zHalf = input.pos.z * 0.5 + input.pos.w * 0.5;
     let zOut = select(zHalf, input.pos.w - zHalf, uniforms.depthFlip != 0u);
-    out.position = vec4f(input.pos.x, input.pos.y, zOut, input.pos.w);
+    out.position = vec4f(input.pos.x, select(input.pos.y, -input.pos.y, uniforms.bottomUp != 0u), zOut, input.pos.w);
     out.color = input.color;
     out.uv0 = input.uv0;
     out.uv1 = input.uv1;

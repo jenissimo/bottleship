@@ -13,8 +13,9 @@ let origin = 0;
 let interval: ReturnType<typeof setInterval> | undefined;
 
 function update(): void {
-    const elapsed = performance.now() - origin;
+    // The tick first: when this thread is stopped between the two, the others go on with the tick, and it is not ahead.
     const published = Atomics.load(cell, 0);
+    const elapsed = performance.now() - origin;
     if (published > elapsed) origin -= published - elapsed;
     else publishWwtWallTick(cell, elapsed);
 }

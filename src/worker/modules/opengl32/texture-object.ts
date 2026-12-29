@@ -8,7 +8,7 @@ import {
     GL_TEXTURE_CUBE_MAP_POSITIVE_X,
 } from "./constants";
 import { TEXTURE_FLAG } from "./glsl/helpers";
-import { isBlocks, texelBytes, type TexelLayout } from "./texel-layout";
+import { DEPTH_LAYOUT, isBlocks, texelBytes, type TexelLayout } from "./texel-layout";
 
 /** What a texture object is, and the place of its binding in a texture unit. */
 export const enum TextureTarget { D2 = 0, CUBE, D1, D3 }
@@ -42,6 +42,8 @@ export interface GLTextureImage {
     /** What the program asked for: it decides which components a sample has. */
     readonly internalFormat: number;
     readonly layout: TexelLayout;
+    /** Samples of a pixel, 0 for an image with one. */
+    readonly samples: number;
     /** Null when only the renderer has it. */
     data: Uint8Array | null;
     /** The renderer has not got `data` yet. */
@@ -150,6 +152,9 @@ export function samplingFlags(texture: GLTextureObject | undefined): number {
 
 export const BORDER_FLAGS = TEXTURE_FLAG.borderS | TEXTURE_FLAG.borderT | TEXTURE_FLAG.borderR;
 
+/** Depth and samples stay with the renderer: such an image never has `data`. */
+export const isRendererOnly = ({ layout, samples }: Pick<GLTextureImage, "layout" | "samples">): boolean => layout === DEPTH_LAYOUT || samples > 0;
+
 /** The object as it is now, for whoever gets the texels only where they are new. */
 export function snapshotTexture(texture: GLTextureObject): GLTextureObject {
     return { ...texture, images: texture.images.map(image => image && { ...image, data: image.dirty ? image.data : null }) };
@@ -164,13 +169,13 @@ export function keepTexels(snapshot: GLTextureObject, known: GLTextureObject | n
     return snapshot;
 }
 
-/** The renderer lost its copies. What only it had is gone and becomes black. */
+/** The renderer lost its copies. What only it had is gone: colours become black, and depth begins anew. */
 export function forgetTextures(textures: Iterable<GLTextureObject>): void {
     for (const texture of textures) {
         for (const image of texture.images) {
             if (!image) continue;
-            image.data ??= new Uint8Array(texelBytes(image.layout, image.width, image.height));
-            image.dirty = true;
+            if (!isRendererOnly(image)) image.data ??= new Uint8Array(texelBytes(image.layout, image.width, image.height));
+            image.dirty = image.data !== null;
             image.version = nextTextureVersion();
         }
         texture.version = nextTextureVersion();
@@ -188,6 +193,7 @@ export interface MipChain {
     readonly height: number;
     readonly sides: number;
     readonly layout: TexelLayout;
+    readonly samples: number;
 }
 
 /** The newest image of the level: while a cube gets sides of another size, the ones before them do not count. */
@@ -213,14 +219,14 @@ export function mipChainOf(texture: GLTextureObject, takesBlocks: boolean): MipC
     let first = texture.baseLevel, last = first, largest = base, smallest = base;
     for (let next = levelImage(texture, first - 1); next && follows(next, largest); next = levelImage(texture, first - 1)) { largest = next; first--; }
     for (let next = levelImage(texture, last + 1); next && follows(smallest, next); next = levelImage(texture, last + 1)) { smallest = next; last++; }
-    const { width, height } = largest;
+    const { width, height, samples } = largest;
     // WebGPU wants whole blocks in the largest image.
     const asBrought = !isBlocks(largest.layout) || (takesBlocks && width % 4 === 0 && height % 4 === 0);
-    return { first, count: last - first + 1, width, height, sides: sidesOf(texture.target), layout: asBrought ? largest.layout : "rgba8unorm" };
+    return { first, count: last - first + 1, width, height, sides: sidesOf(texture.target), layout: asBrought ? largest.layout : "rgba8unorm", samples };
 }
 
 export const sameChain = (a: MipChain, b: MipChain): boolean =>
-    a.first === b.first && a.count === b.count && a.width === b.width && a.height === b.height && a.sides === b.sides && a.layout === b.layout;
+    a.first === b.first && a.count === b.count && a.width === b.width && a.height === b.height && a.sides === b.sides && a.layout === b.layout && a.samples === b.samples;
 
 /** The place of an image in the GPU texture, numbered like the images; -1 without one or when it does not fit. */
 export function placeInChain({ first, count, width, height, sides, layout }: MipChain, index: number, image: GLTextureImage | null | undefined): number {

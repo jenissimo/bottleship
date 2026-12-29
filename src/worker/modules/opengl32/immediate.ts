@@ -10,7 +10,7 @@ import {
     CF_ALPHA_REF, CF_FOG_R, CF_FOG_G, CF_FOG_B, CF_FOG_A, CF_FOG_DENSITY, CF_FOG_START, CF_FOG_END,
     CF_DEPTH_RANGE_NEAR, CF_DEPTH_RANGE_FAR, CF_POLYGON_OFFSET_FACTOR, CF_POLYGON_OFFSET_UNITS,
     DF_DEPTH_TEST, DF_DEPTH_MASK, DF_BLEND, DF_ALPHA_TEST, DF_CULL, DF_FOG,
-    DF_COLOR_MASK_R, DF_COLOR_MASK_G, DF_COLOR_MASK_B, DF_COLOR_MASK_A, DF_STENCIL_TEST, DF_SCISSOR, DF_POLYGON_STIPPLE,
+    DF_COLOR_MASK_R, DF_STENCIL_TEST, DF_SCISSOR, DF_POLYGON_STIPPLE, DF_COVERAGE_SHIFT,
     writeTexEnvSlots, boundTextureStorageId, applyColorMaterial,
 } from "./context";
 import {
@@ -26,7 +26,9 @@ import { transformTextureCoordinates } from "./texture-coordinates";
 import { TextureTarget } from "./texture-object";
 import { Logger, LogCategory } from "../../core/logger";
 import { fillInherited, guestViews } from "./client-arrays";
+import { coverageOf, isCulled, isNowhere, writtenComponents } from "./draw-target";
 import { captureGLDrawEmissionIfArmed, type GLDrawEmissionCapture } from "./frame-capture";
+import { useDrawTarget } from "./framebuffers";
 import { afterImmediateMaterialChange, applyLightingFlat, beforeImmediateMaterialChange, immediateMaterialIndex, resetImmediateMaterials } from "./lighting";
 import { hasOwnProgram, programInUse } from "./assembly-programs";
 import { AttributeClass, fail } from "./objects";
@@ -336,24 +338,23 @@ function pushGLDrawCommand(ctx: OpenGLContext, mode: number, vertOffset: number,
     // pass re-renders the whole scene, so rasterizing it would overwrite the frame the
     // guest just presented.
     if (ctx.renderMode !== GL_RENDER) return;
+    const target = useDrawTarget(ctx);
+    // Images and bitmaps, which change the record, have no faces.
+    if (!target || isNowhere(target) || (!change && isCulled(ctx, mode))) return;
 
     const unit0 = ctx.textureUnits[0];
     const unit1 = ctx.textureUnits[1];
     const fc = ctx.fogColor;
     const en = ctx.enableFlags;
 
-    let flags = 0;
-    if (en.has(0x0B71)) flags |= DF_DEPTH_TEST;
+    let flags = (writtenComponents(ctx, target) & 15) * DF_COLOR_MASK_R | coverageOf(ctx, target) << DF_COVERAGE_SHIFT;
+    if (target.hasDepth && en.has(0x0B71)) flags |= DF_DEPTH_TEST;
     if (ctx.depthMask) flags |= DF_DEPTH_MASK;
     if (en.has(0x0BE2)) flags |= DF_BLEND;
     if (en.has(0x0BC0)) flags |= DF_ALPHA_TEST;
     if (en.has(0x0B44)) flags |= DF_CULL;
     if (en.has(0x0B60)) flags |= DF_FOG;
-    if (ctx.colorMaskR) flags |= DF_COLOR_MASK_R;
-    if (ctx.colorMaskG) flags |= DF_COLOR_MASK_G;
-    if (ctx.colorMaskB) flags |= DF_COLOR_MASK_B;
-    if (ctx.colorMaskA) flags |= DF_COLOR_MASK_A;
-    if (en.has(GL_STENCIL_TEST)) flags |= DF_STENCIL_TEST;
+    if (target.hasStencil && en.has(GL_STENCIL_TEST)) flags |= DF_STENCIL_TEST;
     if (en.has(0x0C11)) flags |= DF_SCISSOR;
     if (mode >= GL_TRIANGLES && !change && isStippled(ctx)) {
         flags |= DF_POLYGON_STIPPLE;

@@ -18,7 +18,7 @@ class Canvas {
     readonly pixels = new Uint8Array(SIZE * SIZE * 4);
     constructor() { this.fill(0, 0, SIZE, SIZE, BACKGROUND); }
     set(x: number, y: number, color: Color): void { if (x >= 0 && y >= 0 && x < SIZE && y < SIZE) this.pixels.set(color, (y * SIZE + x) * 4); }
-    get(x: number, y: number): Color { return this.pixels.slice((y * SIZE + x) * 4, (y * SIZE + x + 1) * 4); }
+    get(x: number, y: number): Color { return [...this.pixels.subarray((y * SIZE + x) * 4, (y * SIZE + x + 1) * 4)]; }
     fill(x0: number, y0: number, x1: number, y1: number, color: Color, isDrawn: (x: number, y: number) => boolean = () => true): void {
         for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) if (isDrawn(x, y)) this.set(x, y, color);
     }
@@ -290,7 +290,7 @@ export const WINDOW_PIXELS: readonly Scene[] = [
         canvas.image(2, 2, 2, 2, IMAGE_WIDTH, IMAGE_HEIGHT, texel);
         for (const [x, y, zoomX, zoomY] of [[6, 4, 1, 1], [30, 30, 3, 2.5], [60, 25, -2, -2]]) {
             const before = canvas.pixels.slice();
-            canvas.image(x, y, zoomX, zoomY, 12, 9, (column, row) => before.subarray(((row + 2) * SIZE + column + 2) * 4, ((row + 2) * SIZE + column + 3) * 4));
+            canvas.image(x, y, zoomX, zoomY, 12, 9, (column, row) => [...before.subarray(((row + 2) * SIZE + column + 2) * 4, ((row + 2) * SIZE + column + 3) * 4)]);
         }
     }, guest => {
         guest.call("glPixelZoom", word(2), word(2));
