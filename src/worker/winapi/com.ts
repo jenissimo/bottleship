@@ -1,5 +1,5 @@
 /** COM objects that the emulator itself has, for programs of both ABIs. */
-import { parametersOf, type Caller, type GuestMemory, type SharedExport, type SharedExports } from "./guest";
+import { dataAt, parametersOf, type Caller, type GuestMemory, type SharedExport, type SharedExports } from "./guest";
 
 export const E_NOTIMPL = 0x80004001, E_NOINTERFACE = 0x80004002, E_POINTER = 0x80004003, E_OUTOFMEMORY = 0x8007000e, E_INVALIDARG = 0x80070057;
 export const IUnknown = "00000000-0000-0000-c000-000000000046";
@@ -70,13 +70,13 @@ export function writing(memory: GuestMemory, address: number, size: number): Dat
 
 /** What the program may write to, for this turn only. */
 export function writableBytes(memory: GuestMemory, address: number, size: number): Uint8Array {
-    const { buffer, byteOffset } = writing(memory, address, size);
-    return new Uint8Array(buffer, byteOffset + address, size);
+    writing(memory, address, size);
+    return dataAt(memory, address, size);
 }
 
 export function readableBytes(memory: GuestMemory, address: number, size: number): Uint8Array {
-    const { buffer, byteOffset } = reading(memory, address, size);
-    return new Uint8Array(buffer, byteOffset + address, size);
+    reading(memory, address, size);
+    return dataAt(memory, address, size);
 }
 
 export function storePointer(memory: GuestMemory, address: number, value: number): void {

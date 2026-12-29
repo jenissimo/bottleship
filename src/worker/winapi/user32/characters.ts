@@ -3,7 +3,7 @@ import { C1_ALPHA, C1_DIGIT, C1_LOWER, C1_UPPER, C3_HIRAGANA, C3_KATAKANA, caseT
 import { doubleBytePage } from "../../core/double-byte-page";
 import { EmulatorConfig, encodeAnsiString, isSingleByteCodePage } from "../../core/emulator-config-manager";
 import { convertFromAnsi } from "../../core/memory/ansi-text";
-import { ansiAndWide, type Guest, type GuestMemory, type SharedExports } from "../guest";
+import { ansiAndWide, dataAt, type Guest, type GuestMemory, type SharedExports } from "../guest";
 
 const ansiPage = (): number => EmulatorConfig.getInstance().ansiCodePage;
 
@@ -39,11 +39,6 @@ function changeBytes(bytes: Uint8Array, upper: boolean): Uint8Array {
     return encodeAnsiString(changeCase(text, upper), page);
 }
 
-const viewOf = (memory: GuestMemory, address: number, size: number): Uint8Array => {
-    const all = memory.data();
-    return new Uint8Array(all.buffer, all.byteOffset + address, size);
-};
-
 /** Changes `count` characters in place and returns how many there are afterwards. */
 function change({ memory }: Guest, address: number, count: number, upper: boolean, wide: boolean): number {
     const size = wide ? 2 * count : count;
@@ -53,7 +48,7 @@ function change({ memory }: Guest, address: number, count: number, upper: boolea
         for (let at = address; at < address + size; at += 2) data.setUint16(at, table[data.getUint16(at, true)]!, true);
         return count;
     }
-    const bytes = viewOf(memory, address, size);
+    const bytes = dataAt(memory, address, size);
     if (isSingleByteCodePage(ansiPage())) {
         const table = byteTable(upper);
         for (let i = 0; i < size; ++i) bytes[i] = table[bytes[i]!]!;
@@ -74,7 +69,7 @@ const changeText = (upper: boolean) => (wide: boolean) => (guest: Guest, address
     if (address <= LAST_CHARACTER) return wide ? caseTable(upper)[address]! : (address & 0xff00) | byteTable(upper)[address & 0xff]!;
     const length = lengthOf(guest.memory, address, wide);
     const left = change(guest, address, length, upper, wide);
-    if (left < length) viewOf(guest.memory, address + left, 1)[0] = 0;
+    if (left < length) dataAt(guest.memory, address + left, 1)[0] = 0;
     return address;
 };
 
@@ -101,7 +96,7 @@ function convert({ memory }: Guest, from: number, to: number, count: number | un
     const bytes = memory.bytes(from, wideSource ? 2 * count : count);
     const text = wideSource ? readUnits(bytes) : convertFromAnsi(bytes, source);
     const result = wideTarget ? encodeUnits(text) : encodeAnsiString(text, target, toOem ? NOT_IN_OEM : undefined);
-    if (result.length !== 0 && memory.usable(to, result.length)) viewOf(memory, to, result.length).set(result);
+    if (result.length !== 0 && memory.usable(to, result.length)) dataAt(memory, to, result.length).set(result);
     return 1;
 }
 

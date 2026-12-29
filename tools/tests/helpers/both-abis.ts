@@ -15,6 +15,7 @@ import { exports as files32, resetFileIoState } from "../../../src/worker/module
 import { exports as heap32 } from "../../../src/worker/modules/kernel32/memory";
 import { exports as sync } from "../../../src/worker/modules/kernel32/sync";
 import { exports as time32 } from "../../../src/worker/modules/kernel32/time/time";
+import { Crypt32 } from "../../../src/worker/modules/crypt32";
 import { resetDpiAwareness } from "../../../src/worker/modules/user32/dpi-awareness";
 import { resetUser32Classes } from "../../../src/worker/modules/user32/class";
 import { createMessageExports } from "../../../src/worker/modules/user32/message";
@@ -28,6 +29,7 @@ import type { VirtualFileSystem } from "../../../src/worker/runtime/filesystem/v
 import { InputManager } from "../../../src/worker/runtime/input/input-manager";
 import { TimeService } from "../../../src/worker/runtime/time";
 import { WindowManager } from "../../../src/worker/runtime/windowing/window-manager";
+import { cryptGuest32 } from "../../../src/worker/winapi/crypt32/crypt-guest32";
 import type { GuestKernel, GuestMemory } from "../../../src/worker/winapi/guest";
 import { exports32, memory32 } from "../../../src/worker/winapi/guest32";
 import type { FileHandles } from "../../../src/worker/winapi/kernel32/file-guest";
@@ -47,6 +49,7 @@ import { RequestGuest32 } from "../../../src/worker/winapi/ws2_32/requests-guest
 import { SOCKET_EXPORTS } from "../../../src/worker/winapi/ws2_32/sockets";
 import { WwtCompiler } from "../../../src/worker/wwt/translator";
 import type { Win64Handler, Win64Result } from "../../../src/worker/wwt/win64/abi";
+import { installWin64Crypt32 } from "../../../src/worker/wwt/win64/crypt32";
 import { installWin64Desktop } from "../../../src/worker/wwt/win64/desktop";
 import { installWin64Files } from "../../../src/worker/wwt/win64/files";
 import { WRITE } from "../../../src/worker/wwt/win64/memory";
@@ -89,7 +92,9 @@ export interface GuestRig {
     readonly windows: WindowManager;
     readonly sockets: WsaSocketTable;
     readonly handles: FileHandles;
-    /** A kernel32, user32 or ws2_32 call of the first thread, or of the one whose code runs. Negative arguments are sign-extended. */
+    /** How many blocks of its heap the program and Windows have in use. */
+    readonly blocks: number;
+    /** A kernel32, user32, ws2_32 or crypt32 call of the first thread, or of the one whose code runs. Negative arguments are sign-extended. */
     call(name: string, ...args: number[]): number;
     /** `call` for a function that returns a pointer: `call` tells only the lower half. */
     pointer(name: string, ...args: number[]): number;
@@ -118,7 +123,7 @@ export interface GuestRig {
 
 const HANDLERS32: Record<string, ThunkImplementation> = {
     ...heap32, ...sync, ...time32, ...files32, ...exports32(CLIPBOARD_EXPORTS, userGuest32),
-    ...exports32({ ...METRIC_EXPORTS, ...DPI_AWARENESS_EXPORTS, ...USER_ATOM_EXPORTS, ...CHARACTER_EXPORTS }),
+    ...exports32({ ...METRIC_EXPORTS, ...DPI_AWARENESS_EXPORTS, ...USER_ATOM_EXPORTS, ...CHARACTER_EXPORTS }), ...new Crypt32().exports,
 };
 
 function desktop(threadId: () => number) {
@@ -372,6 +377,7 @@ function i386(files?: VirtualFileSystem): GuestRig {
     (sched as any).currentThreadId = 1;
     return {
         memory: memory32, kernel: sched, me: 1, windows, sockets: winsock.table, handles: fileGuest32.handles,
+        get blocks() { return blocks.size; },
         call(name, ...args) {
             const runner = runnerOf(once([name, ...args]));
             advance((sched as any).currentThreadId, runner);
@@ -441,11 +447,19 @@ function amd64(files?: VirtualFileSystem): GuestRig {
     const disk = files && installWin64Files(machine, { fileSystem: files }, handles, threads.guest);
     const sockets = handles.sockets = new WsaSocketTable(new LanNetwork());
     const network = installWin64Winsock(machine, { fileSystem: files! }, threads.guest, handles, heap);
+    installWin64Crypt32(machine, System.getInstance(), threads.guest, heap);
     const { imports, memory } = machine;
     const words = (value: bigint) => new Uint8Array(new BigUint64Array([value]).buffer);
     const word = (value: number) => BigInt.asUintN(64, BigInt(value));
 
-    const find = (name: string) => (imports.resolve("kernel32.dll", name) ?? imports.resolve("user32.dll", name) ?? imports.resolve("ws2_32.dll", name) ?? imports.resolve("mswsock.dll", name))!;
+    const libraries = ["kernel32", "user32", "ws2_32", "mswsock", "crypt32"].map(name => name + ".dll");
+    const find = (name: string): bigint => {
+        for (const library of libraries) {
+            const address = imports.resolve(library, name);
+            if (address !== undefined) return address;
+        }
+        throw new Error(name);
+    };
 
     // The first thread gives its turn away for ever. Another one finds its script in `jobs`.
     const turn = imports.thunk(() => machine.suspend({ kind: "sleep", milliseconds: 0 }));
@@ -497,6 +511,7 @@ function amd64(files?: VirtualFileSystem): GuestRig {
     threads.run();
     return {
         memory, kernel: threads, me: main.tid, windows, sockets, handles,
+        get blocks() { return heap.snapshot().blocks; },
         call(name, ...args) { return Number(BigInt.asUintN(32, invoke(name, args.map(word)))); },
         pointer(name, ...args) { return Number(invoke(name, args.map(word))); },
         enter(address, ...args) { return Number(BigInt.asUintN(32, invoke(BigInt(address), args.map(word)))); },
@@ -569,6 +584,7 @@ export function guestRigs(): readonly (readonly [string, (files?: VirtualFileSys
         resetUser32Classes();
         resetDpiAwareness();
         resetFileIoState();
+        cryptGuest32.forget();
         const rig = create(files);
         live.push(rig);
         return rig;
