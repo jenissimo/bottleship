@@ -104,3 +104,18 @@ test("a clock saved after a gap restores where it was saved", () => {
     expect(loaded.nowMs()).toBeCloseTo(state.nowMs + 250, 3);
     expect(warnings).toHaveLength(1);
 });
+
+test("the clock goes on from where it was set to by hand", () => {
+    for (const virtual of [false, true]) {
+        const { time } = start(virtual);
+        time.setManualTime(500_000);
+        expect(time.nowMs()).toBe(500_000);
+        time.setManualTime(400_000);
+        time.setMode("realtime");
+        expect(time.nowMs()).toBe(500_000);
+        host += 25;
+        // Virtual time runs with the guest, up to a little ahead of the wall.
+        if (virtual) expect(time.creditIdleMs(20)).toBe(20);
+        expect(time.nowMs()).toBe(virtual ? 500_020 : 500_025);
+    }
+});
