@@ -116,6 +116,19 @@ describe("suspended-frame dispatch thread ownership", () => {
         expect(completedWith).toBe(7);
     });
 
+    test("a dispatch that names no frame goes through the innermost one of the calling thread", () => {
+        suspendOwner();
+        sibling();
+        expect(manager.saveSuspendedThunkContext({esp: SIBLING_ESP, returnAddr: RETURN}, 16, "SendMessageA")).not.toBe(0);
+        current = OWNER;
+
+        const r = manager.invokeCallback(WNDPROC, [0x10005, 0x86, 0, 0], 0, () => null, false, "EnumWindows");
+
+        expect(r.callbackId).not.toBe(CALLBACK_DISPATCH_DEFERRED);
+        expect(cpu.instruction_pointer[0]).toBe(WNDPROC);
+        expect(cpu.reg32[4]).toBe(ENTRY - 20);
+    });
+
     test("a deferred dispatch whose frame is gone is dropped, not run", () => {
         const frameId = suspendOwner();
         sibling();

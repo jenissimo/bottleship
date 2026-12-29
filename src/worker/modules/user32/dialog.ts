@@ -50,6 +50,7 @@ import { getSystemColorRef, COLOR_BTNFACE_INDEX } from './system';
 import { activeDialogs, createPumpScheduler } from './modal-dialog-state';
 import { converseInside, dialogDefault } from './window-guest';
 import { windowGuest32 } from './window-screen';
+import { hasSentMessages, takeSentMessages } from '../../winapi/user32/sent-messages';
 import { defaultText } from '../../winapi/user32/window-text';
 
 const SS_TYPEMASK = 0x001F;
@@ -1095,6 +1096,12 @@ function runModalDialog(
         }
 
         system.inputManager.poll(true);
+
+        if (hasSentMessages(pumpThreadId)) {
+            // Null: a procedure runs, and the pump goes on when it has returned.
+            converseInside(ctx, takeSentMessages(windowGuest32, pumpThreadId), `${label}:sent`, frameId, pumpCompleteThunk, pumpThreadId);
+            return;
+        }
 
         const msg = dequeueNextDialogMessage(system, pumpThreadId);
         if (!msg && !idleNotified) {

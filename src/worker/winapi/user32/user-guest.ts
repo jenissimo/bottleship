@@ -2,6 +2,7 @@ import type { InputManager } from "../../runtime/input/input-manager";
 import type { WindowInfo } from "../../modules/user32/shared-state";
 import type { WindowManager } from "../../runtime/windowing/window-manager";
 import type { Guest } from "../guest";
+import type { Called } from "./sending";
 
 /** What USER32 behaviour asks of the calling program besides what every function gets. */
 export interface UserGuest extends Guest {
@@ -47,4 +48,8 @@ export interface WindowGuest extends UserGuest {
     retire(window: WindowInfo): void;
     /** Takes the window out of every table. */
     forget(hwnd: number): void;
+    /** WaitForSingleObject for a conversation: the thread can wait in the middle of one. */
+    pause(event: number, timeoutMs: number): Called;
+    /** `thread` has been sent a message: if it waits inside a function that takes messages, it goes on. */
+    interrupt(thread: number): void;
 }

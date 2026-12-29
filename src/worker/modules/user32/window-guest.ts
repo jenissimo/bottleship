@@ -1,11 +1,13 @@
 /** How an i386 program's window procedures are called from inside an API call. */
 import { Mem } from '../../core/memory/mem-accessor';
+import { WAIT_FAILED } from '../../core/scheduler/types';
 import { System } from '../../core/system';
 import type { ThunkImplementation, ThunkResult, X86Context } from '../../core/thunking/thunk-dispatcher';
 import { invokeShared } from '../../winapi/guest';
 import { argumentsOf32 } from '../../winapi/guest32';
 import { defaultProcedure } from '../../winapi/user32/default-procedure';
 import type { Sending, SendingExport, SendingExports } from '../../winapi/user32/sending';
+import { exchange, otherThread } from '../../winapi/user32/sent-messages';
 import type { UserGuest } from '../../winapi/user32/user-guest';
 import { defaultText } from '../../winapi/user32/window-text';
 import { isWindowInitInProgress, postActivation, WM_ACTIVATE } from './activation-messages';
@@ -29,6 +31,14 @@ export function guestWndProcOf(hwnd: number): number {
     return win.wndProc;
 }
 
+type Entered = {
+    suspended: true;
+    callbackId: number;
+    frameId: number;
+    reusedFrame: boolean;
+    directThunkReturn?: DirectThunkReturn;
+} | { suspended: false };
+
 export function trySuspendForSyncWindowMessage(
     ctx: X86Context,
     hWnd: number,
@@ -40,14 +50,8 @@ export function trySuspendForSyncWindowMessage(
     /** Receives the target WndProc's LRESULT; returns this thunk's value (null = chained). */
     onComplete: (wndProcResult: number) => number | null,
     existingFrameId?: number,
-    existingDirectReturn?: { returnAddr: number; postEsp: number },
-): {
-    suspended: true;
-    callbackId: number;
-    frameId: number;
-    reusedFrame: boolean;
-    directThunkReturn?: { returnAddr: number; postEsp: number };
-} | { suspended: false } {
+    existingDirectReturn?: DirectThunkReturn,
+): Entered {
     // Win32 does not re-enter WM_PAINT while WM_CREATE / WM_INITDIALOG is running.
     if (msg === WM_PAINT && isWindowInitInProgress(hWnd)) {
         return { suspended: false };
@@ -55,7 +59,15 @@ export function trySuspendForSyncWindowMessage(
 
     const wndProc = guestWndProcOf(hWnd);
     if (!wndProc) return { suspended: false };
+    return enter(ctx, wndProc, [hWnd, msg, wParam, lParam], `${label}:sync0x${msg.toString(16)}`, label, stackCleanup,
+        onComplete, existingFrameId, existingDirectReturn);
+}
 
+/** Calls code at `address` from inside the thunk of `ctx`, which stays suspended until `onComplete` gives a value. */
+function enter(
+    ctx: X86Context, address: number, args: number[], tag: string, label: string, stackCleanup: number,
+    onComplete: (result: number) => number | null, existingFrameId?: number, existingDirectReturn?: DirectThunkReturn,
+): Entered {
     const system = System.getInstance();
     const callbackManager = system.process?.dispatcher?.callbackManager;
     if (!callbackManager) return { suspended: false };
@@ -73,14 +85,15 @@ export function trySuspendForSyncWindowMessage(
             const directThunkReturn = existingDirectReturn ?? {
                 returnAddr: thunkReturnAddr,
                 postEsp: (ctx.esp + 4 + stackCleanup) >>> 0,
+                entryEsp: ctx.esp >>> 0,
             };
             const nested = callbackManager.invokeCallback(
-                wndProc,
-                [hWnd, msg, wParam, lParam],
+                address,
+                args,
                 0,
                 undefined,
                 false,
-                `${label}:sync0x${msg.toString(16)}`,
+                tag,
                 undefined,
                 {
                     directThunkReturn: {
@@ -108,12 +121,12 @@ export function trySuspendForSyncWindowMessage(
     }
 
     const first = callbackManager.invokeCallback(
-        wndProc,
-        [hWnd, msg, wParam, lParam],
+        address,
+        args,
         0,
         onComplete,
         false,
-        `${label}:sync0x${msg.toString(16)}`,
+        tag,
         frameId,
     );
     if (first.callbackId === 0) return { suspended: false };
@@ -168,13 +181,28 @@ export function post(hwnd: number, message: number, wParam: number, lParam: numb
     else System.getInstance().windowManager.postMessage(hwnd, message, wParam, lParam);
 }
 
-interface Frame { id: number; direct?: DirectThunkReturn; first?: { callbackId: number; reusedFrame: boolean } }
+interface Frame {
+    id: number;
+    /** The one that holds the conversation. */
+    readonly thread: number;
+    direct?: DirectThunkReturn;
+    first?: { callbackId: number; reusedFrame: boolean };
+}
+
+const currentThread = (): number => System.getInstance().scheduler.getCurrentThreadId();
 
 /** Runs `conversation` until a procedure of the program has to answer (null), or to its end: what `finish` makes of the result. */
 function start(ctx: X86Context, conversation: Sending, label: string, stackCleanup: number, frame: Frame,
     finish: (result: number) => number | null): number | null {
-    // The innermost one last: the default of a dialog can send messages of its own.
+    // The innermost one last: the default of a dialog can send messages of its own, and so can waiting for another thread.
     const running = [conversation];
+    const entered = (sent: Entered): boolean => {
+        if (!sent.suspended) return false;
+        frame.first ??= sent;
+        frame.id = sent.frameId;
+        frame.direct = sent.directThunkReturn;
+        return true;
+    };
     const advance = (answer: number): number | null => {
         while (running.length > 0) {
             const step = running[running.length - 1]!.next(answer >>> 0);
@@ -183,26 +211,32 @@ function start(ctx: X86Context, conversation: Sending, label: string, stackClean
                 answer = step.value;
                 continue;
             }
+            if ('address' in step.value) {
+                const { address, args } = step.value;
+                if (entered(enter(ctx, address, args.map(Number), `${label}:call`, label, stackCleanup, advance, frame.id || undefined, frame.direct))) return null;
+                answer = WAIT_FAILED;
+                continue;
+            }
             answer = 0;
             const { hwnd, message, wParam, lParam, notify, wide } = step.value, window = windows.get(hwnd);
             if (window === undefined) continue;
-            if (notify && !runsHere(hwnd)) {
+            if (notify && !runsHere(hwnd, frame.thread)) {
                 post(hwnd, message, wParam, lParam);
+                continue;
+            }
+            const other = otherThread(windowGuest32, hwnd, frame.thread);
+            if (other !== 0) {
+                running.push(exchange(windowGuest32, frame.thread, other, step.value));
                 continue;
             }
             const words = isPlainDialog(window) ? window.extraBytes! : undefined;
             if (words) words[DWLP_MSGRESULT] = 0;
-            const sent = trySuspendForSyncWindowMessage(ctx, hwnd, message, wParam, lParam, label, stackCleanup, words === undefined ? advance : handled => {
+            if (entered(trySuspendForSyncWindowMessage(ctx, hwnd, message, wParam, lParam, label, stackCleanup, words === undefined ? advance : handled => {
                 const answered = handled !== 0 ? words[DWLP_MSGRESULT]! : dialogDefault(hwnd, message, wParam, lParam, wide);
                 if (typeof answered === 'number') return advance(answered);
                 running.push(answered);
                 return advance(0);
-            }, frame.id || undefined, frame.direct);
-            if (!sent.suspended) continue;
-            frame.first ??= sent;
-            frame.id = sent.frameId;
-            frame.direct = sent.directThunkReturn;
-            return null;
+            }, frame.id || undefined, frame.direct))) return null;
         }
         return finish(answer);
     };
@@ -211,10 +245,11 @@ function start(ctx: X86Context, conversation: Sending, label: string, stackClean
 
 /**
  * Lets the window procedures answer what `conversation` sends. The thunk of the API function stays
- * suspended until the last of them has returned.
+ * suspended until the last of them has returned, and then goes on at `direct` if that is given.
  */
-export function converse(ctx: X86Context, conversation: Sending, label: string, stackCleanup: number): number | ThunkResult {
-    const frame: Frame = { id: 0 }, value = start(ctx, conversation, label, stackCleanup, frame, result => result);
+export function converse(ctx: X86Context, conversation: Sending, label: string, stackCleanup: number, direct?: DirectThunkReturn,
+    finish: (result: number) => number | null = result => result): number | ThunkResult {
+    const frame: Frame = { id: 0, thread: currentThread(), direct }, value = start(ctx, conversation, label, stackCleanup, frame, finish);
     return value !== null ? value : {
         value: 0,
         suspendedForCallback: true,
@@ -225,13 +260,13 @@ export function converse(ctx: X86Context, conversation: Sending, label: string, 
     };
 }
 
-/** As `converse`, for a call that is suspended already under `frameId`. It stays so when `finish` answers null. */
+/** As `converse`, for a call of `thread` that is suspended already under `frameId`. It stays so when `finish` answers null. */
 export function converseInside(ctx: X86Context, conversation: Sending, label: string, frameId: number,
-    finish: (result: number) => number | null): number | null {
-    return start(ctx, conversation, label, 0, { id: frameId }, finish);
+    finish: (result: number) => number | null, thread = currentThread()): number | null {
+    return start(ctx, conversation, label, 0, { id: frameId, thread }, finish);
 }
 
-function* one(hwnd: number, message: number, wParam: number, lParam: number): Sending {
+export function* one(hwnd: number, message: number, wParam: number, lParam: number): Sending {
     return yield { hwnd, message, wParam, lParam };
 }
 
@@ -245,9 +280,9 @@ export function sendToPlainDialog(ctx: X86Context, window: WindowInfo, message: 
 }
 
 /** A message for a control of ours goes through the queue too: DispatchMessage runs its behaviour. */
-function runsHere(hwnd: number): boolean {
-    const system = System.getInstance(), owner = system.windowManager.getWindowOwnerThread(hwnd);
-    return (!owner || owner === system.scheduler.getCurrentThreadId()) && guestWndProcOf(hwnd) !== 0;
+function runsHere(hwnd: number, thread: number): boolean {
+    const owner = System.getInstance().windowManager.getWindowOwnerThread(hwnd);
+    return (!owner || owner === thread) && guestWndProcOf(hwnd) !== 0;
 }
 
 function bind<G extends UserGuest>(name: string, [signature, run]: SendingExport<G>, guest: G): ThunkImplementation {

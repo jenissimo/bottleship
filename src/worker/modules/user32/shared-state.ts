@@ -6,6 +6,7 @@ import { resetPointerPolicy, setPointerClipped, setPointerVisibilityFacts, setPo
 import { IDC_ARROW, getSystemCursorHandle } from "./system-cursors";
 import { pickDefined, type FieldPolicy } from "../../savestate/participant";
 import { captureClipboard, resetClipboard, restoreClipboard, type ClipboardState } from "../../winapi/user32/clipboard";
+import { resetSentMessages } from "../../winapi/user32/sent-messages";
 
 // Window storage
 export interface WindowInfo {
@@ -1061,6 +1062,7 @@ export function resetUser32SharedState(): void {
     trackbarStates.clear();
     controlImageHandles.clear();
     resetClipboard();
+    resetSentMessages();
     doubleClickTimeMs = DEFAULT_DOUBLE_CLICK_MS;
     Logger.log(LogCategory.USER32, 'User32 shared state reset');
 }
