@@ -10,10 +10,15 @@ interface ExitOverlayProps {
   errorMessage: string | null;
   gameName: string;
   onDismissError: () => void;
+  /** Another way to start the game that did not load. */
+  retry?: { label: string; run: () => void };
+  /** What was unusual about this start, and so may be the reason. */
+  notes: string[];
 }
 
-export default function ExitOverlay({ exitInfo, errorMessage, gameName, onDismissError }: ExitOverlayProps) {
+export default function ExitOverlay({ exitInfo, errorMessage, gameName, onDismissError, retry, notes }: ExitOverlayProps) {
   if (!exitInfo && !errorMessage) return null;
+  const reasons = notes.map((note) => <div key={note} className={s["app__exit-sub"]}>{note}</div>);
   return (
     <div className={s["app__exit-overlay"]} role="dialog" aria-modal aria-labelledby="game-exit-title" data-host-keys>
       <div className={s["app__exit-card"]}>
@@ -45,6 +50,7 @@ export default function ExitOverlay({ exitInfo, errorMessage, gameName, onDismis
                 The game had two processors. It gets one at the next start, in case that was the cause.
               </div>
             )}
+            {(exitInfo.crashed || exitInfo.code !== 0) && reasons}
             {exitInfo.fault?.lastThunk && (
               <div className={s["app__exit-sub"]}>Last call: {exitInfo.fault.lastThunk}</div>
             )}
@@ -76,6 +82,7 @@ export default function ExitOverlay({ exitInfo, errorMessage, gameName, onDismis
             <div className={cx(s, "app__exit-glyph", "app__exit-glyph--crash")} aria-hidden><Warning size={24} /></div>
             <div id="game-exit-title" className={s["app__exit-title"]}>Couldn't load the game</div>
             <div className={s["app__exit-sub"]}>{errorMessage}</div>
+            {reasons}
             <div className={s["app__exit-actions"]}>
               <button
                 className={s["app__exit-btn"]}
@@ -83,7 +90,10 @@ export default function ExitOverlay({ exitInfo, errorMessage, gameName, onDismis
               >
                 Copy
               </button>
-              <button className={cx(s, "app__exit-btn", "app__exit-btn--primary")} onClick={onDismissError}>
+              {retry && (
+                <button className={cx(s, "app__exit-btn", "app__exit-btn--primary")} onClick={retry.run}>{retry.label}</button>
+              )}
+              <button className={cx(s, "app__exit-btn", !retry && "app__exit-btn--primary")} onClick={onDismissError}>
                 Dismiss
               </button>
               <button className={s["app__exit-btn"]} onClick={() => window.location.assign("/")}>

@@ -11,10 +11,12 @@ import {
   UploadSimple,
   Play,
   PencilSimple,
+  PuzzlePiece,
   X,
   GithubLogo,
   ArrowSquareOut,
 } from "@phosphor-icons/react";
+import { nameList } from "@bottleship/formats/wgb/content-layers";
 import type { AddedGame } from "../wgb-library";
 import { cx } from "../ui/cx";
 import s from "./GameSelectScreen.module.css";
@@ -48,6 +50,7 @@ interface GameSelectScreenProps {
   onPlayAdded?: (game: AddedGame) => void;
   onRemoveAdded?: (game: AddedGame) => void;
   onEditAdded?: (game: AddedGame) => void;
+  onChooseLayers?: (game: AddedGame) => void;
   onAddGame: () => void;
   onDevMode: () => void;
   onManageStorage?: () => void;
@@ -83,6 +86,7 @@ export default function GameSelectScreen({
   onPlayAdded,
   onRemoveAdded,
   onEditAdded,
+  onChooseLayers,
   onAddGame,
   onDevMode,
   onManageStorage,
@@ -418,6 +422,7 @@ export default function GameSelectScreen({
                 onPlay={() => onPlayAdded?.(game)}
                 onRemove={() => onRemoveAdded?.(game)}
                 onEdit={() => onEditAdded?.(game)}
+                onLayers={() => onChooseLayers?.(game)}
                 disabled={disableSelection}
               />
             ))}
@@ -545,6 +550,7 @@ function AddedCard({
   onPlay,
   onRemove,
   onEdit,
+  onLayers,
   disabled,
 }: {
   game: AddedGame;
@@ -552,6 +558,7 @@ function AddedCard({
   onPlay: () => void;
   onRemove: () => void;
   onEdit: () => void;
+  onLayers: () => void;
   disabled: boolean;
 }): React.ReactElement {
   const gog = isGogAdded(game);
@@ -575,6 +582,18 @@ function AddedCard({
           }
         />
         <div className={s["card__tools"]}>
+          {game.layers && (
+            <button
+              className={s["tool"]}
+              title="Mods and languages"
+              onClick={(e) => {
+                e.stopPropagation();
+                onLayers();
+              }}
+            >
+              <PuzzlePiece size={14} aria-hidden />
+            </button>
+          )}
           <button
             className={s["tool"]}
             title="Edit manifest"
@@ -614,7 +633,7 @@ function AddedCard({
       </div>
       <div className={s["card__info"]}>
         <div className={s["card__name"]}>{game.name}</div>
-        <div className={s["card__spec"]}>{specLine([game.developer, ".wgb package"])}</div>
+        <div className={s["card__spec"]}>{specLine([game.developer, ".wgb package", game.layers && nameList(game.layers)])}</div>
         <div className={s["card__foot"]}>
           <StatusPill status="ready" />
           <span className={s["card__year"]}>{game.year ?? "—"}</span>

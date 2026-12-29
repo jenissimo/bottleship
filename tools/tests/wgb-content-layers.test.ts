@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-    insertLayer, layerMember, markRequired, parseContentLayer, readContentLayers, resolveLayers,
+    insertLayer, layerMember, markRequired, parseContentLayer, readContentLayers, resolveLayers, switchLayer, wantedLayers,
     type ContentLayer, type FileStamp, type LayerFile, type LoadedLayer,
 } from "@bottleship/formats/wgb/content-layers";
 import {
@@ -120,6 +120,17 @@ describe("what the guest sees", () => {
         expect(see([layer("m", "mod", { "bin/mod.exe": 1 }, { exe: "BIN/mod.exe" })], ["m"]).refused).toEqual([]);
         expect(see([layer("m", "mod", {}, { exe: "bin/mod.exe" })], ["m"]).refused).toEqual([`"M" starts bin/mod.exe, which is not there.`]);
     });
+});
+
+test("a switched layer takes along what it needs, and leaves with what it needed", () => {
+    const layers = [layer("p", "patch", {}, { default: true }), layer("base", "mod", {}, { requires: ["p"] }), layer("extra", "mod", {}, { requires: ["base"] }),
+        layer("ru", "language", {}), layer("de", "language", {}), layer("fix", "patch", {}, { required: true })].map(({ layer }) => layer);
+    expect(wantedLayers(layers)).toEqual(["p", "fix"]);
+    expect(wantedLayers(layers, ["ru"])).toEqual(["ru", "fix"]);
+    expect(switchLayer(layers, [], "extra", true)).toEqual(["extra", "base", "p"]);
+    expect(switchLayer(layers, ["ru", "extra", "base", "p"], "p", false)).toEqual(["ru"]);
+    expect(switchLayer(layers, ["ru", "p"], "de", true)).toEqual(["p", "de"]);
+    expect(switchLayer(layers, ["gone", "p"], "gone", false)).toEqual(["p"]);
 });
 
 test("layers are applied as patches, mods, languages, and after what they need", () => {
