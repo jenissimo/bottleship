@@ -362,7 +362,7 @@ describe('helper or session', () => {
         expect(pendingChildHandoff()?.needsSession).toContain('Warcraft III');
     });
 
-    test('a message box is the same claim on the screen as a titled window', async () => {
+    test.each(['message_box_shown', 'show_message_box'])('a message box is the same claim on the screen as a titled window: %s', async type => {
         stopChildProcesses();
         const ports: MessagePort[] = [];
         setChildSessionPublisher(port => { ports.push(port); });
@@ -370,10 +370,10 @@ describe('helper or session', () => {
         const task = startChildProcess(filesystem(), request, () => worker as unknown as Worker);
         const settled = task.completion.catch(e => e);
         await started(worker);
-        worker.onmessage!({ data: { type: 'show_message_box', id: 1, caption: 'First start!', text: 'Please restart the game!' } });
+        worker.onmessage!({ data: { type, id: 1, caption: '', text: 'Please restart the game!' } });
         // Promoted, not killed: the prompt waits in the child's queue for the page.
         expect(hasChildSession()).toBe(true);
-        expect(task.record.needsSession).toContain('First start!');
+        expect(task.record.needsSession).toContain('Please restart');
         expect(ports.length).toBe(1);
         expect(worker.terminated).toBe(false);
         expect(task.record.finished).toBeUndefined();

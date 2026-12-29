@@ -7,7 +7,7 @@ import { installWsaBlockingHooks } from "../../src/worker/modules/wsa-blocking";
 import { WsaStartupCount, makeSocketExports, type WsaProcessState } from "../../src/worker/modules/wsa-stub-shared";
 import { WsaSocketTable, WSA, ipv4Address } from "../../src/worker/modules/wsa-network";
 import type { ThunkImplementation } from "../../src/worker/core/thunking/thunk-dispatcher";
-import type { WsaErrorSetter } from "../../src/worker/modules/wsa-network-api";
+import type { WsaErrorSetter } from "../../src/worker/winapi/ws2_32/socket-guest32";
 import { clearTimerHandler, getTimerHandler } from "../../src/worker/core/scheduler/timer-wheel";
 import { TimerKind } from "../../src/worker/core/scheduler/types";
 import { createMessageExports } from "../../src/worker/modules/user32/message";

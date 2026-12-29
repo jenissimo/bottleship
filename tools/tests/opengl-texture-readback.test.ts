@@ -1,6 +1,7 @@
 import {expect, test} from 'bun:test';
 import {Mem} from '../../src/worker/core/memory/mem-accessor';
 import {createTextureExports} from '../../src/worker/modules/opengl32/texture';
+import {createQueryExports} from '../../src/worker/modules/opengl32/query';
 import {createStateExports} from '../../src/worker/modules/opengl32/state';
 import {
     createOpenGLContext, GLCommandStream, GLDrawCommandType, CMD_I32,
@@ -19,7 +20,7 @@ function fixture() {
     const mem = new Uint8Array(0x8000);
     Mem.bind(() => mem);
     const ctx = createOpenGLContext({getCurrentMemory: () => mem} as never);
-    const exports = {...createStateExports(ctx), ...createTextureExports(ctx)};
+    const exports = {...createQueryExports(ctx), ...createStateExports(ctx), ...createTextureExports(ctx)};
     const call = (name: string, ...args: number[]) => exports[name](null as never, mem, args);
     const upload = (id: number, width: number, height: number, pixels: number[]) => {
         mem.set(pixels, 0x1000);
@@ -107,9 +108,9 @@ test('invalid arguments and undefined mip levels leave destination unchanged', (
     upload(1, 1, 1, [10,20,30,40]);
     mem.fill(0xa5, 0x2000, 0x2010);
     read(GL_RGBA, 0x2000, -1);
-    expect(ctx.error).toBe(GL_INVALID_VALUE);
+    expect(call('glGetError')).toBe(GL_INVALID_VALUE);
     read(GL_RGBA, 0x2000, 0, 0xffff);
-    expect(ctx.error).toBe(GL_INVALID_ENUM);
+    expect(call('glGetError')).toBe(GL_INVALID_ENUM);
     read(GL_RGBA, 0x2000, 1);
     expect(Array.from(mem.subarray(0x2000, 0x2010))).toEqual(new Array(16).fill(0xa5));
     call('glPixelStorei', GL_PACK_ALIGNMENT, 3);

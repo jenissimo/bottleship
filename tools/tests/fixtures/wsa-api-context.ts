@@ -4,8 +4,8 @@ import { AddressSpace } from "../../../src/worker/core/memory/address-space";
 import { Mem } from "../../../src/worker/core/memory/mem-accessor";
 import type { ThunkResult } from "../../../src/worker/core/thunking/thunk-dispatcher";
 import type { WsaSocketTable } from "../../../src/worker/modules/wsa-network";
-import type { WsaErrorSetter } from "../../../src/worker/modules/wsa-network-api";
-import { makeSocketExports, makeSelect, WsaStartupCount } from "../../../src/worker/modules/wsa-stub-shared";
+import { makeSocketExports, WsaStartupCount } from "../../../src/worker/modules/wsa-stub-shared";
+import type { WsaErrorSetter } from "../../../src/worker/winapi/ws2_32/socket-guest32";
 
 /** Real guest range validation and captured thread errors for Winsock ABI tests. */
 export function createWsaApiFixture(table: WsaSocketTable, seedError = 12345) {
@@ -21,11 +21,9 @@ export function createWsaApiFixture(table: WsaSocketTable, seedError = 12345) {
     const setError: WsaErrorSetter = code => { errors.set(thread, code); };
     setError.capture = () => { const issuingThread = thread; return code => { errors.set(issuingThread, code); }; };
     const counter = new WsaStartupCount(); counter.startup();
-    const view = new DataView(ram.buffer);
+    const view = new DataView(ram.buffer), api = makeSocketExports(table, setError, counter);
     return {
-        ram, table,
-        api: makeSocketExports(table, setError, counter),
-        select: makeSelect(table, setError, counter),
+        ram, table, api, select: api.select,
         put: (address: number, value: number) => view.setUint32(address, value, true),
         get: (address: number) => view.getUint32(address, true),
         error: (id = thread) => errors.get(id),

@@ -16,9 +16,11 @@ import { System } from "../core/system";
 import type { OpenGL32 } from "./opengl32";
 import { bitsToF64, pushF64 } from "./opengl32/by-value";
 import { maxTextureSize } from "./opengl32/capabilities";
+import { canConvert, decodePixels, pixelError, unpackStore } from "./opengl32/client-pixels";
+import { GL_INVALID_ENUM } from "./opengl32/constants";
 import { boundTextureStorageId, mat4Multiply } from "./opengl32/context";
 import { halveTexels, scaleTexels } from "./opengl32/mipmaps";
-import { applyInternalFormatComponents, convertPixelsToRGBA8, resolveTexImage2DInternalFormat, textureObject } from "./opengl32/texture";
+import { applyInternalFormatComponents, resolveTexImage2DInternalFormat, textureObject } from "./opengl32/texture";
 import { imageTargetOf, sidesOf } from "./opengl32/texture-object";
 
 // ---- f64 argument reader (each double = 2 DWORD slots in stdcall) ----
@@ -86,7 +88,9 @@ function nearestTextureSize(size: number, largest: number): number {
     return Math.min(size >= lower * 1.5 ? lower * 2 : lower, largest);
 }
 
+const GLU_INVALID_ENUM = 100900;
 const GLU_INVALID_VALUE = 100901;
+const GLU_INVALID_OPERATION = 100904;
 // ---- GLU error strings ----
 
 const GLU_ERRORS: Record<number, string> = {
@@ -275,13 +279,14 @@ export class Glu32 implements IModule {
 
             if (!place || dataPtr === 0) return 0;
             if (width < 1 || height < 1) return GLU_INVALID_VALUE;
-
             const gl32 = process.getModule("opengl32") as OpenGL32 | undefined;
             const ctx = gl32?.getContext();
             if (!ctx) return 0;
+            const error = pixelError(ctx, format, type);
+            if (error) return error === GL_INVALID_ENUM ? GLU_INVALID_ENUM : GLU_INVALID_OPERATION;
+            if (!canConvert(format, type)) return 0;
 
-            let texels = convertPixelsToRGBA8(process.getCurrentMemory(), dataPtr, width, height, format, type,
-                ctx.unpackAlignment, ctx.unpackRowLength, ctx.unpackSkipPixels, ctx.unpackSkipRows);
+            let texels = decodePixels(process.getCurrentMemory(), dataPtr, width, height, format, type, unpackStore(ctx));
             applyInternalFormatComponents(texels, internalFormat);
             const largest = maxTextureSize(ctx);
             let w = nearestTextureSize(width, largest), h = nearestTextureSize(height, largest);

@@ -137,6 +137,10 @@ export const GL_DEPTH_FUNC = 0x0B74;
 export const GL_DEPTH_RANGE = 0x0B70;
 export const GL_DEPTH_WRITEMASK = 0x0B72;
 export const GL_DEPTH_COMPONENT = 0x1902;
+export const GL_DEPTH_STENCIL = 0x84F9;
+export const GL_RG_INTEGER = 0x8228;
+export const GL_RED_INTEGER = 0x8D94;
+export const GL_BGRA_INTEGER = 0x8D9B;
 
 // Lighting
 export const GL_LIGHTING = 0x0B50;
@@ -255,6 +259,8 @@ export const GL_DECR = 0x1E03;
 // Buffers, Pixel Drawing/Reading
 export const GL_NONE = 0x0;
 export const GL_COLOR_INDEX = 0x1900;
+export const GL_STENCIL_INDEX = 0x1901;
+export const GL_BITMAP = 0x1A00;
 export const GL_RED = 0x1903;
 export const GL_GREEN = 0x1904;
 export const GL_BLUE = 0x1905;
@@ -314,10 +320,14 @@ export const GL_SCISSOR_TEST = 0x0C11;
 export const GL_SCISSOR_BOX = 0x0C10;
 
 // Pixel Store
+export const GL_PACK_SWAP_BYTES = 0x0D00;
+export const GL_PACK_LSB_FIRST = 0x0D01;
 export const GL_PACK_ALIGNMENT = 0x0D05;
 export const GL_PACK_ROW_LENGTH = 0x0D02;
 export const GL_PACK_SKIP_ROWS = 0x0D03;
 export const GL_PACK_SKIP_PIXELS = 0x0D04;
+export const GL_UNPACK_SWAP_BYTES = 0x0CF0;
+export const GL_UNPACK_LSB_FIRST = 0x0CF1;
 export const GL_UNPACK_ALIGNMENT = 0x0CF5;
 export const GL_UNPACK_ROW_LENGTH = 0x0CF2;
 export const GL_UNPACK_SKIP_PIXELS = 0x0CF4;
@@ -333,6 +343,9 @@ export const GL_TEXTURE_WRAP_S = 0x2802;
 export const GL_TEXTURE_WRAP_T = 0x2803;
 export const GL_TEXTURE_MAG_FILTER = 0x2800;
 export const GL_TEXTURE_MIN_FILTER = 0x2801;
+export const GL_TEXTURE_WRAP_R = 0x8072;
+export const GL_TEXTURE_LOD_BIAS = 0x8501;
+export const GL_MAX_TEXTURE_LOD_BIAS = 0x84FD;
 export const GL_TEXTURE_MIN_LOD = 0x813A;
 export const GL_TEXTURE_MAX_LOD = 0x813B;
 export const GL_TEXTURE_SWIZZLE_R = 0x8E42;
@@ -460,11 +473,14 @@ export const GL_UNSIGNED_BYTE_3_3_2 = 0x8032;
 export const GL_UNSIGNED_SHORT_4_4_4_4 = 0x8033;
 export const GL_UNSIGNED_SHORT_5_5_5_1 = 0x8034;
 export const GL_UNSIGNED_INT_8_8_8_8 = 0x8035;
+export const GL_UNSIGNED_INT_10_10_10_2 = 0x8036;
+export const GL_UNSIGNED_BYTE_2_3_3_REV = 0x8362;
 export const GL_UNSIGNED_SHORT_5_6_5 = 0x8363;
 export const GL_UNSIGNED_SHORT_5_6_5_REV = 0x8364;
 export const GL_UNSIGNED_SHORT_4_4_4_4_REV = 0x8365;
 export const GL_UNSIGNED_SHORT_1_5_5_5_REV = 0x8366;
 export const GL_UNSIGNED_INT_8_8_8_8_REV = 0x8367;
+export const GL_UNSIGNED_INT_2_10_10_10_REV = 0x8368;
 export const GL_BGR = 0x80E0;
 export const GL_BGRA = 0x80E1;
 export const GL_CLAMP_TO_EDGE = 0x812F;
@@ -557,6 +573,7 @@ export const GL_NORMAL_MAP = 0x8511;
 export const GL_REFLECTION_MAP = 0x8512;
 
 export const GL_CLAMP_TO_BORDER = 0x812D;
+export const GL_MIRRORED_REPEAT = 0x8370;
 
 // Buffer objects
 export const GL_HALF_FLOAT = 0x140B;

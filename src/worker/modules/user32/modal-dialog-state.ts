@@ -11,14 +11,16 @@
  * surviving pump is inert instead of fatal.
  */
 
+import { resetMessageBoxes } from '../../runtime/dialog-bridge';
+
 export interface ActiveDialog {
     hwnd: number;
     dlgProc: number;
     result: number;
     closed: boolean;
     teardownStarted?: boolean;
-    /** Owner we disabled for modality (Wine/NT); re-enabled on EndDialog. */
-    disabledOwner?: number;
+    /** Windows we disabled for modality; EndDialog enables them again. */
+    disabled?: number[];
 }
 
 /** Modal dialogs of the CURRENT process, keyed by HWND (EndDialog result capture). */
@@ -73,4 +75,5 @@ export function resetDialogPumps(): void {
     for (const timer of pendingTimers) clearTimeout(timer);
     pendingTimers.clear();
     activeDialogs.clear();
+    resetMessageBoxes();
 }

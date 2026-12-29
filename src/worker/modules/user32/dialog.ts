@@ -1,7 +1,6 @@
 /**
  * User32 Dialog functions
  *
- * Atomic implementation for dialog operations (MessageBox via host native alert/confirm).
  * DialogBoxParam uses callback chaining (same pattern as CreateWindowEx) to invoke dlgProc.
  */
 
@@ -15,13 +14,16 @@ import { System } from '../../core/system';
 import { WindowInfo, windows, controlImageHandles, getAbsoluteWindowPosition, getGroupSiblingRange, getVirtualScreenRect, killWindowTimers, noteTimerMessageRemoved, finalizeWindowDestroy, buttonCheckStates, findChildByControlId, isEffectivelyVisible } from './shared-state';
 import { validateWindow } from './paint-region';
 import { translateKeyMessage } from './translate-message';
-import { WH_CBT, HCBT_CREATEWND, getHooksOfType } from './hooks';
+import { WH_CBT, HCBT_ACTIVATE, HCBT_CREATEWND, getHooksOfType, popActiveHook, pushActiveHook } from './hooks';
+import { encodeAnsi } from '../codepage-utils';
+import { ERROR_INVALID_PARAMETER } from '../../core/thunking/thunk-errors';
+import { windowRectFromClientRect } from './window-geometry';
 import { parseDlgTemplate, dluToPixelX, dluToPixelY, getDialogBaseUnits, logDlgTemplateDump, ParsedDlgTemplate } from './dialog-template';
 import { findResourceInPE } from '../../modules/kernel32/resource';
 import { loadBitmapFromPeResource, parseResourceNameFromTitle } from '../kernel32/bitmap-extractor';
 import { loadIconFromPeResource } from '../kernel32/icon-extractor';
-import { isGroupBoxSystemControl, hitTestSystemControlAtClient, applyComboBoxClosedHeight } from './controls';
-import { clickAutoButton, handleSystemControlMouseAtScreen, resetControlInteractionState, takePendingControlNotification } from './control-interaction';
+import { isButtonSystemControl, isGroupBoxSystemControl, hitTestSystemControlAtClient, applyComboBoxClosedHeight } from './controls';
+import { clickAutoButton, handleSystemControlKey, handleSystemControlMouseAtScreen, resetControlInteractionState, takePendingControlNotification } from './control-interaction';
 import { resolveMouseTargetHwnd, resolveOverlayFormHitHwnd, resolveFrontOverlayFormHwnd, eraseDialogOverlay, registerOverlayPaintRepair } from './dialog-overlay';
 import { showDialogWindow } from './window-visibility';
 import { paintDialogToOverlay, finalizeDialogPaint, repaintDialogOverlayIfVisible, repaintDialogAfterContentChange } from './dialog-paint';
@@ -29,7 +31,6 @@ import { handleSystemControlMessage, applyStaticSetImageAutoSize, isContentChang
 import { getDefWindowProcAddress } from './system-classes';
 import { getWindowClassByName } from './class';
 import { runDefaultWindowPaint, defaultWindowProc } from './window';
-import { EmulatorConfig } from '../../core/emulator-config-manager';
 import { emitDialogShow } from '../../core/debug/dbg-commands';
 import {
     buildPendingActivationSteps,
@@ -67,6 +68,11 @@ const WM_NCDESTROY = 0x0082;
 const WM_INITDIALOG = 0x0110;
 const WM_COMMAND    = 0x0111;
 const WM_KEYDOWN    = 0x0100;
+const WM_KEYUP      = 0x0101;
+const WM_CHAR       = 0x0102;
+const WM_SYSCHAR    = 0x0106;
+const WM_NULL       = 0;
+const WM_QUIT       = 0x0012;
 const WM_NEXTDLGCTL = 0x0028;
 const WM_MOUSEMOVE   = 0x0200;
 const WM_LBUTTONDOWN = 0x0201;
@@ -175,7 +181,7 @@ type DestroyAction = {
     finalizeAfter: boolean;
 };
 
-function collectSubtreePostOrder(rootHwnd: number): number[] {
+export function collectSubtreePostOrder(rootHwnd: number): number[] {
     const order: number[] = [];
     const collect = (hwnd: number): void => {
         const wi = windows.get(hwnd);
@@ -216,8 +222,11 @@ export { applyAutoButtonState } from './control-interaction';
 
 function createDialogTemplateFont(parsed: ParsedDlgTemplate | null): number {
     if (!parsed?.fontName || !parsed.fontSize || parsed.fontSize <= 0) return 0;
-    const height = -Math.max(1, Math.round((parsed.fontSize * 96) / 72));
-    return System.getInstance().gdiContext.createFont(height, 0, 400, false, parsed.fontName);
+    return createDialogFont(parsed.fontName, parsed.fontSize);
+}
+
+export function createDialogFont(name: string, points: number): number {
+    return System.getInstance().gdiContext.createFont(-Math.max(1, Math.round((points * 96) / 72)), 0, 400, false, name);
 }
 
 function isVisibleEnabledControl(win: WindowInfo | undefined): win is WindowInfo {
@@ -317,7 +326,7 @@ function setWindowEnabled(hwnd: number, enable: boolean): boolean {
  * Wine DIALOG_CreateIndirect: modal owner is the top-level ancestor of the
  * passed owner (climb while style is WS_CHILD without WS_POPUP).
  */
-function resolveModalOwner(owner: number): number {
+export function resolveModalOwner(owner: number): number {
     let cur = owner;
     while (cur) {
         const win = windows.get(cur);
@@ -369,13 +378,51 @@ function takePendingDialogCommand(): { hwnd: number; wParam: number; lParam: num
     return command;
 }
 
+const isPushButton = (win: WindowInfo | undefined): win is WindowInfo => isButtonSystemControl(win)
+    && ((win!.style & BS_TYPEMASK) === BS_PUSHBUTTON || (win!.style & BS_TYPEMASK) === BS_DEFPUSHBUTTON);
+
+/** Moves the focus for a key. A push button is the default one as long as it has the focus. */
+function moveDialogFocus(hDlg: number, hwnd: number): void {
+    System.getInstance().windowManager.setFocus(hwnd);
+    const dialog = windows.get(hDlg);
+    const standard = isPushButton(windows.get(hwnd)) ? hwnd : findChildByControlId(hDlg, dialog?.dialogDefaultId ?? 0)?.handle;
+    let changed = false;
+    for (const child of dialog?.children ?? []) {
+        const button = windows.get(child);
+        if (!isPushButton(button)) continue;
+        const style = (button.style & ~BS_TYPEMASK) | (child === standard ? BS_DEFPUSHBUTTON : BS_PUSHBUTTON);
+        changed ||= style !== (button.style | 0);
+        button.style = style >>> 0;
+    }
+    if (changed) repaintDialogAfterContentChange(hDlg);
+}
+
+/** The controls that take letters for themselves (DLGC_WANTCHARS). */
+const TYPING_CONTROLS = ['edit', 'richedit', 'richedit20a', 'richedit20w', 'combobox', 'listbox'];
+
+/** The letter after the & presses a button, with Alt or as long as the focus is not where one types. */
+function pressMnemonic(hDlg: number, message: number, unit: number): boolean {
+    const focus = windows.get(System.getInstance().windowManager.getFocusHwnd());
+    if (message === WM_CHAR && focus && focus.handle !== hDlg && (!focus.isSystemControl || focus.wndProcSubclassed
+        || TYPING_CONTROLS.includes((focus.systemControlClass ?? '').toLowerCase()))) return false;
+    const letter = String.fromCharCode(unit).toLowerCase();
+    if (letter <= ' ') return false;
+    const button = collectDialogControls(hDlg).find(control => isVisibleEnabledControl(control) && isButtonSystemControl(control)
+        && !isGroupBoxSystemControl(control) && control.title.replace(/&&/g, '').toLowerCase().includes('&' + letter));
+    if (!button) return false;
+    moveDialogFocus(hDlg, button.handle);
+    if (!isPushButton(button)) clickAutoButton(button);
+    queueDialogCommand(hDlg, ((button.controlId ?? 0) & 0xFFFF) | (BN_CLICKED << 16), button.handle);
+    return true;
+}
+
 function queueDialogDefaultCommand(hDlg: number): void {
     const system = System.getInstance();
     const focus = system.windowManager.getFocusHwnd();
     const focusWin = focus ? windows.get(focus) : undefined;
     if (focusWin && isDescendantOfDialog(focus, hDlg) && focus !== hDlg) {
         const className = (focusWin.systemControlClass ?? focusWin.nativeClassName ?? '').toLowerCase();
-        if (className === 'button' && (focusWin.style & BS_TYPEMASK) === BS_DEFPUSHBUTTON) {
+        if (className === 'button' && isPushButton(focusWin)) {
             const id = focusWin.controlId ?? 0;
             queueDialogCommand(hDlg, (id & 0xFFFF) | (BN_CLICKED << 16), focus);
             return;
@@ -412,6 +459,7 @@ function wantsArrowKeys(hwnd: number): boolean {
  * (Tab / arrows / Enter-via-DEFID / Esc). Returns true if consumed.
  */
 function handleDialogKeyMessage(hDlg: number, message: number, wParam: number): boolean {
+    if (message === WM_CHAR || message === WM_SYSCHAR) return pressMnemonic(hDlg, message, wParam);
     if (message !== WM_KEYDOWN) return false;
     dialogKeyLedger.keyDown++;
     const system = System.getInstance();
@@ -421,7 +469,7 @@ function handleDialogKeyMessage(hDlg: number, message: number, wParam: number): 
         const focus = system.windowManager.getFocusHwnd();
         const cur = (focus && focus !== hDlg && isDescendantOfDialog(focus, hDlg)) ? focus : 0;
         const next = getNextDialogControl(hDlg, cur, shiftDown, true);
-        if (next) system.windowManager.setFocus(next);
+        if (next) moveDialogFocus(hDlg, next);
         return true;
     }
 
@@ -450,7 +498,7 @@ function handleDialogKeyMessage(hDlg: number, message: number, wParam: number): 
         const cur = (focus && isDescendantOfDialog(focus, hDlg)) ? focus : 0;
         const next = getNextDialogGroupItem(hDlg, cur, previous);
         if (next) {
-            system.windowManager.setFocus(next);
+            moveDialogFocus(hDlg, next);
             const nextWin = windows.get(next);
             if (nextWin
                 && (nextWin.systemControlClass ?? '').toLowerCase() === 'button'
@@ -704,13 +752,52 @@ function dispatchSystemControlClick(
     }
     return consumed;
 }
-function runModalDialog(
+
+/** A dialog of USER itself that runs on this manager. */
+export interface OwnDialog {
+    readonly template: ParsedDlgTemplate;
+    /** Where the client area goes on the screen, in pixels. */
+    readonly x: number;
+    readonly y: number;
+    /** Windows that wait for it, besides its owner. */
+    readonly disables: readonly number[];
+    /** The result when WM_QUIT ends the loop. */
+    readonly quit: number;
+    /** The windows are there, and no code of the program has seen them yet. */
+    created(dialog: WindowInfo): void;
+    shown(): void;
+    /** A key that is a command of the dialog itself. */
+    key(message: number, key: number): boolean;
+    /** The result, once the time for an answer is over. */
+    expired(): number | undefined;
+}
+
+const CREATESTRUCT_SIZE = 48;
+
+const encodeWide = (text: string): Uint8Array => new Uint8Array(Uint16Array.from(text, c => c.charCodeAt(0)).buffer);
+
+/** CBT_CREATEWND, a CBTACTIVATESTRUCT, and then the CREATESTRUCT with its strings. */
+function createHookStructs(dialog: WindowInfo, wide: boolean, param: number): { create: number; activate: number } {
+    const unit = wide ? 2 : 1, encode = wide ? encodeWide : encodeAnsi, className = encode('#32770'), name = encode(dialog.title);
+    const create = System.getInstance().process!.memory.alloc(16 + CREATESTRUCT_SIZE + className.length + name.length + 2 * unit, 'HEAP', 'rw');
+    const classAt = create + 16 + CREATESTRUCT_SIZE, nameAt = classAt + className.length + unit;
+    const { left, top, right, bottom } = windowRectFromClientRect(dialog, dialog.x, dialog.y);
+    [create + 16, 0, 0, 0, param, dialog.hInstance ?? 0, 0, dialog.parent ?? 0, bottom - top, right - left, top, left, dialog.style, nameAt, classAt,
+        dialog.exStyle ?? 0].forEach((value, i) => Mem.writeUint32(create + i * 4, value >>> 0));
+    Mem.writeBytes(classAt, new Uint8Array(className.length + name.length + 2 * unit));
+    Mem.writeBytes(classAt, className);
+    Mem.writeBytes(nameAt, name);
+    return { create, activate: create + 8 };
+}
+
+export function runModalDialog(
     ctx: any, mem: Uint8Array, hInstance: number, hWndParent: number,
     lpDialogFunc: number, dwInitParam: number, label: string,
     lpTemplate: number = 0,
     /** stdcall bytes the CALLING thunk pops; DialogBoxParam's five args by default. */
     callerStackCleanup: number = 5 * 4,
     unicode?: boolean,
+    own?: OwnDialog,
 ): any {
     if (!lpDialogFunc) {
         Logger.warn(LogCategory.USER32, `${label}: No dlgProc, returning IDOK`);
@@ -725,7 +812,7 @@ function runModalDialog(
     }
 
     // Parse template and create dialog window + children
-    let parsed: ParsedDlgTemplate | null = null;
+    let parsed: ParsedDlgTemplate | null = own?.template ?? null;
     if (lpTemplate && mem) {
         try {
             parsed = parseDlgTemplate(mem, lpTemplate);
@@ -745,9 +832,11 @@ function runModalDialog(
     const dlgHeight = parsed ? dluToPixelY(parsed.cy, base) : 300;
     const dialogFont = createDialogTemplateFont(parsed);
 
-    const screen = EmulatorConfig.getInstance().screenResolution;
     let dlgX: number, dlgY: number;
-    if (parsed) {
+    if (own) {
+        dlgX = own.x;
+        dlgY = own.y;
+    } else if (parsed) {
         const placed = placeDialogWindow(
             dlgStyle,
             dluToPixelX(parsed.x, base),
@@ -773,16 +862,12 @@ function runModalDialog(
 
     const previousActiveHwnd = system.windowManager.getActiveHwnd() || hWndParent;
 
-    // Wine/NT: disable the (top-level) owner BEFORE creating the modal dialog.
-    let disabledOwner = 0;
-    if (hWndParent) {
-        const owner = resolveModalOwner(hWndParent);
-        if (owner && windows.has(owner) && (windows.get(owner)!.style & WS_DISABLED) === 0) {
-            setWindowEnabled(owner, false);
-            disabledOwner = owner;
-            Logger.log(LogCategory.USER32,
-                `${label}: disabled modal owner 0x${owner.toString(16)}`);
-        }
+    // The (top-level) owner is disabled BEFORE the modal dialog exists.
+    const disabled: number[] = [];
+    for (const hwnd of [resolveModalOwner(hWndParent), ...(own?.disables ?? [])]) {
+        if (((windows.get(hwnd)?.style ?? WS_DISABLED) & WS_DISABLED) !== 0) continue;
+        setWindowEnabled(hwnd, false);
+        disabled.push(hwnd);
     }
 
     // Win32 creates the dialog HIDDEN and sends WM_INITDIALOG while it still is — that
@@ -801,10 +886,7 @@ function runModalDialog(
     }
 
     const restoreOwnerActivation = (): void => {
-        if (disabledOwner) {
-            setWindowEnabled(disabledOwner, true);
-            disabledOwner = 0;
-        }
+        for (const hwnd of disabled.splice(0)) setWindowEnabled(hwnd, true);
         if (previousActiveHwnd && system.windowManager.getWindow(previousActiveHwnd)) {
             reactivateOwnerIfNeeded(0, previousActiveHwnd);
         }
@@ -846,6 +928,7 @@ function runModalDialog(
     if (parsed && parsed.controls.length > 0) {
         createDialogChildren(system, dialogHwnd, dialogInfo, parsed, hInstance || 0x400000);
     }
+    own?.created(dialogInfo);
 
     Logger.log(LogCategory.USER32,
         `${label}: created modal dialog hwnd=0x${dialogHwnd.toString(16)} ` +
@@ -858,21 +941,14 @@ function runModalDialog(
         dlgProc: lpDialogFunc,
         result: 1,
         closed: false,
-        disabledOwner: disabledOwner || undefined,
+        disabled,
     });
     const initFocusHwnd = getInitialDialogFocus(dialogHwnd);
+    const pumpThreadId = (system.scheduler?.getCurrentThreadId() ?? 0) >>> 0;
 
-    // Gather CBT hooks and allocate CBT_CREATEWND if needed
-    const cbtHooks = getHooksOfType(WH_CBT);
-    let cbtCreateWndPtr = 0;
-    if (cbtHooks.length > 0) {
-        const createStruct = system.process!.memory.alloc(48, "HEAP", "rw");
-        Mem.writeUint32(createStruct + 0, dwInitParam >>> 0);
-        cbtCreateWndPtr = system.process!.memory.alloc(8, "HEAP", "rw");
-        Mem.writeUint32(cbtCreateWndPtr + 0, createStruct);
-        Mem.writeUint32(cbtCreateWndPtr + 4, 0);
-        Logger.log(LogCategory.USER32, `${label}: firing ${cbtHooks.length} CBT hook(s)`);
-    }
+    const hooksOfThread = () => getHooksOfType(WH_CBT).filter(({ dwThreadId }) => !dwThreadId || dwThreadId === pumpThreadId);
+    const cbtHooks = hooksOfThread();
+    let hookStructs = cbtHooks.length > 0 ? createHookStructs(dialogInfo, !!unicode, dwInitParam) : undefined;
 
     // Suspend this thunk and keep its frame alive for the whole dialog lifetime.
     // Every x86 callback below is anchored to frame_esp via the frame mechanism,
@@ -886,7 +962,6 @@ function runModalDialog(
         restoreOwnerActivation();
         return IDCANCEL;
     }
-    const pumpThreadId = (system.scheduler?.getCurrentThreadId() ?? 0) >>> 0;
 
     const completeClosedDialog = (reason: string): number | null => {
         const dialog = activeDialogs.get(dialogHwnd);
@@ -923,6 +998,7 @@ function runModalDialog(
                 finalizeWindowDestroy(dialogHwnd);
             }
             activeDialogs.delete(dialogHwnd);
+            if (hookStructs) system.process?.memory.free(hookStructs.create);
             restoreOwnerActivation();
             if (previousActiveHwnd && windows.has(previousActiveHwnd)
                 && !isDialogInitInProgress(previousActiveHwnd)
@@ -1040,6 +1116,19 @@ function runModalDialog(
     const MAX_PUMP_DISPATCH_FAILURES = 16;
     let pumpDispatchFailures = 0;
 
+    /**
+     * Ends a dialog that is closed while none of its callbacks runs. The result goes to the caller of the
+     * dialog when a callback returns, so an empty message makes one.
+     */
+    const endFromPump = (): void => {
+        const { callbackId } = callbackManager.invokeCallback(
+            getDefWindowProcAddress(), [dialogHwnd, WM_NULL, 0, 0], 0, pumpCompleteThunk, false, `${label}:end`, frameId);
+        if (callbackId === 0) abandonPump('nothing takes its result');
+    };
+
+    /** A program that replaces the window procedure of a dialog of ours gets its messages, and calls DefDlgProc for them. */
+    const dialogProcedure = (): number => (own && windows.get(dialogHwnd)?.wndProc) || lpDialogFunc;
+
     const dispatchPendingControlNotification = (): boolean => {
         const control = takePendingControlNotification();
         const dialog = takePendingDialogCommand();
@@ -1052,7 +1141,7 @@ function runModalDialog(
         if (!notification) return false;
         const parent = windows.get(notification.hwnd);
         const wndProc = notification.hwnd === dialogHwnd
-            ? lpDialogFunc
+            ? dialogProcedure()
             : (parent?.wndProc ?? 0);
         if (!wndProc || isSentinelWndProc(wndProc)) return false;
         const result = callbackManager.invokeCallback(
@@ -1083,12 +1172,9 @@ function runModalDialog(
         }
         const dialog = activeDialogs.get(dialogHwnd);
         if (!dialog || dialog.closed) {
-            // EndDialog while the pump was idle (no in-flight guest callback): still
-            // run HWND teardown. Frame completion normally happens via pumpCompleteThunk
-            // when the guest callback that called EndDialog returns; this is a safety net
-            // so controls/state are not left dangling if that path was skipped.
+            // EndDialog of another thread, while no callback of this one is under way.
             if (dialog?.closed && !dialog.teardownStarted) {
-                completeClosedDialog('EndDialog-idle');
+                endFromPump();
             } else {
                 restoreOwnerActivation();
             }
@@ -1100,6 +1186,13 @@ function runModalDialog(
         if (hasSentMessages(pumpThreadId)) {
             // Null: a procedure runs, and the pump goes on when it has returned.
             converseInside(ctx, takeSentMessages(windowGuest32, pumpThreadId), `${label}:sent`, frameId, pumpCompleteThunk, pumpThreadId);
+            return;
+        }
+
+        const expired = own?.expired();
+        if (expired !== undefined) {
+            endModalDialog(dialogHwnd, expired);
+            endFromPump();
             return;
         }
 
@@ -1121,6 +1214,14 @@ function runModalDialog(
         const { hwnd, message, wParam, lParam, time } = msg;
         const targetInfo = windows.get(hwnd);
 
+        if (message === WM_QUIT) {
+            // The loop outside gets it once more.
+            system.scheduler.postQuit(pumpThreadId, wParam);
+            endModalDialog(dialogHwnd, own?.quit ?? IDOK);
+            endFromPump();
+            return;
+        }
+
         Logger.log(
             LogCategory.USER32,
             `${label}: pumpStep #${pumpIterations} - msg=0x${message.toString(16)} hwnd=0x${hwnd.toString(16)} ` +
@@ -1133,7 +1234,11 @@ function runModalDialog(
             return;
         }
 
-        // --- IsDialogMessage equivalent: Tab / Enter-via-DEFID / Esc / arrows ---
+        if (own?.key(message, wParam)) {
+            schedulePump(0);
+            return;
+        }
+        // --- IsDialogMessage equivalent: Tab / Enter-via-DEFID / Esc / arrows / letters ---
         if (handleDialogKeyMessage(dialogHwnd, message, wParam)) {
             if (dispatchPendingControlNotification()) return;
             schedulePump(0);
@@ -1205,6 +1310,8 @@ function runModalDialog(
                 const { x: screenX, y: screenY } = clientLParamToScreen(hwnd, lParam);
                 dispatchSystemControlClick(label, dialogHwnd, message, wParam, screenX, screenY);
                 if (dispatchPendingControlNotification()) return;
+            } else if ((message === WM_KEYDOWN || message === WM_KEYUP) && handleSystemControlKey(targetInfo, message, wParam & 0xFF)) {
+                if (dispatchPendingControlNotification()) return;
             } else {
                 // Route other messages to the JS system control handler
                 const mem8 = system.process?.v86?.mem8 ?? system.process?.v86?.v86?.cpu?.mem8;
@@ -1229,8 +1336,7 @@ function runModalDialog(
             targetWndProc = lParam >>> 0;
             dispatchArgs = [hwnd, message, wParam, time >>> 0];
         } else if (hwnd === dialogHwnd) {
-            // Message to the dialog itself -> call lpDialogFunc
-            targetWndProc = lpDialogFunc;
+            targetWndProc = dialogProcedure();
         } else if (targetInfo?.wndProc && !isSentinelWndProc(targetInfo.wndProc)) {
             // Message to another window with a real x86 wndProc
             targetWndProc = targetInfo.wndProc;
@@ -1318,12 +1424,20 @@ function runModalDialog(
     const initCompleteThunk = (ret: number): number | null => {
         // Advance through any remaining CBT hooks first.
         if (cbtPhase < cbtHooks.length) {
+            const dialog = activeDialogs.get(dialogHwnd);
+            if (ret !== 0 && dialog) {
+                // A hook that answers something else than 0 does not let the window exist.
+                dialog.result = own ? 0 : 0xFFFFFFFF;
+                dialog.closed = true;
+                system.scheduler.setLastError(ERROR_INVALID_PARAMETER);
+                return completeClosedDialog('refused by a hook');
+            }
             cbtPhase++;
             if (cbtPhase < cbtHooks.length) {
                 try {
                     callbackManager.invokeCallback(
                         cbtHooks[cbtPhase].lpfn,
-                        [HCBT_CREATEWND, dialogHwnd, cbtCreateWndPtr],
+                        [HCBT_CREATEWND, dialogHwnd, hookStructs!.create],
                         0,
                         initCompleteThunk,
                         false,
@@ -1372,6 +1486,24 @@ function runModalDialog(
         }
         applyInitDialogFocus(dialogHwnd, ret, initFocusHwnd);
 
+        const hook = hooksOfThread()[0];
+        if (hook) {
+            // Programs move the dialog or rename its buttons here. It is complete, and not on the screen yet.
+            hookStructs ??= createHookStructs(dialogInfo, !!unicode, dwInitParam);
+            Mem.writeUint32(hookStructs.activate + 4, previousActiveHwnd >>> 0);
+            pushActiveHook(hook.handle);
+            const { callbackId } = callbackManager.invokeCallback(hook.lpfn, [HCBT_ACTIVATE, dialogHwnd, hookStructs.activate], 0, () => {
+                popActiveHook();
+                return start();
+            }, false, `${label}:CBT_activate`, frameId);
+            if (callbackId !== 0) return null;
+            popActiveHook();
+        }
+        return start();
+    };
+
+    const start = (): number | null => {
+        if (activeDialogs.get(dialogHwnd)?.closed) return completeClosedDialog('EndDialog in a hook');
         dialogInfo.dialogInitInProgress = false;
 
         // Init is done, so the dialog goes on screen.
@@ -1381,6 +1513,7 @@ function runModalDialog(
         // controls' global coords) to tooling so loops can drive launchers via
         // window.dbg.waitForEvent('dialogShow') + window.dbg.dlgClick(...).
         emitDialogShow(dialogHwnd);
+        own?.shown();
 
         finalizeDialogPaint(dialogHwnd);
         system.windowManager.postMessage(dialogHwnd, 0x000f /* WM_PAINT */, 0, 0);
@@ -1399,7 +1532,7 @@ function runModalDialog(
     if (cbtHooks.length > 0) {
         first = callbackManager.invokeCallback(
             cbtHooks[0].lpfn,
-            [HCBT_CREATEWND, dialogHwnd, cbtCreateWndPtr],
+            [HCBT_CREATEWND, dialogHwnd, hookStructs!.create],
             0,
             initCompleteThunk,
             false,
@@ -2270,10 +2403,7 @@ export function endModalDialog(hDlg: number, nResult: number): number {
         dialog.result = nResult;
         dialog.closed = true;
         // Wine/NT: re-enable owner immediately in EndDialog.
-        if (dialog.disabledOwner) {
-            setWindowEnabled(dialog.disabledOwner, true);
-            dialog.disabledOwner = undefined;
-        }
+        for (const hwnd of dialog.disabled?.splice(0) ?? []) setWindowEnabled(hwnd, true);
     }
 
     const dialogInfo = windows.get(hDlg);

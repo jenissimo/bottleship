@@ -412,6 +412,8 @@ export const user32Module: ModuleDescriptor = {
         makeFunc("MessageBoxIndirectA", 1),
         makeFunc("MessageBoxExW", 5),
         makeFunc("MessageBoxExA", 5),
+        makeFunc("MessageBoxTimeoutW", 6),
+        makeFunc("MessageBoxTimeoutA", 6),
         makeFunc("SetMenuInfo", 2),
         makeFunc("GetMenuInfo", 2),
         makeFunc("DialogBoxIndirectParamW", 5),

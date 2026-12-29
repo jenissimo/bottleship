@@ -452,6 +452,9 @@ let gdiPresentDiagLogged = false;
 /** Guest present serial seen at the previous animation frame — see the repaint gate in
  *  gdiPresentOnce. -1 means "no frame observed yet", which forces the first repaint. */
 let gdiLastGuestPresentSerial = -1;
+/** The canvas shows dialogs over the frame of the game, also after the last of them has gone. */
+// @transient(what the last animation frame drew)
+let gdiRectsOnCanvas = false;
 let isPaused = false;
 harnessService.register("win64", () => System.getInstance().guests.amd64?.status() ?? null);
 let _prefetchController: AbortController | null = null;
@@ -676,8 +679,10 @@ const gdiPresentOnce = () => {
       const guestPresentSerial = system.services.render.getGuestPresentSerial();
       const guestPresentedSinceLastFrame = guestPresentSerial !== gdiLastGuestPresentSerial;
       gdiLastGuestPresentSerial = guestPresentSerial;
-      if (rectsWillComposite && renderActive?.redrawBeneath) renderActive.redrawBeneath();
+      if ((rectsWillComposite || gdiRectsOnCanvas) && renderActive?.redrawBeneath) renderActive.redrawBeneath();
       else if (videoWillComposite || rectsWillComposite || !guestPresentedSinceLastFrame) renderActive?.repaintLastFrame?.();
+
+      gdiRectsOnCanvas = rectsWillComposite;
 
       // The video plane is NOT GDI window output, so the overlay plan does not govern it.
       // A fullscreen movie is on screen on real Windows whether or not a 3D device exists,

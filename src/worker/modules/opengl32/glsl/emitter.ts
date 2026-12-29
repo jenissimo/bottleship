@@ -992,14 +992,16 @@ class TextureFunction {
             throw new GlslError(0, `${this.type.name}: only texelFetch and textureSize read an integer texture so far`);
         }
         this.coordinates();
+        const bias = this.driver(`tex[${this.slot * 2 + 1}].x`);
         if (this.implicit) {
-            const bias = this.driver(`tex[${this.slot * 2 + 1}].x`);
             const plain = mode === "bias" ? this.call("textureSampleBias", "lod") : this.call("textureSample");
             const biased = this.call("textureSampleBias", mode === "bias" ? `lod + ${bias}` : bias);
             this.lines.push("var c: vec4f;", `if (${this.flag(TEXTURE_FLAG.lodBias)}) { c = ${biased}; } else { c = ${plain}; }`);
         } else {
-            const call = mode === "gradient" ? this.call("textureSampleGrad", this.gradient("dx"), this.gradient("dy"))
-                : this.call("textureSampleLevel", mode === "level" ? "lod" : "0.0f");
+            // The bias of the texture counts for a level or gradients that the shader gives as well.
+            this.lines.push(`let bias = select(0.0f, ${bias}, ${this.flag(TEXTURE_FLAG.lodBias)});`);
+            const call = mode === "gradient" ? this.call("textureSampleGrad", this.gradient("(dx * exp2(bias))"), this.gradient("(dy * exp2(bias))"))
+                : this.call("textureSampleLevel", mode === "level" ? "lod + bias" : "bias");
             this.lines.push(`var c = ${call};`);
         }
         this.border(weight => `c = mix(${this.driver(`tex[${this.slot * 2}]`)}, c, ${weight});`);

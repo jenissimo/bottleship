@@ -28,6 +28,8 @@ const EXTENSIONS: Readonly<Record<string, Extension>> = {
         functions: "glBindBuffer glDeleteBuffers glGenBuffers glIsBuffer glBufferData glBufferSubData glGetBufferSubData"
             + " glMapBuffer glUnmapBuffer glGetBufferParameteriv glGetBufferPointerv",
     },
+    GL_ARB_texture_border_clamp: { version: 14 },
+    GL_ARB_texture_mirrored_repeat: { version: 14 },
     GL_ARB_texture_non_power_of_two: { version: 20 },
     GL_ARB_texture_swizzle: { version: 21 },
     GL_EXT_texture_swizzle: { version: 21 },

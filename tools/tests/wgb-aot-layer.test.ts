@@ -7,7 +7,7 @@ import { BlobSource, BufferSource, ZipArchive } from "@bottleship/formats/zip";
 import { buildZip } from "@bottleship/formats/wgb/zip-build";
 import { writeZipStream } from "@bottleship/formats/wgb/zip-stream";
 import {
-    aotEntryName, aotSigningBytes, attachAotLayer, encodeAotIndex, readAotLayer, verifyAotLayer, wgbAotCatalogId,
+    aotEntryName, aotSigningBytes, attachAotLayer, encodeLayerIndex, readAotLayer, verifyAotLayer, wgbAotCatalogId,
     wgbLayerBaseId, wgbLayerHash, WGB_LAYER_MAX_ENTRIES, WGB_LAYER_MAX_MEMBER, WGB_LAYERS_INDEX, type WgbAotLayer,
 } from "@bottleship/formats/wgb/layers";
 import { buildRomIndex, WgbLoader } from "../../src/worker/runtime/filesystem/wgb-loader";
@@ -57,14 +57,14 @@ test("ordinary WGBs load with an empty layer and the layer namespace stays off t
     const plain = await WgbLoader.fromBuffer(buildZip(baseMembers));
     expect(plain.entrypointBytes).toEqual(rom);
     expect(await readAotLayer(plain.archive)).toBeUndefined();
-    const archive = (await openZip(new Map([...baseMembers, [WGB_LAYERS_INDEX, encodeAotIndex(layer)], [aotEntryName(key), raw]]))).archive;
+    const archive = (await openZip(new Map([...baseMembers, [WGB_LAYERS_INDEX, encodeLayerIndex(layer)], [aotEntryName(key), raw]]))).archive;
     expect(buildRomIndex(archive, "rom").size).toBe(1);
     expect(buildRomIndex(archive, "__wgb/layers").size).toBe(0);
 });
 
 test("only pinned signatures and the exact linked key accept AOT, and cached seeds describe the coverage", async () => {
     const { key, mode, baseMembers, layer, raw } = await fixture();
-    const { archive } = await openZip(new Map([...baseMembers, [WGB_LAYERS_INDEX, encodeAotIndex(layer)], [aotEntryName(key), raw]]));
+    const { archive } = await openZip(new Map([...baseMembers, [WGB_LAYERS_INDEX, encodeLayerIndex(layer)], [aotEntryName(key), raw]]));
     const unknown = await bundlePeAot(archive, "rom", []);
     expect(unknown?.hasLayer).toBe(false);
     expect(await unknown?.read(key)).toBeUndefined();
@@ -79,20 +79,20 @@ test("only pinned signatures and the exact linked key accept AOT, and cached see
     const badMetadata = { ...layer, catalogId: "b".repeat(64) };
     expect(await verifyAotLayer(badMetadata, new Set([layer.signer]))).toBe(false);
     raw[raw.length - 1] = 9;
-    const corrupt = (await openZip(new Map([...baseMembers, [WGB_LAYERS_INDEX, encodeAotIndex(layer)], [aotEntryName(key), raw]]))).archive;
+    const corrupt = (await openZip(new Map([...baseMembers, [WGB_LAYERS_INDEX, encodeLayerIndex(layer)], [aotEntryName(key), raw]]))).archive;
     expect(await (await bundlePeAot(corrupt, "rom", [layer.signer]))?.read(key)).toBeUndefined();
 });
 
 test("layer parsing rejects ambiguous and oversized members without making an ordinary WGB unreadable", async () => {
     const { key, baseMembers, layer, raw } = await fixture();
-    const members = [...baseMembers, [WGB_LAYERS_INDEX, encodeAotIndex(layer)], [aotEntryName(key), raw]] as [string, Uint8Array][];
+    const members = [...baseMembers, [WGB_LAYERS_INDEX, encodeLayerIndex(layer)], [aotEntryName(key), raw]] as [string, Uint8Array][];
     const invalid = [
         { ...layer, entries: [{ ...layer.entries[0]!, size: WGB_LAYER_MAX_MEMBER + 1 }] },
         { ...layer, entries: Array.from({ length: WGB_LAYER_MAX_ENTRIES + 1 }, () => layer.entries[0]!) },
         { ...layer, entries: [layer.entries[0]!, layer.entries[0]!] },
     ];
     for (const index of invalid) {
-        const archive = (await openZip(new Map([...members, [WGB_LAYERS_INDEX, encodeAotIndex(index)]]))).archive;
+        const archive = (await openZip(new Map([...members, [WGB_LAYERS_INDEX, encodeLayerIndex(index)]]))).archive;
         expect(await readAotLayer(archive)).toBeUndefined();
     }
     const aliases = (await openZip(new Map([...members, [aotEntryName(key).toUpperCase(), raw]]))).archive;
@@ -125,7 +125,7 @@ test("CLI exports and embeds the shared format while refusing another ROM and ex
         const output = join(directory, "baked.wgb");
         const edited = join(directory, "edited.wgb");
         await Promise.all([
-            writeFile(input, buildZip(new Map([...baseMembers, [WGB_LAYERS_INDEX, encodeAotIndex(layer)], [aotEntryName(key), raw]]))),
+            writeFile(input, buildZip(new Map([...baseMembers, [WGB_LAYERS_INDEX, encodeLayerIndex(layer)], [aotEntryName(key), raw]]))),
             writeFile(original, buildZip(baseMembers)),
             writeFile(edited, buildZip(new Map([...baseMembers, ["rom/game.exe", Uint8Array.of(0x4d, 0x5a, 43)]]))),
         ]);

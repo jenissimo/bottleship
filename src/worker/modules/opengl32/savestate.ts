@@ -13,7 +13,7 @@ import {
     type GLTexGenState, type GLTextureGeneration, type GLTextureUnit, type OpenGLContext,
 } from "./context";
 import type { TexelLayout } from "./texel-layout";
-import { createTexture, nextTextureVersion, RGBA_ORDER, TextureTarget, textureTargetOf, type GLTextureImage, type GLTextureObject } from "./texture-object";
+import { createTexture, nextTextureVersion, TextureTarget, textureTargetOf, type GLTextureImage, type GLTextureObject, type GLTextureParameters } from "./texture-object";
 import type { GLCvaAttrib, GLCvaState } from "./client-arrays";
 import { prebakeDisplayList } from "./lists";
 import { captureImmediateMaterials, restoreImmediateMaterials, resetImmediateMaterials, type ImmediateMaterialSnapshot } from "./lighting";
@@ -98,10 +98,14 @@ export const OPENGL_CONTEXT_FIELDS = {
     scissorY: "save",
     scissorW: "save",
     scissorH: "save",
+    unpackSwapBytes: "save",
+    unpackLsbFirst: "save",
     unpackAlignment: "save",
     unpackRowLength: "save",
     unpackSkipPixels: "save",
     unpackSkipRows: "save",
+    packSwapBytes: "save",
+    packLsbFirst: "save",
     packAlignment: "save",
     packRowLength: "save",
     packSkipPixels: "save",
@@ -196,6 +200,7 @@ export const GL_TEXTURE_FIELDS = {
     images: "save",
     wrapS: "save",
     wrapT: "save",
+    wrapR: "save",
     minFilter: "save",
     magFilter: "save",
     maxAnisotropy: "save",
@@ -203,6 +208,8 @@ export const GL_TEXTURE_FIELDS = {
     maxLevel: "save",
     minLod: "save",
     maxLod: "save",
+    lodBias: "save",
+    borderColor: "save",
     swizzle: "save",
     version: "derive",
 } as const satisfies Record<keyof GLTextureObject, FieldPolicy>;
@@ -395,12 +402,25 @@ function withDoublesAsDwords(commands: SaveValue): SaveValue {
     }) as unknown as SaveValue;
 }
 
-/** Version 15 sampled every texture in the order of its components. */
-export function migrateUnswizzled(state: SaveValue): SaveValue {
-    const saved = state as unknown as OpenGLSavedState;
-    const textures = (saved.context.textures as [number, Record<string, SaveValue>][]).map(([id, texture]) => [id, { ...texture, swizzle: RGBA_ORDER }]);
+/** Gives every texture the values of a new one for these parameters. */
+function withParameters(state: SaveValue, ...names: (keyof GLTextureParameters)[]): SaveValue {
+    const saved = state as unknown as OpenGLSavedState, fresh = createTexture(0, null);
+    const added = Object.fromEntries(names.map(name => [name, fresh[name]]));
+    const textures = (saved.context.textures as [number, Record<string, SaveValue>][]).map(([id, texture]) => [id, { ...texture, ...added }]);
     return { ...saved, context: { ...saved.context, textures } } as unknown as SaveValue;
 }
+
+/** Version 17 had no byte and bit order in its pixel store. */
+export function migrateOneByteOrder(state: SaveValue): SaveValue {
+    const saved = state as unknown as OpenGLSavedState;
+    return { ...saved, context: { ...saved.context, unpackSwapBytes: false, unpackLsbFirst: false, packSwapBytes: false, packLsbFirst: false } } as unknown as SaveValue;
+}
+
+/** Version 16 sampled every texture without a border and a bias. */
+export const migrateBorderless = (state: SaveValue): SaveValue => migrateOneByteOrder(withParameters(state, "wrapR", "lodBias", "borderColor"));
+
+/** Version 15 sampled every texture in the order of its components. */
+export const migrateUnswizzled = (state: SaveValue): SaveValue => migrateBorderless(withParameters(state, "swizzle"));
 
 /** Version 14 enabled only 2D textures by unit, and had one texture generation, which the first unit used. */
 export function migrateSharedGeneration(state: SaveValue): SaveValue {

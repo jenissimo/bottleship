@@ -9,10 +9,11 @@
 
 import { describe, expect, test } from "bun:test";
 import {
-    WsaStartupCount, WsaSocketTable, makeWsaStartup, makeWsaCleanup, makeSocketExports,
-    validateSocketTriple, SOCKET_ERROR, INVALID_SOCKET, WSAEFAULT, WSANOTINITIALISED,
+    WsaStartupCount, WsaSocketTable, makeSocketExports, SOCKET_ERROR, INVALID_SOCKET, WSAEFAULT, WSANOTINITIALISED,
     WSAVERNOTSUPPORTED, WSAEINVAL, WSAEAFNOSUPPORT, WSAESOCKTNOSUPPORT, WSAEPROTONOSUPPORT,
 } from "../../src/worker/modules/wsa-stub-shared";
+import { validateSocketTriple } from "../../src/worker/modules/wsa-catalog";
+import { Mem } from "../../src/worker/core/memory/mem-accessor";
 
 const AF_INET = 2, AF_INET6 = 23, AF_IPX = 6, AF_APPLETALK = 16;
 const SOCK_STREAM = 1, SOCK_DGRAM = 2, SOCK_RAW = 3;
@@ -23,9 +24,9 @@ function harness() {
     let lastError = -1;
     const setError = (code: number) => { lastError = code; };
     const mem = new Uint8Array(0x1000);
-    const startup = makeWsaStartup(setError, WSAEFAULT, SOCKET_ERROR, counter);
-    const cleanup = makeWsaCleanup(counter, setError);
+    Mem.bind(() => mem);
     const sockets = makeSocketExports(new WsaSocketTable(), setError, counter);
+    const startup = sockets.WSAStartup, cleanup = sockets.WSACleanup;
     const call = (fn: any, args: number[]) => fn({}, mem, args) as number;
     return { counter, call, startup, cleanup, sockets, lastError: () => lastError };
 }

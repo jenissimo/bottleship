@@ -90,6 +90,8 @@ const RULES: { name: string; pattern: RegExp; violates?: (code: string, match: R
       } },
     { name: "fixed temp path", pattern: /`\$\{\s*(?:os\.)?tmpdir\s*\(\s*\)\s*\}[\\/]/g,
       violates: (code, m) => !UNIQUE.test(code.slice(m.index!, code.indexOf("`", m.index! + 1) + 1)) },
+    // Each run leaves one more folder on the machine then.
+    { name: "temp directory left behind", pattern: /\bmkdtemp(?:Sync)?\s*\(/g, violates: code => !/\brm(?:dir)?(?:Sync)?\s*\(/.test(code) },
 ];
 
 const files = Bun.spawnSync(["git", "-C", ROOT, "ls-files", "--cached", "--others", "--exclude-standard",
@@ -130,7 +132,8 @@ if (problems.length) {
     console.error(
         "Test isolation census CHANGED.\n\n" +
         "A test must not share an OS port or temp path with a concurrent copy of itself: listen on port 0\n" +
-        "and read the bound port back; create temp directories with mkdtemp (or name them with the pid);\n" +
+        "and read the bound port back; create temp directories with mkdtemp (or name them with the pid),\n" +
+        "and delete them at the end;\n" +
         "pick host interfaces and dual-family ports through tools/tests/helpers/host-interfaces.ts.\n" +
         "Converted some? Lower that file's pin. Added one? Don't.\n",
     );

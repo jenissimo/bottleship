@@ -20,6 +20,7 @@ import {
     gdiTextMetrics,
     topTextBaseline,
     vcenterTextBaseline,
+    wrapEditText,
 } from '../win32-text';
 import {
     getEditVisualState,
@@ -149,6 +150,7 @@ const SS_ETCHEDFRAME = 0x0012;
 const SS_CENTERIMAGE = 0x0200;
 const SS_NOPREFIX = 0x0080;
 const SS_REALSIZEIMAGE = 0x0800;
+const SS_EDITCONTROL = 0x2000;
 
 // SBS_* styles
 const SBS_VERT = 0x0001;
@@ -1033,7 +1035,9 @@ function paintStatic(
     // its box and stamps over the neighbouring Advanced button.
     const wordWraps = styleType === SS_LEFT || styleType === SS_CENTER || styleType === SS_RIGHT;
     let lines = text.split(/\r\n|\n|\r/g);
-    if (wordWraps) {
+    if (wordWraps && (child.style & SS_EDITCONTROL) !== 0) {
+        lines = wrapEditText(text, w, line => ctx.measureText(line).width);
+    } else if (wordWraps) {
         const maxW = Math.max(1, w);
         lines = lines.flatMap((l) => wrapStaticLine(ctx, l, maxW, processPrefix));
     }

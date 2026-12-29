@@ -144,6 +144,8 @@ export const CI_PROGRAM_TEXTURES = 11;
 /** Where the default uniform block is in the bytes of the batch. */
 export const CI_PROGRAM_UNIFORMS = 12;
 export const CI_PROGRAM_TEXTURE_COUNT = 13;
+/** Where its driver block is in the bytes of the batch. */
+export const CI_PROGRAM_DRIVER = 14;
 
 // PROGRAM_DRAW — float state next to CF_ALPHA_REF and the depth range
 export const CF_PROGRAM_BLEND_COLOR = 1; // ..4
@@ -649,10 +651,14 @@ export interface OpenGLContext {
     scissorW: number; scissorH: number;
 
     // Pixel store
+    unpackSwapBytes: boolean;
+    unpackLsbFirst: boolean;
     unpackAlignment: number;
     unpackRowLength: number;
     unpackSkipPixels: number;
     unpackSkipRows: number;
+    packSwapBytes: boolean;
+    packLsbFirst: boolean;
     packAlignment: number;
     packRowLength: number;
     packSkipPixels: number;
@@ -973,10 +979,14 @@ export function createOpenGLContext(process: Process): OpenGLContext {
 
         scissorX: 0, scissorY: 0, scissorW: 640, scissorH: 480,
 
+        unpackSwapBytes: false,
+        unpackLsbFirst: false,
         unpackAlignment: 4,
         unpackRowLength: 0,
         unpackSkipPixels: 0,
         unpackSkipRows: 0,
+        packSwapBytes: false,
+        packLsbFirst: false,
         packAlignment: 4,
         packRowLength: 0,
         packSkipPixels: 0,

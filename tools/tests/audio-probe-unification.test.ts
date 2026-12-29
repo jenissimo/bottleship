@@ -14,9 +14,8 @@
 // synthesized fixtures reproduce their exact header shapes and always run.
 
 import { describe, it, expect } from "bun:test";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BufferSource, WindowSource } from "@bottleship/formats/unpack/source";
@@ -444,11 +443,15 @@ describe("quartz answers only for audio the host can play", () => {
 describe("tools/audio-probe.ts", () => {
     it("runs — it is the only instrument over this probe, and nothing else imports it", () => {
         const dir = mkdtempSync(join(tmpdir(), "bs-audio-tool-"));
-        const file = join(dir, "probe.wav");
-        writeFileSync(file, gta3ShapedWav(153398));
-        const out = execFileSync("bun", ["tools/audio-probe.ts", file], { encoding: "utf8" });
-        expect(out).toContain("wav");
-        expect(out).toContain("44100 Hz");
+        try {
+            const file = join(dir, "probe.wav");
+            writeFileSync(file, gta3ShapedWav(153398));
+            const out = execFileSync("bun", ["tools/audio-probe.ts", file], { encoding: "utf8" });
+            expect(out).toContain("wav");
+            expect(out).toContain("44100 Hz");
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
     });
 });
 
@@ -458,9 +461,13 @@ const GTA3_WGB = "g:/WGB/running/gta3-ru.wgb";
 
 function extractFromBundle(entry: string): Uint8Array {
     const dir = mkdtempSync(join(tmpdir(), "bs-audio-"));
-    const out = join(dir, entry.split("/").pop()!);
-    execFileSync("bun", ["tools/wgb.ts", "extract", GTA3_WGB, entry, out], { stdio: "ignore" });
-    return new Uint8Array(readFileSync(out));
+    try {
+        const out = join(dir, entry.split("/").pop()!);
+        execFileSync("bun", ["tools/wgb.ts", "extract", GTA3_WGB, entry, out], { stdio: "ignore" });
+        return new Uint8Array(readFileSync(out));
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
 }
 
 describe.skipIf(!existsSync(GTA3_WGB))("real GTA III audio", () => {

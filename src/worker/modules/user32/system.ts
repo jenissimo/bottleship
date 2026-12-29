@@ -36,6 +36,7 @@ import {
 } from './shared-state';
 import * as Classic from './classic-theme';
 import { getSystemCursorHandle } from './system-cursors';
+import { getSystemIconHandle } from './system-icons';
 import { registerDeviceNotification, unregisterDeviceNotification } from './device-notify';
 import { sendDisplayChange } from './message';
 import { PRIMARY_HMONITOR, monitorFromRect, monitorFallback } from './monitor';
@@ -415,6 +416,40 @@ export function setGuestCursor(hCursor: number): number {
     const prev = installCursorAndUpdateHostVisibility(hCursor);
     Logger.verbose(LogCategory.USER32, `SetCursor(0x${hCursor.toString(16)}) -> prev=0x${prev.toString(16)}`);
     return prev;
+}
+
+// LoadString - loads a string resource from the executable
+// RT_STRING resources are stored in bundles of 16 strings.
+// Bundle ID = (uID / 16) + 1. String index within bundle = uID % 16.
+// Each bundle entry: WORD length (in chars), WCHAR string[length].
+export function loadStringFromPE(mem: Uint8Array, hInstance: number, uID: number): string | null {
+    const moduleBase = hInstance || 0x00400000;
+    const bundleId = ((uID >>> 0) >> 4) + 1;
+    const stringIndex = (uID >>> 0) & 0xF;
+
+    const entry = findResourceInPE(mem, moduleBase, 6 /* RT_STRING */, bundleId);
+    if (!entry) return null;
+
+    const dataAddr = entry.moduleBase + entry.dataRVA;
+    const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+    let pos = dataAddr;
+    const endAddr = dataAddr + entry.size;
+
+    for (let i = 0; i < 16 && pos + 2 <= endAddr; i++) {
+        const len = view.getUint16(pos, true);
+        pos += 2;
+        if (i === stringIndex) {
+            if (len === 0) return '';
+            let str = '';
+            for (let j = 0; j < len && pos + 2 <= endAddr; j++) {
+                str += String.fromCharCode(view.getUint16(pos, true));
+                pos += 2;
+            }
+            return str;
+        }
+        pos += len * 2; // skip this string's chars
+    }
+    return null;
 }
 
 export function createSystemExports(): Record<string, ThunkImplementation> {
@@ -832,6 +867,8 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
             Logger.verbose(LogCategory.USER32, `LoadIcon${isWide ? "W" : "A"}(0x${hInstance.toString(16)}, NULL)`);
             return 0;
         }
+
+        if (!hInstance && lpIconName < 0x10000) return getSystemIconHandle(lpIconName);
 
         const name = lpIconName < 0x10000
             ? lpIconName
@@ -2072,40 +2109,6 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
         view.setInt32(lprc + 12, 0, true);
         return 1; // TRUE
     };
-
-    // LoadString - loads a string resource from the executable
-    // RT_STRING resources are stored in bundles of 16 strings.
-    // Bundle ID = (uID / 16) + 1. String index within bundle = uID % 16.
-    // Each bundle entry: WORD length (in chars), WCHAR string[length].
-    function loadStringFromPE(mem: Uint8Array, hInstance: number, uID: number): string | null {
-        const moduleBase = hInstance || 0x00400000;
-        const bundleId = ((uID >>> 0) >> 4) + 1;
-        const stringIndex = (uID >>> 0) & 0xF;
-
-        const entry = findResourceInPE(mem, moduleBase, 6 /* RT_STRING */, bundleId);
-        if (!entry) return null;
-
-        const dataAddr = entry.moduleBase + entry.dataRVA;
-        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        let pos = dataAddr;
-        const endAddr = dataAddr + entry.size;
-
-        for (let i = 0; i < 16 && pos + 2 <= endAddr; i++) {
-            const len = view.getUint16(pos, true);
-            pos += 2;
-            if (i === stringIndex) {
-                if (len === 0) return '';
-                let str = '';
-                for (let j = 0; j < len && pos + 2 <= endAddr; j++) {
-                    str += String.fromCharCode(view.getUint16(pos, true));
-                    pos += 2;
-                }
-                return str;
-            }
-            pos += len * 2; // skip this string's chars
-        }
-        return null;
-    }
 
     exports['LoadStringA'] = (ctx, mem, args) => {
         const hInstance = args[0];

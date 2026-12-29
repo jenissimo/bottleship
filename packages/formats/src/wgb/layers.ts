@@ -2,6 +2,8 @@ import { BufferSource, isRangeReadableEntry, type ZipArchive, type ZipEntry } fr
 import type { ZipStreamEntry } from "./zip-stream";
 
 const PREFIX = "__wgb/layers/";
+/** One folder per content layer: patches, mods and languages (content-layers.ts). */
+export const WGB_CONTENT_DIR = PREFIX + "content/";
 export const WGB_LAYERS_INDEX = PREFIX + "index.json";
 export const WGB_LAYER_MAX_ENTRIES = 128;
 export const WGB_LAYER_MAX_MEMBER = 192 * 1024 * 1024;
@@ -10,20 +12,15 @@ const MAX_INDEX_BYTES = 256 * 1024;
 const BASE_CHUNK_BYTES = 1024 * 1024;
 const MAX_BASE_CHUNKS = 64 * 1024;
 const HEX_256 = /^[a-f0-9]{64}$/;
+/** An id names a folder in the archive and, for a mod, one in the save folder. */
+export const WGB_LAYER_ID = /^[a-z0-9][a-z0-9_.-]{0,47}$/;
 export const WGB_AOT_CACHE_KEY = /^[a-f0-9]{64}\.wasm$/;
 const encoder = new TextEncoder();
 
-export type WgbContentFile =
-    | { readonly op: "write" | "replace"; readonly path: string; readonly sha256: string }
-    | { readonly op: "tombstone"; readonly path: string };
-
-/** Reserved for guest-ROM overlays, applied in the declared dependency order. */
-export interface WgbContentLayer {
+/** A content layer; everything else about it is in its own folder. */
+export interface WgbContentRef {
     readonly kind: "content";
     readonly id: string;
-    readonly baseId: string;
-    readonly dependsOn: readonly string[];
-    readonly files: readonly WgbContentFile[];
 }
 
 export interface WgbAotEntry {
@@ -41,9 +38,10 @@ export interface WgbAotLayer {
     readonly entries: readonly WgbAotEntry[];
 }
 
+/** Version 2 has content layers, in the order in which they are applied. */
 export interface WgbLayerIndex {
-    readonly version: 1;
-    readonly layers: readonly (WgbContentLayer | WgbAotLayer)[];
+    readonly version: 1 | 2;
+    readonly layers: readonly (WgbContentRef | WgbAotLayer)[];
 }
 
 export const aotEntryName = (key: string) => PREFIX + "aot/" + key;
@@ -56,6 +54,8 @@ export function isWgbLayerMember(name: string): boolean {
     const path = name.replaceAll("\\", "/").replace(/^(?:\/|\.\/)+/, "").toLowerCase();
     return path === "__wgb/layers" || path.startsWith(PREFIX);
 }
+
+export const isWgbContentMember = (name: string): boolean => name.startsWith(WGB_CONTENT_DIR);
 
 const hex = (bytes: Uint8Array): string =>
     Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
@@ -77,8 +77,37 @@ export function aotSigningBytes(layer: Omit<WgbAotLayer, "signature">): Uint8Arr
     ]));
 }
 
-export function encodeAotIndex(layer: WgbAotLayer): Uint8Array<ArrayBuffer> {
-    return encoder.encode(JSON.stringify({ version: 1, layers: [layer] } satisfies WgbLayerIndex));
+export function encodeLayerIndex(aot: WgbAotLayer | undefined, contentIds: readonly string[] = []): Uint8Array<ArrayBuffer> {
+    const content = contentIds.map(id => ({ kind: "content", id }) as const);
+    return encoder.encode(JSON.stringify(
+        { version: content.length ? 2 : 1, layers: aot ? [...content, aot] : content } satisfies WgbLayerIndex));
+}
+
+/** The index as it is in the archive, undefined when there is none. */
+async function readIndex(archive: ZipArchive): Promise<{ version?: unknown; layers?: unknown } | null | undefined> {
+    const index = archive.getEntry(WGB_LAYERS_INDEX);
+    if (!index) return undefined;
+    if (archive.hasDuplicateEntry(WGB_LAYERS_INDEX) || index.compression !== 0 ||
+        index.uncompressedSize > MAX_INDEX_BYTES || index.compressedSize !== index.uncompressedSize) {
+        throw new Error(`${WGB_LAYERS_INDEX} is damaged`);
+    }
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(await archive.readEntry(index)));
+}
+
+/** The content layers of the bundle, in the order in which they are applied. */
+export async function contentLayerIds(archive: ZipArchive): Promise<string[]> {
+    // Without content layers the index only speeds up the start, so its faults are no reason to stop.
+    if (!archive.getEntry(WGB_LAYERS_INDEX) || !archive.listEntries().some(entry => isWgbContentMember(entry.name))) return [];
+    const index = await readIndex(archive);
+    if (index?.version === 1) return [];
+    if (index?.version !== 2 || !Array.isArray(index.layers)) throw new Error("The layers of this bundle need a newer version of BottleShip.");
+    const ids = index.layers.filter(layer => layer?.kind === "content").map(layer => layer.id);
+    for (const id of ids) {
+        if (typeof id !== "string" || !WGB_LAYER_ID.test(id) || ids.indexOf(id) !== ids.lastIndexOf(id)) {
+            throw new Error(`${WGB_LAYERS_INDEX} is damaged: bad layer id ${JSON.stringify(id)}`);
+        }
+    }
+    return ids;
 }
 
 export async function verifyAotLayer(layer: WgbAotLayer, trustedSigners: ReadonlySet<string>): Promise<boolean> {
@@ -112,15 +141,13 @@ function parseAotLayer(value: unknown): WgbAotLayer | undefined {
 
 export async function readAotLayer(archive: ZipArchive): Promise<WgbAotLayer | undefined> {
     try {
-        const index = archive.getEntry(WGB_LAYERS_INDEX);
-        if (!index || archive.hasDuplicateEntry(WGB_LAYERS_INDEX) || index.compression !== 0 ||
-            index.uncompressedSize > MAX_INDEX_BYTES || index.compressedSize !== index.uncompressedSize) return;
-        const document = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(await archive.readEntry(index)));
-        if (document?.version !== 1 || !Array.isArray(document.layers) || document.layers.length !== 1) return;
-        const layer = parseAotLayer(document.layers[0]);
+        const index = await readIndex(archive);
+        if ((index?.version !== 1 && index?.version !== 2) || !Array.isArray(index.layers)) return;
+        const derived = index.layers.filter(layer => layer?.kind !== "content");
+        const layer = derived.length === 1 ? parseAotLayer(derived[0]) : undefined;
         if (!layer) return;
         const expected = new Set([WGB_LAYERS_INDEX, ...layer.entries.map(entry => aotEntryName(entry.key))]);
-        const actual = archive.listEntries().filter(entry => isWgbLayerMember(entry.name));
+        const actual = archive.listEntries().filter(entry => isWgbLayerMember(entry.name) && !isWgbContentMember(entry.name));
         if (actual.length !== expected.size || actual.some(entry => !expected.has(entry.name) || archive.hasDuplicateEntry(entry.name))) return;
         return layer;
     } catch { return undefined; }
@@ -142,8 +169,9 @@ export async function readAotLayerEntry(archive: ZipArchive, entry: WgbAotEntry)
     } catch { /* Optional metadata must not change the ordinary boot path. */ }
 }
 
-export function aotLayerSources(archive: ZipArchive, layer: WgbAotLayer): ZipStreamEntry[] {
-    const sources: ZipStreamEntry[] = [{ name: WGB_LAYERS_INDEX, source: new BufferSource(encodeAotIndex(layer)) }];
+/** The members of an AOT layer, with an index that also names the content layers of the bundle they go into. */
+export function aotLayerSources(archive: ZipArchive, layer: WgbAotLayer, contentIds: readonly string[] = []): ZipStreamEntry[] {
+    const sources: ZipStreamEntry[] = [{ name: WGB_LAYERS_INDEX, source: new BufferSource(encodeLayerIndex(layer, contentIds)) }];
     for (const entry of layer.entries) {
         const member = aotMember(archive, entry);
         if (!member) throw new Error(`Missing or invalid AOT layer member: ${entry.key}`);
@@ -164,25 +192,32 @@ export async function attachAotLayer(base: ZipArchive, romRoot: string, sidecar:
     for (const entry of layer.entries) {
         if (!await readAotLayerEntry(sidecar, entry)) throw new Error(`Invalid or missing AOT payload: ${entry.key}`);
     }
-    return aotLayerSources(sidecar, layer);
+    return aotLayerSources(sidecar, layer, await contentLayerIds(base));
 }
 
-function romEntries(archive: ZipArchive, romRoot: string): [string, ZipEntry][] {
+/** The files of the bundle itself, by guest path as spelled in the archive. */
+export function guestFiles(archive: ZipArchive, romRoot: string): Map<string, ZipEntry> {
     const root = normalizeWgbZipPath(romRoot);
     const prefix = root.endsWith("/") ? root : root + "/";
-    const result = new Map<string, ZipEntry>();
+    const result = new Map<string, ZipEntry>(), seen = new Set<string>();
     for (const member of archive.listEntries()) {
         const path = normalizeWgbZipPath(member.name);
         if (member.isDirectory || isWgbLayerMember(path) || !path.startsWith(prefix)) continue;
-        const relative = path.slice(prefix.length).toLowerCase();
-        if (result.has(relative) || archive.hasDuplicateEntry(member.name) ||
+        const relative = path.slice(prefix.length), key = relative.toLowerCase();
+        if (seen.has(key) || archive.hasDuplicateEntry(member.name) ||
             relative.split("/").some(part => !part || part === "." || part === "..")) {
-            throw new Error(`Ambiguous guest ROM path: ${relative}`);
+            throw new Error(`Ambiguous guest ROM path: ${key}`);
         }
+        seen.add(key);
         result.set(relative, member);
     }
     if (!result.size) throw new Error("Missing guest ROM files");
-    return [...result].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+    return result;
+}
+
+function romEntries(archive: ZipArchive, romRoot: string): [string, ZipEntry][] {
+    return [...guestFiles(archive, romRoot)].map(([path, entry]): [string, ZipEntry] => [path.toLowerCase(), entry])
+        .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
 }
 
 /** Fast cache-discovery hint. The linked PE cache key is the executable compatibility check. */

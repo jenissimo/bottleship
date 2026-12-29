@@ -17,12 +17,8 @@ import { Marshaler } from "../core/memory/marshaler";
 import { hypercallDataManager } from "../core/cpu/hypercall-data";
 import { WAIT_BLOCKED_NO_SWITCH } from "../core/scheduler/types";
 import {
-    SOCKET_ERROR,
-    WSAEFAULT,
     WsaSocketTable,
     makeSocketExports,
-    makeWsaStartup,
-    makeWsaCleanup,
     getWsaProcessState,
     type WsaProcessState,
     inetAddr,
@@ -30,11 +26,6 @@ import {
     createProtoServStubs,
     createAddrInfoStubs,
     createAsyncLookupStubs,
-    makeSelect,
-    makeFdIsSet,
-    WSAENOTSOCK,
-    WSAENOTCONN,
-    WSAEWOULDBLOCK,
 } from "./wsa-stub-shared";
 
 const WSA_INVALID_EVENT = 0;
@@ -69,21 +60,13 @@ export class Ws2_32 implements IModule {
                 ((value >>> 24) & 0xff)
             ) >>> 0;
         };
-        const getLastError = () => state.getError() >>> 0;
-        const setLastError = (_ctx: unknown, _mem: unknown, args: number[]) => {
-            state.setError((args[0] ?? 0) | 0);
-            return 0;
-        };
         const setError = state.setError;
-        const startup = makeWsaStartup(setError, WSAEFAULT, SOCKET_ERROR, state.counter);
         const socketExports = makeSocketExports(this.socketTable, setError, state.counter, process);
         const dns = createDnsStubs(process, setError);
         const protoServ = createProtoServStubs(process, setError);
         const addrInfo = createAddrInfoStubs(process, setError);
         this.resetAddrInfo = addrInfo.reset;
         const asyncLookup = createAsyncLookupStubs(setError, process);
-        const selectImpl = makeSelect(this.socketTable, setError, state.counter);
-        const fdIsSet = makeFdIsSet();
 
         const requireStarted = (): boolean => {
             if (state.counter.started) return true;
@@ -91,10 +74,6 @@ export class Ws2_32 implements IModule {
             return false;
         };
 
-        this.exports["WSAStartup"] = startup;
-        this.exports["WSACleanup"] = makeWsaCleanup(state.counter, setError);
-        this.exports["WSAGetLastError"] = getLastError;
-        this.exports["WSASetLastError"] = setLastError;
         const publicSockets = new Set(ws2_32Module.functions.map(fn => fn.name));
         Object.assign(this.exports, Object.fromEntries(Object.entries(socketExports).filter(([name]) => publicSockets.has(name))));
         this.exports["htons"] = htons;
@@ -113,8 +92,6 @@ export class Ws2_32 implements IModule {
         this.exports["getaddrinfo"] = addrInfo.getaddrinfo;
         this.exports["freeaddrinfo"] = addrInfo.freeaddrinfo;
         this.exports["getnameinfo"] = addrInfo.getnameinfo;
-        this.exports["select"] = selectImpl;
-        this.exports["__WSAFDIsSet"] = fdIsSet;
         this.exports["WSAAsyncSelect"] = socketExports.WSAAsyncSelect!;
         this.exports["WSAAsyncGetHostByAddr"] = asyncLookup.WSAAsyncGetHostByAddr;
         this.exports["WSAAsyncGetHostByName"] = asyncLookup.WSAAsyncGetHostByName;
@@ -147,7 +124,7 @@ export class Ws2_32 implements IModule {
         this.exports["ord_15"] = htons;                       // ntohs (symmetric byte swap)
         this.exports["ord_16"] = socketExports.recv!;         // recv
         this.exports["ord_17"] = socketExports.recvfrom!;     // recvfrom
-        this.exports["ord_18"] = selectImpl;                  // select
+        this.exports["ord_18"] = socketExports.select!;       // select
         this.exports["ord_19"] = socketExports.send!;         // send
         this.exports["ord_20"] = socketExports.sendto!;       // sendto
         this.exports["ord_21"] = socketExports.setsockopt!;   // setsockopt
@@ -168,11 +145,11 @@ export class Ws2_32 implements IModule {
         this.exports["ord_106"] = asyncLookup.WSAAsyncGetServByPort;
         this.exports["ord_107"] = asyncLookup.WSAAsyncGetServByName;
         this.exports["ord_108"] = asyncLookup.WSACancelAsyncRequest;        // WSACancelAsyncRequest
-        this.exports["ord_111"] = getLastError;
-        this.exports["ord_112"] = setLastError;
+        this.exports["ord_111"] = socketExports.WSAGetLastError!;
+        this.exports["ord_112"] = socketExports.WSASetLastError!;
         this.exports["ord_115"] = this.exports["WSAStartup"]!;
         this.exports["ord_116"] = this.exports["WSACleanup"]!;
-        this.exports["ord_151"] = fdIsSet;    // __WSAFDIsSet, same slot as wsock32
+        this.exports["ord_151"] = socketExports.__WSAFDIsSet!; // __WSAFDIsSet, same slot as wsock32
 
         this.exports["WSACreateEvent"] = () => {
             if (!requireStarted()) return WSA_INVALID_EVENT;

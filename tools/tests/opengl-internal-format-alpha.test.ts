@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { convertPixelsToRGBA8, internalFormatHasAlpha, applyInternalFormatComponents as apply } from "../../src/worker/modules/opengl32/texture";
+import { decodePixels } from "../../src/worker/modules/opengl32/client-pixels";
+import { internalFormatHasAlpha, applyInternalFormatComponents as apply } from "../../src/worker/modules/opengl32/texture";
 import {
     GL_RGB, GL_RGBA, GL_RGB5, GL_RGB8, GL_RGBA8, GL_RGB5_A1, GL_RGBA4,
     GL_R3_G3_B2, GL_RGB4, GL_RGB10, GL_RGB12, GL_RGB16,
@@ -95,7 +96,7 @@ describe("GL internal format component substitution", () => {
 
     test("pixels of GL_RG are two bytes", () => {
         const pixels = Uint8Array.of(1, 2, 3, 4, 0, 0, 0, 0, 5, 6, 7, 8);
-        expect([...convertPixelsToRGBA8(pixels, 0, 2, 2, GL_RG, GL_UNSIGNED_BYTE, 8, 0, 0, 0)]).toEqual([1, 2, 0, 255, 3, 4, 0, 255, 5, 6, 0, 255, 7, 8, 0, 255]);
+        expect([...decodePixels(pixels, 0, 2, 2, GL_RG, GL_UNSIGNED_BYTE, { swapBytes: false, alignment: 8, rowLength: 0, skipPixels: 0, skipRows: 0 })]).toEqual([1, 2, 0, 255, 3, 4, 0, 255, 5, 6, 0, 255, 7, 8, 0, 255]);
     });
 
     test("substitution is per texel, not per buffer", () => {
@@ -109,7 +110,7 @@ describe("client pixels of one component", () => {
     // Rows of three pixels with an alignment of 4: the fourth byte belongs to nobody.
     const MEMORY = Uint8Array.of(99, 1, 2, 3, 200, 4, 5, 255, 201, 7, 8, 9, 202);
     const read = (format: number, width: number, height: number, rowLength = 0, skipPixels = 0, skipRows = 0): number[][] => {
-        const texels = convertPixelsToRGBA8(MEMORY, 1, width, height, format, GL_UNSIGNED_BYTE, 4, rowLength, skipPixels, skipRows);
+        const texels = decodePixels(MEMORY, 1, width, height, format, GL_UNSIGNED_BYTE, { swapBytes: false, alignment: 4, rowLength, skipPixels, skipRows });
         return Array.from({ length: width * height }, (_, i) => [...texels.subarray(i * 4, i * 4 + 4)]);
     };
 

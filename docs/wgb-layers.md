@@ -1,6 +1,6 @@
 # WGB layers
 
-The WGB archive reserves the top-level `__wgb/layers/` namespace. The loader keeps it outside the guest ROM and never treats it as an overlay directory. Legacy WGBs omit it. The optional `__wgb/layers/index.json` declares a version and an ordered array of typed descriptors. Version 1 implements `wwt-pe-aot`. The current writer emits one complete AOT layer.
+The WGB archive reserves the top-level `__wgb/layers/` namespace. The loader keeps it outside the guest ROM and never treats it as an overlay directory. Legacy WGBs omit it. The optional `__wgb/layers/index.json` declares a version and an ordered array of typed descriptors. Version 1 has one complete `wwt-pe-aot` layer; version 2 has [content layers](#content-layers) as well.
 
 ## Bake, export and attach AOT
 
@@ -19,10 +19,49 @@ Browser captures are signed with a local non-exportable Ed25519 key kept in Inde
 
 Before using one entry, the loader checks the trusted signature, the WGB catalog, the payload hash, and the live cache key derived from the exact linked PE and compiler, RAM, flags and linkage policy. The signed cache entry includes its covered profile addresses. Optional layers with missing, corrupt, untrusted or incompatible entries leave the local cache and translator available. Start-up does not scan every ROM file to rediscover the packaging digest. The exact linked PE digest protects each runtime reuse decision. Each supported layer is limited to 128 entries, 192 MiB per entry, 512 MiB total, and a 256 KiB store-only index.
 
-## Content layer contract
+## Content layers
 
-Content descriptors are reserved for game patches, mods and localizations. They are separate from compiled cache descriptors because content changes the effective ROM while AOT is derived from it.
+A content layer is a patch, a mod or a language that lies on an untouched bundle and can be switched on by itself. It changes the list "guest path → archive entry" and a few settings; the files of the game stay as they are in the archive. This version writes, reads and checks content layers. It does not mount them yet.
 
-A content descriptor identifies its immutable base ROM by digest, declares its own digest-derived ID and explicit dependencies, and lists only guest-relative `write`, `replace` and `tombstone` operations. File payloads are addressed as `__wgb/layers/content/<sha256>`. Compute the content layer ID as the SHA-256 of the UTF-8 JSON array `["wgb-content-v1", baseId, dependsOn, operations]`, with each operation encoded as `[op, normalizedPath, sha256]` or `["tombstone", normalizedPath]`. A future content resolver must check the base and dependency graph before mounting, reject missing dependencies, cycles, duplicate IDs and ambiguous path aliases, and use the declared array order to break ties between otherwise independent layers. A write requires an absent guest path, a replacement requires an existing path, and a tombstone removes an existing path from the effective ROM view. These operations cannot target the archive manifest, registry seed, host paths or the layer namespace.
+```sh
+# the difference between the game without and with a patch
+bun tools/wgb.ts add-layer game.wgb --before C:/Games/Old --after C:/Games/Patched --id patch-1.1 --kind patch --default
+# a folder that goes over the folder of the game
+bun tools/wgb.ts add-layer game.wgb ./russian --id ru --title "Русский" --kind language --locale ru-RU
+bun tools/wgb.ts layers game.wgb
+bun tools/wgb.ts remove-layer game.wgb ru
+```
 
-Apply content in dependency order, compute the merged ROM identity, then select AOT against the actual linked PE and profile for that view. Existing user saves and writable overlays remain separate. Version 1 does not author or mount content descriptors. A future content authoring/runtime path needs an explicit compatibility requirement so older loaders cannot silently launch an unmodified base.
+`add-layer` without arguments lists all options. It leaves out files that the bundle has already, and names the changed files of the game: they belong to its owner, so think of that before you share a layer. Adding an id again replaces that layer. The commands need a store-only bundle.
+
+### In the archive
+
+An index with content layers has version 2 and names them in the order in which they are applied, for example `{"version":2,"layers":[{"kind":"content","id":"patch-1.1"},{"kind":"content","id":"ru"}]}`. An AOT layer may follow. Everything else about a layer is in its folder:
+
+- `__wgb/layers/content/<id>/layer.json`: the description.
+- `__wgb/layers/content/<id>/files/<path>`: a file for the guest, by its path below the folder of the game.
+
+| Field of `layer.json` | Meaning |
+|---|---|
+| `id`, `title`, `version` | The folder name, the name for the player, and the version of the layer |
+| `kind` | `patch`, `mod` or `language` |
+| `group` | At most one layer of a group is active. All languages are one group |
+| `default` | Active until the player chooses |
+| `required` | The bundle does not work without the layer. BottleShip 0.9.2 and older refuse such a bundle |
+| `requires` | Ids of the layers that it needs |
+| `saves` | `own` or `shared`. A mod has its own saves by default, the others share those of the game |
+| `dir`, `anchor` | The folder of the game, and a file in it. If the anchor is not in `dir`, the one folder that has it is used |
+| `replaces`, `removes` | `{"path": [size, "crc32"]}`: what the author had in place of the files that the layer brings or hides |
+| `registry`, `args`, `exe`, `workingDir`, `locale`, `createDirs`, `appDirDlls` | Settings, as in the manifest. Arguments are added to those of the bundle |
+
+Paths have forward slashes, are relative to `dir`, and are compared without case. A field that the reader does not know is an error with its name, because a layer that is applied only in part is a broken game.
+
+### Which file the guest sees
+
+Layers are applied in the order of the index: patches, then mods, then languages, and each after the layers it needs. The last one that brings a file wins. Size and CRC-32 come from the ZIP directory, so the check at the start reads no file contents.
+
+- A patch that meets other files than its author had does not start. The message names the layer and the files.
+- A mod or a language in the same situation is used, with a warning.
+- A missing requirement, two layers of one group, or a game that the anchor does not find stop the start.
+
+AOT code belongs to the files of the bundle itself. A program that a layer brings is translated on the player's machine.

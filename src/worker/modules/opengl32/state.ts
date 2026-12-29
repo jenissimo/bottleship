@@ -22,7 +22,7 @@ import {
     DF_BLEND, DF_COLOR_MASK_R, DF_COLOR_MASK_G, DF_COLOR_MASK_B, DF_COLOR_MASK_A, DF_SCISSOR, DF_STENCIL_TEST,
 } from "./context";
 import {
-    GL_CLAMP_TO_EDGE, GL_LINEAR, GL_RGBA, GL_RGB, GL_BGR, GL_BGRA, GL_RED, GL_ALPHA, GL_UNSIGNED_BYTE, GL_QUADS, GL_COLOR_BUFFER_BIT, GL_TRIANGLES,
+    GL_CLAMP_TO_EDGE, GL_LINEAR, GL_RGBA, GL_QUADS, GL_COLOR_BUFFER_BIT, GL_TRIANGLES,
     GL_STENCIL_BUFFER_BIT, GL_ALWAYS, GL_KEEP, GL_REPLACE,
     GL_PACK_ROW_LENGTH, GL_PACK_SKIP_PIXELS, GL_PACK_SKIP_ROWS,
     GL_INVALID_ENUM, GL_INVALID_VALUE,
@@ -46,13 +46,14 @@ import {
     GL_RENDER, GL_SELECT, GL_INVALID_OPERATION,
     GL_CLIP_PLANE0, GL_CLIP_PLANE5,
     GL_UNPACK_ALIGNMENT, GL_UNPACK_ROW_LENGTH, GL_UNPACK_SKIP_PIXELS,
-    GL_UNPACK_SKIP_ROWS, GL_PACK_ALIGNMENT,
+    GL_UNPACK_SKIP_ROWS, GL_PACK_ALIGNMENT, GL_DEPTH_COMPONENT,
+    GL_UNPACK_SWAP_BYTES, GL_UNPACK_LSB_FIRST, GL_PACK_SWAP_BYTES, GL_PACK_LSB_FIRST,
 } from "./constants";
 import { Logger, LogCategory } from "../../core/logger";
-import { Mem } from "../../core/memory/mem-accessor";
 import { isValidAddress } from "../../core/memory/address-guard";
 import { bitsToF32, bitsToF64 } from "./by-value";
-import { convertPixelsToRGBA8 } from "./texture";
+import { canConvert, decodePixels, encodePixels, isIntegerFormat, packStore, pixelError, pixelLayout, unpackStore } from "./client-pixels";
+import { fail } from "./objects";
 import { createTexture, TextureTarget } from "./texture-object";
 import { setUnitCapability } from "./texture-coordinates";
 import { createSelectionExports, setClipPlane, insideUserClipPlanes, selectionDepth } from "./selection";
@@ -235,14 +236,26 @@ export function adoptDrawableExtent(ctx: OpenGLContext, width: number, height: n
 }
 
 export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImplementation> {
-    function validPixelStore(pname: number, param: number): boolean {
-        const alignment = pname === GL_PACK_ALIGNMENT || pname === GL_UNPACK_ALIGNMENT;
-        if ((alignment && param !== 1 && param !== 2 && param !== 4 && param !== 8)
-            || (!alignment && param < 0)) {
-            ctx.error = GL_INVALID_VALUE;
-            return false;
+    function setPixelStore(pname: number, param: number): 0 {
+        switch (pname) {
+            case GL_UNPACK_SWAP_BYTES: ctx.unpackSwapBytes = param !== 0; return 0;
+            case GL_UNPACK_LSB_FIRST: ctx.unpackLsbFirst = param !== 0; return 0;
+            case GL_PACK_SWAP_BYTES: ctx.packSwapBytes = param !== 0; return 0;
+            case GL_PACK_LSB_FIRST: ctx.packLsbFirst = param !== 0; return 0;
         }
-        return true;
+        const isAlignment = pname === GL_PACK_ALIGNMENT || pname === GL_UNPACK_ALIGNMENT;
+        if (isAlignment ? ![1, 2, 4, 8].includes(param) : param < 0) return fail(ctx, GL_INVALID_VALUE);
+        switch (pname) {
+            case GL_UNPACK_ALIGNMENT: ctx.unpackAlignment = param; break;
+            case GL_UNPACK_ROW_LENGTH: ctx.unpackRowLength = param; break;
+            case GL_UNPACK_SKIP_PIXELS: ctx.unpackSkipPixels = param; break;
+            case GL_UNPACK_SKIP_ROWS: ctx.unpackSkipRows = param; break;
+            case GL_PACK_ALIGNMENT: ctx.packAlignment = param; break;
+            case GL_PACK_ROW_LENGTH: ctx.packRowLength = param; break;
+            case GL_PACK_SKIP_PIXELS: ctx.packSkipPixels = param; break;
+            case GL_PACK_SKIP_ROWS: ctx.packSkipRows = param; break;
+        }
+        return 0;
     }
     const getMem = () => ctx.process.getCurrentMemory();
 
@@ -672,39 +685,8 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
         glReadBuffer: () => stubWarn("glReadBuffer"),
 
         // Pixel store
-        glPixelStorei: (_c, _m, args) => {
-            const pname = args[0] >>> 0;
-            const param = args[1] | 0;
-            if (!validPixelStore(pname, param)) return 0;
-            switch (pname) {
-                case GL_UNPACK_ALIGNMENT: ctx.unpackAlignment = param; break;
-                case GL_UNPACK_ROW_LENGTH: ctx.unpackRowLength = param; break;
-                case GL_UNPACK_SKIP_PIXELS: ctx.unpackSkipPixels = param; break;
-                case GL_UNPACK_SKIP_ROWS: ctx.unpackSkipRows = param; break;
-                case GL_PACK_ALIGNMENT: ctx.packAlignment = param; break;
-                case GL_PACK_ROW_LENGTH: ctx.packRowLength = param; break;
-                case GL_PACK_SKIP_PIXELS: ctx.packSkipPixels = param; break;
-                case GL_PACK_SKIP_ROWS: ctx.packSkipRows = param; break;
-            }
-            return 0;
-        },
-
-        glPixelStoref: (_c, _m, args) => {
-            const pname = args[0] >>> 0;
-            const param = Math.round(bitsToF32(args[1]));
-            if (!validPixelStore(pname, param)) return 0;
-            switch (pname) {
-                case GL_UNPACK_ALIGNMENT: ctx.unpackAlignment = param; break;
-                case GL_UNPACK_ROW_LENGTH: ctx.unpackRowLength = param; break;
-                case GL_UNPACK_SKIP_PIXELS: ctx.unpackSkipPixels = param; break;
-                case GL_UNPACK_SKIP_ROWS: ctx.unpackSkipRows = param; break;
-                case GL_PACK_ALIGNMENT: ctx.packAlignment = param; break;
-                case GL_PACK_ROW_LENGTH: ctx.packRowLength = param; break;
-                case GL_PACK_SKIP_PIXELS: ctx.packSkipPixels = param; break;
-                case GL_PACK_SKIP_ROWS: ctx.packSkipRows = param; break;
-            }
-            return 0;
-        },
+        glPixelStorei: (_c, _m, args) => setPixelStore(args[0] >>> 0, args[1] | 0),
+        glPixelStoref: (_c, _m, args) => setPixelStore(args[0] >>> 0, Math.round(bitsToF32(args[1]))),
 
         // Pixel transfer / zoom (stubs)
         glPixelTransferf: () => stubWarn("glPixelTransferf"),
@@ -775,13 +757,12 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
             const type = args[3] >>> 0;
             const pixels = args[4] >>> 0;
 
-            if (width <= 0 || height <= 0 || pixels === 0) return 0;
+            const error = isIntegerFormat(format) ? GL_INVALID_OPERATION : pixelError(ctx, format, type);
+            if (error) return fail(ctx, error);
+            if (width <= 0 || height <= 0 || pixels === 0 || !canConvert(format, type)) return 0;
+            if (format === GL_DEPTH_COMPONENT) return stubWarn("glDrawPixels into the depth buffer");
 
-            const mem = ctx.process.getCurrentMemory();
-            const rgba = convertPixelsToRGBA8(
-                mem, pixels, width, height, format, type,
-                ctx.unpackAlignment, ctx.unpackRowLength, ctx.unpackSkipPixels, ctx.unpackSkipRows
-            );
+            const rgba = decodePixels(ctx.process.getCurrentMemory(), pixels, width, height, format, type, unpackStore(ctx));
 
             // Use a reserved internal texture ID for glDrawPixels
             const DRAWPIXELS_TEX_ID = 0x7FFFFF00;
@@ -938,58 +919,17 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
             const width = args[2] | 0, height = args[3] | 0;
             const format = args[4] >>> 0, type = args[5] >>> 0;
             const dst = args[6] >>> 0;
-            if (!dst || width <= 0 || height <= 0) return 0;
+            const error = pixelError(ctx, format, type);
+            if (error) return fail(ctx, error);
+            if (!dst || width <= 0 || height <= 0 || !canConvert(format, type)) return 0;
+            if (format === GL_DEPTH_COMPONENT) return stubWarn("glReadPixels of the depth buffer");
 
-            // GL_RED, GL_GREEN, GL_BLUE and GL_ALPHA are consecutive in RGBA order.
-            const channel = format >= GL_RED && format <= GL_ALPHA ? format - GL_RED : -1;
-            const components = channel >= 0 ? 1 : format === GL_RGB || format === GL_BGR ? 3
-                : format === GL_RGBA || format === GL_BGRA ? 4 : 0;
-
-            if (components === 0 || type !== GL_UNSIGNED_BYTE) {
-                stubWarn(`glReadPixels format=0x${format.toString(16)} type=0x${type.toString(16)} unsupported`);
-                return 0;
-            }
-            const alignment = ctx.packAlignment || 4;
-            const rowBytes = width * components;
-            const stride = Math.ceil((ctx.packRowLength || width) * components / alignment) * alignment;
-            const start = (ctx.packSkipRows || 0) * stride + (ctx.packSkipPixels || 0) * components;
-            const extent = start + (height - 1) * stride + rowBytes;
+            const store = packStore(ctx), { end } = pixelLayout(width, height, format, type, store);
             const mem = ctx.process.getCurrentMemory();
-            if (!Number.isSafeInteger(extent) || dst + extent > mem.length || !isValidAddress(mem, dst, extent, "rw")) {
-                ctx.error = GL_INVALID_OPERATION;
-                return 0;
-            }
+            if (!Number.isSafeInteger(end) || dst + end > mem.length || !isValidAddress(mem, dst, end, "rw")) return fail(ctx, GL_INVALID_OPERATION);
 
             const writePixels = (rgba: Uint8Array | null): number => {
-                const contiguous = stride === rowBytes;
-                if (contiguous && format === GL_RGBA && rgba) {
-                    Mem.writeBytes(dst + start, rgba);
-                    return 0;
-                }
-                const swapRb = format === GL_BGR || format === GL_BGRA;
-                const packed = new Uint8Array(contiguous ? rowBytes * height : rowBytes);
-                for (let row = 0; row < height; row++) {
-                    const src = row * width * 4;
-                    const dest = dst + start + row * stride;
-                    if (rgba && format === GL_RGBA) {
-                        Mem.writeBytes(dest, rgba.subarray(src, src + rowBytes));
-                        continue;
-                    }
-                    const rowOffset = contiguous ? row * rowBytes : 0;
-                    if (rgba) for (let px = 0; px < width; px++) {
-                        const s = src + px * 4, o = rowOffset + px * components;
-                        if (channel >= 0) {
-                            packed[o] = rgba[s + channel];
-                        } else {
-                            packed[o] = rgba[s + (swapRb ? 2 : 0)];
-                            packed[o + 1] = rgba[s + 1];
-                            packed[o + 2] = rgba[s + (swapRb ? 0 : 2)];
-                            if (components === 4) packed[o + 3] = rgba[s + 3];
-                        }
-                    }
-                    if (!contiguous) Mem.writeBytes(dest, packed);
-                }
-                if (contiguous) Mem.writeBytes(dst + start, packed);
+                encodePixels(rgba ?? new Uint8Array(width * height * 4), ctx.process.getCurrentMemory(), dst, width, height, format, type, store);
                 return 0;
             };
             const executor = ctx.executor;

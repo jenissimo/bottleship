@@ -1,6 +1,6 @@
 import type { Process } from '../core/process';
 import type { DeferredWrite, ThunkImplementation, ThunkResult } from '../core/thunking/thunk-dispatcher';
-import type { WsaErrorSetter } from './wsa-network-api';
+import type { WsaErrorSetter } from '../winapi/ws2_32/socket-guest32';
 import { WsaFailure, type WsaSocketTable } from './wsa-network';
 import { Mem } from '../core/memory/mem-accessor';
 

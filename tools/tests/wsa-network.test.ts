@@ -2,7 +2,7 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { LanNetwork, type NetTransport } from "../../src/worker/net/lan-network";
 import { encodeDatagram, decodeDatagram, PROTO_IPX } from "../../src/worker/net/netplay-wire";
 import { WsaSocketTable, WsaFailure, WSA, ipv4Address, FD_READ, FD_WRITE, FD_ACCEPT, FD_CONNECT, FD_CLOSE } from "../../src/worker/modules/wsa-network";
-import { makeSocketExports, makeSelect, WsaStartupCount } from "../../src/worker/modules/wsa-stub-shared";
+import { makeSocketExports, WsaStartupCount } from "../../src/worker/modules/wsa-stub-shared";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 
 const tables: WsaSocketTable[] = [];
@@ -225,7 +225,7 @@ describe("Winsock ABI blocking and completion safety", () => {
         p.b.reset(); const result: any = await pending; expect(result.value).toBe(-1); expect(h.lastError()).toBe(WSA.EINTR);
     });
     test("select waits for actual data and timeout writes empty fd_sets", async () => {
-        const p = tcp(), h = abi(p.b), select = makeSelect(p.b, () => {});
+        const p = tcp(), h = abi(p.b), { select } = h.exports;
         h.set(32, 1); h.set(36, p.server);
         const result = select({} as never, h.memory(), [0, 32, 0, 0, 0]);
         expect(result).toBeInstanceOf(Promise);

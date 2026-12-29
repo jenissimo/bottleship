@@ -15,7 +15,7 @@ import {
 import {
     boundTextureStorageId, CF_ALPHA_REF, CF_DEPTH_RANGE_FAR, CF_DEPTH_RANGE_NEAR, CF_PROGRAM_BLEND_COLOR, CI_FLAGS, CI_PROGRAM_BASE,
     CI_PROGRAM_COUNT, CI_PROGRAM_FIRST, CI_PROGRAM_INDEX_BUFFER, CI_PROGRAM_INDEX_SIZE, CI_PROGRAM_INSTANCES, CI_PROGRAM_LINKS,
-    CI_PROGRAM_TEXTURE_COUNT, CI_PROGRAM_TEXTURES,
+    CI_PROGRAM_DRIVER, CI_PROGRAM_TEXTURE_COUNT, CI_PROGRAM_TEXTURES,
     CI_PROGRAM_PIPELINE, CI_PROGRAM_UNIFORMS, CI_SCISSOR_H, CI_SCISSOR_W, CI_SCISSOR_X, CI_SCISSOR_Y, CI_STENCIL_REF, CI_VP_H, CI_VP_W,
     CI_VP_X, CI_VP_Y, CMD_F32, CMD_I32, DF_ALPHA_TEST, DF_SCISSOR, DF_STENCIL_TEST, GLDrawCommandType, type OpenGLContext,
 } from "./context";
@@ -24,7 +24,9 @@ import { BUFFER_PADDING, FRAME_BYTES, UNIFORM_ALIGNMENT, type GLFrameData } from
 import { fail, MAX_VERTEX_ATTRIBS, type GLBuffer } from "./objects";
 import { packVertexInput, PipelineFlag, PipelineWord, Topology } from "./pipeline-key";
 import { assembledCount, assembleIndices } from "./primitive-indices";
-import { samplingFlags, TextureTarget } from "./texture-object";
+import { TEXTURE_FLAG } from "./glsl/helpers";
+import { writeBorder } from "./texture";
+import { BORDER_FLAGS, samplingFlags, TextureTarget } from "./texture-object";
 import type { GLExecutable } from "./uniforms";
 import { inputs, inputsOf, layOutStreams, MAX_ARRAY_STREAMS, streams, writeLastStream, type ProgramInput } from "./vertex-streams";
 
@@ -45,6 +47,9 @@ interface ProgramFeed {
     batch: number;
     version: number;
     offset: number;
+    /** And its last driver block. */
+    driverBatch: number;
+    driver: number;
 }
 /** @transient(derived from the executable, which a restored program gets anew) */
 const feeds = new WeakMap<GLExecutable, ProgramFeed>();
@@ -57,7 +62,7 @@ function feedOf(executable: GLExecutable): ProgramFeed {
             inputs: inputsOf(program),
             countsVertices: program.vertex.text.includes("@builtin(vertex_index)"),
             writesColor: program.outputs.every(({ scalar }) => scalar === "float"),
-            targets: program.textures.map(({ type: { dim, scalar, shadow } }) => scalar === "float" && !shadow ? TARGETS[dim] ?? null : null), batch: 0, version: 0, offset: 0,
+            targets: program.textures.map(({ type: { dim, scalar, shadow } }) => scalar === "float" && !shadow ? TARGETS[dim] ?? null : null), batch: 0, version: 0, offset: 0, driverBatch: 0, driver: -1,
         };
         feeds.set(executable, feed);
     }
@@ -67,7 +72,7 @@ function feedOf(executable: GLExecutable): ProgramFeed {
 /** The draw in work: what its record holds next to the state, and the vertices its arrays are read from and to.
  *  @transient(filled and read inside one draw) */
 const draw = {
-    first: 0, count: 0, base: 0, instances: 0, indexBuffer: 0, indexSize: 0, links: 0, textures: 0, uniforms: 0,
+    first: 0, count: 0, base: 0, instances: 0, indexBuffer: 0, indexSize: 0, links: 0, textures: 0, uniforms: 0, driver: 0,
     firstVertex: 0, lastVertex: 0,
     /** Vertex that is number 0 of every stream. */
     start: 0,
@@ -139,8 +144,28 @@ function describeState(ctx: OpenGLContext, executable: GLExecutable, topology: T
     key[PipelineWord.FLAGS] = flags;
 }
 
+/** The driver block of the draw: two vectors of its own, then two for every texture. @transient(filled and read inside one draw) */
+const driverValues = new Float32Array(8 + 32 * 8);
+const ALPHA_REFERENCE = 4;
+
+/** What a shader has to do with the samples of each texture: the last part of the key, and its numbers in the driver block. */
+function describeTextures(ctx: OpenGLContext, { program, units }: GLExecutable, feed: ProgramFeed, length: number): number {
+    const { frame } = ctx, { links } = frame, size = program.driverBlockSize >>> 2;
+    driverValues.fill(0, 0, size);
+    if (ctx.enableFlags.has(GL_ALPHA_TEST)) driverValues[ALPHA_REFERENCE] = Math.min(1, Math.max(0, ctx.alphaRef));
+    for (let slot = 0, at = 8; slot < units.length; slot++, at += 8) {
+        const texture = ctx.textures.get(links[draw.textures + slot]), flags = samplingFlags(texture);
+        key[length++] = flags;
+        if (flags & BORDER_FLAGS) writeBorder(texture!, driverValues, at);
+        if (flags & TEXTURE_FLAG.lodBias) driverValues[at + 4] = Math.min(15, Math.max(-15, texture!.lodBias));
+    }
+    draw.driver = feed.driver = frame.driverBlock(driverValues, size, feed.driverBatch === frame.batch ? feed.driver : -1);
+    feed.driverBatch = frame.batch;
+    return length;
+}
+
 /** Fills the key and returns its length. The textures are linked already. */
-function describePipeline(ctx: OpenGLContext, executable: GLExecutable, inputCount: number, topology: Topology, lastStride: number): number {
+function describePipeline(ctx: OpenGLContext, executable: GLExecutable, feed: ProgramFeed, topology: Topology, lastStride: number): number {
     describeState(ctx, executable, topology);
     if (topology === Topology.LINE_STRIP || topology === Topology.TRIANGLE_STRIP) key[PipelineWord.STRIP_INDEX] = draw.indexSize;
     key[PipelineWord.STREAMS] = streams.count;
@@ -150,13 +175,11 @@ function describePipeline(ctx: OpenGLContext, executable: GLExecutable, inputCou
         key[PipelineWord.STREAMS]++;
         key[length++] = lastStride;
     }
-    for (let i = 0; i < inputCount; i++) {
+    for (let i = 0; i < feed.inputs.length; i++) {
         const stream = inputs.stream[i];
         key[length++] = packVertexInput(inputs.format[i], stream < 0 ? streams.count : stream, inputs.offset[i]);
     }
-    const { links } = ctx.frame;
-    for (let slot = 0; slot < executable.units.length; slot++) key[length++] = samplingFlags(ctx.textures.get(links[draw.textures + slot]));
-    return length;
+    return describeTextures(ctx, executable, feed, length);
 }
 
 /** WebGPU has one reference value and one pair of masks for both faces. */
@@ -360,7 +383,7 @@ export function drawWithProgram(
     draw.uniforms = defaultBlock(ctx.frame, executable, feed);
     linkResources(ctx, views, executable, feed);
     const topology = outlines ? Topology.LINES : TOPOLOGY_OF[mode] ?? Topology.TRIANGLES;
-    const length = describePipeline(ctx, executable, feed.inputs.length, topology, lastStride);
+    const length = describePipeline(ctx, executable, feed, topology, lastStride);
 
     if (!stencilNeedsTwoDraws(ctx)) { record(ctx, length, ctx.stencilRef); return; }
     const flags = key[PipelineWord.FLAGS] & ~CULLING, culls = key[PipelineWord.FLAGS] & CULLING;
@@ -395,6 +418,7 @@ function record(ctx: OpenGLContext, length: number, stencilReference: number): v
     I[i + CI_PROGRAM_TEXTURES] = draw.textures;
     I[i + CI_PROGRAM_TEXTURE_COUNT] = ctx.frame.linkCount - draw.textures;
     I[i + CI_PROGRAM_UNIFORMS] = draw.uniforms;
+    I[i + CI_PROGRAM_DRIVER] = draw.driver;
     I[i + CI_STENCIL_REF] = Math.min(255, Math.max(0, stencilReference));
     I[i + CI_SCISSOR_X] = ctx.scissorX;
     I[i + CI_SCISSOR_Y] = ctx.scissorY;

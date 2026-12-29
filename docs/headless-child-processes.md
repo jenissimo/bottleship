@@ -17,10 +17,10 @@ What decides it is what the guest DID, observed at run time. Two facts hand the 
 the child (`kernel32 handOffToChild`):
 
 - **The child claimed a titled top-level window** (`window_title`), or put up a
-  **`MessageBox`** (`show_message_box`). There is one screen; the notification that names
-  the tab for the session's image is the child saying it wants it. A message box is a
-  titled top-level window on Windows, and says the same thing — ours is host-served DOM
-  with no HWND, so it arrives as its own message rather than through `window_title`.
+  **`MessageBox`** (`message_box_shown`, and `show_message_box` for a 64-bit program, whose
+  box the page draws). There is one screen; the notification that names the tab for the
+  session's image is the child saying it wants it. A box can have an owner or no caption, so
+  it does not go through `window_title`.
   `Landgen` can reach neither — it has no user32 import at all. This fires while the parent
   is still blocked in its wait, which is the only recovery available there: Warcraft III's
   launcher waits on `war3demo.exe`, and that child never exits; Gothic's `GothicStarter`

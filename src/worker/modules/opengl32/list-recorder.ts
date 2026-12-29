@@ -8,9 +8,10 @@ import type { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { arrayDrawCalls, elementIndices } from "./arrays";
 import { pushF64 } from "./by-value";
 import {
-    attributesWithoutArray, elemSize, gatherVertices, InheritedAttribute, lastIndexMax, lastIndexMin, sequentialIndices, validateClientArrayRange,
+    attributesWithoutArray, gatherVertices, InheritedAttribute, lastIndexMax, lastIndexMin, sequentialIndices, validateClientArrayRange,
 } from "./client-arrays";
-import { GL_INVALID_OPERATION, GL_TEXTURE0 } from "./constants";
+import { canConvert, numberSize, pixelError, pixelLayout, pixelSize, unpackStore } from "./client-pixels";
+import { GL_BITMAP, GL_COLOR_INDEX, GL_INVALID_OPERATION, GL_TEXTURE0 } from "./constants";
 import { VERT_FLOATS, type GLListCommand, type OpenGLContext } from "./context";
 
 export type ListRecorder = (ctx: OpenGLContext, args: number[]) => void;
@@ -147,8 +148,6 @@ function recordAttribute(name: string, [, indexed, count, type]: RegExpExecArray
     };
 }
 
-const GL_BITMAP = 0x1A00;
-const GL_COLOR_INDEX = 0x1900;
 
 /** Where an image call has its pointer, format, type, width, height and depth. */
 const IMAGES: Readonly<Record<string, readonly number[]>> = {
@@ -160,41 +159,40 @@ const IMAGES: Readonly<Record<string, readonly number[]>> = {
  *  @transient(constant) */
 const PROXY_TARGETS: ReadonlySet<number> = new Set([0x8063, 0x8064, 0x8070]);
 
-const PACKED_PIXEL_SIZE: Readonly<Record<number, number>> = {
-    0x8032: 1, 0x8362: 1, // 3_3_2
-    0x8033: 2, 0x8034: 2, 0x8363: 2, 0x8364: 2, 0x8365: 2, 0x8366: 2, // 4_4_4_4, 5_5_5_1, 5_6_5
-    0x8035: 4, 0x8036: 4, 0x8367: 4, 0x8368: 4, // 8_8_8_8, 10_10_10_2
-};
+/** Copies an image without the gaps that the unpack state describes, and with the byte order of the PC. */
+function packedImage(ctx: OpenGLContext, address: number, format: number, type: number, width: number, rows: number): Uint8Array | null {
+    if (!address || width <= 0 || rows <= 0) return null;
+    if (type === GL_BITMAP) return packedBits(ctx, address, width, rows);
+    if (pixelError(ctx, format, type) || !canConvert(format, type)) return null;
+    const memory = ctx.process.getCurrentMemory(), store = unpackStore(ctx);
+    const { start, stride, end } = pixelLayout(width, rows, format, type, store), first = address + start;
+    if (!readable(memory, first, end - start)) return null;
+    const row = width * pixelSize(format, type), image = new Uint8Array(row * rows);
+    for (let y = 0; y < rows; y++) image.set(memory.subarray(first + y * stride, first + y * stride + row), y * row);
+    if (store.swapBytes) swapNumbers(image, numberSize(type));
+    return image;
+}
 
-function componentCount(format: number): number {
-    switch (format) {
-        case 0x1907: case 0x80E0: return 3; // GL_RGB, GL_BGR
-        case 0x1908: case 0x80E1: return 4; // GL_RGBA, GL_BGRA
-        case 0x190A: return 2; // GL_LUMINANCE_ALPHA
-        default: return 1;
+function swapNumbers(bytes: Uint8Array, size: number): void {
+    for (let at = 0; at < bytes.length; at += size) {
+        for (let low = at, high = at + size - 1; low < high; low++, high--) {
+            const byte = bytes[low];
+            bytes[low] = bytes[high];
+            bytes[high] = byte;
+        }
     }
 }
 
-/** Copies an image without the gaps that the unpack state describes. */
-function packedImage(ctx: OpenGLContext, address: number, format: number, type: number, width: number, rows: number): Uint8Array | null {
-    if (!address || width <= 0 || rows <= 0) return null;
-    const memory = ctx.process.getCurrentMemory();
-    const { unpackAlignment: alignment, unpackRowLength, unpackSkipPixels: skip, unpackSkipRows } = ctx;
-    const bits = type === GL_BITMAP ? 1 : (PACKED_PIXEL_SIZE[type] ?? componentCount(format) * elemSize(type)) * 8;
-    const pitch = Math.ceil(((unpackRowLength || width) * bits) / 8 / alignment) * alignment;
-    const first = address + unpackSkipRows * pitch, packed = Math.ceil((width * bits) / 8);
-    if (!readable(memory, first, (rows - 1) * pitch + Math.ceil(((skip + width) * bits) / 8))) return null;
+/** The same for one bit per pixel, the first one highest. */
+function packedBits(ctx: OpenGLContext, address: number, width: number, rows: number): Uint8Array | null {
+    const memory = ctx.process.getCurrentMemory(), { unpackAlignment, unpackRowLength, unpackSkipPixels: skip, unpackSkipRows, unpackLsbFirst } = ctx;
+    const pitch = Math.ceil((unpackRowLength || width) / 8 / unpackAlignment) * unpackAlignment, first = address + unpackSkipRows * pitch, packed = Math.ceil(width / 8);
+    if (!readable(memory, first, (rows - 1) * pitch + Math.ceil((skip + width) / 8))) return null;
     const image = new Uint8Array(packed * rows);
     for (let y = 0; y < rows; y++) {
-        const row = first + y * pitch;
-        if (bits > 1) {
-            const start = row + (skip * bits) / 8;
-            image.set(memory.subarray(start, start + packed), y * packed);
-            continue;
-        }
         for (let x = 0; x < width; x++) {
-            const from = skip + x;
-            if (memory[row + (from >> 3)] & (0x80 >> (from & 7))) image[y * packed + (x >> 3)] |= 0x80 >> (x & 7);
+            const from = skip + x, bit = unpackLsbFirst ? 1 << (from & 7) : 0x80 >> (from & 7);
+            if (memory[first + y * pitch + (from >> 3)] & bit) image[y * packed + (x >> 3)] |= 0x80 >> (x & 7);
         }
     }
     return image;

@@ -1,3 +1,5 @@
+import { WSA } from "./wsa-network";
+
 /** Win32 WSAPROTOCOL_INFO records for the implemented BottleShip providers. */
 export interface WsaProtocol { family: number; type: number; protocol: number; name: string; catalogId: number; }
 export const wsaProtocols: readonly WsaProtocol[] = [
@@ -9,6 +11,24 @@ export const wsaProtocols: readonly WsaProtocol[] = [
     { family: 2, type: 3, protocol: 0, name: "BottleShip RAW/IPv4", catalogId: 6 },
     { family: 23, type: 3, protocol: 0, name: "BottleShip RAW/IPv6", catalogId: 7 },
 ];
+/** What Windows has providers for (Wine: ws2_32 supported_protocols): the family, the type, and the first and the last protocol. */
+const PROVIDERS: readonly (readonly [family: number, type: number, first: number, last: number])[] = [
+    [2, 1, 6, 6], [2, 2, 17, 17], [2, 3, 0, 255], [23, 1, 6, 6], [23, 2, 17, 17], [23, 3, 0, 255],
+    [6, 2, 1000, 1255], [6, 5, 1256, 1256], [6, 5, 1257, 1257], [32, 1, 3, 3],
+];
+/** 0 when socket() and WSASocket() find a provider. 0 as an argument stands for any. Otherwise the error of the first argument that none takes. */
+export function validateSocketTriple(family: number, type: number, protocol: number): number {
+    if (!family && !protocol) return WSA.EINVAL;
+    const ofFamily = PROVIDERS.filter(([given]) => !family || given === family);
+    if (!ofFamily.length) return WSA.EAFNOSUPPORT;
+    const ofType = ofFamily.filter(([, given]) => !type || given === type);
+    if (!ofType.length) return WSA.ESOCKTNOSUPPORT;
+    return ofType.some(([, , first, last]) => !protocol || (protocol >= first && protocol <= last)) ? 0 : WSA.EPROTONOSUPPORT;
+}
+/** The record of a socket's protocol. A raw socket has any protocol. */
+export function protocolOf({ af, type, protocol }: { readonly af: number; readonly type: number; readonly protocol: number }): WsaProtocol | undefined {
+    return wsaProtocols.find(entry => entry.family === af && entry.type === type && (entry.protocol === protocol || type === 3));
+}
 export function protocolInfoSize(wide: boolean): number { return 116 + (wide ? 512 : 256); }
 export function protocolInfo(entry: WsaProtocol, wide: boolean): Uint8Array {
     const output = new Uint8Array(protocolInfoSize(wide)), view = new DataView(output.buffer);
