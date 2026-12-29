@@ -1,10 +1,12 @@
 /** Runs every case on WebGL2 and, translated, on WebGPU, and compares the pixels. */
 
+import { assembleProgram } from "../../src/worker/modules/opengl32/arb";
 import {
     BIND_GROUP_TEXTURES, BIND_GROUP_UNIFORMS, BINDING_DEFAULT_BLOCK, BINDING_DRIVER, compileShader, componentOffsets, linkProgram,
-    STAGE_BIT, vertexModuleText, type LinkedProgram,
+    STAGE_BIT, vertexModuleText, type LinkedProgram, type ShaderStage, type ShaderUnit,
 } from "../../src/worker/modules/opengl32/glsl";
-import { DIFFERENTIAL_CASES, FULLSCREEN, type DifferentialCase } from "./cases";
+import { ASSEMBLY_CASES } from "./assembly-cases";
+import { DIFFERENTIAL_CASES, FULLSCREEN, type DifferentialCase, type UniformValue } from "./cases";
 
 const SIZE = 8;
 const IMAGE = 8;
@@ -124,6 +126,7 @@ function runReference(test: DifferentialCase): Reference {
         gl.enableVertexAttribArray(location);
         gl.vertexAttribPointer(location, size, type, false, 0, 0);
     }
+    gl.clearBufferfv(gl.COLOR, 0, [0, 0, 0, 0]);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     const pixels = new Float32Array(SIZE * SIZE * 4);
     gl.readPixels(0, 0, SIZE, SIZE, gl.RGBA, gl.FLOAT, pixels);
@@ -136,14 +139,31 @@ function runReference(test: DifferentialCase): Reference {
 
 let device: GPUDevice;
 
-function translate(test: DifferentialCase): LinkedProgram {
-    const extensions = ["GL_ARB_texture_rectangle"];
-    const vertex = compileShader("vertex", test.vertex ?? FULLSCREEN, { extensions });
-    const fragment = compileShader("fragment", test.source, { extensions });
-    if (!vertex.unit || !fragment.unit) throw new Error(`compile: ${vertex.log}${fragment.log}`);
-    const { program, log } = linkProgram([vertex.unit, fragment.unit]);
+function assembled(stage: ShaderStage, text: string, test: DifferentialCase, uniforms: Record<string, UniformValue>): ShaderUnit {
+    const { program, log } = assembleProgram(stage, text);
+    if (!program) throw new Error(`assemble: ${log}`);
+    uniforms[program.parameterArray] = program.parameters.flatMap(({ count, source }): readonly number[] => {
+        if (source.kind === "constant") return source.value;
+        if (source.kind !== "state") return test.uniforms![source.kind].slice(source.index * 4, (source.index + count) * 4);
+        const value = test.state?.[source.name];
+        if (!value) throw new Error(`no value for ${source.name}`);
+        return value;
+    });
+    return program.unit;
+}
+
+/** The linked program and the values of its uniforms, those of an assembly program included. */
+function translate(test: DifferentialCase): { program: LinkedProgram; uniforms: Readonly<Record<string, UniformValue>> } {
+    const uniforms: Record<string, UniformValue> = { ...test.uniforms, gl_ModelViewProjectionMatrix: test.uniforms?.mvp ?? [] };
+    const units = ([["vertex", test.vertex ?? FULLSCREEN], ["fragment", test.source]] as const).map(([stage, text]) => {
+        if (text.startsWith("!!")) return assembled(stage, text, test, uniforms);
+        const { unit, log } = compileShader(stage, text, { extensions: ["GL_ARB_texture_rectangle"] });
+        if (!unit) throw new Error(`compile: ${log}`);
+        return unit;
+    });
+    const { program, log } = linkProgram(units);
     if (!program) throw new Error(`link: ${log}`);
-    return program;
+    return { program, uniforms };
 }
 
 function uniformBuffer(data: ArrayBuffer): GPUBuffer {
@@ -219,7 +239,7 @@ async function runTranslated(program: LinkedProgram, test: DifferentialCase, fli
         return Object.fromEntries(overrides.filter(name => name in values).map(name => [name, values[name]]));
     };
     const shader = (code: string): GPUShaderModule => device.createShaderModule({ code });
-    const classes = program.vertexInputs.map(({ attribute }) => program.attributes.find(({ location }) => location === attribute)?.name === "cell" ? "int" as const : "float" as const);
+    const classes = program.vertexInputs.map(({ attribute }) => program.attributes.find(({ location }) => location === attribute)?.name.match(/^(cell|gl_Vertex)$/) ? "int" as const : "float" as const);
     const pipeline = device.createRenderPipeline({
         layout: device.createPipelineLayout({ bindGroupLayouts: [uniformLayout, textureLayout] }),
         vertex: {
@@ -288,7 +308,7 @@ function difference(got: Float32Array, want: Float32Array, tolerance: number): s
 async function runCase(test: DifferentialCase): Promise<string[]> {
     const { pixels, offsets } = runReference(test);
     if (new Set(pixels).size === 1) return ["the reference is one flat value, so the case shows nothing"];
-    const program = translate(test);
+    const { program, uniforms } = translate(test);
     const problems: string[] = [];
     for (const { entries } of program.blocks) for (const entry of entries) {
         const want = offsets.get(entry.name);
@@ -297,7 +317,7 @@ async function runCase(test: DifferentialCase): Promise<string[]> {
     }
     for (const flipped of [false, true]) {
         device.pushErrorScope("validation");
-        const result = await runTranslated(program, test, flipped).catch(error => String(error));
+        const result = await runTranslated(program, { ...test, uniforms }, flipped).catch(error => String(error));
         const error = await device.popErrorScope();
         const problem = error?.message ?? (typeof result === "string" ? result : difference(result, pixels, test.tolerance ?? 1e-4));
         if (problem) problems.push(`${flipped ? "texture target" : "default framebuffer"}: ${problem}`);
@@ -317,7 +337,7 @@ async function run(): Promise<unknown> {
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, target, 0);
     gl.viewport(0, 0, SIZE, SIZE);
     const results: { name: string; problems: string[] }[] = [];
-    for (const test of DIFFERENTIAL_CASES) {
+    for (const test of [...DIFFERENTIAL_CASES, ...ASSEMBLY_CASES]) {
         results.push({ name: test.name, problems: await runCase(test).catch(error => [String(error)]) });
     }
     return { adapter: `${adapter.info.vendor} ${adapter.info.architecture}`, results };
