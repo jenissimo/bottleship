@@ -2,7 +2,8 @@ import type { Process } from '../../core/process';
 import type { ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
 import { System } from '../../core/system';
 import { trySocketFileEx } from './socket-file-io';
-import type { VfsFileHandle } from '../../runtime/filesystem/vfs';
+import { FileObject } from '../../winapi/kernel32/file-object';
+import { SHARE_READ } from '../../winapi/kernel32/file-sharing';
 
 interface PendingRead { handle: number; thread: number; overlapped: number; cancel(): void; }
 interface ReadState { generation: number; pending: Set<PendingRead>; }
@@ -49,9 +50,10 @@ export function installReadFileEx(exports: Record<string, ThunkImplementation>):
             address > 0 && process.addressSpace.validateRange(address, size, permission);
         if (!valid(overlapped, 20, 'rw') || (length > 0 && !valid(buffer, length, 'w'))) return fail(998);
         if (!routine) return fail(87);
-        const wrapper = system.resourceProvider.getFileHandle(handle) as { vfsHandle?: VfsFileHandle } | null;
-        const file = wrapper?.vfsHandle; if (!file) return fail(6);
-        if (!(file.access & (0x80000000 | 1))) return fail(5);
+        const opened = system.resourceProvider.getFileHandle(handle);
+        if (!(opened instanceof FileObject)) return fail(6);
+        if (!(opened.rights & SHARE_READ)) return fail(5);
+        const file = opened.vfsHandle;
         const memory = process.getCurrentMemory(), view = new DataView(memory.buffer, memory.byteOffset, memory.byteLength);
         const offset = view.getUint32(overlapped + 8, true) + view.getUint32(overlapped + 12, true) * 0x100000000;
         if (!Number.isSafeInteger(offset)) return fail(87);

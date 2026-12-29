@@ -6,6 +6,7 @@ import { WwtWallClock } from "../../src/worker/wwt/wall-clock";
 import { WwtCpu } from "../../src/worker/wwt/cpu";
 import { installWwtHypercall } from "../../src/worker/wwt/hypercall";
 import { GUEST_CPU_SIGNATURE, guestProcessorCount } from "../../src/worker/core/guest-cpu-identity";
+import { runGuest } from "./helpers/run-guest";
 
 const GUEST_LIMIT = 4 << 20;
 const PARK = 0x20000;
@@ -385,7 +386,7 @@ describe("fast ABI11 in the BottleShip runtime", () => {
             core.reg32[0] = 1;
             core.reg32[4] = STACK;
             core.instruction_pointer[0] = PARK;
-            for (let slices = 0; !core.in_hlt[0] && slices < 64; slices++) core.main_loop();
+            runGuest(core, () => core.in_hlt[0] !== 0);
             expect(core.reg32[6]).toBe(GUEST_CPU_SIGNATURE);
             expect((core.reg32[7] >>> 16) & 0xff).toBe(guestProcessorCount());
             expect((core.reg32[0] >>> 26) + 1).toBe(guestProcessorCount());
@@ -421,7 +422,7 @@ describe("fast ABI11 in the BottleShip runtime", () => {
                 core.io.register_write(0xb077, null, undefined, undefined, () => { throw new Error("declined"); });
                 core.reg32[4] = STACK;
                 core.instruction_pointer[0] = PARK;
-                for (let slices = 0; !core.in_hlt[0] && slices < 64; slices++) core.main_loop();
+                runGuest(core, () => core.in_hlt[0] !== 0);
                 return {
                     sum: core.reg32[3], esp: core.reg32[4], byHost: core.getTranslationStats().contract.integerThunks,
                     served: view.getUint32(page + 0x2000 + strlen * 4, true), all: view.getUint32(page + 0xc, true),
@@ -465,7 +466,7 @@ describe("fast ABI11 in the BottleShip runtime", () => {
             core.io.register_write(0xb077, null, undefined, undefined, () => { throw new Error("declined"); });
             core.reg32[4] = STACK;
             core.instruction_pointer[0] = PARK;
-            for (let slices = 0; !core.in_hlt[0] && slices < 64; slices++) core.main_loop();
+            runGuest(core, () => core.in_hlt[0] !== 0);
             expect(view.getFloat64(data + 16, true)).toBe(Math.sin(Math.pow(1.7, 2.3) + 1.7));
             expect(core.reg32[4]).toBe(STACK);
             expect([pow, sin].map(handler => view.getUint32(page + 0x2000 + handler * 4, true))).toEqual([1, 1]);

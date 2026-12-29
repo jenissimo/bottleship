@@ -4,6 +4,8 @@ import { windows } from '../../src/worker/modules/user32/shared-state';
 import { createDialogExports } from '../../src/worker/modules/user32/dialog';
 import { System } from '../../src/worker/core/system';
 import { WindowManager } from '../../src/worker/runtime/windowing/window-manager';
+import { windowGuest32 } from '../../src/worker/modules/user32/window-screen';
+import { deliver, resetSentMessages } from '../../src/worker/winapi/user32/sent-messages';
 
 const tick = (ms = 20) => new Promise<void>(r => setTimeout(r, ms));
 const WM_INITDIALOG = 0x0110;
@@ -56,7 +58,7 @@ async function settle(inv: Invocation[]): Promise<void> {
     }
 }
 
-describe('a modal dialog loop that runs out of messages', () => {
+describe('a modal dialog loop', () => {
     beforeEach(() => {
         resetDialogPumps();
         savedProcess = system.process;
@@ -68,10 +70,18 @@ describe('a modal dialog loop that runs out of messages', () => {
 
     afterEach(() => {
         resetDialogPumps();
+        resetSentMessages();
         windows.clear();
         for (const [hwnd, window] of savedWindows) windows.set(hwnd, window);
         system.windowManager = savedWindowManager;
         system.process = savedProcess;
+    });
+
+    test('runs what another thread has sent before what is in the queue', async () => {
+        const { invocations, dialogHwnd } = runOwnedDialog(false);
+        deliver(windowGuest32, system.scheduler.getCurrentThreadId(), { hwnd: dialogHwnd, message: WM_USER + 1, wParam: 2, lParam: 3 });
+        await settle(invocations);
+        expect(invocations.map(i => i.args).filter(([, message]) => message! >= WM_USER)).toEqual([[dialogHwnd, WM_USER + 1, 2, 3], [dialogHwnd, WM_USER, 0, 0]]);
     });
 
     test('sends WM_ENTERIDLE(MSGF_DIALOGBOX, hDlg) to the owner once per idle stretch', async () => {

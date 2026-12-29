@@ -1,6 +1,9 @@
 /** What moving, showing, hiding and destroying a window of an i386 program does to the flat overlay and everything else that we keep for it. */
+import { hypercallDataManager } from '../../core/cpu/hypercall-data';
 import { System } from '../../core/system';
+import { resolveHleExportAddress } from '../../core/thunking/export-resolver';
 import { refreshHostView } from '../../runtime/windowing/host-view-policy';
+import type { Called } from '../../winapi/user32/sending';
 import type { WindowGuest, WindowScreen } from '../../winapi/user32/user-guest';
 import { UserGuest32 } from '../../winapi/user32/user-guest32';
 import { clearMciWndState } from '../msvfw32-mciwnd';
@@ -78,6 +81,19 @@ class WindowGuest32 extends UserGuest32 implements WindowGuest {
     }
 
     forget(hwnd: number): void { finalizeWindowDestroy(hwnd); }
+
+    pause(event: number, timeoutMs: number): Called {
+        return { address: resolveHleExportAddress(System.getInstance().process?.dispatcher, 'kernel32', 'WaitForSingleObject'), args: [event, timeoutMs] };
+    }
+
+    interrupt(thread: number): void {
+        const { scheduler, windowManager } = System.getInstance();
+        // PeekMessage does not reach us while its flag says that there is nothing.
+        hypercallDataManager.updateMessageQueueFlag(true);
+        windowManager.interruptWait(thread);
+        scheduler.wakeMessageWaiters(thread);
+        scheduler.wakeEarlyFromIdleYield();
+    }
 }
 
 // @transient(holds the call being answered, and only until it is answered)

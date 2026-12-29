@@ -22,6 +22,7 @@ import {
 import { clearTextureSubresourceSurfaces, releaseSurfaceMetadata, surfaceMeta, type SurfaceMeta } from "../../src/worker/modules/d3d9/resource-registry";
 import { resetD3D9SharedState, restoreVTables } from "../../src/worker/modules/d3d9/shared-state";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
+import { runGuest } from "./helpers/run-guest";
 
 const asset = (path: string) => Bun.file(new URL(`../../public/${path}`, import.meta.url)).arrayBuffer();
 const RAM = 4 << 20, STACK = 0x40000, DONE = 0x21000, GATES = 0x22000;
@@ -102,7 +103,7 @@ async function guest(inGuestCode: boolean) {
             view.setUint32(STACK - 4, self, true);
             cpu.reg32.set([method, 0x0c0c0c0c, 0x0d0d0d0d, 0x0b0b0b0b, STACK - 8, 0x0e0e0e0e, 0x51515151, 0x71717171]);
             cpu.instruction_pointer[0] = stubs.get(FN[method]!)!;
-            for (let i = 0; i < 8 && answer === null; i++) cpu.main_loop();
+            runGuest(cpu, () => answer !== null);
             expect(cpu.reg32[4]! >>> 0).toBe(STACK);
             expect([1, 3, 5, 6, 7].map((r) => cpu.reg32[r]! >>> 0))
                 .toEqual([0x0c0c0c0c, 0x0b0b0b0b, 0x0e0e0e0e, 0x51515151, 0x71717171]);

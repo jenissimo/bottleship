@@ -239,6 +239,8 @@ interface DrawItemTarget {
 export interface DirectThunkReturn {
     returnAddr: number;
     postEsp: number;
+    /** Where the stack of each call begins. Without it a call begins where the last one has ended. */
+    entryEsp?: number;
 }
 
 /**

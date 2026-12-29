@@ -41,6 +41,7 @@ import { hookRegistry } from "./hooks";
 import { resetSehDispatchState } from "./seh-dispatch";
 import { namedObjects } from "../modules/kernel32/named-objects";
 import { hasWaitingModalPump } from "../modules/user32/modal-dialog-state";
+import { hasSentMessages } from "../winapi/user32/sent-messages";
 import { hypercallDataManager } from "./cpu/hypercall-data";
 import { sessionState, type SessionResetFailure } from "./session-state";
 import type { PointerClipRect } from "./pointer-policy";
@@ -518,7 +519,7 @@ export class System {
 
     initialize(process: Process): void {
         this.process = process;
-        hypercallDataManager.setNonqueuedMessageProbe(() => hasApartmentCalls(this.process));
+        hypercallDataManager.setNonqueuedMessageProbe(() => hasApartmentCalls(this.process) || hasSentMessages());
         this.scheduler.initialize(process);
         this.videoRouting.reset();
 

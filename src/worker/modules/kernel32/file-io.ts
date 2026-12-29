@@ -5,28 +5,23 @@
  */
 
 import { ERROR_NO_SYSTEM_RESOURCES } from '../../core/thunking/thunk-errors';
-import { type HleDispatcher, ThunkImplementation, ThunkResult, DeferredWrite } from '../../core/thunking/thunk-dispatcher';
-import { Logger, LogCategory, LogLevel } from '../../core/logger';
+import { type HleDispatcher, ThunkImplementation, ThunkResult } from '../../core/thunking/thunk-dispatcher';
+import { Logger, LogCategory } from '../../core/logger';
 import { registerFileIoCommExports } from './file-io-comm';
 import { registerFileIoConsoleExports, ConsoleDeviceHandle, isConsoleDeviceHandle } from './file-io-console';
 import { registerFileIoVolumeExports } from './file-io-volume';
 import { registerFileIoPathExports } from './file-io-path';
 import { readStringA, readStringW, setFileApisAnsi } from './file-io-strings';
-import { MemoryGuard } from '../../core/memory/mem-guard';
 import { Mem } from '../../core/memory/mem-accessor';
 import { objectCodecs } from '../../savestate/object-codecs';
 import type { CaptureContext, RestoreContext } from '../../savestate/participant';
 import { System } from '../../core/system';
-import { Process } from '../../core/process';
 import { VfsFileHandle, type VfsEntry } from '../../runtime/filesystem/vfs';
-import { EmulatorConfig } from '../../core/emulator-config-manager';
-import { getCodePageDecoder } from '../codepage-utils';
 import { namedObjects } from './named-objects';
 import { forgetClosedToolhelpSnapshot } from './process/process';
-import { LARGE_IO_TRACE_ENABLED, traceLargeRead } from '../../core/diagnostics/large-io-trace';
 import { ioTraceRing } from '../../core/debug/io-trace-ring';
 import { hypercallDataManager } from '../../core/cpu/hypercall-data';
-import { postFileIoCompletion, abandonIoCompletionWaiters, dissociateIoCompletionHandle } from './sync';
+import { abandonIoCompletionWaiters, dissociateIoCompletionHandle } from './sync';
 import { cancelWsaIo, hasWsaSocket, getWsaNativeSocketTable } from '../wsa-stub-shared';
 import { trySocketFileIo, cancelSocketFileIo } from './socket-file-io';
 import { installReadFileEx, cancelFileReadEx } from './file-io-ex';
@@ -43,117 +38,8 @@ import { FIND_EXPORTS, type FindHandle } from '../../winapi/kernel32/find';
 import { FILE_MOVE_EXPORTS } from '../../winapi/kernel32/moves';
 import { FILE_NAME_EXPORTS } from '../../winapi/kernel32/names';
 import { OPEN_FILE_EXPORTS, seekTo } from '../../winapi/kernel32/open-files';
-
-// @transient(diagnostics)
-const readFileFirstLogged = new Set<number>();
-// @transient(diagnostics)
-let shortReadLogCount = 0;
-// A handle whose file position is driven from two threads is a race the guest can only
-// win by serialising itself: SetFilePointer and ReadFile are separate calls, and our
-// scheduler preempts between them. Reported once per handle — the pair reads the wrong
-// offset and the caller sees plausible-looking garbage, not an error.
-// @transient(diagnostics)
-const readFileLastThread = new Map<number, number>();
-// @transient(diagnostics)
-let sharedHandleLogCount = 0;
-function noteReadFileThread(hFile: number, path: string): void {
-    const tid = System.getInstance().scheduler.getCurrentThread()?.id ?? 0;
-    const prev = readFileLastThread.get(hFile);
-    if (prev === undefined) { readFileLastThread.set(hFile, tid); return; }
-    if (prev !== tid && sharedHandleLogCount < 20) {
-        sharedHandleLogCount++;
-        Logger.warn(LogCategory.KERNEL32,
-            `[SHAREDHANDLE] h=0x${hFile.toString(16)} "${path}" read from T${prev} and T${tid}`);
-    }
-    readFileLastThread.set(hFile, tid);
-}
-
-const RW_RASTER_NAMES: Record<number, string> = {
-    0x0100: "1555",
-    0x0200: "565",
-    0x0300: "4444",
-    0x0400: "LUM8",
-    0x0500: "8888",
-    0x0600: "888",
-};
-
-function normalizeWinPath(path: string): string {
-    return path.toLowerCase().replace(/\//g, "\\");
-}
-
-function isCapsDatPath(path: string): boolean {
-    return normalizeWinPath(path).endsWith("caps.dat");
-}
-
-function isTxdImgPath(path: string): boolean {
-    return normalizeWinPath(path).endsWith("txd.img");
-}
-
-function logCapsDatDwords(tag: string, mem: Uint8Array, bufOffset: number, byteLen: number): void {
-    if (byteLen < 4 || bufOffset + 4 > mem.length) return;
-    const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-    const count = Math.min(4, Math.floor(byteLen / 4));
-    const parts: string[] = [];
-    for (let i = 0; i < count; i++) {
-        const v = view.getUint32(bufOffset + i * 4, true);
-        const rw = RW_RASTER_NAMES[v & 0x0f00] ?? "?";
-        parts.push(`0x${v.toString(16)}(${rw})`);
-    }
-    Logger.log(LogCategory.KERNEL32, `CAPS.DAT ${tag}: [${parts.join(", ")}] (bake ref: 0x500, 0x600, 0x100, 0x500)`);
-}
-
-/**
- * Mirror the CONTENT of a guest write to a log/error file into our own log.
- *
- * Gated on `isConsoleEnabled`, NOT `isEnabled`: the latter answers true whenever a log
- * stream is attached, which the harness does for a whole session — so the slice + codepage
- * decode would run per WriteFile in exactly the windows where the frame tail is measured
- * (Far Cry appends Log.txt continuously). Explicit error files stay loud at NORMAL, routine
- * .log/.txt content is VERBOSE.
- */
-export function logGuestWriteContent(filename: string, mem: Uint8Array, lpBuffer: number, byteCount: number): void {
-    if (byteCount <= 0 || byteCount >= 32768) return;
-    const fnLower = filename.toLowerCase();
-    const isErrorText = fnLower.endsWith('.err') || fnLower.includes('blizzarderror');
-    if (!isErrorText && !fnLower.endsWith('.log') && !fnLower.endsWith('.txt')) return;
-    const contentLevel = isErrorText ? LogLevel.NORMAL : LogLevel.VERBOSE;
-    if (!Logger.isConsoleEnabled(LogCategory.KERNEL32, contentLevel)) return;
-    try {
-        const logData = mem.slice(lpBuffer, lpBuffer + byteCount);
-        const logText = getCodePageDecoder(EmulatorConfig.getInstance().ansiCodePage).decode(logData);
-        const label = fnLower.endsWith('.log') ? 'LOG' : fnLower.endsWith('.err') ? 'ERR' : 'TXT';
-        const message = `WriteFile ${label} content: "${logText.trimEnd()}"`;
-        if (isErrorText) Logger.log(LogCategory.KERNEL32, message);
-        else Logger.verbose(LogCategory.KERNEL32, message);
-    } catch { /* ignore decode errors */ }
-}
-
-const STATUS_PENDING = 0x103;
-const STATUS_END_OF_FILE = 0xC0000011;
-const ERROR_HANDLE_EOF = 38;
-
-/**
- * A completed read/write as the I/O manager accounts it on the file object (WRK io/read.c,
- * io/write.c, iosubs.c IopCompleteRequest). Fast I/O on a cached synchronous file object
- * bypasses the IRP and leaves the event alone; an IRP clears it, and only a successful
- * completion sets it again: for an overlapped handle with its own hEvent that event is set
- * instead. An end-of-file read is an error status, so it leaves the event clear.
- */
-function noteIo(file: FileObject, hFile: number, status: 'ok' | 'eof', hasUserEvent: boolean): void {
-    if (file.fastIo) return;
-    file.ioSignaled = false;
-    if (status !== 'ok') return;
-    if (!file.noBuffering) file.cacheMapped = true;
-    if (hasUserEvent && file.overlapped) return;
-    file.ioSignaled = true;
-    System.getInstance().scheduler.signalExternalWaitable(hFile);
-}
-/** Guest memory as it is after an await. */
-function currentView(): Uint8Array {
-    const view = Mem.getView();
-    if (!view) throw new Error("Guest memory unavailable");
-    return view;
-}
+import { noteTransfer, TRANSFER_EXPORTS } from '../../winapi/kernel32/transfers';
+import { SHARE_READ } from '../../winapi/kernel32/file-sharing';
 
 // A wait on a file handle waits on FILE_OBJECT.Event (the File type's DefaultObject).
 registerExternalWaitable('file', (handle) => {
@@ -253,9 +139,7 @@ const fileIoModule = (() => {
     const ERROR_INVALID_HANDLE = 6;
     const ERROR_INVALID_PARAMETER = 87;
     const ERROR_ALREADY_EXISTS = 183;
-    const ERROR_SEEK = 25;
     const ERROR_NOACCESS = 998;
-    const ERROR_IO_DEVICE = 1117;
     const ERROR_NOT_FOUND = 1168;
 
     const namedFileMappings = new Map<string, { handle: number; mapping: FileMappingObject }>();
@@ -327,14 +211,6 @@ const fileIoModule = (() => {
             if (written <= 0) break;
             off += written;
         }
-    };
-
-    const writeUint16 = (addr: number, value: number): void => {
-        Mem.writeBytes(addr, new Uint8Array([value & 0xff, (value >>> 8) & 0xff]));
-    };
-
-    const writeUint8 = (addr: number, value: number): void => {
-        Mem.writeBytes(addr, new Uint8Array([value & 0xff]));
     };
 
     exports['GetStdHandle'] = (ctx, mem, args) => {
@@ -445,6 +321,7 @@ const fileIoModule = (() => {
     registerFileIoConsoleExports(exports);
     Object.assign(exports, exports32<FileGuest32>({
         ...FILE_NAME_EXPORTS, ...DIRECTORY_EXPORTS, ...FILE_ATTRIBUTE_EXPORTS, ...FIND_EXPORTS, ...FILE_MOVE_EXPORTS, ...CREATE_FILE_EXPORTS, ...OPEN_FILE_EXPORTS,
+        ...TRANSFER_EXPORTS,
     }, fileGuest32));
     registerFileIoVolumeExports(exports);
     registerFileIoPathExports(exports);
@@ -625,508 +502,11 @@ const fileIoModule = (() => {
 
     installReadFileEx(exports);
 
-    exports['ReadFile'] = (ctx, mem, args) => {
-        const socketResult = trySocketFileIo('read', args);
-        if (socketResult !== null) return socketResult;
-        const hFile = args[0];
-        const lpBuffer = args[1];
-        const nNumberOfBytesToRead = (args[2] >>> 0) as number;
-        const lpNumberOfBytesRead = args[3] >>> 0;
-        const lpOverlapped = args[4];
-        if (lpNumberOfBytesRead) {
-            if (!System.getInstance().process?.addressSpace.validateRange(lpNumberOfBytesRead, 4, 'w')) {
-                System.getInstance().scheduler.setLastError(998); // ERROR_NOACCESS
-                return 0;
-            }
-            Mem.writeUint32(lpNumberOfBytesRead, 0);
-        }
-
-        const espEntry = ctx.esp;
-        const eipEntry = ctx.eip;
-        const retSlot = espEntry;
-
-        const STACK_LO = 0x00080000;
-        const STACK_HI = 0x00100000;
-        const isStackPtr = (p: number) => p >= STACK_LO && p < STACK_HI;
-        const rangesOverlap = (a0: number, a1: number, b0: number, b1: number) => a0 < b1 && b0 < a1;
-        const fmtPtr = (x: number) => "0x" + (x >>> 0).toString(16);
-
-        const bufInStack = isStackPtr(lpBuffer);
-        const retInBuf = rangesOverlap(lpBuffer, (lpBuffer + nNumberOfBytesToRead) >>> 0, retSlot, (retSlot + 4) >>> 0);
-
-        // Watch return slot and args (24 bytes total: ret addr + 5 args)
-        const watchHandle = Mem.pushWriteWatchRange(espEntry, (espEntry + 24) >>> 0, `ReadFile[h=0x${hFile.toString(16)},buf=0x${lpBuffer.toString(16)}]`);
-
-        if (bufInStack) {
-            Logger.verbose(LogCategory.KERNEL32, `[ReadFile] stack buffer! buf=${fmtPtr(lpBuffer)} size=${nNumberOfBytesToRead} retSlot=${fmtPtr(retSlot)} retInBuf=${retInBuf}`);
-        }
-
-        // Parse OVERLAPPED structure if provided
-        let overlappedOffset = -1;  // file offset from OVERLAPPED, -1 = use current position
-        let overlappedHEvent = 0;
-        if (lpOverlapped && lpOverlapped + 20 <= mem.length) {
-            const ovView = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-            overlappedOffset = ovView.getUint32(lpOverlapped + 8, true);  // Offset (low 32 bits)
-            // OffsetHigh at +12 ignored (files > 4GB not supported)
-            overlappedHEvent = ovView.getUint32(lpOverlapped + 16, true);  // hEvent
-            Logger.log(LogCategory.KERNEL32,
-                `ReadFile OVERLAPPED: h=0x${hFile.toString(16)} offset=${overlappedOffset}, hEvent=0x${overlappedHEvent.toString(16)}`);
-        }
-
-        Logger.verbose(LogCategory.KERNEL32,
-            `ReadFile(h=0x${hFile.toString(16)}, buf=${fmtPtr(lpBuffer)}, size=${nNumberOfBytesToRead}, bytesReadPtr=${fmtPtr(lpNumberOfBytesRead)})`);
-
-        /** Signal overlapped completion: write Internal/InternalHigh fields and SetEvent. */
-        /** Returns true when the read failed at end of file (overlapped form only). */
-        const signalOverlapped = (bytesRead: number): boolean => {
-            const atEof = bytesRead === 0 && nNumberOfBytesToRead > 0;
-            const fast = fileHandle instanceof FileObject && fileHandle.fastIo;
-            if (fileHandle instanceof FileObject) noteIo(fileHandle, hFile, atEof ? 'eof' : 'ok', overlappedHEvent !== 0);
-            if (!lpOverlapped || lpOverlapped + 20 > mem.length) return false;
-            const freshMem = Mem.getView() || mem;
-            const ovView = new DataView(freshMem.buffer, freshMem.byteOffset, freshMem.byteLength);
-            if (atEof) {
-                // kernel32 ReadFile (ReactOS kernel32/client/file/rw.c) stores STATUS_PENDING in Internal before
-                // NtReadFile and fails STATUS_END_OF_FILE with ERROR_HANDLE_EOF; only fast I/O writes the IOSB back.
-                ovView.setUint32(lpOverlapped, fast ? STATUS_END_OF_FILE : STATUS_PENDING, true);
-                if (fast) {
-                    ovView.setUint32(lpOverlapped + 4, 0, true);
-                    if (overlappedHEvent) System.getInstance().scheduler.setEvent(overlappedHEvent);
-                }
-                System.getInstance().scheduler.setLastError(ERROR_HANDLE_EOF);
-                return true;
-            }
-            ovView.setUint32(lpOverlapped, 0, true);            // Internal = STATUS_SUCCESS (0)
-            ovView.setUint32(lpOverlapped + 4, bytesRead, true); // InternalHigh = bytes transferred
-            if (overlappedHEvent) {
-                System.getInstance().scheduler.setEvent(overlappedHEvent);
-            }
-            // A handle bound to a completion port also gets a packet: that, not the
-            // event, is what an I/O worker pool is waiting on.
-            postFileIoCompletion(hFile, bytesRead, lpOverlapped);
-            return false;
-        };
-
-        const cleanup = () => {
-            Mem.popWriteWatchRange(watchHandle);
-        };
-
-        // Handle standard file handles (stdin/stdout/stderr)
-        if (hFile === 0 || hFile === 1 || hFile === 2) {
-            if (hFile === 0) {
-                if (lpNumberOfBytesRead) {
-                    const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-                    view.setUint32(lpNumberOfBytesRead, 0, true);
-                }
-                cleanup();
-                return 1;
-            }
-            System.getInstance().scheduler.setLastError(ERROR_INVALID_HANDLE);
-            cleanup();
-            return 0;
-        }
-
-        const resourceProvider = System.getInstance().resourceProvider;
-        const fileHandle = resourceProvider.getFileHandle(hFile);
-
-        if (!fileHandle) {
-            System.getInstance().scheduler.setLastError(ERROR_INVALID_HANDLE);
-            cleanup();
-            return 0;
-        }
-
-        const vfs = System.getInstance().fileSystem;
-        // Seek to overlapped offset if specified
-        if (overlappedOffset >= 0 && !isConsoleDeviceHandle(fileHandle)) {
-            vfs.setPosition((fileHandle as FileObject).vfsHandle, overlappedOffset, 0);
-        }
-
-        // Fast path: try sync read first
-        if (!isConsoleDeviceHandle(fileHandle) && lpBuffer + nNumberOfBytesToRead <= mem.length) {
-            const bytesReadSync = vfs.readIntoSync((fileHandle as FileObject).vfsHandle, mem, lpBuffer, nNumberOfBytesToRead, "park-preferred");
-            if (bytesReadSync !== null) {
-                if (lpNumberOfBytesRead) {
-                    const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-                    view.setUint32(lpNumberOfBytesRead, bytesReadSync, true);
-                }
-                const vfsHandle = (fileHandle as FileObject).vfsHandle;
-                noteReadFileThread(hFile, vfsHandle?.path ?? "?");
-                if (vfsHandle?.path.toLowerCase().endsWith("casa.mmp")) {
-                    Logger.log(LogCategory.KERNEL32, 
-                        `ReadFile casa.mmp: h=0x${hFile.toString(16)} buf=0x${lpBuffer.toString(16)} ` +
-                        `size=${nNumberOfBytesToRead} read=${bytesReadSync} pos=${vfsHandle.position - bytesReadSync}`);
-                }
-                if (!readFileFirstLogged.has(hFile)) {
-                    readFileFirstLogged.add(hFile);
-                    Logger.log(LogCategory.KERNEL32,
-                        `ReadFile first: h=0x${hFile.toString(16)} file="${vfsHandle?.path ?? '?'}" read=${bytesReadSync}/${nNumberOfBytesToRead} pos=${vfsHandle.position - bytesReadSync}`);
-                } else {
-                    Logger.verbose(LogCategory.KERNEL32,
-                        `ReadFile OK (fastSync): h=0x${hFile.toString(16)} read=${bytesReadSync}/${nNumberOfBytesToRead}`);
-                }
-                if (vfsHandle && isCapsDatPath(vfsHandle.path)) {
-                    const readPos = vfsHandle.position - bytesReadSync;
-                    if (readPos === 0 && bytesReadSync >= 4) {
-                        logCapsDatDwords("read", mem, lpBuffer, Math.min(16, bytesReadSync));
-                    }
-                }
-                if (vfsHandle && isTxdImgPath(vfsHandle.path) && bytesReadSync < nNumberOfBytesToRead) {
-                    Logger.warn(LogCategory.KERNEL32,
-                        `txd.img short read: wanted=${nNumberOfBytesToRead} got=${bytesReadSync} ` +
-                        `pos=${vfsHandle.position - bytesReadSync} (corrupt cache / partial overlay?)`);
-                }
-                // BottleShip diag: any short sync read on a package/code file — a short read of a .u/.unr
-                // truncates the linker's export load (→ a class resolves NULL → "Empty class"). XIII dies
-                // on `engine.InteractionMaster`; this catches whether reading engine.u (etc.) short-reads.
-                if (vfsHandle && bytesReadSync < nNumberOfBytesToRead && /\.(u|unr|uax|utx|usx|ukx)$/i.test(vfsHandle.path)) {
-                    Logger.warn(LogCategory.KERNEL32,
-                        `[SHORTREAD] ${vfsHandle.path}: wanted=${nNumberOfBytesToRead} got=${bytesReadSync} ` +
-                        `pos=${vfsHandle.position - bytesReadSync}`);
-                }
-                // A short read that the guest does not check leaves its buffer holding whatever
-                // was there before — the header it then parses is stale stack/heap bytes. The
-                // per-extension probes above cover only known formats, so this one covers any
-                // file, rate-limited.
-                if (vfsHandle && bytesReadSync < nNumberOfBytesToRead && shortReadLogCount < 40) {
-                    shortReadLogCount++;
-                    Logger.warn(LogCategory.KERNEL32,
-                        `[SHORTREAD] ${vfsHandle.path}: wanted=${nNumberOfBytesToRead} got=${bytesReadSync} ` +
-                        `pos=${vfsHandle.position - bytesReadSync} size=${vfs.getFileSize(vfsHandle.path)}`);
-                }
-                if (vfsHandle) {
-                    if (LARGE_IO_TRACE_ENABLED) traceLargeRead(
-                        'ReadFile',
-                        vfsHandle.path,
-                        hFile,
-                        vfsHandle.position - bytesReadSync,
-                        nNumberOfBytesToRead,
-                        bytesReadSync,
-                    );
-                }
-                System.getInstance().scheduler.setLastError(0);
-                const failedSync = signalOverlapped(bytesReadSync);
-                cleanup();
-                return failedSync ? 0 : 1;
-            }
-        }
-
-        const syncData = isConsoleDeviceHandle(fileHandle) ? fileHandle.readSync(nNumberOfBytesToRead) : vfs.readSync((fileHandle as FileObject).vfsHandle, nNumberOfBytesToRead, "park-preferred");
-        if (syncData !== null) {
-            if (lpBuffer > mem.length || lpBuffer < 0) {
-                const sched = System.getInstance().scheduler;
-                const tid = sched.getCurrentThread()?.id ?? '?';
-                Logger.error(LogCategory.KERNEL32,
-                    `ReadFile CORRUPT lpBuffer=0x${(lpBuffer >>> 0).toString(16)} ` +
-                    `memLen=0x${mem.length.toString(16)} size=${syncData.length} ` +
-                    `hFile=0x${hFile.toString(16)} thread=${tid} ` +
-                    `ESP=0x${ctx.esp.toString(16)} EBP=0x${ctx.ebp.toString(16)} ` +
-                    `stack=[${Array.from({length: 8}, (_, i) => '0x' + (args[i] ?? 0).toString(16)).join(',')}]`);
-            }
-            const writeLen = MemoryGuard.writeBytes(mem, lpBuffer, syncData, "ReadFile");
-            if (lpNumberOfBytesRead) {
-                const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-                view.setUint32(lpNumberOfBytesRead, writeLen, true);
-            }
-            {
-                const vfsHandle = (fileHandle as FileObject).vfsHandle;
-                if (LARGE_IO_TRACE_ENABLED) traceLargeRead(
-                    'ReadFile',
-                    vfsHandle.path,
-                    hFile,
-                    vfsHandle.position - writeLen,
-                    nNumberOfBytesToRead,
-                    writeLen,
-                );
-            }
-            Logger.verbose(LogCategory.KERNEL32,
-                `ReadFile OK (sync): h=0x${hFile.toString(16)} read=${writeLen}/${nNumberOfBytesToRead}`);
-            System.getInstance().scheduler.setLastError(0);
-            const failedSync = signalOverlapped(writeLen);
-            cleanup();
-            return failedSync ? 0 : 1;
-        }
-
-        const { vfsHandle } = fileHandle as FileObject;
-        const capturedLpNumberOfBytesRead = lpNumberOfBytesRead;
-
-        return (async (): Promise<ThunkResult> => {
-            try {
-                // H1 Stack Watch: set a long-lived watch for the async period
-                const asyncWatchHandle = Mem.pushWriteWatchRange(espEntry, (espEntry + 24) >>> 0, `ReadFileAsync[h=0x${hFile.toString(16)}]`);
-
-                const freshMem = Mem.getView();
-                if (!freshMem || freshMem.byteLength === 0) {
-                    cleanup();
-                    Mem.popWriteWatchRange(asyncWatchHandle);
-                    return { value: 0, stackCleanup: 20 };
-                }
-                const bytesRead = await vfs.readInto(vfsHandle, currentView, lpBuffer, nNumberOfBytesToRead);
-
-                if (LARGE_IO_TRACE_ENABLED) traceLargeRead(
-                    'ReadFile',
-                    vfsHandle.path,
-                    hFile,
-                    vfsHandle.position - bytesRead,
-                    nNumberOfBytesToRead,
-                    bytesRead,
-                );
-
-                System.getInstance().scheduler.setLastError(0);
-                const failedAsync = signalOverlapped(bytesRead);
-
-                cleanup();
-                Mem.popWriteWatchRange(asyncWatchHandle);
-                if (failedAsync) return { value: 0, stackCleanup: 20 };
-
-                // Use deferred writes - they're applied in _restoreAsyncContext BEFORE simulating RET
-                // This ensures writes happen when ESP is still at original position
-                if (capturedLpNumberOfBytesRead) {
-                    return { value: 1, deferredWrites: [{ address: capturedLpNumberOfBytesRead, value: bytesRead, size: 4 }], stackCleanup: 20 };
-                }
-                return { value: 1, stackCleanup: 20 };
-            } catch (e) {
-                cleanup();
-                // A FALSE with a STALE last error is a wrong answer the caller cannot
-                // detect: a leftover ERROR_IO_PENDING reads as "overlapped, wait for it"
-                // and the guest waits for a completion this failure will never post.
-                Logger.error(LogCategory.KERNEL32, `ReadFile async failed: h=0x${hFile.toString(16)} ${e}`);
-                System.getInstance().scheduler.setLastError(ERROR_IO_DEVICE);
-                return { value: 0, stackCleanup: 20 };
-            }
-        })();
-    };
-
-    exports['WriteFile'] = (ctx, mem, args) => {
-        const socketResult = trySocketFileIo('write', args);
-        if (socketResult !== null) return socketResult;
-        const perfStart = performance.now();
-        const hFile = args[0];
-        const lpBuffer = args[1];
-        const nNumberOfBytesToWrite = args[2];
-        const lpNumberOfBytesWritten = args[3] >>> 0;
-        const lpOverlapped = args[4];
-        if (lpNumberOfBytesWritten) {
-            if (!System.getInstance().process?.addressSpace.validateRange(lpNumberOfBytesWritten, 4, 'w')) {
-                System.getInstance().scheduler.setLastError(998); // ERROR_NOACCESS
-                return 0;
-            }
-            Mem.writeUint32(lpNumberOfBytesWritten, 0);
-        }
-
-        /**
-         * Complete an overlapped write the way the OS does: the OVERLAPPED's status
-         * fields, then its event, then a packet on the completion port the handle is
-         * bound to. Leaving this out is invisible while GetQueuedCompletionStatus
-         * merely polls, and a deadlock once it properly blocks: a save hangs with the
-         * whole thread pool parked on a packet that never comes.
-         */
-        const completeOverlappedWrite = (bytesWritten: number): void => {
-            if (fileHandle instanceof FileObject) {
-                const userEvent = lpOverlapped ? (Mem.readUint32(lpOverlapped + 16) ?? 0) !== 0 : false;
-                noteIo(fileHandle, hFile, 'ok', userEvent);
-            }
-            if (!lpOverlapped) return;
-            const freshMem = Mem.getView();
-            if (!freshMem || lpOverlapped + 20 > freshMem.length) return;
-            const ovView = new DataView(freshMem.buffer, freshMem.byteOffset, freshMem.byteLength);
-            ovView.setUint32(lpOverlapped, 0, true);                 // Internal = STATUS_SUCCESS
-            ovView.setUint32(lpOverlapped + 4, bytesWritten, true);  // InternalHigh = bytes transferred
-            const hEvent = ovView.getUint32(lpOverlapped + 16, true) >>> 0;
-            if (hEvent) System.getInstance().scheduler.setEvent(hEvent);
-            postFileIoCompletion(hFile, bytesWritten, lpOverlapped);
-        };
-
-        // Handle standard file handles (stdin/stdout/stderr) - synchronous
-        if (hFile === 1 || hFile === 2) {
-            // stdout/stderr from guest process.
-            // Use logger (not console.error) to avoid misleading JS stack traces.
-            const data = mem.slice(lpBuffer, lpBuffer + nNumberOfBytesToWrite);
-            const text = getCodePageDecoder(EmulatorConfig.getInstance().ansiCodePage).decode(data).replace(/\r?\n$/, '');
-            const stream = hFile === 2 ? 'STDERR' : 'STDOUT';
-            const message = `[GUEST ${stream}] ${text}`;
-            if (hFile === 2) {
-                Logger.warn(LogCategory.SYSTEM, message);
-            } else {
-                Logger.log(LogCategory.SYSTEM, message);
-            }
-            if (lpNumberOfBytesWritten) {
-                const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-                view.setUint32(lpNumberOfBytesWritten, nNumberOfBytesToWrite, true);
-            }
-            return 1; // TRUE
-        }
-        if (hFile === 0) {
-            // stdin - cannot write to
-            System.getInstance().scheduler.setLastError(ERROR_INVALID_HANDLE);
-            return 0; // FALSE
-        }
-
-        const resourceProvider = System.getInstance().resourceProvider;
-        const fileHandle = resourceProvider.getFileHandle(hFile);
-
-        if (!fileHandle) {
-            System.getInstance().scheduler.setLastError(ERROR_INVALID_HANDLE);
-            return 0; // FALSE
-        }
-
-        // Check if this is a console device handle - synchronous path
-        if (isConsoleDeviceHandle(fileHandle)) {
-            // Console devices buffer internally, use fire-and-forget async
-            const data = mem.slice(lpBuffer, lpBuffer + nNumberOfBytesToWrite);
-            fileHandle.write(data).catch(error => {
-                Logger.error(LogCategory.KERNEL32, `WriteFile failed for console device: ${error}`);
-            });
-            // Return immediately - write is buffered
-            if (lpNumberOfBytesWritten) {
-                const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-                view.setUint32(lpNumberOfBytesWritten, nNumberOfBytesToWrite, true);
-            }
-            return 1; // TRUE
-        }
-
-        // Regular file handle - get filename for logging
-        const vfsHandle = (fileHandle as FileObject).vfsHandle;
-        const filename = vfsHandle.path || "";
-
-        if (filename.toLowerCase().endsWith('.bmp')) {
-            Logger.log(LogCategory.KERNEL32, `WriteFile BMP: "${filename}" (0x${hFile.toString(16)}), ${nNumberOfBytesToWrite} bytes`);
-        } else if (filename.toLowerCase().endsWith('.ini')) {
-            Logger.log(LogCategory.KERNEL32, `WriteFile INI: "${filename}" (0x${hFile.toString(16)}), ${nNumberOfBytesToWrite} bytes, pos=${vfsHandle.position}`);
-        } else if (isCapsDatPath(filename) && nNumberOfBytesToWrite >= 4) {
-            logCapsDatDwords("write", mem, lpBuffer, Math.min(16, nNumberOfBytesToWrite));
-        } else {
-            Logger.verbose(LogCategory.KERNEL32, `WriteFile(0x${hFile.toString(16)}, ${nNumberOfBytesToWrite} bytes)`);
-        }
-
-        logGuestWriteContent(filename, mem, lpBuffer, nNumberOfBytesToWrite);
-
-        const capturedLpNumberOfBytesWritten = lpNumberOfBytesWritten;
-        const data = mem.slice(lpBuffer, lpBuffer + nNumberOfBytesToWrite);
-
-        // Synchronous fast path — the write-side mirror of ReadFile's readFileSyncVia.
-        // On real Win32, WriteFile to a non-overlapped buffered handle returns immediately
-        // (a copy into the cache manager); persistence is lazy. Routing every write through
-        // an async thunk instead parks the guest main thread (~1ms/call). Games that rewrite
-        // a file in a tight loop — e.g. HTMLayout UIs that rewrite C:\nbsoth.html in dozens
-        // of tiny WriteFiles per frame — then monopolize the main thread, starving other
-        // work that runs on it, including the DirectSound streaming-buffer refill pump →
-        // audible stutter. vfs.writeSync buffers to the overlay (read-after-write stays
-        // correct via the authoritative contentCache) and defers OPFS to the lazy flush.
-        // It returns <0 only when it cannot complete synchronously (overlay not ready), in
-        // which case we fall through to the async path below.
-        const vfs = System.getInstance().fileSystem;
-        const syncWritten = vfs.writeSync(vfsHandle, data);
-        if (syncWritten >= 0) {
-            if (capturedLpNumberOfBytesWritten) {
-                const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-                view.setUint32(capturedLpNumberOfBytesWritten, syncWritten, true);
-            }
-            completeOverlappedWrite(syncWritten);
-            return 1; // TRUE — stdcall cleanup applied from the registered WriteFile signature
-        }
-
-        // Async path for file writes (sync fast path unavailable)
-        return (async (): Promise<ThunkResult> => {
-            try {
-                const writeStart = performance.now();
-                const bytesWritten = await vfs.write(vfsHandle, data);
-                const writeTime = performance.now() - writeStart;
-                const totalTime = performance.now() - perfStart;
-
-                // Log slow operations (>1ms) to help diagnose v86 blocking
-                if (writeTime > 1 || totalTime > 1) {
-                    Logger.verbose(LogCategory.KERNEL32,
-                        `WriteFile slow: "${filename}" write=${writeTime.toFixed(2)}ms total=${totalTime.toFixed(2)}ms size=${nNumberOfBytesToWrite} bytes`
-                    );
-                }
-
-                // Use deferred writes - they're applied in _restoreAsyncContext BEFORE simulating RET
-                // This ensures writes happen when ESP is still at original position
-                completeOverlappedWrite(bytesWritten);
-                if (capturedLpNumberOfBytesWritten) {
-                    return {
-                        value: 1,
-                        deferredWrites: [{
-                            address: capturedLpNumberOfBytesWritten,
-                            value: bytesWritten,
-                            size: 4
-                        }],
-                        stackCleanup: 20
-                    };
-                }
-
-                return { value: 1, stackCleanup: 20 };
-            } catch (error) {
-                Logger.error(LogCategory.KERNEL32, `WriteFile failed: ${error}`);
-                // Same reason as ReadFile's catch: never return FALSE on a stale error.
-                System.getInstance().scheduler.setLastError(ERROR_IO_DEVICE);
-                return { value: 0, stackCleanup: 20 }; // FALSE
-            }
-        })();
-    };
-
-    // _lread - old file read wrapper.
-    exports['_lread'] = (ctx, mem, args) => {
-        const hFile = args[0];
-        const lpBuffer = args[1];
-        const uBytes = args[2] >>> 0;
-
-        if (!lpBuffer || lpBuffer + uBytes > mem.length) {
-            System.getInstance().scheduler.setLastError(ERROR_NOACCESS);
-            return HFILE_ERROR;
-        }
-
-        const fileHandle = System.getInstance().resourceProvider.getFileHandle(hFile);
-        if (!fileHandle) {
-            System.getInstance().scheduler.setLastError(ERROR_INVALID_HANDLE);
-            return HFILE_ERROR;
-        }
-
-        try {
-            const { vfsHandle } = fileHandle as FileObject, vfs = System.getInstance().fileSystem;
-            const bytesRead = vfs.readIntoSync(vfsHandle, mem, lpBuffer, uBytes, "park-preferred");
-            if (bytesRead === null) {
-                return vfs.read(vfsHandle, uBytes).then(data => {
-                    if (data.length > 0 && Mem.writeBytes(lpBuffer, data) !== data.length) {
-                        System.getInstance().scheduler.setLastError(ERROR_NOACCESS);
-                        return { value: HFILE_ERROR };
-                    }
-                    return { value: data.length };
-                }).catch(() => {
-                    System.getInstance().scheduler.setLastError(ERROR_IO_DEVICE);
-                    return { value: HFILE_ERROR };
-                });
-            }
-            return bytesRead;
-        } catch {
-            System.getInstance().scheduler.setLastError(ERROR_SEEK);
-            return HFILE_ERROR;
-        }
-    };
-
-    // _hread - the Win16 "huge" read; identical to _lread on Win32.
-    exports['_hread'] = (ctx, mem, args) => exports['_lread']!(ctx, mem, args);
-
-    // _hwrite - WriteFile returning the count (HFILE_ERROR on failure); a zero count is
-    // SetEndOfFile at the cursor. Both results drop the callee's stdcall cleanup for ours.
-    exports['_hwrite'] = (ctx, mem, args) => {
-        const hFile = args[0];
-        const lpBuffer = args[1];
-        const count = args[2] >>> 0;
-        const asHfile = (res: number | ThunkResult) => ((typeof res === 'number' ? res : res.value) ? count : HFILE_ERROR);
-        const delegate = (r: ReturnType<ThunkImplementation>) =>
-            r instanceof Promise ? r.then(res => ({ value: asHfile(res) })) : asHfile(r);
-
-        if (count === 0) return delegate(exports['SetEndOfFile']!(ctx, mem, [hFile]));
-        if (!lpBuffer || lpBuffer + count > mem.length) {
-            System.getInstance().scheduler.setLastError(ERROR_NOACCESS);
-            return HFILE_ERROR;
-        }
-        return delegate(exports['WriteFile']!(ctx, mem, [hFile, lpBuffer, count, 0, 0]));
-    };
-
-    // _lwrite - the UINT-count form of _hwrite.
-    exports['_lwrite'] = (ctx, mem, args) => exports['_hwrite']!(ctx, mem, args);
+    // A socket is a file handle too, and its requests belong to WinSock.
+    for (const [name, direction] of [['ReadFile', 'read'], ['WriteFile', 'write']] as const) {
+        const ofFile = exports[name]!;
+        exports[name] = (ctx, mem, args) => trySocketFileIo(direction, args) ?? ofFile(ctx, mem, args);
+    }
 
     exports['CloseHandle'] = (ctx, mem, args) => {
         const hObject = args[0] >>> 0;
@@ -1138,7 +518,6 @@ const fileIoModule = (() => {
             system.scheduler.setLastError(6); // Protected HANDLE: no reference/binding/waiter side effects.
             return 0;
         }
-        readFileFirstLogged.delete(hObject);
         if (socketTable) {
             // Closing the native descriptor neither loads Winsock nor imports an alias.
             // The actor releases only this owner's reference and notifies pending I/O.
@@ -1339,10 +718,6 @@ const fileIoModule = (() => {
     const reset = (): void => {
         namedFileMappings.clear();
         fileMappingViews.clear();
-        readFileFirstLogged.clear();
-        readFileLastThread.clear();
-        shortReadLogCount = 0;
-        sharedHandleLogCount = 0;
     };
 
     return { exports, reset, captureFileMappings, restoreFileMappings };
@@ -1358,6 +733,10 @@ export function resetFileIoState(): void {
     fileGuest32.sharing.clear();
 }
 
+/** What a fast path may write to without asking the region map. */
+const isWritable = (mem: Uint8Array, address: number, size: number): boolean => address >= 0x10000 && address + size <= mem.length &&
+    System.getInstance().process?.pageTableManager?.isRangeAccessible(address, size, true) !== false;
+
 /**
  * Register fast-path implementations for high-frequency file I/O.
  * SetFilePointer: ~44K calls (169ms), ReadFile: ~33K calls (286ms) in UT99 demo.
@@ -1369,9 +748,8 @@ export function registerFastPathFileIOFunctions(dispatcher: HleDispatcher): void
     // =========================================================================
     // SetFilePointer fast path — 44K calls, 169ms
     // =========================================================================
-    dispatcher.registerFastPath('kernel32', 'SetFilePointer', (esp: number, _view: DataView, mem8: Uint8Array): number | null => {
+    dispatcher.registerFastPath('kernel32', 'SetFilePointer', (esp: number, view: DataView, mem8: Uint8Array): number | null => {
         if (esp + 20 > mem8.length) return null;
-        const view = new DataView(mem8.buffer, mem8.byteOffset, mem8.byteLength);
 
         // Stack layout (stdcall @16):
         // esp + 0  = return address
@@ -1384,12 +762,8 @@ export function registerFastPathFileIOFunctions(dispatcher: HleDispatcher): void
         const lpDistanceToMoveHigh = view.getUint32(esp + 12, true);
         const dwMoveMethod = view.getUint32(esp + 16, true);
 
-        // Skip std handles
-        if (hFile <= 2 || hFile === 0xFFFFFFFF) return null;
-
-        const resourceProvider = System.getInstance().resourceProvider;
-        const fileHandle = resourceProvider.getFileHandle(hFile);
-        if (!fileHandle || !fileHandle.vfsHandle) return null;
+        const fileHandle = System.getInstance().resourceProvider.getFileHandle(hFile);
+        if (!(fileHandle instanceof FileObject) || fileHandle.pending) return null;
 
         // Read high 32 bits if pointer provided
         let distance: number;
@@ -1419,9 +793,8 @@ export function registerFastPathFileIOFunctions(dispatcher: HleDispatcher): void
     // =========================================================================
     // ReadFile fast path — 33K calls, 286ms (sync ROM cache hits only)
     // =========================================================================
-    dispatcher.registerFastPath('kernel32', 'ReadFile', (esp: number, _view: DataView, mem8: Uint8Array): number | null => {
+    dispatcher.registerFastPath('kernel32', 'ReadFile', (esp: number, view: DataView, mem8: Uint8Array): number | null => {
         if (esp + 24 > mem8.length) return null;
-        const view = new DataView(mem8.buffer, mem8.byteOffset, mem8.byteLength);
 
         // Stack layout (stdcall @20):
         // esp + 0  = return address
@@ -1436,36 +809,17 @@ export function registerFastPathFileIOFunctions(dispatcher: HleDispatcher): void
         const lpBytesRead = view.getUint32(esp + 16, true);
         const lpOverlapped = view.getUint32(esp + 20, true);
 
-        // Overlapped I/O needs slow path for seek + event signaling
-        if (lpOverlapped) return null;
+        // Whatever has more to say than TRUE goes through the handler.
+        const file = System.getInstance().resourceProvider.getFileHandle(hFile);
+        if (lpOverlapped || !(file instanceof FileObject) || file.pending || file.overlapped || !(file.rights & SHARE_READ)) return null;
+        if ((nBytesToRead && !isWritable(mem8, lpBuffer, nBytesToRead)) || (lpBytesRead && !isWritable(mem8, lpBytesRead, 4))) return null;
 
-        // Skip std handles and console devices
-        if (hFile <= 2 || hFile === 0xFFFFFFFF) return null;
-
-        const resourceProvider = System.getInstance().resourceProvider;
-        const fileHandle = resourceProvider.getFileHandle(hFile);
-        if (!fileHandle || !fileHandle.vfsHandle) return null;
-
-        // Only fast-path for sync reads with valid buffer
-        if (lpBuffer + nBytesToRead > mem8.length) return null;
-
-        const bytesRead = System.getInstance().fileSystem.readIntoSync(fileHandle.vfsHandle, mem8, lpBuffer, nBytesToRead, "park-preferred");
-        if (bytesRead === null) return null; // needs async, fallthrough to slow path
-        if (ioTraceRing.isEnabled()) ioTraceRing.record('read', hFile, fileHandle.vfsHandle.path, fileHandle.vfsHandle.position - bytesRead, nBytesToRead, bytesRead);
-        if (LARGE_IO_TRACE_ENABLED) traceLargeRead(
-            'ReadFile',
-            fileHandle.vfsHandle.path,
-            hFile,
-            fileHandle.vfsHandle.position - bytesRead,
-            nBytesToRead,
-            bytesRead,
-        );
-
-        if (lpBytesRead && lpBytesRead + 4 <= mem8.length) {
-            view.setUint32(lpBytesRead, bytesRead, true);
-        }
-
-        System.getInstance().scheduler.setLastError(0);
+        const bytesRead = System.getInstance().fileSystem.readIntoSync(file.vfsHandle, mem8, lpBuffer, nBytesToRead, "park-preferred");
+        if (bytesRead === null) return null;
+        noteTransfer(fileGuest32, file, hFile, false, nBytesToRead, bytesRead);
+        if (bytesRead) fileGuest32.filled(lpBuffer, bytesRead);
+        if (file.finished(bytesRead > 0 || nBytesToRead === 0, false, false)) fileGuest32.transferred(hFile, true, bytesRead, 0);
+        if (lpBytesRead) view.setUint32(lpBytesRead, bytesRead, true);
         return 1; // TRUE
     });
 }

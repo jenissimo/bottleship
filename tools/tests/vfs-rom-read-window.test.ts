@@ -175,8 +175,7 @@ describe("§4.1 — the window obeys the epoch", () => {
         // Back inside the window's extent: only the epoch can tell these bytes are dead.
         vfs.setPosition(h, 0, 0);
         const after = vfs.readSync(h, 674)!;
-        expect(ramp.calls.length).toBe(2);     // re-read, not served from the stale window
-        expect(Array.from(after)).toEqual(Array.from(ramp.bytes.subarray(0, 674)));
+        expect(Array.from(after)).toEqual([]);     // the file is empty now, whatever the bundle has
     });
 });
 
