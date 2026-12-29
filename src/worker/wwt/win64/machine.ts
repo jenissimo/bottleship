@@ -124,6 +124,7 @@ export class Win64Machine {
         state.setUint32(abi.cpu.MXCSR, 0x1f80, true);
         state.setUint32(abi.cpu.EFLAGS_SYS, 0x200, true);
         state.setUint32(abi.cpu.CODE_WRITABLE, 1, true);
+        if (abi.cpu.TSC_LAST) state.setBigUint64(abi.cpu.TSC_LAST, BigInt(this.take(8)), true);
         [0x2b, 0x33, 0x2b, 0x2b, 0x53, 0x2b].forEach((selector, i) =>
             state.setUint16(abi.cpu.SEG_SEL + 2 * i, selector, true));
         this.initialState = new Uint8Array(memory.buffer, cpu, abi.cpu64!.SIZE).slice();

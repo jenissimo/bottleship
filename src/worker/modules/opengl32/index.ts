@@ -50,7 +50,7 @@ export class OpenGL32 implements IModule {
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'opengl32', version: 20, order: 59, covers: ['opengl32', 'glu32'], schema: OPENGL32_SCHEMA as unknown as SaveValue,
+            id: 'opengl32', version: 21, order: 59, covers: ['opengl32', 'glu32'], schema: OPENGL32_SCHEMA as unknown as SaveValue,
             migrations: {
                 4: { schemaHash: 'd6f14fb250731270', migrate: migrateWithoutOffers },
                 5: { schemaHash: '2ca1f5508ce65350', migrate: migrateWithoutOffers },
@@ -69,6 +69,8 @@ export class OpenGL32 implements IModule {
                 17: { schemaHash: 'ca3b8ca069c43ce8', migrate: migrateOneByteOrder },
                 18: { schemaHash: 'be8d38a26fc5dd1c', migrate: migrateDepthFog },
                 19: { schemaHash: 'e4f6a3cb08afa775', migrate: migrateWithoutStacks },
+                // The layout is the same; resumePrimitive knows the vertices of an open primitive by their size.
+                20: { schemaHash: '40b764712609abe7', migrate: state => state },
             },
             prepare: () => prepareOpenGL(this.context),
             capture: (io) => {

@@ -107,7 +107,7 @@ export const OPENGL_FUNCTIONS: Readonly<Record<number, Readonly<Record<string, s
 };
 
 /** GL_ARB_vertex_program and GL_ARB_fragment_program, by the names of the extensions: no version took them over. */
-const ASSEMBLY_FUNCTIONS: Readonly<Record<string, string>> = {
+export const ASSEMBLY_FUNCTIONS: Readonly<Record<string, string>> = {
     "uuip": "glProgramStringARB",
     "uu": "glBindProgramARB",
     "ip": "glDeleteProgramsARB glGenProgramsARB",

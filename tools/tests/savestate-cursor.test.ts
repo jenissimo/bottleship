@@ -16,6 +16,7 @@ function rig() {
     const wm = {
         getKeyboardTargetWindow: () => win,
         getMouseTargetWindow: () => win,
+        isBlocked: () => false,
         getCaptureHwnd: () => 0,
         getWindow: () => win,
         getTopLevelAncestor: () => win.hwnd,

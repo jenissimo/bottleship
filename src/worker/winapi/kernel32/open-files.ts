@@ -11,6 +11,7 @@ import {
 import { FileObject, rightsOf } from "./file-object";
 import { SHARE_WRITE } from "./file-sharing";
 import { entryAt } from "./names";
+import { USER_MAPPED_FILE } from "./sections";
 
 const INVALID_DWORD = 0xffffffff, FILE_CURRENT = 1, FILE_END = 2;
 const WRITE_ATTRIBUTES = 0x100;
@@ -80,18 +81,23 @@ function setFilePointerEx(guest: FileGuest, handle: number, distance: number, ou
     });
 }
 
-/** `done` when `change`, which needs a handle that may write, has succeeded. It waits for the requests before it. */
+/** `done` when `change`, which needs a handle that may write and resolves to its error, has succeeded. It waits for the requests before it. */
 function changeFile(
-    guest: FileGuest, handle: number, change: (files: VirtualFileSystem, file: VfsFileHandle) => Promise<void>, failed = 0, done = 1,
+    guest: FileGuest, handle: number, change: (files: VirtualFileSystem, file: VfsFileHandle) => Promise<number | void>, failed = 0, done = 1,
 ): number {
     const { files } = guest, file = fileAt(guest, handle);
     if (!file) return failed;
     if (!(file.rights & SHARE_WRITE)) return fail(guest, ACCESS_DENIED, failed);
-    return settle(guest, enqueue(guest, file, () => change(files, file.vfsHandle).then(() => 0)), failed, done);
+    return settle(guest, enqueue(guest, file, () => change(files, file.vfsHandle).then(error => error ?? 0)), failed, done);
 }
 
 export const setEndOfFile = (guest: FileGuest, handle: number, failed = 0, done = 1): number =>
-    changeFile(guest, handle, (files, file) => files.truncateAt(file.path, files.tell(file)), failed, done);
+    changeFile(guest, handle, async (files, file) => {
+        const { path } = file, end = files.tell(file);
+        // Its sections keep every byte of the file, also after the last view.
+        if (guest.sections.isMapped(path) && end < files.getFileSize(path)) return USER_MAPPED_FILE;
+        return files.truncateAt(path, end);
+    }, failed, done);
 
 const flushFileBuffers = (guest: FileGuest, handle: number): number => changeFile(guest, handle, (files, file) => files.flushFile(file.path));
 

@@ -88,6 +88,8 @@ export class BottleShipMachine implements WwtMachine {
     readonly zeroL2;
     readonly storeMap;
     readonly tickAddr;
+    /** The last value of the time stamp counter, which goes on from there on every processor. */
+    private readonly tscLast;
     readonly wallClock?: WwtWallClock;
     refreshWallTimers?: () => void;
     canWriteCode?: (address: number) => boolean;
@@ -167,6 +169,7 @@ export class BottleShipMachine implements WwtMachine {
         this.words = new Uint32Array(this.memory.buffer);
         this.cursor = this.storeMap + PAGE_COUNT;
         this.tickAddr = this.nativeAlloc(4);
+        this.tscLast = this.nativeAlloc(8);
         if (this.abi.version === 11) {
             this.wallClock = new WwtWallClock(this.memory, this.tickAddr);
             if (compiler.memTraps) this.traps = new WwtTrapMap();
@@ -209,6 +212,7 @@ export class BottleShipMachine implements WwtMachine {
         this.bytes.fill(0, at, at + size);
         if (this.wallClock) this.cpus.add(at);
         this.words[(at + A.CODE_WRITABLE) >>> 2] = Number(!this.wallClock || this.writableCodePages.size > 0);
+        if (A.TSC_LAST) this.words[(at + A.TSC_LAST) >>> 2] = this.tscLast;
         return at;
     }
     freeCpu(cpu: number): void {

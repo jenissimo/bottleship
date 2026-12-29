@@ -3,7 +3,9 @@
  * thread calls straight from the test, so it cannot park. Every other thread runs a script, which can.
  */
 import { afterAll, afterEach } from "bun:test";
+import { AddressSpace, type RegionKind, type RegionPerms } from "../../../src/worker/core/memory/address-space";
 import { Mem } from "../../../src/worker/core/memory/mem-accessor";
+import { MemoryManager } from "../../../src/worker/core/process";
 import { SystemResourceProvider } from "../../../src/worker/core/resources/system-resource-provider";
 import { Scheduler } from "../../../src/worker/core/scheduler/scheduler";
 import { ThreadState, type KernelThreadObject, type Thread, type V86Cpu } from "../../../src/worker/core/scheduler/types";
@@ -165,6 +167,9 @@ class Procedures {
     }
 }
 
+/** From here on VirtualAlloc has its memory on i386. */
+const PAGES = 0x100000;
+
 /** Where the i386 stubs are that callbacks return to, those of our functions, and code of the program. */
 const STUBS = 0x70000000, FUNCTIONS = 0x71000000, PROCEDURE32 = 0x00405000;
 
@@ -187,7 +192,7 @@ interface Runner {
 }
 
 function i386(files?: VirtualFileSystem): GuestRig {
-    const mem = new Uint8Array(0x30000), system = System.getInstance() as any;
+    const mem = new Uint8Array(0x600000), system = System.getInstance() as any;
     if (files) system.fileSystem = files;
     const view = new DataView(mem.buffer);
     Mem.bind(() => mem);
@@ -207,8 +212,16 @@ function i386(files?: VirtualFileSystem): GuestRig {
         blocks.set(at, bytes);
         return at;
     };
+    const addressSpace = new AddressSpace(() => mem);
+    addressSpace.registerRegion({ base: PAGES, size: mem.length - PAGES, kind: "HEAP", perms: "rw", owner: "Layout" });
+    const pages = new MemoryManager(addressSpace);
+    pages.refreshLayoutBuckets();
     const memory = {
-        alloc, allocHeapBlock: alloc, getSize: (at: number) => blocks.get(at), free: (at: number) => blocks.delete(at),
+        alloc: (bytes: number, ...rest: [RegionKind?, RegionPerms?, number?]) => rest[2] ? pages.alloc(bytes, ...rest) : alloc(bytes),
+        allocHeapBlock: alloc, getSize: (at: number) => blocks.get(at) ?? pages.getSize(at),
+        free: (at: number) => { if (!blocks.delete(at)) pages.free(at); },
+        allocAt: pages.allocAt.bind(pages), liveBlockOverlapping: pages.liveBlockOverlapping.bind(pages),
+        getBucketFrontier: pages.getBucketFrontier.bind(pages),
     };
     let entered: Entered | undefined;
     const callbackManager = {
@@ -231,7 +244,7 @@ function i386(files?: VirtualFileSystem): GuestRig {
         callbackManager, getCurrentThunkStubAddress: () => stub,
         thunkGenerator: { getExportAddress: (name: string) => addressOf(name.slice(name.indexOf(":") + 1)) },
     };
-    system.process = { getCurrentMemory: () => mem, memory, addressSpace: { validateRange: (at: number, size: number) => at + size <= mem.length, getRegion: () => null }, v86: { cpu, mem8: mem }, dispatcher, getModule: () => undefined, environment: new Map() };
+    system.process = { getCurrentMemory: () => mem, memory, addressSpace: Object.assign(addressSpace, { validateRange: (at: number, size: number) => at + size <= mem.length }), v86: { cpu, mem8: mem }, dispatcher, getModule: () => undefined, environment: new Map() };
     const { windowManager: windows } = Object.assign(system, desktop(() => (sched as any).currentThreadId));
     installUser32WindowObservers(windows);
     sched.onThreadTerminated = tid => windows.threadEnded(tid);

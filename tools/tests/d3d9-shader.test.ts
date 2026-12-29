@@ -93,13 +93,9 @@ describe("shader-side D3D9 sampler semantics", () => {
             mode: "grad",
             samplerSpec: sampleSpec(),
         }, { ddx: "dx", ddy: "dy" });
-        expect(biased).toContain("textureSampleCompareLevel(tex0, samp, uv, ((uvz).z)");
-        expect(biased).toContain("textureDimensions(tex0)");
-        expect(biased).toContain("textureNumLevels(tex0)");
-        expect(biased).not.toContain("textureSampleCompare(tex0, samp");
-        expect(grad).toContain("textureSampleCompareLevel(tex0, samp, uv, ((uvz).z)");
-        expect(grad).toContain("(dx)");
-        expect(grad).toContain("(dy)");
+        const expected = "vec4<f32>(textureSampleCompareLevel(tex0, samp, uv, ((uvz).z)))";
+        expect(biased).toBe(expected);
+        expect(grad).toBe(expected);
     });
 
     test("does not alter cube direction coordinates for custom address modes", () => {

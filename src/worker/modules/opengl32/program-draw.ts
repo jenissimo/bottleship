@@ -7,7 +7,7 @@
 import { Logger, LogCategory } from "../../core/logger";
 import { isValidAddress } from "../../core/memory/address-guard";
 import { namesInUse } from "./assembly-programs";
-import { elemSize, guestViews, type GuestViews } from "./client-arrays";
+import { elemSize, guestViews, InheritedAttribute, type GuestViews } from "./client-arrays";
 import {
     GL_ALPHA_TEST, GL_BLEND, GL_CULL_FACE, GL_CW, GL_DEPTH_TEST, GL_FRONT, GL_FRONT_AND_BACK, GL_INVALID_ENUM, GL_INVALID_OPERATION,
     GL_LINE, GL_LINE_LOOP, GL_NEVER, GL_POLYGON, GL_POLYGON_OFFSET_FILL, GL_RENDER, GL_SCISSOR_TEST, GL_STENCIL_TEST, GL_TRIANGLE_FAN,
@@ -18,7 +18,7 @@ import {
     CI_PROGRAM_COUNT, CI_PROGRAM_FIRST, CI_PROGRAM_INDEX_BUFFER, CI_PROGRAM_INDEX_SIZE, CI_PROGRAM_INSTANCES, CI_PROGRAM_LINKS,
     CI_PROGRAM_DRIVER, CI_PROGRAM_TEXTURE_COUNT, CI_PROGRAM_TEXTURES,
     CI_PROGRAM_PIPELINE, CI_PROGRAM_UNIFORMS, CI_SCISSOR_H, CI_SCISSOR_W, CI_SCISSOR_X, CI_SCISSOR_Y, CI_STENCIL_REF, CI_VP_H, CI_VP_W,
-    CI_VP_X, CI_VP_Y, CMD_F32, CMD_I32, DF_ALPHA_TEST, DF_SCISSOR, DF_STENCIL_TEST, GLDrawCommandType, type OpenGLContext,
+    CI_VP_X, CI_VP_Y, CMD_F32, CMD_I32, DF_ALPHA_TEST, DF_SCISSOR, DF_STENCIL_TEST, GLDrawCommandType, VERT_FLOATS, type OpenGLContext,
 } from "./context";
 import { updateDerived } from "./derived-values";
 import { BUFFER_PADDING, FRAME_BYTES, UNIFORM_ALIGNMENT, type GLFrameData } from "./frame-data";
@@ -29,14 +29,16 @@ import { TEXTURE_FLAG } from "./glsl/helpers";
 import { writeBorder } from "./texture";
 import { BORDER_FLAGS, samplingFlags, TextureTarget } from "./texture-object";
 import type { GLExecutable } from "./uniforms";
-import { inputs, inputsOf, layOutStreams, MAX_ARRAY_STREAMS, streams, writeLastStream, type ProgramInput } from "./vertex-streams";
+import { inputs, inputsOf, layOutStreams, layOutVertices, MAX_ARRAY_STREAMS, streams, writeCurrent, writeLastStream, type ProgramInput } from "./vertex-streams";
 
 const GL_VERTEX_PROGRAM_TWO_SIDE = 0x8643;
 
 const TARGETS: Readonly<Record<string, TextureTarget | undefined>> = { "2d": TextureTarget.D2, cube: TextureTarget.CUBE };
 
 /** What every draw with a linked program asks for. */
-interface ProgramFeed {
+export interface ProgramFeed {
+    readonly executable: GLExecutable;
+    /** The attributes that it reads, in the order that a vertex of `drawVertices` has them. */
     readonly inputs: readonly ProgramInput[];
     /** gl_VertexID counts from the start of the arrays, so they cannot be cut off at the first vertex used. */
     readonly countsVertices: boolean;
@@ -55,12 +57,12 @@ interface ProgramFeed {
 /** @transient(derived from the executable, which a restored program gets anew) */
 const feeds = new WeakMap<GLExecutable, ProgramFeed>();
 
-function feedOf(executable: GLExecutable): ProgramFeed {
+export function feedOf(executable: GLExecutable): ProgramFeed {
     let feed = feeds.get(executable);
     if (!feed) {
         const { program } = executable;
         feed = {
-            inputs: inputsOf(program),
+            executable, inputs: inputsOf(program),
             countsVertices: program.vertex.text.includes("@builtin(vertex_index)"),
             writesColor: program.outputs.every(({ scalar }) => scalar === "float"),
             targets: program.textures.map(({ type: { dim, scalar, shadow } }) => scalar === "float" && !shadow ? TARGETS[dim] ?? null : null), batch: 0, version: 0, offset: 0, driverBatch: 0, driver: -1,
@@ -345,6 +347,58 @@ const TOPOLOGY_OF: readonly Topology[] = [
     Topology.POINTS, Topology.LINES, Topology.LINE_STRIP, Topology.LINE_STRIP, Topology.TRIANGLES, Topology.TRIANGLE_STRIP,
 ];
 
+const drawsOutlines = (ctx: OpenGLContext, mode: number): boolean => mode >= GL_TRIANGLES && ctx.polygonModeFront === GL_LINE;
+
+/** Whether a draw can leave something in the frame buffer. */
+function isVisible(ctx: OpenGLContext, { writesColor }: ProgramFeed, mode: number, count: number): boolean {
+    if (count <= 0 || (mode >= GL_TRIANGLES && ctx.cullFace === GL_FRONT_AND_BACK && ctx.enableFlags.has(GL_CULL_FACE))) return false;
+    return writesColor || leaveOut(ctx, "it writes integers");
+}
+
+/** Draws the vertices at `place` of the batch, which hold every input as four words. */
+function drawPlaced(ctx: OpenGLContext, feed: ProgramFeed, mode: number, place: number, count: number): void {
+    const outlines = drawsOutlines(ctx, mode), stride = layOutVertices(ctx, feed.inputs, place);
+    draw.first = draw.base = draw.start = 0;
+    draw.count = count;
+    draw.instances = 1;
+    bringIndices(ctx, guestViews(ctx), mode, outlines, null, 0, 0, 0);
+    finishDraw(ctx, feed, mode, outlines, stride);
+}
+
+/** Draws vertices whose words are the inputs of the program, one after the other. */
+export function drawVertices(ctx: OpenGLContext, feed: ProgramFeed, mode: number, words: Uint32Array, count: number): void {
+    if (!isVisible(ctx, feed, mode, count)) return;
+    const { frame } = ctx, length = feed.inputs.length * 4 * count, place = frame.reserve(length * 4, 4);
+    frame.words.set(words.subarray(0, length), place >>> 2);
+    drawPlaced(ctx, feed, mode, place, count);
+}
+
+/** Where a vertex of the fixed functions (VERT_FLOATS) has an attribute, and how many components of it. */
+export const FLAT_PLACES: Readonly<Record<number, readonly [place: number, components: number, inherited: InheritedAttribute | 0]>> = {
+    0: [0, 4, 0], 2: [8, 3, InheritedAttribute.NORMAL], 3: [4, 4, InheritedAttribute.COLOR], 8: [11, 2, InheritedAttribute.TEXTURE0], 9: [13, 2, InheritedAttribute.TEXTURE1],
+};
+
+/** Draws vertices of a display list. The attributes in `inherited`, and those the vertices have no place for, are the current ones. */
+export function drawFlatVertices(ctx: OpenGLContext, executable: GLExecutable, mode: number, flat: Float32Array, count: number, inherited: number): void {
+    const feed = feedOf(executable);
+    if (!isVisible(ctx, feed, mode, count)) return;
+    const { frame } = ctx, step = feed.inputs.length * 4, place = frame.reserve(step * 4 * count, 4), { floats, words } = frame;
+    for (let i = 0; i < feed.inputs.length; i++) {
+        const input = feed.inputs[i], at = (place >>> 2) + i * 4;
+        const source = input.legacy || input.attribute === 0 ? FLAT_PLACES[input.attribute] : undefined;
+        if (!source || inherited & source[2]) {
+            writeCurrent(ctx, input, frame, at);
+            for (let v = 1; v < count; v++) words.copyWithin(at + v * step, at, at + 4);
+            continue;
+        }
+        const [from, components] = source;
+        for (let v = 0; v < count; v++) for (let k = 0; k < 4; k++) {
+            floats[at + v * step + k] = k < components ? flat[v * VERT_FLOATS + from + k] : +(k === 3);
+        }
+    }
+    drawPlaced(ctx, feed, mode, place, count);
+}
+
 /**
  * `type` 0 draws vertices from `first` on, otherwise `first` is where the indices are. `low` and
  * `high` are the range the program promises for its indices, `high` below `low` without a promise.
@@ -355,13 +409,10 @@ export function drawWithProgram(
 ): void {
     if (mode > GL_POLYGON) { fail(ctx, GL_INVALID_ENUM); return; }
     if (type && type !== GL_UNSIGNED_BYTE && type !== GL_UNSIGNED_SHORT && type !== GL_UNSIGNED_INT) { fail(ctx, GL_INVALID_ENUM); return; }
-    if (count <= 0 || instances <= 0 || ctx.renderMode !== GL_RENDER) return;
-    const polygons = mode >= GL_TRIANGLES, outlines = polygons && ctx.polygonModeFront === GL_LINE;
-    if (polygons && ctx.cullFace === GL_FRONT_AND_BACK && ctx.enableFlags.has(GL_CULL_FACE)) return;
     const feed = feedOf(executable);
-    if (!feed.writesColor) { leaveOut(ctx, "it writes integers"); return; }
+    if (instances <= 0 || !isVisible(ctx, feed, mode, count)) return;
 
-    const views = guestViews(ctx);
+    const views = guestViews(ctx), outlines = drawsOutlines(ctx, mode);
     const converts = layOutStreams(ctx, feed.inputs);
     const elements = type ? ctx.objects.vertexArray.elementBuffer : null;
     const address = elements ? elements.address + first : first;
@@ -379,11 +430,17 @@ export function drawWithProgram(
     const lastStride = bringArrays(ctx, views, feed, converts);
     if (lastStride < 0) { fail(ctx, GL_INVALID_OPERATION); return; }
     bringIndices(ctx, views, mode, outlines, elements, first, address, type);
+    finishDraw(ctx, feed, mode, outlines, lastStride);
+}
+
+/** Records the draw whose streams and indices are in place. */
+function finishDraw(ctx: OpenGLContext, feed: ProgramFeed, mode: number, outlines: boolean, lastStride: number): void {
     if (!draw.count) return;
+    const { executable } = feed;
     ctx.frame.useProgram(executable);
     updateDerived(ctx, executable);
     draw.uniforms = defaultBlock(ctx.frame, executable, feed);
-    linkResources(ctx, views, executable, feed);
+    linkResources(ctx, guestViews(ctx), executable, feed);
     const topology = outlines ? Topology.LINES : TOPOLOGY_OF[mode] ?? Topology.TRIANGLES;
     const length = describePipeline(ctx, executable, feed, topology, lastStride);
 

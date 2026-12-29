@@ -22,7 +22,7 @@ const isValidRequest = (access: number, share: number, mode: number): boolean =>
 
 /** The open file or directory, or the error. After a success the last error tells whether the file existed. */
 function open(guest: FileGuest, name: string, access: number, share: number, mode: number, flags: number): Opened | number {
-    const { files, sharing, kernel } = guest, path = files.resolvePath(name), entry = entryAt(files, path);
+    const { files, sections, sharing, kernel } = guest, path = files.resolvePath(name), entry = entryAt(files, path);
     const backslash = endsWithBackslash(name);
     if (entry?.kind === "dir") {
         if (!(flags & BACKUP_SEMANTICS)) return backslash ? PATH_NOT_FOUND : ACCESS_DENIED;
@@ -42,7 +42,7 @@ function open(guest: FileGuest, name: string, access: number, share: number, mod
     const rights = rightsOf(access) | (flags & DELETE_ON_CLOSE ? SHARE_DELETE : 0);
     // Whoever cuts off a file needs the consent of those who have it open, even if it does not write afterwards.
     const cuts = entry && (mode === CREATE_ALWAYS || mode === TRUNCATE_EXISTING) ? SHARE_WRITE : 0;
-    const refused = sharing.refusal(path, { rights: rights | cuts, share });
+    const opening = { rights: rights | cuts, share }, refused = sharing.refusal(path, opening) || sections.refusal(path, opening, cuts !== 0);
     if (refused) return refused;
     // Never a promise: the program holds locks of its C runtime around this call and does not expect another thread to run.
     const handle = files.openSync(path, access, mode);

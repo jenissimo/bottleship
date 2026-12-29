@@ -57,6 +57,18 @@ for (const memory64 of hasMemory64() ? [false, true] : [false]) {
             expect(m.call.vectorView(2).getBigUint64(0, true)).toBe(0x55667788_55667788n);
         });
 
+        test("the time stamp counter moves with every read", () => {
+            const m = machine();
+            m.imports.define("d3d11.dll", "D3D11CreateDevice", () => 0);
+            m.load(program([
+                0x0f, 0x31, 0x48, 0xc1, 0xe2, 0x20, 0x48, 0x09, 0xd0, // rdtsc ; shl rdx,32 ; or rax,rdx
+                0x48, 0x89, 0xc1, // mov rcx,rax
+                0x0f, 0x31, 0x48, 0xc1, 0xe2, 0x20, 0x48, 0x09, 0xd0,
+                0x48, 0x29, 0xc8, 0xc3, // sub rax,rcx
+            ]));
+            expect(m.invoke([])).toBeGreaterThan(0n);
+        });
+
         test("a parked Win64 import resumes after CALL with its return register and caller stack intact", () => {
             const m = machine();
             const top = m.imports.define("D3D11.dll", "D3D11CreateDevice", () => {

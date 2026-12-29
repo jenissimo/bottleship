@@ -14,7 +14,7 @@ import { GL_ALPHA_TEST, GL_FRAGMENT_PROGRAM, GL_INVALID_ENUM, GL_INVALID_OPERATI
 import type { OpenGLContext } from "./context";
 import { parameterRun, stateRun, type ParameterVectors } from "./derived-values";
 import { fixedFragmentProgram, fixedVertexProgram } from "./fixed-programs";
-import { linkProgram, type ShaderStage, type ShaderUnit } from "./glsl";
+import { linkProgram, type ShaderStage } from "./glsl";
 import { fail, GLNames, writeInts, type GLObjects } from "./objects";
 import { createExecutable, type GLExecutable } from "./uniforms";
 
@@ -72,11 +72,6 @@ export function createGLAssembly(): GLAssembly {
     return { vertex: target("vertex"), fragment: target("fragment"), programs: new GLNames(), errorPosition: -1, errorString: "", links: new Map() };
 }
 
-/** Looks whether a shader that is in use now, or can be, places its vertices like the fixed functions. */
-export function noticeTransform(objects: GLObjects, unit: ShaderUnit | undefined): void {
-    if (unit?.builtins.has("gl_ModelViewProjectionMatrix")) objects.sharesTransform = true;
-}
-
 // ---- Drawing
 
 /** @transient(limits the messages) */
@@ -124,17 +119,22 @@ export function namesInUse({ enableFlags, objects: { assembly: { vertex, fragmen
     return `${name(GL_VERTEX_PROGRAM, vertex)} and ${name(GL_FRAGMENT_PROGRAM, fragment)}`;
 }
 
+/** Whether a program of the guest runs a stage of the next draw. */
+export const hasOwnProgram = ({ enableFlags, objects: { program } }: OpenGLContext): boolean =>
+    program !== null || enableFlags.has(GL_VERTEX_PROGRAM) || enableFlags.has(GL_FRAGMENT_PROGRAM);
+
 /**
  * The program that a draw runs: that of glUseProgram, else the assembly programs whose targets are
- * enabled, with the fixed functions in place of a missing one. Null stands for the fixed functions
- * without the GPU, undefined for a draw that cannot be made.
+ * enabled, with the fixed functions in place of a missing one. A context without assembly programs
+ * has the fixed functions on the CPU, which also find what a selection hits: null. Undefined stands
+ * for a draw that cannot be made.
  */
 export function programInUse(ctx: OpenGLContext): GLExecutable | null | undefined {
-    const { enableFlags, objects: { program, assembly, sharesTransform } } = ctx;
+    const { enableFlags, objects: { program, assembly } } = ctx;
+    if (ctx.renderMode !== GL_RENDER) return null;
     if (program) return program.executable;
-    const wantsVertex = enableFlags.has(GL_VERTEX_PROGRAM), wantsFragment = enableFlags.has(GL_FRAGMENT_PROGRAM);
-    if (!(wantsVertex || wantsFragment) && (!sharesTransform || ctx.renderMode !== GL_RENDER)) return null;
     if (!hasAssemblyPrograms(ctx.offer)) return null;
+    const wantsVertex = enableFlags.has(GL_VERTEX_PROGRAM), wantsFragment = enableFlags.has(GL_FRAGMENT_PROGRAM);
     const { program: vertex } = assembly.vertex, { program: fragment } = assembly.fragment;
     if ((wantsVertex && !vertex.assembled) || (wantsFragment && !fragment.assembled)) {
         fail(ctx, GL_INVALID_OPERATION);
@@ -286,7 +286,6 @@ export function createAssemblyExports(ctx: OpenGLContext): Record<string, ThunkI
         unload(ctx, program);
         program.source = source;
         program.assembled = assembled;
-        noticeTransform(ctx.objects, assembled.unit);
         return 0;
     };
     exports["glBindProgramARB"] = (_c, _m, args) => {

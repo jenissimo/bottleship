@@ -90,7 +90,11 @@ export class Kernel32 implements IModule {
         Object.assign(this.exports, vista_system);
     }
 
-    cleanupProcessFiles(): Promise<void> { return deleteCondemned(fileGuest32); }
+    async cleanupProcessFiles(): Promise<void> {
+        const { files, sections } = fileGuest32;
+        await sections.flushAll(files);
+        await deleteCondemned(fileGuest32);
+    }
 
     reset(): void {
         resetAtomTable();

@@ -5,7 +5,7 @@
  * calls, and takes and returns heap blocks. So a lost update, a lost wake-up, a block with two owners
  * or a register that another thread's call left behind changes a total.
  */
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { BottleShipMachine } from "../../src/worker/wwt/machine";
 import { WwtCompiler } from "../../src/worker/wwt/translator";
 import { WwtCpu } from "../../src/worker/wwt/cpu";
@@ -30,6 +30,9 @@ import { System } from "../../src/worker/core/system";
 import { progress, untilProgress } from "./helpers/progress-wait";
 
 const asset = (path: string) => Bun.file(new URL(`../../public/${path}`, import.meta.url)).arrayBuffer();
+const compiler = await WwtCompiler.fromBytes(await asset("wwt-provider/wwt_abi11.wasm"), "fast");
+/** Without the shared value (cpu.TSC_LAST) each thread has a time stamp counter of its own. */
+const oneTsc = compiler.abi.cpu.TSC_LAST !== undefined;
 const RAM = 64 << 20;
 /** Guest code starts at 1 MiB for the scheduler. */
 const CODE = 0x200000, STUBS = 0x210000, SPIN = 0x220000, DATA = 0x300000, TEBS = 0x310000, STACKS = 0x400000;
@@ -263,7 +266,7 @@ function addThread(id: number): Thread {
 }
 
 beforeAll(async () => {
-    machine = new BottleShipMachine(await WwtCompiler.fromBytes(await asset("wwt-provider/wwt_abi11.wasm"), "fast"), RAM);
+    machine = new BottleShipMachine(compiler, RAM);
     await machine.init();
     await machine.wallClock!.init();
     setGuestProcessorCount(2);
@@ -714,6 +717,33 @@ describe("two processors", () => {
         expect(served()).toBeLessThan(12);
     });
 
+    test("its clock is right from the start, also when the answer that starts the thread takes long", async () => {
+        const TIME = DATA + 0xb00, time = TimeService.getInstance(), second = cpu.second as any;
+        assemble(CODE, [
+            [0x68, ...u32(TIME)], { call: PERF_STUB },             // push TIME ; call
+            [0x6a, 0, 0x6a, 0], { call: FINISHED_STUB }, [0xeb, 0xfe],
+        ]);
+        // Afterwards it has the code and asks for nothing. With the clock set anew, earlier answers no longer count.
+        start([SECOND]);
+        await runUntilFinished(1);
+        finished.clear();
+        setClock();
+        // The time in an answer is 100 ms old when it arrives.
+        const setRunning = second.setRunning;
+        second.setRunning = () => {
+            const nowMs = spyOn(time, "nowMs").mockReturnValue(time.nowMs() - 100);
+            try { setRunning.call(second); } finally { nowMs.mockRestore(); }
+        };
+        const before = time.nowMs();
+        try {
+            start([SECOND]);
+            await runUntilFinished(1);
+        } finally { delete second.setRunning; }
+        const shown = Number(view.getBigUint64(TIME, true)) / 1000;
+        expect(shown).toBeGreaterThan(before - 50);
+        expect(shown).toBeLessThanOrEqual(time.nowMs());
+    });
+
     test("threads that get bound to one processor take turns from then on", async () => {
         writeProgram(200_000);
         const started = spyStarts();
@@ -779,11 +809,13 @@ const countRound = [0xf0, 0xff, 0x05, ...u32(LOCKED)];              // lock inc 
 
 /** Each leaves the clock in edx:eax and keeps the other registers. */
 const CLOCKS: Array<[name: string, read: Part[]]> = [
+    ["RDTSC", [[0x0f, 0x31]]],
     // sub esp, 8 ; push esp ; call ; pop eax ; pop edx
     ["QueryPerformanceCounter", [[0x83, 0xec, 8, 0x54], { call: PERF_STUB }, [0x58, 0x5a]]],
     ["GetTickCount", [{ call: TICK_STUB }, [0x31, 0xd2]]],         // call ; xor edx, edx
 ];
-describe.each(CLOCKS)("%s never goes back", (_name, read) => {
+describe.each(CLOCKS)("%s never goes back", (name, read) => {
+    const clockTest = test.skipIf(name === "RDTSC" && !oneTsc);
     const LAST = DATA + 0xb00, TURN = DATA + 0xb08, WORST = DATA + 0xb0c;
     /** Counts in esi when edx:eax is before [LAST], notes the largest step back, and stores it there. */
     const compare: Part[] = [
@@ -796,7 +828,7 @@ describe.each(CLOCKS)("%s never goes back", (_name, read) => {
     const stepsBack = (...ids: number[]) => ({ steps: ids.reduce((sum, id) => sum + result(id)[0], 0), largest: view.getUint32(WORST, true) });
     beforeAll(workerStarts);
 
-    test("for a thread that changes the processor", async () => {
+    clockTest("for a thread that changes the processor", async () => {
         assemble(CODE, [
             [0xbb, ...u32(400), 0x31, 0xf6],                       // mov ebx, 400 ; xor esi, esi
             "round",
@@ -814,7 +846,7 @@ describe.each(CLOCKS)("%s never goes back", (_name, read) => {
         expect(stepsBack(SECOND)).toEqual({ steps: 0, largest: 0 });
     }, 60_000);
 
-    test.each([[1, 1], [50, 1], [1, 50]])("for two threads that read it in turns, %i and %i times", async (first, second) => {
+    clockTest.each([[1, 1], [50, 1], [1, 50]])("for two threads that read it in turns, %i and %i times", async (first, second) => {
         const rounds = processorChaos() ? 500 : 20_000;
         assemble(CODE, [
             [0xbb, ...u32(rounds), 0x31, 0xf6],                    // mov ebx, rounds ; xor esi, esi
@@ -837,6 +869,38 @@ describe.each(CLOCKS)("%s never goes back", (_name, read) => {
         expect(stepsBack(MAIN, SECOND)).toEqual({ steps: 0, largest: 0 });
     }, 60_000);
 });
+
+test.skipIf(!oneTsc).each([["the first processor", [MAIN]], ["the second", [SECOND]], ["both", [MAIN, SECOND]]] as const)(
+    "a loop that reads the time stamp counter for 100 ms takes that long on %s", async (_name, ids) => {
+        await workerStarts();
+        const STARTED = DATA + 0xb00, CYCLES = 300_000_000;
+        assemble(CODE, [
+            [0xf0, 0xff, 0x05, ...u32(STARTED)],                   // lock inc [STARTED]
+            "wait", [0xf3, 0x90, 0x83, 0x3d, ...u32(STARTED), ids.length], { op: JNE, to: "wait" }, // pause ; cmp [STARTED], threads ; jne
+            [0x83, 0xec, 16, 0x54], { call: PERF_STUB },           // sub esp, 16 ; push esp ; call
+            [0x0f, 0x31, 0x89, 0xc6, 0x89, 0xd7],                  // rdtsc ; mov esi, eax ; mov edi, edx
+            [0x81, 0xc6, ...u32(CYCLES), 0x83, 0xd7, 0],           // add esi, CYCLES ; adc edi, 0
+            "read", [0x0f, 0x31, 0x39, 0xfa], { op: JB, to: "read" }, // rdtsc ; cmp edx, edi ; jb read
+            { op: JNE, to: "done" }, [0x39, 0xf0], { op: JB, to: "read" }, // jne done ; cmp eax, esi ; jb read
+            "done", [0x8d, 0x44, 0x24, 8, 0x50], { call: PERF_STUB }, // lea eax, [esp+8] ; push eax ; call
+            [0x8b, 0x44, 0x24, 8, 0x2b, 0x04, 0x24, 0x83, 0xc4, 16], // mov eax, [esp+8] ; sub eax, [esp] ; add esp, 16
+            [0x6a, 0, 0x50], { call: FINISHED_STUB }, [0xeb, 0xfe],
+        ]);
+        // A busy machine makes single rounds longer, or shorter when the tick is late at the start.
+        // A counter with another speed is wrong in all of them.
+        const rounds: number[][] = [];
+        while (rounds.length < 20 && !rounds.at(-1)?.every(ms => ms > 98 && ms < 105)) {
+            view.setUint32(STARTED, 0, true);
+            finished.clear();
+            start([...ids]);
+            await runUntilFinished(ids.length);
+            rounds.push(ids.map(id => result(id)[0] / 1000));
+        }
+        for (const ms of rounds.at(-1)!) {
+            expect(ms).toBeGreaterThan(98);
+            expect(ms).toBeLessThan(105);
+        }
+    }, 60_000);
 
 test("both processors follow a clock that was set back, also while a thread reads it on the second one", async () => {
     await workerStarts();

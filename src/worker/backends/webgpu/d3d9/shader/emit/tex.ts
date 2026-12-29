@@ -117,18 +117,12 @@ export function emitTextureSample(
             request.drefScaleShift ?? 0,
             request.clampDref === true,
         );
-        // WGSL has no textureSampleCompareGrad or arbitrary-LOD compare overload. Ordinary
-        // texld can use the native implicit compare, but texldb/texldd and a sampler LOD bias
-        // need the same implicit-derivative LOD selected explicitly before comparison.  This
-        // keeps comparison samplers valid while preserving the D3D9 bias/gradient semantics.
-        const explicitBias = addLodBias(request.bias, lodBias);
-        const compareLevel = mode === "level"
-            ? addLodBias(request.level ?? "0.0", lodBias) ?? "0.0"
-            : (mode === "grad" || explicitBias !== undefined)
-                ? implicitCompareLod(texture, coordinate, explicitBias, derivatives)
-                : null;
-        const sample = compareLevel !== null
-            ? `textureSampleCompareLevel(${texture}, ${sampler}, ${coordinate}, ${dref}, ${compareLevel})`
+        // WGSL comparison sampling with explicit derivatives or LOD can only
+        // sample mip zero. The optional fifth argument is a constant texel offset.
+        const baseLevel = mode === "level" || mode === "grad"
+            || addLodBias(request.bias, lodBias) !== undefined;
+        const sample = baseLevel
+            ? `textureSampleCompareLevel(${texture}, ${sampler}, ${coordinate}, ${dref})`
             : `textureSampleCompare(${texture}, ${sampler}, ${coordinate}, ${dref})`;
         // D3D texture destinations are vec4 registers even though a depth compare produces one
         // scalar. Splating here keeps the existing store/swizzle seam unchanged.
@@ -174,32 +168,6 @@ export function emitTextureSample(
         `textureSample(${texture}, ${sampler}, ${coordinate})`,
         addressed.outside, request.samplerSpec,
     );
-}
-
-/**
- * Reconstruct the implicit texture LOD for comparison sampling. WebGPU exposes no
- * textureSampleCompareGrad/textureSampleCompareBias, so comparison paths with an
- * explicit D3D bias or gradient use the standard 2-D footprint estimate and the
- * only arbitrary-LOD comparison primitive, textureSampleCompareLevel.
- *
- * Depth comparison resources in the D3D9 backend are 2-D views. Keep this helper
- * deliberately restricted to that contract; callers for cube/volume depth views
- * continue to use the native implicit comparison path rather than inventing a
- * different dimensionality rule.
- */
-function implicitCompareLod(
-    texture: string,
-    coordinate: string,
-    bias: string | undefined,
-    derivatives?: TextureSampleDerivatives,
-): string {
-    const ddx = derivatives?.ddx ?? `dpdx(${coordinate})`;
-    const ddy = derivatives?.ddy ?? `dpdy(${coordinate})`;
-    const size = `vec2<f32>(textureDimensions(${texture}))`;
-    const rho = `max(length((${ddx}) * ${size}), length((${ddy}) * ${size}))`;
-    const base = `log2(max(${rho}, 1.0e-8))`;
-    const biased = bias === undefined ? base : `((${base}) + ${bias})`;
-    return `min(max(${biased}, 0.0), max(f32(textureNumLevels(${texture})) - 1.0, 0.0))`;
 }
 
 interface AddressedCoordinate {
