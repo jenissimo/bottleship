@@ -183,6 +183,8 @@ const ucrtFunctions: FunctionDescriptor[] = [
     makeFunc("__telemetry_main_invoke_trigger", 1, { returnType: "void" }),
     makeFunc("__telemetry_main_return_trigger", 1, { returnType: "void" }),
     makeFunc("__report_gsfailure", 0, { returnType: "void" }),
+    // Their forerunners in msvcr110 and msvcr120
+    ...makeFuncs(1, "__crtSetUnhandledExceptionFilter", "__crtUnhandledException", "__crtTerminateProcess"),
 ];
 
 export const msvcrtModule: ModuleDescriptor = {
@@ -648,7 +650,13 @@ export const msvcrtModule: ModuleDescriptor = {
         makeFunc("_snprintf_s", 16),
         makeFunc("strncpy_s", 4),
         makeFunc("strncat_s", 4),
-        makeFunc("memmove_s", 4),
+        ...makeFuncs(4, "memcpy_s", "memmove_s", "wmemcpy_s", "wmemmove_s"),
+        ...makeFuncs(2, "_calloc_crt", "_realloc_crt"),
+        makeFunc("_recalloc_crt", 3),
+        makeFunc("_getpid", 0),
+        makeFunc("_wcserror", 1),
+        ...makeFuncs(3, "strerror_s", "_wcserror_s"),
+        ...makeFuncs(0, "__sys_nerr", "__sys_errlist"),
         makeFunc("_time64", 1),
         makeFunc("_localtime64", 1),
         makeFunc("asctime", 1),

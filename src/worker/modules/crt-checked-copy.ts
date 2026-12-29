@@ -8,10 +8,33 @@ const ERANGE = 34;
 const STRUNCATE = 80;
 const TRUNCATE = 0xffffffff;
 
-export function registerCrtCheckedCopyExports(
-    exports: Record<string, ThunkImplementation>,
-    host: { setErrno(code: number): void },
-): void {
+export interface CrtCheckedCopyHost {
+    setErrno(code: number): void;
+    memcpy(dst: number, src: number, count: number): number;
+    memmove(dst: number, src: number, count: number): number;
+    memset(dst: number, value: number, count: number): number;
+}
+
+export function registerCrtCheckedCopyExports(exports: Record<string, ThunkImplementation>, host: CrtCheckedCopyHost): void {
+    /** Sizes and counts are in units of the form. */
+    const block = (form: CrtText, move: boolean): ThunkImplementation => (_ctx, _mem, a) => {
+        const dst = (a[0] ?? 0) >>> 0, size = (a[1] ?? 0) >>> 0, src = (a[2] ?? 0) >>> 0, count = (a[3] ?? 0) >>> 0;
+        if (count === 0) return 0;
+        if (dst && src && count <= size) {
+            (move ? host.memmove : host.memcpy)(dst, src, count * form.bytes);
+            return 0;
+        }
+        // memmove_s leaves the destination alone, memcpy_s clears it.
+        if (dst && !move) host.memset(dst, 0, size * form.bytes);
+        const code = dst && src ? ERANGE : EINVAL;
+        host.setErrno(code);
+        return code;
+    };
+    exports["memcpy_s"] = block(NARROW, false);
+    exports["wmemcpy_s"] = block(WIDE, false);
+    exports["memmove_s"] = block(NARROW, true);
+    exports["wmemmove_s"] = block(WIDE, true);
+
     const fail = (ctx: {esp: number}, mem: Uint8Array, form: CrtText, dst: number, code: number): number | ThunkResult => {
         const fault = clearCrtText(ctx, mem, form, dst);
         if (fault) return fault;
