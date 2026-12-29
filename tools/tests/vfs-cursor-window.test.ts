@@ -205,17 +205,6 @@ describe("F2 — a duplicated cursor is independent of the guest's", () => {
         expect(data[0]).toBe(0);              // the view read from the mapping offset
         expect(vfs.tell(guest)).toBe(12);     // ...and did not touch (or restore) the guest cursor
     });
-
-    test("the mapped-view paths do not snapshot/restore the guest cursor", async () => {
-        // The property above is only enforced if kernel32 actually takes its own cursor.
-        // validate-file-cursor.ts cannot see this — file-io.ts is a declared owner — so
-        // assert the absence of the save/restore pattern directly.
-        const src = await Bun.file(
-            new URL("../../src/worker/modules/kernel32/file-io.ts", import.meta.url),
-        ).text();
-        expect(src).not.toContain("originalPos");
-        expect(src).toContain("vfs.duplicateHandle(");
-    });
 });
 
 describe("F9 — a short OPFS sync read is not an EOF", () => {

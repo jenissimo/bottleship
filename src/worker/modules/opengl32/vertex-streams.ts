@@ -8,7 +8,6 @@ import { isValidAddress } from "../../core/memory/address-guard";
 import { elemSize, normScale, readComp, type GuestViews } from "./client-arrays";
 import { GL_UNSIGNED_BYTE, GL_UNSIGNED_INT, GL_UNSIGNED_SHORT, MAX_VERTEX_ATTRIBS } from "./constants";
 import type { GLArrayPointer, OpenGLContext } from "./context";
-import type { GLFrameData } from "./frame-data";
 import type { LinkedProgram } from "./glsl";
 import { AttributeClass, type GLBuffer } from "./objects";
 import { VERTEX_FORMATS, vertexFormat, WIDE_FORMATS } from "./pipeline-key";
@@ -17,6 +16,7 @@ import { VERTEX_FORMATS, vertexFormat, WIDE_FORMATS } from "./pipeline-key";
 export const MAX_ARRAY_STREAMS = 7;
 /** Largest distance between vertices that a WebGPU vertex buffer can have. */
 const MAX_STRIDE = 2048;
+/** An input of the last stream: four components of 32 bits. */
 const WIDE_BYTES = 16;
 
 export interface ProgramInput {
@@ -82,13 +82,19 @@ function fixedArray(ctx: OpenGLContext, attribute: number): boolean {
     return !!coordinates?.enabled && fromFixed(coordinates, false);
 }
 
+/** The class of an attribute that `array` gives. */
+const classOfArray = (): AttributeClass => !array.integer ? AttributeClass.FLOAT
+    : array.type === GL_UNSIGNED_BYTE || array.type === GL_UNSIGNED_SHORT || array.type === GL_UNSIGNED_INT ? AttributeClass.UINT : AttributeClass.INT;
+
 function findArray(ctx: OpenGLContext, { attribute, legacy }: ProgramInput): boolean {
-    const { vertexArray } = ctx.objects;
-    const bit = 1 << attribute;
-    const generic = (vertexArray.enabled & bit) !== 0;
     // Attribute 0 is the vertex position under both names, and the generic array goes first.
-    if (!(generic && attribute === 0) && (legacy || attribute === 0) && fixedArray(ctx, attribute)) return true;
-    if (!generic) return false;
+    if (attribute === 0) return genericArray(ctx, 0) || fixedArray(ctx, 0);
+    return (legacy && fixedArray(ctx, attribute)) || genericArray(ctx, attribute);
+}
+
+function genericArray(ctx: OpenGLContext, attribute: number): boolean {
+    const { vertexArray } = ctx.objects, bit = 1 << attribute;
+    if (!(vertexArray.enabled & bit)) return false;
     array.buffer = vertexArray.buffers[attribute];
     array.pointer = vertexArray.pointer[attribute];
     array.size = vertexArray.size[attribute];
@@ -151,32 +157,94 @@ export function layOutStreams(ctx: OpenGLContext, wanted: readonly ProgramInput[
         }
         converts = true;
         streams.others++;
-        inputs.format[i] = WIDE_FORMATS[!array.integer ? AttributeClass.FLOAT
-            : type === GL_UNSIGNED_BYTE || type === GL_UNSIGNED_SHORT || type === GL_UNSIGNED_INT ? AttributeClass.UINT : AttributeClass.INT];
+        inputs.format[i] = WIDE_FORMATS[classOfArray()];
     }
     // The streams are complete, and with them the place of their first attribute.
     for (let i = 0; i < wanted.length; i++) if (inputs.stream[i] >= 0) inputs.offset[i] -= streams.low[inputs.stream[i]];
     return converts;
 }
 
-/** The current value of an attribute without an array: its class, and the value at `at` of the batch. */
-function writeConstant(ctx: OpenGLContext, frame: GLFrameData, { attribute, legacy }: ProgramInput, at: number): AttributeClass {
-    const { attributeBits, attributeClasses } = ctx.objects;
-    const word = at >>> 2;
-    if (!legacy || attribute === 0) {
-        for (let k = 0; k < 4; k++) frame.words[word + k] = attributeBits[attribute * 4 + k];
-        return attributeClasses[attribute];
+/** The same bytes as floats and as integers. */
+export interface VertexWords { readonly floats: Float32Array; readonly words: Uint32Array }
+
+const isCurrentGeneric = ({ attribute, legacy }: ProgramInput): boolean => !legacy || attribute === 0;
+
+/** The class of the current value of an attribute. */
+const currentClass = (ctx: OpenGLContext, input: ProgramInput): AttributeClass =>
+    isCurrentGeneric(input) ? ctx.objects.attributeClasses[input.attribute] : AttributeClass.FLOAT;
+
+/** The current value of an attribute, as four words from `at` on. */
+export function writeCurrent(ctx: OpenGLContext, input: ProgramInput, { floats, words }: VertexWords, at: number): void {
+    const { attribute } = input;
+    if (isCurrentGeneric(input)) {
+        const { attributeBits } = ctx.objects;
+        for (let k = 0; k < 4; k++) words[at + k] = attributeBits[attribute * 4 + k];
+        return;
     }
     if (attribute === 5) {
-        frame.floats[word] = ctx.currentFogCoord;
-        frame.floats[word + 1] = frame.floats[word + 2] = 0;
-        frame.floats[word + 3] = 1;
-        return AttributeClass.FLOAT;
+        floats[at] = ctx.currentFogCoord;
+        floats[at + 1] = floats[at + 2] = 0;
+        floats[at + 3] = 1;
+        return;
     }
     const value = attribute === 2 ? ctx.currentNormal : attribute === 3 ? ctx.currentColor
         : attribute === 4 ? ctx.currentSecondaryColor : ctx.currentTexCoord[attribute - 8];
-    for (let k = 0; k < 4; k++) frame.floats[word + k] = value[k] ?? 1;
-    return AttributeClass.FLOAT;
+    for (let k = 0; k < 4; k++) floats[at + k] = value[k] ?? 1;
+}
+
+/** Vertices of `array` from `first` on, four words for each `step` words. False when client memory cannot be read. */
+function convertArray(views: GuestViews, first: number, count: number, { floats, words }: VertexWords, at: number, step: number): boolean {
+    const { buffer, pointer, stride, size, type, bgra, integer } = array;
+    const bytes = elemSize(type), base = (buffer?.address ?? 0) + pointer + first * stride;
+    if (!buffer && !isValidAddress(views.u8, base, (count - 1) * stride + size * bytes, "r")) return false;
+    const readable = buffer ? elementsInBuffer(buffer) - first : count;
+    // The lowest integer of a type is a little below -1, which is where its range ends.
+    const scale = array.normalized ? normScale(type) : 1, least = array.normalized ? -1 : -Infinity;
+    const target = integer ? words : floats;
+    for (let v = 0; v < count; v++) {
+        const from = base + v * stride;
+        for (let k = 0; k < 4; k++) {
+            target[at + v * step + k] = k >= size || v >= readable ? +(k === 3) : Math.max(least, readComp(views, from + (bgra && k < 3 ? 2 - k : k) * bytes, type) * scale);
+        }
+    }
+    return true;
+}
+
+/** The value that `readElement` found, and how many components its array has. @transient(filled and read inside one call) */
+export const element = { floats: new Float32Array(4), words: new Uint32Array(0), size: 0 };
+element.words = new Uint32Array(element.floats.buffer);
+
+/** Reads vertex `index` of every array that is on into `element`, that of the position last. False when client memory cannot be read. */
+export function readElement(
+    ctx: OpenGLContext, views: GuestViews, index: number, visit: (attribute: number, generic: boolean, kind: AttributeClass) => void,
+): boolean {
+    for (let attribute = MAX_VERTEX_ATTRIBS - 1; attribute >= 0; attribute--) {
+        const generic = genericArray(ctx, attribute);
+        if (generic && !visitElement(views, index, attribute, true, visit)) return false;
+        // Attribute 0 is the vertex position under both names, and the generic array goes first.
+        if (!(generic && attribute === 0) && fixedArray(ctx, attribute) && !visitElement(views, index, attribute, false, visit)) return false;
+    }
+    return true;
+}
+
+function visitElement(views: GuestViews, index: number, attribute: number, generic: boolean, visit: (attribute: number, generic: boolean, kind: AttributeClass) => void): boolean {
+    if (!convertArray(views, index, 1, element, 0, 0)) return false;
+    element.size = array.size;
+    visit(attribute, generic, classOfArray());
+    return true;
+}
+
+/** Vertices that are at `place` of the batch already, every input as four words, are all in the last stream. Returns its stride. */
+export function layOutVertices(ctx: OpenGLContext, wanted: readonly ProgramInput[], place: number): number {
+    streams.count = 0;
+    streams.others = wanted.length;
+    streams.last = place;
+    for (let i = 0; i < wanted.length; i++) {
+        inputs.stream[i] = -1;
+        inputs.format[i] = WIDE_FORMATS[currentClass(ctx, wanted[i])];
+        inputs.offset[i] = i * WIDE_BYTES;
+    }
+    return wanted.length * WIDE_BYTES;
 }
 
 /** Fills the last stream: converted arrays for the vertices from `first` on, and the constants. Returns its
@@ -191,24 +259,13 @@ export function writeLastStream(ctx: OpenGLContext, views: GuestViews, wanted: r
         inputs.offset[i] = offset;
         offset += WIDE_BYTES;
         if (inputs.format[i] < 0) {
-            inputs.format[i] = WIDE_FORMATS[writeConstant(ctx, frame, wanted[i], start)];
+            inputs.format[i] = WIDE_FORMATS[currentClass(ctx, wanted[i])];
+            writeCurrent(ctx, wanted[i], frame, start >>> 2);
             for (let v = 1; v < count; v++) frame.bytes.copyWithin(start + v * vertexBytes, start, start + WIDE_BYTES);
             continue;
         }
         findArray(ctx, wanted[i]);
-        const { buffer, pointer, stride, size, type, bgra, integer } = array;
-        const bytes = elemSize(type), base = (buffer?.address ?? 0) + pointer + first * stride;
-        if (!buffer && !isValidAddress(views.u8, base, (count - 1) * stride + size * bytes, "r")) return -1;
-        const readable = buffer ? elementsInBuffer(buffer) - first : count;
-        // The lowest integer of a type is a little below -1, which is where its range ends.
-        const scale = array.normalized ? normScale(type) : 1, least = array.normalized ? -1 : -Infinity;
-        const target = integer ? frame.words : frame.floats;
-        for (let v = 0; v < count; v++) {
-            const at = start + v * vertexBytes >>> 2, from = base + v * stride;
-            for (let k = 0; k < 4; k++) {
-                target[at + k] = k >= size || v >= readable ? +(k === 3) : Math.max(least, readComp(views, from + (bgra && k < 3 ? 2 - k : k) * bytes, type) * scale);
-            }
-        }
+        if (!convertArray(views, first, count, frame, start >>> 2, vertexBytes >>> 2)) return -1;
     }
     return vertexBytes;
 }

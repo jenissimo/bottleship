@@ -7,6 +7,7 @@ import { COMPLETION_PORT_EXPORTS } from "../../winapi/kernel32/completion-ports"
 import { CREATE_FILE_EXPORTS } from "../../winapi/kernel32/create-file";
 import { DIRECTORY_EXPORTS } from "../../winapi/kernel32/directories";
 import type { Device, FileGuest } from "../../winapi/kernel32/file-guest";
+import { FILE_MAPPING_EXPORTS } from "../../winapi/kernel32/file-mappings";
 import { closeFile } from "../../winapi/kernel32/file-object";
 import { FileSharing } from "../../winapi/kernel32/file-sharing";
 import { FIND_EXPORTS } from "../../winapi/kernel32/find";
@@ -15,6 +16,7 @@ import { FILE_MOVE_EXPORTS } from "../../winapi/kernel32/moves";
 import { FILE_NAME_EXPORTS } from "../../winapi/kernel32/names";
 import { OPEN_FILE_EXPORTS } from "../../winapi/kernel32/open-files";
 import { OVERLAPPED_RESULT_EXPORTS } from "../../winapi/kernel32/overlapped";
+import { Sections, type ViewMemory } from "../../winapi/kernel32/sections";
 import { TRANSFER_EXPORTS } from "../../winapi/kernel32/transfers";
 import type { Win64Call, Win64Handler, Win64Imports } from "./abi";
 import type { Win64Handles } from "./handles";
@@ -40,6 +42,20 @@ const OUTPUT: Device = {
         return bytes.length;
     },
 };
+
+/** Views hold data only: code of this process comes from images, and nothing translates it anew. */
+const viewMemory = (memory: Win64Memory): ViewMemory => ({
+    allocate(size, address) {
+        try {
+            return Number(address ? memory.allocateAt(BigInt(address), size) : memory.allocate(size));
+        } catch (error) {
+            if (error instanceof RangeError) return 0;
+            throw error;
+        }
+    },
+    free(address) { memory.free(BigInt(address)); },
+    blockBytes: (address, size) => memory.bytes(address, size),
+});
 
 export function installWin64Files(machine: Win64Machine, system: Pick<System, "fileSystem">, handles: Win64Handles, caller: HandleGuest) {
     const { memory } = machine;
@@ -73,8 +89,9 @@ export function installWin64Files(machine: Win64Machine, system: Pick<System, "f
         });
     }
 
+    const sections = new Sections(viewMemory(memory));
     const guest: FileGuest = {
-        ...caller, files: fs, sharing: new FileSharing(),
+        ...caller, files: fs, sharing: new FileSharing(), sections,
         handles, device: handle => isStandardOutput(handle) ? OUTPUT : undefined,
         park(work) {
             machine.suspendAsync(track(work));
@@ -87,7 +104,7 @@ export function installWin64Files(machine: Win64Machine, system: Pick<System, "f
     };
     defineShared(running, "kernel32.dll", guest, {
         ...FILE_NAME_EXPORTS, ...DIRECTORY_EXPORTS, ...FILE_ATTRIBUTE_EXPORTS, ...FIND_EXPORTS, ...FILE_MOVE_EXPORTS,
-        ...CREATE_FILE_EXPORTS, ...OPEN_FILE_EXPORTS, ...TRANSFER_EXPORTS, ...OVERLAPPED_RESULT_EXPORTS,
+        ...CREATE_FILE_EXPORTS, ...OPEN_FILE_EXPORTS, ...TRANSFER_EXPORTS, ...OVERLAPPED_RESULT_EXPORTS, ...FILE_MAPPING_EXPORTS,
     });
 
     // Threads that wait for packets are no work of the storage.
@@ -98,8 +115,13 @@ export function installWin64Files(machine: Win64Machine, system: Pick<System, "f
     // The worker has redirected output and no console in its parent process.
     kernel("AttachConsole", c => fail(c, c.u32(0) === INVALID_DWORD ? BAD_HANDLE : INVALID_PARAMETER));
     return {
-        dispose() { disposed = true; },
+        dispose() {
+            disposed = true;
+            // What views have changed is in their memory only.
+            void track((mounted() ? sections.flushAll(fs) : Promise.resolve()).finally(() => sections.clear()));
+        },
         async drain() {
+            if (mounted()) await sections.flushAll(fs);
             while (inFlight.size) await Promise.allSettled(inFlight);
         },
     };

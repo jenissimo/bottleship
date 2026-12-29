@@ -4,6 +4,7 @@ import type { CompletionPorts, PortFile } from "./completion-ports";
 import type { FileObject } from "./file-object";
 import type { FileSharing } from "./file-sharing";
 import type { HandleGuest, Handles } from "./handles";
+import type { Sections } from "./sections";
 
 export const FILE_NOT_FOUND = 2, PATH_NOT_FOUND = 3, ACCESS_DENIED = 5, INVALID_HANDLE = 6, NOT_ENOUGH_MEMORY = 8;
 export const NOT_SAME_DEVICE = 17, NO_MORE_FILES = 18, BAD_LENGTH = 24, SHARING_VIOLATION = 32, NOT_SUPPORTED = 50, FILE_EXISTS = 80;
@@ -41,6 +42,7 @@ export interface Device {
 export interface FileGuest extends HandleGuest {
     readonly files: VirtualFileSystem;
     readonly sharing: FileSharing;
+    readonly sections: Sections;
     readonly handles: FileHandles;
     /** Opens what is no file although it has a name, such as the console. Returns its handle, or 0 when the name is no such one. */
     openDevice?(name: string): number;

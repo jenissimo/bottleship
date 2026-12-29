@@ -1,8 +1,7 @@
 /**
  * Draws without a program, next to what the specification of the fixed functions says as GLSL. Most
- * scenes are 64 small pictures, each with a state of its own. They run once as they are, and once
- * after a program of the guest took its positions from the matrices: then the fixed functions run as
- * generated programs.
+ * scenes are 64 small pictures, each with a state of its own. They run as generated programs, and as
+ * far as it can in a plain context, where the CPU places the vertices.
  */
 
 import type { Guest, SceneGL } from "./guest-gl";
@@ -61,18 +60,7 @@ function loadProgram({ call, store }: Guest, target: number, text: string): void
     call("glProgramStringARB", target, PROGRAM_FORMAT_ASCII, text.length, store(new TextEncoder().encode(text)));
 }
 
-type GuestScene = Scene & Required<Pick<Scene, "guest">>;
-function generated(scene: GuestScene): Scene {
-    return {
-        ...scene, name: `${scene.name}, as generated programs`,
-        guest(guest) {
-            loadProgram(guest, VERTEX_PROGRAM, "!!ARBvp1.0 OPTION ARB_position_invariant; MOV result.color, vertex.color; END");
-            guest.call("glBindProgramARB", VERTEX_PROGRAM, 0);
-            return scene.guest(guest);
-        },
-    };
-}
-const bothWays = (scene: GuestScene): Scene[] => [scene, generated(scene)];
+const bothWays = (scene: Scene): Scene[] => [scene, { ...scene, name: `${scene.name}, on the CPU`, context: "plain" }];
 
 // ---- 64 pictures in one
 
@@ -170,6 +158,48 @@ function turned(angle: number, scale: number): number[] {
     return [c, 0, -s, 0, 0, scale, 0, 0, s, 0, c, 0, 0, 0, -2, 1].map(Math.fround);
 }
 const FRUSTUM = [2, 0, 0, 0, 0, 2, 0, 0, 0, 0, -1.5, -1, 0, 0, -2.5, 0];
+
+// ---- Blending
+
+/** Factors and equations that came after version 1.3, over a clear colour with alpha. WebGL refuses the colour and the alpha of
+ *  the constant in one equation, so every picture has one of them. */
+function laterBlending(): Scene {
+    const random = new Random(77), shape = vertices(random), FACTORS = [0, 1, 0x0300, 0x0301, 0x0302, 0x0303, 0x0304, 0x0305, 0x0306, 0x0307], CONSTANTS = [[0x8001, 0x8002], [0x8003, 0x8004]];
+    const EQUATIONS = [0x8006, 0x8007, 0x8008, 0x800A, 0x800B];
+    const states = Array.from({ length: PICTURES }, (_, i) => {
+        const factor = (): number => random.pick([...FACTORS, ...CONSTANTS[i & 1]]);
+        return { color: random.numbers(4), factors: [factor(), factor(), factor(), factor()] as const, equations: [random.pick(EQUATIONS), random.pick(EQUATIONS)] as const };
+    });
+    const start = (gl: SceneGL): void => {
+        gl.clearColor(0.25, 0.5, 0.75, 0.625);
+        gl.viewport(0, 0, 64, 64);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.enable(gl.BLEND);
+    };
+    const blend = (gl: SceneGL, i: number): void => {
+        const { color: [r, g, b, a], factors, equations } = states[i];
+        gl.blendColor(r, g, b, a);
+        gl.blendFuncSeparate(...factors);
+        gl.blendEquationSeparate(...equations);
+    };
+    return {
+        name: "fixed functions: blending with a constant colour, separate factors and other equations", tolerance: 2,
+        draw(gl) {
+            start(gl);
+            drawReference(gl, shape, () => [PASS, "in vec4 tint; out vec4 result; void main() { result = tint; }"], i => blend(gl, i));
+        },
+        guest(guest) {
+            const { gl } = guest;
+            start(gl);
+            useArrays(guest, shape);
+            for (let i = 0; i < PICTURES; i++) {
+                blend(gl, i);
+                place(gl, i);
+                gl.drawArrays(gl.TRIANGLE_STRIP, i * 4, 4);
+            }
+        },
+    };
+}
 
 // ---- Texture environments
 
@@ -620,7 +650,7 @@ function sameDepth(): Scene {
 }
 
 export const FIXED_FUNCTIONS: readonly Scene[] = [
-    {
+    ...bothWays({
         name: "fixed functions: a texture matrix on one unit, generated coordinates and a matrix on the other",
         tolerance: 1,
         draw(gl) {
@@ -666,8 +696,8 @@ export const FIXED_FUNCTIONS: readonly Scene[] = [
             call("glScalef", word(0.5), word(0.5), word(1));
             quad(guest);
         },
-    },
-    {
+    }),
+    ...bothWays({
         name: "fixed functions: a draw in a list between glPushAttrib and glPopAttrib leaves the next one as it was",
         tolerance: 1,
         draw(gl) {
@@ -726,9 +756,9 @@ export const FIXED_FUNCTIONS: readonly Scene[] = [
             call("glCallList", 1);
             at(0.5, 0.5);
         },
-    },
-    generated(plainEnvironments(1)), generated(plainEnvironments(2)),
-    ...bothWays(combinations(1, false)), ...bothWays(combinations(2, false)), generated(combinations(2, true)),
-    ...bothWays(lighting()), generated(placedTextures()),
+    }),
+    plainEnvironments(1), plainEnvironments(2),
+    ...bothWays(combinations(1, false)), ...bothWays(combinations(2, false)), combinations(2, true),
+    ...bothWays(lighting()), placedTextures(), laterBlending(),
     halfFixed(true), halfFixed(false), sameDepth(),
 ];

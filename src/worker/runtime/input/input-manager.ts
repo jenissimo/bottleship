@@ -945,6 +945,7 @@ export class InputManager {
      *    below it still gets them, because a program may show a mode that is larger than its
      *    window, and one that has not shown a window yet gets all of them. Never the control
      *    with the focus: the point is not on it.
+     * A disabled window keeps the point from those behind it, and nobody gets the message.
      */
     private resolveMouseTarget(screenX: number, screenY: number): WindowObject | undefined {
         const captureHwnd = this.windowManager.getCaptureHwnd();
@@ -954,7 +955,8 @@ export class InputManager {
         }
         const hit = this.windowManager.getMouseTargetWindow(screenX, screenY);
         const keyboard = hit ?? this.windowManager.getKeyboardTargetWindow();
-        if (hit || !keyboard) return hit;
+        if (!keyboard || this.windowManager.isBlocked(keyboard.hwnd)) return undefined;
+        if (hit) return hit;
         const front = this.windowManager.getWindow(this.windowManager.getTopLevelAncestor(keyboard.hwnd)) ?? keyboard;
         const { x, y } = this.clientPointFor(front, screenX, screenY);
         return front.visible && (x < 0 || y < 0) ? undefined : front;

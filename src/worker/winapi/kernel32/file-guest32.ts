@@ -3,6 +3,7 @@ import { decodeAnsi } from "../../core/memory/ansi-text";
 import { invalidateGuestCode } from "../../core/memory/guest-code";
 import { System } from "../../core/system";
 import { ConsoleDeviceHandle, isWindowsDevice } from "../../modules/kernel32/file-io-console";
+import { sections32 } from "../../modules/kernel32/memory";
 import { Guest32 } from "../guest32";
 import type { Device, FileGuest } from "./file-guest";
 import { FileSharing } from "./file-sharing";
@@ -23,6 +24,7 @@ export class FileGuest32 extends Guest32 implements FileGuest {
     readonly handles = new Handles32(this);
     standard = standardHandles();
     get files() { return System.getInstance().fileSystem; }
+    get sections() { return sections32; }
 
     park(work: Promise<number>): number { return this.defer(work); }
 

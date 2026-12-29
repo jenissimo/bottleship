@@ -16,8 +16,8 @@ import {
 import {
     GL_TRIANGLES, GL_TRIANGLE_STRIP, GL_TRIANGLE_FAN, GL_QUADS, GL_QUAD_STRIP,
     GL_POLYGON, GL_POINTS, GL_LINES, GL_LINE_STRIP, GL_LINE_LOOP,
-    GL_INVALID_OPERATION, GL_POLYGON_OFFSET_FILL,
-    GL_STENCIL_TEST, GL_RENDER, GL_SELECT, GL_FOG,
+    GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_POLYGON_OFFSET_FILL,
+    GL_LIGHTING, GL_STENCIL_TEST, GL_RENDER, GL_SELECT, GL_FOG,
 } from "./constants";
 import { bitsToF32, bitsToF64 } from "./by-value";
 import { selectDraw } from "./selection";
@@ -26,7 +26,11 @@ import { TextureTarget } from "./texture-object";
 import { Logger, LogCategory } from "../../core/logger";
 import { fillInherited, guestViews } from "./client-arrays";
 import { captureGLDrawEmissionIfArmed, type GLDrawEmissionCapture } from "./frame-capture";
-import { applyLightingFlat, immediateMaterialIndex, resetImmediateMaterials } from "./lighting";
+import { afterImmediateMaterialChange, applyLightingFlat, beforeImmediateMaterialChange, immediateMaterialIndex, resetImmediateMaterials } from "./lighting";
+import { hasOwnProgram, programInUse } from "./assembly-programs";
+import { AttributeClass, fail } from "./objects";
+import { drawVertices, feedOf, FLAT_PLACES, type ProgramFeed } from "./program-draw";
+import { writeCurrent, type VertexWords } from "./vertex-streams";
 
 // Module-level scratch buffers — zero allocations on hot paths
 /** @transient(matrix product scratch, written before every read) */
@@ -41,17 +45,97 @@ function getMemDV(ctx: OpenGLContext): DataView {
 // Helper to read from guest memory without null-returning Mem API
 function getMem(ctx: OpenGLContext): Uint8Array { return ctx.process.getCurrentMemory(); }
 
-function pushVertex(ctx: OpenGLContext, x: number, y: number, z: number, w: number): void {
-    let buf = ctx.immediateFlatBuf;
-    const base = ctx.immediateFlatCount * VERT_FLOATS;
-    // Grow if needed
-    if (base + VERT_FLOATS > buf.length) {
-        const newBuf = new Float32Array(buf.length * 2);
-        newBuf.set(buf);
-        ctx.immediateFlatBuf = newBuf;
-        buf = newBuf;
+/** The immediate buffer with room for `length` floats. */
+function roomFor(ctx: OpenGLContext, length: number): Float32Array {
+    const { immediateFlatBuf: buffer } = ctx;
+    if (length <= buffer.length) return buffer;
+    const larger = new Float32Array(Math.max(length, buffer.length * 2));
+    larger.set(buffer);
+    return ctx.immediateFlatBuf = larger;
+}
+
+/** The immediate buffer under both types. @transient(follows immediateFlatBuf) */
+const wide: { -readonly [K in keyof VertexWords]: VertexWords[K] } = { floats: new Float32Array(0), words: new Uint32Array(0) };
+function wideVertices(floats: Float32Array): VertexWords {
+    if (wide.floats !== floats) {
+        wide.floats = floats;
+        wide.words = new Uint32Array(floats.buffer);
     }
-    const b = ctx.immediateFlatCount * VERT_FLOATS;
+    return wide;
+}
+
+/** The vertices of an open primitive for a program hold its inputs, four words each, those of the fixed functions VERT_FLOATS. */
+export const floatsPerVertex = ({ immediateProgram }: OpenGLContext): number => immediateProgram ? immediateProgram.inputs.length * 4 : VERT_FLOATS;
+
+/** One more vertex with the current value of every attribute that the program reads. */
+export function pushInputs(ctx: OpenGLContext, { inputs }: ProgramFeed): void {
+    const at = ctx.immediateFlatCount * inputs.length * 4, target = wideVertices(roomFor(ctx, at + inputs.length * 4));
+    for (let i = 0; i < inputs.length; i++) writeCurrent(ctx, inputs[i], target, at + i * 4);
+    ctx.immediateFlatCount++;
+}
+
+/** The vertex that glVertexAttrib*(0, ...) gives inside of a primitive. */
+export function pushGenericVertex(ctx: OpenGLContext): void {
+    const [x, y, z, w] = ctx.objects.attributeFloats;
+    if (ctx.immediateProgram) pushInputs(ctx, ctx.immediateProgram);
+    else pushVertex(ctx, x, y, z, w);
+}
+
+/** Null when the fixed functions draw without the GPU. A draw with a program has one material for all of its vertices. */
+function feedInUse(ctx: OpenGLContext): ProgramFeed | null | undefined {
+    const executable = programInUse(ctx);
+    if (!executable) return executable;
+    return immediateMaterialIndex(ctx) === 0 || hasOwnProgram(ctx) ? feedOf(executable) : null;
+}
+
+function beginPrimitive(ctx: OpenGLContext, mode: number): void {
+    if (ctx.immediateMode) { fail(ctx, GL_INVALID_OPERATION); return; }
+    if (mode > GL_POLYGON) { fail(ctx, GL_INVALID_ENUM); return; }
+    resetImmediateMaterials(ctx);
+    const feed = feedInUse(ctx);
+    if (feed === undefined) return;
+    ctx.immediateMode = true;
+    ctx.immediateProgram = feed;
+    ctx.immediatePrimMode = mode;
+    ctx.immediateFlatCount = 0;
+}
+
+/** Finds the program of a primitive that was open when its state was saved with this many floats. States of version 20 and
+ *  older have vertices of the fixed functions in every open primitive, and it goes on with those. */
+export function resumePrimitive(ctx: OpenGLContext, floats: number): void {
+    ctx.immediateProgram = ctx.immediateMode ? feedInUse(ctx) ?? null : null;
+    if (floats !== ctx.immediateFlatCount * floatsPerVertex(ctx)) ctx.immediateProgram = null;
+}
+
+/** Calls `change` between two vertices, each of which keeps its material. */
+export function changeImmediateMaterial(ctx: OpenGLContext, change: () => void): void {
+    if (ctx.immediateProgram && ctx.enableFlags.has(GL_LIGHTING) && !hasOwnProgram(ctx)) leaveProgram(ctx, ctx.immediateProgram);
+    beforeImmediateMaterialChange(ctx);
+    change();
+    afterImmediateMaterialChange(ctx);
+}
+
+/** Goes on with vertices of the fixed functions. */
+function leaveProgram(ctx: OpenGLContext, { inputs }: ProgramFeed): void {
+    const count = ctx.immediateFlatCount, step = inputs.length * 4, vertices = ctx.immediateFlatBuf.slice(0, count * step);
+    const flat = roomFor(ctx, count * VERT_FLOATS);
+    ctx.immediateProgram = null;
+    flat.fill(0, 0, count * VERT_FLOATS);
+    inputs.forEach(({ attribute }, i) => {
+        const [place, components] = FLAT_PLACES[attribute] ?? [0, 0];
+        for (let v = 0; v < count; v++) for (let k = 0; k < components; k++) flat[v * VERT_FLOATS + place + k] = vertices[v * step + i * 4 + k];
+    });
+}
+
+function pushVertex(ctx: OpenGLContext, x: number, y: number, z: number, w: number): void {
+    if (ctx.immediateProgram) {
+        const { attributeFloats, attributeClasses } = ctx.objects;
+        attributeFloats[0] = x; attributeFloats[1] = y; attributeFloats[2] = z; attributeFloats[3] = w;
+        attributeClasses[0] = AttributeClass.FLOAT;
+        pushInputs(ctx, ctx.immediateProgram);
+        return;
+    }
+    const b = ctx.immediateFlatCount * VERT_FLOATS, buf = roomFor(ctx, b + VERT_FLOATS);
     buf[b]    = x;  buf[b+1]  = y;  buf[b+2]  = z;  buf[b+3]  = w;
     buf[b+4]  = ctx.currentColor[0];  buf[b+5]  = ctx.currentColor[1];
     buf[b+6]  = ctx.currentColor[2];  buf[b+7]  = ctx.currentColor[3];
@@ -66,11 +150,7 @@ function pushVertex(ctx: OpenGLContext, x: number, y: number, z: number, w: numb
  *  writes all VERT_FLOATS slots. Used by glArrayElement, which gathers straight in. */
 export function immediateReserveVertex(ctx: OpenGLContext): number {
     const base = ctx.immediateFlatCount * VERT_FLOATS;
-    if (base + VERT_FLOATS > ctx.immediateFlatBuf.length) {
-        const newBuf = new Float32Array(ctx.immediateFlatBuf.length * 2);
-        newBuf.set(ctx.immediateFlatBuf);
-        ctx.immediateFlatBuf = newBuf;
-    }
+    roomFor(ctx, base + VERT_FLOATS);
     ctx.immediateFlatCount++;
     return base;
 }
@@ -407,14 +487,7 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
     const exports: Record<string, ThunkImplementation> = {};
 
     exports['glBegin'] = (_c, _m, args): number => {
-        if (ctx.immediateMode) {
-            ctx.error = GL_INVALID_OPERATION;
-            return 0;
-        }
-        ctx.immediateMode = true;
-        ctx.immediatePrimMode = args[0] >>> 0;
-        ctx.immediateFlatCount = 0;
-        resetImmediateMaterials(ctx);
+        beginPrimitive(ctx, args[0] >>> 0);
         return 0;
     };
 
@@ -423,8 +496,11 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
             ctx.error = GL_INVALID_OPERATION;
             return 0;
         }
+        const { immediateProgram, immediatePrimMode, immediateFlatBuf, immediateFlatCount } = ctx;
         ctx.immediateMode = false;
-        emitDrawCommandFlat(ctx, ctx.immediatePrimMode, ctx.immediateFlatBuf, ctx.immediateFlatCount);
+        ctx.immediateProgram = null;
+        if (immediateProgram) drawVertices(ctx, immediateProgram, immediatePrimMode, wideVertices(immediateFlatBuf).words, immediateFlatCount);
+        else emitDrawCommandFlat(ctx, immediatePrimMode, immediateFlatBuf, immediateFlatCount);
         ctx.immediateFlatCount = 0;
         resetImmediateMaterials(ctx);
         return 0;
@@ -1047,14 +1123,7 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
     reg('glBegin', 1,
         (m32, p) => [m32[p >> 2]],
         (_mem8, mem32, ptr) => {
-            if (ctx.immediateMode) {
-                ctx.error = GL_INVALID_OPERATION;
-                return;
-            }
-            ctx.immediateMode = true;
-            ctx.immediatePrimMode = mem32[ptr >> 2] >>> 0;
-            ctx.immediateFlatCount = 0;
-            resetImmediateMaterials(ctx);
+            beginPrimitive(ctx, mem32[ptr >> 2] >>> 0);
         });
 
     // --- glVertex3f (x, y, z) ---

@@ -297,6 +297,12 @@ export class WindowManager {
         return this.windowStateProvider?.(win.hwnd)?.disabled ?? (win.style & WS_DISABLED) !== 0;
     }
 
+    /** Is the window or its top-level ancestor disabled, as the owner of a modal dialog is? */
+    isBlocked(hwnd: number): boolean {
+        const top = this.windows.get(this.getTopLevelAncestor(hwnd));
+        return top !== undefined && this.isDisabled(top);
+    }
+
     /**
      * Faithful mouse target for a screen point (Win32: capture → WindowFromPoint).
      * The Z-order WindowFromPoint walk is the primary, faithful path; the registered

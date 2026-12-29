@@ -3,7 +3,6 @@
 import type { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { Logger, LogCategory } from "../../core/logger";
 import { Mem } from "../../core/memory/mem-accessor";
-import { noticeTransform } from "./assembly-programs";
 import { extensionsOf } from "./capabilities";
 import { GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE, MAX_VERTEX_ATTRIBS } from "./constants";
 import type { OpenGLContext } from "./context";
@@ -87,7 +86,6 @@ function relink(ctx: OpenGLContext, program: GLProgram): void {
     if (!executable) return;
     if (program.executable) ctx.frame.dropProgram(program.executable);
     program.executable = executable;
-    for (const { unit } of shaders) noticeTransform(ctx.objects, unit);
 }
 
 export function createProgramExports(ctx: OpenGLContext): Record<string, ThunkImplementation> {

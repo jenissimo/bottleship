@@ -13,14 +13,14 @@ import { THREAD_FIELDS, type SchedulerState } from '../core/scheduler/scheduler'
 import type { ResourceProviderState } from '../core/resources/system-resource-provider';
 import type { MemoryManagerState } from '../core/process';
 import type { ThunkGeneratorState, ThunkStub } from '../core/thunking/thunk-generator';
-import { captureKernel32Memory, restoreKernel32Memory, type Kernel32MemoryState } from '../modules/kernel32/memory';
+import { captureKernel32Memory, restoreKernel32Memory, sections32, type Kernel32MemoryState } from '../modules/kernel32/memory';
+import { isPrivate, protectionOf, type SectionState } from '../winapi/kernel32/sections';
 import { pickSaved, savestateParticipants, schemaHash, stateKeys, type CaptureContext, type FieldPolicy } from './participant';
 import { WwtEmulator } from '../wwt/emulator';
 import { CPU_FIELDS, captureCpu, restoreCpu, type V86Cpu } from './participants/cpu';
 import { MODULE_IMAGES_SCHEMA, moduleImagesHooks, type ModuleImagesState } from './participants/module-images';
 import { CaptureRefusal, objectCodecs } from './object-codecs';
 import { registerKernel32Participant } from '../modules/kernel32/savestate';
-import { captureFileMappings, restoreFileMappings, type FileMappingState } from '../modules/kernel32/file-io';
 import { registerUser32Participants } from '../modules/user32/savestate';
 import { registerGdi32Participants } from '../modules/gdi32/savestate';
 import type { SaveValue } from './value-codec';
@@ -170,8 +170,36 @@ const SCHEMAS = {
 } as const;
 
 interface SavedResources extends ResourceProviderState {
-    fileMappings: FileMappingState;
+    fileMappings: SectionState;
 }
+
+/** Version 2, in which every view had memory of its own. */
+interface FileMappingsV2 {
+    names: [handle: number, mapping: number][];
+    views: [base: number, mapping: number, size: number, offset: number, access: number, writable: boolean][];
+}
+
+const NO_FILE_MAPPINGS: SectionState = { sections: [], contents: [], blocks: [], views: [] };
+
+function fromFileMappingsV2({ names, views }: FileMappingsV2): SectionState {
+    const refs = [...new Set([...names, ...views].map(([, ref]) => ref))], contents = refs.map(() => false);
+    const blocks: SectionState['blocks'] = [];
+    return {
+        sections: refs.map((ref, i) => [ref, i]), contents, blocks,
+        views: views.map(([base, ref, size, offset, access, writable]) => {
+            const protection = protectionOf(access), section = refs.indexOf(ref);
+            const block = blocks.push([base, size, offset, isPrivate(protection) ? contents.push(false) - 1 : section, false, writable ? '' : null]) - 1;
+            return [base, size, section, block, protection];
+        }),
+    };
+}
+
+const FILE_MAPPINGS_SCHEMA_V2 = {
+    mapping: ['file', 'size', 'protect', 'name'],
+    file: ['path', 'source', 'access'],
+    names: ['handle', 'mappingRef'],
+    views: ['base', 'mappingRef', 'size', 'offset', 'access', 'writable'],
+};
 
 const schema = (v: unknown) => v as SaveValue;
 
@@ -243,30 +271,40 @@ export function registerCoreParticipants(): void {
         restore: moduleImages.restore,
     });
     savestateParticipants.add({
-        id: 'resources', version: 2, order: 10,
+        id: 'resources', version: 3, order: 10,
         schema: schema({
             ...SCHEMAS.resources,
             fileMappings: {
                 mapping: ['file', 'size', 'protect', 'name'],
                 file: ['path', 'source', 'access'],
-                names: ['handle', 'mappingRef'],
-                views: ['base', 'mappingRef', 'size', 'offset', 'access', 'writable'],
+                sections: ['mappingRef', 'contentsIndex'],
+                contents: ['fileIsDeleted'],
+                blocks: ['base', 'size', 'offset', 'contentsIndex', 'executable', 'sumsBlob'],
+                views: ['base', 'size', 'sectionIndex', 'blockIndex', 'protection'],
             },
         }),
         migrations: {
             1: {
                 schemaHash: schemaHash(schema(SCHEMAS.resources)),
-                migrate: s => save({ ...as<ResourceProviderState>(s), fileMappings: { names: [], views: [] } }),
+                migrate: s => save({ ...as<ResourceProviderState>(s), fileMappings: NO_FILE_MAPPINGS }),
+            },
+            2: {
+                schemaHash: schemaHash(schema({ ...SCHEMAS.resources, fileMappings: FILE_MAPPINGS_SCHEMA_V2 })),
+                migrate: s => {
+                    const state = as<ResourceProviderState & { fileMappings: FileMappingsV2 }>(s);
+                    return save({ ...state, fileMappings: fromFileMappingsV2(state.fileMappings) });
+                },
             },
         },
         capture: (ctx) => save({
             ...System.getInstance().resourceProvider.captureState(ctx.ref),
-            fileMappings: captureFileMappings(ctx),
+            fileMappings: sections32.capture(ctx),
         }),
         restore: (s, ctx) => {
             const state = as<SavedResources>(s);
-            System.getInstance().resourceProvider.restoreState(state, ctx.object);
-            restoreFileMappings(state.fileMappings, ctx);
+            const { fileSystem, resourceProvider } = System.getInstance();
+            resourceProvider.restoreState(state, ctx.object);
+            sections32.restore(state.fileMappings, ctx, fileSystem, new Set(state.kernel.map(([, ref]) => ctx.object(ref!))));
         },
     });
     savestateParticipants.add({

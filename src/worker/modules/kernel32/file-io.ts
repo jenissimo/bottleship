@@ -4,17 +4,15 @@
  * Atomic implementation for file operations
  */
 
-import { ERROR_NO_SYSTEM_RESOURCES } from '../../core/thunking/thunk-errors';
-import { type HleDispatcher, ThunkImplementation, ThunkResult } from '../../core/thunking/thunk-dispatcher';
+import { type HleDispatcher, ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
 import { Logger, LogCategory } from '../../core/logger';
 import { registerFileIoCommExports } from './file-io-comm';
-import { registerFileIoConsoleExports, ConsoleDeviceHandle, isConsoleDeviceHandle } from './file-io-console';
+import { registerFileIoConsoleExports, ConsoleDeviceHandle } from './file-io-console';
 import { registerFileIoVolumeExports } from './file-io-volume';
 import { registerFileIoPathExports } from './file-io-path';
 import { readStringA, readStringW, setFileApisAnsi } from './file-io-strings';
 import { Mem } from '../../core/memory/mem-accessor';
 import { objectCodecs } from '../../savestate/object-codecs';
-import type { CaptureContext, RestoreContext } from '../../savestate/participant';
 import { System } from '../../core/system';
 import { VfsFileHandle, type VfsEntry } from '../../runtime/filesystem/vfs';
 import { ioTraceRing } from '../../core/debug/io-trace-ring';
@@ -22,6 +20,8 @@ import { cancelWsaIo } from '../wsa-stub-shared';
 import { trySocketFileIo, cancelSocketFileIo } from './socket-file-io';
 import { installReadFileEx, cancelFileReadEx } from './file-io-ex';
 import { cancelDirectoryChanges, registerFileIoChangeExports, resetChangeNotifications } from './file-io-change';
+import { sections32 } from './memory';
+import { sessionName } from './named-objects';
 import { registerExternalWaitable } from '../../core/scheduler/sync-objects';
 import { SystemResourceProvider } from '../../core/resources/system-resource-provider';
 import { exports32 } from '../../winapi/guest32';
@@ -30,6 +30,7 @@ import { COMPLETION_PORT_EXPORTS } from '../../winapi/kernel32/completion-ports'
 import { CREATE_FILE_EXPORTS } from '../../winapi/kernel32/create-file';
 import { DIRECTORY_EXPORTS } from '../../winapi/kernel32/directories';
 import { fileGuest32, type FileGuest32 } from '../../winapi/kernel32/file-guest32';
+import { FILE_MAPPING_EXPORTS, SEC_RESERVE } from '../../winapi/kernel32/file-mappings';
 import { FileObject } from '../../winapi/kernel32/file-object';
 import { FIND_EXPORTS, type FindHandle } from '../../winapi/kernel32/find';
 import { HANDLE_EXPORTS, standardHandles } from '../../winapi/kernel32/handles';
@@ -39,6 +40,7 @@ import { FILE_NAME_EXPORTS } from '../../winapi/kernel32/names';
 import { OPEN_FILE_EXPORTS, seekTo } from '../../winapi/kernel32/open-files';
 import { noteTransfer, TRANSFER_EXPORTS } from '../../winapi/kernel32/transfers';
 import { SHARE_READ } from '../../winapi/kernel32/file-sharing';
+import { Section } from '../../winapi/kernel32/sections';
 
 // A wait on a file handle waits on FILE_OBJECT.Event (the File type's DefaultObject).
 registerExternalWaitable('file', (handle) => {
@@ -88,125 +90,31 @@ objectCodecs.add<FindHandle>({
     }),
 });
 
-interface FileMappingObject {
-    kind: 'file_mapping';
-    size: number;
-    file: VfsFileHandle | null;
-    protect: number;
-    name: string;
-}
+/** `protect` has the bits that CreateFileMapping takes, also those that are no protection of pages. */
+interface SavedSection { file: Pick<VfsFileHandle, 'path' | 'source' | 'access'> | null; size: number; protect: number; name: string }
 
-interface FileMappingView {
-    mapping: FileMappingObject;
-    size: number;
-    offset: number;
-    access: number;
-    writable: boolean;
-}
-
-export interface FileMappingState {
-    names: Array<[handle: number, mapping: number]>;
-    views: Array<[base: number, mapping: number, size: number, offset: number, access: number, writable: boolean]>;
-}
-
-objectCodecs.add<FileMappingObject>({
+objectCodecs.add<Section>({
     tag: 'kernel32-file-mapping',
-    matches: (o: unknown): o is FileMappingObject => (o as Partial<FileMappingObject> | null)?.kind === 'file_mapping',
-    capture: ({ file, size, protect, name }) => ({
+    matches: (o: unknown): o is Section => o instanceof Section,
+    capture: ({ file, size, protect, reserved, name }): SavedSection => ({
         file: file && { path: file.path, source: file.source, access: file.access },
-        size, protect, name,
+        size, protect: protect | (reserved ? SEC_RESERVE : 0), name,
     }),
-    restore: (d: Omit<FileMappingObject, 'kind' | 'file'> & { file: Pick<VfsFileHandle, 'path' | 'source' | 'access'> | null }) => ({
-        kind: 'file_mapping', size: d.size, protect: d.protect, name: d.name,
-        file: d.file && { kind: 'file', position: 0, ...d.file },
-    }),
+    restore: ({ file, size, protect, name }: SavedSection) => new Section(sections32, size, file && { kind: 'file', position: 0, ...file },
+        protect & 0xffff, sessionName(name), (protect & SEC_RESERVE) !== 0),
 });
 
-const fileIoModule = (() => {
+onLastHandle<Section>('file_mapping', section => section.close());
+
+export const exports: Record<string, ThunkImplementation> = (() => {
     const exports: Record<string, ThunkImplementation> = {};
-    const INVALID_HANDLE_VALUE = -1;
 
     // Win32 Error Codes
-    const ERROR_FILE_NOT_FOUND = 2;
     const ERROR_PATH_NOT_FOUND = 3;
     const ERROR_INVALID_HANDLE = 6;
     const ERROR_INVALID_PARAMETER = 87;
     const ERROR_ALREADY_EXISTS = 183;
-    const ERROR_NOACCESS = 998;
     const ERROR_NOT_FOUND = 1168;
-
-    const namedFileMappings = new Map<string, { handle: number; mapping: FileMappingObject }>();
-    const fileMappingViews = new Map<number, FileMappingView>();
-
-    function mappingIsLive(mapping: FileMappingObject): boolean {
-        if (System.getInstance().resourceProvider.kernelObjectReferenceCount(mapping) > 0) return true;
-        for (const view of fileMappingViews.values()) {
-            if (view.mapping === mapping) return true;
-        }
-        return false;
-    }
-
-    function forgetUnusedMapping(mapping: FileMappingObject): void {
-        if (namedFileMappings.get(mapping.name)?.mapping === mapping && !mappingIsLive(mapping)) {
-            namedFileMappings.delete(mapping.name);
-        }
-    }
-
-    onLastHandle<FileMappingObject>('file_mapping', forgetUnusedMapping);
-
-    function captureFileMappings(ctx: CaptureContext): FileMappingState {
-        const names: FileMappingState['names'] = [];
-        for (const { handle, mapping } of namedFileMappings.values()) {
-            if (mappingIsLive(mapping)) names.push([handle, ctx.ref(mapping, 'named file mapping')]);
-        }
-        const views: FileMappingState['views'] = [];
-        for (const [base, { mapping, size, offset, access, writable }] of fileMappingViews) {
-            views.push([base, ctx.ref(mapping, 'mapped file view'), size, offset, access, writable]);
-        }
-        return { names, views };
-    }
-
-    function restoreFileMappings(state: FileMappingState, ctx: RestoreContext): void {
-        namedFileMappings.clear();
-        fileMappingViews.clear();
-        for (const [handle, ref] of state.names) {
-            const mapping = ctx.object(ref) as FileMappingObject;
-            namedFileMappings.set(mapping.name, { handle, mapping });
-        }
-        for (const [base, ref, size, offset, access, writable] of state.views) {
-            const mapping = ctx.object(ref) as FileMappingObject;
-            fileMappingViews.set(base, { mapping, size, offset, access, writable });
-        }
-    }
-
-    // MapViewOfFile dwDesiredAccess flags
-    const FILE_MAP_COPY = 0x0001;
-    const FILE_MAP_WRITE = 0x0002;
-    const FILE_MAP_ALL_ACCESS = 0xf001f;
-    // PAGE protection flags that imply a writable mapping
-    const PAGE_WRITE_MASK = 0x04 /*PAGE_READWRITE*/ | 0x08 /*PAGE_WRITECOPY*/ | 0x40 /*PAGE_EXECUTE_READWRITE*/ | 0x80 /*PAGE_EXECUTE_WRITECOPY*/;
-
-    // Write a mapped view's current guest-memory contents back to its backing VFS
-    // file at the mapped offset. No-op for anonymous (pagefile-backed), read-only,
-    // or copy-on-write views.
-    const flushMappedView = async (base: number, view: FileMappingView): Promise<void> => {
-        const file = view.mapping.file;
-        if (!view.writable || file === null) return;
-        const data = Mem.readBytes(base, view.size);
-        if (!data) return;
-        const vfs = System.getInstance().fileSystem;
-        // Write-back runs on its OWN cursor. FlushViewOfFile does not move the file
-        // pointer, and a save/restore around these awaits cannot emulate that: the guest
-        // may legitimately seek during the yield, and the restore then reverts its seek.
-        const viewHandle = vfs.duplicateHandle(file, view.offset);
-        let off = 0;
-        while (off < data.length) {
-            const chunk = data.subarray(off, Math.min(off + 256 * 1024, data.length));
-            const written = await vfs.write(viewHandle, chunk);
-            if (written <= 0) break;
-            off += written;
-        }
-    };
 
     // BOOL CancelIo(HANDLE hFile)
     // Cancels all pending async I/O operations issued by the calling thread for hFile.
@@ -277,184 +185,11 @@ const fileIoModule = (() => {
     registerFileIoConsoleExports(exports);
     Object.assign(exports, exports32<FileGuest32>({
         ...FILE_NAME_EXPORTS, ...DIRECTORY_EXPORTS, ...FILE_ATTRIBUTE_EXPORTS, ...FIND_EXPORTS, ...FILE_MOVE_EXPORTS, ...CREATE_FILE_EXPORTS, ...OPEN_FILE_EXPORTS,
-        ...TRANSFER_EXPORTS, ...HANDLE_EXPORTS, ...COMPLETION_PORT_EXPORTS,
+        ...TRANSFER_EXPORTS, ...HANDLE_EXPORTS, ...FILE_MAPPING_EXPORTS, ...COMPLETION_PORT_EXPORTS,
     }, fileGuest32));
     registerFileIoVolumeExports(exports);
     registerFileIoPathExports(exports);
     registerFileIoChangeExports(exports);
-
-    function createFileMapping(name: string, args: ArrayLike<number>): number {
-        const system = System.getInstance();
-        const { resourceProvider, scheduler, fileSystem } = system;
-        const existing = namedFileMappings.get(name);
-        if (existing) {
-            if (mappingIsLive(existing.mapping)) {
-                const handle = resourceProvider.registerKernelObject(existing.mapping);
-                if (handle) existing.handle = handle;
-                scheduler.setLastError(handle ? ERROR_ALREADY_EXISTS : ERROR_NO_SYSTEM_RESOURCES);
-                return handle;
-            }
-            namedFileMappings.delete(name);
-        }
-
-        const hFile = args[0] >>> 0;
-        const protect = args[2] >>> 0;
-        let size = (args[3] >>> 0) * 0x100000000 + (args[4] >>> 0);
-        let file: VfsFileHandle | null = null;
-        if (hFile !== (INVALID_HANDLE_VALUE >>> 0) && hFile !== 0) {
-            const fileObj = resourceProvider.getFileHandle(hFile);
-            if (!fileObj || isConsoleDeviceHandle(fileObj)) {
-                scheduler.setLastError(ERROR_INVALID_HANDLE);
-                return 0;
-            }
-            file = fileSystem.duplicateHandle((fileObj as FileObject).vfsHandle, 0);
-            if (size === 0) size = fileSystem.getFileSize(file.path);
-        }
-
-        const mapping: FileMappingObject = { kind: 'file_mapping', size: size || 0x1000, file, protect, name };
-        const handle = resourceProvider.registerKernelObject(mapping);
-        if (name && handle) namedFileMappings.set(name, { handle, mapping });
-        scheduler.setLastError(handle ? 0 : ERROR_NO_SYSTEM_RESOURCES);
-        return handle;
-    }
-
-    function openFileMapping(name: string): number {
-        const { resourceProvider, scheduler } = System.getInstance();
-        const existing = namedFileMappings.get(name);
-        if (!existing || !mappingIsLive(existing.mapping)) {
-            namedFileMappings.delete(name);
-            scheduler.setLastError(ERROR_FILE_NOT_FOUND);
-            return 0;
-        }
-        const handle = resourceProvider.registerKernelObject(existing.mapping);
-        if (!handle) scheduler.setLastError(ERROR_NO_SYSTEM_RESOURCES);
-        return handle;
-    }
-
-    exports['CreateFileMappingA'] = (ctx, mem, args) => createFileMapping(args[5] ? readStringA(mem, args[5]) : '', args);
-    exports['CreateFileMappingW'] = (ctx, mem, args) => createFileMapping(args[5] ? readStringW(mem, args[5]) : '', args);
-    exports['OpenFileMappingA'] = (ctx, mem, args) => openFileMapping(args[2] ? readStringA(mem, args[2]) : '');
-    exports['OpenFileMappingW'] = (ctx, mem, args) => openFileMapping(args[2] ? readStringW(mem, args[2]) : '');
-
-    exports['MapViewOfFile'] = async (ctx, mem, args) => {
-        const hFileMappingObject = args[0];
-        const dwDesiredAccess = args[1] >>> 0;
-        const dwFileOffsetHigh = args[2] >>> 0;
-        const dwFileOffsetLow = args[3] >>> 0;
-        const dwNumberOfBytesToMap = args[4] >>> 0;
-
-        const mapping = System.getInstance().resourceProvider.getKernelObject(hFileMappingObject) as FileMappingObject | null;
-        if (!mapping || mapping.kind !== 'file_mapping') {
-            System.getInstance().scheduler.setLastError(ERROR_INVALID_HANDLE);
-            return 0;
-        }
-
-        const offset = dwFileOffsetHigh * 0x100000000 + dwFileOffsetLow;
-        const size = dwNumberOfBytesToMap === 0 ? Math.max(0, mapping.size - offset) : dwNumberOfBytesToMap;
-        if (size <= 0) {
-            System.getInstance().scheduler.setLastError(ERROR_INVALID_PARAMETER);
-            return 0;
-        }
-
-        const process = System.getInstance().process;
-        if (!process) {
-            System.getInstance().scheduler.setLastError(ERROR_INVALID_HANDLE);
-            return 0;
-        }
-
-        let base = 0;
-        try {
-            base = process.memory.alloc(size);
-        } catch (e) {
-            Logger.error(LogCategory.KERNEL32, `MapViewOfFile alloc failed: ${e}`);
-            System.getInstance().scheduler.setLastError(ERROR_NOACCESS);
-            return 0;
-        }
-
-        const zeroChunk = new Uint8Array(64 * 1024);
-        for (let wrote = 0; wrote < size; wrote += zeroChunk.length) {
-            const chunkSize = Math.min(zeroChunk.length, size - wrote);
-            Mem.writeBytes(base + wrote, zeroChunk.subarray(0, chunkSize));
-        }
-
-        if (mapping.file !== null) {
-            {
-                const vfs = System.getInstance().fileSystem;
-                // Populating the view runs on its OWN cursor: MapViewOfFile does not touch
-                // the file pointer at all, and save/restore around these awaits would clobber
-                // any seek the guest performs during the yield.
-                const viewHandle = vfs.duplicateHandle(mapping.file, offset);
-
-                const chunkSize = 256 * 1024;
-                let remaining = size;
-                let dest = base;
-
-                while (remaining > 0) {
-                    const toRead = Math.min(chunkSize, remaining);
-                    const data = await vfs.read(viewHandle, toRead);
-                    if (data.length === 0) break;
-                    Mem.writeBytes(dest, data);
-                    dest += data.length;
-                    remaining -= data.length;
-                }
-            }
-        }
-
-        // A file-backed view is dirty-tracked for write-back only when both the
-        // mapping protection and the view access request write (and it is not a
-        // copy-on-write view, whose writes must NOT reach the file).
-        const mappingWritable = (mapping.protect & PAGE_WRITE_MASK) !== 0;
-        const accessWrite = (dwDesiredAccess & FILE_MAP_WRITE) !== 0;
-        const isCopy = (dwDesiredAccess & FILE_MAP_COPY) !== 0 && (dwDesiredAccess & FILE_MAP_ALL_ACCESS) !== FILE_MAP_ALL_ACCESS;
-        const writable = mapping.file !== null && mappingWritable && accessWrite && !isCopy;
-
-        fileMappingViews.set(base, { mapping, size, offset, access: dwDesiredAccess, writable });
-        return base;
-    };
-
-    exports['UnmapViewOfFile'] = (ctx, mem, args) => {
-        const lpBaseAddress = args[0];
-        const view = fileMappingViews.get(lpBaseAddress);
-        if (!view) {
-            System.getInstance().scheduler.setLastError(ERROR_INVALID_PARAMETER);
-            return 0;
-        }
-        return (async (): Promise<ThunkResult> => {
-            // Persist dirty bytes back to the backing file BEFORE freeing the view
-            // memory (flushMappedView reads the guest pages at lpBaseAddress).
-            await flushMappedView(lpBaseAddress, view);
-            const process = System.getInstance().process;
-            if (process) {
-                process.memory.free(lpBaseAddress);
-            }
-            fileMappingViews.delete(lpBaseAddress);
-            forgetUnusedMapping(view.mapping);
-            return { value: 1, stackCleanup: 4 };
-        })();
-    };
-
-    // BOOL FlushViewOfFile(LPCVOID lpBaseAddress, SIZE_T dwNumberOfBytesToFlush)
-    exports['FlushViewOfFile'] = (ctx, mem, args) => {
-        const lpBaseAddress = args[0] >>> 0;
-        const dwNumberOfBytesToFlush = args[1] >>> 0;
-        const view = fileMappingViews.get(lpBaseAddress);
-        if (!view) {
-            System.getInstance().scheduler.setLastError(ERROR_INVALID_PARAMETER);
-            return 0;
-        }
-        // dwNumberOfBytesToFlush == 0 means "flush from base to end of view".
-        const flushSize = dwNumberOfBytesToFlush === 0 ? view.size : Math.min(dwNumberOfBytesToFlush, view.size);
-        return (async (): Promise<ThunkResult> => {
-            await flushMappedView(lpBaseAddress, { ...view, size: flushSize });
-            return { value: 1, stackCleanup: 8 };
-        })();
-    };
-
-    // MapViewOfFileEx — same as MapViewOfFile but with lpBaseAddress hint (arg[5]), which we ignore
-    exports['MapViewOfFileEx'] = (ctx, mem, args) => {
-        // Forward to MapViewOfFile (ignoring the base address hint)
-        return exports['MapViewOfFile']!(ctx, mem, args) as Promise<number>;
-    };
 
     installReadFileEx(exports);
 
@@ -576,19 +311,11 @@ const fileIoModule = (() => {
         return 0;
     };
 
-    const reset = (): void => {
-        namedFileMappings.clear();
-        fileMappingViews.clear();
-    };
-
-    return { exports, reset, captureFileMappings, restoreFileMappings };
+    return exports;
 })();
 
-export const exports: Record<string, ThunkImplementation> = fileIoModule.exports;
-export const { captureFileMappings, restoreFileMappings } = fileIoModule;
-
 export function resetFileIoState(): void {
-    fileIoModule.reset();
+    sections32.clear();
     setFileApisAnsi(true);
     resetChangeNotifications();
     fileGuest32.sharing.clear();

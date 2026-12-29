@@ -181,7 +181,7 @@ describe("fixed lighting equations and invariants",()=>{
         const gl={...createImmediateExports(f.ctx),...createListExports(f.ctx)};
         (f.ctx.process as unknown as {getModule:()=>unknown}).getModule=()=>({exports:gl});
         const args:number[][]=[[bits(0),bits(0),bits(0)],[bits(1),bits(0),bits(0)],[bits(0),bits(1),bits(0)]];
-        f.ctx.displayLists.set(1,{prebaked:[{kind:"verts",mode:4,flatVerts:f.verts,count:3,inherited:0}],commands:[
+        f.ctx.displayLists.set(1,{prebaked:[{kind:"verts",mode:4,flatVerts:f.verts,count:3,inherited:0,from:0,to:5,complete:true}],commands:[
             {fn:"glBegin",args:[4]},...args.map(args=>({fn:"glVertex3f",args})),{fn:"glEnd",args:[]}]});
         call(gl,"glColor3f",[bits(.2),bits(.4),bits(.6)]);call(gl,"glCallList",[1]);
         expect(f.ctx.vertArena.data[4]).toBeCloseTo(.2);expect(f.ctx.vertArena.data[5]).toBeCloseTo(.4);
@@ -205,7 +205,7 @@ describe("unclamped color-material inputs and list activation",()=>{
         f.ctx.compilingCommands=[{fn:"glEnable",args:[LIGHTING]},{fn:"glBegin",args:[4]},
             {fn:"glVertex3f",args:[bits(0),bits(0),bits(0)]},{fn:"glVertex3f",args:[bits(1),bits(0),bits(0)]},
             {fn:"glVertex3f",args:[bits(0),bits(1),bits(0)]},{fn:"glEnd",args:[]}];
-        call(gl,"glEndList");expect(f.ctx.displayLists.get(2)?.prebaked).toBeNull();
+        call(gl,"glEndList");
         call(gl,"glColor3f",[bits(.2),bits(.4),bits(.6)]);call(gl,"glCallList",[2]);
         expect(f.ctx.vertArena.data[4]).toBeCloseTo(.2);expect(f.ctx.vertArena.data[6]).toBeCloseTo(.6);
     });

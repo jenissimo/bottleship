@@ -58,8 +58,7 @@ import { fail } from "./objects";
 import { createTexture, TextureTarget } from "./texture-object";
 import { setUnitCapability } from "./texture-coordinates";
 import { createSelectionExports, setClipPlane } from "./selection";
-import { arenaReserve } from "./immediate";
-import { beforeImmediateMaterialChange, afterImmediateMaterialChange } from "./lighting";
+import { arenaReserve, changeImmediateMaterial } from "./immediate";
 
 // ---- Helpers ----
 
@@ -403,7 +402,12 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
         }
         // glMaterial is legal between vertices; preserve the material each earlier
         // vertex used before changing the context's current material.
-        if (ctx.immediateMode) beforeImmediateMaterialChange(ctx);
+        if (ctx.immediateMode) changeImmediateMaterial(ctx, () => setMaterial(face, pname, values));
+        else setMaterial(face, pname, values);
+        return 0;
+    }
+
+    function setMaterial(face: number, pname: number, values: number[]): void {
         for (const front of [true, false]) {
             if ((front && face === GL_BACK) || (!front && face === GL_FRONT)) continue;
             switch (pname) {
@@ -428,8 +432,6 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
         // Tracked parameters cannot be changed by glMaterial while color material
         // is enabled (GL 1.5 §2.14.3); untracked channels retain the explicit value.
         applyColorMaterial(ctx);
-        if (ctx.immediateMode) afterImmediateMaterialChange(ctx);
-        return 0;
     }
 
 
