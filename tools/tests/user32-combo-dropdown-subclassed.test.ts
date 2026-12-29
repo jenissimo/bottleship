@@ -14,8 +14,6 @@
  * test pins why — that WM_PAINT's class proc draws the box and not the list.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-// Enter user32 through its index, as the worker does (see user32-control-mouse.test.ts).
-import "../../src/worker/modules/user32/index";
 import { System } from "../../src/worker/core/system";
 import {
     handleSystemControlClassMouse,

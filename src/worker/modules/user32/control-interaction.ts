@@ -84,6 +84,7 @@ import {
 } from './list-view-control';
 import { hitTestTab, selectTabFromUser, handleTabKey, tabInvalidateRect } from './tab-control';
 import { requestSubclassedControlPaint } from './owner-draw';
+import { invokeFullDialogRepaint } from './paint-hooks';
 import { pointOf } from './window-geometry';
 
 const WM_MOUSEMOVE   = 0x0200;
@@ -370,7 +371,7 @@ export function closeOpenComboboxes(hostHwnd: number, exceptHwnd: number = 0): v
     };
     walk(hostHwnd, new Set());
     if (closedAny) {
-        requestFullDialogRepaint(rootDialogOf(windows.get(exceptHwnd) ?? win) ?? hostHwnd);
+        invokeFullDialogRepaint(rootDialogOf(windows.get(exceptHwnd) ?? win) ?? hostHwnd);
     }
 }
 
@@ -381,7 +382,7 @@ function eraseAndCloseCombo(combo: WindowInfo, hostHwnd: number): void {
     state.dropdownOpen = false;
     const gdi = System.getInstance().gdiContext;
     gdi.clearOverlayRect?.(drop.x - 1, drop.y - 1, drop.w + 2, drop.h + 2);
-    requestFullDialogRepaint(rootDialogOf(combo) ?? hostHwnd);
+    invokeFullDialogRepaint(rootDialogOf(combo) ?? hostHwnd);
 }
 
 // --- Interaction state (single-cursor UI, module-level is fine) ---
@@ -443,7 +444,7 @@ function repaintHost(
     const visited = new Set<number>();
     while (cur && !visited.has(cur.handle)) {
         if (cur.overlayOnFlipScreen) {
-            fullDialogRepainter?.(cur.handle);
+            invokeFullDialogRepaint(cur.handle);
             return;
         }
         visited.add(cur.handle);
@@ -1027,7 +1028,7 @@ export function handleSystemControlMouseAtScreen(
             // fill shrinks back and never touches the dropdown's leftover pixels.
             const gdi = System.getInstance().gdiContext;
             gdi.clearOverlayRect?.(drop.x - 1, drop.y - 1, drop.w + 2, drop.h + 2);
-            requestFullDialogRepaint(rootDialogOf(openCombo) ?? hostHwnd);
+            invokeFullDialogRepaint(rootDialogOf(openCombo) ?? hostHwnd);
             return true;
         }
 
@@ -1514,31 +1515,6 @@ function rootDialogOf(control: WindowInfo): number | undefined {
         cur = windows.get(cur.parent);
     }
     return cur?.handle;
-}
-
-// Full-dialog repaint hook — dialog.ts registers paintDialogToOverlay-based repaint
-// (cross-module hook avoids a dialog.ts <-> control-interaction.ts import cycle).
-// @transient(wiring set at module init)
-let fullDialogRepainter: ((dialogHwnd: number) => void) | null = null;
-export function registerFullDialogRepainter(fn: (dialogHwnd: number) => void): void {
-    fullDialogRepainter = fn;
-}
-export function invokeFullDialogRepaint(dialogHwnd: number): void {
-    fullDialogRepainter?.(dialogHwnd);
-}
-
-/** Overlay repair after clearOverlayRect — routes guest-painted menus to WM_PAINT. */
-// @transient(wiring set at module init)
-let overlayRepairRepainter: ((dialogHwnd: number) => void) | null = null;
-export function registerOverlayRepairRepainter(fn: (dialogHwnd: number) => void): void {
-    overlayRepairRepainter = fn;
-}
-export function invokeOverlayRepairRepaint(dialogHwnd: number): void {
-    overlayRepairRepainter?.(dialogHwnd);
-}
-
-function requestFullDialogRepaint(dialogHwnd: number): void {
-    invokeFullDialogRepaint(dialogHwnd);
 }
 
 export function controlGestureInProgress(): string | null {
