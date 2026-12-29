@@ -31,7 +31,7 @@ const LOCAL_HANDLERS = new Set([
     17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30,     // math
     31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45,
     51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62,             // memory and strings
-    63,                                                         // Sleep(0)
+    63, 120,                                                    // Sleep(0), SwitchToThread
     64, 86,                                                     // TLS
     70, 71,                                                     // HeapAlloc, HeapFree
     72, 80, 81,                                                 // SetEvent, ReleaseMutex, WaitForSingleObject
@@ -98,6 +98,7 @@ export class GuestProcessorClient implements SecondProcessor {
     /** The other worker is inside a run, where it sees an answer and no message. */
     private inGuest = false;
     private occupied = false;
+    private wanted = false;
     /** Code was dropped that its frames may go on in. */
     private stale = false;
     private unwind = false;
@@ -251,6 +252,11 @@ export class GuestProcessorClient implements SecondProcessor {
     }
 
     setShared(shared: boolean): void { Atomics.store(this.ints, this.control + P.SHARED, Number(shared)); }
+
+    setWanted(wanted: boolean): void {
+        this.wanted = wanted;
+        this.ints[(this.page + HAS_RUNNABLE_PEERS) >>> 2] = Number(wanted);
+    }
 
     start(eip: number, threadId: number): void {
         const { ints, cpu } = this, { FPU_I64_VALID, FS_BASE } = this.machine.abi.cpu;
@@ -505,8 +511,8 @@ export class GuestProcessorClient implements SecondProcessor {
         ints[(page + CURRENT_THREAD_ID) >>> 2] = this.threadId;
         ints[(page + TEB_BASE) >>> 2] = this.teb;
         ints[(page + LAST_ERROR) >>> 2] = ints[(this.teb + TEB_OFFSETS.lastError) >>> 2];
-        // Nobody else can run there, so Sleep(0) has nothing to give way to.
-        ints[(page + HAS_RUNNABLE_PEERS) >>> 2] = 0;
+        // The threads of the main CPU cannot run there: Sleep(0) and SwitchToThread do not give way to them.
+        ints[(page + HAS_RUNNABLE_PEERS) >>> 2] = Number(this.wanted);
         ints[(page + ENABLED) >>> 2] = ints[(main + ENABLED) >>> 2];
         ints[(page + MIPS_ESTIMATE) >>> 2] = ints[(main + MIPS_ESTIMATE) >>> 2];
         bytes.copyWithin(page + TLS_ALLOCATED, main + TLS_ALLOCATED, main + TLS_ALLOCATED + TLS_SLOTS);
