@@ -15,7 +15,7 @@ function harness() {
     const { memory, call, imports } = machine;
     const heap = new Win64Heap(machine);
     const handles = new Win64Handles();
-    installWin64Winsock(machine, new Win64Threads(machine, handles, () => {}).guest, handles, heap);
+    installWin64Winsock(machine, { fileSystem: undefined as never }, new Win64Threads(machine, handles, () => {}).guest, handles, heap);
     const stack = memory.allocate(65536) + 65536n;
     call.setGs(memory.allocate(4096));
     const startup = memory.allocate(4096), output = startup + 512n;

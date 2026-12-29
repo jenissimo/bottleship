@@ -5,7 +5,7 @@ import type { SaveValue } from "../savestate/value-codec";
 import { wsaAsyncLookupsPending, wsaAsyncTaskCounter, type WsaProcessState } from "./wsa-stub-shared";
 import { describeWsaSocket, WSA, WSA_DATAGRAM_OPTION_KEYS, type SocketState, type WsaDatagramConfig, type WsaIdleDatagram } from "./wsa-network";
 import { wsaEventNotifier } from "./wsa-event-notify";
-import { wsaOverlappedOpenForSavestate } from "./wsa-overlapped";
+import { requestsOpenForSavestate } from "../winapi/ws2_32/requests-guest32";
 import { wsaBlockingOpenForSavestate } from "./wsa-blocking";
 import { wsaNamespaceOpenForSavestate } from "./wsa-namespace";
 import { wsaControlApcsOpenForSavestate } from "./wsa-control-apc";
@@ -89,7 +89,7 @@ export function winsockOpenForSavestate(process: Process, state: WsaProcessState
     const others = [
         ...wsaAsyncLookupsPending(process).map(task => `asynchronous lookup ${hex(task)}`),
         ...wsaNamespaceOpenForSavestate(state.table),
-        ...wsaOverlappedOpenForSavestate(state.table),
+        ...requestsOpenForSavestate(state.table),
         ...wsaControlApcsOpenForSavestate(process),
         ...wsaBlockingOpenForSavestate(state),
         ...((process.thunkGenerator?.captureState().stubs ?? []) as ProviderStub[]).filter(stub => stub.dllName.toLowerCase() === "__winsock")

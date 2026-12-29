@@ -63,7 +63,7 @@ test("a kernel-only child validates its reserved SOCKET before Winsock startup, 
         await request({command:"closeHandle",handle:cancelled});
         const observing=request({command:"observe",handle:cancelAlias});
         expect(await request({command:"cancel",handle:cancelAlias})).toBe(1);
-        expect(await observing).toEqual({bytes:0,flags:0,writes:[],error:995});
+        expect(await observing).toEqual({bytes:0,error:995});
         expect(await waitStatus(0xc0000120)).toEqual({internal:0xc0000120,bytes:0,data:[0,0,0],signaled:true});
         table.send(sender,Uint8Array.of(4,5,6),address);const deadline=Date.now()+5000;
         while(!table.readable(source2)){if(Date.now()>deadline)throw Error("Cancelled native request consumed a packet");await new Promise(resolve=>setTimeout(resolve,2));}

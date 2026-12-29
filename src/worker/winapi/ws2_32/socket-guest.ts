@@ -57,6 +57,14 @@ export function dword(address: number, value: number): Output {
     return { address, data };
 }
 
+/** An address or a SIZE_T, as long as the program has it. */
+export function pointer({ pointerSize }: GuestMemory, address: number, value: number): Output {
+    const data = new Uint8Array(pointerSize), view = new DataView(data.buffer);
+    view.setUint32(0, value, true);
+    if (pointerSize === 8) view.setUint32(4, Math.floor(value / 2 ** 32), true);
+    return { address, data };
+}
+
 /** What the program may write to, for this turn only. */
 export function writableBytes(memory: GuestMemory, address: number, size: number): Uint8Array {
     probe(memory, address, size, true);
@@ -64,15 +72,21 @@ export function writableBytes(memory: GuestMemory, address: number, size: number
     return new Uint8Array(all.buffer, all.byteOffset + address, size);
 }
 
-/** Writes the output of an answer and returns what the program gets. */
-export function deliver(memory: GuestMemory, { value, error, output = [] }: Answer, failed: number, report: Report): number {
+/** Writes up to the first place that the program cannot write to. Returns whether there was none. */
+export function writeOutput(memory: GuestMemory, output: readonly Output[] = []): boolean {
     for (const { address, data } of output) {
         if (!data.length) continue;
-        if (!memory.writable(address, data.length)) {
-            report(WSA.EFAULT);
-            return failed;
-        }
+        if (!memory.writable(address, data.length)) return false;
         writableBytes(memory, address, data.length).set(data);
+    }
+    return true;
+}
+
+/** Writes the output of an answer and returns what the program gets. */
+export function deliver(memory: GuestMemory, { value, error, output }: Answer, failed: number, report: Report): number {
+    if (!writeOutput(memory, output)) {
+        report(WSA.EFAULT);
+        return failed;
     }
     if (error !== undefined) report(error);
     return value;

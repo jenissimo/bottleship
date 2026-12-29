@@ -1,34 +1,23 @@
 import type { Process } from '../../core/process';
-import type { DeferredWrite, ThunkResult } from '../../core/thunking/thunk-dispatcher';
+import type { ThunkResult } from '../../core/thunking/thunk-dispatcher';
 import { Mem } from '../../core/memory/mem-accessor';
 import { System } from '../../core/system';
-import { getWsaNativeSocketTable } from '../wsa-stub-shared';
-import { deferredWrites } from '../../winapi/ws2_32/socket-guest32';
-import { waitOperation } from '../../winapi/ws2_32/waiting';
-import { WsaFailure, WsaSocketTable, WSA, type WsaNativeIoLease } from '../wsa-network';
-import { getWsaOverlapped, publishWsaWrites, type WsaIoResult } from '../wsa-overlapped';
+import { memory32 } from '../../winapi/guest32';
 import { socketFile } from '../../winapi/kernel32/completion-ports';
 import { ports32 } from '../../winapi/kernel32/completion-ports32';
+import { OPERATION_ABORTED } from '../../winapi/kernel32/file-guest';
+import { errorOfStatus } from '../../winapi/kernel32/overlapped';
+import type { Outcome } from '../../winapi/ws2_32/requests';
+import { requestsOf } from '../../winapi/ws2_32/requests-guest32';
+import { dword, reject, writeOutput } from '../../winapi/ws2_32/socket-guest';
+import { deferredOutput } from '../../winapi/ws2_32/socket-guest32';
+import { STATUS_BUFFER_OVERFLOW, statusOfFailure, WSA_IO_PENDING } from '../../winapi/ws2_32/status';
+import { sendAttempt, waitOperation } from '../../winapi/ws2_32/waiting';
+import { getWsaNativeSocketTable } from '../wsa-stub-shared';
+import { WsaFailure, WsaSocketTable, WSA } from '../wsa-network';
 
-const word = (address: number, value: number): DeferredWrite => ({ address, value, size: 4 });
-/** Win32 file APIs translate NT socket status to DOS errors, rather than WSA codes. */
-export function socketIoWin32Error(error: number): number {
-    switch (error) {
-        case 0: return 0;
-        case WSA.EFAULT: return 998;
-        case WSA.EINVAL: return 87;
-        case WSA.ENOTSOCK: return 6;
-        case WSA.EMSGSIZE: return 234;
-        case WSA.ECONNRESET: return 64;
-        case WSA.ECONNREFUSED: return 1225;
-        case WSA.ENETDOWN: return 1231;
-        case WSA.ETIMEDOUT: return 121;
-        case WSA.ENOTCONN: case WSA.EDESTADDRREQ: return 59; // ERROR_UNEXP_NET_ERR from AFD's invalid connection status
-        case WSA.ESHUTDOWN: return 233;
-        case WSA.EINTR: return 995;
-        default: return error;
-    }
-}
+const STREAM = 1;
+
 type FileIoAnswer = ThunkResult | Promise<ThunkResult>;
 interface SynchronousRequest { objectId: number; table: WsaSocketTable; generation: number; thread: number; epoch: number; cancel(): void; }
 // @refuse(a socket read is pending)
@@ -51,109 +40,90 @@ export function cancelSocketFileIo(process: Process, socket: number, overlapped 
     }
     return count;
 }
-/** Shared provider means mixed WSA/Win32 requests retain issue order and cancellation scope. */
+/** Requests of ReadFile and WriteFile keep their order among those of WinSock, and one call cancels both. */
 export function socketFileIo(process: Process, table: WsaSocketTable, direction: 'read' | 'write',
     args: readonly number[], routine = 0): FileIoAnswer {
-    const [socket, buffer, length, bytesOut, overlapped] = args.slice(0, 5).map(value => value >>> 0);
+    const [socket, buffer, length, bytesOut, overlapped] = args.slice(0, 5).map(value => value >>> 0) as [number, number, number, number, number];
     // Kernel file I/O uses the native HANDLE without importing a Winsock alias.
-    // Keep the base table as the shared overlapped-provider identity.
     const descriptor = table.nativeHandleView;
-    let lease: WsaNativeIoLease | undefined, callerOwnsLease = true;
-    const system = System.getInstance(), scheduler = system.scheduler;
-    const thread = scheduler.getCurrentThreadId(), epoch = process.resetGeneration;
+    const { scheduler } = System.getInstance(), thread = scheduler.getCurrentThreadId(), epoch = process.resetGeneration;
+    let type = 0;
+    // The kernel translates an NTSTATUS to its own errors, not to those of WinSock.
     const fail = (error: number): ThunkResult => {
-        if (epoch === process.resetGeneration) scheduler.setLastErrorForThread(thread, socketIoWin32Error(error));
+        if (epoch === process.resetGeneration) scheduler.setLastErrorForThread(thread, errorOfStatus(statusOfFailure(error, type)));
         return { value: 0, stackCleanup: 20 };
     };
     const guard = (ptr: number, size: number, permission: 'r' | 'w' | 'rw' | 'rx') => {
-        if (!ptr || ptr + size > 0x100000000 || !process.addressSpace.validateRange(ptr, size, permission)) throw new WsaFailure(WSA.EFAULT);
+        if (!ptr || ptr + size > 0x100000000 || !process.addressSpace.validateRange(ptr, size, permission)) reject(WSA.EFAULT);
     };
     try {
         if (bytesOut) { guard(bytesOut, 4, 'w'); Mem.writeUint32(bytesOut, 0); }
-        const info = descriptor.get(socket);
-        // File mode is captured at issue; the alias may no longer exist when
-        // an already-issued native request resumes through its I/O lease.
-        const state = { type: info.type, overlapped: info.overlapped }, bound = ports32.isBound(socketFile(table, socket));
+        const info = descriptor.get(socket), asynchronous = info.overlapped;
+        type = info.type;
         if (routine) {
             guard(routine, 1, 'rx');
-            if (!state.overlapped || bound) return fail(87);
+            if (!asynchronous || ports32.isBound(socketFile(table, socket))) return fail(87);
         }
-        if (!overlapped && state.overlapped) return fail(87);
+        if (!overlapped && asynchronous) return fail(87);
         if (overlapped) guard(overlapped, 20, 'rw');
         if (length) guard(buffer, length, direction === 'read' ? 'w' : 'r');
         const payload = direction === 'write' && length ? Mem.readBytes(buffer, length)?.slice() : new Uint8Array(0);
         if (!payload) return fail(WSA.EFAULT);
+        const begin = (native: WsaSocketTable): (() => Outcome) => {
+            const send = sendAttempt(native, socket, payload);
+            return () => {
+                if (epoch !== process.resetGeneration) reject(OPERATION_ABORTED);
+                if (direction === 'write') return { bytes: send() };
+                const { data, truncated } = native.receive(socket, length);
+                return { bytes: data.length, output: [{ address: buffer, data }], error: truncated ? WSA.EMSGSIZE : 0 };
+            };
+        };
+        const answer = ({ bytes, error, output = [] }: Outcome, deferred: boolean): ThunkResult => {
+            const all = bytesOut && !error ? [...output, dword(bytesOut, bytes)] : output;
+            if (error) fail(error);
+            if (!deferred && !writeOutput(memory32, all)) return fail(WSA.EFAULT);
+            return { value: error ? 0 : 1, stackCleanup: 20, ...(deferred ? { deferredWrites: deferredOutput(all) } : {}) };
+        };
+        if (overlapped) {
+            const requests = requestsOf(table, process);
+            const outcome = requests.issue({
+                socket, overlapped, begin, lane: direction, native: true, direct: !asynchronous, unmarked: !!routine,
+                // A datagram goes on its way after the call.
+                pending: direction === 'write' && type !== STREAM && asynchronous && !routine,
+                routine: routine ? { run: (status, bytes) => {
+                    scheduler.queueIoCompletionApc(thread, routine, status === STATUS_BUFFER_OVERFLOW ? 0 : errorOfStatus(status), bytes, overlapped);
+                } } : undefined,
+            });
+            if (routine) return { value: 1, stackCleanup: 20 };
+            // The request has written its output itself.
+            if (outcome) return answer({ ...outcome, output: [] }, false);
+            if (asynchronous) return fail(WSA_IO_PENDING);
+            return requests.ended(socket, overlapped)!.then(({ bytes, error } = { bytes: 0, error: OPERATION_ABORTED }) => answer({ bytes, error }, true));
+        }
         // Issued kernel I/O keeps its authorization when this HANDLE closes while
         // another real alias still owns the physical file object.
-        lease = table.acquireNativeIo(socket);
-        const native = lease.table;
-        let sent = 0, sentEmpty = false;
-        const attempt = (): WsaIoResult => {
-            if (epoch !== process.resetGeneration) throw new WsaFailure(995);
-            if (direction === 'read') {
-                const packet = native.receive(socket, length);
-                return { bytes: packet.data.length, flags: 0, writes: deferredWrites(buffer, packet.data),
-                    ...(packet.truncated ? { error: WSA.EMSGSIZE } : {}) };
-            }
-            while (sent < payload.length || (!payload.length && !sentEmpty)) {
-                const end = state.type === 1 ? Math.min(sent + 16384, payload.length) : payload.length;
-                const count = native.send(socket, payload.subarray(sent, end));
-                sentEmpty = true; sent += count;
-                if (!count && sent < payload.length) throw new WsaFailure(WSA.EWOULDBLOCK);
-            }
-            return { bytes: sent, flags: 0, writes: [] };
-        };
-        const answer = (result: WsaIoResult, deferred: boolean): ThunkResult => {
-            const writes = [...result.writes, ...(bytesOut && !result.error ? [word(bytesOut, result.bytes)] : [])];
-            if (result.error) fail(result.error);
-            if (!deferred && !publishWsaWrites(writes)) return fail(WSA.EFAULT);
-            return { value: result.error ? 0 : 1, stackCleanup: 20, ...(deferred ? { deferredWrites: writes } : {}) };
-        };
-        if (!overlapped) {
-            const controller = new AbortController();
-            const result = native.withBlockingSignal(controller.signal, () =>
-                waitOperation(native, socket, attempt, { poll: direction === 'write', always: true }));
+        const lease = table.acquireNativeIo(socket), native = lease.table, controller = new AbortController();
+        let result: Outcome | Promise<Outcome> | undefined;
+        try {
+            result = native.withBlockingSignal(controller.signal, () =>
+                waitOperation(native, socket, begin(native), { poll: direction === 'write', always: true }));
             if (!(result instanceof Promise)) return answer(result, false);
-            let requests = synchronousRequests.get(process);
-            if (!requests) { requests = new Set(); synchronousRequests.set(process, requests); }
-            const pending: SynchronousRequest = { objectId: native.fileObjectId(socket), table: descriptor,
-                generation: descriptor.generation, thread, epoch, cancel: () => {
-                requests!.delete(pending); controller.abort();
-            } };
-            requests.add(pending);
-            callerOwnsLease = false;
-            return result.then(value => answer(value, true), error => {
-                if (!(error instanceof WsaFailure)) throw error; return fail(error.code);
-            }).finally(() => { requests!.delete(pending); lease!.release(); });
+        } finally {
+            if (!(result instanceof Promise)) lease.release();
         }
-        const provider = getWsaOverlapped(table, process);
-        const event = Mem.readUint32(overlapped + 16) ?? 0;
-        // issue() accepts lease ownership on every path, including early errors.
-        callerOwnsLease = false;
-        const issued = provider.issue(socket, overlapped, routine, direction, attempt,
-            result => bytesOut && !result.error ? [word(bytesOut, result.bytes)] : [], true, undefined, {
-                nativeHandleIo: true, nativeIoLease: lease,
-                immediateErrorHasNoCompletion: true,
-                cancellable: state.overlapped,
-                forcePending: state.overlapped && !routine ? result => direction === 'write' || !!result.error : false,
-                deferStatusUntilDequeue: state.overlapped && !event && bound,
-                ...(routine ? {
-                    completionRoutineKind: 'file' as const, initializePending: false,
-                    completionError: error => error === WSA.EMSGSIZE ? 0 : socketIoWin32Error(error),
-                } : {}),
-            });
-        if (!state.overlapped && issued.error === 997) return new Promise(resolve => {
-            provider.observeCompletion(socket, overlapped, result => resolve(answer({ ...result, writes: [] }, true)));
-        });
-        if (routine && (!issued.error || issued.error === 997 || issued.error === WSA.EMSGSIZE)) return { value: 1, stackCleanup: 20 };
-        if (issued.error) return fail(issued.error);
-        if (!publishWsaWrites(issued.writes ?? [])) return fail(WSA.EFAULT);
-        return { value: 1, stackCleanup: 20 };
+        let requests = synchronousRequests.get(process);
+        if (!requests) { requests = new Set(); synchronousRequests.set(process, requests); }
+        const pending: SynchronousRequest = { objectId: native.fileObjectId(socket), table: descriptor,
+            generation: descriptor.generation, thread, epoch, cancel: () => {
+            requests!.delete(pending); controller.abort();
+        } };
+        requests.add(pending);
+        return result.then(value => answer(value, true), error => {
+            if (!(error instanceof WsaFailure)) throw error; return fail(error.code);
+        }).finally(() => { requests!.delete(pending); lease.release(); });
     } catch (error) {
         if (!(error instanceof WsaFailure)) throw error;
         return fail(error.code);
-    } finally {
-        if (callerOwnsLease) lease?.release();
     }
 }
 export function trySocketFileEx(direction: 'read' | 'write', args: readonly number[]): FileIoAnswer | null {

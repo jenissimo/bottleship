@@ -1,6 +1,6 @@
 import { System } from '../../core/system';
 import { getWsaProcessState, hasWsaSocket } from '../wsa-stub-shared';
-import { getWsaOverlapped } from '../wsa-overlapped';
+import { requestsOf } from '../../winapi/ws2_32/requests-guest32';
 
 export interface SocketCompletionWait { handle: number; release(): void; }
 
@@ -21,7 +21,7 @@ export function socketCompletionWait(socket: number, overlapped: number): Socket
         if (!active) return; active = false; unsubscribe(); unwatch(); pendingReleases.delete(handle);
         if (system.resourceProvider.getKernelObject(handle) === event) scheduler.syncObjects.closeEvent(handle);
     };
-    const observer = getWsaOverlapped(getWsaProcessState(owner).table, owner).observeCompletion(socket, overlapped, () => {
+    const observer = requestsOf(getWsaProcessState(owner).table, owner).observe(socket, overlapped, () => {
         if (active && epoch === owner.resetGeneration) scheduler.setEvent(handle);
     });
     if (!observer) { release(); return null; }

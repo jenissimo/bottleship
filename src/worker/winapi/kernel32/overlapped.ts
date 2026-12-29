@@ -34,6 +34,7 @@ export function errorOfStatus(status: number): number {
         case 0xc000020d: return 64; // STATUS_CONNECTION_RESET, ERROR_NETNAME_DELETED
         case 0xc0000236: return 1225; // STATUS_CONNECTION_REFUSED, ERROR_CONNECTION_REFUSED
         case 0xc000023c: return 1231; // STATUS_NETWORK_UNREACHABLE, ERROR_NETWORK_UNREACHABLE
+        case 0xc000023f: return 1234; // STATUS_PORT_UNREACHABLE, ERROR_PORT_UNREACHABLE
         case 0xc0000241: return 1236; // STATUS_CONNECTION_ABORTED, ERROR_CONNECTION_ABORTED
         // FACILITY_NTWIN32 holds a Win32 error as it is, among them those of WinSock. The other is ERROR_MR_MID_NOT_FOUND.
         default: return status >>> 16 === 0xc001 ? status & 0xffff : 317;

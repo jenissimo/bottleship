@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { WsaSocketTable, WsaFailure, WSA, ipv4Address, ipv6Address, FD_OOB } from "../../src/worker/modules/wsa-network";
+import { WsaSocketTable, WsaFailure, WSA, type WsaNativeIoLease, ipv4Address, ipv6Address, FD_OOB } from "../../src/worker/modules/wsa-network";
 import { makeSocketExports, WsaStartupCount } from "../../src/worker/modules/wsa-stub-shared";
-import { getWsaOverlapped, wsaStatusError } from "../../src/worker/modules/wsa-overlapped";
+import type { Outcome, SocketRequest } from "../../src/worker/winapi/ws2_32/requests";
+import { requestsOf } from "../../src/worker/winapi/ws2_32/requests-guest32";
+import { errorOfSocketStatus } from "../../src/worker/winapi/ws2_32/status";
 import { LanNetwork } from "../../src/worker/net/lan-network";
 import { encodeDatagram, decodeDatagram, parseIpv6, PROTO_UDP6 } from "../../src/worker/net/netplay-wire";
 import { Process } from "../../src/worker/core/process";
@@ -45,74 +47,76 @@ function fixture() {
         const view = new DataView(memory.buffer);
         if (w.size === 4) view.setUint32(w.address, w.value, true); else if (w.size === 2) view.setUint16(w.address, w.value, true); else view.setUint8(w.address, w.value);
     } };
-    return { table, network, owner, scheduler, call, set, get, event, descriptor, client, server,
+    /** Counts how often the leases that requests get from here on are given back. */
+    const leases = (own: WsaSocketTable = table) => {
+        let released = 0;
+        const acquire = spyOn(table, "acquireNativeIo").mockReturnValue({ table: own, release() { released++; } } as WsaNativeIoLease);
+        disposers.push(() => acquire.mockRestore());
+        return { released: () => released };
+    };
+    const requests = requestsOf(table, owner);
+    /** A request to read from the server side of the connection. */
+    const read = (overlapped: number, work: () => Outcome, more: Partial<SocketRequest> = {}) =>
+        requests.issue({ socket: server, overlapped, lane: "read", begin: () => work, ...more });
+    return { table, network, owner, scheduler, call, requests, leases, read, set, get, event, descriptor, client, server,
         listener, freed, memory: () => memory, error: () => error, grow: () => { const next = new Uint8Array(memory.length * 2); next.set(memory); memory = next; },
         thread: (value: number) => { tid = value; }, apply };
 }
 describe("Winsock overlapped I/O contracts", () => {
-    test("native lease validity replaces numeric handle validity until the operation completes and is then forgotten", async()=>{
-        const h=fixture(),provider=getWsaOverlapped(h.table,h.owner),event=h.event();let ready=false,releases=0;
-        const operation=new Proxy(h.table,{get(target,name){if(name==="isValid")return()=>true;if(name==="generation")return 5;return Reflect.get(target,name,target);}});
-        const lease={table:operation,release(){releases++;}};
-        h.set(0x310,event);
-        expect(provider.issue(h.server,0x300,0,"read",()=>{if(!ready)throw new WsaFailure(WSA.EWOULDBLOCK);return{bytes:1,flags:0,writes:[{address:0x1000,value:77,size:1}]};},()=>[],true,undefined,{nativeIoLease:lease}).error).toBe(997);
-        h.table.closesocket(h.server);await tick();expect(h.get(0x300)).toBe(259);expect(releases).toBe(0);
-        ready=true;provider.resume();await tick();expect(h.get(0x300)).toBe(0);expect(h.memory()[0x1000]).toBe(77);expect(releases).toBe(1);
-        const request=(provider as any).requests.get(0x300);
-        expect(request.nativeIoLease).toBeUndefined();expect(request.operationTable).toBeUndefined();expect(request.policy).toBeUndefined();expect(request.attempt).toBeUndefined();
-        provider.resume();expect(releases).toBe(1);
+    const block = (): never => { throw new WsaFailure(WSA.EWOULDBLOCK); };
+    const one = (): Outcome => ({ bytes: 1, output: [{ address: 0x1000, data: Uint8Array.of(77) }] });
+    const isSignaled = (event: number) => (System.getInstance().resourceProvider.getKernelObject(event) as any).signaled;
+    test("a request goes on with its lease when its socket is closed, and gives it back once", async () => {
+        const h = fixture(), event = h.event(); let ready = false;
+        const lease = h.leases(new Proxy(h.table, { get(target, name) {
+            if (name === "isValid") return () => true;
+            return name === "generation" ? 5 : Reflect.get(target, name, target);
+        } }));
+        h.set(0x310, event);
+        expect(h.read(0x300, () => ready ? one() : block())).toBeUndefined();
+        h.table.closesocket(h.server); await tick();
+        expect(h.get(0x300)).toBe(259); expect(lease.released()).toBe(0);
+        ready = true; h.requests.resume(); await tick();
+        expect(h.get(0x300)).toBe(0); expect(h.memory()[0x1000]).toBe(77); expect(lease.released()).toBe(1);
+        h.requests.resume(); expect(lease.released()).toBe(1);
     });
-    test("native channel epoch fences queued publication after its lease has already been released",async()=>{
-        const h=fixture(),provider=getWsaOverlapped(h.table,h.owner),event=h.event();let nativeEpoch=7,releases=0,ready=false;
-        Object.defineProperty(h.table,"nativeIoGeneration",{configurable:true,get:()=>nativeEpoch});
-        disposers.push(()=>{delete (h.table as any).nativeIoGeneration;});
-        const queued:Array<()=>void>=[],enqueue=h.owner.enqueueCompletion.bind(h.owner);
-        h.owner.enqueueCompletion=(writes,after,current)=>{queued.push(()=>enqueue(writes,after,current));};
-        h.set(0x310,event);
-        const lease={table:h.table,release(){releases++;}};
-        provider.issue(h.server,0x300,0,"read",()=>{if(!ready)throw new WsaFailure(WSA.EWOULDBLOCK);return{bytes:1,flags:0,writes:[{address:0x1000,value:77,size:1}]};},()=>[],true,undefined,{nativeHandleIo:true,nativeIoLease:lease});
-        ready=true;provider.resume();expect(releases).toBe(1);expect(queued.length).toBe(1);
-        // Namespace lifetime can change before Process.resetGeneration is advanced.
-        nativeEpoch++;for(const publish of queued)publish();await tick();
-        expect(h.get(0x300)).toBe(259);expect(h.memory()[0x1000]).toBe(0);
-        expect((System.getInstance().resourceProvider.getKernelObject(event) as any).signaled).toBe(false);
-        provider.resume();expect((provider as any).requests.size).toBe(0);expect(releases).toBe(1);
+    test("a new network channel fences what is about to be written, although the lease has been given back", async () => {
+        const h = fixture(), event = h.event(), lease = h.leases(); let channel = 7, ready = false;
+        Object.defineProperty(h.table, "nativeIoGeneration", { configurable: true, get: () => channel });
+        disposers.push(() => { delete (h.table as any).nativeIoGeneration; });
+        const queued: Array<() => void> = [], enqueue = h.owner.enqueueCompletion.bind(h.owner);
+        h.owner.enqueueCompletion = (writes, after, current) => { queued.push(() => enqueue(writes, after, current)); };
+        h.set(0x310, event);
+        h.read(0x300, () => ready ? one() : block(), { native: true });
+        ready = true; h.requests.resume(); expect(lease.released()).toBe(1); expect(queued.length).toBe(1);
+        // Its lifetime can end before the one of the process does.
+        channel++; for (const publish of queued) publish(); await tick();
+        expect(h.get(0x300)).toBe(259); expect(h.memory()[0x1000]).toBe(0); expect(isSignaled(event)).toBe(false);
+        h.requests.resume(); expect(h.requests.openForSavestate()).toEqual([]); expect(lease.released()).toBe(1);
     });
-    test("a reentrant cancel hook can still use its I/O lease and cannot complete as success before cancellation",async()=>{
-        const h=fixture(),provider=getWsaOverlapped(h.table,h.owner),event=h.event();let cancelled=false,released=false,attempts=0,hookCalls=0;
-        h.set(0x310,event);
-        const lease={table:h.table,release(){released=true;}};
-        provider.issue(h.server,0x300,0,"read",()=>{attempts++;if(!cancelled)throw new WsaFailure(WSA.EWOULDBLOCK);return{bytes:1,flags:0,writes:[{address:0x1000,value:77,size:1}]};},()=>[],true,()=>{
-            hookCalls++;expect(released).toBe(false);expect(lease.table.get(h.server).type).toBe(1);cancelled=true;
-            h.table.send(h.client,Uint8Array.of(9));provider.resume(); // changed/resume runs inside the driver's cancel.
-        },{nativeIoLease:lease});
-        const before=attempts;expect(provider.cancel(h.server,0x300)).toBe(1);await tick();
-        expect(hookCalls).toBe(1);expect(attempts).toBe(before);expect(released).toBe(true);
-        expect(wsaStatusError(h.get(0x300))).toBe(995);expect(h.get(0x304)).toBe(0);expect(h.memory()[0x1000]).toBe(0);
-        expect(h.table.receive(h.server,1).data).toEqual(Uint8Array.of(9));
+    test("what cancels the work can still use the lease, and cannot end the request in another way", async () => {
+        const h = fixture(), lease = h.leases(); let cancelled = false, attempts = 0, cancels = 0;
+        h.read(0x300, () => { attempts++; return cancelled ? one() : block(); }, { cancel(own) {
+            cancels++; expect(lease.released()).toBe(0); expect(own.get(h.server).type).toBe(1); cancelled = true;
+            h.table.send(h.client, Uint8Array.of(9)); h.requests.resume();
+        } });
+        const before = attempts; expect(h.requests.cancel(h.server, 0x300)).toBe(1); await tick();
+        expect(cancels).toBe(1); expect(attempts).toBe(before); expect(lease.released()).toBe(1);
+        expect(errorOfSocketStatus(h.get(0x300))).toBe(995); expect(h.get(0x304)).toBe(0); expect(h.memory()[0x1000]).toBe(0);
+        expect(h.table.receive(h.server, 1).data).toEqual(Uint8Array.of(9));
     });
-    test("issue owns a native lease on validation failure, immediate errors, cancellation and process reset",async()=>{
-        const h=fixture(),provider=getWsaOverlapped(h.table,h.owner);
-        const attempt=()=>{throw new WsaFailure(WSA.EWOULDBLOCK);};
-        const lease=()=>{let count=0;return{table:h.table,release(){count++;},count:()=>count};};
-        const duplicate=lease(),pending=lease();
-        provider.issue(h.server,0x300,0,"read",attempt,()=>[],true,undefined,{nativeIoLease:pending});
-        expect(()=>provider.issue(h.server,0x300,0,"read",attempt,()=>[],true,undefined,{nativeIoLease:duplicate})).toThrow();
-        expect(duplicate.count()).toBe(1);expect(pending.count()).toBe(0);
-        expect(provider.cancel(h.server,0x300)).toBe(1);await tick();expect(pending.count()).toBe(1);
-        const invalidEvent=lease();h.set(0x330,0x7fffff00);
-        expect(()=>provider.issue(h.server,0x320,0,"read",attempt,()=>[],true,undefined,{nativeIoLease:invalidEvent})).toThrow();expect(invalidEvent.count()).toBe(1);
-        const hard=lease();expect(provider.issue(h.server,0x340,0,"read",()=>{throw new WsaFailure(WSA.ENOTCONN);},()=>[],true,undefined,{nativeIoLease:hard,immediateErrorHasNoCompletion:true}).error).toBe(WSA.ENOTCONN);expect(hard.count()).toBe(1);
-        const fault=lease(),write=spyOn(Mem,"writeUint32").mockReturnValue(false);
-        try { expect(()=>provider.issue(h.server,0x390,0,"read",attempt,()=>[],true,undefined,{nativeIoLease:fault})).toThrow();expect(fault.count()).toBe(1); }
-        finally { write.mockRestore(); }
-        const unexpected=lease();expect(()=>provider.issue(h.server,0x360,0,"read",()=>{throw Error("host failure");},()=>[],true,undefined,{nativeIoLease:unexpected})).toThrow("host failure");expect(unexpected.count()).toBe(1);
-        const reset=lease();provider.issue(h.server,0x380,0,"read",attempt,()=>[],true,undefined,{nativeIoLease:reset});
-        (h.owner as any).resetGeneration++;provider.resume();await tick();expect(reset.count()).toBe(1);expect(h.get(0x380)).toBe(259);
-        provider.resume();expect(pending.count()).toBe(1);expect(reset.count()).toBe(1);
-        const resetDuringIssue=lease();
-        provider.issue(h.server,0x3a0,0,"read",()=>{(h.owner as any).resetGeneration++;return{bytes:0,flags:0,writes:[]};},()=>[],true,undefined,{nativeIoLease:resetDuringIssue});
-        expect(resetDuringIssue.count()).toBe(1);expect((provider as any).requests.has(0x3a0)).toBe(false);expect(h.get(0x3a0)).toBe(259);
+    test("the lease is given back and the routine told when there is no request, and also when its process is gone", async () => {
+        const h = fixture(), lease = h.leases(); let ran = 0, dropped = 0;
+        const routine = { run() { ran++; }, drop() { dropped++; } };
+        h.read(0x300, block, { routine });
+        expect(() => h.read(0x300, block)).toThrow("10022"); expect(lease.released()).toBe(0);
+        expect(h.requests.cancel(h.server, 0x300)).toBe(1); await tick(); expect([lease.released(), ran, dropped]).toEqual([1, 1, 0]);
+        h.set(0x330, 0x7fffff00); expect(() => h.read(0x320, block, { routine: undefined })).toThrow(); expect(h.get(0x320)).toBe(0);
+        expect(() => h.read(0x340, () => { throw new WsaFailure(WSA.ENOTCONN); }, { routine })).toThrow(); expect([lease.released(), dropped]).toEqual([2, 1]);
+        expect(() => h.read(0x360, () => { throw Error("host failure"); }, { routine })).toThrow("host failure"); expect([lease.released(), dropped]).toEqual([3, 2]);
+        h.read(0x380, block, { routine });
+        (h.owner as any).resetGeneration++; h.requests.resume(); await tick();
+        expect([lease.released(), ran, dropped]).toEqual([4, 1, 3]); expect(h.get(0x380)).toBe(259);
     });
     test("pending receive returns WSA_IO_PENDING, leaves the issuing thread runnable, and publishes before signalling", async () => {
         const h = fixture(), event = h.event();
@@ -172,34 +176,29 @@ describe("Winsock overlapped I/O contracts", () => {
             expect(h.get(0x300)).toBe(0);expect(h.get(0x304)).toBe(2);expect([...h.memory().slice(0x1000,0x1002)]).toEqual([97,98]);
         }
     });
-    test("native handle I/O survives provider cleanup on an open handle, then observes cancellation and process reset", async () => {
-        const h=fixture(),provider=getWsaOverlapped(h.table,h.owner),event=h.event();let epoch=h.table.generation;
-        Object.defineProperty(h.table,"generation",{configurable:true,get:()=>epoch});disposers.push(()=>{delete (h.table as any).generation;});
-        h.set(0x310,event);
-        const attempt=()=>{const packet=h.table.receive(h.server,1);return{bytes:packet.data.length,flags:0,writes:[{address:0x1000,value:packet.data[0],size:1 as const}]};};
-        expect(provider.issue(h.server,0x300,0,"read",attempt,()=>[],true,undefined,{nativeHandleIo:true}).error).toBe(997);
-        epoch++;provider.resume();expect(h.get(0x300)).toBe(259);
-        h.grow();h.thread(22);const foreign=new Uint8Array(h.memory().length).fill(0x77);Mem.bind(()=>foreign);
-        h.table.send(h.client,Uint8Array.of(9));await tick();
-        expect(h.get(0x300)).toBe(0);expect(h.get(0x304)).toBe(1);expect(h.memory()[0x1000]).toBe(9);expect(foreign[0x1000]).toBe(0x77);
-        Mem.bind(()=>h.memory());expect(provider.observeCompletion(h.server,0x300,result=>expect(result.bytes).toBe(1))).toBeInstanceOf(Function);
-        h.set(0x330,event);expect(provider.issue(h.server,0x320,0,"read",attempt,()=>[],true,undefined,{nativeHandleIo:true}).error).toBe(997);
-        epoch++;expect(provider.cancel(h.server,0x320)).toBe(1);await tick();expect(wsaStatusError(h.get(0x320))).toBe(995);
-        h.set(0x350,event);provider.issue(h.server,0x340,0,"read",attempt,()=>[],true,undefined,{nativeHandleIo:true});
-        (h.owner as any).resetGeneration++;h.memory().fill(0x55,0x340,0x354);h.table.reset();await tick();
+    test("requests of the kernel go on after WSACleanup, and still hear of cancellation and the end of the process", async () => {
+        const h = fixture(), event = h.event(); let epoch = h.table.generation;
+        Object.defineProperty(h.table, "generation", { configurable: true, get: () => epoch }); disposers.push(() => { delete (h.table as any).generation; });
+        h.leases(new Proxy(h.table, { get: (target, name) => name === "generation" ? 5 : Reflect.get(target, name, target) }));
+        h.set(0x310, event);
+        const work = () => { const { data } = h.table.receive(h.server, 1); return { bytes: data.length, output: [{ address: 0x1000, data }] }; };
+        expect(h.read(0x300, work, { native: true })).toBeUndefined();
+        epoch++; h.requests.resume(); expect(h.get(0x300)).toBe(259);
+        h.grow(); h.thread(22); const foreign = new Uint8Array(h.memory().length).fill(0x77); Mem.bind(() => foreign);
+        h.table.send(h.client, Uint8Array.of(9)); await tick();
+        expect(h.get(0x300)).toBe(0); expect(h.get(0x304)).toBe(1); expect(h.memory()[0x1000]).toBe(9); expect(foreign[0x1000]).toBe(0x77);
+        Mem.bind(() => h.memory());
+        h.set(0x330, event); expect(h.read(0x320, work, { native: true })).toBeUndefined();
+        epoch++; expect(h.requests.cancel(h.server, 0x320)).toBe(1); await tick(); expect(errorOfSocketStatus(h.get(0x320))).toBe(995);
+        h.set(0x350, event); h.read(0x340, work, { native: true });
+        (h.owner as any).resetGeneration++; h.memory().fill(0x55, 0x340, 0x354); h.table.reset(); await tick();
         expect(h.get(0x340)).toBe(0x55555555);
-    });
-    test("native handle I/O completes aborted when provider cleanup actually closes its handle", async () => {
-        const h=fixture(),provider=getWsaOverlapped(h.table,h.owner),event=h.event();h.set(0x310,event);
-        provider.issue(h.server,0x300,0,"read",()=>{h.table.receive(h.server,1);return{bytes:1,flags:0,writes:[]};},()=>[],true,undefined,{nativeHandleIo:true});
-        h.table.reset();await tick();expect(wsaStatusError(h.get(0x300))).toBe(995);
-        expect((System.getInstance().resourceProvider.getKernelObject(event) as any).signaled).toBe(true);
     });
     test("closesocket aborts pending I/O, while provider reset does not write into recycled buffers", async () => {
         const h = fixture(), event = h.event(); h.set(0x310, event); h.descriptor(0x100, 0x1000, 8); h.set(0x400, 0);
         h.call("WSARecv", [h.server, 0x100, 1, 0, 0x400, 0x300, 0]);
         h.table.closesocket(h.server); await tick();
-        expect(wsaStatusError(h.get(0x300))).toBe(995); expect((System.getInstance().resourceProvider.getKernelObject(event) as any).signaled).toBe(true);
+        expect(h.get(0x300)).toBe(0xc0000241); expect(errorOfSocketStatus(h.get(0x300))).toBe(WSA.ECONNABORTED); expect((System.getInstance().resourceProvider.getKernelObject(event) as any).signaled).toBe(true);
         const q = fixture(); q.descriptor(0x100, 0x1000, 8); q.set(0x400, 0);
         q.call("WSARecv", [q.server, 0x100, 1, 0, 0x400, 0x300, 0]);
         q.table.reset(); q.memory().fill(0x77, 0x300, 0x314); await tick(); expect(q.get(0x300)).toBe(0x77777777);
@@ -223,7 +222,7 @@ describe("Winsock overlapped I/O contracts", () => {
         const original = h.owner.addressSpace.validateRange.bind(h.owner.addressSpace);
         (h.owner.addressSpace as any).validateRange = (ptr: number, length: number) => ptr !== 0x1000 && original(ptr, length, "w");
         h.table.send(h.client, new Uint8Array([7])); await tick(); await tick();
-        expect(wsaStatusError(h.get(0x300))).toBe(10014);
+        expect(errorOfSocketStatus(h.get(0x300))).toBe(10014);
         expect((System.getInstance().resourceProvider.getKernelObject(event) as any).signaled).toBe(true);
         expect(h.memory()[0x1000]).toBe(0);
     });
@@ -231,18 +230,18 @@ describe("Winsock overlapped I/O contracts", () => {
         const h = fixture(); h.descriptor(0x100, 0x1000, 1); h.descriptor(0x108, 0x1001, 1); h.set(0x400, 0); h.set(0x404, 0);
         h.call("WSARecv", [h.server, 0x100, 1, 0, 0x400, 0x300, 0]);
         h.thread(22); h.call("WSARecv", [h.server, 0x108, 1, 0, 0x404, 0x320, 0]);
-        const io = getWsaOverlapped(h.table, h.owner);
-        expect(io.cancel(h.server, 0, 11)).toBe(1); await tick(); expect(wsaStatusError(h.get(0x300))).toBe(995); expect(h.get(0x320)).toBe(0x103);
+        const io = h.requests;
+        expect(io.cancel(h.server, 0, 11)).toBe(1); await tick(); expect(errorOfSocketStatus(h.get(0x300))).toBe(995); expect(h.get(0x320)).toBe(0x103);
         h.table.send(h.client, Uint8Array.of(7)); await tick(); expect(h.get(0x320)).toBe(0); expect(h.memory()[0x1001]).toBe(7);
         h.call("WSARecv", [h.server, 0x100, 1, 0, 0x400, 0x340, 0]);
-        expect(io.cancel(h.server, 0x341)).toBe(0); expect(io.cancel(h.server, 0x340)).toBe(1); await tick(); expect(wsaStatusError(h.get(0x340))).toBe(995);
+        expect(io.cancel(h.server, 0x341)).toBe(0); expect(io.cancel(h.server, 0x340)).toBe(1); await tick(); expect(errorOfSocketStatus(h.get(0x340))).toBe(995);
     });
     test("truncated UDP publishes the prefix and records WSAEMSGSIZE in the OVERLAPPED status", async () => {
         const h = fixture(), rx = h.table.socket(2), tx = h.table.socket(2);
         h.table.bind(rx, ipv4Address(h.network.ipv4, 4444)); h.descriptor(0x100, 0x1000, 2); h.set(0x400, 0);
         h.call("WSARecv", [rx, 0x100, 1, 0, 0x400, 0x300, 0]);
         h.table.send(tx, new Uint8Array([1, 2, 3]), ipv4Address(h.network.ipv4, 4444)); await tick();
-        expect(wsaStatusError(h.get(0x300))).toBe(10040); expect(h.get(0x304)).toBe(2); expect([...h.memory().slice(0x1000, 0x1002)]).toEqual([1, 2]);
+        expect(errorOfSocketStatus(h.get(0x300))).toBe(10040); expect(h.get(0x304)).toBe(2); expect([...h.memory().slice(0x1000, 0x1002)]).toEqual([1, 2]);
     });
 });
 describe("Winsock abortive close", () => {
@@ -251,7 +250,7 @@ describe("Winsock abortive close", () => {
         expect(h.call("setsockopt",[h.client,0xffff,0x80,0x500,4])).toBe(0);
         h.set(0x504,4);expect(h.call("getsockopt",[h.client,0xffff,0x80,0x508,0x504])).toBe(0);expect(h.get(0x508)).toBe(1);
         h.call("WSARecv",[h.server,0x100,1,0,0x400,0x300,0]);h.table.closesocket(h.client);await tick();
-        expect(wsaStatusError(h.get(0x300))).toBe(WSA.ECONNRESET);expect(h.get(0x300)).toBe(0xc000020d);
+        expect(errorOfSocketStatus(h.get(0x300))).toBe(WSA.ECONNRESET);expect(h.get(0x300)).toBe(0xc000020d);
         const q=fixture();q.descriptor(0x100,0x1000,4);q.set(0x400,0);q.set(0x500,1);
         q.call("setsockopt",[q.client,0xffff,0x80,0x500,4]);expect(q.call("setsockopt",[q.client,0xffff,0xffffff7f,0x500,4])).toBe(0);
         q.call("WSARecv",[q.server,0x100,1,0,0x400,0x300,0]);q.table.closesocket(q.client);await tick();
@@ -280,7 +279,7 @@ describe("Winsock creation mode and OVERLAPPED fields", () => {
             const event=h.event();h.descriptor(0x100,0x1000,8);h.set(0x310,event);h.set(0x308,0x11223344);h.set(0x400,0);
             const waiting=h.call(from?"WSARecvFrom":"WSARecv",from?[rx,0x100,1,0x404,0x400,0,0,0x300,0]:[rx,0x100,1,0x404,0x400,0x300,0]);
             expect(waiting).toBeInstanceOf(Promise);let settled=false;void (waiting as Promise<unknown>).then(()=>settled=true);
-            expect(getWsaOverlapped(h.table,h.owner).cancel(rx,0x300)).toBe(0);
+            expect(h.requests.cancel(rx,0x300)).toBe(0);
             await new Promise(resolve=>setTimeout(resolve,5));expect(settled).toBe(false);expect(h.get(0x300)).toBe(0x103);
             h.table.send(tx,Uint8Array.of(1,2,3),ipv4Address(h.network.ipv4,4444));
             const answer=await waiting as any;expect(answer.value).toBe(0);h.apply(answer);
@@ -307,38 +306,6 @@ describe("Winsock creation mode and OVERLAPPED fields", () => {
         }
     });
 });
-describe("Winsock completed I/O memory ownership", () => {
-    test("completed immediate and pending requests release operation closures and write batches while result lookup remains usable", async () => {
-        const h=fixture(),io=getWsaOverlapped(h.table,h.owner);
-        const submit=(ov:number,immediate:boolean)=>{
-            const readiness={value:immediate},payload={bytes:new Uint8Array(1024*1024)},cancellation={bytes:new Uint8Array(1024*1024)};
-            const writes=[{address:0x1000,value:77,size:4 as const}],policyPayload={bytes:new Uint8Array(1024*1024)};
-            const policy={forcePending:()=>policyPayload.bytes[0]===1};
-            const attempt=()=>{
-                if(!readiness.value)throw new WsaFailure(WSA.EWOULDBLOCK);
-                return {bytes:payload.bytes[0]+3,flags:0x8000,error:WSA.EMSGSIZE,writes};
-            };
-            const cancel=()=>{cancellation.bytes[0]++;};
-            const refs=[new WeakRef(payload),new WeakRef(cancellation),new WeakRef(writes),new WeakRef(attempt),new WeakRef(policyPayload)];
-            io.issue(h.server,ov,0,"read",attempt,()=>[],true,cancel,policy);
-            return {readiness,refs};
-        };
-        const immediate=submit(0x300,true),pending=submit(0x320,false);
-        pending.readiness.value=true;io.resume();await tick();
-        for(let attempt=0;attempt<20;attempt++){
-            await new Promise(resolve=>setTimeout(resolve,0));Bun.gc(true);
-            if([...immediate.refs,...pending.refs].every(ref=>ref.deref()===undefined))break;
-        }
-        expect([...immediate.refs,...pending.refs].map(ref=>ref.deref()===undefined)).toEqual(new Array(10).fill(true));
-        expect(h.get(0x1000)).toBe(77);
-        for(const ov of [0x300,0x320]){
-            io.observeCompletion(h.server,ov,result=>expect(result.flags).toBe(0x8000));h.set(0x408,0x55667788);
-            const result=io.result(h.server,ov,false,0x404,0x408) as any;
-            expect(result.value).toBe(0);expect(result.error).toBe(WSA.EMSGSIZE);
-            h.apply({deferredWrites:result.writes});expect(h.get(0x404)).toBe(3);expect(h.get(0x408)).toBe(0x55667788);
-        }
-    });
-});
 describe("Winsock receive warning and flag contracts",()=>{
     test("an immediate hard error leaves pending IOSB and old High without promising an event or APC",async()=>{
         const h=fixture(),socket=h.table.socket(),calls:unknown[][]=[];
@@ -348,7 +315,7 @@ describe("Winsock receive warning and flag contracts",()=>{
             expect(h.call(write?"WSASend":"WSARecv",[socket,0x100,1,0x404,write?0:0x400,0x300,routine])).toBe(-1);expect(h.error()).toBe(WSA.ENOTCONN);
             expect(h.get(0x300)).toBe(259);expect(h.get(0x304)).toBe(0x55667788);expect(h.get(0x404)).toBe(0xabcdef01);
             await tick();expect(calls).toEqual([]);expect((System.getInstance().resourceProvider.getKernelObject(event) as any).signaled).toBe(!!routine);
-            expect(getWsaOverlapped(h.table,h.owner).observeCompletion(socket,0x300,()=>{})).toBeNull();
+            expect(h.requests.observe(socket,0x300,()=>{})).toBeUndefined();
         }
     });
     test("an overlapped MSG_OOB receive waits for urgent bytes and clears input flags before completion",async()=>{
@@ -364,23 +331,23 @@ describe("Winsock receive warning and flag contracts",()=>{
             const waiting=h.call("WSARecv",[rx,0x100,1,0x404,0x400,0x300,0]);
             const answer=waiting instanceof Promise?await waiting:waiting;if(typeof answer==='object')h.apply(answer);
             expect(typeof answer==='object'?(answer as any).value:answer).toBe(-1);expect(h.error()).toBe(997);expect(h.get(0x404)).toBe(0);expect(h.get(0x400)).toBe(0);
-            expect(h.get(0x300)).toBe(0x80000005);expect(h.get(0x304)).toBe(2);expect(h.get(0x308)).toBe(0x11223344);
+            await tick();expect(h.get(0x300)).toBe(0x80000005);expect(h.get(0x304)).toBe(2);expect(h.get(0x308)).toBe(0x11223344);
             h.set(0x408,0x55667788);expect(h.call("WSAGetOverlappedResult",[rx,0x300,0x404,0,0x408])).toBe(0);expect(h.error()).toBe(WSA.EMSGSIZE);expect(h.get(0x404)).toBe(2);expect(h.get(0x408)).toBe(0x55667788);
             h.table.closesocket(rx);h.table.closesocket(tx);
         }
     });
 });
 describe("Winsock completion observers", () => {
-    test("unsubscribe removes a timed-out waiter, while completion and later observation receive one published result", async () => {
+    test("unsubscribe removes a timed-out waiter, another one hears once of the published result, and afterwards there is nothing to wait for", async () => {
         const h=fixture(); h.descriptor(0x100,0x1000,4); h.set(0x400,0);
         h.call("WSARecv",[h.server,0x100,1,0,0x400,0x300,0]);
-        const io=getWsaOverlapped(h.table,h.owner); let discarded=0,observed=0,late=0;
-        const off=io.observeCompletion(h.server,0x300,()=>{discarded++;})!; off(); off();
-        expect(io.observeCompletion(h.client,0x300,()=>{})).toBeNull();
-        io.observeCompletion(h.server,0x300,result=>{expect(h.get(0x300)).toBe(0); expect(result.bytes).toBe(2); observed++;});
+        const io=h.requests; let discarded=0,observed=0;
+        const off=io.observe(h.server,0x300,()=>{discarded++;})!; off(); off();
+        expect(io.observe(h.client,0x300,()=>{})).toBeUndefined();
+        io.observe(h.server,0x300,result=>{expect(h.get(0x300)).toBe(0); expect(result!.bytes).toBe(2); observed++;});
         h.table.send(h.client,Uint8Array.of(7,8)); await tick();
         expect(discarded).toBe(0); expect(observed).toBe(1);
-        expect(io.observeCompletion(h.server,0x300,result=>{late++;expect(result.bytes).toBe(2);})).not.toBeNull(); expect(late).toBe(1);
+        expect(io.observe(h.server,0x300,()=>{})).toBeUndefined();
     });
 });
 describe("Winsock provider extension contracts", () => {
@@ -400,7 +367,8 @@ describe("Winsock provider extension contracts", () => {
     test("ConnectEx sends initial bytes and DisconnectEx(TF_REUSE_SOCKET) waits for peer FIN and reconnects the same bound handle", async () => {
         const h = fixture(), client = h.table.socket(); h.table.bind(client, ipv4Address(new Uint8Array(4), 0));
         h.memory()[0x100] = 2; h.memory()[0x102] = 4; h.memory()[0x103] = 210; h.memory().set(h.network.ipv4, 0x104); h.memory().set([1,2,3], 0x200);
-        expect(h.call("ConnectEx", [client, 0x100, 16, 0x200, 3, 0x400, 0x300])).toBe(1); expect(h.get(0x400)).toBe(3);
+        expect(h.call("ConnectEx", [client, 0x100, 16, 0x200, 3, 0x400, 0x300])).toBe(0); expect(h.error()).toBe(997);
+        await tick(); expect([h.get(0x300), h.get(0x304)]).toEqual([0, 3]);
         const server = h.table.accept(h.listener); expect([...h.table.receive(server, 3).data]).toEqual([1,2,3]);
         expect(h.call("setsockopt", [client, 0xffff, 0x7010, 0, 0])).toBe(0);
         const oldWire = h.table.get(client).wireId;
@@ -408,7 +376,7 @@ describe("Winsock provider extension contracts", () => {
         expect(h.table.receive(server, 1).data.length).toBe(0); h.table.closesocket(server);
         expect((await disconnect as any).value).toBe(1); expect(h.table.get(client).local).not.toBeNull();
         expect(h.table.get(client).wireId).not.toBe(oldWire);
-        expect(h.call("ConnectEx", [client, 0x100, 16, 0x200, 3, 0x400, 0x320])).toBe(1);
+        expect(h.call("ConnectEx", [client, 0x100, 16, 0x200, 3, 0x400, 0x320])).toBe(0); expect(h.error()).toBe(997);
         const next = h.table.accept(h.listener); expect([...h.table.receive(next, 3).data]).toEqual([1,2,3]);
     });
     test("a ConnectEx immediate completion repumps an earlier AcceptEx after synchronous local delivery", async () => {
@@ -416,7 +384,7 @@ describe("Winsock provider extension contracts", () => {
         h.set(0x310, event); h.table.bind(client, ipv4Address(new Uint8Array(4), 0));
         expect(h.call("AcceptEx", [h.listener, target, 0x1000, 4, 32, 32, 0x400, 0x300])).toBe(0);
         h.memory()[0x100] = 2; h.memory()[0x102] = 4; h.memory()[0x103] = 210; h.memory().set(h.network.ipv4, 0x104); h.memory().set([1,2,3], 0x200);
-        expect(h.call("ConnectEx", [client, 0x100, 16, 0x200, 3, 0x404, 0x320])).toBe(1);
+        expect(h.call("ConnectEx", [client, 0x100, 16, 0x200, 3, 0x404, 0x320])).toBe(0);
         await tick(); expect(h.get(0x300)).toBe(0); expect(h.get(0x304)).toBe(3);
         expect((System.getInstance().resourceProvider.getKernelObject(event) as any).signaled).toBe(true);
         expect([...h.memory().slice(0x1000, 0x1003)]).toEqual([1,2,3]);
@@ -714,9 +682,9 @@ describe("Winsock legacy receive and TransmitFile", () => {
     test("cancelling a TransmitFile pending on disk prevents its late read from sending or completing a second time", async () => {
         const h=fixture(), f=file(h,new TextEncoder().encode("0123456789"),true); h.set(0x308,1);
         h.call("TransmitFile",[h.client,0x51000,3,0,0x300,0,0]);
-        expect(getWsaOverlapped(h.table,h.owner).cancel(h.client,0x300)).toBe(1); await tick();
-        expect(wsaStatusError(h.get(0x300))).toBe(995); expect(h.table.readable(h.server)).toBe(false);
-        f.complete(); await tick(); expect(wsaStatusError(h.get(0x300))).toBe(995); expect(h.table.readable(h.server)).toBe(false);
+        expect(h.requests.cancel(h.client,0x300)).toBe(1); await tick();
+        expect(errorOfSocketStatus(h.get(0x300))).toBe(995); expect(h.table.readable(h.server)).toBe(false);
+        f.complete(); await tick(); expect(errorOfSocketStatus(h.get(0x300))).toBe(995); expect(h.table.readable(h.server)).toBe(false);
     });
     test("local TCP and an unconnected UDP receive survive relay loss", async () => {
         const h=fixture(), udp=h.table.socket(2); h.table.bind(udp,ipv4Address(h.network.ipv4,5555));
