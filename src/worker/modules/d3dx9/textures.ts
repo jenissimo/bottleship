@@ -93,7 +93,7 @@ export type ImageDescription = {
  * an async thunk parks the calling thread and lets every other guest thread run inside what the
  * app wrote as a straight-line call.
  */
-export function describeImageSync(data: Uint8Array): ImageDescription | null {
+function describeImageSync(data: Uint8Array): ImageDescription | null {
     if (imageFileFormatOf(data) !== ImageFileFormat.Dds) return null;
     const dds = readDdsInfo(data);
     if (!dds) return null;
@@ -109,7 +109,7 @@ export function describeImageSync(data: Uint8Array): ImageDescription | null {
 }
 
 /** The containers whose dimensions only a decode can answer. Only a DDS stores more than one level. */
-export async function describeImage(data: Uint8Array): Promise<ImageDescription | null> {
+async function describeImage(data: Uint8Array): Promise<ImageDescription | null> {
     const sync = describeImageSync(data);
     if (sync) return sync;
     const fileFormat = imageFileFormatOf(data);

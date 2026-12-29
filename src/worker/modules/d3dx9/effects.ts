@@ -104,6 +104,7 @@ interface EffectRequest {
     ppEffect: number;
     ppErrors: number;
 }
+
 /** Filled by createEffectExports; read by the harness `effectConstants` verb. */
 export let effectAnnotationReadCensus: () => Array<{ name: string; reads: number }> = () => [];
 /** No further technique — what d3dx returns once the walk runs out. */
