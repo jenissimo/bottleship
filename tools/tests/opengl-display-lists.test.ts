@@ -60,7 +60,11 @@ describe("data behind the pointers of a list", () => {
 
     test.each(cases)("%s %p", (name, before, data) => {
         const direct = openGLRig(), listed = openGLRig();
-        for (const r of [direct, listed]) r.mem.set(data, DATA);
+        for (const r of [direct, listed]) {
+            r.mem.set(data, DATA);
+            // The name of the list is in use from now on.
+            compile(r, 1, () => {});
+        }
         const untouched = JSON.stringify(stateOf(listed));
         direct.call(name, ...before, DATA);
         compile(listed, 1, () => listed.call(name, ...before, DATA));

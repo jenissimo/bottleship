@@ -4,7 +4,7 @@ import { CaptureRefusal, newObjectGraph, restoreObjectGraph, type ObjectGraph } 
 import { savestateParticipants, type Participant } from "../../src/worker/savestate/participant";
 import { createTexture } from "../../src/worker/modules/opengl32/texture-object";
 import { OpenGL32 } from "../../src/worker/modules/opengl32";
-import { Glu32 } from "../../src/worker/modules/glu32";
+import { captureGluState, Glu32 } from "../../src/worker/modules/glu32";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { System } from "../../src/worker/core/system";
 import { gammaService } from "../../src/worker/core/gamma-service";
@@ -1069,10 +1069,20 @@ describe("opengl32 savestate participant", () => {
         expect([restored.ctx.fogCoordSource, restored.ctx.textureUnits[1].lodBias]).toEqual([0x8452, 0]);
     });
 
-    test("the schema is version 21 with a pinned hash", () => {
+    test("quadrics of version 21 get the numbers of GLU, and keep what a program has set", () => {
+        const r = makeRig(), { saved, graph } = capture(r), fresh = { normals: 100001, texture: false, orientation: 100002, drawStyle: 100004 };
+        const old = { ...(structuredClone(saved) as Record<string, SaveValue>), glu: { nextQuadricId: 4, quadrics: [[1, fresh], [2, { normals: 100002, texture: true, orientation: 100021, drawStyle: 100011 }]] } };
+        restoreInto(makeRig(), savestateParticipants.migrationFor("opengl32", { version: 21, schemaHash: "5302a886ea5c90c8" })!.migrate(old as unknown as SaveValue), graph);
+        expect(captureGluState()).toEqual({ nextQuadricId: 4, quadrics: [
+            [1, { normals: 100000, texture: false, orientation: 100020, drawStyle: 100012 }], [2, { normals: 100002, texture: true, orientation: 100021, drawStyle: 100011 }],
+        ] });
+        new Glu32().reset();
+    });
+
+    test("the schema is version 22 with a pinned hash", () => {
         const r = makeRig();
-        expect(r.participant.version).toBe(21);
-        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 21, schemaHash: "5302a886ea5c90c8" });
+        expect(r.participant.version).toBe(22);
+        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 22, schemaHash: "5302a886ea5c90c8" });
     });
 });
 

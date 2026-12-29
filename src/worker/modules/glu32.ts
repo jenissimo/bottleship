@@ -20,7 +20,7 @@ import { canConvert, decodePixels, pixelError, unpackStore } from "./opengl32/cl
 import { GL_COMPILE, GL_INVALID_ENUM, GL_INVALID_OPERATION } from "./opengl32/constants";
 import { boundTextureStorageId, mat4Multiply } from "./opengl32/context";
 import {
-    cylinder, disk, drawQuadric, GLU_FILL, GLU_FLAT, GLU_INSIDE, GLU_LINE, GLU_NONE, GLU_OUTSIDE, GLU_POINT, GLU_SILHOUETTE, GLU_SMOOTH, sphere, type GluQuadric, type QuadricSurface,
+    cylinder, disk, drawQuadric, GLU_FILL, GLU_FLAT, GLU_INSIDE, GLU_LINE, GLU_NONE, GLU_OUTSIDE, GLU_POINT, GLU_SILHOUETTE, GLU_SMOOTH, NEW_QUADRIC, sphere, type GluQuadric, type QuadricSurface,
 } from "./opengl32/glu-quadrics";
 import { GLU_INVALID_ENUM, GLU_INVALID_VALUE, scaleImage } from "./opengl32/glu-scale-image";
 import { halveTexels, scaleTexels } from "./opengl32/mipmaps";
@@ -127,8 +127,6 @@ function keepText(process: Process, text: string): number {
 
 // ---- Quadric state ----
 
-const NEW_QUADRIC: Readonly<GluQuadric> = { normals: GLU_SMOOTH, texture: false, orientation: GLU_OUTSIDE, drawStyle: GLU_FILL };
-
 function quadricError(name: string, error: number): 0 {
     Logger.warn(LogCategory.SYSTEM, `GLU32: ${name}: ${GLU_ERRORS[error]}`);
     return 0;
@@ -154,9 +152,7 @@ export function captureGluState(): GluState {
 export function restoreGluState(state: GluState): void {
     quadrics.clear();
     for (const [id, q] of state.quadrics) {
-        // Before quadrics were drawn, a new one had numbers that mean nothing or something else in GLU.
-        const isUntouched = q.orientation !== GLU_OUTSIDE && q.orientation !== GLU_INSIDE && q.normals === GLU_FLAT;
-        quadrics.set(id, { normals: isUntouched ? GLU_SMOOTH : q.normals, texture: q.texture, orientation: q.orientation, drawStyle: q.drawStyle });
+        quadrics.set(id, { normals: q.normals, texture: q.texture, orientation: q.orientation, drawStyle: q.drawStyle });
     }
     nextQuadricId = state.nextQuadricId;
 }

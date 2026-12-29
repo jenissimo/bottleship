@@ -39,6 +39,16 @@ const STORIES: Readonly<Record<string, (page: Page) => void>> = {
         gl.clear(gl.COLOR_BUFFER_BIT);
         draw();
     },
+    "an image, then larger copies of the framebuffer": ({ gl, draw, image }) => {
+        gl.clearColor(1, 1, 0, 1);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        for (const size of [2, 4]) {
+            image(1, 1, GREEN);
+            draw();
+            gl.copyTexImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 60 - size, 0, size, size, 0);
+            draw();
+        }
+    },
     "images of one size": ({ draw, image }) => {
         for (const color of [RED, GREEN, BLUE, YELLOW]) {
             image(1, 1, color);

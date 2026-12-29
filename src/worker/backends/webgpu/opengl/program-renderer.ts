@@ -388,8 +388,8 @@ export class ProgramRenderer {
         packet.textures.forEach((_, slot) => { values[`bsTex${slot}`] = key[at++]; });
         const constants = (overrides: readonly string[]): Record<string, number> =>
             Object.fromEntries(overrides.filter(name => name in values).map(name => [name, values[name]]));
-        const shader = (name: string, text: () => string): GPUShaderModule =>
-            this.modules.get(`${packet.id} ${name}`, () => this.device.createShaderModule({ label: `OpenGL program ${packet.id} ${name}`, code: text() }));
+        const shader = (name: string, text: () => string, variant = ""): GPUShaderModule =>
+            this.modules.get(`${packet.id} ${name} ${variant}`, () => this.device.createShaderModule({ label: `OpenGL program ${packet.id} ${name}`, code: text() }));
 
         const stencil = (word: number): GPUStencilFaceState => flags & PipelineFlag.STENCIL_TEST ? {
             compare: mapCompareFunc(key[word]), failOp: mapStencilOp(key[word + 1]), depthFailOp: mapStencilOp(key[word + 2]), passOp: mapStencilOp(key[word + 3]),
@@ -409,7 +409,7 @@ export class ProgramRenderer {
             vertex: { module: shader(`vertex ${classes.join()}`, () => vertexModuleText(packet, classes)), entryPoint: "vertexMain", constants: constants(packet.vertex.overrides), buffers },
             fragment: {
                 module: stipple
-                    ? shader(`fragment ${stippleName(stipple, scale, guestHeight)}`, () => stippledShader(packet.fragment.text, stipple, scale, guestHeight))
+                    ? shader("stippled fragment", () => stippledShader(packet.fragment.text, stipple, scale, guestHeight), stippleName(stipple, scale, guestHeight))
                     : shader("fragment", () => packet.fragment.text),
                 entryPoint: "fragmentMain", constants: constants(packet.fragment.overrides),
                 targets: [{

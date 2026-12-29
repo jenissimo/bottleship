@@ -50,11 +50,14 @@ function placeRectangles(ctx: OpenGLContext, edges: ArrayLike<number>, count: nu
     return base;
 }
 
-/** The draw record of such rectangles. Their depth is one of the window, and a viewport without a size is the whole drawable. */
-function finishRectangles(_ctx: OpenGLContext, I: Int32Array, F: Float32Array, i: number, f: number): void {
+/** The draw record of such rectangles. Their depth is one of the window, and the viewport is the whole drawable. */
+function finishRectangles(ctx: OpenGLContext, I: Int32Array, F: Float32Array, i: number, f: number): void {
+    const { width, height } = guestDrawableSize(ctx.drawableDC);
     I[i + CI_FLAGS] &= ~DF_CULL;
     I[i + CI_POLYGON_MODE] = GL_FILL;
-    I[i + CI_VP_X] = I[i + CI_VP_Y] = I[i + CI_VP_W] = I[i + CI_VP_H] = 0;
+    I[i + CI_VP_X] = I[i + CI_VP_Y] = 0;
+    I[i + CI_VP_W] = width;
+    I[i + CI_VP_H] = height;
     F[f + CF_DEPTH_RANGE_NEAR] = 0;
     F[f + CF_DEPTH_RANGE_FAR] = 1;
     F[f + CF_POLYGON_OFFSET_FACTOR] = F[f + CF_POLYGON_OFFSET_UNITS] = 0;

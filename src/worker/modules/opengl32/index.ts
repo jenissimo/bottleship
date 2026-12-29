@@ -39,7 +39,7 @@ import { savestateParticipants, savestatesEnabled } from "../../savestate/partic
 import type { SaveValue } from "../../savestate/value-codec";
 import {
     OPENGL32_SCHEMA, captureOpenGL, createRestoreDebt, migrateBakedLists, migrateBorderless, migrateDepthFog, migrateOneByteOrder, migrateSharedGeneration, migrateSharedSides, migrateSingleImages, migrateSingleTarget, migrateTwoCoordinateSets,
-    migrateUnswizzled, migrateWithoutAssembly, migrateWithoutObjects, migrateWithoutOffers, migrateWithoutStacks, prepareOpenGL, restoreOpenGL, settleRestoreDebt,
+    migrateUndrawnQuadrics, migrateUnswizzled, migrateWithoutAssembly, migrateWithoutObjects, migrateWithoutOffers, migrateWithoutStacks, prepareOpenGL, restoreOpenGL, settleRestoreDebt,
     type OpenGLSavedState,
 } from "./savestate";
 
@@ -53,7 +53,7 @@ export class OpenGL32 implements IModule {
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'opengl32', version: 21, order: 59, covers: ['opengl32', 'glu32'], schema: OPENGL32_SCHEMA as unknown as SaveValue,
+            id: 'opengl32', version: 22, order: 59, covers: ['opengl32', 'glu32'], schema: OPENGL32_SCHEMA as unknown as SaveValue,
             migrations: {
                 4: { schemaHash: 'd6f14fb250731270', migrate: migrateWithoutOffers },
                 5: { schemaHash: '2ca1f5508ce65350', migrate: migrateWithoutOffers },
@@ -73,7 +73,8 @@ export class OpenGL32 implements IModule {
                 18: { schemaHash: 'be8d38a26fc5dd1c', migrate: migrateDepthFog },
                 19: { schemaHash: 'e4f6a3cb08afa775', migrate: migrateWithoutStacks },
                 // The layout is the same; resumePrimitive knows the vertices of an open primitive by their size.
-                20: { schemaHash: '40b764712609abe7', migrate: state => state },
+                20: { schemaHash: '40b764712609abe7', migrate: migrateUndrawnQuadrics },
+                21: { schemaHash: '5302a886ea5c90c8', migrate: migrateUndrawnQuadrics },
             },
             prepare: () => prepareOpenGL(this.context),
             capture: (io) => {

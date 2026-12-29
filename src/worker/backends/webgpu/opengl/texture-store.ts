@@ -184,7 +184,7 @@ export class TextureStore {
         return changed === undefined ? this.objects.get(id) ?? null : changed;
     }
 
-    /** Brings the GPU texture up to date. The image `made` is about to be written by commands. */
+    /** Brings the GPU texture up to date. The image `made` is about to be written by commands, and those that a `fresh` texture lacks can be. */
     private update(object: GLTextureObject, open?: OpenEncoder, made = -1, fresh = false): StoredTexture | null {
         const chain = mipChainOf(object, this.takesBlocks), old = this.stored.get(object.id);
         if (!chain) {
@@ -192,16 +192,21 @@ export class TextureStore {
             return null;
         }
         const stored = old && !fresh && sameChain(old.chain, chain) ? old : this.rebuild(object, chain, old, open);
+        let incomplete = false;
         for (const [index, image] of object.images.entries()) {
             const at = placeInChain(chain, index, image);
             if (!image || at < 0 || index === made || this.settle(stored, index, image)) continue;
-            if (!image.data) { this.lost = true; continue; }
+            if (!image.data) {
+                incomplete = true;
+                this.lost ||= !fresh;
+                continue;
+            }
             this.upload(stored, index, image, image.data);
             stored.versions[at] = image.version;
             this.settle(stored, index, image);
         }
         const levels = levelsInUse(object, chain);
-        stored.seen = object.version;
+        stored.seen = incomplete ? 0 : object.version;
         const border = new Float32Array(4);
         if (levels) writeBorder(object, border, 0);
         stored.bound = levels && {

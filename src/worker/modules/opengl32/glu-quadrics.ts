@@ -18,6 +18,8 @@ export interface GluQuadric {
     drawStyle: number;
 }
 
+export const NEW_QUADRIC: Readonly<GluQuadric> = { normals: GLU_SMOOTH, texture: false, orientation: GLU_OUTSIDE, drawStyle: GLU_FILL };
+
 /** Rows of points around the z axis. A row is a number, so that a face between two rows has one too. */
 export interface QuadricSurface {
     readonly slices: number;

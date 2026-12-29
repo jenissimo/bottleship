@@ -26,7 +26,7 @@ export const stippleName = (rows: Int32Array, scale: number, height: number): st
 export function stippledShader(text: string, rows: Int32Array, scale: number, height: number): string {
     const test = (place: string): string => {
         const x = `i32(floor(${place}.x / ${scale.toFixed(6)}))`, y = `i32(floor(${height.toFixed(1)} - ${place}.y / ${scale.toFixed(6)}))`;
-        return `\n    if ((bsStipple[${y} & 31] >> u32(31 - (${x} & 31)) & 1u) == 0u) { discard; }`;
+        return `\n    if (((bsStipple[${y} & 31] >> u32(31 - (${x} & 31))) & 1u) == 0u) { discard; }`;
     };
     const entry = /(@fragment\s+fn\s+\w+\()(?:(\w+): \w+)?(\)[^{]*\{)/;
     return `${text.replace(entry, (all, head: string, input: string | undefined, tail: string) =>

@@ -20,7 +20,7 @@ import { prebakeDisplayList } from "./lists";
 import { captureImmediateMaterials, restoreImmediateMaterials, resetImmediateMaterials, type ImmediateMaterialSnapshot } from "./lighting";
 import { resetWglState, type WGLContextBinding, type WglContextEntry, type WglState } from "./wgl";
 import { captureGluState, restoreGluState, type GluState } from "../glu32";
-import type { GluQuadric } from "./glu-quadrics";
+import { GLU_FLAT, GLU_INSIDE, GLU_LINE, GLU_POINT, GLU_SILHOUETTE, NEW_QUADRIC, type GluQuadric } from "./glu-quadrics";
 import { plainContextOffer } from "./capabilities";
 import { GL_FRAGMENT_DEPTH, GL_FUNC_ADD, GL_TEXTURE_GEN_Q, GL_TEXTURE_GEN_R, GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T, MAX_TEXTURE_COORDS } from "./constants";
 import { PROGRAM_MATRICES } from "./assembly-programs";
@@ -459,6 +459,16 @@ function withParameters(state: SaveValue, ...names: (keyof GLTextureParameters)[
     return { ...saved, context: { ...saved.context, textures } } as unknown as SaveValue;
 }
 
+/** Version 21 drew no quadrics, and gave new ones numbers that say something else in GLU: flat normals, and two that do not exist for their state. */
+export function migrateUndrawnQuadrics(state: SaveValue): SaveValue {
+    const saved = state as unknown as OpenGLSavedState;
+    const quadrics = saved.glu.quadrics.map(([id, { normals, texture, orientation, drawStyle }]): [number, GluQuadric] => [id, {
+        normals: normals === GLU_FLAT ? NEW_QUADRIC.normals : normals, texture, orientation: orientation === GLU_INSIDE ? orientation : NEW_QUADRIC.orientation,
+        drawStyle: [GLU_POINT, GLU_LINE, GLU_SILHOUETTE].includes(drawStyle) ? drawStyle : NEW_QUADRIC.drawStyle,
+    }]);
+    return { ...saved, glu: { ...saved.glu, quadrics } } as unknown as SaveValue;
+}
+
 /** Version 19 had no attribute stacks, and none of the state that no draw reads. */
 export function migrateWithoutStacks(state: SaveValue): SaveValue {
     const saved = withParameters(state, "priority") as unknown as OpenGLSavedState, fresh = createOpenGLContext(null as never);
@@ -467,7 +477,7 @@ export function migrateWithoutStacks(state: SaveValue): SaveValue {
         "rasterColor", "rasterSecondaryColor", "rasterIndex", "rasterTexCoord", "rasterDistance", "polygonStipple", "attributeStack", "clearIndex", "indexMask", "clearAccum",
         "drawBuffer", "readBuffer", "sampleCoverage", "sampleCoverageInvert", "pixelTransfer", "pixelMaps", "mapGrid",
     ] as const).map(name => [name, fresh[name]]));
-    return { ...saved, context: { ...saved.context, ...added, objects: withClientAttributes(withEveryFixedArray(saved.context.objects)) } } as unknown as SaveValue;
+    return migrateUndrawnQuadrics({ ...saved, context: { ...saved.context, ...added, objects: withClientAttributes(withEveryFixedArray(saved.context.objects)) } } as unknown as SaveValue);
 }
 
 /** Version 18 took the fog from the depth of a fragment only, and no texture unit had a bias. */
