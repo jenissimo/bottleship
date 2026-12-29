@@ -617,13 +617,20 @@ export class VirtualFileSystem {
     }
 
     /**
-     * The directory entry a real install has for an HLE system DLL (ddraw.dll in the system
-     * directory) that no stored file backs — the stat-shaped counterpart of fileExists. Kept
-     * apart from statEntry, which names STORED files the loader may map.
+     * The directory entry a real install has for a file of the system directory that is not stored
+     * under this path: an HLE system DLL (ddraw.dll), or a file the package keeps in the directory
+     * of the other Windows line (SYSTEM for SYSTEM32) — the stat-shaped counterpart of fileExists.
+     * Kept apart from statEntry, which names STORED files the loader may map.
      */
     statVirtualSystemFile(path: string): VfsEntry | null {
         const full = normalizePath(this.resolvePath(path));
-        if (this.directoryExists(full) || this.resolveStoredFile(full) || !isVirtualHleSystemFile(full)) return null;
+        if (this.directoryExists(full)) return null;
+        const stored = this.resolveStoredFile(full);
+        if (stored) {
+            const entry = stored.path.toLowerCase() === full.toLowerCase() ? null : this.statEntry(stored.path);
+            return entry && { ...entry, path: full };
+        }
+        if (!isVirtualHleSystemFile(full)) return null;
         const name = full.slice(full.lastIndexOf("\\") + 1).toLowerCase();
         return { path: full, name, kind: "file", size: VIRTUAL_HLE_DLL_SIZE, source: "rom" };
     }
@@ -2005,6 +2012,14 @@ export class VirtualFileSystem {
             }
         }
 
+        // The system directory is one, whichever Windows line the package was made for.
+        const directory = normalizePath(full);
+        for (const other of expandFileLookupPaths(directory).slice(1)) {
+            for (const entry of [...this.overlay?.listDirectory(other) ?? [], ...this.listRomDirectory(other)]) {
+                const key = entry.name.toLowerCase();
+                if (entry.kind === "file" && !entries.has(key)) entries.set(key, { ...this.withTimes(entry), path: `${directory}\\${entry.name}` });
+            }
+        }
         return Array.from(entries.values(), entry => this.withTimes(entry));
     }
 
