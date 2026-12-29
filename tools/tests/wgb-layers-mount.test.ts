@@ -1,0 +1,396 @@
+/**
+ * Content layers at the start of a game: what the guest sees and is started with, and what becomes of
+ * the player's files and settings when the choice of layers changes.
+ */
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { resolveGameId } from "@bottleship/formats/wgb/container-id";
+import { layerMember, layerSavesId, layerStamp, markRequired, type ContentLayer } from "@bottleship/formats/wgb/content-layers";
+import { encodeLayerIndex, WGB_LAYERS_INDEX } from "@bottleship/formats/wgb/layers";
+import { buildZip, crc32 } from "@bottleship/formats/wgb/zip-build";
+import { applyLayers } from "../../src/worker/runtime/filesystem/bundle-layers";
+import { getContainerDir, LAYER_STATE_FILE, SET_ASIDE_DIR } from "../../src/worker/runtime/filesystem/container-store";
+import { copySavesOnce } from "../../src/worker/runtime/filesystem/layer-saves";
+import { MemoryFolder } from "../../src/worker/runtime/filesystem/memory-opfs";
+import { RegistryStore, type RegistrySeed } from "../../src/worker/runtime/filesystem/registry";
+import { exportContainer, importContainer } from "../../src/worker/runtime/filesystem/save-export";
+import { VirtualFileSystem } from "../../src/worker/runtime/filesystem/vfs";
+import { buildRomIndex, WgbLoader } from "../../src/worker/runtime/filesystem/wgb-loader";
+
+const [READ, WRITE, CREATE_ALWAYS, OPEN_EXISTING] = [0x80000000, 0x40000000, 2, 3];
+const encode = (text: string) => new TextEncoder().encode(text);
+const decode = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
+const json = (value: unknown) => encode(JSON.stringify(value));
+const stamp = (text: string) => layerStamp({ uncompressedSize: text.length, crc32: crc32(encode(text)) });
+
+const GAME = "app:layers-test";
+const MANIFEST = { gameId: GAME, name: "Game", entrypoint: "rom/Game/Game.exe", rom: "rom", args: "-w", registry: "registry.json" };
+type Layer = Partial<ContentLayer> & Pick<ContentLayer, "kind"> & { files?: Record<string, string> };
+
+const RUSSIAN: Layer = { kind: "language", locale: { codepage: 1251, oemCodepage: 866, lcid: 0x419 }, files: { "data/TEXT.pak": "russian text" } };
+const COOP: Layer = {
+    kind: "mod", exe: "Coop/Coop.exe", workingDir: "Coop", args: "-coop", createDirs: ["Coop/Saves"], appDirDlls: ["d3d9.dll"],
+    files: { "Coop/Coop.exe": "MZ coop", "Coop/Map.pak": "a map" },
+};
+const PATCH: Layer = {
+    kind: "patch", version: "1.1", default: true, files: { "game.exe": "MZ 1.1", "Data/Text.pak": "patched text" },
+    replaces: { "game.exe": stamp("MZ 1.0"), "Data/Text.pak": stamp("english text") }, removes: { "Data/old.txt": stamp("old") },
+};
+
+function bundleWith(layers: Record<string, Layer> = {}, manifest: object = {}): Uint8Array {
+    const members = new Map([
+        ["manifest.json", json({ ...MANIFEST, ...manifest })], ["registry.json", json([])],
+        ["rom/Game/Game.exe", encode("MZ 1.0")], ["rom/Game/Data/Text.pak", encode("english text")], ["rom/Game/Data/old.txt", encode("old")],
+    ]);
+    if (Object.keys(layers).length) members.set(WGB_LAYERS_INDEX, encodeLayerIndex(undefined, Object.keys(layers)));
+    for (const [id, { files = {}, ...layer }] of Object.entries(layers)) {
+        members.set(layerMember(id), json({ id, title: id, dir: "Game", ...layer }));
+        for (const [path, text] of Object.entries(files)) members.set(layerMember(id, path), encode(text));
+    }
+    return buildZip(members);
+}
+
+let disk: MemoryFolder;
+const navigatorBefore = Object.getOwnPropertyDescriptor(globalThis, "navigator")!;
+const newDisk = () => {
+    disk = new MemoryFolder();
+    Object.defineProperty(globalThis, "navigator", { configurable: true, value: { storage: { getDirectory: async () => disk } } });
+};
+beforeEach(newDisk);
+afterEach(() => Object.defineProperty(globalThis, "navigator", navigatorBefore));
+
+/** The part of a start that the layers take part in, in the order of the worker. */
+async function start(bytes: Uint8Array, chosen?: string[]) {
+    const bundle = await WgbLoader.fromBuffer(bytes);
+    await applyLayers(bundle, chosen);
+    const vfs = new VirtualFileSystem(), savesId = layerSavesId(GAME, bundle.layers?.active ?? []);
+    let copied = false;
+    if (savesId !== GAME) await copySavesOnce(GAME, savesId, () => { copied = true; });
+    await vfs.initOverlay(savesId);
+    await vfs.ensureOverlayIndex();
+    vfs.mountRom(bundle.archive, "rom", bundle.layers?.files ?? buildRomIndex(bundle.archive, "rom"));
+    const setAside = await vfs.settleWrittenFiles(bundle.layers?.covered);
+    return {
+        bundle, vfs, savesId, copied, setAside,
+        async read(path: string) {
+            const file = await vfs.open(path, READ, OPEN_EXISTING);
+            return file && decode(await vfs.read(file, 1000));
+        },
+        write(path: string, text: string, disposition = CREATE_ALWAYS) {
+            const file = vfs.openSync(path, WRITE, disposition)!;
+            expect(vfs.writeSync(file, encode(text))).toBe(text.length);
+        },
+        end: () => vfs.detachOverlay(),
+    };
+}
+
+const TEXT = "C:\\Game\\Data\\Text.pak";
+/** One start in which the game reads its text and writes something over its beginning. */
+async function play(bytes: Uint8Array, chosen: string[], write?: string) {
+    const game = await start(bytes, chosen), before = await game.read(TEXT);
+    if (write !== undefined) game.write(TEXT, write, OPEN_EXISTING);
+    await game.end();
+    return { text: before, setAside: game.setAside };
+}
+
+describe("a start with layers", () => {
+    test("a language and a mod change the files, the program and the settings", async () => {
+        const game = await start(bundleWith({ coop: COOP, ru: RUSSIAN }), ["ru", "coop"]);
+        expect(game.bundle.layers!.active.map(({ id }) => id)).toEqual(["coop", "ru"]);
+        expect(game.bundle.manifest).toMatchObject({
+            entrypoint: "rom/Game/Coop/Coop.exe", args: "-w -coop", layers: ["coop", "ru"],
+            emulator: {
+                workingDir: "C:\\Game\\Coop", createDirs: ["C:\\Game\\Coop\\Saves"], appDirDlls: ["d3d9.dll"],
+                codepage: 1251, oemCodepage: 866, lcid: 0x419,
+            },
+        });
+        expect(decode(game.bundle.entrypointBytes)).toBe("MZ coop");
+
+        expect(await game.read("c:\\game\\data\\text.pak")).toBe("russian text");
+        expect(await game.read("C:\\Game\\Game.exe")).toBe("MZ 1.0");
+        // The game sees the names as the bundle and the layer spell them.
+        expect(game.vfs.listDirectory("C:\\Game").map(({ name }) => name).sort()).toEqual(["Coop", "Data", "Game.exe"]);
+        expect(game.vfs.listDirectory("C:\\Game\\Data").map(({ name }) => name).sort()).toEqual(["Text.pak", "old.txt"]);
+        expect(game.vfs.statEntry("C:\\GAME\\COOP\\MAP.PAK")).toMatchObject({ path: "C:\\Game\\Coop\\Map.pak", name: "Map.pak", size: 5 });
+    });
+
+    test("a patch replaces the program and hides a file", async () => {
+        const game = await start(bundleWith({ patch: PATCH }));
+        expect(decode(game.bundle.entrypointBytes)).toBe("MZ 1.1");
+        expect(game.bundle.manifest).toMatchObject({ entrypoint: "rom/Game/Game.exe", layers: ["patch 1.1"] });
+        expect(await game.read("C:\\Game\\Data\\old.txt")).toBeNull();
+        expect(game.vfs.fileExists("C:\\Game\\Data\\old.txt")).toBe(false);
+        expect(game.savesId).toBe(GAME);
+        expect(game.bundle.layers!.warnings).toEqual([]);
+    });
+
+    test("a patch for other files does not start, a language for other files does, and both say so", async () => {
+        const bytes = bundleWith({
+            patch: { ...PATCH, default: false, replaces: { ...PATCH.replaces, "game.exe": stamp("MZ 0.9") } },
+            ru: { ...RUSSIAN, replaces: { "data/TEXT.pak": stamp("text of version 0.9") } },
+        });
+        await expect(start(bytes, ["patch"])).rejects.toThrow(`"patch" does not fit this version of the game: game.exe (another version).`);
+        await expect(start(bytes, ["gone"])).rejects.toThrow(`no layer "gone"`);
+        await expect(start(bundleWith(), ["gone"])).rejects.toThrow(`no layer "gone"`);
+        const { bundle } = await start(bytes, ["ru"]);
+        expect(bundle.layers!.warnings).toEqual([`"ru" was made for other files: data/TEXT.pak (another version). It is used anyway.`]);
+        await expect(start(bundleWith({ no: { kind: "mod", removes: { "Game.exe": stamp("MZ 1.0") } } }), ["no"])).rejects.toThrow("remove Game/Game.exe");
+    });
+
+    test("a bundle without layers, or with none chosen, is as it was", async () => {
+        const plain = await start(bundleWith());
+        expect(plain.bundle.layers).toBeUndefined();
+        expect(plain.bundle.manifest).toEqual(MANIFEST as never);
+        const none = await start(bundleWith({ coop: COOP }));
+        expect(none.bundle.manifest).toEqual(plain.bundle.manifest);
+        expect([...none.bundle.layers!.files.keys()]).toEqual([...buildRomIndex(plain.bundle.archive, "rom").keys()]);
+        expect([plain.savesId, none.savesId]).toEqual([GAME, GAME]);
+        expect([...(await getContainerDir(GAME, false) as unknown as MemoryFolder).children.keys()]).toEqual(["overlay"]);
+    });
+
+    test("a file that the manifest writes does not go over the one of a layer", async () => {
+        const writeFiles = [{ path: "C:\\Game\\Data\\text.pak", content: "x" }, { path: "C:\\Game\\game.cfg", content: "y" }];
+        const game = await start(bundleWith({ ru: RUSSIAN }, { emulator: { writeFiles } }), ["ru"]);
+        expect(game.bundle.manifest.emulator!.writeFiles).toEqual([writeFiles[1]!] as never);
+    });
+
+    test("the game keeps its id when a layer starts another program", async () => {
+        const bytes = bundleWith({ coop: COOP }, { gameId: undefined, name: "" });
+        const without = await start(bytes), withMod = await start(bytes, ["coop"]);
+        expect(resolveGameId(withMod.bundle.manifest)).toBe(resolveGameId(without.bundle.manifest));
+    });
+
+    test("the loader takes the mark for old versions away", async () => {
+        const seeds = [{ root: "HKCU", path: "Software\\Game", values: [] }];
+        const marked = buildZip(new Map([["manifest.json", json(MANIFEST)], ["rom/Game/Game.exe", encode("MZ")], ["registry.json", json(markRequired(seeds, true))]]));
+        expect((await WgbLoader.fromBuffer(marked)).registry).toEqual(seeds as never);
+    });
+});
+
+describe("the saves of a set of mods", () => {
+    const active = (...layers: (Partial<ContentLayer> & { id: string })[]) => layers.map(layer => ({ title: layer.id, kind: "mod", ...layer }) as ContentLayer);
+
+    test("each set of mods has its own, whatever else is active", () => {
+        expect(layerSavesId(GAME, active({ id: "ru", kind: "language" }, { id: "p", kind: "patch" }, { id: "hud", saves: "shared" }))).toBe(GAME);
+        const both = layerSavesId(GAME, active({ id: "b" }, { id: "a", version: "2" }, { id: "ru", kind: "language" }));
+        expect(both).toBe(layerSavesId(GAME, active({ id: "a" }, { id: "b" })));
+        expect(new Set([both, ...["a", "b", "a.b"].map(id => layerSavesId(GAME, active({ id })))]).size).toBe(4);
+        const long = (last: string) => layerSavesId(GAME, active(...[..."abcdef"].map(letter => ({ id: letter.repeat(40) })), { id: last }));
+        expect(long("y").length).toBeLessThan(180);
+        expect(long("y")).not.toBe(long("z"));
+    });
+
+    const SAVE = "C:\\Game\\slot1.sav";
+    test("a set starts with a copy of the game's saves and goes its own way", async () => {
+        const bytes = bundleWith({ coop: COOP });
+        const first = await start(bytes);
+        first.write(SAVE, "level 3");
+        await first.end();
+
+        const mod = await start(bytes, ["coop"]);
+        expect(mod.copied).toBe(true);
+        expect(await mod.read(SAVE)).toBe("level 3");
+        mod.write(SAVE, "level 4 with the mod");
+        await mod.end();
+
+        const plain = await start(bytes);
+        expect(await plain.read(SAVE)).toBe("level 3");
+        await plain.end();
+        const again = await start(bytes, ["coop"]);
+        expect(again.copied).toBe(false);
+        expect(await again.read(SAVE)).toBe("level 4 with the mod");
+    });
+
+    test("an interrupted copy is made again, and a game without saves needs none", async () => {
+        const bytes = bundleWith({ coop: COOP });
+        const fresh = await start(bytes, ["coop"]);
+        expect(fresh.copied).toBe(false);
+        await fresh.end();
+
+        newDisk();
+        const first = await start(bytes);
+        first.write(SAVE, "level 3");
+        await first.end();
+        for (let crash = 1, done = false; !done; crash++) {
+            const { stopped } = await crashAt(crash, () => start(bytes, ["coop"]).then(game => game.end()));
+            done = !stopped;
+            const mod = await start(bytes, ["coop"]);
+            expect(await mod.read(SAVE)).toBe("level 3");
+            await mod.end();
+            const games = await (await disk.getDirectoryHandle("bottleship")).getDirectoryHandle("games");
+            for (const name of [...games.children.keys()]) if (name.includes("coop")) games.children.delete(name);
+        }
+    });
+});
+
+/** Runs `work` with a storage that fails from its `at`-th change on, like a tab that is closed there. */
+async function crashAt(at: number, work: () => Promise<unknown>): Promise<{ stopped: boolean }> {
+    const folder = new MemoryFolder(), file = Object.getPrototypeOf(await folder.getFileHandle("x", { create: true }));
+    const targets: [Record<string, (...args: unknown[]) => unknown>, string][] = [
+        [file, "move"], [file, "createWritable"], [MemoryFolder.prototype as never, "removeEntry"],
+    ];
+    const before = targets.map(([type, name]) => type[name]!);
+    let changes = 0, stopped = false;
+    targets.forEach(([type, name], i) => {
+        type[name] = function (this: unknown, ...args: unknown[]) {
+            if (++changes < at) return before[i]!.apply(this, args);
+            stopped = true;
+            throw new Error("the tab is closed");
+        };
+    });
+    try { await work(); }
+    catch (error) { if (!stopped) throw error; }
+    finally { targets.forEach(([type, name], i) => { type[name] = before[i]!; }); }
+    return { stopped };
+}
+
+describe("files that the game has written", () => {
+    const bytes = bundleWith({ ru: RUSSIAN, de: { kind: "language", files: { "Data/Text.pak": "german text" } } });
+
+    test("wait while another version of the file is in use, and come back with it", async () => {
+        expect(await play(bytes, [], "E")).toEqual({ text: "english text", setAside: [] });
+        expect(await play(bytes, ["ru"], "RUS")).toEqual({ text: "russian text", setAside: [TEXT] });
+        expect(await play(bytes, ["ru"])).toEqual({ text: "RUSsian text", setAside: [] });
+        expect(await play(bytes, ["de"])).toEqual({ text: "german text", setAside: [TEXT] });
+        expect(await play(bytes, [])).toEqual({ text: "English text", setAside: [] });
+        expect(await play(bytes, ["ru"])).toEqual({ text: "RUSsian text", setAside: [TEXT] });
+        // Also when the layers are no longer in the bundle.
+        expect(await play(bundleWith(), [])).toEqual({ text: "English text", setAside: [TEXT] });
+    });
+
+    test("nothing stays behind when all of them are back", async () => {
+        await play(bytes, [], "E");
+        await play(bytes, ["ru"]);
+        const container = await getContainerDir(GAME, false) as unknown as MemoryFolder;
+        expect(container.children.has(LAYER_STATE_FILE)).toBe(true);
+        await play(bytes, []);
+        expect(container.children.has(LAYER_STATE_FILE)).toBe(false);
+        expect((await container.getDirectoryHandle(SET_ASIDE_DIR)).children.size).toBe(0);
+    });
+
+    test("a file of the game's own, and one that no layer changes, stay where they are", async () => {
+        const first = await start(bytes, []);
+        first.write("C:\\Game\\slot1.sav", "level 3");
+        first.write("C:\\Game\\Game.exe", "cracked");
+        await first.end();
+        const russian = await start(bytes, ["ru"]);
+        expect(russian.setAside).toEqual([]);
+        expect(await russian.read("C:\\Game\\slot1.sav")).toBe("level 3");
+        expect(await russian.read("C:\\Game\\Game.exe")).toBe("cracked");
+    });
+
+    test("a file where a layer brings a new one waits as well", async () => {
+        const mod = bundleWith({ hud: { kind: "mod", saves: "shared", files: { "Data/hud.cfg": "of the mod" } } }), path = "C:\\Game\\Data\\hud.cfg";
+        const first = await start(mod);
+        first.write(path, "of the player");
+        await first.end();
+        const second = await start(mod, ["hud"]);
+        expect(second.setAside).toEqual([path]);
+        expect(await second.read(path)).toBe("of the mod");
+        await second.end();
+        expect(await (await start(mod)).read(path)).toBe("of the player");
+    });
+
+    test("a shortened file and its times come back as they were", async () => {
+        const times = { creation: 11n, access: 12n, write: 13n };
+        const first = await start(bytes, []);
+        first.write(TEXT, "cut");
+        await first.vfs.flushAll();
+        first.vfs.setTimes(TEXT, times);
+        await first.end();
+        await play(bytes, ["ru"]);
+        const again = await start(bytes, []);
+        expect(await again.read(TEXT)).toBe("cut");
+        expect(again.vfs.getFileSize(TEXT)).toBe(3);
+        expect(again.vfs.statEntry(TEXT)!.times).toEqual(times);
+    });
+
+    test("no start that is interrupted loses one", async () => {
+        const prepare = async () => {
+            newDisk();
+            await play(bytes, [], "E");
+            await play(bytes, ["ru"], "RUS");
+        };
+        for (const next of [["ru"], ["de"], []]) for (const interrupted of [["de"], []]) {
+            for (let crash = 1, done = false; !done; crash++) {
+                await prepare();
+                done = !(await crashAt(crash, () => start(bytes, interrupted).then(game => game.end()))).stopped;
+                const expected: Record<string, string> = { ru: "RUSsian text", de: "german text", "": "English text" };
+                expect((await play(bytes, next)).text).toBe(expected[next.join()]!);
+                for (const chosen of [[], ["ru"], ["de"]]) expect((await play(bytes, chosen)).text).toBe(expected[chosen.join()]!);
+            }
+        }
+    });
+
+    test("an interrupted start leaves nothing that a later one takes for a file", async () => {
+        for (let crash = 1, done = false; !done; crash++) for (const next of [["ru"], []]) {
+            newDisk();
+            const first = await start(bytes, []);
+            first.write(TEXT, "cut");
+            await first.end();
+            done = !(await crashAt(crash, () => start(bytes, ["ru"]).then(game => game.end()))).stopped;
+            if (next.length) {
+                await play(bytes, next, "RUS");
+                expect((await play(bytes, next)).text).toBe("RUSsian text");
+            }
+            const game = await start(bytes, []);
+            expect(await game.read(TEXT)).toBe("cut");
+            await game.vfs.deleteFile(TEXT);
+            await game.end();
+            expect((await play(bytes, [])).text).toBe("english text");
+        }
+    });
+
+    test("go with an export of the saves", async () => {
+        await play(bytes, [], "E");
+        await play(bytes, ["ru"], "RUS");
+        const archive = (await exportContainer(GAME))!;
+        newDisk();
+        await importContainer(GAME, archive);
+        expect((await play(bytes, ["ru"])).text).toBe("RUSsian text");
+        expect((await play(bytes, [])).text).toBe("English text");
+    });
+});
+
+describe("registry values of layers", () => {
+    const seed = (values: Record<string, number>, path = "Software\\Game"): RegistrySeed =>
+        ({ root: "HKCU", path, values: Object.entries(values).map(([name, data]) => ({ name, type: "REG_DWORD", data })) });
+    const BUNDLE = seed({ Language: 1, Sound: 1 });
+
+    /** One start with these values of layers; the game then writes `changes`. */
+    function boot(saved: ReturnType<RegistryStore["serialize"]> | null, layers: RegistrySeed[], changes: Record<string, number> = {}) {
+        const registry = new RegistryStore();
+        registry.seed(BUNDLE);
+        registry.restoreWithLayers(saved, layers);
+        const values = (path: string) => {
+            const found = Object.entries(registry.serialize().keys).find(([key]) => key.toLowerCase().endsWith(path.toLowerCase()))?.[1];
+            return found && Object.fromEntries(Object.values(found).map(({ name, data }) => [name, data]));
+        };
+        const before = values("Software\\Game"), mod = values("Software\\Mod");
+        const key = registry.open("HKCU", "Software\\Game")!;
+        for (const [name, data] of Object.entries(changes)) registry.setValue(key, name, { name, type: "REG_DWORD", data });
+        return { values: before, mod, saved: JSON.parse(JSON.stringify(registry.serialize())) as ReturnType<RegistryStore["serialize"]> };
+    }
+
+    test("are there while the layer is active and leave with it", () => {
+        const first = boot(null, []);
+        const on = boot(first.saved, [seed({ language: 7, Extra: 1 }), seed({ Hud: 1 }, "Software\\Mod")]);
+        expect(on.values).toEqual({ language: 7, Sound: 1, Extra: 1 });
+        expect(on.mod).toEqual({ Hud: 1 });
+        const off = boot(on.saved, []);
+        expect(off.values).toEqual({ Language: 1, Sound: 1 });
+        expect(off.mod).toBeUndefined();
+        expect(off.saved).not.toHaveProperty("layers");
+        expect(off.saved.keys).toEqual(first.saved.keys);
+    });
+
+    test("are the game's to change, until the layer brings another one", () => {
+        const on = boot(null, [seed({ Language: 7 })], { Language: 9 });
+        expect(boot(on.saved, [seed({ Language: 7 })]).values).toMatchObject({ Language: 9 });
+        expect(boot(on.saved, []).values).toMatchObject({ Language: 9 });
+        expect(boot(on.saved, [seed({ Language: 8 })]).values).toMatchObject({ Language: 8 });
+    });
+
+    test("the last layer wins", () => {
+        expect(boot(null, [seed({ Language: 7 }), seed({ LANGUAGE: 8 })]).values).toEqual({ LANGUAGE: 8, Sound: 1 });
+    });
+});

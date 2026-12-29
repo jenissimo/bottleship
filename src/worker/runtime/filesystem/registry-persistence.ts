@@ -9,6 +9,8 @@ export interface PersistedRegistryState {
     gameId: string;
     lastModified: number;
     keys: Record<string, Record<string, { name: string; type: string; data: string | number }>>;
+    /** The values that content layers gave, which the next start has to tell from what the game wrote. */
+    layers?: Array<[key: string, value: { name: string; type: string; data: string | number }]>;
 }
 
 /**
