@@ -42,6 +42,7 @@ import { resetSehDispatchState } from "./seh-dispatch";
 import { namedObjects } from "../modules/kernel32/named-objects";
 import { hasWaitingModalPump } from "../modules/user32/modal-dialog-state";
 import { hasSentMessages } from "../winapi/user32/sent-messages";
+import { resetMessageBoxes } from "../runtime/dialog-bridge";
 import { hypercallDataManager } from "./cpu/hypercall-data";
 import { sessionState, type SessionResetFailure } from "./session-state";
 import type { PointerClipRect } from "./pointer-policy";
@@ -633,6 +634,7 @@ export class System {
                 try { harnessBus.emit('guestExit', { exitCode: this.lastExit.exitCode, crashed }); } catch { /* */ }
             }
         }
+        resetMessageBoxes();
         // The exit code travels with the death notice: a process holding an inherited handle
         // to this one reads it from GetExitCodeProcess without asking anybody.
         finishProcessIpcLifetime(typeof payload.exitCode === 'number' ? payload.exitCode : undefined);

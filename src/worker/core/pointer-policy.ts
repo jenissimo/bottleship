@@ -115,6 +115,11 @@ export function setPointerOverlayFormLive(live: boolean): void {
     publish();
 }
 
+/** The host's pointer is not confined then, and the guest has to see it where it is drawn. */
+export function isPointerOverlayFormLive(): boolean {
+    return overlayFormLive;
+}
+
 function publish(): void {
     const derived = derivePointerOutputs(facts);
     const out = overlayFormLive

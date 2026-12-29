@@ -2,7 +2,7 @@ import { Logger, LogCategory } from "../../core/logger";
 import { System } from "../../core/system";
 import { EmulatorConfig } from "../../core/emulator-config-manager";
 import { getActiveDeviceCursor, getActiveDeviceCursorKind } from "../../core/device-cursor";
-import { resetPointerPolicy, setPointerClipped, setPointerVisibilityFacts, setPointerWarping } from "../../core/pointer-policy";
+import { isPointerOverlayFormLive, resetPointerPolicy, setPointerClipped, setPointerVisibilityFacts, setPointerWarping } from "../../core/pointer-policy";
 import { IDC_ARROW, getSystemCursorHandle } from "./system-cursors";
 import { pickDefined, type FieldPolicy } from "../../savestate/participant";
 import { captureClipboard, resetClipboard, restoreClipboard, type ClipboardState } from "../../winapi/user32/clipboard";
@@ -749,7 +749,7 @@ export function isCursorClipped(): boolean {
  */
 export function clampToCursorClip(x: number, y: number): { x: number; y: number } {
     const clip = cursorClipRect;
-    if (!clip) return { x, y };
+    if (!clip || isPointerOverlayFormLive()) return { x, y };
     return {
         x: Math.max(Math.min(x, clip.right - 1), clip.left),
         y: Math.max(Math.min(y, clip.bottom - 1), clip.top),

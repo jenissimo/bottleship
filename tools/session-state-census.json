@@ -1033,9 +1033,7 @@
     "desktopBackground"
   ],
   "src/worker/runtime/dialog-bridge.ts": [
-    "nextId",
-    "pending",
-    "pendingText"
+    "nextId"
   ],
   "src/worker/runtime/filesystem/io-read-policy.ts": [
     "policy"
