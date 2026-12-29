@@ -1148,12 +1148,20 @@ export class Msacm32 implements IModule {
             // so borrow one fresh plain view for this leaf loop instead of paying the
             // Proxy get/set trap per nibble and output sample.
             const convertMem = borrowGuestMemory(mem);
+            if (stream.gsm && dstFrames < this.dstFramesForSrc(stream, srcFramesAvailable)) {
+                // The GSM driver converts all whole blocks or none. The others fill the room there is.
+                v.setUint32(pash + ASH.cbSrcLengthUsed, 0, true);
+                v.setUint32(pash + ASH.cbDstLengthUsed, 0, true);
+                return ACMERR_NOTPOSSIBLE;
+            }
             const done = this.isBlockSource(stream)
                 ? this.convertFromBlocks(convertMem, v, stream, pbSrc, cbSrc, pbDst, dstFrames)
                 : this.convertPcm(convertMem, stream, pbSrc, srcFramesAvailable, pbDst, dstFrames);
 
-            // The ADPCM drivers take all of the source, also what they do not decode.
-            v.setUint32(pash + ASH.cbSrcLengthUsed, this.isAdpcm(stream) ? cbSrc : this.srcBytesForFrames(stream, done.srcFrames), true);
+            // The ADPCM drivers take all of the source, also what they do not decode. The GSM driver
+            // leaves an incomplete block behind whole ones, but takes one that comes alone.
+            const takesAll = this.isAdpcm(stream) || (stream.gsm !== undefined && cbSrc < stream.src.blockAlign);
+            v.setUint32(pash + ASH.cbSrcLengthUsed, takesAll ? cbSrc : this.srcBytesForFrames(stream, done.srcFrames), true);
             v.setUint32(pash + ASH.cbDstLengthUsed, done.dstFrames * dstFrameBytes, true);
             v.setUint32(pash + ASH.fdwStatus, status | ACMSTREAMHEADER_STATUSF_DONE, true);
             return MMSYSERR_NOERROR;
