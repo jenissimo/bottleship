@@ -35,7 +35,7 @@ const TOKENS: Record<string, (c: string) => string> = {
     "<POS>": () => "V?$fpos@U_Mbstatet@@@",
 };
 
-function rows(kind: string, owner: string, table: string, code?: CharCode): Msvcp140Export[] {
+export function rows(kind: string, owner: string, table: string, code?: CharCode): Msvcp140Export[] {
     const out: Msvcp140Export[] = [];
     for (const line of table.split("\n")) {
         if (!line.trim()) continue;

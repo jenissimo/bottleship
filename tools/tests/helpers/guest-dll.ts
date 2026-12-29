@@ -30,6 +30,7 @@ export interface GuestDll {
     readonly cpu: WwtCpu;
     readonly process: Process;
     readonly vfs: VirtualFileSystem;
+    readonly msvcrt: Msvcrt;
     readonly msvcp140: Msvcp140;
     memory(): Uint8Array;
     view(): DataView;
@@ -49,9 +50,11 @@ export async function loadGuestDll(image: Uint8Array): Promise<GuestDll> {
     const cpu = new WwtCpu(machine, RAM, hypercall, state);
     let fault: unknown = null;
     const emulator = new WwtEmulator(cpu, error => { fault = error; });
+    // The end of the process stops the emulator, which call() runs without its clock.
+    emulator.stop = async () => { cpu.requestYield(); };
 
     const system = System.getInstance() as unknown as Record<string, unknown> & { fileSystem: VirtualFileSystem; initialize(process: Process): void };
-    const saved = { process: system.process, fileSystem: system.fileSystem, executablePath: system.executablePath }, savedNavigator = globalThis.navigator;
+    const saved = { process: system.process, fileSystem: system.fileSystem, executablePath: system.executablePath, isExiting: system.isExiting }, savedNavigator = globalThis.navigator;
     installFakeOpfs();
     const vfs = new VirtualFileSystem();
     await vfs.initOverlay(`test:guest-dll-${++sequence}`);
@@ -98,7 +101,7 @@ export async function loadGuestDll(image: Uint8Array): Promise<GuestDll> {
     }
 
     return {
-        cpu, process, vfs, msvcp140, memory, view,
+        cpu, process, vfs, msvcrt, msvcp140, memory, view,
         allocate: bytes => process.memory.alloc(bytes),
         call(name, ...args) {
             const entry = module.exports.get(name) ?? module.exports.get(name.toLowerCase());
@@ -112,6 +115,7 @@ export async function loadGuestDll(image: Uint8Array): Promise<GuestDll> {
             for (let turns = 0; answer === null; turns++) {
                 cpu.main_loop();
                 if (fault) throw fault;
+                if (system.isExiting) throw new Error(`${name} ended the process`);
                 if (turns > 1_000_000) throw new Error(`${name} does not return; EIP 0x${(cpu.instruction_pointer[0]! >>> 0).toString(16)}`);
             }
             const registers = [3, 5, 6, 7].map(r => cpu.reg32[r]! >>> 0);
