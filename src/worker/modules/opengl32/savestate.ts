@@ -8,7 +8,7 @@ import { pushF64 } from "./by-value";
 import { createOpenGLExecutor } from "./remote-executor";
 import {
     CMD_F32, CMD_I32, DEFAULT_TEXTURE_STORAGE_ID, LEGACY_CMD_F32, TEXTURE_UNITS, VERT_FLOATS, createMatrixStack, createTexCoord, createTextureGeneration,
-    createTextureUnit, resetOpenGLContext,
+    createOpenGLContext, createTextureUnit, resetOpenGLContext,
     type GLDisplayList, type GLLightState, type GLListCommand, type GLMatrixStack,
     type GLTexGenState, type GLTextureGeneration, type GLTextureUnit, type OpenGLContext,
 } from "./context";
@@ -22,10 +22,11 @@ import { captureGluState, restoreGluState, type GluQuadric, type GluState } from
 import { plainContextOffer } from "./capabilities";
 import { GL_FUNC_ADD, GL_TEXTURE_GEN_Q, GL_TEXTURE_GEN_R, GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T } from "./constants";
 import { PROGRAM_MATRICES } from "./assembly-programs";
+import { ATTRIBUTE_NAMES, PIXEL_STORE_NAMES, type GLAttributeRecord, type GLAttributeStack, type GLClientAttributeRecord } from "./attribute-stack";
 import { createGLObjects, MAX_TEXTURE_COORDS, type GLObjects } from "./objects";
 import {
     GL_ARRAY_POINTER_FIELDS, GL_ASSEMBLY_FIELDS, GL_ASSEMBLY_PROGRAM_FIELDS, GL_ASSEMBLY_TARGET_FIELDS, GL_BUFFER_FIELDS, GL_EXECUTABLE_FIELDS, GL_OBJECTS_FIELDS, GL_PROGRAM_FIELDS, GL_SHADER_FIELDS,
-    GL_VERTEX_ARRAY_FIELDS, objectsOfOldState, restoreObjects, saveObjects, withAssembly, withEveryFixedArray,
+    GL_VERTEX_ARRAY_FIELDS, objectsOfOldState, restoreObjects, saveObjects, withAssembly, withClientAttributes, withEveryFixedArray,
 } from "./savestate-objects";
 
 export const OPENGL_CONTEXT_FIELDS = {
@@ -91,6 +92,8 @@ export const OPENGL_CONTEXT_FIELDS = {
     materialBackSpecular: "save",
     materialBackEmission: "save",
     materialBackShininess: "save",
+    materialFrontIndexes: "save",
+    materialBackIndexes: "save",
     lightModelAmbient: "save",
     colorMaterialFace: "save",
     colorMaterialParam: "save",
@@ -104,12 +107,16 @@ export const OPENGL_CONTEXT_FIELDS = {
     unpackRowLength: "save",
     unpackSkipPixels: "save",
     unpackSkipRows: "save",
+    unpackImageHeight: "save",
+    unpackSkipImages: "save",
     packSwapBytes: "save",
     packLsbFirst: "save",
     packAlignment: "save",
     packRowLength: "save",
     packSkipPixels: "save",
     packSkipRows: "save",
+    packImageHeight: "save",
+    packSkipImages: "save",
     colorMaskR: "save",
     colorMaskG: "save",
     colorMaskB: "save",
@@ -147,6 +154,8 @@ export const OPENGL_CONTEXT_FIELDS = {
     currentTexCoord: "save",
     currentSecondaryColor: "save",
     currentFogCoord: "save",
+    currentIndex: "save",
+    edgeFlag: "save",
     // Those of the current vertex array object.
     vertexArray: "derive",
     normalArray: "derive",
@@ -184,6 +193,11 @@ export const OPENGL_CONTEXT_FIELDS = {
     rasterPosZ: "save",
     rasterPosW: "save",
     rasterPosValid: "save",
+    rasterColor: "save",
+    rasterSecondaryColor: "save",
+    rasterIndex: "save",
+    rasterTexCoord: "save",
+    rasterDistance: "save",
     pixelZoomX: "save",
     pixelZoomY: "save",
     logicOp: "save",
@@ -192,6 +206,18 @@ export const OPENGL_CONTEXT_FIELDS = {
     polygonOffsetFactor: "save",
     polygonOffsetUnits: "save",
     textureGeneration: "save",
+    polygonStipple: "save",
+    attributeStack: "save",
+    clearIndex: "save",
+    indexMask: "save",
+    clearAccum: "save",
+    drawBuffer: "save",
+    readBuffer: "save",
+    sampleCoverage: "save",
+    sampleCoverageInvert: "save",
+    pixelTransfer: "save",
+    pixelMaps: "save",
+    mapGrid: "save",
 } as const satisfies Record<keyof OpenGLContext, FieldPolicy>;
 
 export const GL_TEXTURE_FIELDS = {
@@ -211,6 +237,7 @@ export const GL_TEXTURE_FIELDS = {
     lodBias: "save",
     borderColor: "save",
     swizzle: "save",
+    priority: "save",
     version: "derive",
 } as const satisfies Record<keyof GLTextureObject, FieldPolicy>;
 
@@ -295,6 +322,18 @@ export const GL_CVA_ATTRIB_FIELDS = {
     end: "derive",
 } as const satisfies Record<keyof GLCvaAttrib, FieldPolicy>;
 
+/** Of the records on the stack; those above it are only kept to be used again. */
+export const GL_ATTRIBUTE_RECORD_FIELDS = {
+    ...Object.fromEntries(ATTRIBUTE_NAMES.map(name => [name, "save"])) as Record<(typeof ATTRIBUTE_NAMES)[number], "save">,
+    mask: "save",
+    units: "save",
+    enabled: "save",
+    hintValues: "save",
+    attributeBits: "save",
+    attributeClasses: "save",
+    textureParameters: "save",
+} as const satisfies Record<keyof GLAttributeRecord, FieldPolicy>;
+
 export const WGL_STATE_FIELDS = {
     nextHglrc: "save",
     contexts: "save",
@@ -357,6 +396,11 @@ export const OPENGL32_SCHEMA = {
     assemblyProgram: GL_ASSEMBLY_PROGRAM_FIELDS,
     texGen: GL_TEXGEN_FIELDS,
     textureGeneration: GL_TEXTURE_GENERATION_FIELDS,
+    attributeRecord: GL_ATTRIBUTE_RECORD_FIELDS,
+    clientAttributes: stateKeys<Omit<GLClientAttributeRecord, (typeof PIXEL_STORE_NAMES)[number]>>({
+        mask: true, packBuffer: true, unpackBuffer: true, vertexArray: true, arrays: true, arrayBuffer: true, clientActiveTextureUnit: true,
+    }),
+    pixelStore: [...PIXEL_STORE_NAMES],
     cva: GL_CVA_FIELDS,
     cvaAttrib: GL_CVA_ATTRIB_FIELDS,
     wgl: WGL_STATE_FIELDS,
@@ -410,10 +454,23 @@ function withParameters(state: SaveValue, ...names: (keyof GLTextureParameters)[
     return { ...saved, context: { ...saved.context, textures } } as unknown as SaveValue;
 }
 
+/** Version 18 had no attribute stacks, and none of the state that no draw reads. */
+export function migrateWithoutStacks(state: SaveValue): SaveValue {
+    const saved = withParameters(state, "priority") as unknown as OpenGLSavedState, fresh = createOpenGLContext(null as never);
+    const added = Object.fromEntries(([
+        "unpackImageHeight", "unpackSkipImages", "packImageHeight", "packSkipImages", "materialFrontIndexes", "materialBackIndexes", "currentIndex", "edgeFlag",
+        "rasterColor", "rasterSecondaryColor", "rasterIndex", "rasterTexCoord", "rasterDistance", "polygonStipple", "attributeStack", "clearIndex", "indexMask", "clearAccum",
+        "drawBuffer", "readBuffer", "sampleCoverage", "sampleCoverageInvert", "pixelTransfer", "pixelMaps", "mapGrid",
+    ] as const).map(name => [name, fresh[name]]));
+    return { ...saved, context: { ...saved.context, ...added, objects: withClientAttributes(withEveryFixedArray(saved.context.objects)) } } as unknown as SaveValue;
+}
+
 /** Version 17 had no byte and bit order in its pixel store. */
 export function migrateOneByteOrder(state: SaveValue): SaveValue {
     const saved = state as unknown as OpenGLSavedState;
-    return { ...saved, context: { ...saved.context, unpackSwapBytes: false, unpackLsbFirst: false, packSwapBytes: false, packLsbFirst: false } } as unknown as SaveValue;
+    return migrateWithoutStacks({
+        ...saved, context: { ...saved.context, unpackSwapBytes: false, unpackLsbFirst: false, packSwapBytes: false, packLsbFirst: false },
+    } as unknown as SaveValue);
 }
 
 /** Version 16 sampled every texture without a border and a bias. */
@@ -650,6 +707,10 @@ const CONTEXT_ENCODERS: Readonly<Record<string, Encoder>> = {
     cva: record(GL_CVA_FIELDS, { attribs: listOf(record(GL_CVA_ATTRIB_FIELDS)) }),
     textures: mapOf(record(GL_TEXTURE_FIELDS, { images: listOf((image, where, io, owner) => image ? encodeImage(image, where, io, owner) : null) })),
     displayLists: mapOf(record(GL_DISPLAY_LIST_FIELDS)),
+    attributeStack: (value, where, io) => {
+        const { depth, records } = value as GLAttributeStack;
+        return { depth, records: listOf(record(GL_ATTRIBUTE_RECORD_FIELDS))(records.slice(0, depth), `${where}.records`, io, value) };
+    },
 };
 
 function encodeTop(value: unknown, where: string): SaveValue {

@@ -2,6 +2,7 @@ import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { programInUse } from "./assembly-programs";
 import { GLArrayPointer, OpenGLContext } from "./context";
 import { isValidAddress } from "../../core/memory/address-guard";
+import { Mem } from "../../core/memory/mem-accessor";
 import { ARRAY_BUFFER_SLOT, fail } from "./objects";
 import { freeIfUnused } from "./buffers";
 import { immediateMaterialIndex } from "./lighting";
@@ -15,10 +16,10 @@ import {
     lastIndexMin, lastIndexMax,
 } from "./client-arrays";
 import {
-    GL_VERTEX_ARRAY, GL_NORMAL_ARRAY, GL_COLOR_ARRAY, GL_TEXTURE_COORD_ARRAY, GL_SECONDARY_COLOR_ARRAY, GL_FOG_COORD_ARRAY,
+    GL_VERTEX_ARRAY, GL_NORMAL_ARRAY, GL_COLOR_ARRAY, GL_TEXTURE_COORD_ARRAY, GL_SECONDARY_COLOR_ARRAY, GL_FOG_COORD_ARRAY, GL_INDEX_ARRAY, GL_EDGE_FLAG_ARRAY,
     GL_TRIANGLES, GL_TRIANGLE_STRIP, GL_TRIANGLE_FAN, GL_POLYGON, GL_QUADS, GL_QUAD_STRIP,
     GL_INVALID_VALUE, GL_INVALID_ENUM, GL_INVALID_OPERATION,
-    GL_FLOAT, GL_UNSIGNED_BYTE,
+    GL_FLOAT, GL_UNSIGNED_BYTE, GL_SHORT, GL_INT, GL_DOUBLE,
     GL_V2F, GL_V3F, GL_C4UB_V2F, GL_C4UB_V3F, GL_C3F_V3F, GL_N3F_V3F, GL_C4F_N3F_V3F,
     GL_T2F_V3F, GL_T4F_V4F, GL_T2F_C4UB_V3F, GL_T2F_C3F_V3F, GL_T2F_N3F_V3F,
     GL_T2F_C4F_N3F_V3F, GL_T4F_C4F_N3F_V4F,
@@ -195,6 +196,51 @@ export function pointAt(ctx: OpenGLContext, array: GLArrayPointer, pointer: numb
     if (previous && previous !== array.buffer) freeIfUnused(ctx, previous);
 }
 
+/** What glGetPointerv answers; null for a name that is none of a pointer. */
+function pointerState(ctx: OpenGLContext, pname: number): number | null {
+    const { vertex, normal, color, texCoords, secondaryColor, fogCoord, index, edgeFlag } = ctx.objects.vertexArray.fixed;
+    switch (pname) {
+        case 0x808E: return vertex.pointer;
+        case 0x808F: return normal.pointer;
+        case 0x8090: return color.pointer;
+        case 0x8091: return index.pointer;
+        case 0x8092: return texCoords[ctx.clientActiveTextureUnit].pointer;
+        case 0x8093: return edgeFlag.pointer;
+        case 0x8456: return fogCoord.pointer;
+        case 0x845D: return secondaryColor.pointer;
+        case 0x0DF0: return ctx.feedbackBufferPtr;
+        case 0x0DF3: return ctx.selectBufferPtr;
+        default: return null;
+    }
+}
+
+/** glGetIntegerv for the size, type and stride of an array; null for a name this file does not know. */
+export function arrayState(ctx: OpenGLContext, pname: number): number | null {
+    const { vertex, normal, color, texCoords, secondaryColor, fogCoord, index, edgeFlag } = ctx.objects.vertexArray.fixed;
+    switch (pname) {
+        case 0x807A: return vertex.size;
+        case 0x807B: return vertex.type;
+        case 0x807C: return vertex.stride;
+        case 0x807E: return normal.type;
+        case 0x807F: return normal.stride;
+        case 0x8081: return color.size;
+        case 0x8082: return color.type;
+        case 0x8083: return color.stride;
+        case 0x8085: return index.type;
+        case 0x8086: return index.stride;
+        case 0x8088: return texCoords[ctx.clientActiveTextureUnit].size;
+        case 0x8089: return texCoords[ctx.clientActiveTextureUnit].type;
+        case 0x808A: return texCoords[ctx.clientActiveTextureUnit].stride;
+        case 0x808C: return edgeFlag.stride;
+        case 0x845A: return secondaryColor.size;
+        case 0x845B: return secondaryColor.type;
+        case 0x845C: return secondaryColor.stride;
+        case 0x8454: return fogCoord.type;
+        case 0x8455: return fogCoord.stride;
+        default: return null;
+    }
+}
+
 export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImplementation> {
     const exports: Record<string, ThunkImplementation> = {};
 
@@ -235,18 +281,21 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
         return 0;
     };
 
-    /** The array that glEnableClientState switches, null for a name that has none. */
+    /** The array that glEnableClientState switches, null after an error. */
     const arrayOf = (cap: number): GLArrayPointer | null => {
-        const { secondaryColor, fogCoord } = ctx.objects.vertexArray.fixed;
+        const { secondaryColor, fogCoord, index, edgeFlag } = ctx.objects.vertexArray.fixed;
         switch (cap) {
+            case GL_INDEX_ARRAY: return index;
+            case GL_EDGE_FLAG_ARRAY: return edgeFlag;
             case GL_VERTEX_ARRAY: return ctx.vertexArray;
             case GL_NORMAL_ARRAY: return ctx.normalArray;
             case GL_COLOR_ARRAY: return ctx.colorArray;
             case GL_TEXTURE_COORD_ARRAY: return ctx.texCoordArrays[ctx.clientActiveTextureUnit];
             case GL_SECONDARY_COLOR_ARRAY: return secondaryColor;
             case GL_FOG_COORD_ARRAY: return fogCoord;
-            default: return null;
         }
+        fail(ctx, GL_INVALID_ENUM);
+        return null;
     };
     exports['glEnableClientState'] = (_c, _m, args): number => {
         const array = arrayOf(args[0] >>> 0);
@@ -316,6 +365,9 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
             }
         }
 
+        const { index, edgeFlag } = ctx.objects.vertexArray.fixed;
+        index.enabled = edgeFlag.enabled = false;
+
         ctx.colorArray.enabled = fmt.sc > 0;
         if (fmt.sc > 0) {
             ctx.colorArray.size = fmt.sc;
@@ -339,8 +391,29 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
         point(ctx.vertexArray, pointer + fmt.pv);
         return 0;
     };
-    exports['glEdgeFlagPointer'] = (): number => 0;
-    exports['glIndexPointer'] = (): number => 0;
+    exports['glEdgeFlagPointer'] = (_c, _m, args): number => {
+        const { edgeFlag } = ctx.objects.vertexArray.fixed;
+        if ((args[0] | 0) < 0) return fail(ctx, GL_INVALID_VALUE);
+        edgeFlag.stride = args[0] | 0;
+        point(edgeFlag, args[1] >>> 0);
+        return 0;
+    };
+    exports['glIndexPointer'] = (_c, _m, args): number => {
+        const { index } = ctx.objects.vertexArray.fixed, type = args[0] >>> 0;
+        if (![GL_UNSIGNED_BYTE, GL_SHORT, GL_INT, GL_FLOAT, GL_DOUBLE].includes(type)) return fail(ctx, GL_INVALID_ENUM);
+        if ((args[1] | 0) < 0) return fail(ctx, GL_INVALID_VALUE);
+        index.type = type;
+        index.stride = args[1] | 0;
+        point(index, args[2] >>> 0);
+        return 0;
+    };
+
+    exports['glGetPointerv'] = (_c, _m, args): number => {
+        const pointer = pointerState(ctx, args[0] >>> 0), address = args[1] >>> 0;
+        if (pointer === null) return fail(ctx, GL_INVALID_ENUM);
+        if (address) Mem.writeUint32(address, pointer);
+        return 0;
+    };
 
     /**
      * EXT_compiled_vertex_array. The lock is the application promising that the arrays

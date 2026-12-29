@@ -1,5 +1,6 @@
 import { describe, test, expect } from "bun:test";
 import { createOpenGLContext, VERT_FLOATS } from "../../src/worker/modules/opengl32/context";
+import { createRasterPositionExports } from "../../src/worker/modules/opengl32/raster-position";
 import { createStateExports } from "../../src/worker/modules/opengl32/state";
 import { createImmediateExports } from "../../src/worker/modules/opengl32/immediate";
 import { createArrayExports } from "../../src/worker/modules/opengl32/arrays";
@@ -10,7 +11,7 @@ import { doubleWords } from "./helpers/stack-words";
 function setup(size = 64) {
     let mem = new Uint8Array(8192);
     const ctx = createOpenGLContext({ getCurrentMemory: () => mem, getModule: () => ({ exports: api }) } as never);
-    const api = { ...createStateExports(ctx), ...createImmediateExports(ctx), ...createArrayExports(ctx), ...createListExports(ctx) };
+    const api = { ...createStateExports(ctx), ...createRasterPositionExports(ctx), ...createImmediateExports(ctx), ...createArrayExports(ctx), ...createListExports(ctx) };
     const call = (fn: string, ...args: number[]) => api[fn]!(null as never, mem, args) as number;
     const draw = (mode: number, points: number[][]) => {
         call("glBegin", mode);

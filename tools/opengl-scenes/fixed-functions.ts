@@ -6,6 +6,7 @@ import type { Scene } from "./scenes";
 const MODELVIEW = 0x1700, TEXTURE = 0x1702, TEXTURE_ENV = 0x2300, TEXTURE_ENV_MODE = 0x2200, ADD = 0x0104;
 const TEXTURE_GEN_S = 0x0C60, TEXTURE_GEN_T = 0x0C61, TEXTURE_GEN_MODE = 0x2500, OBJECT_PLANE = 0x2501, EYE_PLANE = 0x2502;
 const S = 0x2000, T = 0x2001, OBJECT_LINEAR = 0x2401, EYE_LINEAR = 0x2400;
+const COMPILE = 0x1300;
 const word = (value: number): number => new Uint32Array(Float32Array.of(value).buffer)[0];
 
 const CORNERS = [[-0.75, -0.75], [0.75, -0.75], [-0.75, 0.75], [0.75, 0.75]];
@@ -82,6 +83,66 @@ export const FIXED_FUNCTIONS: readonly Scene[] = [
             call("glTranslatef", word(0.25), 0, 0);
             call("glScalef", word(0.5), word(0.5), word(1));
             quad(guest);
+        },
+    },
+    {
+        name: "fixed functions: a draw in a list between glPushAttrib and glPopAttrib leaves the next one as it was",
+        tolerance: 1,
+        draw(gl) {
+            clear(gl);
+            texture(gl, 0, RAMP);
+            const program = gl.program(
+                "uniform vec2 offset; in vec2 position; out vec2 at; void main() { gl_Position = vec4(position * 0.375 + offset, 0.0, 1.0); at = position + 0.75; }",
+                "uniform vec4 color; in vec2 at; uniform sampler2D image; out vec4 result; void main() { result = texture(image, at) * color; }", { position: 0 });
+            gl.useProgram(program);
+            gl.clientPointer(0, 2, gl.FLOAT, false, 0, Float32Array.from(CORNERS.flat()));
+            gl.enableVertexAttribArray(0);
+            const draw = (x: number, y: number, ...color: number[]): void => {
+                gl.uniform2f(gl.getUniformLocation(program, "offset"), x, y);
+                gl.uniform4fv(gl.getUniformLocation(program, "color"), Float32Array.from(color));
+                gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+            };
+            draw(-0.5, -0.5, 1, 0.5, 1, 1);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+            gl.viewport(8, 0, 48, 64);
+            gl.enable(gl.SCISSOR_TEST);
+            gl.scissor(0, 0, 40, 64);
+            gl.enable(gl.BLEND);
+            gl.blendFunc(gl.ONE, gl.ONE);
+            draw(0.25, 0, 0.25, 1, 0.5, 1);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+            gl.viewport(0, 0, 64, 64);
+            gl.disable(gl.SCISSOR_TEST);
+            gl.disable(gl.BLEND);
+            draw(0.5, 0.5, 1, 0.5, 1, 1);
+        },
+        guest(guest) {
+            const { gl, call } = guest;
+            const at = (x: number, y: number): void => {
+                call("glLoadIdentity");
+                call("glTranslatef", word(x), word(y), 0);
+                call("glScalef", word(0.375), word(0.375), word(1));
+                quad(guest);
+            };
+            clear(gl);
+            texture(gl, 0, RAMP);
+            call("glNewList", 1, COMPILE);
+            call("glPushAttrib", 0xFFFFF);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+            gl.viewport(8, 0, 48, 64);
+            gl.enable(gl.SCISSOR_TEST);
+            gl.scissor(0, 0, 40, 64);
+            gl.enable(gl.BLEND);
+            gl.blendFunc(gl.ONE, gl.ONE);
+            call("glColor4f", word(0.25), word(1), word(0.5), word(1));
+            at(0.25, 0);
+            call("glPopAttrib");
+            call("glEndList");
+            gl.enable(gl.TEXTURE_2D);
+            call("glColor4f", word(1), word(0.5), word(1), word(1));
+            at(-0.5, -0.5);
+            call("glCallList", 1);
+            at(0.5, 0.5);
         },
     },
 ];

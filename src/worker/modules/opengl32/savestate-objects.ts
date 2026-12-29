@@ -9,6 +9,8 @@ import { assembleProgram } from "./arb";
 import {
     createAssemblyProgram, createGLAssembly, reserveVectors, type GLAssembly, type GLAssemblyProgram, type GLAssemblyTarget,
 } from "./assembly-programs";
+import type { GLClientAttributeRecord } from "./attribute-stack";
+import { everyVertexArray, heldBuffers } from "./buffers";
 import type { GLArrayPointer, OpenGLContext } from "./context";
 import type { ShaderStage } from "./glsl";
 import {
@@ -25,6 +27,7 @@ export const GL_OBJECTS_FIELDS = {
     vertexArrays: "save",
     defaultVertexArray: "save",
     vertexArray: "save",
+    clientAttributes: "save",
     attributeBits: "save",
     attributeFloats: "derive",
     attributeClasses: "save",
@@ -149,6 +152,13 @@ interface SavedVertexArray extends Pick<GLVertexArray, "name" | "enabled" | "nor
     fixed: SavedFixedArray[];
 }
 
+type SavedClientAttributes = Omit<GLClientAttributeRecord, "packBuffer" | "unpackBuffer" | "arrays" | "arrayBuffer"> & {
+    packBuffer: number;
+    unpackBuffer: number;
+    arrays: SavedVertexArray;
+    arrayBuffer: number;
+};
+
 interface SavedProgram extends Pick<GLProgram, "name" | "linked" | "validated" | "log" | "deleted"> {
     shaders: number[];
     attributeLocations: SavedLocations;
@@ -178,6 +188,8 @@ interface SavedObjects {
     /** The default one first. */
     vertexArrays: SavedVertexArray[];
     vertexArray: number;
+    /** What is on the stack, the oldest record first. */
+    clientAttributes: SavedClientAttributes[];
     attributeBits: Uint32Array;
     attributeClasses: Uint8Array;
     shaders: (Pick<GLShader, "name" | "type" | "source" | "compiledSource" | "deleted">)[];
@@ -217,24 +229,25 @@ function restoreAssembly(assembly: GLAssembly, { errorPosition, errorString, pro
 }
 
 export function saveObjects(objects: GLObjects): SaveValue {
-    const vertexArrays = [objects.defaultVertexArray, ...objects.vertexArrays];
     // A deleted buffer lives on in the vertex arrays that hold it.
-    const buffers = [...new Set([
-        ...objects.buffers,
-        ...vertexArrays.flatMap(({ elementBuffer, buffers, fixed }) => [elementBuffer, ...buffers, ...fixedArraysOf(fixed).map(({ buffer }) => buffer)]),
-    ])].filter(buffer => buffer !== null);
+    const buffers = [...new Set([...objects.buffers, ...everyVertexArray(objects).flatMap(heldBuffers)])];
     const place = (buffer: GLBuffer | null): number => buffer ? buffers.indexOf(buffer) : -1;
+    const savedVertexArray = (array: GLVertexArray): SavedVertexArray => ({
+        ...array, elementBuffer: place(array.elementBuffer), buffers: array.buffers.map(place),
+        size: array.size.slice(), type: array.type.slice(), stride: array.stride.slice(), pointer: array.pointer.slice(),
+        fixed: fixedArraysOf(array.fixed).map(({ address: _, ...pointer }) => ({ ...pointer, buffer: place(pointer.buffer) })),
+    });
+    const { depth, records } = objects.clientAttributes;
     const saved: SavedObjects = {
         reserved: namesOf(objects).map(names => names.reserved()),
         buffers: buffers.map(({ version: _version, copy: _copy, ...buffer }) => buffer),
         boundBuffers: objects.boundBuffers.map(place),
         uniformBuffers: objects.uniformBuffers.map(({ buffer, offset, size }) => [place(buffer), offset, size]),
-        vertexArrays: vertexArrays.map(array => ({
-            ...array, elementBuffer: place(array.elementBuffer), buffers: array.buffers.map(place),
-            size: array.size.slice(), type: array.type.slice(), stride: array.stride.slice(), pointer: array.pointer.slice(),
-            fixed: fixedArraysOf(array.fixed).map(({ address: _, ...pointer }) => ({ ...pointer, buffer: place(pointer.buffer) })),
-        })),
+        vertexArrays: [objects.defaultVertexArray, ...objects.vertexArrays].map(savedVertexArray),
         vertexArray: objects.vertexArray.name,
+        clientAttributes: records.slice(0, depth).map(record => ({
+            ...record, packBuffer: place(record.packBuffer), unpackBuffer: place(record.unpackBuffer), arrays: savedVertexArray(record.arrays), arrayBuffer: place(record.arrayBuffer),
+        })),
         attributeBits: objects.attributeBits.slice(),
         attributeClasses: objects.attributeClasses.slice(),
         shaders: [...objects.shaders].filter(object => object.kind === "shader")
@@ -282,9 +295,7 @@ export function restoreObjects(ctx: OpenGLContext, value: SaveValue): void {
     saved.boundBuffers.forEach((place, slot) => { objects.boundBuffers[slot] = bufferAt(place); });
     saved.uniformBuffers.forEach(([place, offset, size], i) => { Object.assign(objects.uniformBuffers[i], { buffer: bufferAt(place), offset, size }); });
 
-    for (const entry of saved.vertexArrays) {
-        const array = entry.name ? createVertexArray(entry.name) : objects.defaultVertexArray;
-        if (entry.name) objects.vertexArrays.set(entry.name, array);
+    const fill = (array: GLVertexArray, entry: SavedVertexArray): GLVertexArray => {
         array.elementBuffer = bufferAt(entry.elementBuffer);
         array.enabled = entry.enabled;
         array.normalized = entry.normalized;
@@ -296,7 +307,16 @@ export function restoreObjects(ctx: OpenGLContext, value: SaveValue): void {
         array.pointer.set(entry.pointer);
         entry.buffers.forEach((place, i) => { array.buffers[i] = bufferAt(place); });
         fixedArraysOf(array.fixed).forEach((pointer, i) => { Object.assign(pointer, entry.fixed[i], { buffer: bufferAt(entry.fixed[i].buffer) }); });
+        return array;
+    };
+    for (const entry of saved.vertexArrays) {
+        const array = fill(entry.name ? createVertexArray(entry.name) : objects.defaultVertexArray, entry);
+        if (entry.name) objects.vertexArrays.set(entry.name, array);
     }
+    objects.clientAttributes.depth = saved.clientAttributes.length;
+    objects.clientAttributes.records.push(...saved.clientAttributes.map((entry): GLClientAttributeRecord => ({
+        ...entry, packBuffer: bufferAt(entry.packBuffer), unpackBuffer: bufferAt(entry.unpackBuffer), arrays: fill(createVertexArray(0), entry.arrays), arrayBuffer: bufferAt(entry.arrayBuffer),
+    })));
     useVertexArray(ctx, objects.vertexArrays.get(saved.vertexArray) ?? objects.defaultVertexArray);
     objects.attributeBits.set(saved.attributeBits);
     objects.attributeClasses.set(saved.attributeClasses);
@@ -339,7 +359,10 @@ export function withAssembly(value: SaveValue): SaveValue {
     return { ...saved, reserved: [...saved.reserved, []], assembly: saveAssembly(createGLAssembly()) } as unknown as SaveValue;
 }
 
-/** Gives a save from before version 13, which had two sets of coordinates and nothing behind them, every array. */
+/** Gives a save from before version 19 a stack without client attributes. */
+export const withClientAttributes = (value: SaveValue): SaveValue => ({ ...value as Record<string, SaveValue>, clientAttributes: [] });
+
+/** Gives a save the arrays that came later. Before version 13 there were two sets of coordinates and nothing behind them. */
 export function withEveryFixedArray(value: SaveValue): SaveValue {
     const saved = value as unknown as SavedObjects;
     const fresh = fixedArraysOf(createVertexArray(0).fixed).map(({ address: _, ...pointer }): SavedFixedArray => ({ ...pointer, buffer: -1 }));

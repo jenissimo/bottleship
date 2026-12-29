@@ -77,7 +77,7 @@ function resize(ctx: OpenGLContext, buffer: GLBuffer, size: number): boolean {
     return true;
 }
 
-function heldBuffers({ elementBuffer, buffers, fixed }: GLVertexArray): GLBuffer[] {
+export function heldBuffers({ elementBuffer, buffers, fixed }: GLVertexArray): GLBuffer[] {
     return [elementBuffer, ...buffers, ...fixedArraysOf(fixed).map(({ buffer }) => buffer)].filter(buffer => buffer !== null);
 }
 
@@ -87,13 +87,13 @@ function detach(vertexArray: GLVertexArray, buffer: GLBuffer): void {
     for (const array of fixedArraysOf(vertexArray.fixed)) if (array.buffer === buffer) array.buffer = null;
 }
 
+/** Every vertex array, those that glPushClientAttrib saved as well. */
+export const everyVertexArray = ({ vertexArrays, defaultVertexArray, clientAttributes }: GLObjects): GLVertexArray[] =>
+    [defaultVertexArray, ...vertexArrays, ...clientAttributes.records.slice(0, clientAttributes.depth).map(({ arrays }) => arrays)];
+
 /** Frees a deleted buffer once the last vertex array lets go of it. */
 export function freeIfUnused(ctx: OpenGLContext, buffer: GLBuffer | null): void {
-    if (!buffer?.deleted) return;
-    const { vertexArrays, defaultVertexArray } = ctx.objects;
-    if (heldBuffers(defaultVertexArray).includes(buffer)) return;
-    for (const vertexArray of vertexArrays) if (heldBuffers(vertexArray).includes(buffer)) return;
-    freeStorage(ctx, buffer);
+    if (buffer?.deleted && !everyVertexArray(ctx.objects).some(vertexArray => heldBuffers(vertexArray).includes(buffer))) freeStorage(ctx, buffer);
 }
 
 /** Frees the buffers that only a deleted vertex array held. */
@@ -103,11 +103,11 @@ export function letGoOf(ctx: OpenGLContext, vertexArray: GLVertexArray): void {
 
 /** What the last context leaves behind: no object survives it, and their guest memory goes back. */
 export function releaseObjects(ctx: OpenGLContext): void {
-    const { buffers, vertexArrays, defaultVertexArray } = ctx.objects;
-    for (const buffer of new Set([...buffers, ...[defaultVertexArray, ...vertexArrays].flatMap(heldBuffers)])) freeStorage(ctx, buffer);
+    for (const buffer of new Set([...ctx.objects.buffers, ...everyVertexArray(ctx.objects).flatMap(heldBuffers)])) freeStorage(ctx, buffer);
     if (ctx.listScratch.address) ctx.process.memory.free(ctx.listScratch.address);
     ctx.listScratch = { address: 0, size: 0 };
     ctx.objects = createGLObjects();
+    ctx.attributeStack.depth = 0;
     ctx.frame.forget();
     useVertexArray(ctx, ctx.objects.defaultVertexArray);
 }

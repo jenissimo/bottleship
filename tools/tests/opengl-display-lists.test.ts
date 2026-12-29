@@ -53,7 +53,7 @@ describe("data behind the pointers of a list", () => {
         ["glLightModelfv", [0x0B53], f(.5, .25, .125, 1)],
         ["glLoadMatrixf", [], f(...matrix)], ["glLoadMatrixd", [], d(...matrix)], ["glMultMatrixf", [], f(...matrix)], ["glMultMatrixd", [], d(...matrix)],
         ["glLoadTransposeMatrixf", [], f(...matrix)], ["glMultTransposeMatrixd", [], d(...matrix)],
-        ["glFogfv", [0x0B66], f(.5, .6, .7, 1)], ["glFogfv", [0x0B62], f(.125)], ["glFogfv", [0x0B65], f(0x0800)], ["glFogiv", [0x0B66], i(1 << 30, 0, 0, 0)],
+        ["glFogfv", [0x0B66], f(.5, .6, .7, 1)], ["glFogfv", [0x0B62], f(.125)], ["glFogfv", [0x0B65], f(0x0801)], ["glFogiv", [0x0B66], i(1 << 30, 0, 0, 0)],
         ["glTexEnvfv", [0x2300, 0x2201], f(.1, .2, .3, .4)], ["glTexGenfv", [0x2000, 0x2501], f(1, 2, 3, 4)], ["glTexGendv", [0x2001, 0x2502], d(1, 2, 3, 4)],
         ["glClipPlane", [0x3000], d(1, 2, 3, 4)], ["glRasterPos3fv", [], f(.25, .5, 0)], ["glRasterPos2sv", [], new Uint8Array(new Int16Array([-1, 0]).buffer)],
     ];
@@ -161,9 +161,9 @@ describe("data behind the pointers of a list", () => {
 
     test("glFogfv has the mode as a float", () => {
         const r = openGLRig();
-        floats(r, DATA, 0x0800);
+        floats(r, DATA, 0x0801);
         r.call("glFogfv", 0x0B65, DATA);
-        expect(r.context().fogMode).toBe(0x0800);
+        expect(r.context().fogMode).toBe(0x0801);
     });
 
     test("without memory for the data the call is dropped with GL_OUT_OF_MEMORY", () => {

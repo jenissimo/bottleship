@@ -9,12 +9,13 @@ import { GLCvaState, createCvaState } from "./client-arrays";
 import { plainContextOffer, type GLContextOffer } from "./capabilities";
 import { DEFAULT_LIMITS } from "./glsl/builtins";
 import { PROGRAM_MATRICES } from "./assembly-programs";
+import type { GLAttributeStack } from "./attribute-stack";
 import { createGLObjects, MAX_TEXTURE_COORDS, type GLBuffer, type GLObjects } from "./objects";
 import { GLFrameData } from "./frame-data";
 import { GLTextureChanges } from "./texture-changes";
 import { TEXTURE_TARGETS, TextureTarget, type GLTextureObject } from "./texture-object";
 import { GL_MODELVIEW, GL_LESS, GL_ONE, GL_ZERO, GL_FUNC_ADD, GL_ALWAYS, GL_BACK, GL_CCW, GL_SMOOTH,
-         GL_FILL, GL_LINEAR, GL_MODULATE, GL_NEAREST, GL_REPEAT, GL_TEXTURE0,
+         GL_EXP, GL_FILL, GL_MODULATE, GL_NEAREST, GL_REPEAT, GL_TEXTURE0,
          GL_EYE_LINEAR,
          GL_ADD, GL_REPLACE, GL_ADD_SIGNED, GL_INTERPOLATE, GL_SUBTRACT,
          GL_DOT3_RGB, GL_DOT3_RGBA, GL_DOT3_RGB_EXT, GL_DOT3_RGBA_EXT,
@@ -640,6 +641,9 @@ export interface OpenGLContext {
     materialBackSpecular: Float32Array;
     materialBackEmission: Float32Array;
     materialBackShininess: number;
+    /** Of colour index lighting, which no pixel format here has. */
+    materialFrontIndexes: Float32Array;
+    materialBackIndexes: Float32Array;
     lightModelAmbient: Float32Array;
 
     // Color material
@@ -657,12 +661,16 @@ export interface OpenGLContext {
     unpackRowLength: number;
     unpackSkipPixels: number;
     unpackSkipRows: number;
+    unpackImageHeight: number;
+    unpackSkipImages: number;
     packSwapBytes: boolean;
     packLsbFirst: boolean;
     packAlignment: number;
     packRowLength: number;
     packSkipPixels: number;
     packSkipRows: number;
+    packImageHeight: number;
+    packSkipImages: number;
 
     // Color mask
     colorMaskR: boolean; colorMaskG: boolean; colorMaskB: boolean; colorMaskA: boolean;
@@ -713,6 +721,8 @@ export interface OpenGLContext {
     currentTexCoord: Float32Array[];
     currentSecondaryColor: Float32Array;
     currentFogCoord: number;
+    currentIndex: number;
+    edgeFlag: boolean;
 
     // Client arrays
     vertexArray: GLArrayPointer;
@@ -769,6 +779,13 @@ export interface OpenGLContext {
     rasterPosZ: number;
     rasterPosW: number;
     rasterPosValid: boolean;
+    // What the vertex of glRasterPos had besides
+    rasterColor: Float32Array;
+    rasterSecondaryColor: Float32Array;
+    rasterIndex: number;
+    /** By MAX_TEXTURE_COORDS. */
+    rasterTexCoord: Float32Array[];
+    rasterDistance: number;
 
     // Pixel zoom
     pixelZoomX: number;
@@ -787,6 +804,26 @@ export interface OpenGLContext {
 
     /** By texture unit, for those that have coordinates. */
     textureGeneration: GLTextureGeneration[];
+
+    /** 32 by 32 bits; see bitmap.ts for their order. */
+    polygonStipple: Uint8Array;
+
+    attributeStack: GLAttributeStack;
+
+    // State of kept-state.ts
+    clearIndex: number;
+    indexMask: number;
+    clearAccum: Float32Array;
+    drawBuffer: number;
+    readBuffer: number;
+    sampleCoverage: number;
+    sampleCoverageInvert: boolean;
+    /** By the names from GL_MAP_COLOR to GL_DEPTH_BIAS; the zoom between them is above. */
+    pixelTransfer: Float32Array;
+    /** By the names from GL_PIXEL_MAP_I_TO_I to GL_PIXEL_MAP_A_TO_A. */
+    pixelMaps: Float32Array[];
+    /** Segments, first and last value: of u for one dimension, then of u and v for two. */
+    mapGrid: Float64Array;
 }
 
 function copyMaterialColor(target: Float32Array, color: ArrayLike<number>): void {
@@ -955,7 +992,7 @@ export function createOpenGLContext(process: Process): OpenGLContext {
         polygonModeFront: GL_FILL,
         polygonModeBack: GL_FILL,
 
-        fogMode: GL_LINEAR,
+        fogMode: GL_EXP,
         fogDensity: 1,
         fogStart: 0,
         fogEnd: 1,
@@ -972,6 +1009,8 @@ export function createOpenGLContext(process: Process): OpenGLContext {
         materialBackSpecular: new Float32Array([0, 0, 0, 1]),
         materialBackEmission: new Float32Array([0, 0, 0, 1]),
         materialBackShininess: 0,
+        materialFrontIndexes: new Float32Array([0, 1, 1]),
+        materialBackIndexes: new Float32Array([0, 1, 1]),
         lightModelAmbient: new Float32Array([0.2, 0.2, 0.2, 1]),
 
         colorMaterialFace: 0x0408, // GL_FRONT_AND_BACK
@@ -985,12 +1024,16 @@ export function createOpenGLContext(process: Process): OpenGLContext {
         unpackRowLength: 0,
         unpackSkipPixels: 0,
         unpackSkipRows: 0,
+        unpackImageHeight: 0,
+        unpackSkipImages: 0,
         packSwapBytes: false,
         packLsbFirst: false,
         packAlignment: 4,
         packRowLength: 0,
         packSkipPixels: 0,
         packSkipRows: 0,
+        packImageHeight: 0,
+        packSkipImages: 0,
 
         colorMaskR: true, colorMaskG: true, colorMaskB: true, colorMaskA: true,
 
@@ -1014,7 +1057,7 @@ export function createOpenGLContext(process: Process): OpenGLContext {
         selectMaxZ: 0,
         feedbackBufferPtr: 0,
         feedbackBufferSize: 0,
-        feedbackBufferType: 0,
+        feedbackBufferType: 0x0600, // GL_2D
         proxyTextureWidth: 0,
         proxyTextureHeight: 0,
         proxyTextureInternalFormat: 0,
@@ -1028,6 +1071,8 @@ export function createOpenGLContext(process: Process): OpenGLContext {
         currentTexCoord: Array.from({ length: MAX_TEXTURE_COORDS }, createTexCoord),
         currentSecondaryColor: new Float32Array([0, 0, 0, 1]),
         currentFogCoord: 0,
+        currentIndex: 1,
+        edgeFlag: true,
 
         vertexArray: fixed.vertex,
         normalArray: fixed.normal,
@@ -1071,6 +1116,11 @@ export function createOpenGLContext(process: Process): OpenGLContext {
         rasterPosZ: 0,
         rasterPosW: 1,
         rasterPosValid: true,
+        rasterColor: new Float32Array([1, 1, 1, 1]),
+        rasterSecondaryColor: new Float32Array([0, 0, 0, 1]),
+        rasterIndex: 1,
+        rasterTexCoord: Array.from({ length: MAX_TEXTURE_COORDS }, createTexCoord),
+        rasterDistance: 0,
 
         pixelZoomX: 1,
         pixelZoomY: 1,
@@ -1084,6 +1134,20 @@ export function createOpenGLContext(process: Process): OpenGLContext {
         polygonOffsetUnits: 0,
 
         textureGeneration: Array.from({ length: MAX_TEXTURE_COORDS }, createTextureGeneration),
+
+        polygonStipple: new Uint8Array(128).fill(0xFF),
+        attributeStack: { depth: 0, records: [] },
+
+        clearIndex: 0,
+        indexMask: 0xFFFFFFFF,
+        clearAccum: new Float32Array(4),
+        drawBuffer: GL_BACK,
+        readBuffer: GL_BACK,
+        sampleCoverage: 1,
+        sampleCoverageInvert: false,
+        pixelTransfer: new Float32Array([0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 0, 1, 0, 1, 0]),
+        pixelMaps: Array.from({ length: 10 }, () => new Float32Array(1)),
+        mapGrid: new Float64Array([1, 0, 1, 1, 0, 1, 1, 0, 1]),
     };
 
     return ctx;

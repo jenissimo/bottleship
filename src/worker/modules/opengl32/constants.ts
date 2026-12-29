@@ -426,6 +426,7 @@ export const GL_ALL_ATTRIB_BITS = 0x000FFFFF;
 export const GL_PROXY_TEXTURE_1D = 0x8063;
 export const GL_PROXY_TEXTURE_2D = 0x8064;
 
+export const GL_TEXTURE_PRIORITY = 0x8066;
 export const GL_TEXTURE_BINDING_1D = 0x8068;
 export const GL_TEXTURE_BINDING_2D = 0x8069;
 export const GL_TEXTURE_BINDING_3D = 0x806A;
@@ -580,6 +581,9 @@ export const GL_HALF_FLOAT = 0x140B;
 export const GL_MAP_READ_BIT = 1;
 export const GL_MAP_WRITE_BIT = 2;
 
+/** Of glPushAttrib and of glPushClientAttrib. */
+export const MAX_ATTRIBUTE_STACK_DEPTH = 16;
+export const MAX_PIXEL_MAP_TABLE = 256;
 export const MAX_UNIFORM_BUFFER_BINDINGS = 36;
 /** GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, the coarsest one a WebGPU device may ask for. */
 export const UNIFORM_OFFSET_ALIGNMENT = 256;

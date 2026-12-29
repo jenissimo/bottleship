@@ -494,7 +494,7 @@ describe("schema pin and mutation", () => {
             "gdi32": { version: 2, schemaHash: "ac40fa0b81963b47" },
             "gdi32-palettes": { version: 1, schemaHash: "fdca280b054649f9" },
             "ddraw": { version: 3, schemaHash: "08e422fd6b2f29ef" },
-            "opengl32": { version: 18, schemaHash: "be8d38a26fc5dd1c" },
+            "opengl32": { version: 19, schemaHash: "6b1e7951221707c7" },
             "d3d9": { version: 15, schemaHash: "4226a62291d5cba0" },
             "d3dxof": { version: 1, schemaHash: "0dd3c3a29dbb0efe" },
             "dsound": { version: 5, schemaHash: "9d6fb14406d296aa" },

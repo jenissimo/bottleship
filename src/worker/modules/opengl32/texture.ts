@@ -11,7 +11,7 @@ import {
     GL_RGBA, GL_RGBA4, GL_RGB5_A1, GL_RGBA8,
     GL_PROXY_TEXTURE_2D, GL_PROXY_TEXTURE_CUBE_MAP,
     GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_TEXTURE_MAG_FILTER, GL_TEXTURE_MIN_FILTER,
-    GL_TEXTURE_BASE_LEVEL, GL_TEXTURE_MAX_LEVEL, GL_TEXTURE_MIN_LOD, GL_TEXTURE_MAX_LOD, GL_TEXTURE_LOD_BIAS, GL_TEXTURE_WRAP_R, GL_TEXTURE_BORDER_COLOR,
+    GL_TEXTURE_PRIORITY, GL_TEXTURE_BASE_LEVEL, GL_TEXTURE_MAX_LEVEL, GL_TEXTURE_MIN_LOD, GL_TEXTURE_MAX_LOD, GL_TEXTURE_LOD_BIAS, GL_TEXTURE_WRAP_R, GL_TEXTURE_BORDER_COLOR,
     GL_CLAMP, GL_REPEAT, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_BORDER, GL_MIRRORED_REPEAT, GL_NEAREST, GL_LINEAR,
     GL_NEAREST_MIPMAP_NEAREST, GL_LINEAR_MIPMAP_NEAREST, GL_NEAREST_MIPMAP_LINEAR, GL_LINEAR_MIPMAP_LINEAR,
     GL_TEXTURE_SWIZZLE_R, GL_TEXTURE_SWIZZLE_A, GL_TEXTURE_SWIZZLE_RGBA, GL_ZERO, GL_ONE,
@@ -499,6 +499,7 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
             case GL_TEXTURE_MAX_LOD: set("maxLod", value); break;
             case GL_TEXTURE_LOD_BIAS: if (capabilitiesOf(ctx.offer).version >= 14) set("lodBias", value); break;
             case GL_TEXTURE_BORDER_COLOR: return fail(ctx, GL_INVALID_ENUM);
+            case GL_TEXTURE_PRIORITY: texture.priority = Math.min(1, Math.max(0, value)); break;
             case GL_TEXTURE_MAX_ANISOTROPY:
                 if (!(GL_MAX_TEXTURE_MAX_ANISOTROPY in capabilitiesOf(ctx.offer).limits)) break;
                 if (!(value >= 1)) return fail(ctx, GL_INVALID_VALUE);
@@ -638,7 +639,14 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
         return 0;
     };
 
-    exports['glPrioritizeTextures'] = (): number => 0;
+    exports['glPrioritizeTextures'] = (_c, _m, args): number => {
+        if ((args[0] | 0) < 0) return fail(ctx, GL_INVALID_VALUE);
+        for (let i = 0; i < args[0]; i++) {
+            const texture = ctx.textures.get(Mem.readUint32((args[1] >>> 0) + i * 4) ?? 0), priority = Mem.readFloat32((args[2] >>> 0) + i * 4);
+            if (texture && priority !== null) texture.priority = Math.min(1, Math.max(0, priority));
+        }
+        return 0;
+    };
 
     return exports;
 }
