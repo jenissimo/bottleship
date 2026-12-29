@@ -9,8 +9,7 @@ import { System } from '../../core/system';
 import { messageBoxes, paintMessageBoxFrame } from './message-box-frame';
 import { WindowInfo, windows, isEffectivelyVisible, getAbsoluteWindowPosition, getAncestorClipRect, getChildrenInPaintOrder, hasSystemControlChildren } from './shared-state';
 import { paintChildControls, repaintChildControls, restoreClientUnderStampedControls } from './controls';
-import { registerOwnedPopupRestamper } from './paint-hooks';
-import { registerFullDialogRepainter, registerOverlayRepairRepainter } from './control-interaction';
+import { registerFullDialogRepainter, registerOverlayRepairRepainter, registerOwnedPopupRestamper } from './paint-hooks';
 import { getWindowVisualBounds, eraseDialogOverlay, isGameContentOnScreen, isScreenOwnerWindow, repairOverlayWindowsOverlappingRect } from './dialog-overlay';
 import { clearWindowUpdate, invalidateWindow, hasPendingUpdate, type ClientRect } from './paint-region';
 import type { GDIContext } from '../gdi32/context';
@@ -579,9 +578,6 @@ function repaintOverlayWindowAfterErase(dialogHwnd: number): void {
     repaintDialogOverlayIfVisible(dialogHwnd);
 }
 
-// control-interaction.ts needs a full-dialog repaint after a combobox dropdown
-// closes (the dropdown overpainted sibling controls); registered as a hook to
-// avoid a dialog.ts <-> control-interaction.ts import cycle at module load.
 registerFullDialogRepainter(repaintDialogOverlayIfVisible);
 registerOverlayRepairRepainter(repaintOverlayWindowAfterErase);
 registerOwnedPopupRestamper(restampOwnedPopupsAbove);

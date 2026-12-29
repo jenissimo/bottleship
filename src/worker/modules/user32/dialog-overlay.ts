@@ -36,7 +36,7 @@ import {
 import { getComboDropdownRect } from './controls';
 import { messageBoxes, messageBoxRect } from './message-box-frame';
 import { presentingDeviceWindow } from '../../runtime/windowing/fullscreen-window';
-import { invokeOverlayRepairRepaint } from './control-interaction';
+import { invokeOverlayRepairRepaint } from './paint-hooks';
 import { paintTraceEnabled, logOverlayMutation } from './paint-trace';
 
 const WS_CHILD = 0x40000000;
