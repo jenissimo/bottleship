@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
-import { canSample, OpenGLPasses, type PassTarget } from "../../src/worker/backends/webgpu/opengl/opengl-passes";
+import { canSample, OpenGLPasses, unit, type PassClear, type PassTarget } from "../../src/worker/backends/webgpu/opengl/opengl-passes";
 
-const COLOR = 0x4000, DEPTH = 0x0100, STENCIL = 0x0400;
+const clearing = (given: Partial<PassClear>): PassClear => ({ components: 0, color: { r: 0.25, g: 1, b: 0.75, a: 0.5 }, depth: null, stencil: null, ...given });
 
 function recorder() {
     const log: (GPURenderPassDescriptor | string)[] = [];
@@ -55,15 +55,15 @@ test("a target gets what a pass begins with when a command reads it before any d
     expect([passes.target, window.hasColor, window.hasDepthStencil, begun()]).toEqual([other, true, true, 2]);
 });
 
-test("a clear touches the buffers it names, and components that the image has", () => {
+test("a clear touches the buffers and outputs it names, and components that the image has", () => {
     const { log, passes, loads } = recorder();
     // Two outputs: red and green, then alpha alone.
     passes.use(image({ colors: [{}, {}] as GPUTextureView[], components: 3 | 8 << 4 }));
-    passes.clear(COLOR, 0.25, 2, 0.75, 0.5, 0, 0);
-    passes.clear(DEPTH, 0, 0, 0, 0, 0.5, 0);
-    passes.clear(STENCIL, 0, 0, 0, 0, 0, 7);
-    passes.clear(0x200, 0, 0, 0, 0, 0, 0);
-    expect(loads()).toEqual([["clear", "clear", "load", "load"], ["load", "load", "clear", "load"], ["load", "load", "load", "clear"]]);
+    passes.clear(clearing({ components: 3 | 8 << 4 }));
+    passes.clear(clearing({ depth: 0.5 }));
+    passes.clear(clearing({ stencil: 7 }));
+    passes.clear(clearing({ components: 8 << 4 }));
+    expect(loads()).toEqual([["clear", "clear", "load", "load"], ["load", "load", "clear", "load"], ["load", "load", "load", "clear"], ["load", "clear", "load", "load"]]);
     const [colors, , depth, , stencil] = log as GPURenderPassDescriptor[];
     expect([...colors.colorAttachments].map(color => color!.clearValue)).toEqual([{ r: 0.25, g: 1, b: 0, a: 1 }, { r: 0, g: 0, b: 0, a: 0.5 }]);
     expect([depth.depthStencilAttachment!.depthClearValue, stencil.depthStencilAttachment!.stencilClearValue]).toEqual([0.5, 7]);
@@ -71,13 +71,28 @@ test("a clear touches the buffers it names, and components that the image has", 
 
 test("a target without colours or without depth has a pass without them, and no target has none", () => {
     const { log, passes, loads } = recorder();
-    passes.clear(COLOR, 0, 0, 0, 0, 0, 0);
+    passes.clear(clearing({ components: 15 }));
     expect(log).toEqual([]);
     passes.use(image({ colors: [] }));
-    passes.clear(COLOR | DEPTH, 0, 0, 0, 0, 0, 0);
+    passes.clear(clearing({ components: 15, depth: 0 }));
     passes.use(image({ depthStencil: null }));
-    passes.clear(COLOR | DEPTH, 0, 0, 0, 0, 0, 0);
+    passes.clear(clearing({ components: 15, depth: 0 }));
     expect(loads()).toEqual([["clear", "load"], ["clear", undefined, undefined]]);
+});
+
+test("the draws after a clear are in the pass that it began", () => {
+    const { log, passes, begun } = recorder(), target = image();
+    passes.use(target);
+    passes.begin(target);
+    passes.clear(clearing({ components: 15 }));
+    passes.begin(target);
+    passes.end();
+    expect(log.map(entry => typeof entry === "string" ? entry : "begin")).toEqual(["begin", "end", "begin", "end"]);
+    expect(begun()).toBe(2);
+});
+
+test("a buffer of numbers from 0 to 1 takes others at its ends, and 0 for what is no number", () => {
+    expect([-1, -0, 0, 0.25, 1, 7, Infinity, -Infinity, NaN].map(unit)).toEqual([0, 0, 0, 0.25, 1, 1, 1, 0, 0]);
 });
 
 test("a texture can be sampled unless one of the images in its view is drawn to", () => {

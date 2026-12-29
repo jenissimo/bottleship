@@ -9,7 +9,8 @@ import { readBits } from "./bitmap";
 import { bitsToF32 } from "./by-value";
 import { canConvert, decodePixels, isIntegerFormat, pixelError, unpackStore } from "./client-pixels";
 import {
-    GL_CLAMP_TO_EDGE, GL_COLOR_SUM, GL_DEPTH_COMPONENT, GL_FILL, GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE, GL_LIGHTING, GL_NEAREST, GL_RENDER, GL_REPLACE, GL_RGBA,
+    GL_CLAMP_TO_EDGE, GL_COLOR, GL_COLOR_SUM, GL_DEPTH, GL_DEPTH_COMPONENT, GL_FILL, GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE, GL_LIGHTING, GL_NEAREST, GL_RENDER, GL_REPLACE,
+    GL_RGBA, GL_STENCIL,
 } from "./constants";
 import {
     CF_DEPTH_RANGE_FAR, CF_DEPTH_RANGE_NEAR, CF_ENV_COLOR0, CF_ENV_COLOR1, CF_POLYGON_OFFSET_FACTOR, CF_POLYGON_OFFSET_UNITS, CI_COMBINE0_ALPHA, CI_COMBINE0_RGB, CI_COMBINE1_ALPHA,
@@ -21,8 +22,6 @@ import { arenaReserve, emitFinishedTriangles } from "./immediate";
 import { fail } from "./objects";
 import { stubWarn } from "./state";
 import { createTexture, TextureTarget, type GLTextureObject } from "./texture-object";
-
-const GL_COLOR = 0x1800, GL_DEPTH = 0x1801, GL_STENCIL = 0x1802;
 
 /** Edges of a rectangle: left, bottom, right, top. By the corner of its two triangles, where x and y are. */
 const EDGES = 4, CORNERS = 6;

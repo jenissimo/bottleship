@@ -8,6 +8,7 @@ import { OpenGLBackendExecutor } from "../../backends/webgpu/opengl/opengl-backe
 import { buildOpenGLDebugInfo, OpenGLDebugInfo } from "./diagnostics";
 import { createStateExports } from "./state";
 import { createAttributeStackExports } from "./attribute-stack";
+import { createClearExports } from "./clear";
 import { createDrawBufferExports } from "./draw-buffers";
 import { createKeptStateExports } from "./kept-state";
 import { createLightingQueryExports } from "./lighting-queries";
@@ -107,6 +108,7 @@ export class OpenGL32 implements IModule {
         Object.assign(this.exports, createAttributeStackExports(this.context));
         Object.assign(this.exports, createKeptStateExports(this.context));
         Object.assign(this.exports, createDrawBufferExports(this.context));
+        Object.assign(this.exports, createClearExports(this.context));
         Object.assign(this.exports, createLightingQueryExports(this.context));
         Object.assign(this.exports, createRasterPositionExports(this.context));
         Object.assign(this.exports, createRasterImageExports(this.context));

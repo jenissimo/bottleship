@@ -132,6 +132,11 @@ export const CI_OTHER_COLOR_MASKS = 37;
 // CLEAR — aliases over the same slots (a record is only ever one command type)
 export const CI_CLEAR_MASK = 1;
 export const CI_CLEAR_STENCIL = 2;
+/** With CLEAR_PART: components to clear by output, see GLDrawTarget, bits of the stencil values, and the scissor box where DRAW has it. */
+export const CI_CLEAR_COMPONENTS = 3;
+export const CI_CLEAR_STENCIL_MASK = 4;
+/** In the mask: the buffers are not cleared as a whole. */
+export const CLEAR_PART = 1 << 16;
 
 export const CI_COPY_TEX_ID = 1;
 /** COPY_* bits. */

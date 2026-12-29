@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { createOpenGLContext, applyColorMaterial, VERT_FLOATS, VERT_SECONDARY_COLOR } from "../../src/worker/modules/opengl32/context";
+import { CF_CLEAR_R, CI_TYPE, createOpenGLContext, applyColorMaterial, GLDrawCommandType, VERT_FLOATS, VERT_SECONDARY_COLOR } from "../../src/worker/modules/opengl32/context";
+import { createClearExports } from "../../src/worker/modules/opengl32/clear";
 import { createRasterImageExports } from "../../src/worker/modules/opengl32/raster-images";
 import { createStateExports } from "../../src/worker/modules/opengl32/state";
 import * as GL from "../../src/worker/modules/opengl32/constants";
@@ -7,7 +8,7 @@ import * as GL from "../../src/worker/modules/opengl32/constants";
 function rig() {
     const mem = new Uint8Array(4096);
     const ctx = createOpenGLContext({ getCurrentMemory: () => mem } as never);
-    const exports = { ...createStateExports(ctx), ...createRasterImageExports(ctx) };
+    const exports = { ...createStateExports(ctx), ...createClearExports(ctx), ...createRasterImageExports(ctx) };
     const dv = new DataView(mem.buffer);
     const call = (name: string, ...args: number[]) => exports[name]!(null as never, mem, args);
     const vector = (values: number[], integer = false) => {
@@ -19,16 +20,14 @@ function rig() {
 }
 
 describe("fixed-function lighting state contracts", () => {
-    test("scissored clear cannot inherit separate specular from reused arena memory", () => {
-        const { ctx, call } = rig();
+    test("scissored clear cannot inherit separate specular, because it takes no vertices", () => {
+        const { ctx, call, bits } = rig();
         ctx.vertArena.data.fill(0.75);
+        call("glClearColor", ...[0.5, 0.25, 0, 1].map(bits));
         call("glEnable", GL.GL_SCISSOR_TEST);
         call("glClear", GL.GL_COLOR_BUFFER_BIT);
-        expect(ctx.vertArena.used).toBe(6 * VERT_FLOATS);
-        for (let i = 0; i < 6; i++) {
-            const b = i * VERT_FLOATS + VERT_SECONDARY_COLOR;
-            expect([...ctx.vertArena.data.subarray(b,b+3)]).toEqual([0,0,0]);
-        }
+        const { count, i32, f32 } = ctx.commands;
+        expect([ctx.vertArena.used, count, i32[CI_TYPE], ...f32.subarray(CF_CLEAR_R, CF_CLEAR_R + 4)]).toEqual([0, 1, GLDrawCommandType.CLEAR, 0.5, 0.25, 0, 1]);
     });
 
     test("pixel raster quad cannot inherit separate specular from reused arena memory", () => {

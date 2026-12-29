@@ -23,7 +23,7 @@ import {
     CMD_I32, CMD_F32, VERT_FLOATS, GLDrawCommandType,
     CI_TYPE, CI_MODE, CI_VERT_OFFSET, CI_VERT_COUNT, CI_FLAGS, CI_TEX_ID0, CI_TEX_ID1,
     CI_SCISSOR_X, CI_SCISSOR_Y, CI_SCISSOR_W, CI_SCISSOR_H,
-    CI_VP_X, CI_VP_Y, CI_VP_W, CI_VP_H, CI_CLEAR_MASK, CI_COPY_TEX_ID, CI_COPY_TEX_IMAGE, CI_COPY_TEX_FLAGS, CI_COPY_TEX_SOURCE_ID, CI_COPY_TEX_SOURCE_IMAGE, COPY_FROM_IMAGE,
+    CI_VP_X, CI_VP_Y, CI_VP_W, CI_VP_H, CI_CLEAR_MASK, CI_CLEAR_COMPONENTS, CI_CLEAR_STENCIL_MASK, CLEAR_PART, CI_COPY_TEX_ID, CI_COPY_TEX_IMAGE, CI_COPY_TEX_FLAGS, CI_COPY_TEX_SOURCE_ID, CI_COPY_TEX_SOURCE_IMAGE, COPY_FROM_IMAGE,
     CI_TARGET_WIDTH, CI_TARGET_HEIGHT, CI_TARGET_DEPTH_ID, CI_TARGET_DEPTH_IMAGE, CI_TARGET_OUTPUT_COUNT, CI_TARGET_OUTPUTS,
     CI_BLIT_MASK, CI_BLIT_FLAGS, CI_BLIT_FROM, CI_BLIT_TO, CI_BLIT_COLOR_ID, CI_BLIT_COLOR_IMAGE, CI_BLIT_DEPTH_ID, CI_BLIT_DEPTH_IMAGE, BLIT_FROM_WINDOW, BLIT_LINEAR, BLIT_SCISSOR,
     CI_TEXENV0, CI_TEXENV1, CI_COMBINE0_RGB, CI_COMBINE0_ALPHA, CI_COMBINE1_RGB, CI_COMBINE1_ALPHA,
@@ -116,10 +116,11 @@ export function countGLPasses({ count, i32, textureChanges }: Pick<GLFrameCaptur
     const rectangles = new Set(textureChanges.filter(({ rectangle }) => rectangle).map(({ at }) => at));
     let all = 0, afterRectangles = 0, open = false;
     for (let k = 0; k < count; k++) {
-        const type = i32[k * CMD_I32 + CI_TYPE];
-        if (type === GLDrawCommandType.CLEAR || type === GLDrawCommandType.COPY_TEX_IMAGE) { all++; open = false; continue; }
+        const type = i32[k * CMD_I32 + CI_TYPE], isClear = type === GLDrawCommandType.CLEAR;
+        if (type === GLDrawCommandType.COPY_TEX_IMAGE) { all++; open = false; continue; }
+        if (isClear && !(i32[k * CMD_I32 + CI_CLEAR_MASK] & CLEAR_PART)) { all++; open = true; continue; }
         if (type === GLDrawCommandType.TARGET) open = false;
-        if (type !== GLDrawCommandType.DRAW && type !== GLDrawCommandType.PROGRAM_DRAW && type !== GLDrawCommandType.BLIT) continue;
+        if (type !== GLDrawCommandType.DRAW && type !== GLDrawCommandType.PROGRAM_DRAW && type !== GLDrawCommandType.BLIT && !isClear) continue;
         if (open && rectangles.has(k)) { afterRectangles++; open = false; }
         if (!open) all++;
         open = true;
@@ -199,7 +200,11 @@ export function registerGlCommands(svc: HarnessService): void {
                 continue;
             }
             if (type === GLDrawCommandType.CLEAR) {
-                commands.push({ k, cmd: "CLEAR", mask: "0x" + (I[i + CI_CLEAR_MASK] >>> 0).toString(16), color: [F[f], F[f + 1], F[f + 2], F[f + 3]].map(round) });
+                const mask = I[i + CI_CLEAR_MASK];
+                commands.push({
+                    k, cmd: "CLEAR", mask: "0x" + (mask & ~CLEAR_PART).toString(16), color: [F[f], F[f + 1], F[f + 2], F[f + 3]].map(round),
+                    ...(mask & CLEAR_PART ? { part: { components: "0x" + (I[i + CI_CLEAR_COMPONENTS] >>> 0).toString(16), stencilMask: I[i + CI_CLEAR_STENCIL_MASK], box: [...I.subarray(i + CI_SCISSOR_X, i + CI_SCISSOR_X + 4)] } } : {}),
+                });
                 continue;
             }
             const off = I[i + CI_VERT_OFFSET];

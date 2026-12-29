@@ -73,7 +73,7 @@ export async function replayOpenGLPacket(
     if (textureChanges) commands.textureChanges.restore(textureChanges.list, textureChanges.bases);
     executor.setDrawableSize(packet.width, packet.height);
     const audit: GLWorkExecutorAudit | undefined = packet.audit
-        ? { encodedDraws: 0, encodedVertices: 0, submissions: 0, fallback: false }
+        ? { encodedDraws: 0, encodedVertices: 0, submissions: 0 }
         : undefined;
     if (canvas && packet.present) backend.ensureCanvasConfigured();
     let objectsLost = false, texturesLost = false;

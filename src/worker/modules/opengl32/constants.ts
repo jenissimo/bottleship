@@ -281,7 +281,11 @@ export const GL_READ_BUFFER = 0x0C02;
 export const GL_COLOR_ATTACHMENT0 = 0x8CE0;
 export const GL_MAX_COLOR_ATTACHMENTS = 0x8CDF;
 export const GL_MAX_RENDERBUFFER_SIZE = 0x84E8;
+export const GL_COLOR = 0x1800;
+export const GL_DEPTH = 0x1801;
+export const GL_STENCIL = 0x1802;
 export const GL_DEPTH_BUFFER_BIT = 0x00000100;
+export const GL_ACCUM_BUFFER_BIT = 0x00000200;
 export const GL_STENCIL_BUFFER_BIT = 0x00000400;
 export const GL_COLOR_BUFFER_BIT = 0x00004000;
 

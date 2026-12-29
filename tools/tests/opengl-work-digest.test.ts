@@ -1,6 +1,6 @@
 import { expect, test, afterEach } from 'bun:test';
 import { GLCommandStream, GLVertexArena, GLDrawCommandType, VERT_FLOATS,
-    CI_MODE, CI_VERT_OFFSET, CI_VERT_COUNT, CI_FLAGS, CI_VP_W, CI_VP_H, CI_SCISSOR_X, DF_FOG,
+    CI_MODE, CI_VERT_OFFSET, CI_VERT_COUNT, CI_FLAGS, CI_VP_W, CI_VP_H, CI_SCISSOR_X, DF_FOG, CI_CLEAR_MASK, CI_CLEAR_COMPONENTS, CI_CLEAR_STENCIL_MASK, CLEAR_PART,
     type OpenGLContext } from '../../src/worker/modules/opengl32/context';
 import { GLFrameData } from '../../src/worker/modules/opengl32/frame-data';
 import { GLWorkWindow, armGLWorkDigest, readGLWorkDigest, offGLWorkDigest,
@@ -9,6 +9,7 @@ import { OpenGLBackendExecutor } from '../../src/worker/backends/webgpu/opengl/o
 import { OpenGLPresenter } from '../../src/worker/modules/opengl32/presenter';
 import { System } from '../../src/worker/core/system';
 import { GL_TRIANGLES } from '../../src/worker/modules/opengl32/constants';
+import { createTexture, TextureTarget } from '../../src/worker/modules/opengl32/texture-object';
 import type { GLWorkExecutorAudit } from '../../src/worker/modules/opengl32/work-digest';
 
 afterEach(() => { offGLWorkDigest(); });
@@ -63,6 +64,13 @@ test('SCISSOR command fingerprints its own payload rather than recycled viewport
     const expected = fingerprint(ctx);
     ctx.commands.i32[CI_SCISSOR_X] = 7; expect(fingerprint(ctx)).not.toBe(expected);
     ctx.commands.i32[CI_SCISSOR_X] = 0; ctx.commands.i32[CI_VP_W] = 123; expect(fingerprint(ctx)).toBe(expected);
+});
+test('CLEAR fingerprints its components, bits and box only where it has them', () => {
+    const ctx = context(), I = ctx.commands.i32; I[0] = GLDrawCommandType.CLEAR; I[CI_CLEAR_MASK] = 0x4000;
+    const parts = [CI_CLEAR_COMPONENTS, CI_CLEAR_STENCIL_MASK, CI_SCISSOR_X, CI_SCISSOR_X + 3], change = (k: number) => { I[k]++; const digest = fingerprint(ctx); I[k]--; return digest; };
+    const whole = fingerprint(ctx); for (const k of parts) expect(change(k)).toBe(whole);
+    I[CI_CLEAR_MASK] |= CLEAR_PART;
+    const part = fingerprint(ctx); expect(new Set([whole, part, ...parts.map(change)]).size).toBe(6);
 });
 test('hash uses exact float bits, ignores non-rendered normals, and includes fog distance when active', () => {
     const ctx = context(), expected = fingerprint(ctx);
@@ -134,7 +142,7 @@ test('count-only mode exposes observer mode and leaves digest absent', () => {
 // Real executeFrame loop, with only device/resource creation replaced. This proves that
 // counters advance at actual pass.draw / successful queue.submit, not from expected input.
 function executorProbe(dropDraw = false) {
-    let draws = 0, submits = 0;
+    let draws = 0, submits = 0; const presented: string[] = [];
     const pass = { setViewport() {}, setPipeline() {}, setBindGroup() {}, setVertexBuffer() {}, draw() { draws++; }, end() {} };
     const encoder = { beginRenderPass() { return pass; }, finish() { return {}; } };
     const device = { limits: { maxTextureDimension2D: 8192 }, createCommandEncoder() { return encoder; } };
@@ -147,10 +155,11 @@ function executorProbe(dropDraw = false) {
         applyColorSeed() {}, prepareDrawData: () => dropDraw ? null : ({ data: new Float32Array(48), byteLength: 192, vertexCount: 3, topology: 'triangle-list' }),
         uploadVertices: () => 0, resolveTexture: () => null, getDefaultSampler: () => ({}), getWhiteTextureView: () => ({}),
         allocateUniformSlot: () => 0, writeUniforms() {}, getOrCreatePipeline: () => ({}), getOrCreateBindGroup: () => ({}),
-        applyScissor: () => true, resolveFallbackPresentTexture: () => null, encodeClearPass: () => true,
-        blitOffscreenToCanvas() {}, compositeStatsOverlay() {},
+        applyScissor: () => true, encodeClearPass: () => true,
+        blitOffscreenToCanvas() { presented.push('window'); }, compositeStatsOverlay() {},
     }) as OpenGLBackendExecutor;
-    return { e, draws: () => draws, submits: () => submits };
+    Object.assign(backend, { drawTexture() { presented.push('texture'); } });
+    return { e, draws: () => draws, submits: () => submits, presented };
 }
 test('real presenter records before arena reset, seals after notify, and observer does not change submitted work', () => {
     const original = System.getInstance;
@@ -177,10 +186,17 @@ test('real presenter records before arena reset, seals after notify, and observe
     } finally { System.getInstance = original; }
 });
 
+test('a frame without draws shows the window as it is', () => {
+    const ctx = context(), p = executorProbe(), I = ctx.commands.i32; I[0] = GLDrawCommandType.CLEAR; I[CI_CLEAR_MASK] = 0x4000;
+    const textures = new Map([[1, createTexture(1, TextureTarget.D2)]]);
+    p.e.executeFrame({ commands: ctx.commands, vertArena: ctx.vertArena.data, textures });
+    expect([p.presented, p.draws(), p.submits()]).toEqual([['window'], 0, 1]);
+});
+
 test('actual executor proves encoded vs submitted and catches an internally dropped draw', () => {
     const windows: ReturnType<GLWorkWindow['read']>[] = [];
     for (const drop of [false, true]) {
-        const ctx = context(), p = executorProbe(drop), audit = { encodedDraws: 0, encodedVertices: 0, submissions: 0, fallback: false };
+        const ctx = context(), p = executorProbe(drop), audit = { encodedDraws: 0, encodedVertices: 0, submissions: 0 };
         p.e.executeFrame({ commands: ctx.commands, vertArena: ctx.vertArena.data, textures: new Map() }, audit);
         expect(audit.encodedDraws).toBe(p.draws()); expect(audit.submissions).toBe(p.submits());
         expect(audit.encodedDraws).toBe(drop ? 0 : 1); expect(audit.encodedVertices).toBe(drop ? 0 : 3);

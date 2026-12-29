@@ -6,23 +6,14 @@
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { legacyReadbackCounters } from "../../backends/webgpu/shared/gpu-readback";
 import {
-    OpenGLContext, GLDrawCommandType, VERT_FLOATS, applyColorMaterial,
-    CMD_I32, CMD_F32, CI_TYPE,
-    CI_MODE, CI_VERT_OFFSET, CI_VERT_COUNT, CI_FLAGS, CI_OTHER_COLOR_MASKS,
-    CI_TEX_ID0,
-    CI_POLYGON_MODE, CI_STENCIL_FUNC, CI_STENCIL_REF, CI_STENCIL_MASK,
-    CI_STENCIL_FAIL, CI_STENCIL_ZFAIL, CI_STENCIL_ZPASS, CI_STENCIL_WRITE_MASK,
-    CI_SCISSOR_X, CI_SCISSOR_Y, CI_SCISSOR_W, CI_SCISSOR_H, CI_VP_X, CI_VP_Y, CI_VP_W, CI_VP_H,
-    CI_CLEAR_MASK, CI_CLEAR_STENCIL,
-    CF_CLEAR_R, CF_CLEAR_G, CF_CLEAR_B, CF_CLEAR_A, CF_CLEAR_DEPTH,
-    DF_COLOR_MASK_R, DF_SCISSOR, DF_STENCIL_TEST,
+    OpenGLContext, GLDrawCommandType, applyColorMaterial,
+    CMD_I32, CI_VP_X, CI_VP_Y, CI_VP_W, CI_VP_H,
 } from "./context";
 import {
-    GL_LINEAR, GL_COLOR_BUFFER_BIT, GL_DEPTH_BUFFER_BIT, GL_TRIANGLES,
-    GL_STENCIL_BUFFER_BIT, GL_ALWAYS, GL_KEEP, GL_REPLACE,
+    GL_LINEAR,
     GL_PACK_ROW_LENGTH, GL_PACK_SKIP_PIXELS, GL_PACK_SKIP_ROWS,
     GL_INVALID_ENUM, GL_INVALID_VALUE,
-    GL_BLEND, GL_SCISSOR_TEST, GL_LIGHT0,
+    GL_BLEND, GL_LIGHT0,
     GL_COLOR_MATERIAL,
     GL_FOG_MODE, GL_FOG_DENSITY, GL_FOG_START, GL_FOG_END, GL_FOG_COLOR, GL_FOG_COORD, GL_FOG_COORD_SRC, GL_FOG_INDEX, GL_FRAGMENT_DEPTH, GL_EXP, GL_EXP2,
     GL_LIGHT_MODEL_AMBIENT, GL_LIGHT_MODEL_TWO_SIDE,
@@ -50,12 +41,12 @@ import { bitsToF32, bitsToF64 } from "./by-value";
 import { capabilitiesOf } from "./capabilities";
 import { canConvert, encodePixels, packStore, pixelError, pixelLayout } from "./client-pixels";
 import { componentsOf } from "./draw-buffers";
-import { EVERY_OUTPUT, ofEveryOutput, OUTPUT_BITS, writtenComponents, type GLDrawTarget } from "./draw-target";
-import { readImage, readSource, useDrawTarget } from "./framebuffers";
+import { EVERY_OUTPUT, ofEveryOutput } from "./draw-target";
+import { readImage, readSource } from "./framebuffers";
 import { fail } from "./objects";
 import { setUnitCapability } from "./texture-coordinates";
 import { createSelectionExports, setClipPlane } from "./selection";
-import { arenaReserve, changeImmediateMaterial } from "./immediate";
+import { changeImmediateMaterial } from "./immediate";
 
 // ---- Helpers ----
 
@@ -130,76 +121,6 @@ function readF32x3(mem: Uint8Array, ptr: number, out: Float32Array): void {
 }
 
 // ---- Export factory ----
-
-/**
- * Clear colour and/or stencil inside the scissor rectangle using a solid quad.
- * WebGPU can only clear a whole attachment via loadOp, so the region has to be drawn.
- * The quad carries the CLEAR's semantics, not the app's current draw state: no blending,
- * no depth test or write, no alpha test, no cull and no texture. The write masks
- * restrict the affected colour channels and stencil bits. The viewport covers
- * the scissor rectangle.
- */
-function emitScissorClear(ctx: OpenGLContext, mask: number, target: GLDrawTarget): void {
-    const base = arenaReserve(ctx, 6);
-    const arena = ctx.vertArena;
-    const d = arena.data;
-    const r = ctx.clearR, g = ctx.clearG, b = ctx.clearB, a = ctx.clearA;
-    const xy = [-1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1];
-    for (let v = 0; v < 6; v++) {
-        const o = base + v * VERT_FLOATS;
-        d[o] = xy[v * 2]; d[o + 1] = xy[v * 2 + 1]; d[o + 2] = 0; d[o + 3] = 1;
-        d[o + 4] = r; d[o + 5] = g; d[o + 6] = b; d[o + 7] = a;
-        d[o + 8] = 0; d[o + 9] = 0; d[o + 10] = 1;
-        d[o + 11] = 0; d[o + 12] = 0; d[o + 13] = 0; d[o + 14] = 0;
-        d[o + 15] = 0; d[o + 16] = 0; d[o + 17] = 0;
-    }
-    arena.used = base + 6 * VERT_FLOATS;
-
-    const written = mask & GL_COLOR_BUFFER_BIT ? writtenComponents(ctx, target) : 0;
-    let flags = DF_SCISSOR | (written & 15) * DF_COLOR_MASK_R;
-    if (mask & GL_STENCIL_BUFFER_BIT) flags |= DF_STENCIL_TEST;
-
-    const stream = ctx.commands;
-    const idx = stream.alloc(GLDrawCommandType.DRAW);
-    const I = stream.i32;
-    const i = idx * CMD_I32;
-    // alloc() does not clear the record — it hands back a recycled ring slot and expects the
-    // emitter to write every field its command type reads. This one writes far fewer fields
-    // than a real draw, so anything left over would come from whatever draw held the slot last
-    // frame: a stale CI_TEX_ID0 samples the clear through that texture, a stale
-    // CI_POLYGON_MODE turns it into a wireframe X. Zero first, then write what a clear means.
-    I.fill(0, i, i + CMD_I32);
-    stream.f32.fill(0, idx * CMD_F32, (idx + 1) * CMD_F32);
-    I[i + CI_TYPE] = GLDrawCommandType.DRAW;
-    I[i + CI_MODE] = GL_TRIANGLES;
-    I[i + CI_VERT_OFFSET] = base;
-    I[i + CI_VERT_COUNT] = 6;
-    I[i + CI_FLAGS] = flags;
-    I[i + CI_OTHER_COLOR_MASKS] = written >>> OUTPUT_BITS;
-    if (flags & DF_STENCIL_TEST) {
-        I[i + CI_STENCIL_FUNC] = GL_ALWAYS;
-        I[i + CI_STENCIL_REF] = ctx.clearStencil & 0xff;
-        I[i + CI_STENCIL_MASK] = 0xff;
-        I[i + CI_STENCIL_FAIL] = GL_KEEP;
-        I[i + CI_STENCIL_ZFAIL] = GL_KEEP;
-        I[i + CI_STENCIL_ZPASS] = GL_REPLACE;
-        I[i + CI_STENCIL_WRITE_MASK] = ctx.stencilWriteMask & 0xff;
-    }
-    I[i + CI_SCISSOR_X] = ctx.scissorX;
-    I[i + CI_SCISSOR_Y] = ctx.scissorY;
-    I[i + CI_SCISSOR_W] = ctx.scissorW;
-    I[i + CI_SCISSOR_H] = ctx.scissorH;
-    I[i + CI_VP_X] = ctx.scissorX;
-    I[i + CI_VP_Y] = ctx.scissorY;
-    I[i + CI_VP_W] = ctx.scissorW;
-    I[i + CI_VP_H] = ctx.scissorH;
-    ctx.frameSnapshot.drawCalls++;
-    ctx.frameSnapshot.vertexCount += 6;
-}
-
-/** What glClear cannot clear, because the target has no such buffer. */
-const missingBuffers = ({ outputSet, hasDepth, hasStencil }: GLDrawTarget): number =>
-    (outputSet ? 0 : GL_COLOR_BUFFER_BIT) | (hasDepth ? 0 : GL_DEPTH_BUFFER_BIT) | (hasStencil ? 0 : GL_STENCIL_BUFFER_BIT);
 
 export function setViewport(ctx: OpenGLContext, x: number, y: number, w: number, h: number): void {
     ctx.viewportX = x;
@@ -492,56 +413,6 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
             ctx.viewportFromGuest = true;
             return 0;
         },
-
-        // Clear
-        glClear: (_c, _m, args) => {
-            // Selection/feedback passes must not modify the framebuffer. Picking
-            // code may clear after the visible scene; emitting that clear here
-            // would erase it even though its non-rendering draws are suppressed.
-            if (ctx.renderMode !== GL_RENDER) return 0;
-            const target = useDrawTarget(ctx);
-            if (!target) return 0;
-            let clearMask = args[0] & ~missingBuffers(target);
-            if (ctx.enableFlags.has(GL_SCISSOR_TEST)) {
-                if (ctx.scissorW <= 0 || ctx.scissorH <= 0) return 0;
-                const scissoredMask = clearMask & (GL_COLOR_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
-                if (scissoredMask) {
-                    if ((scissoredMask & GL_COLOR_BUFFER_BIT) || (ctx.stencilWriteMask & 0xff)) {
-                        emitScissorClear(ctx, scissoredMask, target);
-                    }
-                    clearMask &= ~scissoredMask;
-                }
-            }
-            if (!clearMask) return 0;
-            const stream = ctx.commands;
-            const idx = stream.alloc(GLDrawCommandType.CLEAR);
-            const i = idx * CMD_I32;
-            const f = idx * CMD_F32;
-            stream.i32[i + CI_CLEAR_MASK] = clearMask;
-            stream.i32[i + CI_CLEAR_STENCIL] = ctx.clearStencil | 0;
-            stream.f32[f + CF_CLEAR_R] = ctx.clearR;
-            stream.f32[f + CF_CLEAR_G] = ctx.clearG;
-            stream.f32[f + CF_CLEAR_B] = ctx.clearB;
-            stream.f32[f + CF_CLEAR_A] = ctx.clearA;
-            stream.f32[f + CF_CLEAR_DEPTH] = ctx.clearDepth;
-            ctx.frameSnapshot.clearCalls++;
-            return 0;
-        },
-
-        glClearColor: (_c, _m, args) => {
-            ctx.clearR = bitsToF32(args[0]);
-            ctx.clearG = bitsToF32(args[1]);
-            ctx.clearB = bitsToF32(args[2]);
-            ctx.clearA = bitsToF32(args[3]);
-            return 0;
-        },
-
-        glClearDepth: (_c, _m, args) => {
-            ctx.clearDepth = bitsToF64(args[0], args[1]);
-            return 0;
-        },
-
-        glClearStencil: (_c, _m, args) => { ctx.clearStencil = args[0] | 0; return 0; },
 
         // Color mask
         glColorMask: (_c, _m, args) => {

@@ -3,11 +3,12 @@ import {
     CMD_I32, CMD_F32, VERT_FLOATS, GLDrawCommandType, CI_TYPE, CI_VERT_OFFSET,
     CI_VERT_COUNT, CI_FLAGS, CI_SCISSOR_X, CI_VP_X, DF_FOG, CI_PROGRAM_PIPELINE, CI_PROGRAM_FIRST, CI_PROGRAM_COUNT,
     CI_PROGRAM_BASE, CI_PROGRAM_INSTANCES, CI_PROGRAM_INDEX_SIZE, CI_STENCIL_REF, CF_ALPHA_REF, CF_PROGRAM_BLEND_COLOR, CF_DEPTH_RANGE_NEAR,
-    CF_DEPTH_RANGE_FAR, CI_COPY_TEX_SOURCE_IMAGE, CI_TARGET_OUTPUTS, CI_TARGET_OUTPUT_COUNT, CI_BLIT_DEPTH_IMAGE, type OpenGLContext,
+    CF_DEPTH_RANGE_FAR, CI_COPY_TEX_SOURCE_IMAGE, CI_TARGET_OUTPUTS, CI_TARGET_OUTPUT_COUNT, CI_BLIT_DEPTH_IMAGE, CI_CLEAR_COMPONENTS, CI_CLEAR_MASK, CI_CLEAR_STENCIL,
+    CI_CLEAR_STENCIL_MASK, CLEAR_PART, type OpenGLContext,
 } from './context';
 
 export interface GLWorkExecutorAudit {
-    encodedDraws: number; encodedVertices: number; submissions: number; fallback: boolean;
+    encodedDraws: number; encodedVertices: number; submissions: number;
 }
 export interface GLCounterSample { value: number | null; unavailable: string | null; }
 export interface GLWorkFrame extends GLWorkExecutorAudit {
@@ -85,8 +86,11 @@ function canonical(ctx: OpenGLContext, hash: boolean) {
             // The program's number depends on what was linked before, the rest of the description does not.
             for (const word of pipelines!.get(I[i + CI_PROGRAM_PIPELINE]!)!.subarray(1)) h.add(word);
         } else if (h && type === GLDrawCommandType.CLEAR) {
-            h.add(I[i + 1]!); h.add(I[i + 2]!);
+            h.add(I[i + CI_CLEAR_MASK]!); h.add(I[i + CI_CLEAR_STENCIL]!);
             for (let k = 0; k < 5; k++) h.add(fb![f + k]!);
+            if (!(I[i + CI_CLEAR_MASK]! & CLEAR_PART)) continue;
+            h.add(I[i + CI_CLEAR_COMPONENTS]!); h.add(I[i + CI_CLEAR_STENCIL_MASK]!);
+            for (let k = 0; k < 4; k++) h.add(I[i + CI_SCISSOR_X + k]!);
         } else if (h && type === GLDrawCommandType.COPY_TEX_IMAGE) {
             for (let k = 1; k <= CI_COPY_TEX_SOURCE_IMAGE; k++) h.add(I[i + k]!);
         } else if (h && type === GLDrawCommandType.TARGET) {
@@ -137,7 +141,7 @@ export class GLWorkWindow {
         try {
             const work = canonical(ctx, this.hashing);
             const row: GLWorkFrame = { frame: ctx.frameId, hostSerialBefore: hostSerial, hostSerialAfter: null,
-                ...work, encodedDraws: 0, encodedVertices: 0, submissions: 0, fallback: false,
+                ...work, encodedDraws: 0, encodedVertices: 0, submissions: 0,
                 executorCalled: false, returned: false, error: null,
                 counterBegin: this.counterAddress === null ? null : counter(ctx, this.counterAddress), counterEnd: null };
             this.counterContext = ctx;
@@ -201,7 +205,7 @@ export function compareGLWorkDigests(a: ReturnType<GLWorkWindow['read']>, b: Ret
     if (a.status !== 'complete' || b.status !== 'complete') failures.push('both windows must be complete');
     if (!a.hashing || !b.hashing) failures.push('canonical hashing must be enabled in both windows');
     if (a.frames.length === 0 || a.frames.length !== b.frames.length) failures.push('nonempty frame counts differ');
-    const fields = ['commands', 'draws', 'vertices', 'digest', 'encodedDraws', 'encodedVertices', 'submissions', 'fallback'] as const;
+    const fields = ['commands', 'draws', 'vertices', 'digest', 'encodedDraws', 'encodedVertices', 'submissions'] as const;
     for (let f = 0; f < Math.min(a.frames.length, b.frames.length); f++) {
         const x = a.frames[f]!, y = b.frames[f]!;
         for (const k of fields) if (x[k] !== y[k]) failures.push('frame ' + f + ': ' + k + ' differs');

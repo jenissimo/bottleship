@@ -10,7 +10,7 @@ import {
 import { baseInternalFormat, internalFormatHasAlpha, writeBorder, type BaseFormat } from "../../../modules/opengl32/texture";
 import { isPatch, type GLTextureChanges, type GLTextureDefinition, type GLTexturePatch } from "../../../modules/opengl32/texture-changes";
 import {
-    isRendererOnly, keepTexels, levelsInUse, mipChainOf, parametersOf, placeInChain, sameChain, samplingFlags, TextureTarget,
+    isRendererOnly, keepTexels, levelsInUse, mipChainOf, parametersOf, placeInChain, sameChain, samplingFlags,
     type GLTextureImage, type GLTextureObject, type GLTextureParameters, type MipChain,
 } from "../../../modules/opengl32/texture-object";
 import { copySize, DEPTH_LAYOUT, isBlocks, rowBytes, rowCount, unpackTexels, writeRectangle, type TexelLayout } from "../../../modules/opengl32/texel-layout";
@@ -178,12 +178,6 @@ export class TextureStore {
             return null;
         }
         return { stored, image };
-    }
-
-    /** The image at the base level, whether the texture is complete or not. */
-    baseImage(object: GLTextureObject): { view: GPUTextureView; width: number; height: number } | null {
-        const stored = object.target === TextureTarget.CUBE ? null : this.update(object), image = object.images[object.baseLevel];
-        return stored && image ? { view: this.view(stored, object.baseLevel - stored.chain.first, 1), width: image.width, height: image.height } : null;
     }
 
     /** RGBA8 of an image, or of a part of it. Null for depth and samples, and for blocks as well: nothing here ever writes those, so the front has them. */

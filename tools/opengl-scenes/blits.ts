@@ -7,7 +7,7 @@ import { FLAT, PLACE, type Scene } from "./scenes";
 /** Every pixel has a colour of its own. */
 const PATTERN = "out vec4 result; void main() { result = vec4(gl_FragCoord.xy / 48.0, fract((gl_FragCoord.x + gl_FragCoord.y * 3.0) / 8.0), fract(gl_FragCoord.x / 5.0)); }";
 /** Edges that cross pixels, in front of what is at 0.5. */
-const SLANTED = "in vec2 position; uniform vec4 place; void main() { gl_Position = vec4(position.x * place.x + position.y * place.y, position.y * place.x - position.x * place.y, place.z, 1.0); }";
+export const SLANTED = "in vec2 position; uniform vec4 place; void main() { gl_Position = vec4(position.x * place.x + position.y * place.y, position.y * place.x - position.x * place.y, place.z, 1.0); }";
 
 function patterned(gl: SceneGL, width: number, height: number): { picture: WebGLTexture; object: WebGLFramebuffer } {
     const picture = image(gl, width, height), object = drawInto(gl, picture, width, height);
@@ -25,7 +25,7 @@ function samples(gl: SceneGL, format: number, width: number, height: number, cou
     return name;
 }
 /** A bound object whose images have four samples. */
-function sampled(gl: SceneGL, width: number, height: number, format: number = gl.RGBA8, depth = true): WebGLFramebuffer {
+export function sampled(gl: SceneGL, width: number, height: number, format: number = gl.RGBA8, depth = true): WebGLFramebuffer {
     const object = drawInto(gl, null, width, height);
     gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, samples(gl, format, width, height));
     if (depth) gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.RENDERBUFFER, samples(gl, gl.DEPTH24_STENCIL8, width, height));

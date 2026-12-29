@@ -18,6 +18,7 @@ import { ProgramRenderer, type TextureSource } from "./program-renderer";
 import { TextureStore, type DrawTexture, type StoredImage } from "./texture-store";
 import { canSample, OpenGLPasses, writesTo, type PassTarget } from "./opengl-passes";
 import { BlitPart, OpenGLBlitter, type BlitSource } from "./opengl-blit";
+import { OpenGLClearer } from "./opengl-clear";
 import { EmulatorConfig } from "../../../core/emulator-config-manager";
 import { registerBackendQualitySupport } from "../shared/quality-capabilities";
 import { resolveInternalScaleFactor } from "../shared/internal-resolution";
@@ -33,7 +34,7 @@ import {
     CI_FOG_MODE, CI_POLYGON_MODE, CI_STENCIL_FUNC, CI_STENCIL_REF, CI_STENCIL_MASK,
     CI_STENCIL_FAIL, CI_STENCIL_ZFAIL, CI_STENCIL_ZPASS, CI_STENCIL_WRITE_MASK,
     CI_SCISSOR_X, CI_SCISSOR_Y, CI_SCISSOR_W, CI_SCISSOR_H, CI_VP_X, CI_VP_Y, CI_VP_W, CI_VP_H,
-    CI_CLEAR_MASK, CI_CLEAR_STENCIL, CI_PROGRAM_COUNT, CI_PROGRAM_INSTANCES,
+    CI_PROGRAM_COUNT, CI_PROGRAM_INSTANCES,
     CI_COPY_TEX_ID, CI_COPY_TEX_FLAGS, CI_COPY_TEX_FORMAT, CI_COPY_TEX_X, CI_COPY_TEX_Y,
     CI_COPY_TEX_W, CI_COPY_TEX_H, CI_COPY_TEX_DST_X, CI_COPY_TEX_DST_Y, CI_COPY_TEX_IMAGE,
     CI_COPY_TEX_SOURCE_ID, CI_COPY_TEX_SOURCE_IMAGE, COPY_FROM_IMAGE, COPY_REPLACING,
@@ -47,7 +48,6 @@ import {
     COMBINER_FN_INTERPOLATE, COMBINER_FN_SUBTRACT, COMBINER_FN_DOT3_RGB, COMBINER_FN_DOT3_RGBA,
     COMBINER_SRC_CONSTANT, COMBINER_SRC_PRIMARY, COMBINER_SRC_PREVIOUS,
     COMBINER_OP_ONE_MINUS_SRC_COLOR, COMBINER_OP_SRC_ALPHA, COMBINER_OP_ONE_MINUS_SRC_ALPHA,
-    CF_CLEAR_R, CF_CLEAR_G, CF_CLEAR_B, CF_CLEAR_A, CF_CLEAR_DEPTH,
     DF_DEPTH_TEST, DF_DEPTH_MASK, DF_BLEND, DF_ALPHA_TEST, DF_CULL, DF_FOG, DF_POLYGON_STIPPLE,
     DF_COLOR_MASK_R, DF_STENCIL_TEST, DF_SCISSOR, DF_COVERAGE_SHIFT, DF_OTHER_BLENDS_SHIFT,
 } from "../../../modules/opengl32/context";
@@ -58,11 +58,9 @@ import {
     GL_BACK,
     GL_BLEND,
     GL_CCW,
-    GL_COLOR_BUFFER_BIT,
     GL_COMBINE,
     GL_CW,
     GL_DECAL,
-    GL_DEPTH_BUFFER_BIT,
     GL_EQUAL,
     GL_EXP,
     GL_EXP2,
@@ -82,12 +80,11 @@ import {
     GL_POINT,
     GL_POINTS,
     GL_REPLACE,
-    GL_STENCIL_BUFFER_BIT,
     MAX_DRAW_BUFFERS,
 } from "../../../modules/opengl32/constants";
 import { borderFunction, SWIZZLE_FUNCTION, TEXTURE_FLAG } from "../../../modules/opengl32/glsl/helpers";
 import { baseInternalFormat, BaseFormat, internalFormatHasAlpha } from "../../../modules/opengl32/texture";
-import { BORDER_FLAGS, TextureTarget, type GLTextureObject } from "../../../modules/opengl32/texture-object";
+import { BORDER_FLAGS } from "../../../modules/opengl32/texture-object";
 import { Logger, LogCategory } from "../../../core/logger";
 import { WebGPUBackend } from "../webgpu-backend";
 import { statsOverlay } from "../../../core/stats-overlay";
@@ -127,6 +124,7 @@ export class OpenGLBackendExecutor {
     private programs: ProgramRenderer | null = null;
     private textures: TextureStore | null = null;
     private blitter: OpenGLBlitter | null = null;
+    private clearer: OpenGLClearer | null = null;
 
     private offscreenTexture: GPUTexture | null = null;
     private offscreenView: GPUTextureView | null = null;
@@ -364,6 +362,7 @@ export class OpenGLBackendExecutor {
         this.copyTexUniformCursor = 0;
         this.vertexUploadCursor = 0;
         if (this.blitter?.device !== device) this.blitter = null;
+        if (this.clearer?.device !== device) this.clearer = null;
         this.blitter?.begin();
 
         this.applyColorSeed(queue, renderW, renderH);
@@ -380,7 +379,6 @@ export class OpenGLBackendExecutor {
         const passes = new OpenGLPasses(encoder, windowTarget, () => this.programs?.newPass());
         /** Where the record of the images is that draws write to, -1 for the window. */
         let imageRecord = -1;
-        let drawsIssued = 0;
 
         const stream = input.commands;
         const I = stream.i32;
@@ -404,10 +402,9 @@ export class OpenGLBackendExecutor {
             const f = c * CMD_F32;
             switch (I[i + CI_TYPE]) {
                 case GLDrawCommandType.CLEAR: {
-                    passes.clear(
-                        I[i + CI_CLEAR_MASK] >>> 0, F[f + CF_CLEAR_R], F[f + CF_CLEAR_G], F[f + CF_CLEAR_B], F[f + CF_CLEAR_A],
-                        F[f + CF_CLEAR_DEPTH], I[i + CI_CLEAR_STENCIL] >>> 0,
-                    );
+                    this.clearer ??= new OpenGLClearer(device);
+                    this.clearer.clear(passes, stream, c);
+                    this.programs?.newPass();
                     break;
                 }
                 case GLDrawCommandType.TARGET: {
@@ -499,7 +496,6 @@ export class OpenGLBackendExecutor {
                     pass.setVertexBuffer(0, this.vertexBuffer!, vertexOffset, prepared.byteLength);
                     pass.draw(prepared.vertexCount, 1, 0, 0);
                     if (audit) { audit.encodedDraws++; audit.encodedVertices += prepared.vertexCount; }
-                    drawsIssued++;
                     break;
                 }
                 case GLDrawCommandType.PROGRAM_DRAW: {
@@ -511,7 +507,6 @@ export class OpenGLBackendExecutor {
                     if (!this.applyViewport(pass, I, i, target)) break;
                     if (!this.programs?.draw(pass, stream, c, programTextures)) break;
                     if (audit) { audit.encodedDraws++; audit.encodedVertices += I[i + CI_PROGRAM_COUNT] * I[i + CI_PROGRAM_INSTANCES]; }
-                    drawsIssued++;
                     break;
                 }
                 case GLDrawCommandType.COPY_TEX_IMAGE: {
@@ -526,7 +521,6 @@ export class OpenGLBackendExecutor {
                     this.blitter ??= new OpenGLBlitter(device);
                     this.blitter.blit(passes, target, I, i, part => this.blitSource(textures, passes.open, I, i, part, target, windowTarget));
                     this.programs?.newPass();
-                    drawsIssued++;
                     break;
                 }
                 case GLDrawCommandType.VIEWPORT:
@@ -541,42 +535,7 @@ export class OpenGLBackendExecutor {
 
         this.flushCopyTexUniforms(queue);
 
-        // Compatibility path:
-        // some legacy GL apps update textures every frame but geometry command stream
-        // may be missing due partial list/FFP emulation gaps. If no draws were issued,
-        // present the most relevant GL texture directly to avoid a hard black screen.
-        if (presentToCanvas && drawsIssued === 0 && !this.offscreenBatchPending) {
-            const fallbackTex = this.resolveFallbackPresentTexture(textures, input.textures);
-            if (fallbackTex) {
-                const targetView = context.getCurrentTexture().createView();
-                this.backend.drawTexture(
-                    fallbackTex.view,
-                    targetView,
-                    encoder,
-                    true,
-                    screenW,
-                    screenH,
-                    { r: 0, g: 0, b: 0, a: 1 },
-                    undefined,
-                    { srcW: fallbackTex.width, srcH: fallbackTex.height, outW: screenW, outH: screenH, toCanvas: true },
-                );
-                this.compositeStatsOverlay(targetView, encoder);
-                queue.submit([encoder.finish()]);
-                if (audit) { audit.submissions++; audit.fallback = true; }
-                this.offscreenInitialized = false;
-                Logger.log(
-                    LogCategory.SYSTEM,
-                    `OpenGL fallback present: tex=${fallbackTex.id} ${fallbackTex.width}x${fallbackTex.height} draws=0 ` +
-                    `cmds=${stream.count} [${this.summarizeCommands(stream)}]`,
-                );
-                return true;
-            }
-        }
-
-        if (!windowTarget.hasColor) {
-            passes.use(windowTarget);
-            passes.clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT, 0, 0, 0, 1, 1, 0);
-        }
+        passes.fill(windowTarget);
 
         this.offscreenInitialized = windowTarget.hasColor;
         this.depthStencilInitialized = windowTarget.hasDepthStencil;
@@ -888,38 +847,6 @@ export class OpenGLBackendExecutor {
             totalVertices += count;
         }
         return Math.max(1, totalVertices * VERTEX_BYTE_STRIDE);
-    }
-
-    private summarizeCommands(stream: GLCommandStream): string {
-        const I = stream.i32;
-        const parts: string[] = [];
-        for (let c = 0; c < stream.count; c++) {
-            const i = c * CMD_I32;
-            switch (I[i + CI_TYPE]) {
-                case GLDrawCommandType.CLEAR:
-                    parts.push(`CLEAR(m=0x${(I[i + CI_CLEAR_MASK] >>> 0).toString(16)})`);
-                    break;
-                case GLDrawCommandType.VIEWPORT:
-                    parts.push(`VP(${I[i + CI_VP_W]}x${I[i + CI_VP_H]})`);
-                    break;
-                case GLDrawCommandType.SCISSOR:
-                    parts.push('SCISSOR');
-                    break;
-                case GLDrawCommandType.DRAW:
-                    parts.push(`DRAW(v=${I[i + CI_VERT_COUNT]})`);
-                    break;
-                case GLDrawCommandType.BLIT:
-                    parts.push('BLIT');
-                    break;
-                case GLDrawCommandType.TARGET:
-                    parts.push(`TARGET(${I[i + CI_TARGET_WIDTH]}x${I[i + CI_TARGET_HEIGHT]})`);
-                    break;
-                default:
-                    parts.push(`?${I[i + CI_TYPE]}`);
-                    break;
-            }
-        }
-        return parts.join(',');
     }
 
     private ensureUniformCapacity(device: GPUDevice, drawCount: number): void {
@@ -1297,19 +1224,6 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         return image && { ...image, scale: 1, bottomUp: true, mustCopy: writesTo(target, id, index, index + 1) };
     }
 
-    private resolveFallbackPresentTexture(
-        store: TextureStore, textures: ReadonlyMap<number, GLTextureObject>,
-    ): { id: number; view: GPUTextureView; width: number; height: number } | null {
-        // Texture 1 is common for simple fixed-function video quads; otherwise the one that changed last.
-        const hasPicture = (texture: GLTextureObject): boolean => texture.id > 0 && texture.target !== TextureTarget.CUBE && !!texture.images[texture.baseLevel];
-        let best = textures.get(1);
-        if (!best || !hasPicture(best)) {
-            best = undefined;
-            for (const texture of textures.values()) if (hasPicture(texture) && (!best || texture.version > best.version)) best = texture;
-        }
-        const image = best && store.baseImage(best);
-        return image ? { id: best!.id, ...image } : null;
-    }
     private getWhiteTextureView(device: GPUDevice, queue: GPUQueue): GPUTextureView | null {
         if (this.whiteTextureView) return this.whiteTextureView;
         this.whiteTexture = device.createTexture({
