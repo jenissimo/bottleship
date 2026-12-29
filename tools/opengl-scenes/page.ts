@@ -4,6 +4,7 @@ import type { WebGPUBackend } from "../../src/worker/backends/webgpu/webgpu-back
 import { ASSEMBLY_PROGRAMS } from "./assembly-programs";
 import { FIXED_FUNCTIONS } from "./fixed-functions";
 import { BLITS } from "./blits";
+import { DRAW_BUFFERS } from "./draw-buffers";
 import { FRAMEBUFFERS, intoImages } from "./framebuffers";
 import { guestGL, referenceGL, SIZE, type ExecutorKind } from "./guest-gl";
 import { SCENES, type Scene } from "./scenes";
@@ -82,15 +83,17 @@ async function run(): Promise<unknown> {
     const adapter = await navigator.gpu?.requestAdapter();
     if (!adapter) throw new Error("no WebGPU adapter");
     const compression = "texture-compression-bc", hasBlocks = adapter.features.has(compression);
-    const device = await adapter.requestDevice({ requiredFeatures: hasBlocks ? [compression] : [] });
+    // Eight targets of eight bytes for each sample.
+    const bytes = Math.min(adapter.limits.maxColorAttachmentBytesPerSample, 64);
+    const device = await adapter.requestDevice({ requiredFeatures: hasBlocks ? [compression] : [], requiredLimits: { maxColorAttachmentBytesPerSample: bytes } });
     const context = new OffscreenCanvas(SIZE, SIZE).getContext("webgpu")!;
     context.configure({ device, format: FORMAT });
     const backendWith = (supportsBC: boolean): WebGPUBackend => ({
         getDevice: () => device, getContext: () => context, getQueue: () => device.queue, getFormat: () => FORMAT, supportsBC: () => supportsBC,
-        getMaxTextureSize: () => device.limits.maxTextureDimension2D,
+        getMaxTextureSize: () => device.limits.maxTextureDimension2D, getMaxDrawBuffers: () => bytes / 8,
     }) as unknown as WebGPUBackend;
     const results: { name: string; problems: string[] }[] = [];
-    for (const scene of [...SCENES, ...TEXTURE_CHANGES, ...TEXTURE_LEVELS, ...TEXTURE_FORMATS, ...ASSEMBLY_PROGRAMS, ...FIXED_FUNCTIONS, ...WINDOW_PIXELS, ...FRAMEBUFFERS, ...BLITS, ...INTO_IMAGES, ...IN_PLAIN_CONTEXTS, ...OTHER_WAYS]) {
+    for (const scene of [...SCENES, ...TEXTURE_CHANGES, ...TEXTURE_LEVELS, ...TEXTURE_FORMATS, ...ASSEMBLY_PROGRAMS, ...FIXED_FUNCTIONS, ...WINDOW_PIXELS, ...FRAMEBUFFERS, ...BLITS, ...DRAW_BUFFERS, ...INTO_IMAGES, ...IN_PLAIN_CONTEXTS, ...OTHER_WAYS]) {
         const problems: string[] = [];
         try {
             const want = reference(scene);

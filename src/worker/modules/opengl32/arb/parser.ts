@@ -41,10 +41,11 @@ const STAGE_WORDS: Readonly<Record<ShaderStage, readonly string[]>> = {
 
 const POSITION_INVARIANT = "ARB_position_invariant";
 const SHADOW = "ARB_fragment_program_shadow";
+const DRAW_BUFFERS = "ARB_draw_buffers";
 const FOG = ["ARB_fog_linear", "ARB_fog_exp", "ARB_fog_exp2"];
 /** The members of a group exclude each other. */
 const OPTIONS: Readonly<Record<ShaderStage, readonly (readonly string[])[]>> = {
-    vertex: [[POSITION_INVARIANT]], fragment: [[SHADOW], FOG, ["ARB_precision_hint_fastest", "ARB_precision_hint_nicest"]],
+    vertex: [[POSITION_INVARIANT]], fragment: [[SHADOW], [DRAW_BUFFERS], FOG, ["ARB_precision_hint_fastest", "ARB_precision_hint_nicest"]],
 };
 /** Instructions of the limit that an option takes for itself. */
 const OPTION_COST: Readonly<Record<string, number>> = { [POSITION_INVARIANT]: 4, ARB_fog_linear: 2, ARB_fog_exp: 3, ARB_fog_exp2: 4 };
@@ -119,6 +120,8 @@ export class AssemblyParser {
     private readonly body: Statement[] = [];
     private readonly globals: Variable[] = [];
     private readonly builtins = new Map<string, Variable>();
+    /** Whether a program with ARB_draw_buffers names its first colour, the only one that takes fog. */
+    private firstColor = false;
     private readonly declared = new Set<Variable>();
     private readonly attributes = new Map<string, Expr>();
     /** For each vertex attribute in use, whether by its number: its two names exclude each other. */
@@ -315,7 +318,14 @@ export class AssemblyParser {
         tokens.expect(".");
         const whole = (name: string): Result => ({ kind: "result", target: read(this.builtin(name)), component: null });
         const single = (name: string, component: number): Result => ({ ...whole(name), component });
-        if (this.stage === "fragment") return tokens.oneOf(["color", "depth"]) === "color" ? whole("gl_FragColor") : single("gl_FragDepth", 2);
+        if (this.stage === "fragment") {
+            if (tokens.oneOf(["color", "depth"]) === "depth") return single("gl_FragDepth", 2);
+            if (!this.options.has(DRAW_BUFFERS)) return whole("gl_FragColor");
+            const output = tokens.optionalIndex(DEFAULT_LIMITS.MaxDrawBuffers, "draw buffer"), colors = this.builtin("gl_FragData");
+            colors.maxIndex = Math.max(colors.maxIndex, output);
+            this.firstColor ||= output === 0;
+            return { kind: "result", target: element(colors, integer(output), VEC4), component: null };
+        }
         const items = ["color", "fogcoord", "pointsize", "texcoord"] as const;
         switch (tokens.oneOf(this.options.has(POSITION_INVARIANT) ? items : ["position", ...items] as const)) {
             case "position": return whole("gl_Position");
@@ -565,7 +575,8 @@ export class AssemblyParser {
             this.store(read(this.builtin("gl_Position")), binary("*", matrix, read(this.builtin("gl_Vertex")), VEC4));
         }
         const fog = FOG.find(name => this.options.has(name));
-        if (fog && this.builtins.has("gl_FragColor")) this.applyFog(fog);
+        if (fog && this.builtins.has("gl_FragColor")) this.applyFog(fog, read(this.builtin("gl_FragColor")));
+        if (fog && this.firstColor) this.applyFog(fog, element(this.builtin("gl_FragData"), integer(0), VEC4));
         const coordinates = this.builtins.get("gl_TexCoord");
         if (coordinates) coordinates.type = { kind: "array", element: VEC4, length: coordinates.maxIndex + 1 };
         if (this.sources.length) {
@@ -586,14 +597,13 @@ export class AssemblyParser {
     }
 
     /** Blends the clamped colour with the fog colour, as the fixed-function pipeline does after texturing. */
-    private applyFog(option: string): void {
+    private applyFog(option: string, color: Expr): void {
         const rgb = [0, 1, 2];
         const coordinate = read(this.builtin("gl_FogFragCoord"));
         const params = this.parameterValue(stateSource("fog.params"));
         const depth = binary("*", swizzle(params, [0]), coordinate);
         const factor = option === "ARB_fog_linear" ? binary("*", binary("-", swizzle(params, [2]), coordinate), swizzle(params, [3]))
             : call("exp", FLOAT, negate(option === "ARB_fog_exp" ? depth : binary("*", depth, depth)));
-        const color = read(this.builtin("gl_FragColor"));
         this.store(color, this.saturated(color));
         const fogColor = this.parameterValue(stateSource("fog.color"));
         this.store(swizzle(color, rgb), call("mix", VEC3, swizzle(fogColor, rgb), swizzle(color, rgb), this.saturated(factor)));

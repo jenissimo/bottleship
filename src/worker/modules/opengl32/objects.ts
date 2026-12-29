@@ -6,7 +6,7 @@ import type { GLClientAttributeStack } from "./attribute-stack";
 import type { GLArrayPointer, OpenGLContext } from "./context";
 import { guestViews } from "./client-arrays";
 import {
-    GL_BACK, GL_COLOR_ATTACHMENT0, GL_FLOAT, GL_NO_ERROR, GL_UNSIGNED_BYTE, MAX_COLOR_ATTACHMENTS, MAX_TEXTURE_COORDS, MAX_UNIFORM_BUFFER_BINDINGS, MAX_VERTEX_ATTRIBS,
+    GL_BACK, GL_COLOR_ATTACHMENT0, GL_FLOAT, GL_NONE, GL_NO_ERROR, GL_UNSIGNED_BYTE, MAX_COLOR_ATTACHMENTS, MAX_DRAW_BUFFERS, MAX_TEXTURE_COORDS, MAX_UNIFORM_BUFFER_BINDINGS, MAX_VERTEX_ATTRIBS,
 } from "./constants";
 import { WINDOW_TARGET, type GLAttachment, type GLDrawTarget } from "./draw-target";
 import type { GLExecutable } from "./uniforms";
@@ -111,8 +111,8 @@ export interface GLFramebuffer {
     readonly color: (GLAttachment | null)[];
     depth: GLAttachment | null;
     stencil: GLAttachment | null;
-    /** glDrawBuffer and glReadBuffer of this object; the context shows those of the bound ones. */
-    drawBuffer: number;
+    /** glDrawBuffers, by output, and glReadBuffer of this object; the context shows those of the bound ones. */
+    readonly drawBuffers: Int32Array;
     readBuffer: number;
     /** What draws write to, null after a change until something asks. */
     target: GLDrawTarget | null;
@@ -193,11 +193,14 @@ export function createVertexArray(name: number): GLVertexArray {
     };
 }
 
+/** Buffers of the outputs when only the first one has any. */
+export const drawBuffersOf = (first: number): Int32Array => Int32Array.from({ length: MAX_DRAW_BUFFERS }, (_, output) => output ? GL_NONE : first);
+
 export function createFramebuffer(name: number): GLFramebuffer {
     const buffer = name ? GL_COLOR_ATTACHMENT0 : GL_BACK;
     return {
         name, color: Array.from({ length: MAX_COLOR_ATTACHMENTS }, () => null), depth: null, stencil: null,
-        drawBuffer: buffer, readBuffer: buffer, target: name ? null : WINDOW_TARGET,
+        drawBuffers: drawBuffersOf(buffer), readBuffer: buffer, target: name ? null : WINDOW_TARGET,
     };
 }
 

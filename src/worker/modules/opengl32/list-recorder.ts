@@ -89,6 +89,7 @@ function extentsOf(name: string): readonly Extent[] | null {
     switch (name) {
         case "glCallLists": return [[2, args => args[0] * (LIST_NAME_SIZE[args[1] - 0x1400] ?? 0)]];
         case "glClipPlane": return [[1, 32]];
+        case "glDrawBuffers": return [[1, args => args[0] * 4]];
         case "glProgramStringARB": return [[3, args => args[2]]];
         case "glEdgeFlagv": return [[0, 1]];
         case "glPrioritizeTextures": return [[1, args => args[0] * 4], [2, args => args[0] * 4]];

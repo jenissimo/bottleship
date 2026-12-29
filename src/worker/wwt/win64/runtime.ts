@@ -21,7 +21,7 @@ export function installWin64Runtime(machine: Win64Machine, system: System, scree
     const threads = new Win64Threads(machine, handles, wake);
     const files = installWin64Files(machine, system, handles, threads.guest);
     const network = installWin64Winsock(machine, system, threads.guest, handles, heap);
-    installWin64Crypt32(machine, system, handles, heap);
+    installWin64Crypt32(machine, system, threads.guest, heap);
     const audio = installWin64Audio(machine, threads);
     const com = installD3D1x(machine.imports, machine.memory, screen, hostScreen, work => machine.suspendAsync(work));
     const desktop = installWin64Desktop(machine, system, threads.guest, heap);

@@ -417,6 +417,13 @@ class Linker {
     }
 }
 
+/** The text of a fragment module whose gl_FragColor goes to the first `count` outputs. */
+export function broadcastText({ text }: ShaderModuleText, count: number): string {
+    const others = Array.from({ length: count - 1 }, (_, i) => i + 1);
+    return text.replace("struct BsFragmentOut { @location(0) c0: vec4f", start => start + others.map(output => `, @location(${output}) c${output}: vec4f`).join(""))
+        .replace("return bsOut;", end => others.map(output => `bsOut.c${output} = bsOut.c0; `).join("") + end);
+}
+
 const VEC4_OF: Readonly<Record<ComponentClass, string>> = { float: "vec4f", int: "vec4i", uint: "vec4u" };
 const componentClass = (type: GlslType): ComponentClass => scalarOf(type) as ComponentClass;
 const indent = (lines: readonly string[]): string[] => lines.map(line => `    ${line}`);

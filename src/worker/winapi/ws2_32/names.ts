@@ -5,7 +5,7 @@ import { NetResolveError, type ResolveErrorCode } from "../../net/netplay-wire";
 import { virtualHostName } from "../../net/virtual-topology";
 import { encodeText, type GuestMemory, type SharedExport, type SharedExports } from "../guest";
 import { struct } from "../struct";
-import { layOut, type Block } from "./block";
+import { layOut, type Block } from "../block";
 import { formatAddress, parseLooseIpv4, parseScopedIpv6, parseStrictIpv4, readString } from "./conversions";
 import { findProtocol, findService, findServices, type Listed, type Service } from "./services";
 import { encodeAddress, INET, INET6, readAddress } from "./socket-addresses";

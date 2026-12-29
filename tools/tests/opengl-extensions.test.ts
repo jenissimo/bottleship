@@ -60,6 +60,7 @@ const NAMED: Readonly<Record<string, string>> = {
     GL_ARB_uniform_buffer_object: "glGetUniformIndices glGetActiveUniformsiv glGetActiveUniformName glGetUniformBlockIndex glGetActiveUniformBlockiv"
         + " glGetActiveUniformBlockName glBindBufferRange glBindBufferBase glGetIntegeri_v glUniformBlockBinding",
     GL_ARB_copy_buffer: "glCopyBufferSubData",
+    GL_ARB_draw_buffers: "glDrawBuffersARB",
     GL_ARB_draw_instanced: "glDrawArraysInstancedARB glDrawElementsInstancedARB",
     GL_ARB_sync: "glFenceSync glIsSync glDeleteSync glClientWaitSync glWaitSync glGetInteger64v glGetSynciv",
     GL_EXT_multi_draw_arrays: "glMultiDrawArraysEXT glMultiDrawElementsEXT",
@@ -103,7 +104,7 @@ const LEFT_OUT: readonly [name: string, probe: string, missing: string][] = [
     ["GL_ARB_fragment_shader", "", "comes with GL_ARB_shader_objects"],
     ["GL_ARB_shading_language_100", "", "comes with GL_ARB_shader_objects"],
     ["GL_ARB_fragment_program_shadow", "", "depth textures"],
-    ["GL_ARB_draw_buffers", "glDrawBuffersARB", "several targets"],
+    ["GL_EXT_draw_buffers2", "glColorMaskIndexedEXT", "the older names of glColorMaski and its like"],
     ["GL_EXT_stencil_two_side", "glActiveStencilFaceEXT", "a test that chooses its side"],
     ["GL_ARB_point_parameters", "glPointParameterfARB", "points with a size"],
     ["GL_ARB_window_pos", "glWindowPos2fARB", "a raster position in the window"],

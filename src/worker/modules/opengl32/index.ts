@@ -8,6 +8,7 @@ import { OpenGLBackendExecutor } from "../../backends/webgpu/opengl/opengl-backe
 import { buildOpenGLDebugInfo, OpenGLDebugInfo } from "./diagnostics";
 import { createStateExports } from "./state";
 import { createAttributeStackExports } from "./attribute-stack";
+import { createDrawBufferExports } from "./draw-buffers";
 import { createKeptStateExports } from "./kept-state";
 import { createLightingQueryExports } from "./lighting-queries";
 import { createRasterPositionExports } from "./raster-position";
@@ -40,7 +41,7 @@ import { DRIVER_MODULE } from "./capabilities";
 import { savestateParticipants, savestatesEnabled } from "../../savestate/participant";
 import type { SaveValue } from "../../savestate/value-codec";
 import {
-    OPENGL32_SCHEMA, captureOpenGL, createRestoreDebt, migrateBakedLists, migrateBorderless, migrateDepthFog, migrateOneByteOrder, migrateSharedGeneration, migrateSharedSides, migrateSingleImages, migrateSingleSamples, migrateSingleTarget, migrateTwoCoordinateSets,
+    OPENGL32_SCHEMA, captureOpenGL, createRestoreDebt, migrateBakedLists, migrateBorderless, migrateDepthFog, migrateOneByteOrder, migrateSharedGeneration, migrateSharedSides, migrateSingleImages, migrateSingleOutput, migrateSingleSamples, migrateSingleTarget, migrateTwoCoordinateSets,
     migrateUndrawnQuadrics, migrateUnswizzled, migrateWithoutAssembly, migrateWithoutFramebuffers, migrateWithoutObjects, migrateWithoutOffers, migrateWithoutStacks, prepareOpenGL, restoreOpenGL, settleRestoreDebt,
     type OpenGLSavedState,
 } from "./savestate";
@@ -55,7 +56,7 @@ export class OpenGL32 implements IModule {
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'opengl32', version: 24, order: 59, covers: ['opengl32', 'glu32'], schema: OPENGL32_SCHEMA as unknown as SaveValue,
+            id: 'opengl32', version: 25, order: 59, covers: ['opengl32', 'glu32'], schema: OPENGL32_SCHEMA as unknown as SaveValue,
             migrations: {
                 4: { schemaHash: 'd6f14fb250731270', migrate: migrateWithoutOffers },
                 5: { schemaHash: '2ca1f5508ce65350', migrate: migrateWithoutOffers },
@@ -79,6 +80,7 @@ export class OpenGL32 implements IModule {
                 21: { schemaHash: '5302a886ea5c90c8', migrate: migrateUndrawnQuadrics },
                 22: { schemaHash: '5302a886ea5c90c8', migrate: migrateWithoutFramebuffers },
                 23: { schemaHash: 'a8e679f3c083979d', migrate: migrateSingleSamples },
+                24: { schemaHash: '7bc07d053f00243f', migrate: migrateSingleOutput },
             },
             prepare: () => prepareOpenGL(this.context),
             capture: (io) => {
@@ -104,6 +106,7 @@ export class OpenGL32 implements IModule {
         Object.assign(this.exports, createStateExports(this.context));
         Object.assign(this.exports, createAttributeStackExports(this.context));
         Object.assign(this.exports, createKeptStateExports(this.context));
+        Object.assign(this.exports, createDrawBufferExports(this.context));
         Object.assign(this.exports, createLightingQueryExports(this.context));
         Object.assign(this.exports, createRasterPositionExports(this.context));
         Object.assign(this.exports, createRasterImageExports(this.context));

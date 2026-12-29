@@ -13,9 +13,9 @@ import type { GLDrawTarget } from "./draw-target";
 import { targetOf, useDrawTarget } from "./framebuffers";
 import { fail } from "./objects";
 
-/** The buffers of a frame buffer, `buffer` being the one that it reads or draws colours with. */
-const buffersOf = ({ hasDepth, hasStencil }: GLDrawTarget, buffer: number): number =>
-    (buffer === GL_NONE ? 0 : GL_COLOR_BUFFER_BIT) | (hasDepth ? GL_DEPTH_BUFFER_BIT : 0) | (hasStencil ? GL_STENCIL_BUFFER_BIT : 0);
+/** The buffers of a frame buffer for the direction in which it has colours or not. */
+const buffersOf = ({ hasDepth, hasStencil }: GLDrawTarget, hasColor: boolean): number =>
+    (hasColor ? GL_COLOR_BUFFER_BIT : 0) | (hasDepth ? GL_DEPTH_BUFFER_BIT : 0) | (hasStencil ? GL_STENCIL_BUFFER_BIT : 0);
 
 export function createBlitExports(ctx: OpenGLContext): Record<string, ThunkImplementation> {
     return {
@@ -30,7 +30,7 @@ export function createBlitExports(ctx: OpenGLContext): Record<string, ThunkImple
             const side = (from: number): number => Math.abs((args[from + 2] | 0) - (args[from] | 0));
             if ((source.samples || target.samples) && (side(0) !== side(4) || side(1) !== side(5))) return fail(ctx, GL_INVALID_OPERATION);
 
-            const mask = wanted & buffersOf(source, readFramebuffer.readBuffer) & buffersOf(target, drawFramebuffer.drawBuffer);
+            const mask = wanted & buffersOf(source, readFramebuffer.readBuffer !== GL_NONE) & buffersOf(target, target.outputSet !== 0);
             if (!mask || !side(0) || !side(1) || !side(4) || !side(5) || ctx.renderMode !== GL_RENDER || !useDrawTarget(ctx)) return 0;
             const i = ctx.commands.alloc(GLDrawCommandType.BLIT) * CMD_I32, I = ctx.commands.i32;
             const color = mask & GL_COLOR_BUFFER_BIT ? readFramebuffer.color[readFramebuffer.readBuffer - GL_COLOR_ATTACHMENT0] : null;

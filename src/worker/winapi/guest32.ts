@@ -57,7 +57,7 @@ export const memory32: GuestMemory = {
 export class Guest32 implements Guest {
     readonly memory = memory32;
     upper = 0;
-    private call!: X86Context;
+    protected call!: X86Context;
     private cleanup = 0;
     private deferred: ThunkResult | Promise<number> | Promise<ThunkResult> | null = null;
 

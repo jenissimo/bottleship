@@ -11,7 +11,7 @@ import { DEFAULT_LIMITS } from "./glsl/builtins";
 import { PROGRAM_MATRICES } from "./assembly-programs";
 import type { GLAttributeStack } from "./attribute-stack";
 import { WINDOW_TARGET, type GLDrawTarget } from "./draw-target";
-import { createGLObjects, type GLBuffer, type GLObjects } from "./objects";
+import { createGLObjects, drawBuffersOf, type GLBuffer, type GLObjects } from "./objects";
 import { GLFrameData } from "./frame-data";
 import type { ProgramFeed } from "./program-draw";
 import { GLTextureChanges } from "./texture-changes";
@@ -76,9 +76,11 @@ export const enum GLDrawCommandType {
 // command or an arena slice past executeFrame().
 
 /** Int32 slots per command record. */
-export const CMD_I32 = 37;
+export const CMD_I32 = 38;
 /** Float32 slots per command record. */
 export const CMD_F32 = 20;
+/** Slots that the records of old saved states have. */
+export const LEGACY_CMD_I32 = 37;
 export const LEGACY_CMD_F32 = 18;
 
 export const CI_TYPE = 0;
@@ -124,6 +126,8 @@ export const CI_COMBINE0_RGB = 33;
 export const CI_COMBINE0_ALPHA = 34;
 export const CI_COMBINE1_RGB = 35;
 export const CI_COMBINE1_ALPHA = 36;
+/** What the colour masks let through for the outputs behind the first one, OUTPUT_BITS each. */
+export const CI_OTHER_COLOR_MASKS = 37;
 
 // CLEAR — aliases over the same slots (a record is only ever one command type)
 export const CI_CLEAR_MASK = 1;
@@ -237,7 +241,7 @@ export const DF_BLEND = 1 << 2;
 export const DF_ALPHA_TEST = 1 << 3;
 export const DF_CULL = 1 << 4;
 export const DF_FOG = 1 << 5;
-/** Red to alpha are four bits in a row. */
+/** Red to alpha are four bits in a row. They and DF_BLEND are about the first output. */
 export const DF_COLOR_MASK_R = 1 << 6;
 export const DF_COLOR_MASK_G = 1 << 7;
 export const DF_COLOR_MASK_B = 1 << 8;
@@ -246,8 +250,10 @@ export const DF_STENCIL_TEST = 1 << 10;
 export const DF_SCISSOR = 1 << 11;
 /** The rows of the pattern (polygon-stipple.ts) follow the vertices of the draw. */
 export const DF_POLYGON_STIPPLE = 1 << 12;
-/** From here on up: coverageOf the target. */
+/** Five bits: coverageOf the target. */
 export const DF_COVERAGE_SHIFT = 13;
+/** A bit for every output behind the first one that is blended. */
+export const DF_OTHER_BLENDS_SHIFT = 18;
 
 export class GLCommandStream {
     readonly textureChanges = new GLTextureChanges(this);
@@ -731,7 +737,10 @@ export interface OpenGLContext {
     packSkipImages: number;
 
     // Color mask
-    colorMaskR: boolean; colorMaskG: boolean; colorMaskB: boolean; colorMaskA: boolean;
+    /** What glColorMask and glColorMaski let through: OUTPUT_BITS for every output, red the lowest one. */
+    colorMasks: number;
+    /** A bit for every output with GL_BLEND. */
+    blendedOutputs: number;
 
     // Texture state
     activeTextureUnit: number;
@@ -874,7 +883,8 @@ export interface OpenGLContext {
     clearIndex: number;
     indexMask: number;
     clearAccum: Float32Array;
-    drawBuffer: number;
+    /** By output. */
+    drawBuffers: Int32Array;
     readBuffer: number;
     sampleCoverage: number;
     sampleCoverageInvert: boolean;
@@ -1096,7 +1106,7 @@ export function createOpenGLContext(process: Process): OpenGLContext {
         packImageHeight: 0,
         packSkipImages: 0,
 
-        colorMaskR: true, colorMaskG: true, colorMaskB: true, colorMaskA: true,
+        colorMasks: -1, blendedOutputs: 0,
 
         activeTextureUnit: 0,
         clientActiveTextureUnit: 0,
@@ -1203,7 +1213,7 @@ export function createOpenGLContext(process: Process): OpenGLContext {
         clearIndex: 0,
         indexMask: 0xFFFFFFFF,
         clearAccum: new Float32Array(4),
-        drawBuffer: GL_BACK,
+        drawBuffers: drawBuffersOf(GL_BACK),
         readBuffer: GL_BACK,
         sampleCoverage: 1,
         sampleCoverageInvert: false,

@@ -9,7 +9,7 @@ import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { System } from "../../src/worker/core/system";
 import { gammaService } from "../../src/worker/core/gamma-service";
 import { OpenGLBackendExecutor } from "../../src/worker/backends/webgpu/opengl/opengl-backend-executor";
-import { CF_POLYGON_OFFSET_FACTOR, CF_POLYGON_OFFSET_UNITS, CMD_F32, CMD_I32, LEGACY_CMD_F32, createOpenGLContext, VERT_FLOATS, type OpenGLContext } from "../../src/worker/modules/opengl32/context";
+import { CF_POLYGON_OFFSET_FACTOR, CF_POLYGON_OFFSET_UNITS, CMD_F32, CMD_I32, LEGACY_CMD_F32, LEGACY_CMD_I32, createOpenGLContext, VERT_FLOATS, type OpenGLContext } from "../../src/worker/modules/opengl32/context";
 import { createCvaState } from "../../src/worker/modules/opengl32/client-arrays";
 import { levelsInUse, mipChainOf } from "../../src/worker/modules/opengl32/texture-object";
 import { createWglState } from "../../src/worker/modules/opengl32/wgl";
@@ -99,15 +99,34 @@ function makeRig(mem: Uint8Array = new Uint8Array(1 << 20)): Rig {
 /** State that version 20 added, with the values of a new context. */
 const LATE_STATE = {
     unpackImageHeight: 0, unpackSkipImages: 0, packImageHeight: 0, packSkipImages: 0, currentIndex: 1, edgeFlag: true, rasterIndex: 1, rasterDistance: 0,
-    attributeStack: { depth: 0, records: [] }, clearIndex: 0, indexMask: 0xFFFFFFFF, drawBuffer: 0x0405, readBuffer: 0x0405, sampleCoverage: 1, sampleCoverageInvert: false,
+    attributeStack: { depth: 0, records: [] }, clearIndex: 0, indexMask: 0xFFFFFFFF, readBuffer: 0x0405, sampleCoverage: 1, sampleCoverageInvert: false,
 };
 const LATE_ARRAYS = [
     "materialFrontIndexes", "materialBackIndexes", "rasterColor", "rasterSecondaryColor", "rasterTexCoord", "polygonStipple", "clearAccum", "pixelTransfer", "pixelMaps", "mapGrid",
 ];
 
+/** Takes a saved context back to version 24: one draw buffer, and one colour mask and one switch of blending for all outputs. */
+function withSingleOutput(context: Record<string, SaveValue>): void {
+    const buffer = (state: Record<string, SaveValue>): void => {
+        state.drawBuffer = (state.drawBuffers as Int32Array)[0];
+        delete state.drawBuffers;
+    };
+    const { records } = context.attributeStack as unknown as { records: (Record<string, SaveValue> & { enabled: Uint8Array })[] };
+    if ((context.blendedOutputs as number) & 1) (context.enableFlags as number[]).push(0x0BE2);
+    for (const record of records) record.enabled = Uint8Array.of(record.enabled[0], (record.blendedOutputs as number) & 1, ...record.enabled.slice(1));
+    for (const state of [context, ...records]) {
+        ["colorMaskR", "colorMaskG", "colorMaskB", "colorMaskA"].forEach((name, i) => { state[name] = ((state.colorMasks as number) >> i & 1) !== 0; });
+        buffer(state);
+        delete state.colorMasks;
+        delete state.blendedOutputs;
+    }
+    (context.objects as unknown as { framebuffers: Record<string, SaveValue>[] }).framebuffers.forEach(buffer);
+}
+
 /** Takes a saved context back to version 19. */
 function withoutStacks(context: Record<string, SaveValue>): void {
-    for (const name of [...Object.keys(LATE_STATE), ...LATE_ARRAYS]) delete context[name];
+    withSingleOutput(context);
+    for (const name of ["drawBuffer", ...Object.keys(LATE_STATE), ...LATE_ARRAYS]) delete context[name];
     for (const [, texture] of context.textures as unknown as [number, Record<string, SaveValue>][]) delete texture.priority;
     const objects = context.objects as unknown as { clientAttributes?: SaveValue; vertexArrays: { fixed: SaveValue[] }[] };
     delete objects.clientAttributes;
@@ -427,7 +446,7 @@ describe("opengl32 savestate participant", () => {
         const { saved, graph } = capture(a);
         const state = saved as { context: { commands: { count: number; i32: string }; vertArena: { used: number; data: string } } };
         expect(state.context.commands.count).toBe(a.ctx.commands.count);
-        expect(graph.blobs.get(state.context.commands.i32)!.length).toBe(a.ctx.commands.count * 37 * 4);
+        expect(graph.blobs.get(state.context.commands.i32)!.length).toBe(a.ctx.commands.count * CMD_I32 * 4);
         expect(graph.blobs.get(state.context.vertArena.data)!.length).toBe(a.ctx.vertArena.used * 4);
         const b = makeRig(a.mem);
         restoreInto(b, saved, graph);
@@ -1071,7 +1090,9 @@ describe("opengl32 savestate participant", () => {
 
     test("quadrics of version 21 get the numbers of GLU, and keep what a program has set", () => {
         const r = makeRig(), { saved, graph } = capture(r), fresh = { normals: 100001, texture: false, orientation: 100002, drawStyle: 100004 };
-        const old = { ...(structuredClone(saved) as Record<string, SaveValue>), glu: { nextQuadricId: 4, quadrics: [[1, fresh], [2, { normals: 100002, texture: true, orientation: 100021, drawStyle: 100011 }]] } };
+        const { context, ...rest } = structuredClone(saved) as { context: Record<string, SaveValue> };
+        withSingleOutput(context);
+        const old = { ...rest, context, glu: { nextQuadricId: 4, quadrics: [[1, fresh], [2, { normals: 100002, texture: true, orientation: 100021, drawStyle: 100011 }]] } };
         restoreInto(makeRig(), savestateParticipants.migrationFor("opengl32", { version: 21, schemaHash: "5302a886ea5c90c8" })!.migrate(old as unknown as SaveValue), graph);
         expect(captureGluState()).toEqual({ nextQuadricId: 4, quadrics: [
             [1, { normals: 100000, texture: false, orientation: 100020, drawStyle: 100012 }], [2, { normals: 100002, texture: true, orientation: 100021, drawStyle: 100011 }],
@@ -1085,7 +1106,7 @@ describe("opengl32 savestate participant", () => {
         const state = (rig: Rig) => {
             const { drawFramebuffer, readFramebuffer, renderbuffer, framebuffers, renderbuffers } = rig.ctx.objects;
             return {
-                bound: [drawFramebuffer.name, readFramebuffer.name, renderbuffer?.id], buffers: [rig.ctx.drawBuffer, rig.ctx.readBuffer, drawFramebuffer.readBuffer],
+                bound: [drawFramebuffer.name, readFramebuffer.name, renderbuffer?.id], buffers: [rig.ctx.drawBuffers[0], rig.ctx.readBuffer, drawFramebuffer.readBuffer],
                 images: [...framebuffers].map(({ name, color, depth, stencil }) => [name, ...[...color, depth, stencil].map(image => image && [image.texture.id, image.index])]),
                 status: [FRAMEBUFFER, READ].map(target => rig.call("glCheckFramebufferStatus", target)), storages: [...renderbuffers].map(({ id }) => id),
                 sameStorage: drawFramebuffer.color[1]?.texture === rig.ctx.textures.get(-2),
@@ -1131,13 +1152,14 @@ describe("opengl32 savestate participant", () => {
     test("a version 22 save draws to the window, with its buffers", () => {
         const r = makeRig(), buffers = (rig: Rig) => {
             const { drawFramebuffer, readFramebuffer } = rig.ctx.objects;
-            return [drawFramebuffer.name, readFramebuffer.name, drawFramebuffer.drawBuffer, readFramebuffer.readBuffer, rig.ctx.drawBuffer, rig.ctx.readBuffer];
+            return [drawFramebuffer.name, readFramebuffer.name, drawFramebuffer.drawBuffers[0], readFramebuffer.readBuffer, rig.ctx.drawBuffers[0], rig.ctx.readBuffer];
         };
         buildScene(r);
         r.call("glEnd");
         r.call("glDrawBuffer", 0x0404);
         r.call("glReadBuffer", 0x0404);
-        const { saved, graph } = capture(r), old = structuredClone(saved) as { context: { objects: Record<string, SaveValue> } };
+        const { saved, graph } = capture(r), old = structuredClone(saved) as { context: Record<string, SaveValue> & { objects: Record<string, SaveValue> } };
+        withSingleOutput(old.context);
         for (const name of ["framebuffers", "renderbuffers", "drawFramebuffer", "readFramebuffer", "renderbuffer"]) {
             expect(old.context.objects).toHaveProperty(name);
             delete old.context.objects[name];
@@ -1161,16 +1183,42 @@ describe("opengl32 savestate participant", () => {
         expect(samplesOf(restored)).toEqual([4, 0]);
         expect(bytes(capture(restored).saved)).toBe(bytes(saved));
 
-        const old = structuredClone(saved) as unknown as { context: { textures: [number, { images: (Record<string, SaveValue> | null)[] }][] } };
+        const old = structuredClone(saved) as unknown as { context: Record<string, SaveValue> & { textures: [number, { images: (Record<string, SaveValue> | null)[] }][] } };
+        withSingleOutput(old.context);
         for (const [, { images }] of old.context.textures) for (const image of images) if (image) delete image.samples;
         restoreInto(restored, savestateParticipants.migrationFor("opengl32", { version: 23, schemaHash: "a8e679f3c083979d" })!.migrate(old as unknown as SaveValue), graph);
         expect(samplesOf(restored)).toEqual([0, 0]);
     });
 
-    test("the schema is version 24 with a pinned hash", () => {
+    test("outputs survive with their buffers, masks and blending, and those of a version 24 save have the same", () => {
+        const r = programRig(), old = makeRig();
+        const state = ({ ctx }: Rig) => [ctx.colorMasks >>> 0, ctx.blendedOutputs, ...ctx.drawBuffers.slice(0, 3), ...ctx.objects.drawFramebuffer.drawBuffers.slice(0, 3)];
+        r.call("glGenFramebuffers", 1, OUT);
+        r.call("glBindFramebuffer", 0x8D40, 1);
+        new Int32Array(r.mem.buffer, OUT, 3).set([0x8CE1, 0, 0x8CE0]);
+        r.call("glDrawBuffers", 3, OUT);
+        r.call("glColorMaski", 2, 0, 1, 1, 0);
+        r.call("glEnablei", 0x0BE2, 1);
+        r.call("glPushAttrib", 0x4000);
+        r.call("glColorMask", 1, 0, 0, 1);
+        r.call("glEnable", 0x0BE2);
+        r.call("glDrawBuffer", 0);
+        const { saved, graph } = capture(r), restored = makeRig(r.mem);
+        restoreInto(restored, saved, graph);
+        expect(bytes(capture(restored).saved)).toBe(bytes(saved));
+        const before = structuredClone(saved) as { context: Record<string, SaveValue> };
+        withSingleOutput(before.context);
+        restoreInto(old, savestateParticipants.migrationFor("opengl32", { version: 24, schemaHash: "7bc07d053f00243f" })!.migrate(before as unknown as SaveValue), graph);
+        for (const rig of [r, restored, old]) expect(state(rig)).toEqual([0x99999999, 0xFF, 0, 0, 0, 0, 0, 0]);
+        for (const rig of [r, restored, old]) rig.call("glPopAttrib");
+        for (const rig of [r, restored]) expect(state(rig)).toEqual([0xFFFFF6FF, 2, 0x8CE1, 0, 0x8CE0, 0x8CE1, 0, 0x8CE0]);
+        expect(state(old)).toEqual([0xFFFFFFFF, 0, 0x8CE1, 0, 0, 0x8CE1, 0, 0]);
+    });
+
+    test("the schema is version 25 with a pinned hash", () => {
         const r = makeRig();
-        expect(r.participant.version).toBe(24);
-        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 24, schemaHash: "7bc07d053f00243f" });
+        expect(r.participant.version).toBe(25);
+        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 25, schemaHash: "c79f0c1c492be300" });
     });
 });
 
@@ -1288,15 +1336,18 @@ test("filled polygon offset is stored per draw and stops when disabled", () => {
     expect(restored.ctx.commands.f32[CF_POLYGON_OFFSET_FACTOR]).toBe(-1);
     expect(restored.ctx.commands.f32[CF_POLYGON_OFFSET_UNITS]).toBe(-2);
 
-    const legacy = new Float32Array(2 * LEGACY_CMD_F32);
+    const legacy = new Float32Array(2 * LEGACY_CMD_F32), integers = new Int32Array(2 * LEGACY_CMD_I32);
     for (let i = 0; i < 2; i++) {
         const base = i * CMD_F32;
         legacy.set(r.ctx.commands.f32.subarray(base, base + LEGACY_CMD_F32), i * LEGACY_CMD_F32);
+        integers.set(r.ctx.commands.i32.subarray(i * CMD_I32, i * CMD_I32 + LEGACY_CMD_I32), i * LEGACY_CMD_I32);
     }
-    const { context: { commands } } = saved as { context: { commands: { f32: string } } };
+    const { context: { commands } } = saved as { context: { commands: { f32: string; i32: string } } };
     commands.f32 = graph.blob(new Uint8Array(legacy.buffer));
+    commands.i32 = graph.blob(new Uint8Array(integers.buffer));
     restoreInto(restored, saved, graph);
     expect(restored.ctx.commands.count).toBe(2);
     expect(restored.ctx.commands.f32[CF_POLYGON_OFFSET_FACTOR]).toBe(0);
     expect(restored.ctx.commands.f32[CF_POLYGON_OFFSET_UNITS]).toBe(0);
+    expect(restored.ctx.commands.i32.slice(0, 2 * CMD_I32)).toEqual(r.ctx.commands.i32.slice(0, 2 * CMD_I32));
 });

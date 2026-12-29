@@ -4,14 +4,17 @@
  */
 
 export interface OpenGLPipelineConfig {
-    /** Null without a colour output. */
-    colorFormat: GPUTextureFormat | null;
+    colorFormat: GPUTextureFormat;
+    /** A bit for every colour output, and one for each of those that is blended. */
+    outputSet: number;
+    blended: number;
+    /** What is written: OUTPUT_BITS for every output. */
+    colorMasks: number;
     hasDepthStencil: boolean;
     /** Of a pixel, 0 for one, and coverageOf them. */
     samples: number;
     coverage: number;
     topology: "triangle-list" | "line-list" | "line-strip" | "point-list";
-    blendEnabled: boolean;
     blendSrc: number;
     blendDst: number;
     depthTest: boolean;
@@ -22,10 +25,6 @@ export interface OpenGLPipelineConfig {
     cullEnabled: boolean;
     cullFace: number;
     frontFace: number;
-    colorMaskR: boolean;
-    colorMaskG: boolean;
-    colorMaskB: boolean;
-    colorMaskA: boolean;
     stencilTest: boolean;
     stencilFunc: number;
     stencilMask: number;
@@ -42,5 +41,5 @@ export function polygonOffsetDepthBias(units: number): number {
 }
 
 export function pipelineConfigKey(cfg: OpenGLPipelineConfig): string {
-    return `${cfg.colorFormat}|${+cfg.hasDepthStencil}|${cfg.samples}|${cfg.coverage}|${cfg.topology}|${+cfg.blendEnabled}|${cfg.blendSrc}|${cfg.blendDst}|${+cfg.depthTest}|${+cfg.depthWrite}|${cfg.depthFunc}|${cfg.depthBias ?? 0}|${cfg.depthBiasSlopeScale ?? 0}|${+cfg.cullEnabled}|${cfg.cullFace}|${cfg.frontFace}|${+cfg.colorMaskR}|${+cfg.colorMaskG}|${+cfg.colorMaskB}|${+cfg.colorMaskA}|${+cfg.stencilTest}|${cfg.stencilFunc}|${cfg.stencilMask}|${cfg.stencilWriteMask}|${cfg.stencilFail}|${cfg.stencilZFail}|${cfg.stencilZPass}`;
+    return `${cfg.colorFormat}|${cfg.outputSet}|${cfg.blended}|${cfg.colorMasks}|${+cfg.hasDepthStencil}|${cfg.samples}|${cfg.coverage}|${cfg.topology}|${cfg.blendSrc}|${cfg.blendDst}|${+cfg.depthTest}|${+cfg.depthWrite}|${cfg.depthFunc}|${cfg.depthBias ?? 0}|${cfg.depthBiasSlopeScale ?? 0}|${+cfg.cullEnabled}|${cfg.cullFace}|${cfg.frontFace}|${+cfg.stencilTest}|${cfg.stencilFunc}|${cfg.stencilMask}|${cfg.stencilWriteMask}|${cfg.stencilFail}|${cfg.stencilZFail}|${cfg.stencilZPass}`;
 }

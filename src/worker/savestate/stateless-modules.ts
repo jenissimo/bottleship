@@ -9,7 +9,7 @@ export const STATELESS_MODULES: Readonly<Record<string, string>> = {
     shcore: 'DPI awareness lives in user32/dpi-awareness.ts, which the user32 participant saves',
     msimg32: 'AlphaBlend, GradientFill and TransparentBlt draw into DCs that gdi32 owns',
     wintrust: 'WinVerifyTrust answers a fixed verdict',
-    crypt32: 'certificate and message calls fail or answer fixed values; no store or context is opened',
+    crypt32: 'open certificate stores, contexts and chains are refused by name; the keys of CryptProtectData are in the database of the browser',
     winspool: 'OpenPrinter fails and the queries answer fixed values; no printer handle exists',
     hid: 'HidD queries answer fixed data; no device is opened',
     mpr: 'WNet calls report unavailable network resources and keep no connections or handles',

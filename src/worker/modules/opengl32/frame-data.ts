@@ -5,7 +5,7 @@
  * buffers right after it, and a fence behind the call is true at once.
  */
 
-import { GL_MAP_WRITE_BIT } from "./constants";
+import { GL_MAP_WRITE_BIT, MAX_DRAW_BUFFERS } from "./constants";
 import type { ShaderModuleText, VertexInput } from "./glsl";
 import type { GLBuffer } from "./objects";
 import { IndexRanges } from "./primitive-indices";
@@ -32,8 +32,10 @@ export interface GLProgramPacket {
     readonly driverBlockSize: number;
     readonly blocks: readonly { readonly size: number; readonly stages: number }[];
     readonly textures: readonly { readonly dim: string; readonly scalar: string; readonly shadow: boolean; readonly stages: number }[];
-    /** Component class of the colour output, null when there is none. */
-    readonly output: string | null;
+    /** Component class of each colour output by its number, null for one that is not written. */
+    readonly outputs: readonly (string | null)[];
+    /** The only one is gl_FragColor, which goes to every buffer. */
+    readonly broadcast: boolean;
 }
 
 export interface GLPipelinePacket { readonly id: number; readonly key: Int32Array }
@@ -250,7 +252,8 @@ export class GLFrameData {
             defaultBlockSize: program.defaultBlockSize, driverBlockSize: program.driverBlockSize,
             blocks: program.blocks.map(({ size, stages }) => ({ size, stages })),
             textures: program.textures.map(({ type: { dim, scalar, shadow }, stages }) => ({ dim, scalar, shadow, stages })),
-            output: program.outputs.find(({ location }) => location === 0)?.scalar ?? null,
+            outputs: Array.from({ length: MAX_DRAW_BUFFERS }, (_, output) => program.outputs.find(({ location }) => location === output)?.scalar ?? null),
+            broadcast: program.outputs[0]?.name === "gl_FragColor",
         });
     }
 

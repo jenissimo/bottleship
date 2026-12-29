@@ -15,7 +15,7 @@ import {
     CI_COPY_TEX_SOURCE_IMAGE, CI_COPY_TEX_W, CI_COPY_TEX_X, CI_COPY_TEX_Y, CI_TARGET_COMPONENTS, CI_TARGET_DEPTH_ID, CI_TARGET_DEPTH_IMAGE, CI_TARGET_HEIGHT,
     CI_TARGET_OUTPUTS, CI_TARGET_OUTPUT_COUNT, CI_TARGET_WIDTH, CMD_I32, COPY_FROM_IMAGE, COPY_REPLACING, GLDrawCommandType, type OpenGLContext,
 } from "./context";
-import { ColorFormat, DepthFormat, type GLAttachment, type GLDrawTarget } from "./draw-target";
+import { ColorFormat, DepthFormat, OUTPUT_BITS, windowTarget, type GLAttachment, type GLDrawTarget } from "./draw-target";
 import { guestDrawableSize } from "./drawable";
 import { createFramebuffer, fail, writeInts, type GLFramebuffer } from "./objects";
 import { DEPTH_LAYOUT } from "./texel-layout";
@@ -70,7 +70,7 @@ function faultOf(ctx: OpenGLContext, attachment: GLAttachment, parts: number): n
 
 /** The target of the draws, or the status of a frame buffer that is not complete. */
 function examine(ctx: OpenGLContext, framebuffer: GLFramebuffer): GLDrawTarget | number {
-    const { color, depth, stencil, drawBuffer, readBuffer } = framebuffer, attachments = everyAttachment(framebuffer);
+    const { color, depth, stencil, drawBuffers, readBuffer } = framebuffer, attachments = everyAttachment(framebuffer);
     if (!attachments.length) return INCOMPLETE_MISSING_ATTACHMENT;
     for (const attachment of color) {
         const fault = attachment && faultOf(ctx, attachment, 0);
@@ -78,18 +78,28 @@ function examine(ctx: OpenGLContext, framebuffer: GLFramebuffer): GLDrawTarget |
     }
     const fault = (depth && faultOf(ctx, depth, DEPTH)) || (stencil && faultOf(ctx, stencil, STENCIL));
     if (fault) return fault;
-    const output = color[drawBuffer - GL_COLOR_ATTACHMENT0] ?? null;
-    if (drawBuffer !== GL_NONE && !output) return INCOMPLETE_DRAW_BUFFER;
+    const outputs: (GLAttachment | null)[] = [];
+    let outputSet = 0, colorFormats = 0, components = 0;
+    for (let k = 0; k < drawBuffers.length; k++) {
+        if (drawBuffers[k] === GL_NONE) continue;
+        const output = color[drawBuffers[k] - GL_COLOR_ATTACHMENT0], shift = k * OUTPUT_BITS;
+        if (!output) return INCOMPLETE_DRAW_BUFFER;
+        while (outputs.length < k) outputs.push(null);
+        outputs.push(output);
+        outputSet |= 1 << k;
+        colorFormats |= ColorFormat.RGBA8 << shift;
+        components |= colorComponents(imageOf(ctx, output)!.internalFormat) << shift;
+    }
     if (readBuffer !== GL_NONE && !color[readBuffer - GL_COLOR_ATTACHMENT0]) return INCOMPLETE_READ_BUFFER;
     const images = attachments.map(attachment => imageOf(ctx, attachment)!), [{ width, height, samples }] = images;
     if (images.some(image => image.samples !== samples)) return INCOMPLETE_MULTISAMPLE;
-    // A pass has images of one size, and one image for depth and stencil.
+    // A pass has images of one size, each of them once, and one for depth and stencil.
     if (images.some(image => image.width !== width || image.height !== height)) return UNSUPPORTED;
+    if (outputs.some((a, k) => a && outputs.some((b, l) => b && k < l && sameImage(a, b)))) return UNSUPPORTED;
     if (depth && stencil && !sameImage(depth, stencil)) return UNSUPPORTED;
     const depthStencil = depth ?? stencil;
     return {
-        width, height, outputs: output ? [output] : [], depthStencil, hasDepth: depth !== null, hasStencil: stencil !== null,
-        colorFormats: output ? ColorFormat.RGBA8 : ColorFormat.NONE, components: output ? colorComponents(imageOf(ctx, output)!.internalFormat) : 0,
+        width, height, outputs, outputSet, depthStencil, hasDepth: depth !== null, hasStencil: stencil !== null, colorFormats, components,
         depthFormat: depthStencil ? DepthFormat.DEPTH24_STENCIL8 : DepthFormat.NONE, samples,
         attachments, versions: attachments.map(({ texture }) => texture.version),
     };
@@ -120,8 +130,8 @@ function recordTarget({ commands }: OpenGLContext, { width, height, outputs, dep
     I[i + CI_TARGET_COMPONENTS] = components;
     I[i + CI_TARGET_OUTPUT_COUNT] = outputs.length;
     for (let k = 0; k < outputs.length; k++) {
-        I[i + CI_TARGET_OUTPUTS + k * 2] = outputs[k].texture.id;
-        I[i + CI_TARGET_OUTPUTS + k * 2 + 1] = outputs[k].index;
+        I[i + CI_TARGET_OUTPUTS + k * 2] = outputs[k]?.texture.id ?? 0;
+        I[i + CI_TARGET_OUTPUTS + k * 2 + 1] = outputs[k]?.index ?? 0;
     }
 }
 
@@ -136,7 +146,10 @@ export function useDrawTarget(ctx: OpenGLContext): GLDrawTarget | null {
         commands.target = target;
         recordTarget(ctx, target);
     }
-    for (let k = 0; k < target.outputs.length; k++) commands.textureChanges.leaveToRenderer(target.outputs[k].texture, target.outputs[k].index);
+    for (let k = 0; k < target.outputs.length; k++) {
+        const output = target.outputs[k];
+        if (output) commands.textureChanges.leaveToRenderer(output.texture, output.index);
+    }
     return target;
 }
 
@@ -210,12 +223,17 @@ function bufferError({ offer }: OpenGLContext, { name }: GLFramebuffer, buffer: 
     return isKnown ? GL_INVALID_OPERATION : GL_INVALID_ENUM;
 }
 
-/** glDrawBuffer. The buffer belongs to the bound object, and the context shows it. */
-export function setDrawBuffer(ctx: OpenGLContext, buffer: number): number {
-    const { drawFramebuffer } = ctx.objects, error = bufferError(ctx, drawFramebuffer, buffer, false);
-    if (error) return error;
-    ctx.drawBuffer = drawFramebuffer.drawBuffer = buffer;
-    if (drawFramebuffer.name) drawFramebuffer.target = null;
+/** Gives the outputs their buffers, and none to those behind the last one. The buffers belong to the bound object, and the context shows them. */
+export function setDrawBuffers(ctx: OpenGLContext, buffers: Int32Array): number {
+    const { drawFramebuffer } = ctx.objects, { name, drawBuffers } = drawFramebuffer;
+    for (let k = 0; k < buffers.length; k++) {
+        const error = bufferError(ctx, drawFramebuffer, buffers[k], false);
+        if (error) return error;
+    }
+    drawBuffers.fill(GL_NONE);
+    drawBuffers.set(buffers);
+    ctx.drawBuffers.set(drawBuffers);
+    drawFramebuffer.target = name ? null : windowTarget(drawBuffers[0]);
     return 0;
 }
 
@@ -229,8 +247,8 @@ export function setReadBuffer(ctx: OpenGLContext, buffer: number): number {
 
 /** Gives the bound objects the buffers that glPopAttrib brought back. They may be those of another object: then the bound one keeps its own. */
 export function restoreBuffers(ctx: OpenGLContext): void {
-    const { drawFramebuffer, readFramebuffer } = ctx.objects;
-    if (ctx.drawBuffer !== drawFramebuffer.drawBuffer && setDrawBuffer(ctx, ctx.drawBuffer)) ctx.drawBuffer = drawFramebuffer.drawBuffer;
+    const { drawFramebuffer, readFramebuffer } = ctx.objects, { drawBuffers } = drawFramebuffer;
+    if (ctx.drawBuffers.some((buffer, output) => buffer !== drawBuffers[output]) && setDrawBuffers(ctx, ctx.drawBuffers)) ctx.drawBuffers.set(drawBuffers);
     if (ctx.readBuffer !== readFramebuffer.readBuffer && setReadBuffer(ctx, ctx.readBuffer)) ctx.readBuffer = readFramebuffer.readBuffer;
 }
 
@@ -259,8 +277,8 @@ export function framebufferState(ctx: OpenGLContext, pname: number): number | nu
     // GL_RED_BITS to GL_STENCIL_BITS
     const component = pname - 0x0D52;
     if (component < 0 || component > 5 || !drawFramebuffer.name) return null;
-    const { color, depth, stencil, drawBuffer } = drawFramebuffer;
-    const attachment = component < 4 ? color[drawBuffer - GL_COLOR_ATTACHMENT0] : component === 4 ? depth : stencil, image = attachment && imageOf(ctx, attachment);
+    const { color, depth, stencil, drawBuffers } = drawFramebuffer;
+    const attachment = component < 4 ? color[drawBuffers[0] - GL_COLOR_ATTACHMENT0] : component === 4 ? depth : stencil, image = attachment && imageOf(ctx, attachment);
     return image ? componentBits(image)[component] : 0;
 }
 
@@ -314,7 +332,7 @@ export function createFramebufferExports(ctx: OpenGLContext): Record<string, Thu
         const { objects } = ctx;
         if (target !== GL_READ_FRAMEBUFFER) {
             objects.drawFramebuffer = framebuffer;
-            ctx.drawBuffer = framebuffer.drawBuffer;
+            ctx.drawBuffers.set(framebuffer.drawBuffers);
         }
         if (target !== GL_DRAW_FRAMEBUFFER) {
             objects.readFramebuffer = framebuffer;

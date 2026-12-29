@@ -18,7 +18,7 @@ export {
 } from "./interface";
 export { componentOffsets, type UniformEntry } from "./layout";
 export {
-    vertexModuleText, type ComponentClass, type LinkedProgram, type LinkOptions, type ProgramAttribute, type ProgramBlock,
+    broadcastText, vertexModuleText, type ComponentClass, type LinkedProgram, type LinkOptions, type ProgramAttribute, type ProgramBlock,
     type ProgramSampler, type ShaderModuleText, type TextureSlot, type VertexInput,
 } from "./link";
 export { typeName, type GlslType, type SamplerType } from "./types";

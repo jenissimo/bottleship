@@ -143,6 +143,12 @@ export function setLarge(memory: GuestMemory, address: number, value: number): v
     memory.setU32(address + 4, Math.floor(value / 0x100000000));
 }
 
+/** A part of `data`, with the same conditions. */
+export function dataAt(memory: GuestMemory, address: number, size: number): Uint8Array {
+    const { buffer, byteOffset } = memory.data();
+    return new Uint8Array(buffer, byteOffset + address, size);
+}
+
 const PAGE = 0x1000;
 
 /** Zero-terminated text, ANSI in the code page of the program unless another one is given. Undefined when no terminator comes within `limit` characters. */

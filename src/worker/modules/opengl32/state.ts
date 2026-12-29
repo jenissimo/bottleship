@@ -8,7 +8,7 @@ import { legacyReadbackCounters } from "../../backends/webgpu/shared/gpu-readbac
 import {
     OpenGLContext, GLDrawCommandType, VERT_FLOATS, applyColorMaterial,
     CMD_I32, CMD_F32, CI_TYPE,
-    CI_MODE, CI_VERT_OFFSET, CI_VERT_COUNT, CI_FLAGS,
+    CI_MODE, CI_VERT_OFFSET, CI_VERT_COUNT, CI_FLAGS, CI_OTHER_COLOR_MASKS,
     CI_TEX_ID0,
     CI_POLYGON_MODE, CI_STENCIL_FUNC, CI_STENCIL_REF, CI_STENCIL_MASK,
     CI_STENCIL_FAIL, CI_STENCIL_ZFAIL, CI_STENCIL_ZPASS, CI_STENCIL_WRITE_MASK,
@@ -22,7 +22,7 @@ import {
     GL_STENCIL_BUFFER_BIT, GL_ALWAYS, GL_KEEP, GL_REPLACE,
     GL_PACK_ROW_LENGTH, GL_PACK_SKIP_PIXELS, GL_PACK_SKIP_ROWS,
     GL_INVALID_ENUM, GL_INVALID_VALUE,
-    GL_SCISSOR_TEST, GL_LIGHT0,
+    GL_BLEND, GL_SCISSOR_TEST, GL_LIGHT0,
     GL_COLOR_MATERIAL,
     GL_FOG_MODE, GL_FOG_DENSITY, GL_FOG_START, GL_FOG_END, GL_FOG_COLOR, GL_FOG_COORD, GL_FOG_COORD_SRC, GL_FOG_INDEX, GL_FRAGMENT_DEPTH, GL_EXP, GL_EXP2,
     GL_LIGHT_MODEL_AMBIENT, GL_LIGHT_MODEL_TWO_SIDE,
@@ -49,7 +49,8 @@ import { isValidAddress } from "../../core/memory/address-guard";
 import { bitsToF32, bitsToF64 } from "./by-value";
 import { capabilitiesOf } from "./capabilities";
 import { canConvert, encodePixels, packStore, pixelError, pixelLayout } from "./client-pixels";
-import { writtenComponents, type GLDrawTarget } from "./draw-target";
+import { componentsOf } from "./draw-buffers";
+import { EVERY_OUTPUT, ofEveryOutput, OUTPUT_BITS, writtenComponents, type GLDrawTarget } from "./draw-target";
 import { readImage, readSource, useDrawTarget } from "./framebuffers";
 import { fail } from "./objects";
 import { setUnitCapability } from "./texture-coordinates";
@@ -154,8 +155,8 @@ function emitScissorClear(ctx: OpenGLContext, mask: number, target: GLDrawTarget
     }
     arena.used = base + 6 * VERT_FLOATS;
 
-    let flags = DF_SCISSOR;
-    if (mask & GL_COLOR_BUFFER_BIT) flags |= (writtenComponents(ctx, target) & 15) * DF_COLOR_MASK_R;
+    const written = mask & GL_COLOR_BUFFER_BIT ? writtenComponents(ctx, target) : 0;
+    let flags = DF_SCISSOR | (written & 15) * DF_COLOR_MASK_R;
     if (mask & GL_STENCIL_BUFFER_BIT) flags |= DF_STENCIL_TEST;
 
     const stream = ctx.commands;
@@ -174,6 +175,7 @@ function emitScissorClear(ctx: OpenGLContext, mask: number, target: GLDrawTarget
     I[i + CI_VERT_OFFSET] = base;
     I[i + CI_VERT_COUNT] = 6;
     I[i + CI_FLAGS] = flags;
+    I[i + CI_OTHER_COLOR_MASKS] = written >>> OUTPUT_BITS;
     if (flags & DF_STENCIL_TEST) {
         I[i + CI_STENCIL_FUNC] = GL_ALWAYS;
         I[i + CI_STENCIL_REF] = ctx.clearStencil & 0xff;
@@ -196,8 +198,8 @@ function emitScissorClear(ctx: OpenGLContext, mask: number, target: GLDrawTarget
 }
 
 /** What glClear cannot clear, because the target has no such buffer. */
-const missingBuffers = ({ colorFormats, hasDepth, hasStencil }: GLDrawTarget): number =>
-    (colorFormats ? 0 : GL_COLOR_BUFFER_BIT) | (hasDepth ? 0 : GL_DEPTH_BUFFER_BIT) | (hasStencil ? 0 : GL_STENCIL_BUFFER_BIT);
+const missingBuffers = ({ outputSet, hasDepth, hasStencil }: GLDrawTarget): number =>
+    (outputSet ? 0 : GL_COLOR_BUFFER_BIT) | (hasDepth ? 0 : GL_DEPTH_BUFFER_BIT) | (hasStencil ? 0 : GL_STENCIL_BUFFER_BIT);
 
 export function setViewport(ctx: OpenGLContext, x: number, y: number, w: number, h: number): void {
     ctx.viewportX = x;
@@ -433,7 +435,8 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
         glEnable: (_c, _m, args) => {
             const cap = args[0] >>> 0;
             if (!outsidePrimitive() || setUnitCapability(ctx, cap, true)) return 0;
-            ctx.enableFlags.add(cap);
+            if (cap === GL_BLEND) ctx.blendedOutputs = EVERY_OUTPUT;
+            else ctx.enableFlags.add(cap);
             if (cap === GL_COLOR_MATERIAL) applyColorMaterial(ctx);
             // Selection implements user planes; the GPU render path still does not.
             if (cap >= GL_CLIP_PLANE0 && cap <= GL_CLIP_PLANE5) {
@@ -445,7 +448,8 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
         glDisable: (_c, _m, args) => {
             const cap = args[0] >>> 0;
             if (!outsidePrimitive() || setUnitCapability(ctx, cap, false)) return 0;
-            ctx.enableFlags.delete(cap);
+            if (cap === GL_BLEND) ctx.blendedOutputs = 0;
+            else ctx.enableFlags.delete(cap);
             return 0;
         },
 
@@ -541,10 +545,7 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
 
         // Color mask
         glColorMask: (_c, _m, args) => {
-            ctx.colorMaskR = (args[0] & 0xff) !== 0;
-            ctx.colorMaskG = (args[1] & 0xff) !== 0;
-            ctx.colorMaskB = (args[2] & 0xff) !== 0;
-            ctx.colorMaskA = (args[3] & 0xff) !== 0;
+            ctx.colorMasks = ofEveryOutput(componentsOf(args, 0));
             return 0;
         },
 

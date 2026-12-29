@@ -5,7 +5,7 @@
  */
 
 import { ASSEMBLY_FUNCTIONS, OPENGL_FUNCTIONS } from "../../api/openglicd.api";
-import { GL_MAX_CUBE_MAP_TEXTURE_SIZE, GL_MAX_TEXTURE_LOD_BIAS } from "./constants";
+import { GL_MAX_CUBE_MAP_TEXTURE_SIZE, GL_MAX_DRAW_BUFFERS, GL_MAX_TEXTURE_LOD_BIAS } from "./constants";
 
 export const GL_TEXTURE_MAX_ANISOTROPY = 0x84FE;
 export const GL_MAX_TEXTURE_MAX_ANISOTROPY = 0x84FF;
@@ -44,6 +44,7 @@ const EXTENSIONS: Readonly<Record<string, Extension>> = {
     },
     GL_ARB_texture_border_clamp: { version: 14 },
     GL_ARB_texture_mirrored_repeat: { version: 14 },
+    GL_ARB_draw_buffers: { version: 20, functions: "glDrawBuffers", suffix: "ARB", limit: GL_MAX_DRAW_BUFFERS },
     GL_ARB_texture_non_power_of_two: { version: 20 },
     GL_ARB_texture_swizzle: { version: 21 },
     GL_EXT_texture_swizzle: { version: 21 },

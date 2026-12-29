@@ -4,12 +4,12 @@ import type { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { isValidAddress } from "../../core/memory/address-guard";
 import { bitsToF32, bitsToF64 } from "./by-value";
 import { readBits, writeBits } from "./bitmap";
+import { capabilitiesOf } from "./capabilities";
 import { elemSize, guestViews } from "./client-arrays";
 import {
-    GL_DRAW_BUFFER, GL_FLOAT, GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE, GL_READ_BUFFER, GL_UNSIGNED_INT, GL_UNSIGNED_SHORT, MAX_PIXEL_MAP_TABLE,
+    GL_DRAW_BUFFER, GL_DRAW_BUFFER0, GL_FLOAT, GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE, GL_READ_BUFFER, GL_UNSIGNED_INT, GL_UNSIGNED_SHORT, MAX_PIXEL_MAP_TABLE,
 } from "./constants";
 import type { OpenGLContext } from "./context";
-import { setDrawBuffer, setReadBuffer } from "./framebuffers";
 import { fail } from "./objects";
 import { argument, component, SUFFIX_TYPES } from "./vertex-arrays";
 
@@ -29,12 +29,13 @@ const MAPS_BY_INDEX = 6;
 
 /** State that GL keeps as integers; null for a name this file does not know. */
 export function keptIntegers(ctx: OpenGLContext, pname: number): number | readonly number[] | null {
-    const size = pname - GL_PIXEL_MAP_I_TO_I_SIZE;
+    const size = pname - GL_PIXEL_MAP_I_TO_I_SIZE, output = pname - GL_DRAW_BUFFER0;
     if (size >= 0 && size < ctx.pixelMaps.length) return ctx.pixelMaps[size].length;
+    if (output >= 0 && output < ctx.drawBuffers.length) return capabilitiesOf(ctx.offer).version >= 20 ? ctx.drawBuffers[output] : null;
     switch (pname) {
         case 0x0B43: return ctx.edgeFlag ? 1 : 0; // GL_EDGE_FLAG
         case 0x0C21: return ctx.indexMask; // GL_INDEX_WRITEMASK
-        case GL_DRAW_BUFFER: return ctx.drawBuffer;
+        case GL_DRAW_BUFFER: return ctx.drawBuffers[0];
         case GL_READ_BUFFER: return ctx.readBuffer;
         case 0x0BB0: return ctx.attributeStack.depth; // GL_ATTRIB_STACK_DEPTH
         case 0x0BB1: return ctx.objects.clientAttributes.depth; // GL_CLIENT_ATTRIB_STACK_DEPTH
@@ -101,14 +102,6 @@ export function createKeptStateExports(ctx: OpenGLContext): Record<string, Thunk
             ctx.sampleCoverage = clamp(bitsToF32(args[0]));
             ctx.sampleCoverageInvert = (args[1] & 0xff) !== 0;
             return 0;
-        },
-        glDrawBuffer: (_c, _m, args) => {
-            const error = setDrawBuffer(ctx, args[0] >>> 0);
-            return error ? fail(ctx, error) : 0;
-        },
-        glReadBuffer: (_c, _m, args) => {
-            const error = setReadBuffer(ctx, args[0] >>> 0);
-            return error ? fail(ctx, error) : 0;
         },
         glPolygonStipple: (_c, _m, args) => {
             const pattern = readBits(ctx, args[0] >>> 0, 32, 32);

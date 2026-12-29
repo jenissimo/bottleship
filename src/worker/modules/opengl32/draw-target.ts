@@ -3,7 +3,7 @@
  * from the numbers.
  */
 
-import { GL_CULL_FACE, GL_FRONT_AND_BACK, GL_MULTISAMPLE, GL_SAMPLE_ALPHA_TO_COVERAGE, GL_SAMPLE_COVERAGE, GL_TRIANGLES } from "./constants";
+import { GL_CULL_FACE, GL_FRONT_AND_BACK, GL_MULTISAMPLE, GL_NONE, GL_SAMPLE_ALPHA_TO_COVERAGE, GL_SAMPLE_COVERAGE, GL_TRIANGLES } from "./constants";
 import type { OpenGLContext } from "./context";
 import type { GLTextureObject } from "./texture-object";
 
@@ -15,13 +15,19 @@ export const enum DepthFormat { NONE = 0, DEPTH24_STENCIL8 }
 
 /** What each output takes of `colorFormats` and `components`, the first one the lowest bits. */
 export const OUTPUT_BITS = 4;
-const EVERY_OUTPUT = 0x11111111;
+/** The same components for every output. */
+export const ofEveryOutput = (components: number): number => Math.imul(components, 0x11111111);
+/** A bit for each output. */
+export const EVERY_OUTPUT = 0xFF;
 
 export interface GLDrawTarget {
     /** 0 for the window, whose size the presenter knows. */
     readonly width: number;
     readonly height: number;
-    readonly outputs: readonly GLAttachment[];
+    /** By the number of the output, null for one without a buffer. The window has none here. */
+    readonly outputs: readonly (GLAttachment | null)[];
+    /** A bit for every output that takes colours. */
+    readonly outputSet: number;
     readonly depthStencil: GLAttachment | null;
     readonly hasDepth: boolean;
     readonly hasStencil: boolean;
@@ -38,9 +44,13 @@ export interface GLDrawTarget {
 }
 
 export const WINDOW_TARGET: GLDrawTarget = {
-    width: 0, height: 0, outputs: [], depthStencil: null, hasDepth: true, hasStencil: true,
+    width: 0, height: 0, outputs: [], outputSet: 1, depthStencil: null, hasDepth: true, hasStencil: true,
     colorFormats: ColorFormat.WINDOW, components: 15, depthFormat: DepthFormat.DEPTH24_STENCIL8, samples: 0, attachments: [], versions: [],
 };
+const WINDOW_WITHOUT_COLOR: GLDrawTarget = { ...WINDOW_TARGET, outputSet: 0, components: 0 };
+
+/** The window for draws whose first output goes to `buffer`. It takes the colours of that output only. */
+export const windowTarget = (buffer: number): GLDrawTarget => buffer === GL_NONE ? WINDOW_WITHOUT_COLOR : WINDOW_TARGET;
 
 /** Whether nothing that is drawn stays anywhere. */
 export const isNowhere = ({ colorFormats, depthFormat }: GLDrawTarget): boolean => !colorFormats && !depthFormat;
@@ -57,10 +67,8 @@ export function coverageOf({ enableFlags, sampleCoverage, sampleCoverageInvert }
         const kept = (1 << Math.round(sampleCoverage * samples)) - 1;
         without = sampleCoverageInvert ? kept : (1 << samples) - 1 & ~kept;
     }
-    return (outputs.length && enableFlags.has(GL_SAMPLE_ALPHA_TO_COVERAGE) ? 1 : 0) | without << 1;
+    return (outputs[0] && enableFlags.has(GL_SAMPLE_ALPHA_TO_COVERAGE) ? 1 : 0) | without << 1;
 }
 
-/** What glColorMask lets through of the components, for every output. */
-export const writtenComponents = (
-    { colorMaskR, colorMaskG, colorMaskB, colorMaskA }: Pick<OpenGLContext, "colorMaskR" | "colorMaskG" | "colorMaskB" | "colorMaskA">, { components }: GLDrawTarget,
-): number => ((colorMaskR ? 1 : 0) | (colorMaskG ? 2 : 0) | (colorMaskB ? 4 : 0) | (colorMaskA ? 8 : 0)) * EVERY_OUTPUT & components;
+/** What the colour masks let through of the components, for every output. */
+export const writtenComponents = ({ colorMasks }: Pick<OpenGLContext, "colorMasks">, { components }: GLDrawTarget): number => colorMasks & components;
