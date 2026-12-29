@@ -172,7 +172,7 @@ function i386(files?: VirtualFileSystem): GuestRig {
             return { callbackId: 1 };
         },
     };
-    system.process = { getCurrentMemory: () => mem, memory, addressSpace: { validateRange: (at: number, size: number) => at + size <= mem.length }, v86: { cpu, mem8: mem }, dispatcher: { callbackManager }, getModule: () => undefined, environment: new Map() };
+    system.process = { getCurrentMemory: () => mem, memory, addressSpace: { validateRange: (at: number, size: number) => at + size <= mem.length, getRegion: () => null }, v86: { cpu, mem8: mem }, dispatcher: { callbackManager }, getModule: () => undefined, environment: new Map() };
     const { windowManager: windows } = Object.assign(system, desktop(() => (sched as any).currentThreadId));
     installUser32WindowObservers(windows);
     sched.onThreadTerminated = tid => windows.threadEnded(tid);

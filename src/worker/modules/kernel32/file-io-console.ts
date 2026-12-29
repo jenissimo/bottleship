@@ -1,8 +1,7 @@
 /**
  * kernel32 console I/O: the ConsoleDeviceHandle device wrapper (CONOUT$/CONIN$/NUL)
  * plus the console-mode / screen-buffer / console-input handler family. The device
- * wrapper and its type guard are exported because the file-io hot paths
- * (CreateFile/ReadFile/WriteFile/CloseHandle) still branch on console handles.
+ * wrapper is exported for CreateFile, ReadFile, WriteFile and CloseHandle.
  */
 import { ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
 import { Logger, LogCategory } from '../../core/logger';
@@ -10,6 +9,7 @@ import { System } from '../../core/system';
 import { Mem } from '../../core/memory/mem-accessor';
 import { registerExternalWaitable } from '../../core/scheduler/sync-objects';
 import { SystemResourceProvider } from '../../core/resources/system-resource-provider';
+import type { Device } from '../../winapi/kernel32/file-guest';
 import {
     consoleScreenBuffers,
     readCoordFromMem,
@@ -54,17 +54,11 @@ function stripAnsiCodes(text: string): string {
     return text.replace(/\x1B\[[0-9;]*[a-zA-Z]/g, '');
 }
 
-// Marker for type checking
-const CONSOLE_DEVICE_MARKER = Symbol('ConsoleDeviceHandle');
-
 /**
  * Handle for Windows console devices (CONOUT$, CONIN$, NUL)
  * Provides buffered output to Logger system instead of direct console.log
  */
-export class ConsoleDeviceHandle {
-    // Marker for instanceof check in WriteFile/ReadFile
-    readonly [CONSOLE_DEVICE_MARKER] = true;
-
+export class ConsoleDeviceHandle implements Device {
     private buffer: Uint8Array = new Uint8Array(0);
     private flushTimer: number | null = null;
     private readonly FLUSH_TIMEOUT_MS = 16; // One frame at 60fps
@@ -74,11 +68,12 @@ export class ConsoleDeviceHandle {
     /** What an open file has, and a device has not. */
     readonly vfsHandle = undefined;
 
-    readSync(length: number): null {
-        return null; // Always async for console devices
+    /** NUL is always at its end, and nobody types into CONIN$. */
+    read(): number | undefined {
+        return this.deviceType === 'CONOUT' ? undefined : 0;
     }
 
-    async write(data: Uint8Array): Promise<number> {
+    write(data: Uint8Array): number | undefined {
         if (this.deviceType === 'NUL') {
             return data.length; // Instant no-op
         }
@@ -101,7 +96,7 @@ export class ConsoleDeviceHandle {
             return data.length;
         }
 
-        return 0;
+        return undefined;
     }
 
     private flush(): void {
@@ -131,13 +126,6 @@ export class ConsoleDeviceHandle {
         }
     }
 
-    async read(length: number): Promise<Uint8Array> {
-        if (this.deviceType === 'CONIN') {
-            return new Uint8Array(0); // Empty - no input support yet
-        }
-        throw new Error('Cannot read from this device');
-    }
-
     close(): void {
         this.flush(); // Flush any remaining data
         if (this.flushTimer !== null) {
@@ -147,10 +135,7 @@ export class ConsoleDeviceHandle {
     }
 }
 
-// Type guard for checking in WriteFile/ReadFile
-export function isConsoleDeviceHandle(handle: any): handle is ConsoleDeviceHandle {
-    return handle && (handle instanceof ConsoleDeviceHandle || handle[CONSOLE_DEVICE_MARKER] === true);
-}
+export const isConsoleDeviceHandle = (handle: unknown): handle is ConsoleDeviceHandle => handle instanceof ConsoleDeviceHandle;
 
 // A console input handle is signalled while its input buffer holds unread records; no host
 // keyboard feeds CONIN (ReadConsoleInput reports none), so it never is.
