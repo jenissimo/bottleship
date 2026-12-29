@@ -61,6 +61,9 @@
  *     three pushed args (0x1000eb6b), IUser slot 6 with one (0x1000eb97), IMatchmaking slot 6
  *     with two (0x1000dde7), INetworking slot 2 with five (0x1000df39, 0x1000e107), IStats slot
  *     25 with four (0x1000db78), IListenerRegistrar slots 1 and 2 with two (0x10009dbf, 0x1000b0a1).
+ *   - 1.104.2 (Deponia) has the same tables, and two more slots at the end of IUtils (0x103518e8).
+ * The DLLs of 2015 have no version resource; the link date in their PE header tells them apart.
+ * That of Blackwell Legacy (2015-12-08) shares IGalaxy and INetworking with the first one (2015-06-03).
  *
  * TWO SDK GENERATIONS, TWO SETS OF LAYOUTS. A later SDK drops `GalaxyFactory` for
  * namespace-level free functions (`galaxy::api::Init/User/Apps/Stats/Utils/…`). Its
@@ -102,10 +105,11 @@
  *     hidden buffer, not a parameter.
  *
  * THE FACADE CHANGES BETWEEN RELEASES of that generation, too: `IUser` and `IApps` lose and
- * gain slots in the middle, so one table cannot serve two DLLs. Two releases are measured —
- * 1.152.6 (The Bard's Tale, above) and 1.139.2 (Batman: Arkham Asylum GOTY, GOG build
- * 1482504285; image base 0x10000000) — and the FileVersion of the DLL the bundle ships
- * picks one, see `selectGogGalaxyRelease`. For 1.139.2:
+ * gain slots in the middle, so one table cannot serve two DLLs, not even two builds of one
+ * minor version. Three are measured — 1.152.6 (The Bard's Tale, above), 1.152.1 (The Dark Eye:
+ * Chains of Satinav) and 1.139.2 (Batman: Arkham Asylum GOTY, GOG build 1482504285; image base
+ * 0x10000000) — and the FileVersion of the DLL the bundle ships picks one, see
+ * `selectGogGalaxyRelease`. For 1.139.2:
  *   - `User`, `Friends`, `Apps` and `Stats` are the same NULL-checked read of a singleton.
  *     `ListenerRegistrar` (0x100842c0) is not: it constructs a function-local static on
  *     first use, so it answers an object before `Init` and after `Shutdown` as well.
@@ -131,10 +135,8 @@
  * KNOWN GAP: `Init` reports success and the slots clear the error. The offline classes of
  * 1.100.2 leave an error behind every call, and their storage keeps files on the disk.
  *
- * KNOWN GAP: the sub-interfaces of the first factory releases carry arity only. The same
- * "0 is not a pointer" hazard applies to them, and it is unmeasured here because the
- * binary that defines them is a different build (Worms World Party's), not the one in
- * this bundle. Measure it against that DLL before trusting those slots' returns.
+ * KNOWN GAP: the sub-interfaces of the 2015 releases carry arity only, except for GetGalaxyID.
+ * The same "0 is not a pointer" hazard applies to them.
  */
 
 import { Process } from '../../core/process';
@@ -223,8 +225,10 @@ function facadeIface(name: string, slots: readonly SlotSpec[]): InterfaceDescrip
     return { name, methods: slots.map(([args, methodName]) => method(methodName, args)) };
 }
 
-/** galaxy::api::IUser — UserTranslator vftable 0x102eb250, 13 slots. */
-const IUser = iface('IUser', [1, 0, 1, 0, 3, 2, 0, 1, 2, 0, 5, 1, 0]);
+const GALAXY_ID = sret(8), EMPTY = str(''), INT64: SlotReturn = { kind: 'int64' };
+
+/** galaxy::api::IUser — UserTranslator vftable 0x102eb250, 13 slots. Slot 2 is GetGalaxyID in every release. */
+const IUser = offlineIface('IUser', [1, 0, 1, 0, 3, 2, 0, 1, 2, 0, 5, 1, 0], { 2: GALAXY_ID });
 /** galaxy::api::IFriends — FriendsTranslator vftable 0x102e9380, 9 slots. */
 const IFriends = iface('IFriends', [1, 0, 2, 3, 2, 2, 1, 0, 1]);
 /** galaxy::api::IMatchmaking — MatchmakingTranslator vftable 0x102e9bd4, 26 slots. */
@@ -236,6 +240,15 @@ const INetworking = iface('INetworking', [1, 6, 5, 2, 5, 1, 2]);
 /** galaxy::api::IStats — StatsTranslator vftable 0x102ea944, 24 slots. */
 const IStats = iface('IStats', [
     1, 2, 3, 3, 2, 2, 4, 5, 1, 1, 0, 0, 1, 1, 1, 0, 1, 1, 1, 3, 5, 3, 4, 3,
+]);
+/** The interfaces of the DLL linked in December 2015: vftables 0x1033247c, 0x1032fa7c, 0x1033083c and 0x1033170c. */
+const IUserDec2015 = offlineIface('IUserDec2015', [1, 0, 1, 1, 0, 3, 2, 0, 1, 2, 0, 5, 1, 0, 2, 3, 0, 1, 3, 2], { 2: GALAXY_ID });
+const IFriendsDec2015 = iface('IFriendsDec2015', [1, 0, 2, 2, 3, 0, 0, 2, 2, 1, 0, 1, 2, 4, 5]);
+const IMatchmakingDec2015 = iface('IMatchmakingDec2015', [
+    1, 2, 0, 3, 3, 2, 2, 2, 2, 2, 2, 4, 2, 3, 4, 2, 7, 3, 5, 4, 4, 9, 3, 3, 4, 6, 5, 7,
+]);
+const IStatsDec2015 = iface('IStatsDec2015', [
+    1, 2, 3, 3, 2, 2, 4, 5, 1, 1, 0, 0, 1, 1, 1, 0, 1, 3, 1, 1, 3, 5, 3, 4, 7, 3, 5, 1, 1, 4, 3, 3,
 ]);
 /**
  * galaxy::api::IListenerRegistrar — GalaxyPeer.dll vftable 0x1055048c, 3 slots.
@@ -269,18 +282,23 @@ const IErrorManager: InterfaceDescriptor = {
 /**
  * galaxy::api::IError — TranslatorRuntimeError vftable 0x102e934c, 5 slots (the
  * UnauthorizedAccess/InvalidArgument/InvalidState translators all have the same shape).
- * Slots 1..3 are the documented GetType/GetName/GetMsg, all zero-arg; slot 4 takes two
- * pushed args and is unidentified.
+ * Slot 1 loads the address of the class name, slot 2 the text of the exception, slot 3 the
+ * number of the type (InvalidArgument 1, InvalidState 2, Runtime 3); slot 4 is unidentified.
  */
 const IError: InterfaceDescriptor = {
     name: 'IError',
     methods: [
         method('Destructor', 1),
-        method('GetType', 0),
         method('GetName', 0),
         method('GetMsg', 0),
+        method('GetType', 0),
         method('Slot4', 2),
     ],
+};
+/** The free-function generation's IError — GalaxyRuntimeError vftable 0x1089556c, the same in 1.139.2 and 1.152.1. */
+const IErrorFacade: InterfaceDescriptor = {
+    name: 'IErrorFacade',
+    methods: [...IError.methods.slice(0, 4), method('Slot4', 3), method('Slot5', 2)],
 };
 
 /**
@@ -310,13 +328,14 @@ const IGalaxy: InterfaceDescriptor = {
     ],
 };
 
-/** An interface of 1.100.2: the arities of its vftable and the answers of the DLL's offline class. */
+/** The same table in the DLL of December 2015, whose getters hand out other interfaces. */
+const IGalaxyDec2015: InterfaceDescriptor = { ...IGalaxy, name: 'IGalaxyDec2015' };
+
+/** An interface with positional names: the arities of its vftable and the answers of the DLL's offline class. */
 function offlineIface(name: string, args: readonly number[], returns: Readonly<Record<number, SlotReturn>> = {},
     names: Readonly<Record<number, string>> = {}): InterfaceDescriptor {
     return facadeIface(name, args.map((n, i) => [n, i === 0 ? 'Destructor' : names[i] ?? `Slot${i}`, returns[i]] as const));
 }
-
-const GALAXY_ID = sret(8), EMPTY = str(''), INT64: SlotReturn = { kind: 'int64' };
 
 /** DummyUser vftable 0x1035e5ec. */
 const IUser1100 = offlineIface('IUser1100', [1, 0, 1, 1, 1, 4, 1, 3, 2, 2, 3, 5, 2, 2, 7, 1, 0, 2, 3, 0, 0, 2, 1],
@@ -336,8 +355,8 @@ const INetworking1100 = offlineIface('INetworking1100', [1, 6, 5, 2, 5, 1, 2], {
 const IStats1100 = offlineIface('IStats1100', [
     1, 2, 3, 3, 2, 2, 4, 5, 1, 1, 0, 0, 1, 3, 1, 3, 1, 0, 1, 3, 1, 1, 3, 5, 3, 4, 7, 3, 5, 1, 1, 4, 2, 2,
 ], { 3: { kind: 'float' }, 12: EMPTY, 14: EMPTY, 18: EMPTY });
-/** DummyUtils vftable 0x1035e900. */
-const IUtils1100 = offlineIface('IUtils1100', [1, 3, 3, 1, 6, 1]);
+/** DummyUtils vftable 0x1035e900; slots 6 and 7 are new in 1.104. */
+const IUtils1100 = offlineIface('IUtils1100', [1, 3, 3, 1, 6, 1, 0, 0]);
 /** DummyStorage vftable 0x1035e1ac. Slot 8 hands out a file name. */
 const IStorage1100 = offlineIface('IStorage1100', [1, 3, 3, 1, 1, 1, 1, 0, 1, 3, 1, 2, 2, 4, 2, 3, 5, 2, 0, 1, 1],
     { 8: EMPTY, 12: EMPTY, 15: GALAXY_ID, 19: INT64 });
@@ -381,6 +400,13 @@ const IGALAXY_GETTERS: ReadonlyArray<readonly [string, string]> = [
     ['GetListenerRegistrar', 'IListenerRegistrar'],
     ['GetUnknown11', 'IGalaxyUnknown'],
 ];
+const IGALAXY_DEC2015_GETTERS: ReadonlyArray<readonly [string, string]> = [
+    ...IGALAXY_GETTERS,
+    ['GetUser', 'IUserDec2015'],
+    ['GetFriends', 'IFriendsDec2015'],
+    ['GetMatchmaking', 'IMatchmakingDec2015'],
+    ['GetStats', 'IStatsDec2015'],
+];
 
 /**
  * The free-function generation's interfaces, each the subobject at +0x34 of the facade
@@ -396,7 +422,7 @@ const IGALAXY_GETTERS: ReadonlyArray<readonly [string, string]> = [
  * "Specified method is not implemented on current facade" and throws. They have no normal
  * return, so there is nothing for them to answer.
  */
-const IUserFacade = facadeIface('IUserFacade', [
+const USER_FACADE_SLOTS: readonly SlotSpec[] = [
     [1, 'Destructor'],
     [0, 'SignedIn'],
     [1, 'GetGalaxyID', sret(8)],
@@ -435,7 +461,10 @@ const IUserFacade = facadeIface('IUserFacade', [
     [0, 'GetIDToken', str('')],
     [2, 'GetIDTokenCopy'],
     [2, 'ReportInvalidAccessToken'],
-]);
+];
+const IUserFacade = facadeIface('IUserFacade', USER_FACADE_SLOTS);
+/** The same of 1.152.1 — PeerUserFacade vftable 0x10887c4c, 36 slots. */
+const IUserFacade1521 = facadeIface('IUserFacade1521', USER_FACADE_SLOTS.filter(([, name]) => !name.includes('OpenID')));
 /** galaxy::api::IStats — StatsFacade vftable 0x10899a98, 35 slots. */
 const IStatsFacade = facadeIface('IStatsFacade', [
     [1, 'Destructor'],
@@ -488,7 +517,7 @@ const IUtilsFacade = facadeIface('IUtilsFacade', [
     [0, 'GetGogServicesConnectionState'],
 ]);
 /** galaxy::api::IApps — AppsFacade vftable 0x1089b514, 7 slots. */
-const IAppsFacade = facadeIface('IAppsFacade', [
+const APPS_FACADE_SLOTS: readonly SlotSpec[] = [
     [1, 'Destructor'],
     [2, 'IsDlcInstalled'],
     [3, 'IsDlcOwned'],
@@ -496,7 +525,10 @@ const IAppsFacade = facadeIface('IAppsFacade', [
     [4, 'GetCurrentGameLanguageCopy'],
     [2, 'GetCurrentGameLanguageCode', str('en-US')],
     [4, 'GetCurrentGameLanguageCodeCopy'],
-]);
+];
+const IAppsFacade = facadeIface('IAppsFacade', APPS_FACADE_SLOTS);
+/** The same of 1.152.1 — AppsFacade vftable 0x1088c4d0, 6 slots. */
+const IAppsFacade1521 = facadeIface('IAppsFacade1521', APPS_FACADE_SLOTS.filter(([, name]) => name !== 'IsDlcOwned'));
 /** galaxy::api::IFriends — FriendsFacade vftable 0x10897758, 41 slots. */
 const IFriendsFacade = facadeIface('IFriendsFacade', friendsSlots(true));
 
@@ -593,10 +625,21 @@ function friendsSlots(richPresenceKeys: boolean): SlotSpec[] {
     ];
 }
 
-/** Which interface each getter of the free-function facade hands out in one SDK release. */
-export interface GogGalaxyRelease {
+/** What tells one shipped Galaxy.dll from another. */
+export interface ShippedGogGalaxy {
+    readonly version: PeFileVersion | null;
+    /** TimeDateStamp of the PE header. */
+    readonly linked: number;
+}
+
+interface MeasuredVersion {
     readonly major: number;
     readonly minor: number;
+    readonly build: number;
+}
+
+/** Which interface each getter of the free-function facade hands out in one SDK release. */
+export interface GogGalaxyRelease extends MeasuredVersion {
     readonly user: string;
     readonly apps: string;
     readonly friends: string;
@@ -604,23 +647,29 @@ export interface GogGalaxyRelease {
     readonly utils: string;
 }
 
-/** Measured releases, oldest first. IStats and IUtils are the same in both. */
+/** Measured releases, oldest first. IStats and IUtils are the same in all of them. */
 export const GOG_GALAXY_RELEASES: readonly GogGalaxyRelease[] = [
-    { major: 1, minor: 139, user: 'IUserFacade139', apps: 'IAppsFacade139', friends: 'IFriendsFacade139',
+    { major: 1, minor: 139, build: 2, user: 'IUserFacade139', apps: 'IAppsFacade139', friends: 'IFriendsFacade139',
         stats: 'IStatsFacade', utils: 'IUtilsFacade' },
-    { major: 1, minor: 152, user: 'IUserFacade', apps: 'IAppsFacade', friends: 'IFriendsFacade',
+    { major: 1, minor: 152, build: 1, user: 'IUserFacade1521', apps: 'IAppsFacade1521', friends: 'IFriendsFacade',
+        stats: 'IStatsFacade', utils: 'IUtilsFacade' },
+    { major: 1, minor: 152, build: 6, user: 'IUserFacade', apps: 'IAppsFacade', friends: 'IFriendsFacade',
         stats: 'IStatsFacade', utils: 'IUtilsFacade' },
 ];
 const NEWEST_RELEASE = GOG_GALAXY_RELEASES[GOG_GALAXY_RELEASES.length - 1]!;
 
 /**
  * The measured release for a shipped Galaxy.dll: its own, else the newest one before it —
- * slots move only when a release changes the interface — else the oldest we have.
+ * slots move only when a release changes the interface — else the oldest we have. A build
+ * before the first measured one of its minor version takes that one.
  */
-function newestUpTo<T extends { readonly major: number; readonly minor: number }>(releases: readonly T[], version: PeFileVersion): T {
+function newestUpTo<T extends MeasuredVersion>(releases: readonly T[], version: PeFileVersion): T {
     const rank = (v: { major: number; minor: number }) => v.major * 0x10000 + v.minor;
     let found = releases[0]!;
-    for (const release of releases) if (rank(release) <= rank(version)) found = release;
+    for (const release of releases) {
+        const newer = rank(release) - rank(version);
+        if (newer < 0 || (newer === 0 && (release.build <= version.build || rank(found) !== rank(version)))) found = release;
+    }
     return found;
 }
 
@@ -628,24 +677,34 @@ export function gogGalaxyReleaseFor(version: PeFileVersion | null): GogGalaxyRel
     return version ? newestUpTo(GOG_GALAXY_RELEASES, version) : NEWEST_RELEASE;
 }
 
-/** The factory generation's IGalaxy, oldest release first. The first DLL we measured has no number here. */
-const FACTORY_RELEASES: readonly { major: number; minor: number; galaxy: string }[] = [
-    { major: 0, minor: 0, galaxy: 'IGalaxy' },
-    { major: 1, minor: 100, galaxy: 'IGalaxy1100' },
+/** The factory generation's IGalaxy, oldest release first. */
+const FACTORY_RELEASES: readonly (MeasuredVersion & { readonly galaxy: string })[] = [
+    { major: 0, minor: 0, build: 0, galaxy: 'IGalaxyDec2015' },
+    { major: 1, minor: 100, build: 2, galaxy: 'IGalaxy1100' },
+    { major: 1, minor: 104, build: 2, galaxy: 'IGalaxy1100' },
+];
+/** Those without a version, by the link date of the measured DLL. */
+const UNNUMBERED_FACTORY_RELEASES: readonly { readonly linked: number; readonly galaxy: string }[] = [
+    { linked: 1433323326, galaxy: 'IGalaxy' },
+    { linked: 1449585834, galaxy: 'IGalaxyDec2015' },
 ];
 
 /** The IGalaxy layout that GalaxyFactory hands out for a shipped Galaxy.dll. */
-export function gogGalaxyFactoryFor(version: PeFileVersion | null): string {
-    return (version ? newestUpTo(FACTORY_RELEASES, version) : FACTORY_RELEASES[0]!).galaxy;
+export function gogGalaxyFactoryFor({ version, linked }: ShippedGogGalaxy): string {
+    if (version) return newestUpTo(FACTORY_RELEASES, version).galaxy;
+    const [june, december] = UNNUMBERED_FACTORY_RELEASES;
+    return (linked < december!.linked ? june! : december!).galaxy;
 }
 
 /** Which interface every getter hands out, in either generation. */
-const layoutsFor = (version: PeFileVersion | null) => ({ ...gogGalaxyReleaseFor(version), galaxy: gogGalaxyFactoryFor(version) });
+const layoutsFor = (shipped: ShippedGogGalaxy) => ({ ...gogGalaxyReleaseFor(shipped.version), galaxy: gogGalaxyFactoryFor(shipped) });
+const NOTHING_SHIPPED: ShippedGogGalaxy = { version: null, linked: 0 };
 
 const INTERFACES: readonly InterfaceDescriptor[] = [
-    IGalaxy, IErrorManager, IError,
+    IGalaxy, IErrorManager, IError, IErrorFacade,
     IUser, IFriends, IMatchmaking, INetworking, IStats, IListenerRegistrar, IGalaxyUnknown,
-    IUserFacade, IStatsFacade, IUtilsFacade, IAppsFacade, IFriendsFacade,
+    IGalaxyDec2015, IUserDec2015, IFriendsDec2015, IMatchmakingDec2015, IStatsDec2015,
+    IUserFacade, IStatsFacade, IUtilsFacade, IAppsFacade, IFriendsFacade, IUserFacade1521, IAppsFacade1521,
     IUserFacade139, IAppsFacade139, IFriendsFacade139,
     IGalaxy1100, IUser1100, IFriends1100, IMatchmaking1100, INetworking1100, IStats1100, IUtils1100, IStorage1100,
     ICustomNetworking1100, IServerListenerRegistrar,
@@ -676,8 +735,8 @@ export const GOG_GALAXY_SLOT_RETURNS: ReadonlyMap<string, SlotReturn> = slotRetu
 /** Every interface this module publishes, for the tests that pin their shape. */
 export const GOG_GALAXY_INTERFACES: readonly InterfaceDescriptor[] = INTERFACES;
 
-/** GalaxyError::GALAXY_ERROR / UNAUTHORIZED_ACCESS — "no client", the offline branch. */
-const GALAXY_ERROR_TYPE = 1;
+/** The only error we report: a pointer that the SDK could not have used. */
+const INVALID_ARGUMENT = { type: 1, name: 'GalaxyInvalidArgumentError', message: 'Invalid argument' };
 
 let vtables: Record<string, VTableInfo> | null = null;
 let galaxyInstance = 0;
@@ -688,7 +747,7 @@ let lastCallFailed = false;
 /** The free-function generation's "the singletons exist" state — set by Init, cleared by Shutdown. */
 let apiInitialized = false;
 /** The facade layouts of the Galaxy.dll this bundle ships. */
-let release = layoutsFor(null);
+let release = layoutsFor(NOTHING_SHIPPED);
 /** IListenerRegistrar's table: listener type -> guest IGalaxyListener objects. */
 const listeners = new Map<number, Set<number>>();
 /** Answers the next ProcessData delivers, oldest first. */
@@ -733,18 +792,20 @@ export function resetGogGalaxyState(): void {
     singletons.clear();
     lastCallFailed = false;
     apiInitialized = false;
-    release = layoutsFor(null);
+    release = layoutsFor(NOTHING_SHIPPED);
     listeners.clear();
     pendingAnswers.length = 0;
     stringPool.clear();
 }
 
-/** Settle the facade layouts for a bundle; `version` is the shipped Galaxy.dll's, if it has one. */
-export function selectGogGalaxyRelease(version: PeFileVersion | null, path: string): void {
-    release = layoutsFor(version);
-    const shipped = version ? `${version.major}.${version.minor}.${version.build}` : 'no version';
-    const measured = `${release.major}.${release.minor} (free functions) and ${release.galaxy} (GalaxyFactory)`;
-    if (version && [...GOG_GALAXY_RELEASES, ...FACTORY_RELEASES].some((r) => r.major === version.major && r.minor === version.minor)) {
+/** Settle the facade layouts for the Galaxy.dll of a bundle. */
+export function selectGogGalaxyRelease(dll: ShippedGogGalaxy, path: string): void {
+    const { version, linked } = dll;
+    release = layoutsFor(dll);
+    const shipped = version ? `${version.major}.${version.minor}.${version.build}` : `without a version, linked ${linked}`;
+    const measured = `${release.major}.${release.minor}.${release.build} (free functions) and ${release.galaxy} (GalaxyFactory)`;
+    if (version ? [...GOG_GALAXY_RELEASES, ...FACTORY_RELEASES].some((r) => r.major === version.major && r.minor === version.minor && r.build === version.build)
+        : UNNUMBERED_FACTORY_RELEASES.some((r) => r.linked === linked)) {
         Logger.log(LogCategory.SYSTEM, `[Galaxy] ${path}: GOG SDK ${shipped}`);
     } else {
         Logger.warn(LogCategory.SYSTEM,
@@ -839,6 +900,9 @@ export function createGogGalaxyExports(process: Process): Record<string, ThunkIm
     for (const [slot, target] of IGALAXY_GETTERS) {
         exports[`IGalaxy_${slot}`] = () => { lastCallFailed = false; return objectFor(target); };
     }
+    for (const [slot, target] of IGALAXY_DEC2015_GETTERS) {
+        exports[`IGalaxyDec2015_${slot}`] = () => { lastCallFailed = false; return objectFor(target); };
+    }
     for (const [slot, target] of IGALAXY_1100_GETTERS) {
         exports[`IGalaxy1100_${slot}`] = () => { lastCallFailed = false; return objectFor(target); };
     }
@@ -859,8 +923,14 @@ export function createGogGalaxyExports(process: Process): Record<string, ThunkIm
     const getError = () => (lastCallFailed ? objectFor('IError') : 0);
     exports['IErrorManager_GetError'] = getError;
     exports['IGalaxy_GetError'] = getError;
+    exports['IGalaxyDec2015_GetError'] = getError;
     exports['IGalaxy1100_GetError'] = getError;
-    exports['IError_GetType'] = () => GALAXY_ERROR_TYPE;
+    exports[GOG_GALAXY_API_EXPORTS.getError] = () => (lastCallFailed ? objectFor('IErrorFacade') : 0);
+    for (const { name } of [IError, IErrorFacade]) {
+        exports[`${name}_GetName`] = () => guestString(process, INVALID_ARGUMENT.name);
+        exports[`${name}_GetMsg`] = () => guestString(process, INVALID_ARGUMENT.message);
+        exports[`${name}_GetType`] = () => INVALID_ARGUMENT.type;
+    }
 
     // ── The free-function facade ────────────────────────────────────────────────────
     // `Init` takes `const InitOptions&`, so the one pushed argument is a guest pointer

@@ -160,6 +160,15 @@ export function isVirtualSystemDirectory(normalizedPath: string): boolean {
  */
 export const FORCE_NATIVE_PACKAGE_LOAD = new Set<string>(["galaxy"]);
 
+/** Of those, the names under which this program ships another library, one that our module replaces. */
+// @transient(settled for every program before the images are published)
+const replacedPackages = new Set<string>();
+
+export function replacePackage(canonicalName: string, replaced: boolean): void {
+    if (replaced) replacedPackages.add(canonicalName);
+    else replacedPackages.delete(canonicalName);
+}
+
 /** Tables of entry points that no DLL exports: a program gets them from another API only. */
 const MODULES_WITHOUT_DLL: readonly string[] = ["openglicd"];
 
@@ -174,7 +183,8 @@ const MODULES_WITHOUT_DLL: readonly string[] = ["openglicd"];
  * an HLE presence at all is what suppresses the real load, and those that are no DLL.
  */
 export function hleModuleMayHaveImage(canonicalName: string): boolean {
-    return !!canonicalName && !FORCE_NATIVE_PACKAGE_LOAD.has(canonicalName) && !MODULES_WITHOUT_DLL.includes(canonicalName);
+    if (FORCE_NATIVE_PACKAGE_LOAD.has(canonicalName) && !replacedPackages.has(canonicalName)) return false;
+    return !!canonicalName && !MODULES_WITHOUT_DLL.includes(canonicalName);
 }
 
 /**
