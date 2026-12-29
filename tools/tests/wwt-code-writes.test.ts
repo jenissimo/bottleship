@@ -312,6 +312,41 @@ test.each(["changed code", "a reset", "writable code"])("an image does not retur
     } finally { machine.dispose(); }
 });
 
+test("an image is linked again for the memory of a savestate", async () => {
+    installFakeOpfs();
+    const { machine, core, load, linked } = await launch();
+    try {
+        await load();
+        const cache = () => { const { hits, misses } = core.getTranslationStats().peAotCache; return [hits, misses]; };
+        for (const changed of [false, true]) {
+            const [hits, misses] = cache();
+            const registers = core.saveRegisters(null);
+            if (changed) core.mem8[ENTRY + 14] = 0x91;
+            core.restoreRegisters(registers);
+            expect(linked()).toEqual([]);
+            await core.relinkPeImages();
+            await machine.settlePeAotWrites();
+            expect(linked()).toEqual(["ignore"]);
+            expect(cache()).toEqual(changed ? [hits, misses! + 1] : [hits! + 1, misses]);
+        }
+    } finally { machine.dispose(); }
+});
+
+test("a savestate brings an image that this session did not load", async () => {
+    installFakeOpfs();
+    const { machine, core, call, linked } = await launch();
+    try {
+        core.addRestoredPeImage("plugin.dll", BASE, SIZE, program, new Bun.CryptoHasher("sha256").update(program).digest("hex"));
+        core.restoreRegisters(core.saveRegisters(null));
+        expect(linked()).toEqual([]);
+        await core.relinkPeImages();
+        await machine.settlePeAotWrites();
+        expect(linked()).toEqual(["ignore"]);
+        expect(call()).toBe(19);
+        await machine.settlePeAotWrites(); // The call made HEAP writable code, and the image is built again.
+    } finally { machine.dispose(); }
+});
+
 test("an image whose build is overtaken by writable code is built again", async () => {
     installFakeOpfs();
     const results: number[] = [];

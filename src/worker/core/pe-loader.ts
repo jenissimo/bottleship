@@ -607,13 +607,26 @@ export class PELoader {
         markGuestPagesDirty(base >>> 0, length);
     }
 
+    private wwtCpu(): import('../wwt/cpu').WwtCpu | undefined {
+        const v86 = System.getInstance().process?.v86;
+        const cpu = v86?.cpu ?? v86?.v86?.cpu;
+        return cpu?.registerCodeRange ? cpu : undefined;
+    }
+
     private registerExecutableSections(
         baseAddress: number, imageSize: number, sections: readonly import('./module-registry').PESection[],
         originalFile: Uint8Array, name: string, runtime = false,
     ): Promise<void> | undefined {
-        const v86 = System.getInstance().process?.v86;
-        const cpu = v86?.cpu ?? v86?.v86?.cpu;
-        if (!cpu?.registerCodeRange) return;
+        const cpu = this.wwtCpu();
+        if (!cpu) return;
+        this.registerCodeRanges(cpu, baseAddress, imageSize, sections);
+        return cpu.registerPeImage?.(name, baseAddress, imageSize, originalFile, runtime);
+    }
+
+    private registerCodeRanges(
+        cpu: import('../wwt/cpu').WwtCpu, baseAddress: number, imageSize: number,
+        sections: readonly import('./module-registry').PESection[],
+    ): void {
         for (const section of sections) {
             if (!(section.characteristics & 0x20000000)) continue; // IMAGE_SCN_MEM_EXECUTE
             const size = Math.min(Math.max(section.virtualSize, section.rawSize), imageSize - section.virtualAddress);
@@ -622,7 +635,26 @@ export class PELoader {
                 cpu.registerCodeRange(start, start + size, Boolean(section.characteristics & 0x80000000));
             }
         }
-        return cpu.registerPeImage?.(name, baseAddress, imageSize, originalFile, runtime);
+    }
+
+    /** A DLL that the saved program had loaded at run time, so this session never mapped it. */
+    registerRestoredImage(module: LoadedPEModule, file: Uint8Array): void {
+        const cpu = this.wwtCpu();
+        if (!cpu || !module.sections || !module.contentHash) return;
+        this.registerCodeRanges(cpu, module.baseAddress, module.size, module.sections);
+        cpu.addRestoredPeImage(`${normalizeDllBaseName(module.path)}.dll`, module.baseAddress, module.size, file, module.contentHash);
+    }
+
+    /** Loading a savestate drops the translations of every image, and does not report protections. */
+    async relinkRestoredImages(): Promise<void> {
+        const cpu = this.wwtCpu(), space = System.getInstance().process?.addressSpace;
+        if (!cpu) return;
+        for (const module of this.moduleRegistry?.getAllModules() ?? []) {
+            for (const region of space?.findRegionsIntersecting(module.baseAddress, module.size) ?? []) {
+                if (region.protection !== undefined) cpu.updateCodePermissions(region.base, region.size);
+            }
+        }
+        await cpu.relinkPeImages();
     }
 
     async loadExecutable(peData: Uint8Array): Promise<LoadedModule> {

@@ -2473,7 +2473,11 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
         if (e instanceof RestoreFailed) loadFailed = e.message;
         else noteBootError(`${savestateStep}: ${message}`.slice(0, 600));
       } finally {
-        if (loadFailed === null) resumeEmulator();
+        if (loadFailed === null) {
+          const restored = (globalThis as { __bsSavestateRestored?: { kind?: string } }).__bsSavestateRestored?.kind === "restored";
+          if (restored) await system.process?.loader.relinkRestoredImages();
+          resumeEmulator();
+        }
       }
       if (loadFailed !== null) {
         system.reportGuestCrash({ reason: `Savestate load failed: ${loadFailed}`, eip: 0, threadId: null });
