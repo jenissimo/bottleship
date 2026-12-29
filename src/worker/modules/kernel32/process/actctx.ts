@@ -13,12 +13,15 @@ import { Mem } from '../../../core/memory/mem-accessor';
 import { Marshaler } from '../../../core/memory/marshaler';
 import { APIRegistry } from '../../../core/api-registry';
 import { hleImageBase } from '../../../core/hle-module-images';
+import { processModules } from '../../../core/process-modules';
 import { resolveThunkedDllAlias } from '../../../core/dll-aliases';
 import {
     parseManifestDependencies, readManifestBeside, readManifestFromModule, type AssemblyIdentity,
 } from '../../../core/side-by-side';
 
 const ERROR_INVALID_PARAMETER = 87;
+const ERROR_INSUFFICIENT_BUFFER = 122;
+const ERROR_DLL_NOT_FOUND = 1157;
 const ERROR_SXS_SECTION_NOT_FOUND = 14100;
 const INVALID_HANDLE_VALUE = 0xFFFFFFFF;
 
@@ -27,6 +30,13 @@ const ACTCTX_FLAG_ASSEMBLY_DIRECTORY_VALID = 0x00000002;
 const ACTCTX_FLAG_RESOURCE_NAME_VALID = 0x00000008;
 const ACTCTX_FLAG_SET_PROCESS_DEFAULT = 0x00000010;
 const ACTCTX_FLAG_HMODULE_VALID = 0x00000020;
+
+const QUERY_ACTCTX_FLAG_USE_ACTIVE_ACTCTX = 0x00000004;
+const QUERY_ACTCTX_FLAG_ACTCTX_IS_HMODULE = 0x00000008;
+const QUERY_ACTCTX_FLAG_ACTCTX_IS_ADDRESS = 0x00000010;
+const QUERY_ACTCTX_FLAG_NO_ADDREF = 0x80000000;
+const ACTIVATION_CONTEXT_BASIC_INFORMATION = 1;
+const ACTIVATION_CONTEXT_BASIC_INFORMATION_SIZE = 8;
 
 const ACTIVATION_CONTEXT_SECTION_ASSEMBLY_INFORMATION = 1;
 const ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION = 2;
@@ -714,6 +724,39 @@ export function createActCtxExports(): Record<string, ThunkImplementation> {
         }
         Mem.writeUint32(lphActCtx, handle);
         return { value: 1, stackCleanup: 4 };
+    };
+
+    // BOOL QueryActCtxW(DWORD dwFlags, HANDLE hActCtx, PVOID pvSubInstance, ULONG ulInfoClass,
+    //   PVOID pvBuffer, SIZE_T cbBuffer, SIZE_T* pcbWrittenOrRequired)
+    // Programs built with ISOLATION_AWARE_ENABLED ask for the context of their own module this way, and make
+    // one when there is none.
+    exports['QueryActCtxW'] = (_ctx, _mem, args) => {
+        const [flags, asked, , infoClass, buffer, size, needed] = args.map(value => value >>> 0);
+        const fail = (error: number) => {
+            System.getInstance().scheduler.setLastError(error);
+            return 0;
+        };
+        if (infoClass !== ACTIVATION_CONTEXT_BASIC_INFORMATION) {
+            Logger.warn(LogCategory.KERNEL32, `QueryActCtxW: information class ${infoClass} is not known here`);
+            return fail(ERROR_INVALID_PARAMETER);
+        }
+        let handle = asked;
+        if (flags & QUERY_ACTCTX_FLAG_USE_ACTIVE_ACTCTX) handle = resolveActiveActCtxHandle() ?? 0;
+        else if (flags & (QUERY_ACTCTX_FLAG_ACTCTX_IS_HMODULE | QUERY_ACTCTX_FLAG_ACTCTX_IS_ADDRESS)) {
+            const inside = (flags & QUERY_ACTCTX_FLAG_ACTCTX_IS_ADDRESS) !== 0, modules = processModules();
+            const module = modules.find(({ base, size }) => inside ? asked >= base && asked < base + size : asked === base);
+            if (!module) return fail(ERROR_DLL_NOT_FOUND);
+            // Only the program has a context from its manifest here.
+            handle = module === modules[0] ? processDefaultActCtx ?? 0 : 0;
+        }
+        const record = contextsByHandle.get(handle);
+        if (handle && !record) return fail(ERROR_INVALID_PARAMETER);
+        if (needed && !Mem.writeUint32(needed, ACTIVATION_CONTEXT_BASIC_INFORMATION_SIZE)) return 0;
+        if (!buffer || size < ACTIVATION_CONTEXT_BASIC_INFORMATION_SIZE) return fail(ERROR_INSUFFICIENT_BUFFER);
+        // { HANDLE hActCtx; DWORD dwFlags; }
+        if (!Mem.writeUint32(buffer, handle) || !Mem.writeUint32(buffer + 4, 0)) return 0;
+        if (record && !(flags & QUERY_ACTCTX_FLAG_NO_ADDREF)) record.refcount++;
+        return 1;
     };
 
     exports['FindActCtxSectionStringW'] = (ctx, mem, args) => {

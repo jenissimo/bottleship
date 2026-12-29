@@ -276,7 +276,8 @@ import { registerFastPathPointerFunctions } from "./modules/kernel32/exception";
 import { registerFastPathProcessFunctions } from "./modules/kernel32/process/process";
 import { registerFastPathThreadInformation } from "./modules/ntdll/thread-information";
 import { prePopulateGetProcAddressCache, registerFastPathModuleFunctions, ensureGetProcAddressDynamicExports } from "./modules/kernel32/module/module";
-import { loadedHleModules, materializedHleModules, materializeHleModuleImages } from "./core/hle-module-images";
+import { materializeHleModuleImages } from "./core/hle-module-images";
+import { processModules } from "./core/process-modules";
 import { KERNEL32_VISTA_WARMUP_EXPORTS } from "./api/kernel32-vista-supplement";
 // Load diagnostics commands (exposes frameDiagnostics to console)
 import "./core/diagnostics-commands";
@@ -1440,39 +1441,7 @@ const loadPeData = async (peData: Uint8Array, skipReset: boolean = false, launch
     // The images allocate a fresh stub per declared export, so the pass above left them
     // with no handler attached — a second pass binds them before anything can hand one out.
     system.process.dispatcher.applyPendingRegistrations();
-    {
-      const nativeModules = system.process.moduleRegistry.getAllModules().map((m: any) => ({
-        name: m.isExecutable ? `${m.name}.exe` : `${m.name}.dll`, path: m.path,
-        base: m.baseAddress, size: m.size,
-        entryPoint: m.entryPoint ? (m.baseAddress + m.entryPoint) >>> 0 : 0,
-      }));
-      const hleModules = loadedHleModules().map(m => ({
-        name: m.name === 'kernel32' ? 'KERNEL32.DLL' : `${m.name}.dll`,
-        path: `C:\\Windows\\System32\\${m.name}.dll`,
-        base: m.base, size: m.size, entryPoint: 0,
-      }));
-      // ntdll is mapped by the OS bootstrap, not by the executable import table.
-      // Native startup code nevertheless finds it first in InInitializationOrder.
-      if (!hleModules.some(m => m.name.toLowerCase() === 'ntdll.dll')) {
-        const ntdll = materializedHleModules().find(m => m.name === 'ntdll');
-        if (ntdll) hleModules.push({
-          name: 'ntdll.dll', path: 'C:\\Windows\\System32\\ntdll.dll',
-          base: ntdll.base, size: ntdll.size, entryPoint: 0,
-        });
-      }
-      const allModules = [...nativeModules, ...hleModules];
-      const take = (predicate: (m: typeof allModules[number]) => boolean) => {
-        const i = allModules.findIndex(predicate);
-        return i >= 0 ? allModules.splice(i, 1)[0] : undefined;
-      };
-      const loaderOrder = [
-        take(m => m.name.toLowerCase().endsWith('.exe')),
-        take(m => m.name.toLowerCase() === 'ntdll.dll'),
-        take(m => m.name.toLowerCase() === 'kernel32.dll'),
-        ...allModules,
-      ].filter((m): m is typeof allModules[number] => !!m);
-      system.scheduler?.tebManager.syncLoaderData(loaderOrder);
-    }
+    system.scheduler?.tebManager.syncLoaderData(processModules());
     prePopulateGetProcAddressCache(system.process.dispatcher);
     ensureGetProcAddressDynamicExports(system.process.dispatcher, [
       { dll: "d3d9", name: "Direct3DShaderValidatorCreate9" },

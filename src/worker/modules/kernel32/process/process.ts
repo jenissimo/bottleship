@@ -38,6 +38,8 @@ import { versionVerifyExports } from './version-verify';
 import { processorRelations, writeCacheDescriptor } from './processor-topology';
 import { GUEST_COMPUTER_NAME } from '../../../core/guest-identity';
 import { SYSTEM32_DIR } from '../../../core/dll-search-order';
+import { moduleFileName, processModules } from '../../../core/process-modules';
+import type { PebLoaderModule } from '../../../core/teb-manager';
 import { systemDirectory } from '../../../runtime/filesystem/special-folders';
 import {
     cachedStartupStrings, getProcessStartupInfo, STARTF_USESHOWWINDOW,
@@ -109,7 +111,7 @@ interface ToolhelpSnapshot {
     pid: number;
     processes: ProcessEntry[];
     threads: ThreadEntry[];
-    modules: Array<{ name: string; path: string; baseAddr: number; size: number }>;
+    modules: PebLoaderModule[];
     procIdx: number;
     threadIdx: number;
     moduleIdx: number;
@@ -259,7 +261,7 @@ function module32Impl(mem: Uint8Array, hSnapshot: number, lpme: number, isFirst:
         return { value: 0, stackCleanup: 8 };
     }
 
-    const m = snap.modules[snap.moduleIdx++];
+    const m = snap.modules[snap.moduleIdx++], name = moduleFileName(m);
     const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
     const OUR_PID = VIRTUAL_CURRENT_PROCESS_ID;
 
@@ -292,16 +294,16 @@ function module32Impl(mem: Uint8Array, hSnapshot: number, lpme: number, isFirst:
     view.setUint32(lpme + 8, OUR_PID, true);           // th32ProcessID
     view.setUint32(lpme + 12, 1, true);                // GlblcntUsage
     view.setUint32(lpme + 16, 1, true);                // ProccntUsage
-    view.setUint32(lpme + 20, m.baseAddr >>> 0, true); // modBaseAddr
-    view.setUint32(lpme + 24, m.size >>> 0, true);     // modBaseSize
-    view.setUint32(lpme + 28, m.baseAddr >>> 0, true); // hModule (same as base)
+    view.setUint32(lpme + 20, m.base, true); // modBaseAddr
+    view.setUint32(lpme + 24, m.size, true);     // modBaseSize
+    view.setUint32(lpme + 28, m.base, true); // hModule (same as base)
 
     if (isWide) {
         // szModule at +32 (wchar[256])
         const moduleOffset = lpme + 32;
-        const nameChars = Math.min(m.name.length, 255);
+        const nameChars = Math.min(name.length, 255);
         for (let i = 0; i < nameChars; i++) {
-            view.setUint16(moduleOffset + i * 2, m.name.charCodeAt(i), true);
+            view.setUint16(moduleOffset + i * 2, name.charCodeAt(i), true);
         }
         view.setUint16(moduleOffset + nameChars * 2, 0, true);
 
@@ -314,7 +316,7 @@ function module32Impl(mem: Uint8Array, hSnapshot: number, lpme: number, isFirst:
         view.setUint16(pathOffset + pathChars * 2, 0, true);
     } else {
         // szModule at +32 (char[256])
-        writeAnsiToGuest(mem, lpme + 32, m.name, 256);
+        writeAnsiToGuest(mem, lpme + 32, name, 256);
 
         // szExePath at +288 (char[260])
         writeAnsiToGuest(mem, lpme + 288, m.path, 260);
@@ -2226,33 +2228,7 @@ export const exports: Record<string, ThunkImplementation> = {
         const processes = dwFlags & TH32CS_SNAPPROCESS ? listProcesses() : [];
         const threads = dwFlags & TH32CS_SNAPTHREAD ? listThreads() : [];
 
-        // Build module list
-        const modules: ToolhelpSnapshot['modules'] = [];
-        if (dwFlags & TH32CS_SNAPMODULE) {
-            const modRegistry = system.process?.moduleRegistry;
-            if (modRegistry) {
-                for (const m of modRegistry.getAllModules()) {
-                    if (m.isRealDll || m.name.toLowerCase() === system.executableName.replace(/\.\w+$/, '').toLowerCase()) {
-                        const fileName = m.path ? m.path.split('\\').pop() ?? m.name : m.name;
-                        modules.push({
-                            name: fileName,
-                            path: m.path || `C:\\${fileName}`,
-                            baseAddr: m.baseAddress,
-                            size: m.size,
-                        });
-                    }
-                }
-            }
-            // Always ensure the exe itself appears
-            if (modules.length === 0 || !modules.some(m => m.name.toLowerCase() === system.executableName.toLowerCase())) {
-                modules.unshift({
-                    name: system.executableName,
-                    path: system.executablePath || `C:\\${system.executableName}`,
-                    baseAddr: 0x00400000,
-                    size: 0x00100000,
-                });
-            }
-        }
+        const modules = dwFlags & TH32CS_SNAPMODULE ? processModules() : [];
 
         const snap: ToolhelpSnapshot = {
             flags: dwFlags, pid: th32ProcessID,
@@ -2533,31 +2509,6 @@ export const exports: Record<string, ThunkImplementation> = {
             return 1; // TRUE — another thread was available
         }
         return 0; // FALSE — no other runnable threads
-    },
-
-    // BOOL K32GetProcessMemoryInfo(HANDLE Process, PPROCESS_MEMORY_COUNTERS ppsmemCounters, DWORD cb)
-    // Fills PROCESS_MEMORY_COUNTERS (40 bytes on x86)
-    'K32GetProcessMemoryInfo': (ctx, mem, args) => {
-        const ppsmemCounters = args[1] >>> 0;
-        const cb = args[2] >>> 0;
-
-        if (!ppsmemCounters || cb < 40) {
-            System.getInstance().scheduler.setLastError(87); // ERROR_INVALID_PARAMETER
-            return 0;
-        }
-
-        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        view.setUint32(ppsmemCounters + 0, 40, true);       // cb
-        view.setUint32(ppsmemCounters + 4, 0, true);        // PageFaultCount
-        view.setUint32(ppsmemCounters + 8, 16 * 1024 * 1024, true);  // PeakWorkingSetSize (16 MB)
-        view.setUint32(ppsmemCounters + 12, 16 * 1024 * 1024, true); // WorkingSetSize
-        view.setUint32(ppsmemCounters + 16, 16 * 1024 * 1024, true); // QuotaPeakPagedPoolUsage
-        view.setUint32(ppsmemCounters + 20, 8 * 1024 * 1024, true);  // QuotaPagedPoolUsage
-        view.setUint32(ppsmemCounters + 24, 4 * 1024 * 1024, true);  // QuotaPeakNonPagedPoolUsage
-        view.setUint32(ppsmemCounters + 28, 2 * 1024 * 1024, true);  // QuotaNonPagedPoolUsage
-        view.setUint32(ppsmemCounters + 32, 32 * 1024 * 1024, true); // PagefileUsage
-        view.setUint32(ppsmemCounters + 36, 32 * 1024 * 1024, true); // PeakPagefileUsage
-        return 1; // TRUE
     },
 
     // CreateRemoteThread — stub, we only have one process

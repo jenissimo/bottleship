@@ -290,7 +290,7 @@ export class TebManager {
         linkList(ldr + 0x14, 0x08);
         // The process image is present in load/memory order, but Windows does not put
         // it in InInitializationOrder. Bootstrap resolvers rely on ntdll being first.
-        linkList(ldr + 0x1C, 0x10, entries.filter((_, i) => !modules[i]!.name.toLowerCase().endsWith('.exe')));
+        linkList(ldr + 0x1C, 0x10, entries.slice(1));
     }
 
     /**

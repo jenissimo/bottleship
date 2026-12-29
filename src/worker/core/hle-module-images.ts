@@ -145,6 +145,11 @@ export function boundHleModules(): string[] {
 export function isHleModuleLoaded(dllName: string): boolean {
     const raw = normalizeDllBaseName(dllName);
     const key = slotByName.has(raw) ? raw : canonicalHleModuleName(dllName);
+    // The system maps ntdll into every process, before any import or LoadLibrary.
+    return isAskedFor(key) || (key === 'ntdll' && slotByName.has(key));
+}
+
+function isAskedFor(key: string): boolean {
     return loadedNames.has(key) || retainedNames.has(key);
 }
 
@@ -262,9 +267,9 @@ export function materializedHleModules(): Array<{ name: string; base: number; si
         .map(([name, slot]) => ({ name, base: hleImageBaseForSlot(slot), size: HLE_IMAGE_SLOT_SIZE }));
 }
 
-/** HLE images the process has actually loaded, in loader order (slot order). */
+/** HLE images that an import or a LoadLibrary asked for, in slot order. */
 export function loadedHleModules(): Array<{ name: string; base: number; size: number }> {
-    return materializedHleModules().filter(({ name }) => isHleModuleLoaded(name));
+    return materializedHleModules().filter(({ name }) => isAskedFor(name));
 }
 
 /**

@@ -14,7 +14,7 @@ import { resolveThunkedDllAlias } from '../../../core/dll-aliases';
 import { FORCE_NATIVE_PACKAGE_LOAD, isUnderSystemDirectory } from '../../../core/hle-system-catalog';
 import { findDllRule } from '../../../core/dll-rules';
 import { validLoadLibrarySearchFlags } from '../../../core/dll-search-order';
-import { hleImageBase, hleModuleNameByBase, isHleModuleLoaded, loadedHleModules, retainHleModuleLoaded, type HleModuleLoadReference } from '../../../core/hle-module-images';
+import { hleImageBase, hleModuleNameByBase, isHleModuleLoaded, materializedHleModules, retainHleModuleLoaded, type HleModuleLoadReference } from '../../../core/hle-module-images';
 import { getProcAddressRegistry, type GetProcResolution } from '../../../core/diagnostics/get-proc-address-registry';
 import { moduleHandleMissRegistry } from '../../../core/diagnostics/module-handle-miss-registry';
 import { isSuspectSilentStub } from '../../../core/diagnostics/api-census';
@@ -275,8 +275,8 @@ function getLoadedThunkedDllBase(dllName: string): number | undefined {
 function getLoadedModuleByAddress(address: number): number {
     const native = System.getInstance().process?.moduleRegistry?.getModuleContainingAddress(address);
     if (native) return native.baseAddress;
-    for (const image of loadedHleModules()) {
-        if (address >= image.base && address < image.base + image.size) return image.base;
+    for (const image of materializedHleModules()) {
+        if (address >= image.base && address < image.base + image.size) return isHleModuleLoaded(image.name) ? image.base : 0;
     }
     return 0;
 }
