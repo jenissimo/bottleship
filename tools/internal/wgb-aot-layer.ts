@@ -1,11 +1,11 @@
 import { open, unlink } from "node:fs/promises";
 import { BlobSource, ZipArchive } from "@bottleship/formats/zip";
 import {
-    aotLayerSources, attachAotLayer, isWgbLayerMember, readAotLayer, readAotLayerEntry, verifyAotLayer,
+    aotLayerSources, attachAotLayer, isWgbContentMember, isWgbLayerMember, readAotLayer, readAotLayerEntry, verifyAotLayer,
 } from "@bottleship/formats/wgb/layers";
 import { writeZipStream, type ZipStreamEntry } from "@bottleship/formats/wgb/zip-stream";
 
-async function openZip(path: string): Promise<ZipArchive> {
+export async function openZip(path: string): Promise<ZipArchive> {
     const file = Bun.file(path);
     if (!await file.exists()) throw new Error(`File not found: ${path}`);
     const archive = new ZipArchive(new BlobSource(file));
@@ -54,7 +54,7 @@ export async function bakeWgbAot(input: string, layerPath: string, output: strin
     const romRoot = typeof manifest?.rom === "string" ? manifest.rom : "assets";
     const entries: ZipStreamEntry[] = [];
     for (const entry of base.listEntries()) {
-        if (isWgbLayerMember(entry.name) || entry.isDirectory) continue;
+        if ((isWgbLayerMember(entry.name) && !isWgbContentMember(entry.name)) || entry.isDirectory) continue;
         if (entry.compression !== 0 || entry.uncompressedSize !== entry.compressedSize) {
             throw new Error("Baking an AOT layer requires a store-only WGB");
         }

@@ -1,7 +1,7 @@
 import { BlobSource, BufferSource, type ZipArchive } from "@bottleship/formats/zip";
 import type { ZipStreamEntry } from "@bottleship/formats/wgb/zip-stream";
 import {
-    aotEntryName, aotSigningBytes, encodeAotIndex, readAotLayer, readAotLayerEntry, verifyAotLayer, wgbAotCatalogId,
+    aotEntryName, aotSigningBytes, contentLayerIds, encodeLayerIndex, readAotLayer, readAotLayerEntry, verifyAotLayer, wgbAotCatalogId,
     wgbLayerBaseId, wgbLayerHash, WGB_AOT_CACHE_KEY, WGB_LAYERS_INDEX, WGB_LAYER_MAX_BYTES,
     WGB_LAYER_MAX_ENTRIES, WGB_LAYER_MAX_MEMBER, type WgbAotEntry, type WgbAotLayer,
 } from "@bottleship/formats/wgb/layers";
@@ -131,6 +131,6 @@ export async function bakeBundlePeAot(archive: ZipArchive, romRoot: string): Pro
         signer: toHex(await crypto.subtle.exportKey("raw", keysForSigning.publicKey)), entries,
     };
     const signature = toHex(await crypto.subtle.sign("Ed25519", keysForSigning.privateKey, aotSigningBytes(layer)));
-    sources.unshift({ name: WGB_LAYERS_INDEX, source: new BufferSource(encodeAotIndex({ ...layer, signature })) });
+    sources.unshift({ name: WGB_LAYERS_INDEX, source: new BufferSource(encodeLayerIndex({ ...layer, signature }, await contentLayerIds(archive))) });
     return sources;
 }

@@ -13,6 +13,9 @@
  *   bun tools/wgb.ts set-manifest <archive.wgb> <manifest.json>    — replace manifest from file
  *   bun tools/wgb.ts export-aot <archive.wgb> <layer.zip>         — export a signed AOT layer
  *   bun tools/wgb.ts bake-aot <archive.wgb> <layer.zip> <out.wgb>  — attach a signed AOT layer
+ *   bun tools/wgb.ts add-layer <archive.wgb> <folder> --id <id> --kind patch|mod|language — add a patch, mod or language
+ *   bun tools/wgb.ts remove-layer <archive.wgb> <id>
+ *   bun tools/wgb.ts layers   <archive.wgb>                        — list the layers and check them against the game
  *   bun tools/wgb.ts patch-manifest <archive.wgb> <json-path> <value> — set a single JSON path
  *   bun tools/wgb.ts processors <archive.wgb>                      — was the game made for several processors?
  *   bun tools/wgb.ts shaders  <archive.wgb> [[--replace] list.bin...] — what shaders it brings; add lists from `harness.ts shaders`
@@ -407,6 +410,18 @@ function writeOverride(wgbPath: string, entryName: string, newData: OverrideData
     console.log(`${label} ${entryName} (${bytes} bytes) -> ${dest} [${result.entries} entries, ${result.bytes} bytes]`);
 }
 
+/** Rewrite the archive once, without what `drop` names and with `members` added or in place of the old ones. */
+function rewriteMembers(wgbPath: string, drop: (name: string) => boolean, members: Map<string, OverrideData>) {
+    const tmp = `${wgbPath}.wgbtmp`;
+    const result = withArchive(wgbPath, (fd, _size, entries) => {
+        const kept = entries.filter(e => !drop(e.name)), names = new Set(kept.map(e => e.name));
+        const extra = [...members].filter(([name]) => !names.has(name)).map(([name, data]) => ({ name, data }));
+        return rebuildStreaming(fd, kept, tmp, (n) => members.get(n) ?? null, extra);
+    });
+    renameSync(tmp, wgbPath);
+    console.log(`Wrote ${wgbPath} [${result.entries} entries, ${result.bytes} bytes]`);
+}
+
 function cmdReplace(wgbPath: string, entryName: string, inputPath: string, outputPath?: string) {
     writeOverride(wgbPath, entryName, { path: inputPath }, outputPath);
 }
@@ -536,6 +551,9 @@ Usage:
   bun tools/wgb.ts repack        <archive.wgb>                    — rewrite as Store-only (decompress Deflate entries)
   bun tools/wgb.ts export-aot    <archive.wgb> <layer.zip>
   bun tools/wgb.ts bake-aot      <archive.wgb> <layer.zip> <out.wgb>
+  bun tools/wgb.ts add-layer     <archive.wgb> <folder> --id <id> --kind patch|mod|language  — add a patch, mod or language (more options: call it without arguments)
+  bun tools/wgb.ts remove-layer  <archive.wgb> <id>
+  bun tools/wgb.ts layers        <archive.wgb>                    — list the layers and check them against the game
   bun tools/wgb.ts manifest      <archive.wgb>
   bun tools/wgb.ts set-manifest  <archive.wgb> <manifest.json>
   bun tools/wgb.ts patch-manifest <archive.wgb> <json.path> <value>
@@ -555,6 +573,20 @@ switch (cmd) {
             if (cmd === "export-aot" && args.length === 2) await exportWgbAot(args[0]!, args[1]!);
             else if (cmd === "bake-aot" && args.length === 3) await bakeWgbAot(args[0]!, args[1]!, args[2]!);
             else throw new Error("Usage: wgb.ts export-aot <archive.wgb> <layer.zip> | bake-aot <archive.wgb> <layer.zip> <out.wgb>");
+        } catch (error) {
+            console.error(error instanceof Error ? error.message : String(error));
+            process.exitCode = 1;
+        }
+        break;
+    }
+    case "add-layer":
+    case "remove-layer":
+    case "layers": {
+        const { addLayer, removeLayer, listLayers } = await import("./internal/wgb-content-layer");
+        try {
+            if (cmd === "add-layer") await addLayer(args, rewriteMembers);
+            else if (cmd === "remove-layer") await removeLayer(args, rewriteMembers);
+            else await listLayers(args);
         } catch (error) {
             console.error(error instanceof Error ? error.message : String(error));
             process.exitCode = 1;
