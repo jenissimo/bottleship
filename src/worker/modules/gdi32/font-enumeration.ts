@@ -1,7 +1,8 @@
 import { Mem } from '../../core/memory/mem-accessor';
 import { System } from '../../core/system';
 import type { X86Context, ThunkResult } from '../../core/thunking/thunk-dispatcher';
-import { decodeAnsiString, encodeAnsi, getAnsiCodePage } from '../codepage-utils';
+import { encodeAnsiWithin } from '../../core/memory/ansi-text';
+import { decodeAnsiString, getAnsiCodePage } from '../codepage-utils';
 import { ANSI_CHARSET, DEFAULT_CHARSET, fontSignature, systemDefaultCharset } from './font-charset';
 import { bundledFontFamilies, resolveWindowsFontName } from './font-map';
 import { registeredFontFamilies } from './font-resource';
@@ -29,7 +30,7 @@ function readFace(ptr: number, wide: boolean, chars = 32): string {
 
 function writeName(bytes: Uint8Array, offset: number, chars: number, text: string, wide: boolean): void {
     if (!wide) {
-        bytes.set(encodeAnsi(text).subarray(0, chars - 1), offset);
+        bytes.set(encodeAnsiWithin(text, chars - 1), offset);
         return;
     }
     const view = new DataView(bytes.buffer);

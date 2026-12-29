@@ -13,6 +13,8 @@ import { WindowInfo, windows, registerControlStatePurger } from './shared-state'
 import { getClipboardText, setClipboardText } from './clipboard-text';
 import { encodeAnsiWithin } from '../../core/memory/ansi-text';
 import { readAnsiOrWideFromGuest } from '../codepage-utils';
+import { takesWideText } from './class';
+import { unitOfCharMessage } from './translate-message';
 import { SB_WIDTH } from './scrollbar-paint';
 import { textCellHeight } from '../win32-text';
 
@@ -107,14 +109,17 @@ interface EditState {
     undoText: string;
     undoPos: number;
     undoInsertCount: number;
+    /** First byte of a character of two, between its two WM_CHAR messages; 0 for none. */
+    leadByte: number;
 }
 
 export const EDIT_STATE_FIELDS = {
     selStart: 'save', selEnd: 'save', limit: 'save', modified: 'save', passwordChar: 'save', scrollX: 'save', scrollTop: 'save',
     lineCacheKey: 'derive', lineCache: 'derive', undoText: 'save', undoPos: 'save', undoInsertCount: 'save',
+    leadByte: 'transient',
 } as const satisfies Record<keyof EditState, FieldPolicy>;
 
-export type SavedEditState = Omit<EditState, 'lineCacheKey' | 'lineCache'>;
+export type SavedEditState = Omit<EditState, 'lineCacheKey' | 'lineCache' | 'leadByte'>;
 
 // @participant(user32)
 const editStates = new Map<number, EditState>();
@@ -125,7 +130,7 @@ export function captureEditControls(): Array<[number, SavedEditState]> {
 
 export function restoreEditControls(saved: ReadonlyArray<readonly [number, SavedEditState]>): void {
     editStates.clear();
-    for (const [hwnd, state] of saved) editStates.set(hwnd, { ...state, lineCacheKey: '', lineCache: [] });
+    for (const [hwnd, state] of saved) editStates.set(hwnd, { ...state, lineCacheKey: '', lineCache: [], leadByte: 0 });
 }
 
 // Registered lazily: shared-state sits in an import cycle with this module
@@ -156,6 +161,7 @@ function getOrCreateEditState(child: WindowInfo): EditState {
             undoText: '',
             undoPos: 0,
             undoInsertCount: 0,
+            leadByte: 0,
         };
         editStates.set(child.handle, state);
     }
@@ -861,7 +867,9 @@ export function handleEditMessage(
             return 1;
 
         case WM_CHAR: {
-            const ch = wParam & 0xFFFF;
+            const ch = unitOfCharMessage(wParam, textWidth ? textWidth === 'wide' : takesWideText(child) ?? false, state.leadByte);
+            state.leadByte = ch < 0 ? wParam & 0xFF : 0;
+            if (ch < 0) return 0;
             if (ch === 0x08) { // backspace
                 if (isReadOnly(child)) return 0;
                 if (state.selStart !== state.selEnd) {

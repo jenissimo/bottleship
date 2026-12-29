@@ -35,13 +35,11 @@ export function registerPaintingMiscExports(exports: Record<string, ThunkImpleme
         const face = System.getInstance().gdiContext.getSelectedFontFace(hdc);
         Logger.verbose(LogCategory.GDI32, `GetTextFaceA(hdc=0x${hdc.toString(16)}, c=${c}) -> '${face}'`);
 
-        const required = face.length + 1;
-        if (!lpName || c === 0) return required;
-        if (c < required) return 0;
-
         const bytes = encodeAnsi(face + '\0');
-        mem.set(bytes.subarray(0, Math.min(bytes.length, c)), lpName);
-        return face.length;
+        if (!lpName || c === 0) return bytes.length;
+        if (c < bytes.length) return 0;
+        mem.set(bytes, lpName);
+        return bytes.length - 1;
     };
 
     // COLORREF GetNearestColor(HDC hdc, COLORREF crColor)

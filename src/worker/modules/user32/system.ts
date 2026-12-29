@@ -18,7 +18,7 @@ import { EMU_NATIVE_VIDEO_DLLS } from '../../core/cpu/emulator-config';
 import { EmulatorConfig } from '../../core/emulator-config-manager';
 import { doubleBytePage } from '../../core/double-byte-page';
 import { bytesToText, convertFromAnsi } from '../../core/memory/ansi-text';
-import { encodeAnsi, getAnsiCodePage, getCodePageDecoder, decodeAnsiString, readAnsiFromGuest, writeAnsiToGuest, encodeAnsiString } from '../codepage-utils';
+import { encodeAnsi, getAnsiCodePage, readAnsiFromGuest, writeAnsiToGuest } from '../codepage-utils';
 import { variadicArgs, VaListReader, type ArrayVaListReader } from '../crt-format';
 import { findResourceInPE } from '../kernel32/resource';
 import { loadBitmapFromPeResource } from '../kernel32/bitmap-extractor';
@@ -1224,10 +1224,9 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
             return 1;
         }
 
-        // The same rule as WM_CHAR: only a character the guest's ANSI code page has.
         const hostUnit = heldKeyHostText(args[0], args[1]);
         if (hostUnit === KEY_TEXT_NONE) return 0;
-        if (hostUnit !== KEY_TEXT_UNKNOWN && hostTextToChar(hostUnit) !== 0) {
+        if (hostUnit !== KEY_TEXT_UNKNOWN) {
             mem[pwszBuff] = hostUnit & 0xFF;
             mem[pwszBuff + 1] = (hostUnit >> 8) & 0xFF;
             return 1;

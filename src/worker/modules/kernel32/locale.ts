@@ -6,7 +6,7 @@ import { Logger, LogCategory } from '../../core/logger';
 import { Marshaler } from '../../core/memory/marshaler';
 import { Mem } from '../../core/memory/mem-accessor';
 import { System } from '../../core/system';
-import { EmulatorConfig, getCodePageDecoder, encodeAnsiString, isKnownCodePage, isSingleByteCodePage } from '../../core/emulator-config-manager';
+import { EmulatorConfig, getCodePageDecoder, encodeAnsiString, isKnownCodePage } from '../../core/emulator-config-manager';
 import { doubleBytePage, type DoubleBytePage } from '../../core/double-byte-page';
 import { caseTable, typeTable } from '../../core/character-tables';
 import { convertFromAnsi, wholeAnsi } from '../../core/memory/ansi-text';

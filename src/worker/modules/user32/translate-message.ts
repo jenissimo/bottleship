@@ -1,16 +1,19 @@
 /**
  * TranslateMessage: a WM_KEYDOWN / WM_SYSKEYDOWN that produces a character posts the
  * matching WM_CHAR / WM_SYSCHAR to the same window. The character is the one the press
- * typed on the HOST keyboard layout when its producer knows it, as a byte of the ANSI
- * code page; a press without one (on-screen keys, injected input) is read off the US
- * table. Shared by the guest's
+ * typed on the HOST keyboard layout when its producer knows it; a press without one
+ * (on-screen keys, injected input) is read off the US table. A Unicode window gets the
+ * UTF-16 unit, an ANSI window a message for each byte in the ANSI code page. Shared by the guest's
  * own TranslateMessage call and the modal dialog loop, which runs it on the app's behalf
  * exactly as DialogBox's internal GetMessage/IsDialogMessage/TranslateMessage loop does.
  */
 import { System } from '../../core/system';
-import { EmulatorConfig } from '../../core/emulator-config-manager';
-import { codePageToByteLut } from '../kernel32/codepage-lut';
+import { doubleBytePage } from '../../core/double-byte-page';
+import { EmulatorConfig, encodeAnsiString } from '../../core/emulator-config-manager';
+import { convertFromAnsi } from '../../core/memory/ansi-text';
 import { KEY_TEXT_NONE, KEY_TEXT_UNKNOWN } from '../../../input/sab-layout';
+import { takesWideText } from './class';
+import { windows } from './shared-state';
 
 const WM_KEYDOWN = 0x0100;
 const WM_SYSKEYDOWN = 0x0104;
@@ -97,27 +100,45 @@ export function controlChar(vk: number, shiftDown: boolean): number {
     return CONTROL_NONE;
 }
 
-/** A host-typed UTF-16 unit as the WM_CHAR byte of the ANSI code page; 0 when the page has no such character. */
+/** A host-typed UTF-16 unit in the ANSI code page; null when the page has no such character. */
+function hostTextToBytes(unit: number): Uint8Array | null {
+    if (unit < 0x80) return Uint8Array.of(unit);
+    const bytes = encodeAnsiString(String.fromCharCode(unit), EmulatorConfig.getInstance().ansiCodePage, 0);
+    return bytes[0] === 0 ? null : bytes;
+}
+
+/** That character for the functions that give one byte; 0 when it is none. */
 export function hostTextToChar(unit: number): number {
-    if (unit < 0x80) return unit;
-    const lut = codePageToByteLut(EmulatorConfig.getInstance().ansiCodePage);
-    const byte = lut ? lut[unit]! : 0xffff;
-    return byte === 0xffff ? 0 : byte;
+    const bytes = hostTextToBytes(unit);
+    return bytes?.length === 1 ? bytes[0]! : 0;
 }
 
 /**
- * The WM_CHAR code of a key-down whose press typed `text` (KEY_TEXT_*) on the host; 0 for
- * none. A host character the guest's ANSI code page cannot represent (a Cyrillic layout
- * over a cp1252 guest) is not typed as nothing: the key falls back to the US table, which
+ * The WM_CHAR codes of a key-down whose press typed `text` (KEY_TEXT_*) on the host. A host
+ * character the guest's ANSI code page cannot represent (a Cyrillic layout over a cp1252
+ * guest) is not typed as nothing in an ANSI window: the key falls back to the US table, which
  * is also the layout the guest is told it has.
  */
-export function keyDownChar(text: number, vk: number, shiftDown: boolean, capsLock: boolean): number {
-    if (text === KEY_TEXT_NONE) return 0;
+export function keyDownChars(text: number, vk: number, shiftDown: boolean, capsLock: boolean, wide: boolean): ArrayLike<number> {
+    if (text === KEY_TEXT_NONE) return [];
     if (text !== KEY_TEXT_UNKNOWN) {
-        const hostChar = hostTextToChar(text);
-        if (hostChar !== 0) return hostChar;
+        if (wide) return [text];
+        const bytes = hostTextToBytes(text);
+        if (bytes) return bytes;
     }
-    return vkToChar(vk, shiftDown, capsLock);
+    const char = vkToChar(vk, shiftDown, capsLock);
+    return char ? [char] : [];
+}
+
+/**
+ * The unit that a WM_CHAR brings to a window. An ANSI window gets a character of two bytes in two
+ * messages: `lead` is what the first one left behind. -1 when this is that first one.
+ */
+export function unitOfCharMessage(code: number, wide: boolean, lead = 0): number {
+    if (wide) return code & 0xFFFF;
+    const codePage = EmulatorConfig.getInstance().ansiCodePage, byte = code & 0xFF;
+    if (lead) return convertFromAnsi(Uint8Array.of(lead, byte), codePage).charCodeAt(0);
+    return doubleBytePage(codePage)?.isLead(byte) ? -1 : convertFromAnsi(Uint8Array.of(byte), codePage).charCodeAt(0);
 }
 
 /** Returns true (TranslateMessage's TRUE) when a character message was posted. */
@@ -128,12 +149,17 @@ export function translateKeyMessage(hwnd: number, message: number, wParam: numbe
     const shiftDown = (input.getKeyState(VK_SHIFT) & 0x8000) !== 0;
     // Ctrl alone selects the control column; Ctrl+Alt is AltGr and types the layout's character.
     const ctrlOnly = (input.getKeyState(VK_CONTROL) & 0x8000) !== 0 && (input.getKeyState(VK_MENU) & 0x8000) === 0;
-    let charCode = ctrlOnly ? controlChar(vk, shiftDown) : -1;
-    if (charCode === CONTROL_NONE) return false;
-    if (!ctrlOnly) {
-        charCode = keyDownChar(input.getKeyDownText(vk), vk, shiftDown, (input.getKeyState(VK_CAPITAL) & 1) !== 0);
-        if (charCode === 0) return false;
+    let codes: ArrayLike<number>;
+    if (ctrlOnly) {
+        const control = controlChar(vk, shiftDown);
+        if (control === CONTROL_NONE) return false;
+        codes = [control];
+    } else {
+        codes = keyDownChars(input.getKeyDownText(vk), vk, shiftDown, (input.getKeyState(VK_CAPITAL) & 1) !== 0,
+            takesWideText(windows.get(hwnd) ?? {}) ?? false);
     }
-    System.getInstance().windowManager.postMessage(hwnd, message === WM_SYSKEYDOWN ? WM_SYSCHAR : WM_CHAR, charCode, lParam);
-    return true;
+    for (let i = 0; i < codes.length; i++) {
+        System.getInstance().windowManager.postMessage(hwnd, message === WM_SYSKEYDOWN ? WM_SYSCHAR : WM_CHAR, codes[i]!, lParam);
+    }
+    return codes.length > 0;
 }
