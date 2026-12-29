@@ -1,7 +1,7 @@
 import { isWgbLayerMember, normalizeWgbZipPath as normalizeZipPath } from "@bottleship/formats/wgb/layers";
 import {
     BlobSource, BufferSource, SyncHttpRangeSource, WGB_AUDIO_INDEX_ENTRY, WGB_AUDIO_INDEX_VERSION, WGB_AUDIO_METHOD,
-    WGB_BLOCK_INDEX_ENTRY, WGB_BLOCK_INDEX_VERSION, ZipArchive, ZipEntry, ZipReadLimitError,
+    WGB_BLOCK_INDEX_ENTRY, WGB_BLOCK_INDEX_VERSION, ZipArchive, ZipDamagedError, ZipEntry, ZipReadLimitError,
 } from "@bottleship/formats/zip";
 import type { WgbAudioIndexRef, WgbBlockIndexRef } from "@bottleship/formats/zip";
 import type { ZipSource } from "@bottleship/formats/zip";
@@ -336,6 +336,17 @@ export class WgbLoader {
         return this.loadFromArchive(archive, onStage);
     }
 
+    /** The bundle from its copy in browser storage, or null when it has to be fetched. */
+    static async fromCache(url: string): Promise<WgbBundle | null> {
+        const source = await WgbCache.openSyncSourceForUrl(url);
+        if (!source) return null;
+        try { return await this.fromSource(source); }
+        catch (error) {
+            if (await WgbCache.dropDamagedDownload(url, error)) return null;
+            throw error;
+        }
+    }
+
     static async fromUrl(url: string, options?: { preload?: boolean; io?: import("@bottleship/formats/wgb/io-profile").WgbIoPolicy }): Promise<WgbBundle> {
         // A dev disk route is already a local file: stream it, never stage it in OPFS.
         if (!shouldPersistBundleUrl(url)) {
@@ -351,8 +362,8 @@ export class WgbLoader {
             }
         }
         // Fastest path: a cached bundle read SYNCHRONOUSLY off disk (no RAM copy).
-        const syncSource = await WgbCache.openSyncSourceForUrl(url);
-        if (syncSource) return this.fromSource(syncSource);
+        const local = await this.fromCache(url);
+        if (local) return local;
 
         // Fallback: cached but no sync-access handle → in-memory buffer.
         const cached = await WgbCache.get(url);
@@ -398,7 +409,7 @@ export class WgbLoader {
         // both ingestion routes converge on one fast sync source. The copy is keyed
         // by filename and reused on later loads (size match), so the multi-GB write
         // happens once per bundle, not per launch. Quota pressure is resolved by
-        // WgbCache's LRU eviction of other cache entries (never saves).
+        // WgbCache's LRU eviction of downloads (never saves or imported games).
         try {
             const syncSource = await WgbCache.mountBlobSync(blob, onCacheProgress);
             if (syncSource) return await this.fromSource(syncSource);
@@ -516,7 +527,7 @@ export function checkBlockIndex(manifest: Pick<WgbManifest, "blockIndex">, archi
     }
     if (archive.blockIndexState !== "loaded") {
         const why = archive.blockIndexState === "rejected" ? `damaged (${archive.blockIndexError})` : "missing";
-        throw new Error(`This bundle needs block-index v${ref.version}, but ${ref.member} is ${why}.`);
+        throw new ZipDamagedError(`This bundle needs block-index v${ref.version}, but ${ref.member} is ${why}.`);
     }
 }
 
@@ -531,7 +542,7 @@ export function checkAudioIndex(manifest: Pick<WgbManifest, "audioIndex">, archi
     }
     if (archive.audioIndexState !== "loaded") {
         const why = archive.audioIndexState === "rejected" ? `damaged (${archive.audioIndexError})` : "missing";
-        throw new Error(`This bundle needs audio-index v${ref.version}, but ${ref.member} is ${why}.`);
+        throw new ZipDamagedError(`This bundle needs audio-index v${ref.version}, but ${ref.member} is ${why}.`);
     }
     const orphan = archive.listEntries().find(e => e.compression === WGB_AUDIO_METHOD && !e.audio);
     if (orphan) throw new Error(`This bundle's audio member ${orphan.name} has no valid row in ${ref.member}.`);

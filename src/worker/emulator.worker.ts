@@ -212,7 +212,7 @@ import { parseWwtMode, resolveWwtMode, type WwtMode } from "./wwt/mode";
 import { processorsAreLeftToHost, resolveWwtProcessors } from "./wwt/processors/processor-count";
 import { noteProcessorCrash } from "./wwt/processors/processor-crashes";
 import { WgbCache } from "./runtime/filesystem/wgb-cache";
-import { shouldPersistBundleUrl } from "./runtime/filesystem/wgb-cache-policy";
+import { isImportedBundleUrl, shouldPersistBundleUrl } from "./runtime/filesystem/wgb-cache-policy";
 import { detectSourceFormat, sniffBlobHead } from "@bottleship/repack/detect";
 import { blobRandomAccess } from "./runtime/filesystem/installer-opfs";
 import { InnoFormatError } from "@bottleship/formats/inno";
@@ -1844,14 +1844,9 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
       // A dev disk route (sidecar /wgb?path=, Vite /__wgb/?path=) is already a local file:
       // stream it, never copy it into OPFS (see wgb-cache-policy.ts).
       const persist = shouldPersistBundleUrl(url);
-      let cachedSource = persist ? await WgbCache.openSyncSourceForUrl(url) : null;
-      if (cachedSource) {
-        try { bundle = await WgbLoader.fromSource(cachedSource); }
-        catch (error) {
-          Logger.warn(LogCategory.SYSTEM, `WGB: cached source unusable (${error}) — reloading`);
-          await WgbCache.evict(url);
-          cachedSource = null;
-        }
+      bundle = persist ? await WgbLoader.fromCache(url) : null;
+      if (!bundle && isImportedBundleUrl(url)) {
+        throw new Error(`${WgbCache.keyForUrl(url)} is not in browser storage, or another tab has it open.`);
       }
 
       // Stream the bundle on demand instead of a full OPFS download — instant start,
@@ -1923,37 +1918,31 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
         return buf;
       };
 
-      let syncSource = cachedSource;
       let downloadedBuffer: Uint8Array | null = null;
+      // Cache miss — stream the download STRAIGHT into the OPFS sync handle (no
+      // monolithic RAM buffer). This is the only path that works for bundles past
+      // V8's max ArrayBuffer size (~2GB) — e.g. the 2.5GB XIII bundle, where the
+      // in-RAM concat throws "Array buffer allocation failed". Fall back to the
+      // in-RAM download only when OPFS/SAH streaming is unavailable (smaller bundles).
+      let syncSource = await WgbCache.downloadToSyncSource(url, (loaded, total) => {
+        const percent = total > 0 ? Math.round(loaded / total * 100) : 0;
+        const loadedMb = (loaded / 1024 / 1024).toFixed(0);
+        const totalMb = total > 0 ? ` / ${(total / 1024 / 1024).toFixed(0)} MB` : " MB";
+        self.postMessage({ type: "loading_progress", phase: "downloading", percent, indeterminate: !(total > 0), label: `${loadedMb}${totalMb}` });
+      }).catch((e) => {
+        Logger.warn(LogCategory.SYSTEM, `WGB: streaming download failed (${e}) — falling back to in-RAM`);
+        return null;
+      });
       if (syncSource) {
-        Logger.log(LogCategory.SYSTEM, `WGB: OPFS cache hit (sync), launching immediately`);
-        self.postMessage({ type: "loading_progress", phase: "loading", percent: 100, label: "Cached" });
+        self.postMessage({ type: "loading_progress", phase: "starting", percent: 100, label: "" });
       } else {
-        // Cache miss — stream the download STRAIGHT into the OPFS sync handle (no
-        // monolithic RAM buffer). This is the only path that works for bundles past
-        // V8's max ArrayBuffer size (~2GB) — e.g. the 2.5GB XIII bundle, where the
-        // in-RAM concat throws "Array buffer allocation failed". Fall back to the
-        // in-RAM download only when OPFS/SAH streaming is unavailable (smaller bundles).
-        syncSource = await WgbCache.downloadToSyncSource(url, (loaded, total) => {
-          const percent = total > 0 ? Math.round(loaded / total * 100) : 0;
-          const loadedMb = (loaded / 1024 / 1024).toFixed(0);
-          const totalMb = total > 0 ? ` / ${(total / 1024 / 1024).toFixed(0)} MB` : " MB";
-          self.postMessage({ type: "loading_progress", phase: "downloading", percent, indeterminate: !(total > 0), label: `${loadedMb}${totalMb}` });
-        }).catch((e) => {
-          Logger.warn(LogCategory.SYSTEM, `WGB: streaming download failed (${e}) — falling back to in-RAM`);
-          return null;
-        });
-        if (syncSource) {
-          self.postMessage({ type: "loading_progress", phase: "starting", percent: 100, label: "" });
-        } else {
-          downloadedBuffer = await downloadToRam();
-          syncSource = await WgbCache.openSyncSourceForUrl(url);
-        }
+        downloadedBuffer = await downloadToRam();
+        syncSource = await WgbCache.openSyncSourceForUrl(url);
       }
 
       // Prefer the off-disk sync source (no RAM copy). But the OPFS persist of a
       // large bundle can silently truncate (a partial write passes the size guard,
-      // then ZipArchive.init fails "EOCD not found"). On ANY corrupt-cache failure
+      // then ZipArchive.init fails "EOCD not found"). When the copy is damaged,
       // fall back to the in-RAM download — NOT fromUrl(), whose HTTP-range path
       // breaks under dev servers that ignore Range and return the whole file
       // (Content-Range 0-EOF → the EOCD tail read lands on the file START).
@@ -1977,8 +1966,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
         try {
           bundle = await WgbLoader.fromSource(syncSource);
         } catch (e) {
-          Logger.warn(LogCategory.SYSTEM, `WGB: cached sync source unusable (${e}) — discarding and reloading`);
-          await WgbCache.evict(url);
+          if (!(await WgbCache.dropDamagedDownload(url, e))) throw e;
           bundle = await loadFromRam();
         }
       } else {

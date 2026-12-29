@@ -28,6 +28,7 @@ import { MAX_WGB_MANIFEST_BYTES, WGB_ZIP_OPTIONS } from "@bottleship/formats/wgb
 import { resolveGameId, gameIdToContainerDir, manifestToWgbFilename } from "@bottleship/formats/wgb/container-id";
 import { getBottleshipRoot } from "./container-store";
 import { WgbCache } from "./wgb-cache";
+import { forgetDownload } from "./wgb-cache-identity";
 import { Logger, LogCategory } from "../../core/logger";
 import { asWriteChunk } from "../../../dom-buffer";
 
@@ -852,6 +853,7 @@ export async function finalizeBundle(args: FinalizeArgs): Promise<FinalizeResult
     const cacheKey = gameIdToContainerDir(gameId) + ".wgb";
     const dir = await bs.getDirectoryHandle(args.destination === "download" ? WIZARD_DIR : "wgb-cache", { create: true });
     const handle = await dir.getFileHandle(args.destination === "download" ? "export-" + crypto.randomUUID() + ".wgb" : cacheKey, { create: true });
+    if (args.destination !== "download") await forgetDownload(dir, cacheKey);
     const writable = await handle.createWritable();
     const total = sources.reduce((n, e) => n + e.source.size, 0);
     try {
