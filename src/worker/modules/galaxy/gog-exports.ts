@@ -25,4 +25,5 @@ export const GOG_GALAXY_API_EXPORTS = {
     utils: '?Utils@api@galaxy@@YAPAVIUtils@12@XZ',
     friends: '?Friends@api@galaxy@@YAPAVIFriends@12@XZ',
     listenerRegistrar: '?ListenerRegistrar@api@galaxy@@YAPAVIListenerRegistrar@12@XZ',
+    getError: '?GetError@api@galaxy@@YAPBVIError@12@XZ',
 } as const;

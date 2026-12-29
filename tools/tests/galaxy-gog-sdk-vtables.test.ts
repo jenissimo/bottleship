@@ -26,6 +26,7 @@ import {
 import { GOG_GALAXY_API_EXPORTS, GOG_GALAXY_EXPORTS } from "../../src/worker/modules/galaxy/gog-exports";
 import { galaxyModule } from "../../src/worker/api/galaxy.api";
 import { Galaxy } from "../../src/worker/modules/galaxy";
+import { hleModuleMayHaveImage, replacePackage } from "../../src/worker/core/hle-system-catalog";
 import { peWithVersion } from "./helpers/pe-with-version";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 
@@ -41,6 +42,15 @@ const FACTORY_LAYOUTS: Record<string, number[]> = {
     IStats: [1, 2, 3, 3, 2, 2, 4, 5, 1, 1, 0, 0, 1, 1, 1, 0, 1, 1, 1, 3, 5, 3, 4, 3],
     IListenerRegistrar: [1, 2, 2],
     IGalaxyUnknown: [1, 0, 0, 0, 0, 0, 0, 0],
+};
+
+/** The same generation half a year later — Galaxy.dll of Blackwell Legacy. */
+const FACTORY_DEC2015_LAYOUTS: Record<string, number[]> = {
+    IGalaxyDec2015: FACTORY_LAYOUTS.IGalaxy!,
+    IUserDec2015: [1, 0, 1, 1, 0, 3, 2, 0, 1, 2, 0, 5, 1, 0, 2, 3, 0, 1, 3, 2],
+    IFriendsDec2015: [1, 0, 2, 2, 3, 0, 0, 2, 2, 1, 0, 1, 2, 4, 5],
+    IMatchmakingDec2015: [1, 2, 0, 3, 3, 2, 2, 2, 2, 2, 2, 4, 2, 3, 4, 2, 7, 3, 5, 4, 4, 9, 3, 3, 4, 6, 5, 7],
+    IStatsDec2015: [1, 2, 3, 3, 2, 2, 4, 5, 1, 1, 0, 0, 1, 1, 1, 0, 1, 3, 1, 1, 3, 5, 3, 4, 7, 3, 5, 1, 1, 4, 3, 3],
 };
 
 /** galaxy::api free-function generation — Galaxy.dll of The Bard's Tale ARPG. */
@@ -59,6 +69,16 @@ const API_LAYOUTS: Record<string, number[]> = {
         1, 0, 1, 4, 2, 0, 2, 0, 2, 4, 2, 3, 5, 3, 5, 3, 1, 2, 0, 2, 3,
         1, 1, 0, 3, 4, 3, 3, 2, 1, 3, 3, 5, 2, 7, 3, 5, 1, 4, 2, 2,
     ],
+    IErrorFacade: [1, 0, 0, 0, 3, 2],
+};
+
+/** The same generation, SDK 1.152.1 — Galaxy.dll of The Dark Eye: Chains of Satinav. */
+const API_1521_LAYOUTS: Record<string, number[]> = {
+    IUserFacade1521: [
+        1, 0, 1, 3, 2, 1, 4, 2, 0, 0, 0, 5, 1, 1, 2, 3, 0, 3, 2,
+        3, 5, 3, 2, 7, 2, 0, 3, 3, 0, 0, 2, 0, 2, 0, 2, 2,
+    ],
+    IAppsFacade1521: [1, 2, 2, 4, 2, 4],
 };
 
 /** The same generation, SDK 1.139.2 — Galaxy.dll of Batman: Arkham Asylum GOTY. */
@@ -70,7 +90,7 @@ const API_139_LAYOUTS: Record<string, number[]> = {
         1, 1, 0, 3, 4, 3, 3, 2, 1, 3, 3, 5, 2, 7, 1, 4, 2, 2,
     ],
 };
-/** GalaxyFactory generation, SDK 1.100.2 — Galaxy.dll of DOOM 3 BFG Edition. */
+/** GalaxyFactory generation, SDK 1.100.2 — Galaxy.dll of DOOM 3 BFG Edition; the end of IUtils is of 1.104.2, Deponia. */
 const FACTORY_1100_LAYOUTS: Record<string, number[]> = {
     IGalaxy1100: [1, 1, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
     IUser1100: [1, 0, 1, 1, 1, 4, 1, 3, 2, 2, 3, 5, 2, 2, 7, 1, 0, 2, 3, 0, 0, 2, 1],
@@ -78,12 +98,14 @@ const FACTORY_1100_LAYOUTS: Record<string, number[]> = {
     IMatchmaking1100: [1, 4, 1, 3, 3, 2, 2, 2, 2, 3, 2, 2, 4, 3, 2, 3, 2, 2, 3, 5, 4, 2, 7, 3, 5, 7, 4, 4, 9, 3, 3, 4, 6],
     INetworking1100: [1, 6, 5, 2, 5, 1, 2],
     IStats1100: [1, 2, 3, 3, 2, 2, 4, 5, 1, 1, 0, 0, 1, 3, 1, 3, 1, 0, 1, 3, 1, 1, 3, 5, 3, 4, 7, 3, 5, 1, 1, 4, 2, 2],
-    IUtils1100: [1, 3, 3, 1, 6, 1],
+    IUtils1100: [1, 3, 3, 1, 6, 1, 0, 0],
     IStorage1100: [1, 3, 3, 1, 1, 1, 1, 0, 1, 3, 1, 2, 2, 4, 2, 3, 5, 2, 0, 1, 1],
     ICustomNetworking1100: [1, 1, 2, 4, 2, 4, 4, 3],
     IServerListenerRegistrar: [1, 2, 2],
 };
-const ALL_LAYOUTS = { ...FACTORY_LAYOUTS, ...FACTORY_1100_LAYOUTS, ...API_LAYOUTS, ...API_139_LAYOUTS };
+const ALL_LAYOUTS = {
+    ...FACTORY_LAYOUTS, ...FACTORY_DEC2015_LAYOUTS, ...FACTORY_1100_LAYOUTS, ...API_LAYOUTS, ...API_139_LAYOUTS, ...API_1521_LAYOUTS,
+};
 
 describe("GOG Galaxy vtable layouts", () => {
     for (const [name, args] of Object.entries(ALL_LAYOUTS)) {
@@ -122,12 +144,17 @@ describe("GOG Galaxy SDK releases", () => {
     };
 
     test("each measured DLL gets its own layouts", () => {
-        expect(at(1, 139, 2).user).toBe("IUserFacade139");
-        expect(at(1, 152, 6).user).toBe("IUserFacade");
+        expect(at(1, 139, 2)).toMatchObject({ user: "IUserFacade139", apps: "IAppsFacade139" });
+        expect(at(1, 152, 1)).toMatchObject({ user: "IUserFacade1521", apps: "IAppsFacade1521", friends: "IFriendsFacade" });
+        expect(at(1, 152, 6)).toMatchObject({ user: "IUserFacade", apps: "IAppsFacade" });
     });
 
     test("an unmeasured release takes the newest measured one before it", () => {
         expect(at(1, 145).user).toBe("IUserFacade139");
+        expect(at(1, 139).user).toBe("IUserFacade139");
+        expect(at(1, 152).user).toBe("IUserFacade1521");
+        expect(at(1, 152, 4).user).toBe("IUserFacade1521");
+        expect(at(1, 152, 9).user).toBe("IUserFacade");
         expect(at(1, 160).user).toBe("IUserFacade");
         expect(at(2, 0).user).toBe("IUserFacade");
         expect(at(1, 100).user).toBe("IUserFacade139");
@@ -135,11 +162,17 @@ describe("GOG Galaxy SDK releases", () => {
     });
 
     test("GalaxyFactory hands out the IGalaxy of its release", () => {
-        const factory = (major: number, minor: number) => gogGalaxyFactoryFor({ major, minor, build: 0, revision: 0 });
+        const factory = (major: number, minor: number) => gogGalaxyFactoryFor({ version: { major, minor, build: 0, revision: 0 }, linked: 0 });
         expect(factory(1, 100)).toBe("IGalaxy1100");
+        expect(factory(1, 104)).toBe("IGalaxy1100");
         expect(factory(1, 120)).toBe("IGalaxy1100");
-        expect(factory(1, 88)).toBe("IGalaxy");
-        expect(gogGalaxyFactoryFor(null)).toBe("IGalaxy");
+        expect(factory(1, 88)).toBe("IGalaxyDec2015");
+    });
+
+    test("a DLL without a version is told by its link date", () => {
+        const factory = (linked: number) => gogGalaxyFactoryFor({ version: null, linked });
+        expect([0, 1433323326, 1449585833].map(factory)).toEqual(["IGalaxy", "IGalaxy", "IGalaxy"]);
+        expect([1449585834, 1500000000].map(factory)).toEqual(["IGalaxyDec2015", "IGalaxyDec2015"]);
     });
 
     // The two calls of a real 1.100 client that end the program over the older table: a stub
@@ -182,6 +215,8 @@ const POINTER_SLOTS: Record<string, { kind: string; text?: string; bytes?: numbe
         "IStats1100_Slot18", "IStorage1100_Slot8", "IStorage1100_Slot12"].map((slot) => [slot, { kind: "str", text: "" }])),
     ...Object.fromEntries(["IUser1100_Slot2", "IFriends1100_Slot16", "IMatchmaking1100_Slot6", "IMatchmaking1100_Slot12",
         "IMatchmaking1100_Slot30", "IStorage1100_Slot15"].map((slot) => [slot, { kind: "sret", bytes: 8 }])),
+    IUser_Slot2: { kind: "sret", bytes: 8 },
+    IUserDec2015_Slot2: { kind: "sret", bytes: 8 },
     IUser1100_Slot19: { kind: "int64" },
     IStorage1100_Slot19: { kind: "int64" },
     IStats1100_Slot3: { kind: "float" },
@@ -208,6 +243,13 @@ const POINTER_SLOTS: Record<string, { kind: string; text?: string; bytes?: numbe
     // site in the image, and this is it.
     IAppsFacade_GetCurrentGameLanguage: { kind: "str", text: "english" },
     IAppsFacade_GetCurrentGameLanguageCode: { kind: "str", text: "en-US" },
+    IUserFacade1521_GetGalaxyID: { kind: "sret", bytes: 8 },
+    IUserFacade1521_GetUserData: { kind: "str", text: "" },
+    IUserFacade1521_GetAccessToken: { kind: "str", text: "" },
+    IUserFacade1521_GetRefreshToken: { kind: "str", text: "" },
+    IUserFacade1521_GetIDToken: { kind: "str", text: "" },
+    IAppsFacade1521_GetCurrentGameLanguage: { kind: "str", text: "english" },
+    IAppsFacade1521_GetCurrentGameLanguageCode: { kind: "str", text: "en-US" },
     IUserFacade139_GetGalaxyID: { kind: "sret", bytes: 8 },
     IUserFacade139_GetUserData: { kind: "str", text: "" },
     IUserFacade139_GetAccessToken: { kind: "str", text: "" },
@@ -259,10 +301,11 @@ describe("GOG Galaxy slot return kinds", () => {
 describe("GOG Galaxy exports", () => {
     const declared = new Map(galaxyModule.functions.map((f) => [f.name, f]));
 
-    test("the 9 free-function names the api generation imports are declared", () => {
+    test("the 10 free-function names the api generation asks for are declared", () => {
         expect(Object.values(GOG_GALAXY_API_EXPORTS).sort()).toEqual([
             "?Apps@api@galaxy@@YAPAVIApps@12@XZ",
             "?Friends@api@galaxy@@YAPAVIFriends@12@XZ",
+            "?GetError@api@galaxy@@YAPBVIError@12@XZ",
             "?Init@api@galaxy@@YAXABUInitOptions@12@@Z",
             "?ListenerRegistrar@api@galaxy@@YAPAVIListenerRegistrar@12@XZ",
             "?ProcessData@api@galaxy@@YAXXZ",
@@ -308,12 +351,11 @@ describe("GOG Galaxy exports", () => {
 });
 
 describe("the Galaxy.dll that a bundle ships", () => {
-    afterEach(resetGogGalaxyState);
+    afterEach(() => { resetGogGalaxyState(); replacePackage("galaxy", false); });
 
     /** The layouts that the module takes after it has looked at this DLL. */
-    async function layoutsOf(minor: number, exports: readonly string[]) {
-        const module = new Galaxy();
-        const image = peWithVersion(0x10000 | minor, 0x20000, exports);
+    async function layoutsOf(minor: number, exports: readonly string[], build = 2, module = new Galaxy()) {
+        const image = peWithVersion(0x10000 | minor, build << 16, exports);
         Object.assign(module, { ctx: { process: { loader: { readShippedDll: async () => ({ image, path: "C:\\GAME\\Galaxy.dll" }) } } } });
         await module.prepareForBundle();
         const { galaxy, user } = selectedGogGalaxyLayouts();
@@ -323,7 +365,21 @@ describe("the Galaxy.dll that a bundle ships", () => {
     test("decides the layouts in both generations, by its exports and its version", async () => {
         expect(await layoutsOf(100, Object.values(GOG_GALAXY_EXPORTS))).toMatchObject({ galaxy: "IGalaxy1100" });
         expect(await layoutsOf(139, Object.values(GOG_GALAXY_API_EXPORTS))).toMatchObject({ user: "IUserFacade139" });
-        expect(await layoutsOf(152, Object.values(GOG_GALAXY_API_EXPORTS))).toMatchObject({ user: "IUserFacade" });
+        expect(await layoutsOf(152, Object.values(GOG_GALAXY_API_EXPORTS), 1)).toMatchObject({ user: "IUserFacade1521" });
+        expect(await layoutsOf(152, Object.values(GOG_GALAXY_API_EXPORTS), 6)).toMatchObject({ user: "IUserFacade" });
+    });
+
+    // Deponia and Satinav load it with LoadLibrary, which answers with an image if the module has one.
+    test("has an image of ours when it is GOG's, and is loaded from the bundle when it is Unreal's", async () => {
+        const module = new Galaxy();
+        expect(hleModuleMayHaveImage("galaxy")).toBe(false);
+        await layoutsOf(104, Object.values(GOG_GALAXY_EXPORTS), 2, module);
+        expect(hleModuleMayHaveImage("galaxy")).toBe(true);
+        await layoutsOf(104, ["_glxInit@4"], 2, module);
+        expect(hleModuleMayHaveImage("galaxy")).toBe(false);
+        await layoutsOf(104, Object.values(GOG_GALAXY_EXPORTS), 2, module);
+        module.reset();
+        expect(hleModuleMayHaveImage("galaxy")).toBe(false);
     });
 
     test("is not asked when it is the audio library of the same name", async () => {

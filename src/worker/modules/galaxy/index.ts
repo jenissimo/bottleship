@@ -12,6 +12,7 @@ import { createGogGalaxyExports, resetGogGalaxyState, selectGogGalaxyRelease } f
 import { readExportNameDirectory } from '../../core/pe-export-names';
 import { readPeFixedFileVersion } from '../../core/pe-version';
 import { assignStubsOnce } from '../../core/thunking/stub-merge';
+import { replacePackage } from '../../core/hle-system-catalog';
 
 export class Galaxy implements IModule {
     name = 'galaxy';
@@ -35,6 +36,7 @@ export class Galaxy implements IModule {
     reset(): void {
         resetGalaxyPlayback();
         resetGogGalaxyState();
+        replacePackage(this.name, false);
         // Handlers close over the ctx object — mutate in place, do not replace.
         const process = this.ctx.process;
         Object.assign(this.ctx, createGalaxyContext(process));
@@ -42,12 +44,15 @@ export class Galaxy implements IModule {
 
     /** The GOG SDK moves vtable slots between releases, so the shipped DLL decides the layouts. */
     async prepareForBundle(): Promise<void> {
+        replacePackage(this.name, false);
         const shipped = await this.ctx.process.loader.readShippedDll('galaxy');
         if (!shipped) return;
         // Unreal's audio Galaxy.dll has the same name and none of these interfaces.
-        const names = readExportNameDirectory(shipped.image)?.names.values() ?? [];
-        if (![...names].some((name) => name.includes('@api@galaxy@@'))) return;
-        selectGogGalaxyRelease(readPeFixedFileVersion(shipped.image), shipped.path);
+        const directory = readExportNameDirectory(shipped.image);
+        if (!directory || ![...directory.names.values()].some((name) => name.includes('@api@galaxy@@'))) return;
+        selectGogGalaxyRelease({ version: readPeFixedFileVersion(shipped.image), linked: directory.timeDateStamp }, shipped.path);
+        // A program that loads it with LoadLibrary gets the same replacement as one that imports it.
+        replacePackage(this.name, true);
     }
 
     /** Called from pe-loader after native Galaxy.dll is registered. */

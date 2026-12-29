@@ -1,7 +1,7 @@
 import { buildVersionBlock } from "../../../src/worker/core/version-block";
 
-/** A PE32 DLL with a version resource and, if asked for, these exports by name. */
-export function peWithVersion(ms: number, ls: number, exports: readonly string[] = []): Uint8Array {
+/** A PE32 DLL with a version resource and, if asked for, these exports by name and this link date. */
+export function peWithVersion(ms: number, ls: number, exports: readonly string[] = [], linked = 0): Uint8Array {
     const block = buildVersionBlock({
         fixed: { fileVersionMS: ms, fileVersionLS: ls, productVersionMS: ms, productVersionLS: ls,
             fileFlagsMask: 0x3f, fileFlags: 0, fileOS: 4, fileType: 2, fileSubtype: 0 },
@@ -12,7 +12,7 @@ export function peWithVersion(ms: number, ls: number, exports: readonly string[]
     const v = new DataView(out.buffer);
     out[0] = 0x4d; out[1] = 0x5a; v.setUint32(0x3c, 0x40, true);
     v.setUint32(0x40, 0x4550, true);
-    v.setUint16(0x44, 0x14c, true); v.setUint16(0x46, 1, true); v.setUint16(0x54, 224, true); v.setUint16(0x56, 0x2102, true);
+    v.setUint16(0x44, 0x14c, true); v.setUint16(0x46, 1, true); v.setUint32(0x48, linked, true); v.setUint16(0x54, 224, true); v.setUint16(0x56, 0x2102, true);
     const oh = 0x58;
     v.setUint16(oh, 0x10b, true); v.setUint32(oh + 0x1c, 0x10000000, true);
     v.setUint32(oh + 0x20, 0x1000, true); v.setUint32(oh + 0x24, 0x200, true);
