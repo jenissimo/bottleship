@@ -8,7 +8,7 @@
  */
 
 export const SOUND_APIS = [
-    "DirectSound", "DirectMusic", "waveOut", "PlaySound", "MIDI", "MCI", "CD audio", "BASS",
+    "DirectSound", "DirectMusic", "waveOut", "PlaySound", "MIDI", "MCI", "CD audio",
     "Miles sample", "Miles stream", "Galaxy", "OpenAL", "XAudio2", "DirectShow", "ACM",
     "Bink", "Smacker", "MCI video", "DirectShow video", "DirectDraw stream", "AVI file",
     "Animation control", "LG video", "unknown",

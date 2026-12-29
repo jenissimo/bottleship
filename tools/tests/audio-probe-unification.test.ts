@@ -1,7 +1,7 @@
 // Characterization test for the ONE audio probe (packages/formats/src/audio).
 //
-// Seven modules used to sniff audio bytes for themselves — MSS32 (three sites),
-// BASS, quartz, winmm and the host audio engine — and each derived the source's
+// Several modules used to sniff audio bytes for themselves — MSS32 (three sites),
+// quartz, winmm and the host audio engine — and each derived the source's
 // sample rate its own way, or not at all. A consumer keyed to a playback position
 // then drifts against its own soundtrack by exactly the ratio of the two answers.
 // So the assertion here is AGREEMENT, not merely plausibility: every consumer must
@@ -23,7 +23,6 @@ import { probeAudio, sniffAudioContainer, buildPcmWavImage } from "@bottleship/f
 import { scanWavChunks, parseWav } from "../../src/worker/modules/mss32/audio-decode";
 import { getBytesPerSecond, inspectEncodedAudio, isMp3, isOgg } from "../../src/worker/modules/mss32/helpers";
 import type { MSSSample } from "../../src/worker/modules/mss32/types";
-import { detectAudioPayload } from "../../src/worker/modules/bass";
 import { detectRenderFileAudio } from "../../src/worker/modules/quartz/index";
 import { useProcessTestTimeout } from "./helpers/process-test-timeout";
 useProcessTestTimeout();
@@ -295,7 +294,7 @@ function oggWithUnreachableTail(sampleRate: number, channels: number): Uint8Arra
 // --- half-headers the pre-unification sniffers accepted ----------------------
 
 /**
- * A RIFF/WAVE wrapping an already-encoded stream, the shape Miles/BASS-era titles
+ * A RIFF/WAVE wrapping an already-encoded stream, the shape Miles-era titles
  * ship: the `fmt ` chunk is a stub of zeros, or absent entirely, and the real
  * format lives in the `data` chunk.
  */
@@ -383,34 +382,6 @@ describe("an unmeasurable Ogg still states its rate", () => {
             bitsPerSample: 16,
         } as MSSSample;
         expect(getBytesPerSecond(item)).toBe(22050 * 1 * 2);
-    });
-});
-
-describe("BASS keeps the inner stream of a RIFF wrapper", () => {
-    const detect = (data: Uint8Array, path?: string) => detectAudioPayload(data, path, 44100);
-
-    it("plays the wrapped MP3, at the rate the MP3 itself states", () => {
-        const inner = taggedXingMp3(1416, 13907, 576, 1191);
-        for (const withStubFmt of [true, false]) {
-            const detected = detect(riffWrapped(inner, withStubFmt), "music.wav");
-            expect(detected.mimeType).toBe("audio/mpeg");
-            expect(detected.sampleRate).toBe(44100);
-            expect(detected.payload.length).toBe(inner.length);
-            expect(detected.payload[0]).toBe(inner[0]);
-        }
-    });
-
-    it("routes a wrapped Ogg by the inner magic, not the wrapper", () => {
-        const detected = detect(riffWrapped(new Uint8Array([0x4f, 0x67, 0x67, 0x53, 0, 0, 0, 0]), true));
-        expect(detected.mimeType).toBe("audio/ogg");
-        expect(detected.payload.length).toBe(8);
-    });
-
-    it("hands a real WAV over whole, at its own rate", () => {
-        const detected = detect(gta3ShapedWav(4096), "speech.wav");
-        expect(detected.mimeType).toBe("audio/wav");
-        expect(detected.sampleRate).toBe(44100);
-        expect(detected.payload.length).toBe(gta3ShapedWav(4096).length);
     });
 });
 

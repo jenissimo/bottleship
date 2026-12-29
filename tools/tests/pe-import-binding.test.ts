@@ -5,6 +5,7 @@
 // exe, our msvcp90 alias claimed it, and 47 of its C++ imports bound to the trap.
 
 import { describe, it, expect } from "bun:test";
+import { APIRegistry } from "../../src/worker/core/api-registry";
 import {
     resolveImportBinding, type ImportBindingDeps, type ImportFn,
 } from "../../src/worker/core/pe-import-binding";
@@ -129,5 +130,14 @@ describe("resolveImportBinding", () => {
             appDirRule: () => "msvcr70",
         }));
         expect(b).toEqual({ dllName: "msvcrt", aliasTarget: "msvcrt", isThunked: true });
+    });
+});
+
+describe("libraries that every program brings along", () => {
+    it("BASS is the program's own: no module of ours answers for bass.dll", () => {
+        const registry = APIRegistry.getInstance();
+        const binding = resolveImportBinding("BASS.dll", [{ name: "BASS_Init" }], deps({ hasThunkedModule: name => registry.hasModule(name), files: ["bass"] }));
+        expect(registry.hasModule("winmm")).toBe(true);
+        expect(binding).toEqual({ dllName: "bass", aliasTarget: null, isThunked: false });
     });
 });

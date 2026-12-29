@@ -55,7 +55,7 @@ export const HLE_IMAGE_SLOT: Record<string, number> = {
     opengl32: 22,
     glu32: 23,
     gdiplus: 24,
-    bass: 25,
+    // 25 is free.
     d3d8: 26,
     d3d9: 27,
     d3dx9: 28,

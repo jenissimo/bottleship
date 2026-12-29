@@ -99,7 +99,6 @@ const PINNED = new Map<string, number>([
     ["harness/cmds/perf.ts", 1],
     ["harness/eip-breaks.ts", 17],
     ["harness/serialize.ts", 22],
-    ["modules/bass.ts", 1],
     ["modules/crt-callback-chain.ts", 1],
     ["modules/crt-seh3.ts", 3],
     ["modules/crt-vc9-setjmp.ts", 2],

@@ -3,7 +3,7 @@
  * extent WITHOUT decoding.
  *
  * This is the ONE answer to "what is this audio and how fast does it play".
- * Everything that used to sniff bytes for itself (MSS32, BASS, quartz, winmm,
+ * Everything that used to sniff bytes for itself (MSS32, quartz, winmm,
  * the host audio engine, the virtual CD) asks here, because the moment two
  * layers derive a rate independently they disagree, and a consumer keyed to a
  * playback position then drifts against its own soundtrack.
