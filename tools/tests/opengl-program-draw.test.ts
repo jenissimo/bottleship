@@ -723,7 +723,7 @@ describe("the state of a draw", () => {
         for (const { textures: bound } of draws) {
             expect([slot("2d"), slot("cube"), slot("2d", true), slot("2d", false, "int")].map(at => bound[at])).toEqual([11, 12, 0, 0]);
         }
-        expect(flags).toEqual([[0, 0, 0, 0], [0, 0, 0, 0].with(slot("2d"), OPAQUE)]);
+        expect(flags).toEqual([[0, 0, 0, 0], units.map((_, at) => at === slot("2d") ? OPAQUE : 0)]);
     });
 });
 

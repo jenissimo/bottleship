@@ -446,7 +446,7 @@ describe.each(["here", "in the render worker"])("a renderer %s", place => {
         call("glCopyTexImage2D", GL.GL_TEXTURE_CUBE_MAP_POSITIVE_X + 2, 1, GL.GL_RGBA, 0, 0, 1, 1, 0);
         draw(1);
         const small = [[11], [12], [13], [14], [15], [16]], large = [1, 2, 3, 4, 5, 6].map(value => Array<number>(4).fill(value));
-        const patched = large.with(3, [4, 16, 4, 4]), copied = small.with(2, [COPIED]);
+        const patched = large.map((levels, i) => i === 3 ? [4, 16, 4, 4] : levels), copied = small.map((levels, i) => i === 2 ? [COPIED] : levels);
         expect(await frame()).toEqual([[...large, ...small], [...patched, ...small], [...patched, ...copied]]);
         expect(ctx.textures.get(1)!.images.map(image => image!.data === null)).toEqual(Array.from({ length: 12 }, (_, i) => i === 8));
         // New sides of another size count from the first of them on.
