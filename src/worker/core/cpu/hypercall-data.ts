@@ -49,6 +49,8 @@ const OFF_HC_TEB_BASE = 0x028;
 const OFF_HC_INSN_AT_TIME_UPDATE = 0x02C;
 const OFF_HC_MIPS_ESTIMATE = 0x030;
 const OFF_HC_CURRENT_THREAD_ID = 0x034;
+const OFF_HC_LATEST_TIME = 0x038;
+const OFF_HC_CLOCK_SETTING = 0x040;
 // Per-handler_id accounting written by try_dispatch (must match hypercall.rs).
 // 256 slots each, u32, saturating — see getHandlerReport().
 const OFF_HC_HANDLER_CALLS = 0x2000;
@@ -1686,6 +1688,14 @@ export class HypercallDataManager {
         this.view.setUint32(this.hpBase + OFF_HC_PERF_COUNTER_LO, nowMicros & 0xFFFFFFFF, true);
         this.view.setUint32(this.hpBase + OFF_HC_PERF_COUNTER_HI,
             Math.floor(nowMicros / 0x100000000), true);
+
+        // No processor shows a time before the latest that a guest has seen (hypercall.rs shown_us),
+        // unless the clock was set. One that notices the new setting takes the time from there.
+        const setting = timeService.settings;
+        if (setting !== this.view.getUint32(this.hpBase + OFF_HC_CLOCK_SETTING, true)) {
+            this.view.setBigUint64(this.hpBase + OFF_HC_LATEST_TIME, BigInt(setting & 0xFFFF) << 48n | BigInt(nowMicros), true);
+            this.view.setUint32(this.hpBase + OFF_HC_CLOCK_SETTING, setting, true);
+        }
 
         // WASM interpolation anchor + slope.
         // (This drives QPC/GetTickCount AND RDTSC — v86 read_tsc derives the TSC from this
