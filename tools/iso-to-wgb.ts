@@ -33,6 +33,7 @@
  *   --game-id <scheme:id> Stable save key (default: app:<slug(name)>)
  *   --reg-hive/--reg-path/--reg-install   optional InstallPath registry seed
  *   --skip-video          Set emulator.skipVideo=true
+ *   --direct3d10          Let a 32-bit game find Direct3D 10-11, as in make-wgb
  *   --cd-path <str>       Guest path the CD-ROM drive (D:\) aliases to, for a title that
  *                         checks for its disc: "C:\" (the disc root), or "C:\discN" with
  *                         --disc-dirs, or "{app}" for an installed game. D: then reports
@@ -55,6 +56,7 @@ import { detectExeFromPaths } from "@bottleship/repack/gog-filter";
 import { discLabelForCdPath } from "@bottleship/repack/disc-label";
 import { detectInstallShield, extractInstallerFromFiles } from "@bottleship/repack/container-extract";
 import { defaultGameDir, installerGuestPath, normalizeInstallDir, romPrefixOf } from "@bottleship/repack/installer-layout";
+import { OS_PRESETS } from "@bottleship/repack/os-presets";
 import { isValidGameId, deriveGameId, KNOWN_GAME_ID_SCHEMES } from "@bottleship/formats/wgb/container-id";
 import { printProcessorAdvice } from "./internal/processor-advice";
 
@@ -324,14 +326,6 @@ function mountFromArchive(archivePath: string): MountedDisc {
 // ---------------------------------------------------------------------------
 // Arg parsing
 // ---------------------------------------------------------------------------
-
-const OS_PRESETS: Record<string, { major: number; minor: number; build: number; platformId: number }> = {
-    win95: { major: 4, minor: 0, build: 950, platformId: 1 },
-    win98: { major: 4, minor: 10, build: 2222, platformId: 1 },
-    winnt: { major: 4, minor: 0, build: 1381, platformId: 2 },
-    win2k: { major: 5, minor: 0, build: 2195, platformId: 2 },
-    winxp: { major: 5, minor: 1, build: 2600, platformId: 2 },
-};
 
 const IMAGE_EXTS = new Set([".iso", ".img", ".bin", ".cue", ".zip"]);
 
@@ -605,6 +599,7 @@ const manifest: Record<string, unknown> = {
         },
         memory: { ram: parseInt(get("--ram") ?? "64", 10) * 1024 * 1024 },
         ...(has("--skip-video") ? { skipVideo: true } : {}),
+        ...(has("--direct3d10") ? { direct3d10: true } : {}),
         ...(get("--codepage") ? { codepage: Number(get("--codepage")) } : {}),
         ...(get("--lcid") ? { lcid: Number(get("--lcid")) } : {}),
         ...(cdPath ? { cdPath } : {}),

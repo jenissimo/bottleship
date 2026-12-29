@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { copyrightYear, synthesizeManifest } from "@bottleship/repack/manifest-synth";
+import { OS_LABELS, OS_PRESETS, osPresetOf } from "@bottleship/repack/os-presets";
 import type { InnoParseResult } from "@bottleship/formats/inno";
 
 describe("gog-import/copyrightYear", () => {
@@ -37,6 +38,24 @@ function shortcut(filename: string, parameters: string) {
     return { name: "{group}\\Play", filename, parameters, workingDir: "{app}", iconFile: "", comment: "",
         appUserModelId: "", iconIndex: 0, showCommand: 1, closeOnExit: 0, hotkey: 0, options: 0 };
 }
+
+describe("the Windows that a bundle reports", () => {
+    test("each preset is found again by its version, whatever the build", () => {
+        for (const [name, version] of Object.entries(OS_PRESETS)) {
+            expect(osPresetOf({ ...version, build: 1 })).toBe(name);
+            expect(OS_LABELS[name]).toStartWith("Windows ");
+        }
+        expect([osPresetOf({ major: 6, minor: 1 }), osPresetOf({ major: 5, minor: 2, platformId: 2 }), osPresetOf(undefined)]).toEqual(["win7", undefined, undefined]);
+    });
+
+    test("an installer import takes it from --os, and does not guess", () => {
+        const pack = (cli: object) => synthesizeManifest({ parsed: fakeParsed({}), gameFiles: new Map(), cli: { exe: "game.exe", ...cli } }).manifest.emulator;
+        expect(pack({ os: "win7", direct3d10: true })).toMatchObject({ osVersion: { major: 6, minor: 1, build: 7601, platformId: 2 }, direct3d10: true });
+        expect(pack({})).toMatchObject({ osVersion: OS_PRESETS.win98! });
+        expect(pack({})).not.toHaveProperty("direct3d10");
+        expect(() => pack({ os: "windows7" })).toThrow("win7");
+    });
+});
 
 describe("gog-import/synthesizeManifest shortcut command line", () => {
     // Pre-Galaxy GOG installers (no goggame-*.info) start Cossacks: European Wars through a

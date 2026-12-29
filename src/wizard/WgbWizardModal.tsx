@@ -50,6 +50,7 @@ import type {
   FinalizeDestination,
 } from "../worker/runtime/filesystem/wgb-build";
 import { manifestToWgbFilename } from "@bottleship/formats/wgb/container-id";
+import { OS_PRESETS, osPresetOf } from "@bottleship/repack/os-presets";
 import { downloadBlob } from "../settings/SettingsIconBtn";
 import { isSaveFilePickerSupported, pickSaveWgbFile, writeBytesToFileHandle, WGB_SAVE_PACK_PERCENT } from "../save-as";
 
@@ -221,14 +222,6 @@ function TreeRow(props: TreeRowProps): React.ReactElement {
 
 type Manifest = Record<string, any>;
 
-const OS_PRESETS: Record<string, { major: number; minor: number; build: number; platformId: number }> = {
-  win95: { major: 4, minor: 0, build: 950, platformId: 1 },
-  win98: { major: 4, minor: 10, build: 2222, platformId: 1 },
-  winnt: { major: 4, minor: 0, build: 1381, platformId: 2 },
-  win2k: { major: 5, minor: 0, build: 2195, platformId: 2 },
-  winxp: { major: 5, minor: 1, build: 2600, platformId: 2 },
-};
-
 interface FormState {
   name: string;
   gameId: string;
@@ -248,11 +241,7 @@ interface FormState {
 /** Reverse-map an osVersion blob to the closest preset key (for the OS <select>). */
 function osKeyFromManifest(m: Manifest): string {
   const ov = m?.emulator?.osVersion;
-  if (!ov) return "win98";
-  for (const [key, p] of Object.entries(OS_PRESETS)) {
-    if (p.major === ov.major && p.minor === ov.minor && p.platformId === ov.platformId) return key;
-  }
-  return ov.platformId === 2 ? "winxp" : "win98";
+  return osPresetOf(ov) ?? (ov?.platformId === 2 ? "winxp" : "win98");
 }
 
 function manifestToForm(m: Manifest): FormState {

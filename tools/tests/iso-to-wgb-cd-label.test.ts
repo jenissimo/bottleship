@@ -7,6 +7,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { discLabelForCdPath } from "@bottleship/repack/disc-label";
+import { OS_PRESETS, type OsVersion } from "@bottleship/repack/os-presets";
 import { IsoImage, LAYOUT_ISO, readVolumeLabel } from "@bottleship/formats/iso";
 import { BufferSource } from "@bottleship/formats/unpack/source";
 import { useProcessTestTimeout } from "./helpers/process-test-timeout";
@@ -135,7 +136,7 @@ describe("iso-to-wgb --cd-path", () => {
             expect(pack.exitCode, pack.stderr.toString()).toBe(0);
             const cat = Bun.spawnSync(["bun", "tools/wgb.ts", "cat", output, "manifest.json"], { stdout: "pipe", stderr: "pipe" });
             expect(cat.exitCode, cat.stderr.toString()).toBe(0);
-            return JSON.parse(cat.stdout.toString()).emulator as { cdPath?: string; cdLabel?: string };
+            return JSON.parse(cat.stdout.toString()).emulator as { cdPath?: string; cdLabel?: string; osVersion: OsVersion; direct3d10?: boolean };
         } finally {
             if (!root.startsWith(logs + sep)) throw new Error("fixture outside logs");
             rmSync(root, { recursive: true, force: true });
@@ -149,8 +150,9 @@ describe("iso-to-wgb --cd-path", () => {
 
     test("--cd-label overrides it, and no --cd-path means no D: label", async () => {
         expect((await run(isoWithLabel("BFN_PC", null), "--cd-path", "C:\\", "--cd-label", "OTHER")).cdLabel).toBe("OTHER");
-        const none = await run(isoWithLabel("BFN_PC", null));
+        const none = await run(isoWithLabel("BFN_PC", null), "--os", "win7", "--direct3d10");
         expect(none.cdPath).toBeUndefined();
         expect(none.cdLabel).toBeUndefined();
+        expect(none).toMatchObject({ osVersion: OS_PRESETS.win7!, direct3d10: true });
     });
 });

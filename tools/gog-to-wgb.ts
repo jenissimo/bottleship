@@ -13,7 +13,7 @@
  * --install-dir C:\\Games\\MyGame sets the guest install directory (payload + registry default).
  * --app-dir-dlls ddraw.dll selects explicit game-directory DLLs (no automatic native policy).
  * --reg-install alone retains the legacy root payload, changing registry only.
- * --language selects an installer locale; --skip-video is opt-in.
+ * --language selects an installer locale; --skip-video and --direct3d10 (as in make-wgb) are opt-in.
  * --native is a deprecated no-op: the project's WASM parser is always used.
  * EXE/BIN reads are ranged; extraction and ZIP packing are disk-backed.
  */
@@ -214,7 +214,7 @@ async function run() {
         os: get("--os"), regPath: get("--reg-path"), regHive: get("--reg-hive"), regInstall: get("--reg-install"),
         installDir: get("--install-dir"),
         appDirDlls: get("--app-dir-dlls")?.split(/[,;]/).map(p => p.trim()).filter(Boolean),
-        skipVideo: has("--skip-video"),
+        skipVideo: has("--skip-video"), direct3d10: has("--direct3d10"),
         language,
     }, overrides);
     step(2, 2, "Packing disk-backed WGB");

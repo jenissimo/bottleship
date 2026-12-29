@@ -127,6 +127,7 @@ import { printProcessorAdvice } from './internal/processor-advice';
 import { isValidGameId, deriveGameId, KNOWN_GAME_ID_SCHEMES } from '@bottleship/formats/wgb/container-id';
 import { parseRegFile, mergeRegSeeds, type RegSeed } from '@bottleship/formats/reg';
 import { parseSdb, validateRedirects, virtualRegistryRedirects, type ExeRegistryRedirect } from '@bottleship/formats/sdb';
+import { OS_PRESETS } from '@bottleship/repack/os-presets';
 import { DRIVE_FOLDERS, defaultGameDir, installerGuestPath, normalizeInstallDir, romPrefixOf } from '@bottleship/repack/installer-layout';
 
 // ---------------------------------------------------------------------------
@@ -166,21 +167,6 @@ function parseArgs(argv: string[]) {
 
     return { gameDir, output, get, getAll, has };
 }
-
-// ---------------------------------------------------------------------------
-// OS version presets
-// ---------------------------------------------------------------------------
-
-type OsPreset = { major: number; minor: number; build: number; platformId: number };
-const OS_PRESETS: Record<string, OsPreset> = {
-    win95: { major: 4, minor: 0,  build: 950,  platformId: 1 },
-    win98: { major: 4, minor: 10, build: 2222, platformId: 1 },
-    winnt: { major: 4, minor: 0,  build: 1381, platformId: 2 },
-    win2k: { major: 5, minor: 0,  build: 2195, platformId: 2 },
-    winxp: { major: 5, minor: 1,  build: 2600, platformId: 2 },
-    vista: { major: 6, minor: 0,  build: 6002, platformId: 2 },
-    win7:  { major: 6, minor: 1,  build: 7601, platformId: 2 },
-};
 
 // ---------------------------------------------------------------------------
 // Auto-detect entrypoint exe
