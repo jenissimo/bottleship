@@ -6,6 +6,7 @@ import { afterAll, beforeEach, describe, expect, test } from "bun:test";
 import type { ZipArchive, ZipEntry } from "@bottleship/formats/zip";
 import { EmulatorConfig } from "../../src/worker/core/emulator-config-manager";
 import { setFileApisAnsi } from "../../src/worker/modules/kernel32/file-io-strings";
+import { FILE_NOTIFY_CHANGE_ATTRIBUTES, setFsChangeListener } from "../../src/worker/runtime/filesystem/fs-change";
 import { VirtualFileSystem } from "../../src/worker/runtime/filesystem/vfs";
 import { matchesMask } from "../../src/worker/winapi/kernel32/find";
 import { WHOLE_FILE_BYTES } from "../../src/worker/winapi/kernel32/moves";
@@ -16,17 +17,21 @@ const GENERIC_READ = 0x80000000, OPEN_EXISTING = 3;
 const DIRECTORY = 0x10, FILE = 0x20, NONE = 0xffffffff;
 
 /** What a bundle has shipped. */
-const SHIPPED: Record<string, number[]> = { "Setup.exe": [1, 2, 3], "Data/a.dat": [4], "Data/b.txt": [5, 6], "Data/Deep/c.dat": [7] };
+const SHIPPED: Record<string, number[]> = { "Setup.exe": [1, 2, 3], "Data/a.dat": [4], "Data/b.txt": [5, 6], "Data/Deep/c.dat": [7], "Data/Deep/c.dat~": [8] };
 
-async function mounted(gameId: string): Promise<VirtualFileSystem> {
-    const files = new VirtualFileSystem();
-    await files.initOverlay(gameId);
-    await files.ensureOverlayIndex();
+function mount(files: VirtualFileSystem): void {
     const entries = Object.entries(SHIPPED).map(([name, bytes]): [string, ZipEntry] =>
         [name, { name, compressedSize: bytes.length, uncompressedSize: bytes.length, compression: 0, localHeaderOffset: 0, isDirectory: false }]);
     files.mountRom({
         readEntry: async (entry: ZipEntry) => Uint8Array.from(SHIPPED[entry.name]!), readEntryRangeSync: () => null,
     } as unknown as ZipArchive, "", new Map(entries));
+}
+
+async function mounted(gameId: string): Promise<VirtualFileSystem> {
+    const files = new VirtualFileSystem();
+    await files.initOverlay(gameId);
+    await files.ensureOverlayIndex();
+    mount(files);
     files.setCurrentDirectory("C:\\");
     return files;
 }
@@ -93,7 +98,7 @@ describe("files by name", () => {
         const found = (pattern: string, kind: "A" | "W" = "W"): string[] => {
             const out = rig.data(592), handle = rig.call("FindFirstFile" + kind, kind === "W" ? wide(pattern) : ansi(pattern), out), names: string[] = [];
             if (handle === NONE) return names;
-            do names.push(textAt(out + 44, kind === "W")); while (rig.call("FindNextFile" + kind, handle, out));
+            do names.push(textAt(out + 44, kind === "W")); while (names.length < 100 && rig.call("FindNextFile" + kind, handle, out));
             expect(rig.lastError()).toBe(18);
             expect(rig.call("FindClose", handle)).toBe(1);
             return names;
@@ -146,7 +151,11 @@ describe("files by name", () => {
             expect(failure("GetFileAttributesW", wide("Setup.ex"))).toEqual([NONE, 2]);
             expect(failure("GetFileAttributesW", wide("Nowhere\\Setup.exe"))).toEqual([NONE, 3]);
             expect(failure("GetFileAttributesW", wide("*.exe"))).toEqual([NONE, 123]);
+            const changes: [string, number][] = [];
+            setFsChangeListener((path, change) => changes.push([path, change]));
             expect(rig.call("SetFileAttributesW", wide("Setup.exe"), 1)).toBe(1);
+            setFsChangeListener(null);
+            expect(changes).toEqual([["C:\\Setup.exe", FILE_NOTIFY_CHANGE_ATTRIBUTES]]);
             expect(failure("SetFileAttributesW", wide("Setup.ex"), 1)).toEqual([0, 2]);
             expect(rig.call("GetFileAttributesExW", wide("Data\\b.txt"), 0, out)).toBe(1);
             expect([rig.memory.u32(out), rig.memory.u32(out + 28), rig.memory.u32(out + 32)]).toEqual([FILE, 0, 2]);
@@ -160,6 +169,9 @@ describe("files by name", () => {
             expect(found("Data\\*")).toEqual([".", "..", ...found("Data\\*.*").slice(2)]);
             expect(found("Data\\*").slice(2).sort()).toEqual(["Deep", "a.dat", "b.txt"]);
             expect(found("*").sort()).toEqual(["Data", "Setup.exe"]);
+            // The disc of the bundle is a directory, but to the program it is a drive.
+            files.setCdRedirect("C:\\Data");
+            expect(found("D:\\*").sort()).toEqual(["Deep", "a.dat", "b.txt"]);
             for (const kind of ["A", "W"] as const) expect(found("Data/?.DAT", kind)).toEqual(["a.dat"]);
             expect(found("Data\\*.").sort()).toEqual(["Deep"]);
             expect(found("setup.exe")).toEqual(["Setup.exe"]);
@@ -266,6 +278,27 @@ describe("files by name", () => {
             expect(await rig.finish("MoveFileW", wide("Data\\a.dat"), wide("Data\\a.dat~"))).toEqual({ result: 1, error: 0 });
             expect(await contents(files, "Data\\a.dat~")).toEqual([4]);
             expect(await rig.finish("MoveFileW", wide("Data\\b.txt"), wide("Data\\b.txt.old"))).toEqual({ result: 0, error: 183 });
+            // Neither a file of the program nor a backup that is shipped is left from an earlier session.
+            for (const name of ["Own.dat", "Own.dat~", "Data\\Deep\\c.dat~"]) await files.replaceFile(name, Uint8Array.of(9));
+            for (const name of ["Own.dat", "Data\\Deep\\c.dat"]) expect(await rig.finish("MoveFileW", wide(name), wide(name + "~"))).toEqual({ result: 0, error: 183 });
+        });
+
+        test("nobody else gets at a file while a call changes it", async () => {
+            const { replaceFile } = files;
+            let finish!: () => void;
+            const held = new Promise<void>(resolve => { finish = resolve; });
+            files.replaceFile = async (path, ...rest) => {
+                if (path.endsWith("Moved.exe")) await held;
+                return replaceFile.call(files, path, ...rest);
+            };
+            const moving = rig.finish("MoveFileW", wide("Setup.exe"), wide("Moved.exe"));
+            for (const [name, ...paths] of [
+                ["DeleteFileW", "Setup.exe"], ["CopyFileW", "Setup.exe", "Copy.exe"], ["CopyFileW", "Data\\b.txt", "Moved.exe"], ["MoveFileW", "Data\\b.txt", "MOVED.exe"],
+            ] as const) expect(await rig.finish(name, ...paths.map(wide), 0)).toEqual({ result: 0, error: 32 });
+            finish();
+            expect(await moving).toEqual({ result: 1, error: 0 });
+            expect(await contents(files, "Moved.exe")).toEqual([1, 2, 3]);
+            expect(await rig.finish("DeleteFileW", wide("Moved.exe"))).toEqual({ result: 1, error: 0 });
         });
 
         test("a file too large for one step moves in pieces", async () => {
@@ -284,7 +317,23 @@ describe("files by name", () => {
             expect(await rig.finish("MoveFileW", wide("Moved.dat"), wide("Third.dat"))).toEqual({ result: 0, error: 112 });
             files.write = write;
             expect(files.statEntry("Third.dat")).toBeNull();
+            // Nor may the original go while its copy is in memory only.
+            files.unsavedOverlayFiles = () => ["C:\\THIRD.dat"];
+            expect(await rig.finish("MoveFileW", wide("Moved.dat"), wide("Third.dat"))).toEqual({ result: 0, error: 112 });
+            expect(files.statEntry("Third.dat")).toBeNull();
             expect(files.getFileSize("Moved.dat")).toBe(large.length);
+        });
+
+        test.each(["readInto", "flushFile"] as const)("a large copy leaves the next bundle alone when %s loses the mounted one", async edge => {
+            await files.replaceFile("Large.dat", new Uint8Array(WHOLE_FILE_BYTES + 5));
+            const after: string[] = [], { readInto, write, deleteFile } = files;
+            let gone = false;
+            files.write = (...args) => { if (gone) after.push("write"); return write.apply(files, args); };
+            files.deleteFile = path => { if (gone) after.push("delete"); return deleteFile.call(files, path); };
+            if (edge === "readInto") files.readInto = async (...args) => { const count = await readInto.apply(files, args); mount(files); gone = true; return count; };
+            else files.flushFile = async () => { mount(files); gone = true; throw new DOMException("full", "QuotaExceededError"); };
+            expect(await rig.finish("CopyFileW", wide("Large.dat"), wide("Copy.dat"), 0)).toEqual({ result: 0, error: 995 });
+            expect(after).toEqual([]);
         });
 
         test("the error of a call that waited belongs to its thread", async () => {

@@ -342,7 +342,7 @@ function amd64(files?: VirtualFileSystem): GuestRig {
             return { id: memory.u32(id), result: async () => { await settle(); return job.result; } };
         },
         async finish(name, ...args) {
-            const { result } = await this.peer(name, ...args), job = jobs.at(-1)!;
+            const index = jobs.length, { result } = await this.peer(name, ...args), job = jobs[index]!;
             // The storage answers in turns of its own.
             while (await result() === undefined) await new Promise(resolve => setTimeout(resolve, 0));
             return { result: job.result!, error: job.error! };
