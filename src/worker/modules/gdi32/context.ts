@@ -583,12 +583,21 @@ export class GDIContext {
         this.overlayHasContent = false;
     }
 
-    clearOverlay(): void {
+    clearOverlay(keep: readonly { x: number; y: number; w: number; h: number }[] = []): void {
         if (this.overlayCtx && this.overlayCanvas) {
-            this.overlayCtx.clearRect(0, 0, this.overlayCanvas.width, this.overlayCanvas.height);
+            const ctx = this.overlayCtx, { width, height } = this.overlayCanvas;
+            if (keep.length > 0) ctx.save();
+            for (const { x, y, w, h } of keep) {
+                ctx.beginPath();
+                ctx.rect(0, 0, width, height);
+                ctx.rect(x, y, w, h);
+                ctx.clip('evenodd');
+            }
+            ctx.clearRect(0, 0, width, height);
+            if (keep.length > 0) ctx.restore();
         }
         this.overlayDirty = true; // Mark as dirty to clear the GPU texture as well
-        this.overlayHasContent = false; // No content after clear
+        this.overlayHasContent = keep.length > 0;
     }
 
     /**

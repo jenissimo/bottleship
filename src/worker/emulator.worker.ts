@@ -675,9 +675,8 @@ const gdiPresentOnce = () => {
       const guestPresentSerial = system.services.render.getGuestPresentSerial();
       const guestPresentedSinceLastFrame = guestPresentSerial !== gdiLastGuestPresentSerial;
       gdiLastGuestPresentSerial = guestPresentSerial;
-      if (videoWillComposite || rectsWillComposite || !guestPresentedSinceLastFrame) {
-        (renderActive as { repaintLastFrame?(): void } | null)?.repaintLastFrame?.();
-      }
+      if (rectsWillComposite && renderActive?.redrawBeneath) renderActive.redrawBeneath();
+      else if (videoWillComposite || rectsWillComposite || !guestPresentedSinceLastFrame) renderActive?.repaintLastFrame?.();
 
       // The video plane is NOT GDI window output, so the overlay plan does not govern it.
       // A fullscreen movie is on screen on real Windows whether or not a 3D device exists,

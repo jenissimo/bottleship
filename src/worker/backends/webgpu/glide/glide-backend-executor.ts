@@ -608,6 +608,16 @@ export class GlideBackendExecutor extends Legacy3DExecutor {
         return true;
     }
 
+    redrawBeneath(): void {
+        const device = this.backend.getDevice(), queue = this.backend.getQueue(), source = this.offscreenTexture;
+        const canvas = this.backend.getContext()?.getCurrentTexture();
+        if (!device || !queue || !canvas || !source || !this.offscreenView || !this.hasRenderedFrame) return;
+        const encoder = device.createCommandEncoder();
+        this.backend.drawTexture(this.offscreenView, canvas.createView(), encoder, true, undefined, undefined, { r: 0, g: 0, b: 0, a: 1 }, undefined,
+            { srcW: source.width, srcH: source.height, outW: canvas.width, outH: canvas.height, toCanvas: true });
+        queue.submit([encoder.finish()]);
+    }
+
     async readBackFramebuffer(): Promise<{ rgba: Uint8Array; width: number; height: number } | null> {
         const device = this.backend.getDevice(), queue = this.backend.getQueue();
         const texture = this.offscreenTexture;
