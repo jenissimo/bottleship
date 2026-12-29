@@ -117,6 +117,8 @@ const refuseUntil = () => {
 };
 const open = (disposition: number) => vfs.openSync('C:\\full.dat', 0x40000000, disposition)!;
 const loseBufferedRun = async () => {
+    // Only a file too large for the content cache can lose bytes that left its buffer.
+    (vfs as any).overlay.CONTENT_CACHE_MAX_FILE = 0;
     const storage = refuseUntil();
     const handle = open(2);
     vfs.writeSync(handle, new Uint8Array(64).fill(1));
@@ -141,6 +143,16 @@ test('a later commit of another part of the file does not hide the lost bytes', 
     vfs.writeSync(again, new Uint8Array(64).fill(3));
     await vfs.flushFile('C:\\full.dat');
     expect((await exitNotice()).unsavedFiles).toEqual(['C:\\full.dat']);
+});
+
+test('a file still in memory is saved once the storage works again', async () => {
+    const storage = refuseUntil(), handle = open(2);
+    vfs.writeSync(handle, new Uint8Array(64).fill(6));
+    await vfs.flushFile('C:\\full.dat');
+    expect(storage.refused).toBeGreaterThan(0);
+    storage.full = false;
+    expect(await exitNotice()).toEqual({ type: 'process_exit', exitCode: 0 });
+    expect(committed('full.dat', 6)).toBe(true);
 });
 
 for (const [how, size] of [['small', 64], ['large', 600 * 1024]] as const)

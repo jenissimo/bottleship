@@ -114,13 +114,13 @@ test("a hidden page starts the commit without the ordinary quiet period", async 
     expect([...states()]).toEqual([2]);
 });
 
-test("a single file is committed without a journal", async () => {
+test("a single file is committed at once when the page is hidden", async () => {
     const vfs = await mount();
     save(vfs, "slot0.dat", 3);
     vfs.setPageHidden(true);
     await settle(30);
     expect(stored("slot0.dat")).toBe(3);
-    expect(findFakeByName(root, OVERLAY_JOURNAL_FILE)).toBeNull();
+    expect(findFakeByName(root, OVERLAY_JOURNAL_FILE)!.data.length).toBe(0);
 });
 
 test("a lone file does not wait out the quiet period of a burst", async () => {
@@ -129,6 +129,39 @@ test("a lone file does not wait out the quiet period of a burst", async () => {
     await settle(120);
     closeTab();
     expect(stored("slot0.dat")).toBe(3);
+});
+
+test("a large lone file survives a tab closed before its commit ends", async () => {
+    const first = generation;
+    const vfs = await mount();
+    const name = "C:\\big.sav", big = 1_468_581;
+    const open = FakeFileHandle.prototype.createSyncAccessHandle;
+    FakeFileHandle.prototype.createSyncAccessHandle = function () {
+        return this.name === "big.sav" && live === 1 + first ? never : open.call(this);
+    };
+    const handle = vfs.openSync(name, 0x40000000, 2)!;
+    for (let at = 0; at < big; at += 4096) vfs.writeSync(handle, new Uint8Array(Math.min(4096, big - at)).fill(7));
+    vfs.holdFlush(name);
+    await settle(200);
+    expect(findFakeByName(root, "big.sav")!.data.length).toBe(0);
+    closeTab();
+    const next = await mount();
+    expect(findFakeByName(root, "big.sav")!.data.length).toBe(big);
+    const read = (await next.open(name, 0x80000000, 3))!;
+    expect((await next.read(read, big)).every(b => b === 7)).toBe(true);
+    expect(findFakeByName(root, OVERLAY_JOURNAL_FILE)!.data.length).toBe(0);
+});
+
+test("a large file that lands leaves the journal empty and unlocked", async () => {
+    const vfs = await mount();
+    const handle = vfs.openSync("C:\\big.sav", 0x40000000, 2)!;
+    for (let i = 0; i < 100; i++) vfs.writeSync(handle, new Uint8Array(8192).fill(3));
+    vfs.holdFlush("C:\\big.sav");
+    await settle(300);
+    expect(findFakeByName(root, "big.sav")!.data.length).toBe(819200);
+    const journal = findFakeByName(root, OVERLAY_JOURNAL_FILE)!;
+    expect(journal.data.length).toBe(0);
+    (await openSync.call(journal)).close();
 });
 
 test("the journal is empty and unlocked once every file has landed", async () => {

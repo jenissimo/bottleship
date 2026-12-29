@@ -31,13 +31,21 @@ function strictWritable(writer: any, events: string[]) {
 let sequence = 0;
 async function fixture() {
     const root = installFakeOpfs();
-    const vfs = new VirtualFileSystem();
-    vfs.mountRom(null as unknown as ZipArchive, "rom", new Map());
-    await vfs.initOverlay("test:directwrite" + ++sequence);
+    const id = "test:directwrite" + ++sequence;
+    const mount = async () => {
+        const mounted = new VirtualFileSystem();
+        mounted.mountRom(null as unknown as ZipArchive, "rom", new Map());
+        await mounted.initOverlay(id);
+        await mounted.ensureOverlayIndex();
+        return mounted;
+    };
+    // Only a file of an earlier session is written through a stream; one of this session is in memory.
+    let vfs = await mount();
     const path = "C:\\Large.bin";
     const seed = vfs.openSync(path, 0x40000000, 2)!;
     vfs.writeSync(seed, new Uint8Array([0x19]));
     await vfs.flushAll();
+    vfs = await mount();
     const handle = vfs.openSync(path, 0x40000000, 3)!;
     const overlay = (vfs as any).overlay;
     const events: string[] = [];
