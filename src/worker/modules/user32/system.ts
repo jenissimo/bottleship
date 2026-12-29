@@ -40,7 +40,7 @@ import { getSystemCursorHandle } from './system-cursors';
 import { getSystemIconHandle } from './system-icons';
 import { registerDeviceNotification, unregisterDeviceNotification } from './device-notify';
 import { sendDisplayChange } from './message';
-import { PRIMARY_HMONITOR, monitorFromRect, monitorFallback } from './monitor';
+import { PRIMARY_DEVICE_NAME, PRIMARY_HMONITOR, monitorFromRect, monitorFallback } from './monitor';
 import { DESKTOP_HWND } from '../../runtime/windowing/window-manager';
 import { exports32 } from '../../winapi/guest32';
 import { CHARACTER_EXPORTS } from '../../winapi/user32/characters';
@@ -2409,7 +2409,7 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
         // DISPLAY_DEVICEA layout:
         // 0: cb, 4: DeviceName[32], 36: DeviceString[128], 164: StateFlags,
         // 168: DeviceID[128], 296: DeviceKey[128]
-        Marshaler.writeString(mem, lpDisplayDevice + 4, "\\\\.\\DISPLAY1", 32);
+        Marshaler.writeString(mem, lpDisplayDevice + 4, PRIMARY_DEVICE_NAME, 32);
         Marshaler.writeString(mem, lpDisplayDevice + 36, "BottleShip Display Adapter", 128);
         view.setUint32(
             lpDisplayDevice + 164,
@@ -2454,7 +2454,7 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
         // DISPLAY_DEVICEW layout:
         // 0: cb, 4: DeviceName[32], 68: DeviceString[128], 324: StateFlags,
         // 328: DeviceID[128], 584: DeviceKey[128]
-        Marshaler.writeWideString(mem, lpDisplayDevice + 4, "\\\\.\\DISPLAY1", 32);
+        Marshaler.writeWideString(mem, lpDisplayDevice + 4, PRIMARY_DEVICE_NAME, 32);
         Marshaler.writeWideString(mem, lpDisplayDevice + 68, "BottleShip Display Adapter", 128);
         view.setUint32(
             lpDisplayDevice + 324,
@@ -2683,11 +2683,10 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
         view.setInt32(pmi + 32, mode.height, true);  // rcWork.bottom
         view.setUint32(pmi + 36, 1, true);   // MONITORINFOF_PRIMARY
         if (cbSize >= (wide ? 72 : 40 + 32)) {
-            const name = "\\\\.\\DISPLAY1";
             if (wide) {
-                Marshaler.writeWideString(mem, pmi + 40, name, 32);
+                Marshaler.writeWideString(mem, pmi + 40, PRIMARY_DEVICE_NAME, 32);
             } else {
-                Marshaler.writeString(mem, pmi + 40, name, 32);
+                Marshaler.writeString(mem, pmi + 40, PRIMARY_DEVICE_NAME, 32);
             }
         }
         return true;

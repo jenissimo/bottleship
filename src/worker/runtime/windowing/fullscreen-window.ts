@@ -49,28 +49,9 @@ export function resizeFullscreenWindowToMode(
     if (!hwnd || width <= 0 || height <= 0) return;
     const system = System.getInstance();
 
-    const winObj = system.windowManager?.getWindow(hwnd);
-    const sharedWin = sharedWindows.get(hwnd);
-    const sizeChanged = sharedWin
-        ? sharedWin.width !== width || sharedWin.height !== height
-        : !!winObj && (winObj.rect.w !== width || winObj.rect.h !== height);
-    const wasVisible = sharedWin ? sharedWin.visible : winObj?.visible;
-
-    if (winObj) {
-        winObj.rect.x = 0;
-        winObj.rect.y = 0;
-        winObj.rect.w = width;
-        winObj.rect.h = height;
-    }
-
-    if (sharedWin) {
-        sharedWin.x = 0;
-        sharedWin.y = 0;
-        sharedWin.width = width;
-        sharedWin.height = height;
-    }
-
-    if (!winObj && !sharedWin) return;
+    const wasVisible = (sharedWindows.get(hwnd) ?? system.windowManager?.getWindow(hwnd))?.visible;
+    const sizeChanged = setClientArea(hwnd, 0, 0, width, height);
+    if (sizeChanged === undefined) return;
 
     showFullscreenWindow(hwnd, source);
     // A mode set can publish the view before the client rect changes. An already
@@ -83,14 +64,53 @@ export function resizeFullscreenWindowToMode(
     // and DefWindowProc then has no WM_SIZE to send. Engines that answer WM_SIZE with a
     // device Reset would otherwise Reset, hear WM_SIZE, and Reset again without end.
     if (sizeChanged || !wasVisible) {
-        const lParam = ((width & 0xFFFF) | ((height & 0xFFFF) << 16)) >>> 0;
         // A window being shown now has its activation messages still queued; Windows
         // delivers those before WM_SIZE, so the size stays behind them.
-        if (deliverSize && wasVisible) deliverSize(hwnd, SIZE_RESTORED, lParam);
-        else system.windowManager?.postMessage(hwnd, WM_SIZE, SIZE_RESTORED, lParam);
+        if (deliverSize && wasVisible) deliverSize(hwnd, SIZE_RESTORED, sizeParam(width, height));
+        else system.windowManager?.postMessage(hwnd, WM_SIZE, SIZE_RESTORED, sizeParam(width, height));
     }
     Logger.log(LogCategory.SYSTEM,
         `${source}: fullscreen window resize hwnd=0x${hwnd.toString(16)} -> ${width}x${height}`);
+}
+
+const sizeParam = (width: number, height: number): number => ((width & 0xFFFF) | ((height & 0xFFFF) << 16)) >>> 0;
+
+/** Moves both records of a window. Returns whether the size is another one now, undefined for a window that has no record. */
+function setClientArea(hwnd: number, x: number, y: number, width: number, height: number): boolean | undefined {
+    const winObj = System.getInstance().windowManager?.getWindow(hwnd);
+    const sharedWin = sharedWindows.get(hwnd);
+    if (!winObj && !sharedWin) return undefined;
+    const sizeChanged = sharedWin
+        ? sharedWin.width !== width || sharedWin.height !== height
+        : winObj!.rect.w !== width || winObj!.rect.h !== height;
+    if (winObj) {
+        winObj.rect.x = x;
+        winObj.rect.y = y;
+        winObj.rect.w = width;
+        winObj.rect.h = height;
+    }
+    if (sharedWin) {
+        sharedWin.x = x;
+        sharedWin.y = y;
+        sharedWin.width = width;
+        sharedWin.height = height;
+    }
+    return sizeChanged;
+}
+
+/** Gives a window the client area that its device wants, or had before full screen. */
+export function placeDeviceWindow(hwnd: number, x: number, y: number, width: number, height: number): void {
+    const system = System.getInstance();
+    if (setClientArea(hwnd, x, y, width, height)) system.windowManager?.postMessage(hwnd, WM_SIZE, SIZE_RESTORED, sizeParam(width, height));
+    system.refreshHostView();
+}
+
+/** The client area of a device window as tracked right now, null when neither window map knows the handle. */
+export function deviceWindowClientArea(hwnd: number): { x: number; y: number; width: number; height: number } | null {
+    const size = deviceWindowClientSize(hwnd);
+    if (!size) return null;
+    const { x, y } = sharedWindows.get(hwnd >>> 0) ?? System.getInstance().windowManager!.getWindow(hwnd >>> 0)!.rect;
+    return { x, y, ...size };
 }
 
 /**

@@ -6,24 +6,28 @@ import { dxgiIndexSize, dxgiTargetFormat, dxgiVertexSize, indexedVertexCount } f
 import { recordGpuError } from "../../core/gpu-error-log";
 import { Logger, LogCategory } from "../../core/logger";
 import {
-    BadPointer, ComObjects, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, IUnknown, pointerIn, readableBytes, reading, storePointer, writableBytes, writing,
+    ComObjects, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, exported, IUnknown, pointerIn, readableBytes, reading, storePointer, writableBytes, writing,
     type ComGuest, type ComInterface, type ComMethod, type ComMethods, type ComObject, type ComType,
 } from "../com";
-import { handleValue, type GuestMemory, type SharedExport, type SharedExports } from "../guest";
+import { handleValue, type GuestMemory, type SharedExports } from "../guest";
 import { struct, type PointerSize } from "../struct";
+import { createDxgi, INVALID_CALL, MODE_SIZE, readMode, type DxgiObject } from "./dxgi";
 import * as Interfaces from "./interfaces";
 import {
     CONSTANT_BUFFER, DEFAULT, DYNAMIC, INDEX_BUFFER, readBuffer, readSampler, readTexture, UNSUPPORTED, updateTexture,
     VERTEX_BUFFER, viewDescriptor,
     type ViewKind,
 } from "./resources";
+import { closestMode, type Area, type DisplayMode, type Screen } from "./screen";
 import { readBlend, readDepthState, readRaster } from "./states";
 
-const INVALID_CALL = 0x887a0001;
 const DEVICE_REMOVED = 0x887a0005;
+/** DXGI_SWAP_CHAIN_FLAG. Without the second one, full screen leaves the display mode as it is. */
+const NONPREROTATED = 1, ALLOW_MODE_SWITCH = 2, GDI_COMPATIBLE = 4;
+const SWAP_EFFECT_SEQUENTIAL = 1, MOST_BUFFERS = 16;
+const DEFAULT_LATENCY = 3, MOST_LATENCY = 16, HIGHEST_PRIORITY = 7;
 const FL10 = 0xa000, FL10_1 = 0xa100, FL11 = 0xb000;
 type Api = D3D1xTarget["api"];
-export type ClientSize = (window: number) => { width: number; height: number } | undefined;
 /** What the calling thread has to wait for before a frame with this interval can go to the screen. */
 export type PresentTurn = (interval: number) => Promise<void> | undefined;
 type ObjectRef = ComObject<Payload>;
@@ -39,11 +43,6 @@ const SWAP_CHAIN = struct({
     width: "u32", height: "u32", refresh: "u32", refreshDenominator: "u32", format: "u32", scanlineOrder: "u32", scaling: "u32",
     samples: "u32", quality: "u32", usage: "u32", buffers: "u32", window: "ptr", windowed: "u32", swapEffect: "u32", flags: "u32",
 });
-/** What follows the text of DXGI_ADAPTER_DESC, which takes 256 bytes. */
-const ADAPTER = struct({
-    vendor: "u32", device: "u32", subsystem: "u32", revision: "u32", videoMemory: "ptr", systemMemory: "ptr", sharedMemory: "ptr", luidLow: "u32", luidHigh: "u32",
-});
-const ADAPTER_TEXT = 256;
 const MAPPED = struct({ data: "ptr", rowPitch: "u32", depthPitch: "u32" });
 const INPUT_ELEMENT = struct({ semantic: "ptr", index: "u32", format: "u32", slot: "u32", offset: "u32", slotClass: "u32", stepRate: "u32" });
 
@@ -57,7 +56,10 @@ interface State {
     owner: ObjectRef;
     immediate?: ObjectRef;
     dxgi?: ObjectRef;
-    factory?: ObjectRef;
+    /** The one that the program has given, or that of a factory of its own once somebody asks for it. */
+    adapter?: DxgiObject;
+    priority: number;
+    latency: number;
     textureType: ComType;
     api: Api;
     featureLevel: number;
@@ -78,9 +80,17 @@ interface State {
     offset: number;
 }
 
+interface Chain {
+    /** The one that has made it, if any. Otherwise the chain belongs to the factory of the device. */
+    factory?: DxgiObject;
+    presents: number;
+    /** What full screen has changed, as long as it lasts. */
+    before?: { readonly mode: DisplayMode; readonly area?: Area };
+}
+
 interface Payload {
     state: State;
-    adapter?: ObjectRef;
+    chain?: Chain;
     target?: D3D1xTarget;
     texture?: ObjectRef;
     sampled?: D3D1xTexture;
@@ -120,25 +130,25 @@ function refreshInputs(state: State, key: Slot): void {
     else state.inputs[key] = objects.map(o => o?.data.bytes);
 }
 
-function readTarget(descriptor: Uint8Array, pointerSize: PointerSize, api: Api, clientSize?: ClientSize): D3D1xTarget | number {
+function readTarget(descriptor: Uint8Array, pointerSize: PointerSize, api: Api, screen: Screen): D3D1xTarget | number {
     const desc = new DataView(descriptor.buffer, descriptor.byteOffset, descriptor.byteLength), at = SWAP_CHAIN[pointerSize];
     let width = desc.getUint32(at.width, true), height = desc.getUint32(at.height, true);
-    const format = desc.getUint32(at.format, true), low = desc.getUint32(at.window, true);
+    const format = desc.getUint32(at.format, true), low = desc.getUint32(at.window, true), buffers = desc.getUint32(at.buffers, true);
     const hwnd = pointerSize === 4 ? low : handleValue(low, desc.getUint32(at.window + 4, true));
-    if (!hwnd || !(desc.getUint32(at.usage, true) & 0x20)) return INVALID_CALL;
+    const flags = desc.getUint32(at.flags, true);
+    if (!hwnd || !(desc.getUint32(at.usage, true) & 0x20) || !buffers || buffers > MOST_BUFFERS ||
+        desc.getUint32(at.swapEffect, true) > SWAP_EFFECT_SEQUENTIAL ||
+        flags & ~(NONPREROTATED | ALLOW_MODE_SWITCH | GDI_COMPATIBLE)) return INVALID_CALL;
     if (!width || !height) {
-        const size = clientSize?.(hwnd);
+        const size = screen.clientArea(hwnd);
         if (!size) return INVALID_CALL;
-        width ||= size.width;
-        height ||= size.height;
+        ({ width, height } = size);
         if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) return INVALID_CALL;
         desc.setUint32(at.width, width, true);
         desc.setUint32(at.height, height, true);
     }
     if (!dxgiTargetFormat(format) || width > 8192 || height > 8192 ||
-        desc.getUint32(at.samples, true) !== 1 || desc.getUint32(at.quality, true) !== 0 ||
-        desc.getUint32(at.buffers, true) !== 1 || !desc.getUint32(at.windowed, true) ||
-        desc.getUint32(at.swapEffect, true) !== 0 || desc.getUint32(at.flags, true) !== 0) return UNSUPPORTED;
+        desc.getUint32(at.samples, true) !== 1 || desc.getUint32(at.quality, true) !== 0 || flags & GDI_COMPATIBLE) return UNSUPPORTED;
     return { api, hwnd, width, height, format };
 }
 
@@ -227,14 +237,14 @@ interface DeviceRequest {
     level(): number;
 }
 
-/** Direct3D 10, 10.1 and 11 for one program. It gets the tables of an interface with the first device that needs them. */
-export function createD3D1x(guest: ComGuest, source: D3D1xSink | D3D1xDeviceSource, clientSize?: ClientSize, turn?: PresentTurn) {
+/** DXGI and Direct3D 10, 10.1 and 11 for one program. It gets the tables of an interface with the first object that needs them. */
+export function createD3D1x(guest: ComGuest, source: D3D1xSink | D3D1xDeviceSource, screen: Screen, turn?: PresentTurn) {
     const { memory } = guest, { pointerSize } = memory;
     const drawDropReasons: Record<string, number> = {};
     const stats = {
-        get liveObjects(): number { return com.liveObjects; },
-        get created(): number { return com.created; },
-        get released(): number { return com.released; },
+        get liveObjects(): number { return com.liveObjects + dxgi.com.liveObjects; },
+        get created(): number { return com.created + dxgi.com.created; },
+        get released(): number { return com.released + dxgi.com.released; },
         draws: 0, indexedDraws: 0, droppedDraws: 0, emptyDraws: 0,
         get drawDropReasons() { return { ...drawDropReasons }; },
         clears: 0, depthClears: 0, presents: 0, resizes: 0, resizeFailures: 0,
@@ -275,7 +285,7 @@ export function createD3D1x(guest: ComGuest, source: D3D1xSink | D3D1xDeviceSour
             clearState(state);
             if (state.immediate) com.drop(state.immediate);
             if (state.dxgi) com.drop(state.dxgi);
-            if (state.factory) com.drop(state.factory);
+            if (state.adapter) dxgi.com.release(state.adapter);
         } else if (state.api !== 110) {
             for (const key of bindings) if (state.bindings[key] === obj) bind(state, key);
             for (const key of slots) {
@@ -285,12 +295,15 @@ export function createD3D1x(guest: ComGuest, source: D3D1xSink | D3D1xDeviceSour
                 refreshInputs(state, key);
             }
         }
+        if (obj.data.chain) {
+            leaveFullScreen(obj.data);
+            if (obj.data.chain.factory) dxgi.com.release(obj.data.chain.factory);
+        }
         if (texture) com.drop(texture);
         // A GetBuffer reference or a bound RTV may keep the texture alive after the chain is released.
         if (obj.type === state.textureType && obj.data.target && backBuffers.get(sink) === obj.data.target) {
             backBuffers.delete(sink);
         }
-        if (obj.data.adapter) com.drop(obj.data.adapter);
         if (obj.data.mapAddress) guest.free(obj.data.mapAddress);
         if (obj.data.stateKey) state.states.delete(obj.data.stateKey);
         if (obj.data.samplerKey) state.samplers.delete(obj.data.samplerKey);
@@ -301,14 +314,11 @@ export function createD3D1x(guest: ComGuest, source: D3D1xSink | D3D1xDeviceSour
         const { state } = obj.data;
         // The DXGI device has its own vtable but shares the D3D device's IUnknown identity.
         if (obj === state.dxgi && (iid === IUnknown || state.owner.type.iids.includes(iid))) return state.owner;
-        if (obj === state.owner && Interfaces.IDXGIDevice.iids.includes(iid)) {
-            return state.dxgi ??= com.create(dxgi().device, { state }, state.owner, true);
+        if (obj === state.owner && Interfaces.IDXGIDevice1.iids.includes(iid)) {
+            return state.dxgi ??= com.create(dxgiTypes().device, { state }, state.owner, true);
         }
     });
-    function output(out: number, object: ObjectRef): void {
-        storePointer(memory, out, object.address);
-        com.addRef(object);
-    }
+    const output = (out: number, object: ObjectRef) => com.give(out, object);
     function child(out: number, type: ComType, payload: Payload): number {
         if (!out) return 1; // S_FALSE, validation-only creation.
         const obj = com.create(type, payload, payload.state.owner);
@@ -320,6 +330,11 @@ export function createD3D1x(guest: ComGuest, source: D3D1xSink | D3D1xDeviceSour
     function clear(out: number): number {
         if (out) storePointer(memory, out, 0);
         return out;
+    }
+    function answer32(out: number, value: number, withoutPlace: number): number {
+        if (!out) return withoutPlace;
+        writing(memory, out, 4).setUint32(out, value, true);
+        return 0;
     }
     function getDesc(self: ObjectRef, out: number): number {
         const descriptor = self.data.descriptor!;
@@ -342,7 +357,7 @@ export function createD3D1x(guest: ComGuest, source: D3D1xSink | D3D1xDeviceSour
         desc.setUint32(at.width, width, true);
         desc.setUint32(at.height, height, true);
         desc.setUint32(at.flags, flags, true);
-        const target = readTarget(descriptor, pointerSize, state.api, clientSize);
+        const target = readTarget(descriptor, pointerSize, state.api, screen);
         if (typeof target === "number") return target;
         const replacement = com.create(back.type, { state, target }, state.owner, true);
         try {
@@ -361,68 +376,85 @@ export function createD3D1x(guest: ComGuest, source: D3D1xSink | D3D1xDeviceSour
     }
     function prepareSwap(descriptor: Uint8Array, api: Api, sink: D3D1xSink): D3D1xTarget | number {
         if (sink.removed) return DEVICE_REMOVED;
-        const target = readTarget(descriptor, pointerSize, api, clientSize);
+        const target = readTarget(descriptor, pointerSize, api, screen);
         if (typeof target === "number") return target;
         if (backBuffers.has(sink)) return UNSUPPORTED;
         const hr = sink.beginSwapChain?.(target) ?? 0;
         return hr & 0x80000000 ? hr : target;
     }
-    function publishSwap(state: State, target: D3D1xTarget, descriptor: Uint8Array, out: number): void {
+    function publishSwap(state: State, target: D3D1xTarget, descriptor: Uint8Array, out: number, factory?: DxgiObject): void {
         const back = com.create(state.textureType, { state, target }, state.owner, true);
-        const chain = com.create(dxgi().swap, { state, target, texture: back, descriptor }, state.owner);
+        const chain = com.create(dxgiTypes().swap, { state, target, texture: back, descriptor, chain: { factory, presents: 0 } }, state.owner);
+        if (factory) dxgi.com.addRef(factory);
         backBuffers.set(state.sink, target);
         storePointer(memory, out, chain.address);
+        if (!described(chain.data, "windowed")) enterFullScreen(chain.data);
     }
-    function factoryFor(state: State): ObjectRef {
-        if (!state.factory) {
-            const { factory, adapter } = dxgi();
-            const parent = state.factory = com.create(factory, { state }, undefined, true);
-            parent.data.adapter = com.create(adapter, { state }, parent, true);
-        }
-        return state.factory;
+    const dxgi = createDxgi(guest, screen, invalid, (factory, device, description, out) => {
+        const obj = com.get(device);
+        if (!clear(out) || !description || !obj?.refs || obj !== obj.data.state.owner && obj !== obj.data.state.dxgi) return INVALID_CALL;
+        const { state } = obj.data;
+        const descriptor = readableBytes(memory, description, SWAP_CHAIN[pointerSize].size).slice();
+        const target = prepareSwap(descriptor, state.api, state.sink);
+        if (typeof target === "number") return target;
+        publishSwap(state, target, descriptor, out, factory);
+        return 0;
+    });
+    const adapterOf = (state: State): DxgiObject => state.adapter ??= dxgi.defaultAdapter();
+    const factoryOf = ({ state, chain }: Payload): DxgiObject => chain?.factory ?? adapterOf(state).parent!;
+    const monitorOf = (chain: Payload): DxgiObject => factoryOf(chain).data.adapter!.data.output!;
+
+    /** What GetDesc tells of a chain. */
+    const described = (chain: Payload, field: "windowed" | "flags") =>
+        new DataView(chain.descriptor!.buffer).getUint32(SWAP_CHAIN[pointerSize][field], true);
+    function setWindowed(data: Payload, windowed: boolean): void {
+        new DataView(data.descriptor!.buffer).setUint32(SWAP_CHAIN[pointerSize].windowed, Number(windowed), true);
+        data.state.sink.fullScreen = !windowed;
+    }
+    /** A program can let the display mode follow the chain. The back buffer keeps its size until the program calls ResizeBuffers. */
+    function cover(data: Payload, mode: DisplayMode): void {
+        if (described(data, "flags") & ALLOW_MODE_SWITCH) screen.setMode(closestMode(screen, mode));
+        screen.cover(data.target!.hwnd!);
+    }
+    function enterFullScreen(data: Payload): void {
+        data.chain!.before = { mode: screen.mode(), area: screen.clientArea(data.target!.hwnd!) };
+        const { width, height } = data.target!, { refreshRate } = readMode(new DataView(data.descriptor!.buffer), 0);
+        cover(data, { width, height, refreshRate });
+        setWindowed(data, false);
+    }
+    function leaveFullScreen(data: Payload): void {
+        const { before } = data.chain!;
+        if (!before) return;
+        data.chain!.before = undefined;
+        const { mode, area } = before, now = screen.mode();
+        if (now.width !== mode.width || now.height !== mode.height || now.refreshRate !== mode.refreshRate) screen.setMode(mode);
+        if (area) screen.place(data.target!.hwnd!, area);
+        setWindowed(data, true);
     }
 
     const defineDxgi = () => ({
-        factory: com.define(Interfaces.IDXGIFactory, {
-            EnumAdapters(self, index, out) {
-                if (!clear(out)) return E_POINTER;
-                if (index) return 0x887a0002; // DXGI_ERROR_NOT_FOUND
-                output(out, self.data.adapter!);
-                return 0;
-            },
-            CreateSwapChain(_self, device, description, out) {
-                const obj = com.get(device);
-                if (!clear(out) || !description) return E_POINTER;
-                if (!obj?.refs || obj !== obj.data.state.owner && obj !== obj.data.state.dxgi) return INVALID_CALL;
-                const { state } = obj.data;
-                const descriptor = readableBytes(memory, description, SWAP_CHAIN[pointerSize].size).slice();
-                const target = prepareSwap(descriptor, state.api, state.sink);
-                if (typeof target === "number") return target;
-                publishSwap(state, target, descriptor, out);
-                return 0;
-            },
-        }),
-        adapter: com.define(Interfaces.IDXGIAdapter, {
-            GetParent: (self, iid, out) => com.query(self.parent!, iid, out),
-            GetDesc(_self, out) {
-                const name = "BottleShip WebGPU", at = ADAPTER[pointerSize];
-                writableBytes(memory, out, ADAPTER_TEXT + at.size).fill(0);
-                const desc = memory.data();
-                for (let i = 0; i < name.length; ++i) desc.setUint16(out + i * 2, name.charCodeAt(i), true);
-                desc.setUint32(out + ADAPTER_TEXT + at.luidLow, 1, true); // Locally unique ID of the virtual adapter.
-                return 0;
-            },
-        }),
-        device: com.define(Interfaces.IDXGIDevice, {
-            GetParent: (self, iid, out) => com.query(factoryFor(self.data.state).data.adapter!, iid, out),
+        device: com.define(Interfaces.IDXGIDevice1, {
+            GetParent: (self, iid, out) => dxgi.com.query(adapterOf(self.data.state), iid, out),
             GetAdapter(self, out) {
-                if (!clear(out)) return E_POINTER;
-                output(out, factoryFor(self.data.state).data.adapter!);
+                if (!clear(out)) return E_INVALIDARG;
+                dxgi.com.give(out, adapterOf(self.data.state));
                 return 0;
             },
+            SetGPUThreadPriority({ data: { state } }, priority) {
+                if (Math.abs(priority) > HIGHEST_PRIORITY) return E_INVALIDARG;
+                state.priority = priority;
+                return 0;
+            },
+            GetGPUThreadPriority: (self, out) => answer32(out, self.data.state.priority, E_INVALIDARG),
+            SetMaximumFrameLatency({ data: { state } }, frames) {
+                if (frames > MOST_LATENCY) return INVALID_CALL;
+                state.latency = frames;
+                return 0;
+            },
+            GetMaximumFrameLatency: (self, out) => answer32(out, self.data.state.latency, INVALID_CALL),
         }),
         swap: com.define(Interfaces.IDXGISwapChain, {
-            GetParent: (self, iid, out) => com.query(factoryFor(self.data.state), iid, out),
+            GetParent: (self, iid, out) => dxgi.com.query(factoryOf(self.data), iid, out),
             GetDevice: (self, iid, out) => com.query(self.data.state.owner, iid, out),
             Present(self, interval, flags) {
                 if (interval > 4 || flags & ~1) return INVALID_CALL;
@@ -433,8 +465,21 @@ export function createD3D1x(guest: ComGuest, source: D3D1xSink | D3D1xDeviceSour
             },
             GetBuffer(self, index, iid, out) {
                 if (!clear(out)) return E_POINTER;
+                // The others are for reading, and only those of a sequential chain.
                 if (index) return INVALID_CALL;
                 return com.query(self.data.texture!, iid, out);
+            },
+            SetFullscreenState({ data }, on, monitor) {
+                if (monitor && (!on || !dxgi.known(monitor, "output"))) return INVALID_CALL;
+                if (!on) leaveFullScreen(data);
+                else if (!data.chain!.before) enterFullScreen(data);
+                return 0;
+            },
+            GetFullscreenState({ data }, on, out) {
+                const { before } = data.chain!;
+                if (on) writing(memory, on, 4).setUint32(on, before ? 1 : 0, true);
+                if (clear(out) && before) dxgi.com.give(out, monitorOf(data));
+                return 0;
             },
             GetDesc: getDesc,
             ResizeBuffers(self, count, width, height, format, flags) {
@@ -443,10 +488,27 @@ export function createD3D1x(guest: ComGuest, source: D3D1xSink | D3D1xDeviceSour
                 else ++stats.resizes;
                 return hr;
             },
+            ResizeTarget({ data }, description) {
+                if (!description) return INVALID_CALL;
+                const mode = readMode(reading(memory, description, MODE_SIZE), description);
+                if (data.chain!.before) {
+                    cover(data, mode);
+                    return 0;
+                }
+                const area = screen.clientArea(data.target!.hwnd!);
+                if (area) screen.place(data.target!.hwnd!, { ...area, width: mode.width, height: mode.height });
+                return 0;
+            },
+            GetContainingOutput({ data }, out) {
+                if (!clear(out)) return INVALID_CALL;
+                dxgi.com.give(out, monitorOf(data));
+                return 0;
+            },
+            GetLastPresentCount: (self, out) => answer32(out, self.data.chain!.presents, INVALID_CALL),
         }),
     });
-    let dxgiTypes: ReturnType<typeof defineDxgi> | undefined;
-    const dxgi = () => dxgiTypes ??= defineDxgi();
+    let definedDxgi: ReturnType<typeof defineDxgi> | undefined;
+    const dxgiTypes = () => definedDxgi ??= defineDxgi();
 
     function present(chain: ObjectRef, interval: number, flags: number): number {
         // Other threads run while this one waits for its turn. They can release the chain or lose the device.
@@ -454,7 +516,9 @@ export function createD3D1x(guest: ComGuest, source: D3D1xSink | D3D1xDeviceSour
         const { sink } = chain.data.state;
         if (sink.removed) return DEVICE_REMOVED;
         const hr = sink.present(chain.data.target!, interval, flags);
-        if (!(hr & 0x80000000)) ++stats.presents;
+        if (hr & 0x80000000) return hr;
+        ++chain.data.chain!.presents;
+        ++stats.presents;
         return hr;
     }
 
@@ -986,22 +1050,25 @@ export function createD3D1x(guest: ComGuest, source: D3D1xSink | D3D1xDeviceSour
         if (!d11 && (!deviceOut || request.swapOut === 0)) return E_INVALIDARG;
         if (swapOut && !swapDesc) return E_INVALIDARG;
         if (sdk !== (d11 ? 7 : api === 101 ? 32 : 29)) return E_INVALIDARG;
-        if (d11 && adapter && driver !== 0) return E_INVALIDARG;
-        if (adapter || software || driver !== (d11 ? 1 : 0) || flags & ~0x21) return UNSUPPORTED;
+        const given = adapter ? dxgi.known(adapter, "adapter") : undefined;
+        // Direct3D 11 takes the kind of driver from the adapter.
+        if (adapter && (!given || d11 && driver !== 0)) return E_INVALIDARG;
+        if (software || driver !== (d11 && !adapter ? 1 : 0) || flags & ~0x29) return UNSUPPORTED;
         const level = request.level();
         if (level & 0x80000000) return level;
         const descriptor = swapOut ? readableBytes(memory, swapDesc, SWAP_CHAIN[pointerSize].size).slice() : undefined;
-        const publish = (sink: D3D1xSink | number) => publishDevice(api, sink, flags, level, descriptor, swapOut, deviceOut, levelOut, contextOut);
+        const publish = (sink: D3D1xSink | number) => publishDevice(api, sink, given, flags, level, descriptor, swapOut, deviceOut, levelOut, contextOut);
         const acquired = "acquireDevice" in source ? source.acquireDevice() : source;
         if (!(acquired instanceof Promise)) return publish(acquired);
         // Only captured arguments survive parking. Other guest threads can run before DXBC loads.
+        if (given) dxgi.com.addRef(given);
         return guest.park(acquired.then(sink => {
             for (const [out, size] of outputs) if (out && !memory.writable(out, size)) return E_POINTER;
             return publish(sink);
-        }));
+        }).finally(() => { if (given) dxgi.com.release(given); }));
     }
-    function publishDevice(api: Api, sink: D3D1xSink | number, flags: number, level: number, descriptor: Uint8Array | undefined,
-        swapOut: number, deviceOut: number, levelOut: number, contextOut: number): number {
+    function publishDevice(api: Api, sink: D3D1xSink | number, adapter: DxgiObject | undefined, flags: number, level: number,
+        descriptor: Uint8Array | undefined, swapOut: number, deviceOut: number, levelOut: number, contextOut: number): number {
         if (typeof sink === "number") return sink;
         if (sink.removed) return DEVICE_REMOVED;
         const target = descriptor ? prepareSwap(descriptor, api, sink) : undefined;
@@ -1012,8 +1079,9 @@ export function createD3D1x(guest: ComGuest, source: D3D1xSink | D3D1xDeviceSour
         const state: State = {
             api, flags, sink, featureLevel: level, bindings: {}, topology: 0, stride: 0, offset: 0,
             indexFormat: 0, indexOffset: 0, slots: {}, inputs: {}, samplers: new Map(),
-            owner: undefined!, textureType: texture, states: new Map(),
+            owner: undefined!, textureType: texture, states: new Map(), adapter, priority: 0, latency: DEFAULT_LATENCY,
         };
+        if (adapter) dxgi.com.addRef(adapter);
         state.owner = com.create(device, { state });
         if (context) {
             state.immediate = com.create(context, { state }, state.owner, true);
@@ -1025,18 +1093,12 @@ export function createD3D1x(guest: ComGuest, source: D3D1xSink | D3D1xDeviceSour
         return 0;
     }
 
-    const creator = (api: Api, signature: string, request: (...args: number[]) => DeviceRequest): SharedExport<ComGuest> => [signature, (_guest, ...args) => {
-        try {
-            return create(api, request(...args));
-        } catch (error) {
-            if (!(error instanceof BadPointer)) throw error;
-            invalid(error.message);
-            return E_POINTER;
-        }
-    }];
+    const creator = (api: Api, signature: string, request: (...args: number[]) => DeviceRequest) =>
+        exported(signature, invalid, (...args) => create(api, request(...args)));
     const level10 = () => FL10, level10_1 = (level: number) => () => level === FL10 || level === FL10_1 ? level : UNSUPPORTED;
     const level11 = (levels: number, count: number) => () => chooseLevel(memory, levels, count);
     const exports: Readonly<Record<string, SharedExports<ComGuest>>> = {
+        "dxgi.dll": dxgi.exports,
         "d3d10.dll": {
             D3D10CreateDevice: creator(100, "pupuup:u", (adapter, driver, software, flags, sdk, deviceOut) =>
                 ({ adapter, driver, software, flags, sdk, deviceOut, level: level10 })),

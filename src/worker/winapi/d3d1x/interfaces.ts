@@ -12,12 +12,20 @@ export const IDXGIDeviceSubObject = extend(IDXGIObject, "IDXGIDeviceSubObject", 
 export const IDXGIFactory = extend(IDXGIObject, "IDXGIFactory", "7b7166ec-21c7-44ae-b21a-c9ae321ae369", {
     EnumAdapters: "up:u", MakeWindowAssociation: "hu:u", GetWindowAssociation: "p:u", CreateSwapChain: "ppp:u", CreateSoftwareAdapter: "pp:u",
 });
+export const IDXGIFactory1 = extend(IDXGIFactory, "IDXGIFactory1", "770aae78-f26f-4dba-a829-253c83d1b387", { EnumAdapters1: "up:u", IsCurrent: ":u" });
 export const IDXGIAdapter = extend(IDXGIObject, "IDXGIAdapter", "2411e7e1-12ac-4ccf-bd14-9798e8534dc0", {
     EnumOutputs: "up:u", GetDesc: "p:u", CheckInterfaceSupport: "pp:u",
+});
+export const IDXGIAdapter1 = extend(IDXGIAdapter, "IDXGIAdapter1", "29038f61-3839-4626-91fd-086879011a05", { GetDesc1: "p:u" });
+export const IDXGIOutput = extend(IDXGIObject, "IDXGIOutput", "ae02eedb-c735-4690-8d52-5a8dc20213aa", {
+    GetDesc: "p:u", GetDisplayModeList: "uupp:u", FindClosestMatchingMode: "ppp:u", WaitForVBlank: ":u", TakeOwnership: "pu:u", ReleaseOwnership: ":v",
+    GetGammaControlCapabilities: "p:u", SetGammaControl: "p:u", GetGammaControl: "p:u", SetDisplaySurface: "p:u", GetDisplaySurfaceData: "p:u",
+    GetFrameStatistics: "p:u",
 });
 export const IDXGIDevice = extend(IDXGIObject, "IDXGIDevice", "54ec77fa-1377-44e6-8c32-88fd5f44c84c", {
     GetAdapter: "p:u", CreateSurface: "puupp:u", QueryResourceResidency: "ppu:u", SetGPUThreadPriority: "i:u", GetGPUThreadPriority: "p:u",
 });
+export const IDXGIDevice1 = extend(IDXGIDevice, "IDXGIDevice1", "77db970f-6276-48ba-ba28-070143b4392c", { SetMaximumFrameLatency: "u:u", GetMaximumFrameLatency: "p:u" });
 export const IDXGISwapChain = extend(IDXGIDeviceSubObject, "IDXGISwapChain", "310d36a0-d2e7-4c0a-aa04-6a9d23b8886a", {
     Present: "uu:u", GetBuffer: "upp:u", SetFullscreenState: "up:u", GetFullscreenState: "pp:u", GetDesc: "p:u", ResizeBuffers: "uuuuu:u",
     ResizeTarget: "p:u", GetContainingOutput: "p:u", GetFrameStatistics: "p:u", GetLastPresentCount: "p:u",

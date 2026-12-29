@@ -6,6 +6,7 @@ import { Win64Call, Win64Imports } from "../../src/worker/wwt/win64/abi";
 import { E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER } from "../../src/worker/winapi/com";
 import { installD3D1x } from "../../src/worker/wwt/win64/d3d";
 import { Win64Memory } from "../../src/worker/wwt/win64/memory";
+import { fakeScreen } from "./helpers/fake-screen";
 
 const iid10 = "044c7e9b2c340641a19f4f2704f689f0";
 const iid11 = "f2aa156f08d2894e9ab4489535d34f9c";
@@ -13,7 +14,7 @@ const unknown = "0000000000000000c000000000000046";
 // The number of a window has 32 bits. Windows gives it to a program sign-extended.
 const window = 0x92345678, windowHandle = 0xffffffff_92345678n;
 
-function harness(clientSize?: Parameters<typeof installD3D1x>[3]) {
+function harness(windows?: Parameters<typeof fakeScreen>[0]) {
     const memory = new Win64Memory(new WebAssembly.Memory({ initial: 9 }), 8 << 16);
     const imports = new Win64Imports(memory);
     const call = new Win64Call(memory, memory.limit, {
@@ -38,7 +39,7 @@ function harness(clientSize?: Parameters<typeof installD3D1x>[3]) {
         clearDepthStencil(depth, flags, value, stencil) { depthClears.push([depth, flags, value, stencil]); },
         releaseResource(resource) { released.push(resource); },
         resizeBuffers(old, next) { resize.calls.push([old, next]); return resize.hr; },
-    }, clientSize);
+    }, fakeScreen(windows).screen);
     function invoke(pc: bigint, ...args: bigint[]) {
         call.enter(0x123456789n, at + 65536n, args);
         expect(imports.dispatch(call, pc)).toBe(0x123456789n);
@@ -375,18 +376,15 @@ describe("Win64 DXGI ResizeBuffers", () => {
         expect(h.stats.liveObjects).toBe(0);
     });
 
-    test("uses the client area per dimension and preserves state on a failed backend resize", () => {
-        const h = harness(hwnd => {
-            expect(hwnd).toBe(window);
-            return { width: 101, height: 66 };
-        });
+    test("takes both sizes from the window when one is missing, and preserves state on a failed backend resize", () => {
+        const h = harness({ [window]: { x: 0, y: 0, width: 101, height: 66 } });
         const { memory: m, method, resize, data } = h;
         m.set32(h.desc, 0);
         expect(h.create(110)).toBe(0);
         const swap = m.u64(h.swap);
         expect(m.u32(h.desc)).toBe(0);
         expect(method(swap, 12, data)).toBe(0);
-        expect(m.u32(data)).toBe(101);
+        expect([m.u32(data), m.u32(data + 4n)]).toEqual([101, 66]);
         const context = m.u64(h.context);
         h.setIid(iid11);
         expect(method(swap, 9, 0n, h.iid, h.out)).toBe(0);
@@ -405,11 +403,11 @@ describe("Win64 DXGI ResizeBuffers", () => {
         method(view, 2);
         expect(method(swap, 12, data)).toBe(0);
         expect(m.u32(data + 16n)).toBe(28);
-        expect(m.u32(data + 4n)).toBe(56);
+        expect(m.u32(data + 4n)).toBe(66);
         resize.hr = 0;
         expect(method(swap, 13, 1n, 88n, 0n, 87n, 0n)).toBe(0);
         expect(resize.calls[0][0]).toBe(resize.calls[1][0]);
-        expect(resize.calls[1][1]).toEqual({ api: 110, hwnd: window, width: 88, height: 66, format: 87 });
+        expect(resize.calls[1][1]).toEqual({ api: 110, hwnd: window, width: 101, height: 66, format: 87 });
         expect(h.stats.liveObjects).toBe(before - 1);
         method(context, 89, 1n, h.out, 0n);
         expect(m.u64(h.out)).toBe(0n);

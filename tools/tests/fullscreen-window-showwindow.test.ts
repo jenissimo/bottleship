@@ -1,9 +1,10 @@
 import { afterEach, expect, test } from 'bun:test';
 import { System } from '../../src/worker/core/system';
 import { windows as sharedWindows, type WindowInfo } from '../../src/worker/modules/user32/shared-state';
-import { resizeFullscreenWindowToMode } from '../../src/worker/runtime/windowing/fullscreen-window';
+import { deviceWindowClientArea, placeDeviceWindow, resizeFullscreenWindowToMode } from '../../src/worker/runtime/windowing/fullscreen-window';
 
 const WM_SHOWWINDOW = 0x0018;
+const WM_SIZE = 0x0005;
 const WS_POPUP = 0x80000000;
 const WS_VISIBLE = 0x10000000;
 const HWND = 0x12340;
@@ -66,6 +67,19 @@ test('a mode-set on an already-visible window posts no WM_SHOWWINDOW', () => {
     expect(posted.filter((m) => m.msg === WM_SHOWWINDOW)).toHaveLength(0);
 });
 
+test('a device gives its window another client area, with WM_SIZE only for another size', () => {
+    sharedWindows.set(HWND, makeWindow(true));
+    const posted = withRecordedMessages(() => {
+        placeDeviceWindow(HWND, 5, 6, 320, 200);
+        expect(deviceWindowClientArea(HWND)).toEqual({ x: 5, y: 6, width: 320, height: 200 });
+        placeDeviceWindow(HWND, 7, 8, 400, 300);
+        expect(deviceWindowClientArea(HWND)).toEqual({ x: 7, y: 8, width: 400, height: 300 });
+        placeDeviceWindow(HWND + 4, 1, 1, 1, 1);
+        expect(deviceWindowClientArea(HWND + 4)).toBeNull();
+    });
+    expect(posted).toEqual([{ hwnd: HWND, msg: WM_SIZE, wParam: 0 }]);
+});
+
 // A launcher's game often creates its window hidden and leaves showing it to the fullscreen device.
 // The parent gives such a child the screen only when it hears of a visible window.
 test('a mode-set tells the host once that the window has become visible', () => {
@@ -83,7 +97,6 @@ test('a mode-set tells the host once that the window has become visible', () => 
     expect(told).toEqual([['test', true]]);
 });
 
-const WM_SIZE = 0x0005;
 
 // Reset at the size the window already has changes no client rect, so it owes no WM_SIZE.
 // An engine that answers WM_SIZE with a device Reset (Unity's fullscreen path) would

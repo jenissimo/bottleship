@@ -6,6 +6,7 @@ import { Win64Call, Win64Imports } from "../../src/worker/wwt/win64/abi";
 import { E_INVALIDARG, E_NOINTERFACE, E_POINTER } from "../../src/worker/winapi/com";
 import { installD3D1x } from "../../src/worker/wwt/win64/d3d";
 import { Win64Memory } from "../../src/worker/wwt/win64/memory";
+import { fakeScreen } from "./helpers/fake-screen";
 
 const IID = {
     unknown: "0000000000000000c000000000000046",
@@ -24,9 +25,10 @@ function setup(extra?: Partial<D3D1xSink>, sink?: D3D1xSink | D3D1xDeviceSource)
     const draws: D3D1xDraw[] = [], frames: D3D1xTarget[] = [], refs: bigint[] = [];
     const parked: Promise<number>[] = [];
     const hwnd = 0x12345678;
+    const { screen } = fakeScreen({ [hwnd]: { x: 0, y: 0, width: 8, height: 4 } });
     const stats = installD3D1x(imports, m, sink ?? {
         clear() {}, draw(_, d) { draws.push(d); }, present(t) { frames.push(t); return 0; }, ...extra,
-    }, p => p === hwnd ? { width: 8, height: 4 } : undefined, job => parked.push(job));
+    }, screen, job => parked.push(job));
     function invoke(pc: bigint, ...args: bigint[]) {
         call.enter(0x1_1234abcdn, out + 65536n, args);
         expect(imports.dispatch(call, pc)).toBe(0x1_1234abcdn);

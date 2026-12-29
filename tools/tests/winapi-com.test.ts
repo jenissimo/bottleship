@@ -9,7 +9,7 @@ describe("the tables of Direct3D 10 and 11", () => {
     test("have as many methods as the Windows SDK declares", () => {
         const count = Object.fromEntries(Object.entries(Interfaces).map(([name, { methods }]) => [name, Object.keys(methods).length]));
         expect(count).toMatchObject({
-            IDXGIFactory: 12, IDXGIAdapter: 10, IDXGIDevice: 12, IDXGISwapChain: 18,
+            IDXGIFactory: 12, IDXGIFactory1: 14, IDXGIAdapter: 10, IDXGIAdapter1: 11, IDXGIOutput: 19, IDXGIDevice: 12, IDXGIDevice1: 14, IDXGISwapChain: 18,
             ID3D10Device: 98, ID3D10Device1: 101, ID3D10Buffer: 13, ID3D10Texture2D: 13, ID3D10ShaderResourceView1: 10,
             ID3D11Device: 43, ID3D11DeviceContext: 115, ID3D11Buffer: 11, ID3D11Texture2D: 11, ID3D11ShaderResourceView: 9,
         });

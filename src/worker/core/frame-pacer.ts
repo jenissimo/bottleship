@@ -295,6 +295,13 @@ class FramePacerImpl {
         return this.holdRefreshes(n);
     }
 
+    /** Wait for the next refresh and leave it to the present that follows. */
+    async waitForRefresh(): Promise<void> {
+        if (!this.enabled || !this.running) return;
+        await this.parkForPermit();
+        this.permitAvailable = true;
+    }
+
     private async holdRefreshes(n: number): Promise<void> {
         await this.waitForFrameSlot();
         for (let i = 1; i < n && this.enabled && this.running; i++) {

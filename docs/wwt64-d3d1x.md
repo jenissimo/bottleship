@@ -118,18 +118,31 @@ for its turn, while the other threads of the program continue.
 
 A program finds the DLLs only if its bundle has `"direct3d10": true` under `emulator`
 (`--direct3d10` in [make-wgb](bundles.md#creating-a-bundle-make-wgb)) and reports a Windows that
-came with them: 6.0 for `d3d10.dll` and `d3d10_1.dll`, 6.1 for `d3d11.dll`. Without that there is
-no file, no module and no export, as on Windows XP. The renderer does not cover all of
+came with them: 6.0 for `d3d10.dll`, `d3d10_1.dll` and `dxgi.dll`, 6.1 for `d3d11.dll`. Without
+that there is no file, no module and no export, as on Windows XP. The renderer does not cover all of
 Direct3D 10-11 yet, and many games prefer it to a Direct3D 9 renderer that works.
 
-`dxgi.dll` with its `CreateDXGIFactory` is still missing for both ABIs. A program reaches the
-factory through its device.
+## DXGI
+
+[DXGI](../src/worker/winapi/d3d1x/dxgi.ts) has one adapter with one monitor. The adapter is the
+card that Direct3D 8 and 9 describe, and the monitor has the display modes of the bundle. A
+device on this adapter, one that the program enumerated or one that Direct3D chose, leads back
+to the same objects through `IDXGIDevice`.
+
+A swap chain can go to full screen. With `DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH` the
+[screen](../src/worker/winapi/d3d1x/screen.ts) takes the closest display mode, otherwise the
+frame is scaled to the current one. Leaving full screen or releasing the chain restores the mode
+and the client area of the window. The back buffer changes its size only in `ResizeBuffers`.
+
+One device can have one swap chain. `GetBuffer` gives buffer 0 only. Multisampling, back buffers
+for GDI, Alt+Enter, gamma control, output ownership and frame statistics are missing. The window
+gets `WM_SIZE` through its queue, and `WM_DISPLAYCHANGE` is not sent.
 
 ## Graphics coverage
 
 The implemented path covers one vertex stream, triangle lists, Draw and DrawIndexed,
 constant buffers, VS and PS bytecode, sampled 2D textures and samplers, a depth view
-and one windowed single-sample discard buffer. The indexed fixture exercises a
+and one single-sample back buffer. The indexed fixture exercises a
 two-byte R16 index offset, start index 1, base vertex −1, a vertex constant and a
 4 × 4 checkerboard texture. The two quads overlap by 256 pixels. Depth testing
 keeps the nearer quad over the second quad in a single indexed draw.

@@ -16,6 +16,8 @@ export const SYSTEM_DPI = MONITOR_DPI;
 
 /** HMONITOR of the primary (and only) monitor, as EnumDisplayMonitors reports it. */
 export const PRIMARY_HMONITOR = 1;
+/** The name of its display device. */
+export const PRIMARY_DEVICE_NAME = '\\\\.\\DISPLAY1';
 
 export const MONITOR_DEFAULTTONULL = 0x00000000;
 export const MONITOR_DEFAULTTOPRIMARY = 0x00000001;

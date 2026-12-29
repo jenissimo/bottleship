@@ -92,6 +92,7 @@ export class D3D1xPresenter implements D3D1xDeviceSource {
 
 class D3D1xSurface extends D3D1xWebGpu implements RenderActive {
     readonly suppressGdiOverlay = true;
+    fullScreen = false;
     private lastDraws = 0;
     private submitted: number;
     private hwnd = 0;
@@ -113,7 +114,7 @@ class D3D1xSurface extends D3D1xWebGpu implements RenderActive {
         if (this.removed || this.gpu !== this.backend.getDevice() || !this.backend.isDeviceUsable()) return DEVICE_REMOVED;
         const result = super.present(target, interval, flags);
         if (result || (flags & 1)) return result;
-        this.hwnd = target.hwnd ?? 0;
+        this.hwnd = this.fullScreen ? 0 : target.hwnd ?? 0;
         if (!this.blit()) return DEVICE_REMOVED;
         this.api = target.api;
         this.lastDraws = this.stats.submittedDraws - this.submitted;
@@ -142,6 +143,7 @@ class D3D1xSurface extends D3D1xWebGpu implements RenderActive {
         return true;
     }
 
+    get presentsExclusiveFullscreen(): boolean { return this.fullScreen; }
     getCounters() { return { ...this.stats, api: this.api }; }
     getLastPresentDrawCount(): number { return this.lastDraws; }
     repaintLastFrame(): void {

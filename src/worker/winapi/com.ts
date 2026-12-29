@@ -40,6 +40,23 @@ export class BadPointer extends Error {
     constructor(address: number, size: number, write: boolean) { super(`Cannot ${write ? "write" : "read"} ${size} bytes at 0x${address.toString(16)}`); }
 }
 
+/** The answer after an error that such a pointer has caused. */
+function answerBadPointer(error: unknown, refused: (message: string) => void, label = ""): number {
+    if (!(error instanceof BadPointer)) throw error;
+    refused(label + error.message);
+    return E_POINTER;
+}
+
+/** A function of a DLL that treats pointers as the methods do. */
+export const exported = (signature: string, refused: (message: string) => void, run: (...args: number[]) => number): SharedExport<ComGuest> =>
+    [signature, (_guest, ...args) => {
+        try {
+            return run(...args);
+        } catch (error) {
+            return answerBadPointer(error, refused);
+        }
+    }];
+
 /** All of memory for reading `size` bytes at `address`, for this turn only. */
 export function reading(memory: GuestMemory, address: number, size: number): DataView {
     if (!memory.readable(address, size)) throw new BadPointer(address, size, false);
@@ -71,7 +88,7 @@ export function storePointer(memory: GuestMemory, address: number, value: number
 export const pointerIn = ({ pointerSize }: GuestMemory, data: DataView, address: number): number =>
     data.getUint32(address, true) + (pointerSize === 8 ? data.getUint32(address + 4, true) * 2 ** 32 : 0);
 
-function readGuid(memory: GuestMemory, address: number): string {
+export function readGuid(memory: GuestMemory, address: number): string {
     const data = reading(memory, address, 16);
     const hex = (value: number, length: number) => value.toString(16).padStart(length, "0");
     return hex(data.getUint32(address, true), 8) + "-" + hex(data.getUint16(address + 4, true), 4) + "-" +
@@ -139,9 +156,7 @@ export class ComObjects<T> {
                 try {
                     return run(self, a, b, c, d, e, f, g, h) ?? 0;
                 } catch (error) {
-                    if (!(error instanceof BadPointer)) throw error;
-                    this.refused(`${label}: ${error.message}`);
-                    return E_POINTER;
+                    return answerBadPointer(error, this.refused, label + ": ");
                 }
             }];
         }
@@ -166,6 +181,12 @@ export class ComObjects<T> {
         this.addRef(object);
         memory.setPointer(out, object.address);
         return 0;
+    }
+
+    /** Stores the object for the program, with a reference of its own. */
+    give(out: number, object: ComObject<T>): void {
+        storePointer(this.guest.memory, out, object.address);
+        this.addRef(object);
     }
 
     // Public child references keep the device alive. Internal holds on pipeline state must not form cycles.

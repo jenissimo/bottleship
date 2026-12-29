@@ -237,6 +237,23 @@ describe("Direct3D 10-11 of a 32-bit program", () => {
         }
     });
 
+    test("a factory, its adapter and the size of a mode list, through the tables of dxgi.dll", () => {
+        const p = program();
+        writeGuid(p.view, AT, Interfaces.IDXGIFactory1.iids[0]!);
+        expect(p.create("dxgi", "CreateDXGIFactory1", AT, OUT)).toBe(0);
+        const factory = p.u32(OUT);
+        expect(p.call(factory, Interfaces.IDXGIFactory1, "EnumAdapters1", 0, OUT)).toBe(0);
+        const adapter = p.u32(OUT);
+        expect(p.call(adapter, Interfaces.IDXGIAdapter1, "EnumOutputs", 0, OUT)).toBe(0);
+        const output = p.u32(OUT);
+        expect(p.call(output, Interfaces.IDXGIOutput, "GetDisplayModeList", 28, 0, OUT, 0)).toBe(0);
+        expect(p.u32(OUT)).toBeGreaterThan(0);
+        for (const [object, type] of [[factory, Interfaces.IDXGIFactory1], [adapter, Interfaces.IDXGIAdapter1], [output, Interfaces.IDXGIOutput]] as const) {
+            p.call(object, type, "Release");
+        }
+        expect(p.stats.liveObjects).toBe(0);
+    });
+
     test("the size of the window where the program gives none", () => {
         const p = program();
         windows.set(WINDOW, { x: 0, y: 0, width: 320, height: 200, visible: true } as never);
@@ -293,7 +310,7 @@ describe("Direct3D 10-11 of a 32-bit program", () => {
 });
 
 describe("who finds the DLLs of Direct3D 10-11", () => {
-    const names = ["d3d10", "d3d10_1", "d3d11"];
+    const names = ["d3d10", "d3d10_1", "d3d11", "dxgi"];
     const config = EmulatorConfig.getInstance(), system = System.getInstance();
     const saved = { osVersion: config.osVersion, process: system.process };
     let direct3d = new Direct3D10();
@@ -334,7 +351,7 @@ describe("who finds the DLLs of Direct3D 10-11", () => {
             const { registered, imports } = await start({}, 6, minor);
             expect([found(), files(), registered, names.filter(name => imports.hasThunkedModule(name))]).toEqual([[], [], [], []]);
             expect(imports.hasThunkedModule("d3d9")).toBe(true);
-            expect(direct3d.dlls.map(dll => dll.exports)).toEqual([{}, {}, {}]);
+            expect(direct3d.dlls.map(dll => dll.exports)).toEqual([{}, {}, {}, {}]);
             resetHleModuleImages();
         }
     });
@@ -349,10 +366,10 @@ describe("who finds the DLLs of Direct3D 10-11", () => {
             expect(names.filter(name => !isWithheldDll(name))).toEqual(found());
             seen.push(found());
             direct3d.reset();
-            expect([files(), direct3d.dlls.map(dll => dll.exports)]).toEqual([[], [{}, {}, {}]]);
+            expect([files(), direct3d.dlls.map(dll => dll.exports)]).toEqual([[], [{}, {}, {}, {}]]);
             resetHleModuleImages();
         }
-        expect(seen).toEqual([[], ["d3d10", "d3d10_1"], names]);
+        expect(seen).toEqual([[], ["d3d10", "d3d10_1", "dxgi"], names]);
         config.reset();
         expect(config.direct3d10).toBe(false);
     });
@@ -361,7 +378,7 @@ describe("who finds the DLLs of Direct3D 10-11", () => {
         const { bytes } = await start({ direct3d10: true }, 6, 1), context = { esp: 0x2000, eip: 0 } as never;
         const text = (value: string) => { bytes.set(new TextEncoder().encode(value + "\0"), 0x11000); return 0x11000; };
         const value = async (result: unknown) => { const r = await result; return typeof r === "number" ? r : (r as { value: number }).value; };
-        const expected = { d3d10: ["D3D10CreateDevice", 24], d3d10_1: ["D3D10CreateDevice1", 28], d3d11: ["D3D11CreateDevice", 40] } as const;
+        const expected = { d3d10: ["D3D10CreateDevice", 24], d3d10_1: ["D3D10CreateDevice1", 28], d3d11: ["D3D11CreateDevice", 40], dxgi: ["CreateDXGIFactory", 8] } as const;
         for (const [name, [export_, cleanup]] of Object.entries(expected)) {
             const module = await value(kernel32.LoadLibraryA!(context, bytes, [text(`${name}.dll`)]));
             expect(module).toBe(hleImageBase(name)!);
@@ -385,7 +402,7 @@ describe("who finds the DLLs of Direct3D 10-11", () => {
 
     test("a program that imports them all the same gets a failure", () => {
         const registry = APIRegistry.getInstance();
-        for (const [dll, name] of [["d3d10", "D3D10CreateDevice"], ["d3d10_1", "D3D10CreateDeviceAndSwapChain1"], ["d3d11", "D3D11CreateDevice"]] as const) {
+        for (const [dll, name] of [["d3d10", "D3D10CreateDevice"], ["d3d10_1", "D3D10CreateDeviceAndSwapChain1"], ["d3d11", "D3D11CreateDevice"], ["dxgi", "CreateDXGIFactory1"]] as const) {
             expect(unimplementedReturnValue(registry.getUnimplementedReturnClass(dll, name)!) >>> 31).toBe(1);
         }
     });

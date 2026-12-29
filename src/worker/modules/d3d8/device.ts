@@ -13,6 +13,7 @@ import { ensureBackBufferSurface } from './device-lifecycle';
 import type { D3D8DeviceAdapter } from '../../backends/webgpu/d3d8/d3d8-device-adapter';
 import { writeDeviceCaps8 } from './caps';
 import { deviceCooperativeLevel, openCooperativeGate } from '../../core/gpu/gpu-device-loss-contract';
+import { adapterVideoMemory } from '../../backends/webgpu/shared/dx-adapter-identifier';
 import { createPresentRegion, type PresentRect } from '../../backends/webgpu/shared/present-region';
 import { deviceWindowClientExtent, publishPresentedClient } from '../../runtime/windowing/fullscreen-window';
 
@@ -209,7 +210,7 @@ export function createDeviceExports(): Record<string, ThunkImplementation> {
                 return D3D_OK;
         }
     };
-    exports['IDirect3DDevice8_GetAvailableTextureMem'] = () => 256 * 1024 * 1024; // 256MB
+    exports['IDirect3DDevice8_GetAvailableTextureMem'] = adapterVideoMemory;
     exports['IDirect3DDevice8_ResourceManagerDiscardBytes'] = (_ctx, _mem, args) => {
         const device = devices.get(args[0]);
         if (!device) return D3DERR_INVALIDCALL;
