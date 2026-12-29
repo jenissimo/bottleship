@@ -92,6 +92,8 @@ export interface ZipEntry {
     modified?: number;
     blocks?: ZipBlockMap;
     audio?: ZipAudioMap;
+    /** Where the bytes are when they are not in the archive that is asked for them: a layer in a file of its own. */
+    archive?: ZipArchive;
 }
 
 export interface ZipArchiveOptions {
@@ -105,6 +107,7 @@ export class ZipReadLimitError extends Error {}
 export class ZipDamagedError extends Error {}
 
 const DEFAULT_BLOCK_CACHE_BYTES = 16 * 1024 * 1024;
+const STREAM_CHUNK_BYTES = 256 * 1024;
 
 export function isRangeReadableEntry(entry: ZipEntry): boolean {
     return entry.compression === 0 || entry.blocks !== undefined || entry.audio !== undefined;
@@ -529,6 +532,7 @@ export class ZipArchive {
      * entire file for reads the caller may never make.
      */
     canRangeReadSync(entry: ZipEntry): boolean {
+        if (entry.archive && entry.archive !== this) return entry.archive.canRangeReadSync(entry);
         if (!this.isRangeReadable(entry)) return false;
         if (typeof this.source.readRangeSync !== "function") return false;
         // A decorator can EXPOSE readRangeSync and still fail it: a block cache over an
@@ -539,6 +543,7 @@ export class ZipArchive {
     }
 
     async readEntry(entry: ZipEntry, maxBytes?: number): Promise<Uint8Array> {
+        if (entry.archive && entry.archive !== this) return entry.archive.readEntry(entry, maxBytes);
         if (maxBytes !== undefined && (
             entry.uncompressedSize > maxBytes || entry.compressedSize > maxBytes + 64 * 1024
         )) {
@@ -558,10 +563,44 @@ export class ZipArchive {
         throw new Error(`Unsupported compression ${entry.compression} for ${entry.name}`);
     }
 
+    /** An entry for a reader that goes through it once, from the beginning to the end: a deflated one is never whole in memory. */
+    openEntry(entry: ZipEntry): ZipSource {
+        const { source } = this, size = entry.uncompressedSize;
+        if (this.isRangeReadable(entry)) return { size, readRange: (start, end) => this.readEntryRange(entry, start, end - start, true) };
+        if (entry.compression !== 8) throw new Error(`Unsupported compression ${entry.compression} for ${entry.name}`);
+        let at = 0, rest: Uint8Array = new Uint8Array(0);
+        const packed = new ReadableStream<Uint8Array<ArrayBuffer>>({
+            pull: async to => {
+                if (at >= entry.compressedSize) return to.close();
+                const start = await this.getEntryDataStart(entry), end = Math.min(entry.compressedSize, at + STREAM_CHUNK_BYTES);
+                to.enqueue(await source.readRange(start + at, start + end) as Uint8Array<ArrayBuffer>);
+                at = end;
+            },
+        });
+        const reader = packed.pipeThrough(new DecompressionStream("deflate-raw")).getReader();
+        return { size, async readRange(start, end) {
+            const out = new Uint8Array(end - start);
+            let got = 0;
+            while (got < out.length) {
+                if (!rest.length) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    rest = value;
+                }
+                const part = rest.subarray(0, out.length - got);
+                out.set(part, got);
+                got += part.length;
+                rest = rest.subarray(part.length);
+            }
+            return out.subarray(0, got);
+        } };
+    }
+
     /**
      * Reads an uncompressed (STORED) entry range without loading the whole file.
      */
     async readEntryRange(entry: ZipEntry, offset: number, length: number, sequential = false): Promise<Uint8Array> {
+        if (entry.archive && entry.archive !== this) return entry.archive.readEntryRange(entry, offset, length, sequential);
         if (entry.audio) return this.readAudioRange(entry, offset, length, sequential);
         if (entry.blocks) {
             const plan = this.planBlocks(entry, offset, length);
@@ -609,6 +648,7 @@ export class ZipArchive {
      *  `sequential` is the caller's own read-pattern state (it owns the file object);
      *  this is the layer that can turn it into an entry-bounded {@link ReadHint}. */
     readEntryRangeSync(entry: ZipEntry, offset: number, length: number, sequential = false): Uint8Array | null {
+        if (entry.archive && entry.archive !== this) return entry.archive.readEntryRangeSync(entry, offset, length, sequential);
         if (entry.audio) {
             try {
                 return this.readAudioRangeSync(entry, offset, length, sequential);

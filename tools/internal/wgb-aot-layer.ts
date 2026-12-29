@@ -13,7 +13,7 @@ export async function openZip(path: string): Promise<ZipArchive> {
     return archive;
 }
 
-async function saveZip(path: string, entries: ZipStreamEntry[]): Promise<void> {
+export async function saveZip(path: string, entries: ZipStreamEntry[]): Promise<void> {
     const file = await open(path, "wx");
     try {
         await writeZipStream(entries, { async write(bytes, at) {

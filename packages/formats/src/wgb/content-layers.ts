@@ -61,6 +61,8 @@ export interface LayerFile {
 export interface LoadedLayer<F extends LayerFile = ZipEntry> {
     layer: ContentLayer;
     files: ReadonlyMap<string, F>;
+    /** Why a layer from a file of its own cannot be used. */
+    broken?: string;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -139,8 +141,37 @@ export function readPathFields(record: object | undefined, fields: readonly stri
     if (isRecord(record)) for (const field of fields) if (Object.hasOwn(record, field)) record[field] = readAll(record[field]);
 }
 
-/** All content layers of a bundle, in the order in which they are applied. `readPath` reads their paths like the names in the archive were read. */
-export async function readContentLayers(archive: ZipArchive, readPath?: (path: string) => string): Promise<LoadedLayer[]> {
+/**
+ * All content layers of a bundle, in the order in which they are applied. `readPath` reads their paths
+ * like the names in the archive were read. `beside` are the archives of layers in files of their own,
+ * by name. Such a layer takes the place of the bundle's one with its id.
+ */
+export async function readContentLayers(
+    archive: ZipArchive, readPath?: (path: string) => string, beside: Iterable<[string, ZipArchive]> = [],
+): Promise<LoadedLayer[]> {
+    let layers = await readLayers(archive, readPath);
+    for (const [name, file] of beside) {
+        // One bad file is no reason to lose the game and the other layers.
+        const added = await readLayerFile(file, readPath).catch((error: Error): LoadedLayer =>
+            ({ layer: { id: name, title: name, kind: "mod" }, files: new Map(), broken: error.message }));
+        const same = layers.find(({ layer }) => layer.id === added.layer.id);
+        if (!same?.layer.required) layers = insertLayer(layers.filter(other => other !== same), added);
+    }
+    return layers;
+}
+
+/** The layer of a `.wgbl`, which has the layer folder of a bundle with one layer in it, and no game. */
+export async function readLayerFile(archive: ZipArchive, readPath?: (path: string) => string): Promise<LoadedLayer> {
+    await archive.init();
+    if (readPath) archive.renameEntries(readPath);
+    const [loaded, ...others] = archive.getEntry("manifest.json") ? [] : await readLayers(archive, readPath);
+    if (!loaded || others.length) throw new Error("This is not a file with one BottleShip layer.");
+    if (loaded.layer.required) throw new Error(`Layer "${loaded.layer.id}": a layer in a file of its own cannot be required`);
+    for (const entry of loaded.files.values()) entry.archive = archive;
+    return loaded;
+}
+
+async function readLayers(archive: ZipArchive, readPath?: (path: string) => string): Promise<LoadedLayer[]> {
     const ids = await contentLayerIds(archive);
     if (!ids.length) return [];
     const files = new Map(ids.map(id => [id, new Map<string, ZipEntry>()]));
@@ -253,8 +284,12 @@ export function resolveLayers<F extends LayerFile>(
     for (const id of wanted) if (!titles.has(id)) report(id, true, `This bundle has no layer "${id}".`);
 
     const groups = new Map<string, ContentLayer>();
-    for (const { layer, files: own } of layers) {
+    for (const { layer, files: own, broken } of layers) {
         if (!wanted.has(layer.id)) continue;
+        if (broken !== undefined) {
+            report(layer.id, true, `"${layer.title}" cannot be used: ${broken}`);
+            continue;
+        }
         const missing = layer.requires?.find(id => !wanted.has(id));
         if (missing !== undefined) {
             report(layer.id, true, `"${layer.title}" needs "${titles.get(missing) ?? missing}".`);

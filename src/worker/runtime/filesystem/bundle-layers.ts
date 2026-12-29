@@ -5,7 +5,7 @@ import {
 } from "@bottleship/formats/wgb/content-layers";
 import { normalizeWgbZipPath } from "@bottleship/formats/wgb/layers";
 import { MAX_WGB_ENTRYPOINT_BYTES } from "@bottleship/formats/wgb/limits";
-import type { ZipEntry } from "@bottleship/formats/zip";
+import type { ZipArchive, ZipEntry } from "@bottleship/formats/zip";
 import { readBundleLayers } from "./bundle-names";
 import { storedTextReader } from "./stored-text";
 import { buildRomIndex, type WgbBundle } from "./wgb-loader";
@@ -41,10 +41,11 @@ const bundlePath = (path: unknown) => typeof path === "string" ? path.replace(/^
 /**
  * Changes the bundle to what the chosen layers make of it, and refuses a choice that does not fit.
  * Without a choice the default layers are active. Without layers only the names can change.
+ * `beside` are the layers in files of their own (layer-files.ts).
  */
-export async function applyLayers(bundle: WgbBundle, chosen?: readonly string[]): Promise<void> {
+export async function applyLayers(bundle: WgbBundle, chosen?: readonly string[], beside?: ReadonlyMap<string, ZipArchive>): Promise<void> {
     const { archive, manifest } = bundle, ownPage = manifest.emulator?.codepage;
-    const layers = await readBundleLayers(archive, manifest);
+    const layers = await readBundleLayers(archive, manifest, beside);
     bundle.readStoredText = storedTextReader(ownPage ?? 0) ?? undefined;
     if (!layers.length && !chosen?.length) return;
     const romRoot = manifest.rom ?? "assets";
