@@ -50,9 +50,9 @@ import {
 } from "./bink-frame-buffers";
 import {
     BINK_HEADER_BYTES, BINK_OPEN_ALPHA, BINK_OPEN_NO_FRAME_BUFFERS, BINK_OPEN_WILL_LOOP, BINKREALTIME_SIZE, BRT, BinkRealtimeRing, MAX_SELECTED_TRACKS,
-    binkOpenFlags, findBinkKeyFrame, parseBinkHeader, readBinkFrameIndex, readBinkOpenOptions, readBinkTrackIds, type BinkOpenOptions,
+    binkOpenFlags, findBinkKeyFrame, parseBinkHeader, readBinkFrameIndex, readBinkOpenOptions, readBinkTracks, type BinkOpenOptions, type BinkTrack,
 } from "./bink-header";
-import { applyBinkSound, chooseBinkTracks, newBinkSound, type BinkSound } from "./bink-sound";
+import { applyBinkSound, changeBinkTracks, chooseBinkTracks, newBinkSound, type BinkSound, type BinkTrackSound } from "./bink-sound";
 import { reportSoundFailure } from "../core/audio/host-audio";
 
 /** The one export whose argument list RAD changed without changing its decorated name. */
@@ -130,6 +130,8 @@ export interface BinkPacingState {
     lastPlayCursor: number;
     audioWrapCount: number;
     lastFrameMs: number;
+    /** When the first frame came, for a movie that has no sound to keep time by; -1 = not yet. */
+    wallBaselineMs: number;
 }
 
 /** Where BinkWait expects the audio clock to be before frame `frameDecodeCount` may run. */
@@ -152,6 +154,28 @@ export function rebaseBinkPacing(s: BinkPacingState): void {
     s.lastPlayCursor = 0;
     s.audioWrapCount = 0;
     s.lastFrameMs = 0;
+    s.wallBaselineMs = -1;
+}
+
+/**
+ * Keep the wall clock of a movie at frame `frameDecodeCount`, which came at `lastFrameMs`. As in
+ * the library, a frame that is more than two frame times late begins the count anew: a program
+ * that was held up goes on from there and does not rush through the frames it missed.
+ */
+export function stepBinkWallClock(s: BinkPacingState, msPerFrame: number): void {
+    const before = (s.frameDecodeCount - 1) * msPerFrame;
+    if (s.wallBaselineMs < 0 || s.lastFrameMs - s.wallBaselineMs - before > 2 * msPerFrame) s.wallBaselineMs = s.lastFrameMs - before;
+}
+
+/** BinkWait's answer by the wall clock: is it too early for the next frame? */
+export function binkWallClockEarly(s: BinkPacingState, msPerFrame: number, now: number): boolean {
+    return now < s.wallBaselineMs + s.frameDecodeCount * msPerFrame;
+}
+
+/** The movie stood still for `ms`; its clocks go on where they were. */
+export function resumeBinkPacing(s: BinkPacingState, ms: number): void {
+    if (s.wallBaselineMs >= 0) s.wallBaselineMs += ms;
+    if (s.lastFrameMs > 0) s.lastFrameMs += ms;
 }
 
 /**
@@ -397,14 +421,16 @@ interface BinkSession {
     fps:         number;
     lastFrameMs: number;  // performance.now() after last DoFrame decode
     paused:      boolean; // BinkPause state
+    pausedAtMs:  number;
     loggedCopy:  boolean; // one-shot diagnostic log for CopyToBuffer
     eof:         boolean; // true after first EOF from decoder
     // Audio sync fields
-    audioSab?:       SharedArrayBuffer;
+    /** The first track's control block: the clock that the frames follow. */
     audioCtrl:       Int32Array | null;
     lastPlayCursor:  number;
     audioWrapCount:  number;
     audioBaselineMs: number;   // -1 = not set
+    wallBaselineMs:  number;   // -1 = not set
     frameDecodeCount: number;
     destPtr: number;
     destPitch: number;
@@ -437,6 +463,8 @@ interface BinkSession {
     hasBufferApiHint: boolean;
     hasPointerFault: boolean;
     videoOn: boolean;   // BinkSetVideoOnOff — mutes video path only, audio/timing keep running
+    /** The audio tracks of the file, in its order. */
+    tracks: BinkTrack[];
     sound: BinkSound;
     ioSize:  number;    // IO buffer size hint set by BinkSetIOSize before BinkOpen
     /** The frame rate as the file states it; neither is ever 0, because games divide by both. */
@@ -1002,6 +1030,7 @@ export class BinkW32 implements IModule {
         const ok = videoEngine.doFrame(s.engineHandle);
         s.lastFrameMs = performance.now();
         s.frameDecodeCount++;
+        if (s.fps > 0) stepBinkWallClock(s, 1000 / s.fps);
         if (ok) s.realtime.push(s.lastFrameMs, s.lastFrameMs - startedMs);
 
         // Set audio baseline on first frame with active audio
@@ -1222,13 +1251,14 @@ export class BinkW32 implements IModule {
         this.writeU32(m, guestPtr + L.frameRate, frameRate);
         this.writeU32(m, guestPtr + L.frameRateDiv, frameRateDiv);
         this.writeU32(m, guestPtr + L.openFlags, openFlags);
+        if (L.numTracks !== null) this.writeU32(m, guestPtr + L.numTracks, parsed.audioTracks);
 
         const session: BinkSession = {
             guestPtr, engineHandle: -1,
             width, height, frameCount: frames, fps,
-            lastFrameMs: 0, paused: false, loggedCopy: false, eof: true,
+            lastFrameMs: 0, paused: false, pausedAtMs: 0, loggedCopy: false, eof: true,
             audioCtrl: null, lastPlayCursor: 0,
-            audioWrapCount: 0, audioBaselineMs: -1,
+            audioWrapCount: 0, audioBaselineMs: -1, wallBaselineMs: -1,
             frameDecodeCount: 0,
             destPtr: 0, destPitch: 0, destHeight: 0, destX: 0, destY: 0, destBpp: 0,
             explicitDdrawSurface: null, explicitGlideSurfacePtr: 0,
@@ -1237,7 +1267,7 @@ export class BinkW32 implements IModule {
             lastCopyAtMs: 0,
             hasBufferApiHint: false, hasPointerFault: false,
             videoOn: false,
-            sound: newBinkSound(parsed.audioTracks ? 0 : null),
+            tracks: [], sound: newBinkSound(parsed.audioTracks ? [0] : []),
             ioSize: options.ioSize,
             frameRate, frameRateDiv, openFlags,
             frameBuffers: 0, ownFrameBuffers: 0, copiedFrame: -Infinity, frameBuffersFault: false, frameIndex: null, ioSuspended: 0,
@@ -1479,11 +1509,9 @@ export class BinkW32 implements IModule {
             return 0;
         };
 
-        const changeSound = (bink: number, track: number | null, change: Partial<BinkSound>): number => {
+        const changeSound = (bink: number, track: number | null, change: Partial<Pick<BinkTrackSound, "volume" | "pan">>): number => {
             const s = this.sessions.get(bink);
-            if (!s || (track !== null && track !== s.sound.track)) return 0;
-            Object.assign(s.sound, change);
-            if (s.audioCtrl) applyBinkSound(s.audioCtrl, s.sound);
+            if (s) changeBinkTracks(s.sound, track, change);
             return 0;
         };
         this.exports["_BinkSetVolume@12"] = (_ctx, _mem, args) => changeSound(args[0]!, args[1]! >>> 0, { volume: args[2]! | 0 });
@@ -1493,23 +1521,39 @@ export class BinkW32 implements IModule {
         this.exports["_BinkSetPan@12"] = (_ctx, _mem, args) => changeSound(args[0]!, args[1]! >>> 0, { pan: args[2]! | 0 });
         this.exports["_BinkSetPan@8"] = (_ctx, _mem, args) => changeSound(args[0]!, null, { pan: args[1]! | 0 });
 
-        // BinkPause — track pause state
+        // BinkGetTrackID, -Type and -MaxSize(HBINK, index): what the file says about its index-th track.
+        const trackField = (field: keyof BinkTrack): ThunkImplementation => (_ctx, _mem, args) =>
+            this.sessions.get(args[0]!)?.tracks[args[1]! >>> 0]?.[field] ?? 0;
+        this.exports["_BinkGetTrackID@8"] = trackField("id");
+        this.exports["_BinkGetTrackType@8"] = trackField("type");
+        this.exports["_BinkGetTrackMaxSize@8"] = trackField("maxSize");
+
+        // BinkPause(HBINK, pause) → pause. The sound stands still with the picture.
         this.exports["_BinkPause@8"] = (_ctx, _mem, args) => {
             const bink = args[0];
             const pause = args[1];
             const s = this.sessions.get(bink);
-            if (s) s.paused = !!pause;
             console.log(`[BINK] BinkPause(bink=0x${bink.toString(16)}, pause=${pause})`);
-            return 0;
+            if (!s) return 0;
+            if (s.paused !== (pause !== 0)) {
+                s.paused = pause !== 0;
+                if (s.paused) s.pausedAtMs = performance.now();
+                else resumeBinkPacing(s, performance.now() - s.pausedAtMs);
+                videoEngine.setAudioPaused(s.engineHandle, s.paused);
+            }
+            return pause;
         };
 
         // BinkSetSoundOnOff(HBINK, on) → whether the sound is on now. The ring keeps running
         // when it is off, because the movie takes its time from it.
         this.exports["_BinkSetSoundOnOff@8"] = (_ctx, _mem, args) => {
-            const on = args[1]! >>> 0;
-            if (on <= 1) changeSound(args[0]!, null, { on: on === 1 });
-            const sound = this.sessions.get(args[0]!)?.sound;
-            return sound && sound.track !== null && sound.on ? 1 : 0;
+            const on = args[1]! >>> 0, sound = this.sessions.get(args[0]!)?.sound;
+            if (!sound?.tracks.length) return 0;
+            if (on <= 1) {
+                sound.on = on === 1;
+                applyBinkSound(sound);
+            }
+            return sound.on ? 1 : 0;
         };
 
         // BinkSetVideoOnOff(HBINK bink, int onoff) → previous onoff value
@@ -1620,22 +1664,21 @@ export class BinkW32 implements IModule {
                 Logger.log(LogCategory.SYSTEM,
                     `BinkOpen(${label}): variant="${binkTag}", size=${bytes.length}`);
 
-                const engineHandle = await videoEngine.open(bytes, { api: "Bink", name: soundName });
+                const header = parseBinkHeader(bytes);
+                const openFlags = binkOpenFlags(flags, header?.videoFlags ?? 0);
+                const tracks = header ? readBinkTracks(bytes, header) : [];
+                const trackIds = tracks.map(track => track.id);
+                const played = chooseBinkTracks(trackIds, openFlags, options.tracks ?? this.soundAbi.defaultTracks);
+
+                const engineHandle = await videoEngine.open(bytes, { api: "Bink", name: soundName }, played.map(id => trackIds.indexOf(id)));
 
                 const info = videoEngine.getInfo(engineHandle);
                 if (!info) { videoEngine.close(engineHandle); return 0; }
-                const header = parseBinkHeader(bytes);
                 // A file without a rate still needs one: the guest divides by these.
                 const stated = options.frameRate ?? (header?.frameRate ? { rate: header.frameRate, div: header.frameRateDiv } : null);
                 const frameRate = stated?.rate || Math.round(info.fps) || 15;
                 const frameRateDiv = stated?.div ?? 1;
                 const fps = options.frameRate ? frameRate / frameRateDiv : info.fps;
-                const openFlags = binkOpenFlags(flags, header?.videoFlags ?? 0);
-                const tracks = header ? readBinkTrackIds(bytes, header) : [0];
-                const played = chooseBinkTracks(tracks, openFlags, options.tracks ?? this.soundAbi.defaultTracks);
-                if (played.length > 1 || (played.length === 1 && played[0] !== tracks[0])) {
-                    Logger.warn(LogCategory.SYSTEM, `BinkOpen(${label}): tracks ${played.join(", ")} of ${tracks.join(", ")} are asked for; the decoder plays one track of its own choice`);
-                }
 
                 /* Allocate guest BinkHandle struct */
                 const L = this.layout;
@@ -1653,14 +1696,15 @@ export class BinkW32 implements IModule {
                 this.writeU32(m, guestPtr + L.frameRateDiv, frameRateDiv);
                 this.writeU32(m, guestPtr + L.openFlags, openFlags);
                 this.writeU32(m, guestPtr + L.size, bytes.length);
+                if (L.numTracks !== null) this.writeU32(m, guestPtr + L.numTracks, tracks.length);
 
                 const session: BinkSession = {
                     guestPtr, engineHandle,
                     width:  info.width, height: info.height,
                     frameCount: info.frameCount, fps,
-                    lastFrameMs: 0, paused: false, loggedCopy: false, eof: false,
+                    lastFrameMs: 0, paused: false, pausedAtMs: 0, loggedCopy: false, eof: false,
                     audioCtrl: null, lastPlayCursor: 0,
-                    audioWrapCount: 0, audioBaselineMs: -1,
+                    audioWrapCount: 0, audioBaselineMs: -1, wallBaselineMs: -1,
                     frameDecodeCount: 0,
                     destPtr: 0,
                     destPitch: 0,
@@ -1680,7 +1724,7 @@ export class BinkW32 implements IModule {
                     hasBufferApiHint: false,
                     hasPointerFault: false,
                     videoOn: true,
-                    sound: newBinkSound(played[0] ?? null),
+                    tracks, sound: newBinkSound(played),
                     ioSize:  options.ioSize,
                     frameRate, frameRateDiv, openFlags,
                     frameBuffers: 0, ownFrameBuffers: 0, copiedFrame: -Infinity, frameBuffersFault: false, ioSuspended: 0,
@@ -1695,13 +1739,12 @@ export class BinkW32 implements IModule {
                     return 0;
                 }
 
-                // Wire up audio SAB for sync pacing
-                const sab = videoEngine.getAudioSab(engineHandle);
-                if (sab) {
-                    session.audioSab = sab;
-                    session.audioCtrl = new Int32Array(sab, 0, 32);
-                    applyBinkSound(session.audioCtrl, session.sound);
-                }
+                session.sound.tracks.forEach((track, i) => {
+                    const sab = videoEngine.getAudioSab(engineHandle, i);
+                    if (sab) track.control = new Int32Array(sab, 0, 32);
+                });
+                session.audioCtrl = session.sound.tracks.find(track => track.control)?.control ?? null;
+                applyBinkSound(session.sound);
 
                 this.sessions.set(guestPtr, session);
                 System.getInstance().videoRouting.openSession({
@@ -1711,7 +1754,7 @@ export class BinkW32 implements IModule {
                     height: info.height,
                     fps,
                 });
-                console.log(`[BINK] BinkOpen → 0x${guestPtr.toString(16)} ${info.width}×${info.height} ${info.fps.toFixed(1)}fps ${info.frameCount}f audio=${!!sab}`);
+                console.log(`[BINK] BinkOpen → 0x${guestPtr.toString(16)} ${info.width}×${info.height} ${info.fps.toFixed(1)}fps ${info.frameCount}f audio=${played.join("+") || "none"} of ${trackIds.join("+") || "none"}`);
 
                 Logger.log(LogCategory.SYSTEM,
                     `BinkOpen(${label}) → 0x${guestPtr.toString(16)} ` +
@@ -2225,12 +2268,7 @@ export class BinkW32 implements IModule {
                 return 0; // ready
             }
 
-            // Fallback: wall-clock pacing (no active audio to sync against).
-            const elapsed = performance.now() - s.lastFrameMs;
-            if (elapsed < msPerFrame - 2) {
-                return 1;
-            }
-            return 0; // ready
+            return binkWallClockEarly(s, msPerFrame, performance.now()) ? 1 : 0;
         };
 
         // в”Ђв”Ђ BinkGoto(HBINK, frame, flags) в”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђ

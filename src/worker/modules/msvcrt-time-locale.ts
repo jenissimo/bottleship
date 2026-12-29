@@ -4,16 +4,23 @@
  * timeData) formats with an explicit locale block.
  *
  * The narrow time-data block is 43 string pointers, LCID, calendar flag and refcount (the
- * __lc_time_data layout; only that narrow prefix is produced). Formatting follows the
- * strftime contract with the C locale's MM/dd/yy and HH:mm:ss patterns, never the host's.
+ * __lc_time_data layout; only that narrow prefix is produced). The names and the patterns are
+ * those of the LC_TIME locale from the tables that GetLocaleInfo answers with, never the host's.
+ * Dates are of the Gregorian calendar in every locale.
  * https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/strftime-wcsftime-strftime-l-wcsftime-l
  */
 import { Mem } from "../core/memory/mem-accessor";
 import type { ThunkImplementation } from "../core/thunking/thunk-dispatcher";
+import { encodeCrtFileChar } from "./crt-file-codec";
+import { resolveCrtLocale } from "./crt-locale";
+import { localeInfo, localeText } from "./kernel32/locale-data";
+import { localeString } from "./kernel32/locale-db";
+import { LocaleField } from "./kernel32/locale-db-schema";
 
 export interface MsvcrtTimeLocaleHost {
     alloc(bytes: number): number;
-    hasCLocale(): boolean;
+    /** The name that setlocale has for LC_TIME. */
+    timeLocale(): string;
     setErrno(value: number): void;
     timezoneName?(isDst: number): string;
 }
@@ -44,6 +51,37 @@ const C_NAMES = [
     "HH:mm:ss",
 ];
 const TIME_PREFIX_SIZE = 46 * 4;
+
+interface TimeLocale {
+    /** The 43 texts of the time-data block. */
+    names: readonly string[];
+    lcid: number;
+    calendar: number;
+    /** A text as the bytes of the locale, one character per byte. */
+    narrow(text: string): string;
+}
+const C_TIME: TimeLocale = { names: C_NAMES, lcid: 9, calendar: 1, narrow: (text) => text };
+
+function loadTimeLocale(name: string): TimeLocale {
+    const found = resolveCrtLocale(name);
+    if (!found) return C_TIME;
+    const { entry, codePage } = found;
+    const text = (type: number): string => localeText(entry, type) ?? "";
+    // The types of the days start at Monday, the block at Sunday.
+    const days = (first: number) => DAYS.map((_, day) => text(first + ((day + 6) % 7)));
+    const months = (first: number) => MONTHS.map((_, month) => text(first + month));
+    const era = `'${localeString(entry.locale, LocaleField.SEraString)}'`;
+    const picture = (type: number) => text(type).replace(/'[^']*'|g+/g, (run) => (run[0] === "g" ? era : run));
+    return {
+        names: [...days(0x31), ...days(0x2a), ...months(0x44), ...months(0x38), text(0x28), text(0x29), picture(0x1f), picture(0x20), picture(0x1003)],
+        lcid: entry.lcid,
+        calendar: localeInfo(entry, 0x1009) as number,
+        // The patterns have narrow spaces that a code page may lack. Windows fits those to the plain one.
+        narrow: (wide) => Array.from(wide.split(""), (unit) =>
+            String.fromCharCode(...(encodeCrtFileChar(unit.charCodeAt(0), codePage) ?? [/\s/.test(unit) ? 0x20 : 0x3f]))).join(""),
+    };
+}
+
 class InvalidTime extends Error {}
 
 /** One character per byte or, in the wide form, per UTF-16 unit. */
@@ -76,6 +114,7 @@ function formatTime(
     format: string,
     tmPtr: number,
     names: readonly string[],
+    encode: (text: string) => string,
     timezoneName?: (isDst: number) => string
 ): string {
     const field = (index: number, low: number, high: number): number => {
@@ -97,10 +136,23 @@ function formatTime(
         yday = () => field(7, 0, 365);
     const number = (n: number, width: number, alternate = false) =>
         String(n).padStart(alternate ? 0 : width, "0");
-    const shortDate = () => `${number(month() + 1, 2)}/${number(day(), 2)}/${number(year() % 100, 2)}`;
-    const longDate = () =>
-        `${names[7 + wday()]}, ${names[26 + month()]} ${number(day(), 2)}, ${number(year(), 4)}`;
-    const clock = () => `${number(hour(), 2)}:${number(min(), 2)}:${number(sec(), 2)}`;
+    const halfOfDay = () => names[hour() < 12 ? 38 : 39]!;
+    // A picture of GetDateFormat or GetTimeFormat. Unlike those, the runtime never takes the genitive of a month.
+    const picture = (text: string) => text.replace(/'([^']*)'|d+|M+|y+|h+|H+|m+|s+|t+/g, (run, quoted?: string) => {
+        if (quoted !== undefined) return quoted;
+        const n = run.length, digits = Math.min(n, 2);
+        switch (run[0]) {
+            case "d": return n > 2 ? names[(n > 3 ? 7 : 0) + wday()]! : number(day(), n);
+            case "M": return n > 2 ? names[(n > 3 ? 26 : 14) + month()]! : number(month() + 1, n);
+            case "y": return n > 2 ? number(year(), 4) : number(year() % 100, n);
+            case "h": return number(hour() % 12 || 12, digits);
+            case "H": return number(hour(), digits);
+            case "m": return number(min(), digits);
+            case "s": return number(sec(), digits);
+            default: return n > 1 ? halfOfDay() : halfOfDay().slice(0, 1);
+        }
+    });
+    const shortDate = () => picture(names[40]!), longDate = () => picture(names[41]!), clock = () => picture(names[42]!);
     let output = "";
     for (let i = 0; i < format.length; i++) {
         if (format[i] !== "%") {
@@ -146,7 +198,7 @@ function formatTime(
                 part = number(min(), 2, alternate);
                 break;
             case "p":
-                part = names[hour() < 12 ? 38 : 39]!;
+                part = halfOfDay();
                 break;
             case "S":
                 part = number(sec(), 2, alternate);
@@ -177,8 +229,8 @@ function formatTime(
             case "Z": {
                 if (!timezoneName)
                     throw new Error("msvcrt: VC6 timezone formatting requires _tzset/_tzname state");
-                part = timezoneName(field(8, -0x80000000, 0x7fffffff));
-                break;
+                output += timezoneName(field(8, -0x80000000, 0x7fffffff));
+                continue;
             }
             case "%":
                 part = "%";
@@ -186,7 +238,7 @@ function formatTime(
             default:
                 throw new InvalidTime("invalid VC6 time conversion");
         }
-        output += part;
+        output += encode(part);
     }
     return output;
 }
@@ -205,53 +257,53 @@ export function registerMsvcrtTimeLocaleExports(
         if (p) writeTimeString(p, text);
         return p;
     };
-    // Only the C locale's names exist here; another locale stops the process rather than
-    // borrowing the host's rules (strftime itself fails with EINVAL instead).
-    const requireCLocale = (): void => {
-        if (!host.hasCLocale()) throw new Error("msvcrt: unsupported LC_TIME locale data");
+    const loaded = new Map<string, TimeLocale>([["C", C_TIME]]);
+    const current = (): TimeLocale => {
+        const name = host.timeLocale();
+        let locale = loaded.get(name);
+        if (!locale) loaded.set(name, (locale = loadTimeLocale(name)));
+        return locale;
     };
-    exports["_Getdays"] = () => {
-        requireCLocale();
-        return ownedString(DAYS.map(s => `:${s.slice(0, 3)}:${s}`).join(""));
+    /** ":short:long" for each of `count` names, whose short forms start at `first`. */
+    const nameList = (first: number, count: number): number => {
+        const { names, narrow } = current();
+        return ownedString(narrow(names.slice(first, first + count).map((short, i) => `:${short}:${names[first + count + i]}`).join("")));
     };
-    exports["_Getmonths"] = () => {
-        requireCLocale();
-        return ownedString(MONTHS.map(s => `:${s.slice(0, 3)}:${s}`).join(""));
-    };
+    exports["_Getdays"] = () => nameList(0, 7);
+    exports["_Getmonths"] = () => nameList(14, 12);
     exports["_Gettnames"] = () => {
-        requireCLocale();
-        const size = TIME_PREFIX_SIZE + C_NAMES.reduce((n, s) => n + s.length + 1, 0);
+        const { names, lcid, calendar, narrow } = current(), texts = names.map(narrow);
+        const size = TIME_PREFIX_SIZE + texts.reduce((n, s) => n + s.length + 1, 0);
         const p = allocate(size);
         if (!p) return 0;
         let data = p + TIME_PREFIX_SIZE;
-        C_NAMES.forEach((s, i) => {
+        texts.forEach((s, i) => {
             writeTimeWord(p + 4 * i, data);
             writeTimeString(data, s);
             data += s.length + 1;
         });
-        writeTimeWord(p + 172, 9); // C time-data uses English LCID in the narrow ABI.
-        writeTimeWord(p + 176, 1); // Gregorian calendar.
+        writeTimeWord(p + 172, lcid);
+        writeTimeWord(p + 176, calendar);
         writeTimeWord(p + 180, 0xffffffff); // C locale snapshot's refcount field.
         return p;
     };
     const format = (dest: number, size: number, fmt: number, tm: number, data: number, wide: boolean): number => {
         size >>>= 0;
-        if (!dest || !size || !fmt || !host.hasCLocale()) {
+        if (!dest || !size || !fmt) {
             host.setErrno(22);
             return 0;
         }
+        const locale = current();
+        // The texts of a block are bytes of its locale already.
         const names = data
             ? C_NAMES.map((_, i) => {
                   const p = Mem.readUint32(data + 4 * i);
                   if (p == null) throw new Error("msvcrt: unreadable time-data prefix");
                   return readTimeString(p);
               })
-            : C_NAMES;
-        // Only the C locale's date patterns are understood; refuse others rather than guess.
-        for (let i = 40; i < 43; i++)
-            if (names[i] !== C_NAMES[i]) throw new Error("msvcrt: unsupported LC_TIME date pattern");
+            : locale.names;
         try {
-            const output = formatTime(readTimeString(fmt, wide), tm, names, host.timezoneName);
+            const output = formatTime(readTimeString(fmt, wide), tm, names, wide || data ? (text) => text : locale.narrow, host.timezoneName);
             if (output.length >= size) {
                 clearTimeString(dest, wide);
                 host.setErrno(34);
@@ -267,7 +319,7 @@ export function registerMsvcrtTimeLocaleExports(
         }
     };
     exports["_Strftime"] = (_c, _m, a) => format(a[0] ?? 0, a[1] ?? 0, a[2] ?? 0, a[3] ?? 0, a[4] ?? 0, false);
-    // The locale the _l forms take behind these four is not looked at: only the C locale has data here.
+    // The locale the _l forms take behind these four is not looked at: no function here creates one.
     exports["strftime"] = exports["_strftime_l"] = (_c, _m, a) => format(a[0] ?? 0, a[1] ?? 0, a[2] ?? 0, a[3] ?? 0, 0, false);
     exports["wcsftime"] = exports["_wcsftime_l"] = (_c, _m, a) => format(a[0] ?? 0, a[1] ?? 0, a[2] ?? 0, a[3] ?? 0, 0, true);
 }

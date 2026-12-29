@@ -7,7 +7,7 @@ import {
 } from "../../src/worker/modules/bink-frame-buffers";
 import {
     BINK_GET_KEY_CLOSEST, BINK_GET_KEY_NEXT, BINK_GET_KEY_NOT_EQUAL, BINK_GET_KEY_PREVIOUS, BINK_OPEN_ALPHA,
-    BRT, BinkRealtimeRing, binkOpenFlags, findBinkKeyFrame, parseBinkHeader, readBinkFrameIndex, readBinkTrackIds,
+    BRT, BinkRealtimeRing, binkOpenFlags, findBinkKeyFrame, parseBinkHeader, readBinkFrameIndex, readBinkTracks,
 } from "../../src/worker/modules/bink-header";
 import { BINK_LAYOUT_V19 } from "../../src/worker/modules/bink-struct";
 import { BinkW32 } from "../../src/worker/modules/binkw32";
@@ -223,10 +223,10 @@ describe("Bink stream header", () => {
         k[3] = 0x6b;
         for (const bytes of [stream, k]) {
             const h = parseBinkHeader(bytes)!;
-            expect(readBinkTrackIds(bytes, h)).toEqual([7]);
+            expect(readBinkTracks(bytes, h).map(track => track.id)).toEqual([7]);
             expect(readBinkFrameIndex(bytes, h)![6]).toBe(700);
         }
-        expect(readBinkTrackIds(stream.subarray(0, 52), parseBinkHeader(stream)!)).toEqual([]);
+        expect(readBinkTracks(stream.subarray(0, 52), parseBinkHeader(stream)!)).toEqual([]);
     });
 
     test("BinkGetKeyFrame searches back, ahead and both ways", () => {

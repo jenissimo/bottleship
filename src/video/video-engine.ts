@@ -30,6 +30,7 @@ import {
     writeRingData,
     setCtrl,
     getCtrl,
+    STATE_PAUSED,
     STATE_PLAYING,
     CTRL_STATE,
     CTRL_DATA_LENGTH,
@@ -47,7 +48,7 @@ import {
 } from "./webcodecs-backend";
 import { WebmVideoSource, looksLikeWebm } from "./webm-source";
 import type { QualityConfig } from "../worker/core/quality-config";
-import { registerHostRing, reportSoundFailure, type SoundOrigin } from "../worker/core/audio/host-audio";
+import { registerHostRing, reportSoundFailure, unregisterHostRing, type SoundOrigin } from "../worker/core/audio/host-audio";
 
 export type { I420Frame, WebCodecsStats, EncodedStreamConfig };
 
@@ -66,11 +67,12 @@ interface DecoderWasmExports {
     decoder_get_frame_count: (handle: number) => number;
     decoder_get_current_frame: (handle: number) => number;
     decoder_get_fps: (handle: number) => number;
-    decoder_get_audio_sample_rate: (handle: number) => number;
-    decoder_get_audio_channels: (handle: number) => number;
+    decoder_select_audio: (handle: number, numbers: number, count: number) => number;
+    decoder_get_audio_sample_rate: (handle: number, track: number) => number;
+    decoder_get_audio_channels: (handle: number, track: number) => number;
     decoder_get_frame_rgba_ptr: (handle: number) => number;
-    decoder_get_audio_available: (handle: number) => number;
-    decoder_get_audio_frame: (handle: number, out: number, outSize: number) => number;
+    decoder_get_audio_available: (handle: number, track: number) => number;
+    decoder_get_audio_frame: (handle: number, out: number, outSize: number, track: number) => number;
     decoder_has_pal8?: (handle: number) => number;
     decoder_get_frame_pal8_ptr?: (handle: number) => number;
     decoder_get_frame_palette_ptr?: (handle: number) => number;
@@ -149,6 +151,20 @@ const AUDIO_PREROLL_MS = 250;
 /** Extra runway: at least this many seconds of interleaved audio before PLAYING. */
 const AUDIO_PREROLL_RUNWAY_SEC = 1.0;
 
+/** One audio track of a movie on its way to the mixer, which adds up any number of rings. */
+interface AudioTrack {
+    /** The decoder's number for it. */
+    track:        number;
+    sampleRate:   number;
+    channels:     number;
+    /** Null once a caller takes the PCM itself (disableBuiltinAudio). */
+    sab:          SharedArrayBuffer | null;
+    sabWriteCursor: number;
+    audioId:      number;
+    /** Bytes required before STATE_PLAYING. */
+    prerollBytes: number;
+}
+
 /** Internal session tracking */
 interface DecoderSession {
     wasmHandle:   number;
@@ -156,16 +172,9 @@ interface DecoderSession {
     height:       number;
     fps:          number;
     frameCount:   number;
-    hasAudio:     boolean;
     hasPal8:      boolean;
-    sampleRate:   number;
-    channels:     number;
-    sab:          SharedArrayBuffer | null;
-    sabWriteCursor: number;
-    sabBufferBytes: number;
-    audioId:      number;
-    /** Bytes required before STATE_PLAYING (0 = start on first chunk). */
-    audioPrerollBytes: number;
+    /** The tracks that play and have a decoder. They start together, and the first one is the clock. */
+    audio:        AudioTrack[];
     audioPlaybackStarted: boolean;
     /** ENH_* word last pushed to the decoder — compared per frame so a settings change lands. */
     enhFlags:     number;
@@ -330,8 +339,12 @@ export class VideoEngine {
     /**
      * Open a video file.  `fileBytes` must be a Uint8Array with the complete
      * file contents.  Returns a JS handle (> 0) or throws.
+     *
+     * `audioStreams` names the audio streams to play, all at once, by their number in file
+     * order among the audio streams; an empty list plays the movie without sound. Left out, the
+     * decoder takes the one stream that a player would.
      */
-    async open(fileBytes: Uint8Array, origin: SoundOrigin): Promise<number> {
+    async open(fileBytes: Uint8Array, origin: SoundOrigin, audioStreams?: readonly number[]): Promise<number> {
         // Matroska/WebM: the WASM build has no matroska demuxer and no VP8/VP9/H.264 decoder, so
         // this is not a preference between backends — it is the only backend that can serve it.
         if (looksLikeWebm(fileBytes) && webCodecsAvailable()) {
@@ -341,7 +354,7 @@ export class VideoEngine {
                 "[VideoEngine] WebM/WebCodecs open failed — falling through to the WASM decoder, which has no matroska demuxer");
         }
         await this.ensureLoaded();
-        return this.openLoaded(fileBytes, origin);
+        return this.openLoaded(fileBytes, origin, audioStreams);
     }
 
     /**
@@ -349,16 +362,16 @@ export class VideoEngine {
      * thunk reopening a clip it has played before. WebM needs the async WebCodecs route,
      * so it is refused here.
      */
-    openLoaded(fileBytes: Uint8Array, origin: SoundOrigin): number {
+    openLoaded(fileBytes: Uint8Array, origin: SoundOrigin, audioStreams?: readonly number[]): number {
         try {
-            return this._openLoaded(fileBytes, origin);
+            return this._openLoaded(fileBytes, origin, audioStreams);
         } catch (error) {
             reportSoundFailure(origin, error);
             throw error;
         }
     }
 
-    private _openLoaded(fileBytes: Uint8Array, origin: SoundOrigin): number {
+    private _openLoaded(fileBytes: Uint8Array, origin: SoundOrigin, audioStreams?: readonly number[]): number {
         if (!this.instance) throw new Error("[VideoEngine] openLoaded before ensureLoaded");
         if (looksLikeWebm(fileBytes)) throw new Error("[VideoEngine] openLoaded cannot open WebM");
         const exp  = this.exp();
@@ -382,57 +395,21 @@ export class VideoEngine {
         const height       = exp.decoder_get_height(wHandle);
         const frameCount   = exp.decoder_get_frame_count(wHandle);
         const fps          = exp.decoder_get_fps(wHandle);
-        const sampleRate   = exp.decoder_get_audio_sample_rate(wHandle);
-        const channels     = exp.decoder_get_audio_channels(wHandle);
-        const hasAudio     = sampleRate > 0 && channels > 0;
         const hasPal8      = !!(exp.decoder_has_pal8?.(wHandle));
 
-        /* Build audio SAB if the video has audio */
-        let sab: SharedArrayBuffer | null = null;
-        let audioId = 0;
-        if (hasAudio) {
-            try {
-                sab = createAudioRingBuffer(AUDIO_SAB_BYTES, {
-                    channels,
-                    sampleRate,
-                    bitsPerSample: 16,
-                }, true /* circular */);
-            } catch (e) {
-                exp.decoder_close(wHandle);
-                const msg = e instanceof Error ? e.message : String(e);
-                throw new Error(
-                    `[VideoEngine] SharedArrayBuffer unavailable (${msg}). ` +
-                    `Ensure COOP/COEP headers are set (Cross-Origin-Opener-Policy: same-origin, ` +
-                    `Cross-Origin-Embedder-Policy: require-corp).`,
-                );
-            }
-            setCtrl(sab, CTRL_FLAGS, FLAG_CIRCULAR | FLAG_STREAMING);
-            setCtrl(sab, CTRL_LOOP_MODE, 1); // play once — streaming mode outputs silence when caught up
-            // Fixed ring size — streaming uses WRITE_CURSOR for boundary, not DATA_LENGTH
-            setCtrl(sab, CTRL_DATA_LENGTH, AUDIO_SAB_BYTES);
-            audioId = audioIdCounter++;
-            /* Register with AudioWorklet (same protocol as DSound) */
-            registerHostRing(audioId, sab, origin);
+        let audio: AudioTrack[];
+        try {
+            if (audioStreams) this._selectAudio(wHandle, audioStreams);
+            audio = this._openAudioTracks(wHandle, audioStreams?.length ?? 1, fps, origin);
+        } catch (e) {
+            exp.decoder_close(wHandle);
+            throw e;
         }
-
-        const blockAlign = channels * 2;
-        const audioPrerollBytes = hasAudio
-            ? Math.max(
-                blockAlign,
-                Math.ceil(sampleRate * blockAlign * (AUDIO_PREROLL_MS / 1000)),
-                fps > 0
-                    ? Math.ceil((sampleRate * blockAlign / fps) * Math.ceil(fps * AUDIO_PREROLL_RUNWAY_SEC))
-                    : 0,
-            )
-            : 0;
 
         const jsHandle = this.nextJsHandle++;
         this.sessions.set(jsHandle, {
             wasmHandle: wHandle,
-            width, height, fps, frameCount,
-            hasAudio, hasPal8, sampleRate, channels,
-            sab, sabWriteCursor: 0, sabBufferBytes: hasAudio ? AUDIO_SAB_BYTES : 0, audioId,
-            audioPrerollBytes,
+            width, height, fps, frameCount, hasPal8, audio,
             audioPlaybackStarted: false,
             enhFlags: 0,
         });
@@ -455,9 +432,63 @@ export class VideoEngine {
             `${width}×${height} fps=${fps.toFixed(2)} frames=${frameCount} ` +
             `codec="${codecName}" fourCC="${fourCC}" codecId=${codecId} pixFmt=${pixFmt} ` +
             `range=${colorRange} matrix=${colorSpace} enhance=${this.currentEnhanceFlags()} ` +
-            `audio=${hasAudio ? `${sampleRate}Hz×${channels}ch` : "none"}`);
+            `audio=${audio.map(t => `${t.sampleRate}Hz×${t.channels}ch`).join(" + ") || "none"}`);
 
         return jsHandle;
+    }
+
+    private _selectAudio(wHandle: number, audioStreams: readonly number[]): void {
+        const exp = this.exp(), count = audioStreams.length;
+        const list = count > 0 ? exp.decoder_alloc(count * 4) : 0;
+        if (count > 0) {
+            if (!list) throw new Error("[VideoEngine] decoder_alloc failed");
+            new Int32Array(exp.memory.buffer, list, count).set(audioStreams);
+        }
+        const failed = exp.decoder_select_audio(wHandle, list, count) !== 0;
+        if (list) exp.decoder_free(list);
+        if (failed) throw new Error(`[VideoEngine] the file has no audio streams ${audioStreams.join(", ")}`);
+    }
+
+    /** A ring for every track of the decoder that can be decoded. */
+    private _openAudioTracks(wHandle: number, count: number, fps: number, origin: SoundOrigin): AudioTrack[] {
+        const exp = this.exp(), audio: AudioTrack[] = [];
+        for (let track = 0; track < count; track++) {
+            const sampleRate = exp.decoder_get_audio_sample_rate(wHandle, track);
+            const channels = exp.decoder_get_audio_channels(wHandle, track);
+            if (sampleRate <= 0 || channels <= 0) continue;
+            let sab: SharedArrayBuffer;
+            try {
+                sab = createAudioRingBuffer(AUDIO_SAB_BYTES, {
+                    channels,
+                    sampleRate,
+                    bitsPerSample: 16,
+                }, true /* circular */);
+            } catch (e) {
+                const msg = e instanceof Error ? e.message : String(e);
+                throw new Error(
+                    `[VideoEngine] SharedArrayBuffer unavailable (${msg}). ` +
+                    `Ensure COOP/COEP headers are set (Cross-Origin-Opener-Policy: same-origin, ` +
+                    `Cross-Origin-Embedder-Policy: require-corp).`,
+                );
+            }
+            setCtrl(sab, CTRL_FLAGS, FLAG_CIRCULAR | FLAG_STREAMING);
+            setCtrl(sab, CTRL_LOOP_MODE, 1); // play once — streaming mode outputs silence when caught up
+            // Fixed ring size — streaming uses WRITE_CURSOR for boundary, not DATA_LENGTH
+            setCtrl(sab, CTRL_DATA_LENGTH, AUDIO_SAB_BYTES);
+
+            const blockAlign = channels * 2;
+            const prerollBytes = Math.max(
+                blockAlign,
+                Math.ceil(sampleRate * blockAlign * (AUDIO_PREROLL_MS / 1000)),
+                fps > 0
+                    ? Math.ceil((sampleRate * blockAlign / fps) * Math.ceil(fps * AUDIO_PREROLL_RUNWAY_SEC))
+                    : 0,
+            );
+            audio.push({ track, sampleRate, channels, sab, sabWriteCursor: 0, audioId: audioIdCounter++, prerollBytes });
+        }
+        /* Register with AudioWorklet (same protocol as DSound) */
+        for (const t of audio) registerHostRing(t.audioId, t.sab!, origin);
+        return audio;
     }
 
     /**
@@ -486,10 +517,7 @@ export class VideoEngine {
         const ret = exp.decoder_do_frame(s.wasmHandle);
         if (ret < 0) return false;
 
-        /* Drain audio into SAB */
-        if (s.hasAudio && s.sab) {
-            this._pumpAudio(s);
-        }
+        this._pumpAudio(s);
         return true;
     }
 
@@ -565,22 +593,22 @@ export class VideoEngine {
     }
 
     /**
-     * Drain available audio PCM as Int16Array, or null if none / no audio.
+     * Drain the first track's available audio PCM as Int16Array, or null if none / no audio.
      * Audio is also automatically drained into SAB in doFrame(); only call
      * this if you need the raw PCM (e.g., standalone test page).
      */
     drainAudio(jsHandle: number): Int16Array | null {
         if (this.wcSessions.has(jsHandle)) return null;
-        const s = this.sessions.get(jsHandle);
-        if (!s || !s.hasAudio) return null;
+        const s = this.sessions.get(jsHandle), t = s?.audio[0];
+        if (!s || !t) return null;
         const exp = this.exp();
-        const avail = exp.decoder_get_audio_available(s.wasmHandle);
+        const avail = exp.decoder_get_audio_available(s.wasmHandle, t.track);
         if (avail <= 0) return null;
 
         /* Allocate output buffer in WASM heap */
         const outPtr = exp.decoder_alloc(avail);
         if (!outPtr) return null;
-        exp.decoder_get_audio_frame(s.wasmHandle, outPtr, avail);
+        exp.decoder_get_audio_frame(s.wasmHandle, outPtr, avail, t.track);
         const mem = this.refreshMemView();
         /* Copy out before potential WASM growth invalidates the view */
         const bytes = mem.slice(outPtr, outPtr + avail);
@@ -633,10 +661,10 @@ export class VideoEngine {
             frameCount:   s.frameCount,
             currentFrame,
             fps:          s.fps,
-            hasAudio:     s.hasAudio,
+            hasAudio:     s.audio.length > 0,
             hasPal8:      s.hasPal8,
-            sampleRate:   s.sampleRate,
-            channels:     s.channels,
+            sampleRate:   s.audio[0]?.sampleRate ?? 0,
+            channels:     s.audio[0]?.channels ?? 0,
             codecName,
             codecId,
             fourCC,
@@ -673,14 +701,10 @@ export class VideoEngine {
         if (!s) return;
 
         /* Stop audio immediately, then unregister */
-        if (s.hasAudio && s.sab) {
-            setCtrl(s.sab, CTRL_STOP_REQUESTED, 1);
-        }
-        if (s.hasAudio && s.audioId) {
-            self.postMessage({
-                type: "audio_unregister",
-                payload: { id: s.audioId },
-            });
+        for (const t of s.audio) {
+            if (!t.sab) continue;
+            setCtrl(t.sab, CTRL_STOP_REQUESTED, 1);
+            unregisterHostRing(t.audioId);
         }
 
         this.exp().decoder_close(s.wasmHandle);
@@ -689,12 +713,18 @@ export class VideoEngine {
     }
 
     /**
-     * Return the audio SAB for a session (for external volume/pan control).
-     * Returns null if the session has no audio.
+     * The ring that a track plays from, for its volume and pan. `track` is the position in the
+     * list that open() got. Null when there is no such track, or no decoder for it.
      */
-    getAudioSab(jsHandle: number): SharedArrayBuffer | null {
+    getAudioSab(jsHandle: number, track = 0): SharedArrayBuffer | null {
+        return this.sessions.get(jsHandle)?.audio.find(t => t.track === track)?.sab ?? null;
+    }
+
+    /** Hold every track where it is, or let them go on. Nothing to do before the first one plays. */
+    setAudioPaused(jsHandle: number, paused: boolean): void {
         const s = this.sessions.get(jsHandle);
-        return s?.sab ?? null;
+        if (!s?.audioPlaybackStarted) return;
+        for (const t of s.audio) if (t.sab) setCtrl(t.sab, CTRL_STATE, paused ? STATE_PAUSED : STATE_PLAYING);
     }
 
     /** Whether this handle is served by the WebCodecs backend. */
@@ -704,17 +734,13 @@ export class VideoEngine {
 
     /** Unwrapped PCM bytes written to the SAB (not yet consumed by the worklet). */
     getBufferedAudioBytes(jsHandle: number): number {
-        const s = this.sessions.get(jsHandle);
-        if (!s?.sab) return 0;
-        const playPos = getCtrl(s.sab, CTRL_PLAY_CURSOR);
-        const writePos = s.sabWriteCursor % s.sabBufferBytes;
-        const pending = (writePos - playPos + s.sabBufferBytes) % s.sabBufferBytes;
-        return pending;
+        const t = this.sessions.get(jsHandle)?.audio[0];
+        return t ? this._ringPendingBytes(t) : 0;
     }
 
     /** Preroll threshold for this session (waveOut-style lead time). */
     getAudioPrerollBytes(jsHandle: number): number {
-        return this.sessions.get(jsHandle)?.audioPrerollBytes ?? 0;
+        return this.sessions.get(jsHandle)?.audio[0]?.prerollBytes ?? 0;
     }
 
     /**
@@ -726,14 +752,11 @@ export class VideoEngine {
      * DirectShow "reference clock" the video renderer must sync frame presentation to.
      */
     getAudioClockSeconds(jsHandle: number): number {
-        const s = this.sessions.get(jsHandle);
-        if (!s?.sab || !s.hasAudio || s.sampleRate <= 0) return -1;
+        const s = this.sessions.get(jsHandle), t = s?.audio[0];
+        if (!s || !t?.sab) return -1;
         if (!s.audioPlaybackStarted) return 0;
-        const blockAlign = s.channels * 2;
-        if (blockAlign <= 0) return -1;
-        const pending = this.getBufferedAudioBytes(jsHandle);
-        const played = Math.max(0, s.sabWriteCursor - pending);
-        return played / (s.sampleRate * blockAlign);
+        const played = Math.max(0, t.sabWriteCursor - this._ringPendingBytes(t));
+        return played / (t.sampleRate * t.channels * 2);
     }
 
     hasAudioPlaybackStarted(jsHandle: number): boolean {
@@ -746,9 +769,7 @@ export class VideoEngine {
      */
     beginAudioPlayback(jsHandle: number): void {
         const s = this.sessions.get(jsHandle);
-        if (!s?.sab || s.audioPlaybackStarted) return;
-        if (s.sabWriteCursor === 0) return;
-        this._startAudioPlayback(s);
+        if (s?.audio.some(t => t.sabWriteCursor > 0)) this._startAudioPlayback(s);
     }
 
     /**
@@ -757,8 +778,7 @@ export class VideoEngine {
      */
     pumpAudio(jsHandle: number): void {
         const s = this.sessions.get(jsHandle);
-        if (!s?.hasAudio || !s.sab) return;
-        this._pumpAudio(s);
+        if (s) this._pumpAudio(s);
     }
 
     /**
@@ -769,11 +789,10 @@ export class VideoEngine {
     disableBuiltinAudio(jsHandle: number): void {
         const s = this.sessions.get(jsHandle);
         if (!s) return;
-        if (s.audioId) {
-            self.postMessage({ type: "audio_unregister", payload: { id: s.audioId } });
-            s.audioId = 0;
+        for (const t of s.audio) {
+            if (t.sab) unregisterHostRing(t.audioId);
+            t.sab = null; // _pumpAudio leaves the track alone
         }
-        s.sab = null; // doFrame will skip _pumpAudio
     }
 
     isLoaded(): boolean {
@@ -956,74 +975,72 @@ export class VideoEngine {
         return new TextDecoder().decode(mem.subarray(ptr, end)) || "(empty)";
     }
 
-    /** Bytes writable in the SAB ring without overwriting unplayed audio. */
-    private _ringFreeBytes(s: DecoderSession): number {
-        if (!s.sab || s.sabBufferBytes <= 0) return 0;
-        const playPos = getCtrl(s.sab, CTRL_PLAY_CURSOR);
-        const writePos = s.sabWriteCursor % s.sabBufferBytes;
-        const pending = (writePos - playPos + s.sabBufferBytes) % s.sabBufferBytes;
-        // Leave one frame of headroom so producer never catches the play head.
-        const blockAlign = s.channels * 2;
-        return Math.max(0, s.sabBufferBytes - pending - blockAlign);
+    /** Bytes of the track that the mixer has not played yet. */
+    private _ringPendingBytes(t: AudioTrack): number {
+        if (!t.sab) return 0;
+        const playPos = getCtrl(t.sab, CTRL_PLAY_CURSOR);
+        return (t.sabWriteCursor % AUDIO_SAB_BYTES - playPos + AUDIO_SAB_BYTES) % AUDIO_SAB_BYTES;
     }
 
     private _startAudioPlayback(s: DecoderSession): void {
-        if (!s.sab || s.audioPlaybackStarted) return;
-        setCtrl(s.sab, CTRL_WRITE_CURSOR, s.sabWriteCursor % s.sabBufferBytes);
-        setCtrl(s.sab, CTRL_STATE, STATE_PLAYING);
+        if (s.audioPlaybackStarted) return;
         s.audioPlaybackStarted = true;
-        Logger.log(LogCategory.SYSTEM,
-            `[VideoEngine] audio playback started: ${s.sabWriteCursor}B buffered, ` +
-            `preroll=${s.audioPrerollBytes}B rate=${s.sampleRate} ch=${s.channels}`);
+        for (const t of s.audio) {
+            if (!t.sab) continue;
+            setCtrl(t.sab, CTRL_WRITE_CURSOR, t.sabWriteCursor % AUDIO_SAB_BYTES);
+            setCtrl(t.sab, CTRL_STATE, STATE_PLAYING);
+        }
+        Logger.log(LogCategory.SYSTEM, `[VideoEngine] audio playback started: ` +
+            s.audio.map(t => `${t.sabWriteCursor}B buffered, preroll=${t.prerollBytes}B rate=${t.sampleRate} ch=${t.channels}`).join("; "));
+    }
+
+    /** Move what the decoder has of every track into its ring, and start them once one has its lead. */
+    private _pumpAudio(s: DecoderSession): void {
+        for (const t of s.audio) this._pumpTrack(s.wasmHandle, t);
+        if (!s.audioPlaybackStarted && s.audio.some(t => t.sab && t.sabWriteCursor >= t.prerollBytes)) {
+            this._startAudioPlayback(s);
+        }
     }
 
     /** Drain WASM audio ring → SAB ring buffer (loops until empty or backpressure). */
-    private _pumpAudio(s: DecoderSession): void {
-        if (!s.sab) return;
+    private _pumpTrack(wasmHandle: number, t: AudioTrack): void {
+        if (!t.sab) return;
         const exp = this.exp();
-        let loggedEmptyFirst = false;
 
         for (;;) {
-            const avail = exp.decoder_get_audio_available(s.wasmHandle);
+            const avail = exp.decoder_get_audio_available(wasmHandle, t.track);
             if (avail <= 0) {
-                if (s.sabWriteCursor === 0 && !loggedEmptyFirst) {
+                if (t.sabWriteCursor === 0) {
                     Logger.verbose(LogCategory.SYSTEM,
                         `[VideoEngine] _pumpAudio: no PCM yet (interleaved AVI — audio may follow first video packet)`);
-                    loggedEmptyFirst = true;
                 }
                 break;
             }
 
-            const freeBytes = this._ringFreeBytes(s);
+            // One frame of headroom, so that the producer never catches the play head.
+            const freeBytes = AUDIO_SAB_BYTES - this._ringPendingBytes(t) - t.channels * 2;
             if (freeBytes <= 0) break;
 
             const toWrite = Math.min(avail, freeBytes);
             const outPtr = exp.decoder_alloc(toWrite);
             if (!outPtr) break;
-            exp.decoder_get_audio_frame(s.wasmHandle, outPtr, toWrite);
+            exp.decoder_get_audio_frame(wasmHandle, outPtr, toWrite, t.track);
             const mem = this.refreshMemView();
             const bytes = mem.subarray(outPtr, outPtr + toWrite);
-            writeRingData(s.sab, s.sabWriteCursor, bytes, toWrite);
-            const isFirstChunk = s.sabWriteCursor === 0;
-            if (isFirstChunk) {
+            writeRingData(t.sab, t.sabWriteCursor, bytes, toWrite);
+            if (t.sabWriteCursor === 0) {
                 const sampleView = new DataView(bytes.buffer, bytes.byteOffset, Math.min(bytes.byteLength, 32));
                 const samples: number[] = [];
                 for (let i = 0; i < Math.min(8, bytes.byteLength >> 1); i++) {
                     samples.push(sampleView.getInt16(i * 2, true));
                 }
                 Logger.log(LogCategory.SYSTEM,
-                    `[VideoEngine] _pumpAudio: first chunk ${toWrite}B, sampleRate=${s.sampleRate} ch=${s.channels} ` +
+                    `[VideoEngine] _pumpAudio: first chunk of track ${t.track}, ${toWrite}B, sampleRate=${t.sampleRate} ch=${t.channels} ` +
                     `firstSamples=[${samples.join(',')}]`);
             }
-            s.sabWriteCursor += toWrite;
-            if (s.sabBufferBytes > 0) {
-                setCtrl(s.sab, CTRL_WRITE_CURSOR, s.sabWriteCursor % s.sabBufferBytes);
-            }
+            t.sabWriteCursor += toWrite;
+            setCtrl(t.sab, CTRL_WRITE_CURSOR, t.sabWriteCursor % AUDIO_SAB_BYTES);
             exp.decoder_free(outPtr);
-        }
-
-        if (!s.audioPlaybackStarted && s.sabWriteCursor >= s.audioPrerollBytes) {
-            this._startAudioPlayback(s);
         }
     }
 }

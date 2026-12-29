@@ -14,7 +14,10 @@ import { describe, expect, test } from "bun:test";
 import {
     stepUploadLatch,
     rebaseBinkPacing,
+    resumeBinkPacing,
+    stepBinkWallClock,
     binkWaitTargetMs,
+    binkWallClockEarly,
     type UploadLatchState,
     type BinkPacingState,
 } from "../../src/worker/modules/binkw32";
@@ -79,6 +82,7 @@ describe("BinkWait pacing rebase", () => {
         lastPlayCursor: 65536,
         audioWrapCount: 7,
         lastFrameMs: 1234,
+        wallBaselineMs: 900,
     });
 
     test("a wrap or seek puts every anchor back to its clip-start value", () => {
@@ -90,6 +94,7 @@ describe("BinkWait pacing rebase", () => {
             lastPlayCursor: 0,
             audioWrapCount: 0,
             lastFrameMs: 0,
+            wallBaselineMs: -1,
         });
     });
 
@@ -105,5 +110,37 @@ describe("BinkWait pacing rebase", () => {
         expect(binkWaitTargetMs(s, msPerFrame)).toBe(31_500);
         s.frameDecodeCount = 1;
         expect(binkWaitTargetMs(s, msPerFrame)).toBeCloseTo(31_500 + msPerFrame, 6);
+    });
+});
+
+describe("the wall clock of a movie without sound", () => {
+    /** Decodes frames of 40 ms at these times, and says for each when the next one is due. */
+    const due = (s: BinkPacingState, ...times: number[]): number[] => times.map(at => {
+        s.lastFrameMs = at;
+        s.frameDecodeCount++;
+        stepBinkWallClock(s, 40);
+        let next = at;
+        while (binkWallClockEarly(s, 40, next)) next++;
+        return next;
+    });
+    const fresh = (): BinkPacingState => ({ audioBaselineMs: -1, frameDecodeCount: 0, lastPlayCursor: 0, audioWrapCount: 0, lastFrameMs: 0, wallBaselineMs: -1 });
+
+    test("counts from the first frame, so that a program that looks every 17 ms keeps the frame rate", () => {
+        expect(due(fresh(), 1000, 1051, 1085, 1136)).toEqual([1040, 1080, 1120, 1160]);
+    });
+
+    test("begins anew at a frame that is more than two frame times late", () => {
+        expect(due(fresh(), 1000, 1120, 1121)).toEqual([1040, 1120, 1121]);
+        expect(due(fresh(), 1000, 1121, 1161)).toEqual([1040, 1161, 1201]);
+    });
+
+    test("stands still in a pause", () => {
+        const s = fresh();
+        expect(due(s, 1000, 1040)).toEqual([1040, 1080]);
+        resumeBinkPacing(s, 5000);
+        expect(due(s, 6080)).toEqual([6120]);
+        const unstarted = fresh();
+        resumeBinkPacing(unstarted, 5000);
+        expect(unstarted).toEqual(fresh());
     });
 });
