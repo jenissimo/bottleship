@@ -196,6 +196,19 @@ native captures and checks input, exit, object lifetime and the numbers of draws
 bun tools/wwt64-fixtures/win32.harness.ts
 ```
 
+`fullscreen.c` starts at `CreateDXGIFactory1`: it enumerates the adapter and its monitor, takes
+the closest display mode to full screen and goes back to its window with F. The program checks
+the sizes itself, and the run looks at the picture and the number of live objects. It is not
+built for a native run, because it would change the display mode of the desktop.
+
+```powershell
+./tools/wwt64-fixtures/build.ps1 -FullScreen
+./tools/wwt64-fixtures/build.ps1 -FullScreen -X86
+./tools/wwt64-fixtures/pack.ps1 -Root $env:BS_WIN64_FIXTURES -Variant fullscreen
+./tools/wwt64-fixtures/pack.ps1 -Root $env:BS_WIN64_FIXTURES -Variant fullscreen -X86
+bun tools/wwt64-fixtures/fullscreen.harness.ts
+```
+
 To play the standalone game from the bare emulator, open `?game=dev` on the
 running server and load `G:/playable/astra64/game-d3d11.wgb` with Load File.
 For a single automated run use `bun tools/wwt64-fixtures/wgb.harness.ts game-d3d11`.

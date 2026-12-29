@@ -75,6 +75,9 @@ export function adapterDriverVersion(): bigint {
     return version ? version.reduce((packed, word) => (packed << 16n) | BigInt(word), 0n) : DEFAULT_DRIVER_VERSION;
 }
 
+/** What Direct3D 8 and 9 have for textures and DXGI calls the memory of the card. */
+export const adapterVideoMemory = (): number => 256 * 1024 * 1024;
+
 export const DDDEVICEIDENTIFIER6_SIZE = 1064;
 export const D3DADAPTER_IDENTIFIER8_SIZE = 1068;
 

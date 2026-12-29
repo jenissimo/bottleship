@@ -8,6 +8,7 @@ param(
     [switch]$Resize,
     [switch]$Callbacks,
     [switch]$I386,
+    [switch]$FullScreen,
     [switch]$Standalone,
     [switch]$X86,
     [switch]$Native,
@@ -16,14 +17,16 @@ param(
 
 $ErrorActionPreference = "Stop"
 if ($Game -and ($Indexed -or $Resize)) { throw "Choose -Game, -Indexed or -Resize." }
-if ($Callbacks -and $I386) { throw "Choose either -Callbacks or -I386." }
-if ($X86 -and (!$Standalone -or $Native)) { throw "-X86 builds the standalone fixtures only." }
-if (($Callbacks -or $I386) -and ($Game -or $Indexed -or $Resize)) { throw "Build the probes separately from the Direct3D fixtures." }
+$probe = @("callbacks", "i386", "fullscreen") | Where-Object { @{ callbacks = $Callbacks; i386 = $I386; fullscreen = $FullScreen }[$_] }
+if (@($probe).Count -gt 1) { throw "Choose one of -Callbacks, -I386 and -FullScreen." }
+if ($X86 -and (!($Standalone -or $FullScreen) -or $Native)) { throw "-X86 builds the standalone fixtures only." }
+if ($FullScreen -and $Native) { throw "The full-screen fixture would change the display mode of this machine." }
+if ($probe -and ($Game -or $Indexed -or $Resize)) { throw "Build the probes separately from the Direct3D fixtures." }
 $hlsl = if ($Indexed -or $Resize) { "indexed.hlsl" } else { "triangle.hlsl" }
 if (!$SdkVersion) {
     $SdkVersion = Get-ChildItem -Directory -LiteralPath "$SdkRoot\Include" |
         Where-Object {
-            if ($Callbacks -or $I386) { Test-Path -LiteralPath "$($_.FullName)\um\Windows.h" }
+            if ($probe) { Test-Path -LiteralPath "$($_.FullName)\um\Windows.h" }
             else { Test-Path -LiteralPath "$SdkRoot\bin\$($_.Name)\x64\fxc.exe" }
         } |
         Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1 -ExpandProperty Name
@@ -55,13 +58,16 @@ function Test-FixtureImports([string]$Image, [string[]]$Expected) {
     Get-FileHash -LiteralPath $Image -Algorithm SHA256
 }
 
-if ($Callbacks -or $I386) {
-    $name = if ($I386) { "i386" } else { "callbacks" }
-    $machine = if ($I386) { "x86" } else { "x64" }
-    $target = if ($I386) { "i686-pc-windows-msvc" } else { "x86_64-pc-windows-msvc" }
+if ($probe) {
+    $name = $probe
+    $32bit = $I386 -or $X86
+    $machine = if ($32bit) { "x86" } else { "x64" }
+    $target = if ($32bit) { "i686-pc-windows-msvc" } else { "x86_64-pc-windows-msvc" }
     $libs = @("kernel32.lib")
-    if ($Callbacks) { $libs += "user32.lib" }
+    if (!$I386) { $libs += "user32.lib" }
+    if ($FullScreen) { $libs += @("dxgi.lib", "d3d11.lib", "dxguid.lib") }
     $dir = "$PSScriptRoot\out\standalone-$name"
+    if ($X86) { $dir += "-x86" }
     $exe = "$dir.exe"
     New-Item -ItemType Directory -Path $dir -Force | Out-Null
     Invoke-FixtureTool "$LlvmBin\clang-cl.exe" ($includes + @(
@@ -74,6 +80,11 @@ if ($Callbacks -or $I386) {
     ) + $libs)
     if ($I386) {
         Test-FixtureImports $exe @("ExitProcess", "GetModuleHandleW", "Sleep")
+    } elseif ($FullScreen) {
+        Test-FixtureImports $exe @(
+            "ExitProcess", "CreateWindowExW", "DestroyWindow", "DispatchMessageW", "GetClientRect", "GetSystemMetrics",
+            "PeekMessageW", "TranslateMessage", "CreateDXGIFactory1", "D3D11CreateDevice"
+        )
     } else {
         Test-FixtureImports $exe @(
             "ExitProcess", "FreeLibrary", "GetCurrentThreadId", "GetLastError", "GetModuleFileNameW",
@@ -82,8 +93,8 @@ if ($Callbacks -or $I386) {
         )
     }
     if ($Native) {
-        $probe = Start-Process -FilePath $exe -WindowStyle Hidden -Wait -PassThru
-        if ($probe.ExitCode -ne 0) { throw "Native $name probe failed with exit code $($probe.ExitCode)." }
+        $run = Start-Process -FilePath $exe -WindowStyle Hidden -Wait -PassThru
+        if ($run.ExitCode -ne 0) { throw "Native $name probe failed with exit code $($run.ExitCode)." }
         Write-Host "Native $name probe exited successfully."
     }
     return

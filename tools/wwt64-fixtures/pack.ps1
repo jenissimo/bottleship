@@ -1,7 +1,7 @@
 # Run after build.ps1 -Standalone, with -Game and -Indexed in separate builds.
 # Example: ./tools/wwt64-fixtures/pack.ps1 -Variant game -Api d3d11
 param(
-    [ValidateSet("all", "game", "indexed", "triangle", "callbacks", "i386")][string]$Variant = "all",
+    [ValidateSet("all", "game", "indexed", "triangle", "callbacks", "i386", "fullscreen")][string]$Variant = "all",
     [ValidateSet("all", "d3d10", "d3d10_1", "d3d11")][string]$Api = "all",
     [string]$Root = "G:\playable\astra64",
     [switch]$X86
@@ -53,9 +53,14 @@ function New-FixtureBundle([string]$Name, [string]$Exe, [string]$Title) {
     Get-FileHash -LiteralPath $bundle -Algorithm SHA256
 }
 
-if ($Variant -in @("callbacks", "i386")) {
+if ($Variant -in @("callbacks", "i386", "fullscreen")) {
     if ($Api -ne "all") { throw "The standalone probes do not select a graphics API." }
-    if ($X86) { throw "The standalone probes have one architecture each." }
+    if ($Variant -eq "fullscreen") {
+        $suffix = if ($X86) { "-x86" } else { "" }
+        New-FixtureBundle "fullscreen$suffix" "standalone-fullscreen$suffix.exe" "DXGI full screen"
+        return
+    }
+    if ($X86) { throw "The other two probes have one architecture each." }
     if ($Variant -eq "i386") {
         New-FixtureBundle "i386" "standalone-i386.exe" "Win32 i386 image probe"
     } else {

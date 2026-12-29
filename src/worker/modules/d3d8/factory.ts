@@ -29,6 +29,7 @@ import {
 import { registerLossTrackedDevice } from '../../core/gpu/gpu-device-loss-contract';
 import { D3DERR_NOTAVAILABLE } from '../../backends/webgpu/shared/dx-format-support';
 import { applyD3dCreateDeviceFpuMode } from '../../core/fpu-helper';
+import { PRIMARY_HMONITOR } from '../user32/monitor';
 import { D3D8TwinArena } from '../../backends/webgpu/d3d8/d3d8-twin-arena';
 import type { SplitDispatcher } from '../../render/split/types';
 import { attachD3D8Split, d3d8SplitWanted, splitBindD3D8DevicePointer, splitFrontExecutor } from './split';
@@ -222,7 +223,7 @@ export function createFactoryExports(): Record<string, ThunkImplementation> {
 
     exports['IDirect3D8_GetAdapterModeCount'] = () => getD3D8Modes().length;
     exports['IDirect3D8_RegisterSoftwareDevice'] = () => D3D_OK;
-    exports['IDirect3D8_GetAdapterMonitor'] = () => 0x10001;
+    exports['IDirect3D8_GetAdapterMonitor'] = () => PRIMARY_HMONITOR;
 
     exports['IDirect3D8_EnumAdapterModes'] = (_ctx, _mem, args) => {
         const modeIdx = args[2];

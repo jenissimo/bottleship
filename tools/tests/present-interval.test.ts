@@ -84,6 +84,18 @@ describe("D3DPRESENT_INTERVAL decoding", () => {
     });
 });
 
+test("a wait for the refresh itself takes the next one, and the present after it does not lose another", async () => {
+    refresh(); // A permit that nobody has taken is no refresh to come.
+    const wait = track(framePacer.waitForRefresh());
+    await settle();
+    expect(wait.done).toBe(false);
+    refresh();
+    await settle();
+    expect(wait.done).toBe(true);
+    expect(framePacer.tryReleasePresent(PRESENT_INTERVAL_ONE)).toBe(true);
+    expect(framePacer.tryReleasePresent(PRESENT_INTERVAL_ONE)).toBe(false);
+});
+
 describe("FramePacer.waitForPresentInterval", () => {
     test("ONE blocks for exactly one refresh", async () => {
         await drainPermit();

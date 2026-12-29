@@ -105,6 +105,8 @@ export interface D3D1xDeviceSource {
 
 export interface D3D1xSink {
     readonly removed?: boolean;
+    /** The chain has the screen for itself. */
+    fullScreen?: boolean;
     /** Called once when DXGI has exclusive use of the sink for a new chain. */
     beginSwapChain?(target: D3D1xTarget): number;
     clear(target: D3D1xTarget, color: readonly [number, number, number, number]): void;

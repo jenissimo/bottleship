@@ -59,7 +59,7 @@ const OS_VERSIONED_DLLS = new Set([
     "kernel32", "user32", "gdi32", "advapi32", "ntdll", "ole32", "shell32",
     "winmm", "version", "wsock32", "ws2_32", "riched32", "msacm32", "wtsapi32",
     "opengl32", "glu32", "powrprof", "faultrep", "pdh",
-    "d3d10", "d3d10_1", "d3d11",
+    "d3d10", "d3d10_1", "d3d11", "dxgi",
 ]);
 
 export interface HleDllVersion {

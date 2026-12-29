@@ -2,6 +2,7 @@ import type { D3D1xSink } from "../../src/worker/backends/d3d1x/commands";
 import type { WwtCompiler } from "../../src/worker/wwt/translator";
 import { installD3D1x } from "../../src/worker/wwt/win64/d3d";
 import { Win64Machine, type Win64Options } from "../../src/worker/wwt/win64/machine";
+import { fakeScreen } from "../tests/helpers/fake-screen";
 
 export const variants = ["d3d10", "d3d10_1", "d3d11"] as const;
 export const pixelBytes = 64 * 64 * 4;
@@ -101,7 +102,7 @@ export function verifyTranscript(name: string, trace: Uint8Array, vertices: numb
 
 export function boot(compiler: WwtCompiler, sink: D3D1xSink, exe: Uint8Array, options?: Win64Options, base?: bigint) {
     const machine = new Win64Machine(compiler, options);
-    const com = installD3D1x(machine.imports, machine.memory, sink);
+    const com = installD3D1x(machine.imports, machine.memory, sink, fakeScreen().screen);
     const entry = machine.load(exe, base);
     const out = machine.memory.allocate(32);
     const state = new Uint32Array(8);

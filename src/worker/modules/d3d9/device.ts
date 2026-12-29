@@ -27,6 +27,7 @@ import {
     getD3D9MsaaCapabilityContract,
 } from '../../backends/webgpu/d3d9/multisample';
 import { resolveD3D9StretchRectPolicy } from '../../backends/webgpu/d3d9/copy-policy';
+import { adapterVideoMemory } from '../../backends/webgpu/shared/dx-adapter-identifier';
 import { WebGPUBackend } from '../../backends/webgpu/webgpu-backend';
 import { resolveWindowedBackBufferExtent, resizeFullscreenWindowToMode } from '../../runtime/windowing/fullscreen-window';
 import {
@@ -509,7 +510,7 @@ export function createDeviceExports(): Record<string, ThunkImplementation> {
         const pDevice = args[0];
         if (!devices.has(pDevice)) return 0;
         // Report a stable non-zero budget to satisfy legacy probes.
-        return 256 * 1024 * 1024;
+        return adapterVideoMemory();
     };
 
     exports['IDirect3DDevice9_EvictManagedResources'] = (_ctx, _mem, args) => {

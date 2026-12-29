@@ -173,7 +173,7 @@ export function replacePackage(canonicalName: string, replaced: boolean): void {
  * DLLs that came with a later Windows than most programs expect. A program that finds one can prefer it
  * to what it uses today, so it gets them only if its bundle asks for them (emulator.direct3d10).
  */
-const OPTIONAL_DLLS: readonly string[] = ["d3d10", "d3d10_1", "d3d11"];
+const OPTIONAL_DLLS: readonly string[] = ["d3d10", "d3d10_1", "d3d11", "dxgi"];
 // @transient(settled for every program before the images are published)
 let offeredDlls: readonly string[] = [];
 

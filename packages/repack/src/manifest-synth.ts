@@ -8,18 +8,9 @@ import type { InnoParseResult } from "@bottleship/formats/inno";
 import { normalizeInnoDestination } from "@bottleship/formats/inno";
 import { detectExeFromPaths } from "./gog-filter";
 import { deriveGameId } from "@bottleship/formats/wgb/container-id";
+import { OS_PRESETS } from "./os-presets";
 import type { GogOverrideEntry } from "./overrides";
 import { mergeRegistrySeeds, synthesizeRegistryFromGogScripts } from "./gog-script";
-
-export type OsPreset = { major: number; minor: number; build: number; platformId: number };
-
-export const OS_PRESETS: Record<string, OsPreset> = {
-    win95: { major: 4, minor: 0, build: 950, platformId: 1 },
-    win98: { major: 4, minor: 10, build: 2222, platformId: 1 },
-    winnt: { major: 4, minor: 0, build: 1381, platformId: 2 },
-    win2k: { major: 5, minor: 0, build: 2195, platformId: 2 },
-    winxp: { major: 5, minor: 1, build: 2600, platformId: 2 },
-};
 
 export interface GogGameInfo {
     gameId?: string;
@@ -210,6 +201,7 @@ export interface SynthOptions {
         /** Explicit local DLL policy; never inferred from filenames. */
         appDirDlls?: string[];
         skipVideo?: boolean;
+        direct3d10?: boolean;
         /** Locale that was installed; selects language-tagged install-script actions. */
         language?: string;
     };
@@ -261,8 +253,8 @@ export function guessCacheKey(parsed: InnoParseResult): string {
 export function synthesizeManifest(opts: SynthOptions): SynthResult {
     const gogInfo = parseGogGameInfo(opts.gameFiles);
     const cli = opts.cli ?? {};
-    const osKey = cli.os ?? "win98";
-    const osVer = OS_PRESETS[osKey] ?? OS_PRESETS.win98!;
+    const osVer = OS_PRESETS[cli.os ?? "win98"];
+    if (!osVer) throw new Error(`unknown --os "${cli.os}" (valid: ${Object.keys(OS_PRESETS).join(", ")})`);
 
     const filteredPaths = [...opts.gameFiles.keys()].filter((p) => !p.startsWith("__"));
     const icon = cli.exe || gogInfo.exe ? undefined : iconEntrypoint(opts.parsed.icons ?? [], cli.regInstall ?? "C:\\");
@@ -314,6 +306,7 @@ export function synthesizeManifest(opts: SynthOptions): SynthResult {
             screenResolution: { width, height, bpp },
             memory: { ram: ramMB * 1024 * 1024 },
             ...(cli.skipVideo ? { skipVideo: true } : {}),
+            ...(cli.direct3d10 ? { direct3d10: true } : {}),
             ...(createDirs.length > 0 ? { createDirs } : {}),
         },
     };

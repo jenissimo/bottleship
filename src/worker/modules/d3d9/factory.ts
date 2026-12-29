@@ -12,6 +12,7 @@ import { Mem } from '../../core/memory/mem-accessor';
 import { writeDeviceCaps9 } from './caps';
 import { addComRef, createComObject, getComRefCount, getVTables, releaseComRef } from './shared-state';
 import { readD3D9GuidKey } from './object-contracts';
+import { PRIMARY_HMONITOR } from '../user32/monitor';
 import {
     checkDxDeviceFormat,
     checkDxDeviceFormatConversion,
@@ -251,7 +252,7 @@ export function createFactoryExports(): Record<string, ThunkImplementation> {
     exports['IDirect3D9_CheckDeviceFormatConversion'] = (_ctx, _mem, args) =>
         checkDxDeviceFormatConversion(9, args[1], args[2], args[3], args[4]);
     exports['IDirect3D9_GetAdapterMonitor'] = (_ctx, _mem, args) =>
-        (args[1] >>> 0) === D3DADAPTER_DEFAULT ? 0x10001 : 0;
+        (args[1] >>> 0) === D3DADAPTER_DEFAULT ? PRIMARY_HMONITOR : 0;
     exports['DebugSetMute'] = (_ctx, _mem, _args) => 0;
 
     exports['Direct3DCreate9'] = (ctx, mem, args) => {

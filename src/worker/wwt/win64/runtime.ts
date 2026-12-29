@@ -2,6 +2,7 @@ import type { D3D1xDeviceSource, D3D1xSink } from "../../backends/d3d1x/commands
 import type { System } from "../../core/system";
 import { installWin64Audio } from "./audio";
 import { installWin64Crypt32 } from "./crypt32";
+import { hostScreen } from "../../winapi/d3d1x/host-screen";
 import { installD3D1x } from "./d3d";
 import { installWin64Desktop } from "./desktop";
 import { installWin64Files } from "./files";
@@ -22,10 +23,7 @@ export function installWin64Runtime(machine: Win64Machine, system: System, scree
     const network = installWin64Winsock(machine, system, threads.guest, handles, heap);
     installWin64Crypt32(machine, system, handles, heap);
     const audio = installWin64Audio(machine, threads);
-    const com = installD3D1x(machine.imports, machine.memory, screen, hwnd => {
-        const window = system.windowManager.getWindow(hwnd);
-        return window && { width: window.rect.w, height: window.rect.h };
-    }, work => machine.suspendAsync(work));
+    const com = installD3D1x(machine.imports, machine.memory, screen, hostScreen, work => machine.suspendAsync(work));
     const desktop = installWin64Desktop(machine, system, threads.guest, heap);
     threads.onExit = desktop.endThread;
     let disposed = false;

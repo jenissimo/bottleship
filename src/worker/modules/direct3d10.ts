@@ -1,4 +1,4 @@
-/** d3d10.dll, d3d10_1.dll and d3d11.dll, for the 32-bit programs whose bundle asks for them. */
+/** d3d10.dll, d3d10_1.dll, d3d11.dll and dxgi.dll, for the 32-bit programs whose bundle asks for them. */
 import { EmulatorConfig } from "../core/emulator-config-manager";
 import { offerOptionalDlls } from "../core/hle-system-catalog";
 import { Logger, LogCategory } from "../core/logger";
@@ -11,14 +11,14 @@ type Direct3D = ReturnType<typeof startDirect3D>;
 export type Direct3DStatus = ReturnType<Direct3D["status"]>;
 
 /** The first Windows that had each of them. */
-const SINCE: Readonly<Record<string, readonly [major: number, minor: number]>> = { d3d10: [6, 0], d3d10_1: [6, 0], d3d11: [6, 1] };
+const SINCE: Readonly<Record<string, readonly [major: number, minor: number]>> = { d3d10: [6, 0], d3d10_1: [6, 0], d3d11: [6, 1], dxgi: [6, 0] };
 
 /** The code behind the DLLs is loaded for such a bundle only. */
 export class Direct3D10 implements IModule {
     readonly name = "d3d10";
     exports: Record<string, ThunkImplementation> = {};
-    /** All three. The first one is this, and it looks after the objects that they share. */
-    readonly dlls: readonly IModule[] = [this, ...["d3d10_1", "d3d11"].map((name): IModule => ({ name, exports: {}, initialize() {} }))];
+    /** All four. The first one is this, and it looks after the objects that they share. */
+    readonly dlls: readonly IModule[] = [this, ...["d3d10_1", "d3d11", "dxgi"].map((name): IModule => ({ name, exports: {}, initialize() {} }))];
     private process!: Process;
     private running?: Direct3D;
 

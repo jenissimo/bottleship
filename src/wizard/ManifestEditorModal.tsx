@@ -1,3 +1,4 @@
+import { OS_LABELS, OS_PRESETS, osPresetOf, type OsVersion } from "@bottleship/repack/os-presets";
 import { X } from "@phosphor-icons/react";
 import React, { useEffect, useState } from "react";
 import { getEffectiveManifest, getProcessorAdvice, saveOverride, type ManifestOverride } from "../wgb-library";
@@ -14,21 +15,6 @@ interface ManifestEditorModalProps {
   gameKey: string | null;
   onClose: () => void;
   onSaved: () => void;
-}
-
-const OS_PRESETS: Array<{ id: string; label: string; v?: { major: number; minor: number; platformId: number } }> = [
-  { id: "", label: "(unchanged)" },
-  { id: "win95", label: "Windows 95", v: { major: 4, minor: 0, platformId: 1 } },
-  { id: "win98", label: "Windows 98", v: { major: 4, minor: 10, platformId: 1 } },
-  { id: "winnt4", label: "Windows NT 4.0", v: { major: 4, minor: 0, platformId: 2 } },
-  { id: "win2k", label: "Windows 2000", v: { major: 5, minor: 0, platformId: 2 } },
-  { id: "winxp", label: "Windows XP", v: { major: 5, minor: 1, platformId: 2 } },
-];
-
-function detectOsPreset(os: any): string {
-  if (!os) return "";
-  const m = OS_PRESETS.find((p) => p.v && p.v.major === os.major && p.v.minor === os.minor && p.v.platformId === (os.platformId ?? p.v.platformId));
-  return m?.id ?? "";
 }
 
 // Touch-control presets (src/input/controls/presets.ts). "" = let the host auto-detect
@@ -66,6 +52,7 @@ export default function ManifestEditorModal({ gameKey, onClose, onSaved }: Manif
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [originalLanguage, setOriginalLanguage] = useState<LanguageFields>({});
+  const [originalOs, setOriginalOs] = useState<Partial<OsVersion>>();
   const [processorAdvice, setProcessorAdvice] = useState<string | null>(null);
 
   useEffect(() => {
@@ -76,6 +63,7 @@ export default function ManifestEditorModal({ gameKey, onClose, onSaved }: Manif
       .then((m) => {
         const e = m.emulator ?? {};
         const res = e.screenResolution ?? {};
+        setOriginalOs(e.osVersion);
         setOriginalLanguage({ codepage: e.codepage, oemCodepage: e.oemCodepage, lcid: e.lcid });
         setForm({
           name: m.name ?? "",
@@ -85,7 +73,7 @@ export default function ManifestEditorModal({ gameKey, onClose, onSaved }: Manif
           resW: res.width ? String(res.width) : "",
           resH: res.height ? String(res.height) : "",
           resBpp: res.bpp ? String(res.bpp) : "",
-          os: detectOsPreset(e.osVersion),
+          os: osPresetOf(e.osVersion) ?? "",
           language: detectLanguagePreset(e),
           cdPath: e.cdPath ?? "",
           skipVideo: !!e.skipVideo,
@@ -120,8 +108,7 @@ export default function ManifestEditorModal({ gameKey, onClose, onSaved }: Manif
         ...(form.resBpp.trim() ? { bpp: Number(form.resBpp) } : {}),
       };
     }
-    const preset = OS_PRESETS.find((p) => p.id === form.os);
-    if (preset?.v) emulator.osVersion = preset.v;
+    if (form.os) emulator.osVersion = form.os === osPresetOf(originalOs) ? originalOs : OS_PRESETS[form.os];
     // Saving replaces the override, so preserve explicit values on an unchanged selection.
     Object.assign(emulator, languageFieldsForSave(originalLanguage, form.language));
     if (form.cdPath.trim()) emulator.cdPath = form.cdPath.trim();
@@ -203,7 +190,8 @@ export default function ManifestEditorModal({ gameKey, onClose, onSaved }: Manif
               <label className={s["medit-row"]}>
                 <span className={s["medit-label"]}>Windows version</span>
                 <select className={s["addgame__field"]} value={form.os} onChange={(e) => set("os", e.target.value)}>
-                  {OS_PRESETS.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
+                  <option value="">(unchanged)</option>
+                  {Object.keys(OS_PRESETS).map((id) => <option key={id} value={id}>{OS_LABELS[id]}</option>)}
                 </select>
               </label>
               <label className={s["medit-row"]}>
