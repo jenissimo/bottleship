@@ -95,7 +95,12 @@ function setup() {
     ram.set(guidBytes("8bcf1f58-9fe7-4583-8ac6-e2adc465c8bb"), IID_XAUDIO2);
     ram.set(guidBytes("00000000-0000-0000-c000-000000000046"), IID_UNKNOWN);
     ram.set(guidBytes("8bce1f58-9fe7-4583-8ac6-e2adc465c8bb"), IID_OTHER);
-    const call = (name: string, ...args: number[]) => (module.exports[name]!({} as X86Context, ram, args) as number) >>> 0;
+    // One array for all calls, as the dispatcher has it.
+    const args = new Array<number>(32).fill(0);
+    const call = (name: string, ...given: number[]) => {
+        given.forEach((value, i) => { args[i] = value; });
+        return (module.exports[name]!({} as X86Context, ram, args) as number) >>> 0;
+    };
     const voice = (name: string, ...args: number[]) => call("IXAudio2SourceVoice_" + name, ...args);
     expect(call("DllGetClassObject", CLSID, IID_FACTORY, OUT)).toBe(0);
     const factory = Mem.readUint32(OUT)!;
