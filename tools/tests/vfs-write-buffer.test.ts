@@ -31,6 +31,13 @@ async function freshVfs(): Promise<{ vfs: VirtualFileSystem; root: FakeDirHandle
     return { vfs, root, gameId };
 }
 
+/** Files too large for the content cache go through the write buffer; here every file is. */
+async function uncachedVfs(): ReturnType<typeof freshVfs> {
+    const fresh = await freshVfs();
+    (fresh.vfs as unknown as { overlay: { CONTENT_CACHE_MAX_FILE: number } }).overlay.CONTENT_CACHE_MAX_FILE = 0;
+    return fresh;
+}
+
 /** Reach into the live overlay's writer entry for this path. */
 function writerEntry(vfs: VirtualFileSystem, path: string): {
     memoryBuffer: Uint8Array;
@@ -45,9 +52,11 @@ function writerEntry(vfs: VirtualFileSystem, path: string): {
 
 describe("F6 — writeFileSync does not drop a buffered run behind an in-flight flush", () => {
     test("many tiny sequential writes grow geometrically without exposing spare capacity as file data", async () => {
-        const { vfs, root } = await freshVfs();
+        const { vfs, root } = await uncachedVfs();
         const path = "C:\\Log.txt";
         const h = vfs.openSync(path, GENERIC_WRITE, CREATE_ALWAYS)!;
+        const cached = await freshVfs();
+        const cachedHandle = cached.vfs.openSync(path, GENERIC_WRITE, CREATE_ALWAYS)!;
         const buffers = new Set<ArrayBufferLike>();
         const cacheBuffers = new Set<ArrayBufferLike>();
 
@@ -55,7 +64,8 @@ describe("F6 — writeFileSync does not drop a buffered run behind an in-flight 
             expect(vfs.writeSync(h, new Uint8Array(64).fill(i))).toBe(64);
             const entry = writerEntry(vfs, path)!;
             buffers.add(entry.memoryBuffer.buffer);
-            const overlay = (vfs as unknown as {
+            cached.vfs.writeSync(cachedHandle, new Uint8Array(64).fill(i));
+            const overlay = (cached.vfs as unknown as {
                 overlay: { contentCache: Map<string, Uint8Array> };
             }).overlay;
             cacheBuffers.add(overlay.contentCache.get(path.toLowerCase())!.buffer);
@@ -66,6 +76,8 @@ describe("F6 — writeFileSync does not drop a buffered run behind an in-flight 
         expect(buffers.size).toBeLessThan(8);
         expect(cacheBuffers.size).toBeLessThan(8);
         await vfs.flushAll();
+        await cached.vfs.flushAll();
+        expect(findFakeByName(cached.root, "Log.txt")!.data).toEqual(findFakeByName(root, "Log.txt")!.data);
 
         const fake = findFakeByName(root, "Log.txt");
         expect(fake).not.toBeNull();
@@ -75,7 +87,7 @@ describe("F6 — writeFileSync does not drop a buffered run behind an in-flight 
     });
 
     test("a run that stops short of the capacity step persists its logical length, not its capacity", async () => {
-        const { vfs, root } = await freshVfs();
+        const { vfs, root } = await uncachedVfs();
         const path = "C:\\Short.txt";
         const h = vfs.openSync(path, GENERIC_WRITE, CREATE_ALWAYS)!;
 
@@ -97,7 +109,8 @@ describe("F6 — writeFileSync does not drop a buffered run behind an in-flight 
         const path = "C:\\Clamp.bin";
         const h = vfs.openSync(path, GENERIC_WRITE, CREATE_ALWAYS)!;
         for (let i = 0; i < 100; i++) vfs.writeSync(h, new Uint8Array(64).fill(0xab));
-        expect(writerEntry(vfs, path)!.memoryBuffer.buffer.byteLength).toBeGreaterThan(6400);
+        const { contentCache } = (vfs as unknown as { overlay: { contentCache: Map<string, Uint8Array> } }).overlay;
+        expect(contentCache.get(path.toLowerCase())!.buffer.byteLength).toBeGreaterThan(6400);
 
         const r = vfs.openSync(path, GENERIC_READ, OPEN_EXISTING)!;
         vfs.setPosition(r, 6400 - 32, FILE_BEGIN);
@@ -163,7 +176,7 @@ describe("F6 — writeFileSync does not drop a buffered run behind an in-flight 
     });
 
     test("a scattered write while a flush is in flight keeps the earlier run", async () => {
-        const { vfs, root } = await freshVfs();
+        const { vfs, root } = await uncachedVfs();
         const h = vfs.openSync("C:\\out.bin", GENERIC_WRITE, CREATE_ALWAYS)!;
 
         // Run A at offset 0. It is the buffered run that used to be dropped.
@@ -192,7 +205,7 @@ describe("F6 — writeFileSync does not drop a buffered run behind an in-flight 
     });
 
     test("the timer-driven flush path keeps a run written while it is committing", async () => {
-        const { vfs, root } = await freshVfs();
+        const { vfs, root } = await uncachedVfs();
         const h = vfs.openSync("C:\\timer.bin", GENERIC_WRITE, CREATE_ALWAYS)!;
 
         vfs.writeSync(h, new Uint8Array([1, 2, 3, 4]));
@@ -244,6 +257,8 @@ for (const size of [2, 4, 8]) {
         const h = vfs.openSync(path, GENERIC_WRITE, CREATE_ALWAYS)!;
         vfs.writeSync(h, new Uint8Array([1, 2, 3, 4]));
         await vfs.truncateAt(path, size);
+        expect(vfs.getFileSize(path)).toBe(size);
+        await vfs.flushFile(path);
         const file = findFakeByName(root, "Keep.bin")!;
         expect(file.data.length).toBe(size);
         expect([...file.data.subarray(0, Math.min(size, 4))]).toEqual([1, 2, 3, 4].slice(0, size));
@@ -258,7 +273,7 @@ for (const size of [2, 4, 8]) {
 }
 
 test("a failed buffer flush rejects SetEndOfFile before committing a truncate", async () => {
-    const { vfs, root } = await freshVfs();
+    const { vfs, root } = await uncachedVfs();
     const path = "C:\\Failure.bin";
     const h = vfs.openSync(path, GENERIC_WRITE, CREATE_ALWAYS)!;
     vfs.writeSync(h, new Uint8Array([1, 2, 3, 4]));
@@ -277,4 +292,22 @@ test("a failed buffer flush rejects SetEndOfFile before committing a truncate", 
     // Retire the injected writer before its cleanup timer can run.
     const overlay = (vfs as any).overlay;
     overlay.writerCache.delete(path.toLowerCase());
+});
+
+test("SetEndOfFile leaves the file on disk alone until its new content is complete", async () => {
+    const { vfs: first, root, gameId } = await freshVfs();
+    const path = "C:\\Settings.dat";
+    first.writeSync(first.openSync(path, GENERIC_WRITE, CREATE_ALWAYS)!, new Uint8Array(100).fill(1));
+    await first.flushAll();
+    const vfs = new VirtualFileSystem();
+    vfs.mountRom(null as unknown as ZipArchive, "rom", new Map());
+    await vfs.initOverlay(gameId);
+    await vfs.ensureOverlayIndex();
+    const h = vfs.openSync(path, GENERIC_WRITE, OPEN_EXISTING)!;
+    await vfs.truncateAt(path, 0);
+    vfs.writeSync(h, new Uint8Array(50).fill(2));
+    expect(findFakeByName(root, "Settings.dat")!.data).toEqual(new Uint8Array(100).fill(1));
+    vfs.holdFlush(path);
+    await vfs.flushAll();
+    expect(findFakeByName(root, "Settings.dat")!.data).toEqual(new Uint8Array(50).fill(2));
 });
