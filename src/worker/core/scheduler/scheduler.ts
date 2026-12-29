@@ -6604,7 +6604,8 @@ export class Scheduler {
             const memOwner = Mem.readUint32((addr + 12) >>> 0);
             if (memOwner !== null && memOwner === threadId) {
                 const lockSem = Mem.readUint32((addr + 16) >>> 0) ?? 0;
-                const hasWaiters = lockSem !== 0 && this.hasWaitersForHandle(lockSem) && !this.onlySuspendedWaiters(lockSem);
+                const hasWaiters = lockSem !== 0 && this.hasWaitersForHandle(lockSem)
+                    && !(this.handsSectionsOver && this.onlySuspendedWaiters(lockSem));
                 if (hasWaiters) {
                     // Active waiters — keep locked. wakeThread handles ownership transfer.
                     Mem.writeUint32((addr + 8) >>> 0, 0);

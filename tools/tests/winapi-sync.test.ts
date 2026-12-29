@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { setGuestProcessorCount } from "../../src/worker/core/guest-cpu-identity";
 import { SystemResourceProvider } from "../../src/worker/core/resources/system-resource-provider";
 import type { Scheduler } from "../../src/worker/core/scheduler/scheduler";
+import { ThreadState } from "../../src/worker/core/scheduler/types";
 import { System } from "../../src/worker/core/system";
 import { CRITICAL_SECTION } from "../../src/worker/winapi/kernel32/critical-section";
 import { SECURITY_ATTRIBUTES } from "../../src/worker/winapi/kernel32/security-attributes";
@@ -240,6 +241,25 @@ describe("i386 only", () => {
             }
             expect(owner()).toBe(waiter.id);
             expect(await waiter.result()).toBe(0);
+        });
+    }
+
+    for (const processors of [1, 2]) {
+        test(`the owner ends while its only waiter is suspended: the waiter goes on when it resumes, ${processors} processor(s)`, async () => {
+            const rig = create(), section = rig.data(at.size), kernel = rig.kernel as Scheduler;
+            // The retry stub of a second processor. Nothing runs there in this test.
+            if (processors === 2) (kernel as any).sectionRetry = 0x1000;
+            rig.call("InitializeCriticalSection", section);
+            const owner = await rig.peer("EnterCriticalSection", section);
+            expect(rig.memory.pointer(section + at.OwningThread)).toBe(owner.id);
+            const waiter = await rig.peer("EnterCriticalSection", section);
+            const thread = (kernel as any).threads.get(waiter.id);
+            expect(thread.state).toBe(ThreadState.WAITING);
+            expect(kernel.suspendThread(thread.handle)).toBe(0);
+            (kernel as any).process = System.getInstance().process;
+            rig.endThread(owner.id);
+            expect(kernel.resumeThread(thread.handle)).toBe(1);
+            expect(thread.state).toBe(ThreadState.READY);
         });
     }
 });
