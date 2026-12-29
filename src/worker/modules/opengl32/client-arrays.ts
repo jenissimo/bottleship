@@ -127,12 +127,15 @@ function arrayStride(arr: GLArrayPointer, comps: number): number {
     return arr.stride > 0 ? arr.stride : comps * elemSize(arr.type);
 }
 
+/** Sets of texture coordinates that the fixed functions read. */
+const FIXED_TEXTURE_COORDS = 2;
+
 /** Where the arrays lie now: a buffer moves when it gets new storage. */
 export function resolveClientArrays(ctx: OpenGLContext): void {
     resolveArray(ctx.vertexArray);
     resolveArray(ctx.normalArray);
     resolveArray(ctx.colorArray);
-    for (let unit = 0; unit < ctx.texCoordArrays.length; unit++) resolveArray(ctx.texCoordArrays[unit]);
+    for (let unit = 0; unit < FIXED_TEXTURE_COORDS; unit++) resolveArray(ctx.texCoordArrays[unit]);
 }
 
 function resolveArray(array: GLArrayPointer): void {
@@ -187,7 +190,7 @@ export function validateClientArrayRange(ctx: OpenGLContext, lo: number, hi: num
     else if (ctx.normalArray.enabled && ctx.normalArray.address
         && arrayOutOfRange(ctx.normalArray, 3, lo, hi, limit, space)) bad = "normal";
     else {
-        for (let unit = 0; unit < ctx.texCoordArrays.length; unit++) {
+        for (let unit = 0; unit < FIXED_TEXTURE_COORDS; unit++) {
             const arr = ctx.texCoordArrays[unit];
             if (arr.enabled && arr.address && arrayOutOfRange(arr, arr.size, lo, hi, limit, space)) {
                 bad = `texcoord${unit}`;

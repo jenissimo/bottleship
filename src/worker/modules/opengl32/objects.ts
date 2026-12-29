@@ -9,6 +9,7 @@ import { DEFAULT_LIMITS, type ShaderUnit } from "./glsl";
 import type { GLBufferCopy } from "./frame-data";
 
 export const MAX_VERTEX_ATTRIBS = DEFAULT_LIMITS.MaxVertexAttribs;
+export const MAX_TEXTURE_COORDS = DEFAULT_LIMITS.MaxTextureCoords;
 
 export interface GLBuffer {
     readonly name: number;
@@ -34,8 +35,14 @@ export interface GLFixedArrays {
     vertex: GLArrayPointer;
     normal: GLArrayPointer;
     color: GLArrayPointer;
+    /** By MAX_TEXTURE_COORDS; the fixed functions read the first two. */
     texCoords: GLArrayPointer[];
+    secondaryColor: GLArrayPointer;
+    fogCoord: GLArrayPointer;
 }
+
+export const fixedArraysOf = ({ vertex, normal, color, texCoords, secondaryColor, fogCoord }: GLFixedArrays): GLArrayPointer[] =>
+    [vertex, normal, color, ...texCoords, secondaryColor, fogCoord];
 
 /** Generic attributes as parallel arrays, flags as one bit per attribute. */
 export interface GLVertexArray {
@@ -140,7 +147,7 @@ export interface GLObjects {
     readonly fences: GLNames<never>;
 }
 
-const fixedArray = (): GLArrayPointer => ({ size: 4, type: GL_FLOAT, stride: 0, pointer: 0, buffer: null, address: 0, enabled: false });
+const fixedArray = (size = 4): GLArrayPointer => ({ size, type: GL_FLOAT, stride: 0, pointer: 0, buffer: null, address: 0, enabled: false });
 
 export function createVertexArray(name: number): GLVertexArray {
     return {
@@ -150,7 +157,10 @@ export function createVertexArray(name: number): GLVertexArray {
         stride: new Int32Array(MAX_VERTEX_ATTRIBS),
         pointer: new Uint32Array(MAX_VERTEX_ATTRIBS),
         buffers: Array.from({ length: MAX_VERTEX_ATTRIBS }, () => null),
-        fixed: { vertex: fixedArray(), normal: fixedArray(), color: fixedArray(), texCoords: [fixedArray(), fixedArray()] },
+        fixed: {
+            vertex: fixedArray(), normal: fixedArray(), color: fixedArray(), texCoords: Array.from({ length: MAX_TEXTURE_COORDS }, () => fixedArray()),
+            secondaryColor: fixedArray(3), fogCoord: fixedArray(1),
+        },
     };
 }
 
@@ -190,7 +200,7 @@ export const UNIFORM_BUFFER_SLOT = BUFFER_TARGETS.indexOf(GL_UNIFORM_BUFFER);
 /** glGetIntegerv for what is bound; null for a name this file does not know. */
 export function boundObject({ objects, clientActiveTextureUnit }: OpenGLContext, pname: number): number | null {
     const { boundBuffers, vertexArray, program } = objects;
-    const { vertex, normal, color, texCoords } = vertexArray.fixed;
+    const { vertex, normal, color, texCoords, secondaryColor, fogCoord } = vertexArray.fixed;
     switch (pname) {
         case 0x8894: return boundBuffers[ARRAY_BUFFER_SLOT]?.name ?? 0;
         case 0x8895: return vertexArray.elementBuffer?.name ?? 0;
@@ -198,6 +208,8 @@ export function boundObject({ objects, clientActiveTextureUnit }: OpenGLContext,
         case 0x8897: return normal.buffer?.name ?? 0;
         case 0x8898: return color.buffer?.name ?? 0;
         case 0x889A: return texCoords[clientActiveTextureUnit]?.buffer?.name ?? 0;
+        case 0x889C: return secondaryColor.buffer?.name ?? 0;
+        case 0x889D: return fogCoord.buffer?.name ?? 0;
         case 0x8A28: return boundBuffers[UNIFORM_BUFFER_SLOT]?.name ?? 0;
         case 0x88ED: return boundBuffers[BUFFER_TARGETS.indexOf(GL_PIXEL_PACK_BUFFER)]?.name ?? 0;
         case 0x88EF: return boundBuffers[BUFFER_TARGETS.indexOf(GL_PIXEL_UNPACK_BUFFER)]?.name ?? 0;

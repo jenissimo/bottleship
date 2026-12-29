@@ -14,7 +14,7 @@ import {
     lastIndexMin, lastIndexMax,
 } from "./client-arrays";
 import {
-    GL_VERTEX_ARRAY, GL_NORMAL_ARRAY, GL_COLOR_ARRAY, GL_TEXTURE_COORD_ARRAY,
+    GL_VERTEX_ARRAY, GL_NORMAL_ARRAY, GL_COLOR_ARRAY, GL_TEXTURE_COORD_ARRAY, GL_SECONDARY_COLOR_ARRAY, GL_FOG_COORD_ARRAY,
     GL_TRIANGLES, GL_TRIANGLE_STRIP, GL_TRIANGLE_FAN, GL_POLYGON, GL_QUADS, GL_QUAD_STRIP,
     GL_INVALID_VALUE, GL_INVALID_ENUM, GL_INVALID_OPERATION,
     GL_FLOAT, GL_UNSIGNED_BYTE,
@@ -184,16 +184,18 @@ const DRAWS: ArrayDraws = {
     elements: (ctx, mode, count, type, pointer, baseVertex, low, high) => drawElements(ctx, mode, count, type, pointer, baseVertex, 1, low, high),
 };
 
+/** An array takes the buffer that is bound while its pointer is set. */
+export function pointAt(ctx: OpenGLContext, array: GLArrayPointer, pointer: number): void {
+    const previous = array.buffer;
+    array.pointer = pointer;
+    array.buffer = ctx.objects.boundBuffers[ARRAY_BUFFER_SLOT];
+    if (previous && previous !== array.buffer) freeIfUnused(ctx, previous);
+}
+
 export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImplementation> {
     const exports: Record<string, ThunkImplementation> = {};
 
-    /** An array takes the buffer that is bound while its pointer is set. */
-    const point = (array: GLArrayPointer, pointer: number): void => {
-        const previous = array.buffer;
-        array.pointer = pointer;
-        array.buffer = ctx.objects.boundBuffers[ARRAY_BUFFER_SLOT];
-        if (previous && previous !== array.buffer) freeIfUnused(ctx, previous);
-    };
+    const point = (array: GLArrayPointer, pointer: number): void => pointAt(ctx, array, pointer);
 
     exports['glVertexPointer'] = (_c, _m, args): number => {
         ctx.vertexArray.size = args[0] | 0;
@@ -230,34 +232,29 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
         return 0;
     };
 
+    /** The array that glEnableClientState switches, null for a name that has none. */
+    const arrayOf = (cap: number): GLArrayPointer | null => {
+        const { secondaryColor, fogCoord } = ctx.objects.vertexArray.fixed;
+        switch (cap) {
+            case GL_VERTEX_ARRAY: return ctx.vertexArray;
+            case GL_NORMAL_ARRAY: return ctx.normalArray;
+            case GL_COLOR_ARRAY: return ctx.colorArray;
+            case GL_TEXTURE_COORD_ARRAY: return ctx.texCoordArrays[ctx.clientActiveTextureUnit];
+            case GL_SECONDARY_COLOR_ARRAY: return secondaryColor;
+            case GL_FOG_COORD_ARRAY: return fogCoord;
+            default: return null;
+        }
+    };
     exports['glEnableClientState'] = (_c, _m, args): number => {
-        const cap = args[0] >>> 0;
-        switch (cap) {
-            case GL_VERTEX_ARRAY: ctx.vertexArray.enabled = true; break;
-            case GL_NORMAL_ARRAY: ctx.normalArray.enabled = true; break;
-            case GL_COLOR_ARRAY: ctx.colorArray.enabled = true; break;
-            case GL_TEXTURE_COORD_ARRAY:
-                if (ctx.clientActiveTextureUnit < ctx.texCoordArrays.length)
-                    ctx.texCoordArrays[ctx.clientActiveTextureUnit].enabled = true;
-                break;
-        }
+        const array = arrayOf(args[0] >>> 0);
+        if (array) array.enabled = true;
         return 0;
     };
-
     exports['glDisableClientState'] = (_c, _m, args): number => {
-        const cap = args[0] >>> 0;
-        switch (cap) {
-            case GL_VERTEX_ARRAY: ctx.vertexArray.enabled = false; break;
-            case GL_NORMAL_ARRAY: ctx.normalArray.enabled = false; break;
-            case GL_COLOR_ARRAY: ctx.colorArray.enabled = false; break;
-            case GL_TEXTURE_COORD_ARRAY:
-                if (ctx.clientActiveTextureUnit < ctx.texCoordArrays.length)
-                    ctx.texCoordArrays[ctx.clientActiveTextureUnit].enabled = false;
-                break;
-        }
+        const array = arrayOf(args[0] >>> 0);
+        if (array) array.enabled = false;
         return 0;
     };
-
     exports['glArrayElement'] = (_c, _m, args): number => {
         const idx = sequentialIndices(args[0] | 0, 1);
         if (!validateClientArrayRange(ctx, lastIndexMin(), lastIndexMax())) {

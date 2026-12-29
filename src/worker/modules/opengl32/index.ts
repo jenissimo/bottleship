@@ -17,6 +17,7 @@ import { createListExports } from "./lists";
 import { isProxyImage, listRecorder } from "./list-recorder";
 import { createArrayExports } from "./arrays";
 import { createMultitextureExports } from "./multitexture";
+import { createSecondaryAttributeExports } from "./secondary-attributes";
 import { createBufferExports } from "./buffers";
 import { createVertexArrayExports } from "./vertex-arrays";
 import { createProgramExports } from "./programs";
@@ -28,7 +29,8 @@ import { DRIVER_MODULE } from "./capabilities";
 import { savestateParticipants, savestatesEnabled } from "../../savestate/participant";
 import type { SaveValue } from "../../savestate/value-codec";
 import {
-    OPENGL32_SCHEMA, captureOpenGL, createRestoreDebt, migrateBakedLists, migrateSharedSides, migrateSingleImages, migrateSingleTarget, migrateWithoutObjects, migrateWithoutOffers, prepareOpenGL, restoreOpenGL, settleRestoreDebt,
+    OPENGL32_SCHEMA, captureOpenGL, createRestoreDebt, migrateBakedLists, migrateSharedSides, migrateSingleImages, migrateSingleTarget, migrateTwoCoordinateSets,
+    migrateWithoutObjects, migrateWithoutOffers, prepareOpenGL, restoreOpenGL, settleRestoreDebt,
     type OpenGLSavedState,
 } from "./savestate";
 
@@ -42,7 +44,7 @@ export class OpenGL32 implements IModule {
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'opengl32', version: 12, order: 59, covers: ['opengl32', 'glu32'], schema: OPENGL32_SCHEMA as unknown as SaveValue,
+            id: 'opengl32', version: 13, order: 59, covers: ['opengl32', 'glu32'], schema: OPENGL32_SCHEMA as unknown as SaveValue,
             migrations: {
                 4: { schemaHash: 'd6f14fb250731270', migrate: migrateWithoutOffers },
                 5: { schemaHash: '2ca1f5508ce65350', migrate: migrateWithoutOffers },
@@ -53,6 +55,7 @@ export class OpenGL32 implements IModule {
                 9: { schemaHash: 'e1272934aea649c6', migrate: migrateSingleImages },
                 10: { schemaHash: 'fb415f824edae212', migrate: migrateSingleImages },
                 11: { schemaHash: 'f314dee905f5052d', migrate: migrateSingleTarget },
+                12: { schemaHash: 'dcdaf96f8bb64f75', migrate: migrateTwoCoordinateSets },
             },
             prepare: () => prepareOpenGL(this.context),
             capture: (io) => {
@@ -85,6 +88,7 @@ export class OpenGL32 implements IModule {
         Object.assign(this.exports, createListExports(this.context));
         Object.assign(this.exports, createArrayExports(this.context));
         Object.assign(this.exports, createMultitextureExports(this.context));
+        Object.assign(this.exports, createSecondaryAttributeExports(this.context));
         const objectExports = {
             ...createBufferExports(this.context), ...createVertexArrayExports(this.context), ...createProgramExports(this.context),
             ...createSyncExports(this.context),

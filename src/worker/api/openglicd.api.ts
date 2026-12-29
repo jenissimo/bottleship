@@ -17,6 +17,12 @@ export const OPENGL_FUNCTIONS: Readonly<Record<number, Readonly<Record<string, s
         "ffff": "glBlendColor",
         "uppi": "glMultiDrawArrays",
         "upupi": "glMultiDrawElements",
+        "iii": "glSecondaryColor3b glSecondaryColor3s glSecondaryColor3i", "uuu": "glSecondaryColor3ub glSecondaryColor3us glSecondaryColor3ui",
+        "fff": "glSecondaryColor3f", "ddd": "glSecondaryColor3d", "f": "glFogCoordf", "d": "glFogCoordd",
+        "p": "glSecondaryColor3bv glSecondaryColor3sv glSecondaryColor3iv glSecondaryColor3ubv glSecondaryColor3usv glSecondaryColor3uiv"
+            + " glSecondaryColor3fv glSecondaryColor3dv glFogCoordfv glFogCoorddv",
+        "iuip": "glSecondaryColorPointer",
+        "uip": "glFogCoordPointer",
     },
     15: {
         "uu": "glBindBuffer",

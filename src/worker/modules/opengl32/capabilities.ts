@@ -137,6 +137,12 @@ export function textureUnitsOf(offer: GLContextOffer): number {
     return shadingLanguage ? MaxCombinedTextureImageUnits : limits[GL_MAX_TEXTURE_UNITS][0];
 }
 
+/** Sets of texture coordinates that glClientActiveTexture and glMultiTexCoord* reach. */
+export function textureCoordinatesOf(offer: GLContextOffer): number {
+    const { limits, shadingLanguage } = capabilitiesOf(offer);
+    return shadingLanguage ? MaxTextureCoords : limits[GL_MAX_TEXTURE_UNITS][0];
+}
+
 export function extensionsOf(offer: GLContextOffer): readonly string[] {
     const { extensions } = capabilitiesOf(offer);
     return offer.profile === GL_CONTEXT_COMPATIBILITY_PROFILE_BIT ? [...extensions, "GL_ARB_compatibility"] : extensions;

@@ -11,7 +11,7 @@ import {
     UNIFORM_OFFSET_ALIGNMENT,
 } from "./constants";
 import {
-    BUFFER_TARGETS, createGLObjects, fail, UNIFORM_BUFFER_SLOT, useVertexArray, writeInts, type GLBuffer, type GLObjects, type GLVertexArray,
+    BUFFER_TARGETS, createGLObjects, fail, fixedArraysOf, UNIFORM_BUFFER_SLOT, useVertexArray, writeInts, type GLBuffer, type GLObjects, type GLVertexArray,
 } from "./objects";
 
 const GL_ELEMENT_ARRAY_BUFFER = 0x8893;
@@ -77,15 +77,14 @@ function resize(ctx: OpenGLContext, buffer: GLBuffer, size: number): boolean {
     return true;
 }
 
-function heldBuffers({ elementBuffer, buffers, fixed: { vertex, normal, color, texCoords } }: GLVertexArray): GLBuffer[] {
-    return [elementBuffer, ...buffers, ...[vertex, normal, color, ...texCoords].map(({ buffer }) => buffer)].filter(buffer => buffer !== null);
+function heldBuffers({ elementBuffer, buffers, fixed }: GLVertexArray): GLBuffer[] {
+    return [elementBuffer, ...buffers, ...fixedArraysOf(fixed).map(({ buffer }) => buffer)].filter(buffer => buffer !== null);
 }
 
 function detach(vertexArray: GLVertexArray, buffer: GLBuffer): void {
     if (vertexArray.elementBuffer === buffer) vertexArray.elementBuffer = null;
     for (let i = 0; i < vertexArray.buffers.length; i++) if (vertexArray.buffers[i] === buffer) vertexArray.buffers[i] = null;
-    const { vertex, normal, color, texCoords } = vertexArray.fixed;
-    for (const array of [vertex, normal, color, ...texCoords]) if (array.buffer === buffer) array.buffer = null;
+    for (const array of fixedArraysOf(vertexArray.fixed)) if (array.buffer === buffer) array.buffer = null;
 }
 
 /** Frees a deleted buffer once the last vertex array lets go of it. */
