@@ -19,6 +19,7 @@ import {
     BINK_LAYOUT_V05,
     BINK_LAYOUT_V08,
     BINK_LAYOUT_V1,
+    BINK_LAYOUT_V18,
     BINK_LAYOUT_V19,
     BINK_LAYOUT_V199,
     BINK_LAYOUT_DEFAULT,
@@ -48,8 +49,12 @@ describe("HBINK layouts match the shipped DLLs", () => {
         expect(BINK_LAYOUT_V1).toMatchObject({
             width: 0x00, height: 0x04, frames: 0x08, frameNum: 0x0c,
             lastFrameNum: 0x10, frameRate: 0x14, frameRateDiv: 0x18,
-            frameRects: 0x34, numRects: 0xb4, frameBuffers: 0xb8,
+            frameRects: 0x34, numRects: 0xb4, frameBuffers: null,
         });
+    });
+
+    test("1.8 (Assassin's Creed) — the same, and it has frame buffers", () => {
+        expect(BINK_LAYOUT_V18).toEqual({ ...BINK_LAYOUT_V1, id: "1.8", frameBuffers: 0xb8 });
     });
 
     test("1.9 (Batman: Arkham Asylum) — FrameChangePercent pushes the rects by 4", () => {
@@ -79,7 +84,8 @@ describe("selectBinkLayout keys off the DLL's FileVersion", () => {
         expect(selectBinkLayout("0.8i")?.id).toBe("0.8x");
         expect(selectBinkLayout("1.0f")?.id).toBe("1.x");
         expect(selectBinkLayout("1.5a")?.id).toBe("1.x");
-        expect(selectBinkLayout("1.8i")?.id).toBe("1.x");
+        expect(selectBinkLayout("1.6g")?.id).toBe("1.x");
+        expect(selectBinkLayout("1.8i")?.id).toBe("1.8");
         expect(selectBinkLayout("1.9x")?.id).toBe("1.9");
         expect(selectBinkLayout("1.99r")?.id).toBe("1.99");
     });

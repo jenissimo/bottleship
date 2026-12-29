@@ -44,11 +44,12 @@ import {
     binkBuildFor, selectBinkBuild,
 } from "./bink-struct";
 import {
-    BFB, BinkPlane, BINKFRAMEBUFFERS_SIZE, bgraToBinkPlanes, binkPlaneBytes, binkPlaneGeometry, planeOffset,
+    BFB, BinkPlane, BINKFRAMEBUFFERS_SIZE, bgraToBinkPlanes, binkFrameBuffersNeed, binkOwnFrameBuffersBytes, binkPlaneBytes,
+    binkPlaneGeometry, describeBinkFrameBuffers, planeOffset, writeBinkOwnFrameBuffers,
     type BinkPlaneTarget,
 } from "./bink-frame-buffers";
 import {
-    BINK_HEADER_BYTES, BINK_OPEN_ALPHA, BINK_OPEN_WILL_LOOP, BINKREALTIME_SIZE, BRT, BinkRealtimeRing, MAX_SELECTED_TRACKS,
+    BINK_HEADER_BYTES, BINK_OPEN_ALPHA, BINK_OPEN_NO_FRAME_BUFFERS, BINK_OPEN_WILL_LOOP, BINKREALTIME_SIZE, BRT, BinkRealtimeRing, MAX_SELECTED_TRACKS,
     binkOpenFlags, findBinkKeyFrame, parseBinkHeader, readBinkFrameIndex, readBinkOpenOptions, readBinkTrackIds, type BinkOpenOptions,
 } from "./bink-header";
 import { applyBinkSound, chooseBinkTracks, newBinkSound, type BinkSound } from "./bink-sound";
@@ -443,8 +444,13 @@ interface BinkSession {
     frameRateDiv: number;
     /** HBINK.OpenFlags as BinkOpen left them. */
     openFlags: number;
-    /** The app's BINKFRAMEBUFFERS (BinkRegisterFrameBuffers), 0 while it has registered none. */
+    /** The BINKFRAMEBUFFERS the frames are decoded into: Bink's own set until BinkRegisterFrameBuffers
+     *  names another. 0 when there is none. */
     frameBuffers: number;
+    /** The block that BinkOpen allocated for Bink's own set; BinkClose frees it. */
+    ownFrameBuffers: number;
+    /** frameDecodeCount when the program last had BinkCopyToBuffer hand it a frame. */
+    copiedFrame: number;
     /** An unusable plane was reported; the next frame would only repeat it. */
     frameBuffersFault: boolean;
     /** Frame offsets out of the file, bit 0 = key frame; null when the table was unreadable. */
@@ -482,6 +488,10 @@ function readTrackList(address: number, count: number): number[] {
     }
     return list;
 }
+
+/** A program that copied a frame out counts as one that copies them for this many decodes: it may
+ *  leave some out when it is late, and one that stops for good is back at the frame buffers. */
+const COPY_HOLDS_FRAMES = 30;
 
 /** bink.h: BinkStartAsyncThread takes 0 to 7. */
 const BINK_ASYNC_THREADS = 8;
@@ -711,9 +721,32 @@ export class BinkW32 implements IModule {
         return state?.surfacePtr && (state.format.bpp >> 3) === b.bytesPerPixel ? state : null;
     }
 
+    /**
+     * Whether the program draws the movie from its frame buffers. Bink has no other use for a
+     * registered set. Its own set is there for nearly every movie, and a program that has
+     * BinkCopyToBuffer hand it the frames does not look at it.
+     */
+    private showsFrameBuffers(s: BinkSession): boolean {
+        if (!s.frameBuffers) return false;
+        return s.frameBuffers !== s.ownFrameBuffers || s.frameDecodeCount - s.copiedFrame > COPY_HOLDS_FRAMES;
+    }
+
+    /** Give the movie the set that BinkOpen allocates; false when there is no memory for it. */
+    private openFrameBuffers(s: BinkSession): boolean {
+        const at = this.layout.frameBuffers;
+        if (at === null || s.openFlags & BINK_OPEN_NO_FRAME_BUFFERS) return true;
+        const need = binkFrameBuffersNeed(s.width, s.height, s.frameCount, (s.openFlags & BINK_OPEN_ALPHA) !== 0);
+        const set = this.process.memory.alloc(binkOwnFrameBuffersBytes(need), "HEAP", "rw", 16);
+        if (!set) return false;
+        const m = this.getMemory();
+        writeBinkOwnFrameBuffers(m, set, need);
+        this.writeU32(m, s.guestPtr + at, set);
+        s.frameBuffers = s.ownFrameBuffers = set;
+        return true;
+    }
+
     private hasAppManagedSink(s: BinkSession): boolean {
-        // Registered planes are drawn by the app: Bink has no other way to show them.
-        if (s.frameBuffers) return true;
+        if (this.showsFrameBuffers(s)) return true;
         // A BinkBuffer is presented by BinkBufferBlit; without a DirectDraw primary to draw
         // into, the video plane stands in for the window blit.
         const bb = this.binkBufferAt(s.destPtr);
@@ -733,8 +766,9 @@ export class BinkW32 implements IModule {
         if (bb && !this.binkBufferPrimary(bb)) {
             return { kind: "none", valid: false, note: "BinkBuffer without a DirectDraw primary" };
         }
-        if (s.frameBuffers) {
-            return { kind: "app_buffer", valid: true, width: s.width, height: s.height, note: "registered frame buffers" };
+        if (this.showsFrameBuffers(s)) {
+            return { kind: "app_buffer", valid: true, width: s.width, height: s.height,
+                note: s.frameBuffers === s.ownFrameBuffers ? "Bink's own frame buffers" : "registered frame buffers" };
         }
         if (s.explicitDdrawSurface?.surfacePtr) {
             return {
@@ -815,15 +849,16 @@ export class BinkW32 implements IModule {
     }
 
     /**
-     * Put the frame just decoded into the app's registered planes, the way Bink does: it writes
-     * the set FrameNum does not name and then turns FrameNum to it, so the previous picture
-     * stays whole. A set without a Y buffer is skipped — a one-frame clip has only the first.
+     * Put the frame just decoded into the frame buffers, the way Bink does: it writes the set
+     * FrameNum does not name and then turns FrameNum to it, so the previous picture stays
+     * whole. A set without a Y buffer is skipped — a one-frame clip has only the first.
+     * FrameNum turns with every frame, also when nobody looks at the planes: titles count along.
      */
     private fillFrameBuffers(s: BinkSession): void {
         const bfb = s.frameBuffers;
         if (!bfb) return;
-        const bgra = videoEngine.getFrameBgra(s.engineHandle);
-        if (!bgra) return;
+        const shown = this.showsFrameBuffers(s), bgra = shown ? videoEngine.getFrameBgra(s.engineHandle) : null;
+        if (shown && !bgra) return;
         const m = this.getMemory();
         if (!this.validateWritableSpan(bfb, BINKFRAMEBUFFERS_SIZE)) return this.reportFrameBufferFault(s, "the set itself", bfb);
 
@@ -837,15 +872,17 @@ export class BinkW32 implements IModule {
         const set = plane(current ^ 1, BinkPlane.Y) ? current ^ 1 : current;
         const y = plane(set, BinkPlane.Y);
         if (!y) return;
-        const cR = plane(set, BinkPlane.cR), cB = plane(set, BinkPlane.cB);
-        const a = s.openFlags & BINK_OPEN_ALPHA ? plane(set, BinkPlane.A) : null;
-        for (const [t, w, h] of [[y, g.yWidth, g.yHeight], [a, g.yWidth, g.yHeight],
-            [cR, g.cWidth, g.cHeight], [cB, g.cWidth, g.cHeight]] as const) {
-            if (t && (t.pitch < w || !this.validateWritableSpan(t.ptr, binkPlaneBytes(t, w, h)))) {
-                return this.reportFrameBufferFault(s, `a ${w}x${h} plane with pitch ${t.pitch}`, t.ptr);
+        if (bgra) {
+            const cR = plane(set, BinkPlane.cR), cB = plane(set, BinkPlane.cB);
+            const a = s.openFlags & BINK_OPEN_ALPHA ? plane(set, BinkPlane.A) : null;
+            for (const [t, w, h] of [[y, g.yWidth, g.yHeight], [a, g.yWidth, g.yHeight],
+                [cR, g.cWidth, g.cHeight], [cB, g.cWidth, g.cHeight]] as const) {
+                if (t && (t.pitch < w || !this.validateWritableSpan(t.ptr, binkPlaneBytes(t, w, h)))) {
+                    return this.reportFrameBufferFault(s, `a ${w}x${h} plane with pitch ${t.pitch}`, t.ptr);
+                }
             }
+            bgraToBinkPlanes(bgra, s.width, s.height, m, { y, cR, cB, a }, g);
         }
-        bgraToBinkPlanes(bgra, s.width, s.height, m, { y, cR, cB, a }, g);
         this.writeU32(m, bfb + BFB.FrameNum, set);
     }
 
@@ -853,7 +890,7 @@ export class BinkW32 implements IModule {
         if (s.frameBuffersFault) return;
         s.frameBuffersFault = true;
         Logger.warn(LogCategory.SYSTEM,
-            `[BINK] registered frame buffers of 0x${s.guestPtr.toString(16)}: ${what} at 0x${ptr.toString(16)} is not writable`);
+            `[BINK] frame buffers of 0x${s.guestPtr.toString(16)}: ${what} at 0x${ptr.toString(16)} is not writable`);
     }
 
     private buildFrameViews(s: BinkSession): VideoFrameViews {
@@ -1185,7 +1222,7 @@ export class BinkW32 implements IModule {
         this.writeU32(m, guestPtr + L.frameRateDiv, frameRateDiv);
         this.writeU32(m, guestPtr + L.openFlags, openFlags);
 
-        this.sessions.set(guestPtr, {
+        const session: BinkSession = {
             guestPtr, engineHandle: -1,
             width, height, frameCount: frames, fps,
             lastFrameMs: 0, paused: false, loggedCopy: false, eof: true,
@@ -1202,9 +1239,14 @@ export class BinkW32 implements IModule {
             sound: newBinkSound(parsed.audioTracks ? 0 : null),
             ioSize: options.ioSize,
             frameRate, frameRateDiv, openFlags,
-            frameBuffers: 0, frameBuffersFault: false, frameIndex: null, ioSuspended: 0,
+            frameBuffers: 0, ownFrameBuffers: 0, copiedFrame: -Infinity, frameBuffersFault: false, frameIndex: null, ioSuspended: 0,
             realtime: new BinkRealtimeRing(fps > 0 ? 1000 / fps : 1, fps),
-        });
+        };
+        if (!this.openFrameBuffers(session)) {
+            this.process.memory.free(guestPtr);
+            return 0;
+        }
+        this.sessions.set(guestPtr, session);
         Logger.log(LogCategory.SYSTEM,
             `BinkOpen(${label}) → 0x${guestPtr.toString(16)} SKIPPED as a finished stream ` +
             `(${width}×${height}, ${sourceFrames} source frames)`);
@@ -1640,10 +1682,17 @@ export class BinkW32 implements IModule {
                     sound: newBinkSound(played[0] ?? null),
                     ioSize:  options.ioSize,
                     frameRate, frameRateDiv, openFlags,
-                    frameBuffers: 0, frameBuffersFault: false, ioSuspended: 0,
+                    frameBuffers: 0, ownFrameBuffers: 0, copiedFrame: -Infinity, frameBuffersFault: false, ioSuspended: 0,
                     frameIndex: header ? readBinkFrameIndex(bytes, header) : null,
                     realtime: new BinkRealtimeRing(1000 * frameRateDiv / frameRate, frameRate / frameRateDiv),
                 };
+
+                if (!this.openFrameBuffers(session)) {
+                    Logger.error(LogCategory.SYSTEM, `BinkOpen(${label}): no memory for the frame buffers of ${info.width}×${info.height}`);
+                    process.memory.free(guestPtr);
+                    videoEngine.close(engineHandle);
+                    return 0;
+                }
 
                 // Wire up audio SAB for sync pacing
                 const sab = videoEngine.getAudioSab(engineHandle);
@@ -1771,20 +1820,8 @@ export class BinkW32 implements IModule {
             }
             this._logApi(bink, "GetFrameBuffersInfo", `out=0x${out.toString(16)}`);
 
-            const m = this.getMemory();
-            const g = binkPlaneGeometry(s.width, s.height);
-            // Two sets, so the previous picture survives a decode; a one-frame clip has no next.
-            const sets = s.frameCount === 1 ? 1 : 2;
-            m.fill(0, out, out + BFB.Frames + sets * (planeOffset(1, 0) - planeOffset(0, 0)));
-            this.writeU32(m, out + BFB.TotalFrames, sets);
-            this.writeU32(m, out + BFB.YABufferWidth, g.yWidth);
-            this.writeU32(m, out + BFB.YABufferHeight, g.yHeight);
-            this.writeU32(m, out + BFB.cRcBBufferWidth, g.cWidth);
-            this.writeU32(m, out + BFB.cRcBBufferHeight, g.cHeight);
-            for (let set = 0; set < sets; set++) {
-                for (const p of [BinkPlane.Y, BinkPlane.cR, BinkPlane.cB]) this.writeU32(m, out + planeOffset(set, p), 1);
-                if (s.openFlags & BINK_OPEN_ALPHA) this.writeU32(m, out + planeOffset(set, BinkPlane.A), 1);
-            }
+            describeBinkFrameBuffers(this.getMemory(), out,
+                binkFrameBuffersNeed(s.width, s.height, s.frameCount, (s.openFlags & BINK_OPEN_ALPHA) !== 0));
             return 0;
         };
 
@@ -1898,6 +1935,7 @@ export class BinkW32 implements IModule {
             const s = this.sessions.get(bink);
             if (!s || s.engineHandle < 0 || !destPtr) return 0;
             this._logApi(bink, "CopyToBuffer", `dest=0x${destPtr.toString(16)} pitch=${pitch}`);
+            s.copiedFrame = s.frameDecodeCount;
 
             const { surf, destBpp, copyWidth, rows, destSurface } = this.getCopyGeometry(
                 s, destPtr, pitch, destH, destX, destY, this.lastSurfaceBpp, rawFlags,
@@ -2028,6 +2066,7 @@ export class BinkW32 implements IModule {
             const s = this.sessions.get(bink);
             if (!s || s.engineHandle < 0 || !destPtr) return 0;
             this._logApi(bink, "CopyToBufferRect", `dest=0x${destPtr.toString(16)} pitch=${pitch}`);
+            s.copiedFrame = s.frameDecodeCount;
 
             const clipH = Math.min(srcH2, destH - destY, s.height - srcT);
             const clipW = Math.min(srcW, s.width - srcL);
@@ -2223,6 +2262,7 @@ export class BinkW32 implements IModule {
             (self as any).postMessage({ type: 'video_end' });
             System.getInstance().videoRouting.closeSession("bink", bink);
             process.memory.free(s.guestPtr);
+            if (s.ownFrameBuffers) process.memory.free(s.ownFrameBuffers);
             this.sessions.delete(bink);
             this.apiCallLog.delete(bink);
             Logger.log(LogCategory.SYSTEM, `BinkClose(0x${bink.toString(16)}): closed`);
