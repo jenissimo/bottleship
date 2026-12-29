@@ -39,7 +39,8 @@
  * Question 2 is answered by ApiCoverageIndex — the same scan `validate-signatures` and
  * the api-census use — so this tool cannot drift from the repo's own idea of what is
  * implemented. Where that scan could not follow a module's export-table merge it says
- * so, and the affected verdicts are printed as UNCERTAIN rather than as fact.
+ * so, and the affected verdicts are printed as UNCERTAIN rather than as fact. The C and C++
+ * runtime modules are started and asked instead (crt-module-exports.ts).
  *
  * Usage:
  *   bun tools/preflight-imports.ts <bundle.wgb | directory> [--json] [--dll kernel32]
@@ -57,6 +58,8 @@ import { parsePeImports, isPeImage } from "../packages/formats/src/pe";
 import { resolveThunkedDllAlias } from "../src/worker/core/dll-aliases";
 import { trapsUnknownImport } from "../src/worker/core/pe-import-binding";
 import { ApiCoverageIndex } from "../src/worker/tools/api-coverage";
+import { LogCategory, Logger, LogLevel } from "../src/worker/core/logger";
+import type { CrtModuleExports } from "./crt-module-exports";
 import { deriveStackCleanupFromMangledName } from "../src/worker/core/thunking/msvc-mangling";
 
 const REPO = resolve(import.meta.dir, "..");
@@ -90,6 +93,8 @@ interface ArityTables {
     byDll: Map<string, Set<string>>;
     /** DLLs that have an *.api.ts descriptor — the set getArgCount's cross-module step walks. */
     descriptorDlls: Set<string>;
+    /** What the C and C++ runtime modules say themselves. The loader points an import straight at a variable. */
+    runtime: CrtModuleExports;
 }
 
 /**
@@ -220,15 +225,9 @@ async function loadKnownNames(): Promise<ArityTables> {
         }
     }
 
-    // Data exports have no arity to know — the loader points the IAT straight at the
-    // variable and never generates a stub, so they must not read as unbindable.
-    for (const file of walk(join(REPO, "src", "worker", "modules"))) {
-        if (!file.endsWith(".ts")) continue;
-        const text = readFileSync(file, "utf8");
-        for (const m of text.matchAll(/registerDataExport\(\s*"([^"]+)"\s*,\s*"([^"]+)"/g)) {
-            add(m[1], m[2]);
-        }
-    }
+    // The modules write to the log while they load, and stdout is the report.
+    Logger.setCategoryLevel(LogCategory.SYSTEM, LogLevel.WARN);
+    const { crtModuleExports } = await import("./crt-module-exports");
 
     for (const file of walk(join(REPO, "tools", "reference", "win32"))) {
         if (!file.endsWith(".json")) continue;
@@ -239,7 +238,7 @@ async function loadKnownNames(): Promise<ArityTables> {
             add(mod, String(fn.name).replace(/^_/, "").replace(/@\d+$/, ""));
         }
     }
-    return { byDll: known, descriptorDlls };
+    return { byDll: known, descriptorDlls, runtime: crtModuleExports() };
 }
 
 /**
@@ -495,11 +494,12 @@ async function main(): Promise<void> {
                 // them makes preflight claim a bundle is clean, then the real loader
                 // dies on the first unknown ordinal (Painkiller: oleaut32 ordinal 150).
                 const func = entry.name ?? (entry.ordinal === undefined ? undefined : `ord_${entry.ordinal}`);
-                if (!func) continue;
+                if (!func || tables.runtime.variables.get(mod)?.has(func)) continue;
                 if (isBindable(tables, mod, func)) {
                     // Without a descriptor the name binds through the win32 reference alone:
                     // there is no HLE module at all, so the loader synthesizes a stub and
                     // nothing answers it (xinput imported by ordinal).
+                    if (tables.runtime.handlers.get(mod)?.has(func)) continue;
                     noteUnimplemented(coverage, unimplemented, importedMod, mod, func, name, hasDescriptor ? otherForms(tables, mod, func) : []);
                     continue;
                 }

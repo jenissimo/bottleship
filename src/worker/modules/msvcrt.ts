@@ -21,7 +21,7 @@ import { VfsFileHandle, type VirtualFileSystem } from "../runtime/filesystem/vfs
 import {
     fpuGetST, fpuPop, fpuPush,
     getFpuControlWord, setFpuControlWord, getFpuStatusWord, setFpuStatusWord,
-    msvcControlWordFromX87, msvcStatusWordFromX87, x87ControlWordFromMsvc, MSVC_MCW_DN,
+    msvcControlWordFromX87, msvcStatusWordFromX87, x87ControlWordFromMsvc, MSVC_EM_DENORMAL, MSVC_MCW_DN,
 } from "../core/fpu-helper";
 import { getCPU, getMemory } from "../core/thunking/thunk-utils";
 import { int64Argument, returnInt64 } from "./crt-int64";
@@ -65,6 +65,7 @@ import { commitClosedFile, registerCrtPathExports } from "./crt-path";
 import { registerCrtSeh3Exports } from "./crt-seh3";
 import { registerCrtCheckedCopyExports } from "./crt-checked-copy";
 import { crtErrorText, CRT_ERROR_BUFFER_UNITS, registerCrtErrorTextExports } from "./crt-error-text";
+import { changeCrtLocale, crtLocaleName, LC_COLLATE, LC_CTYPE, LC_TIME } from "./crt-locale";
 import { allocateCrtGuestData, crtGuestDataAddress, type CrtGuestDataField, CRT_LOCALE_UNITS } from "./crt-guest-data";
 import { registerCrtNumberTextExports } from "./crt-number-text";
 import { registerCrtVc8Exports } from "./crt-vc8";
@@ -682,7 +683,8 @@ export class Msvcrt implements IModule {
         exports["floor"] = (ctx, mem, args) => this.floor(args[0] ?? 0, args[1] ?? 0);
         exports["_isnan"] = (ctx, mem, args) => this.isnan(args[0] ?? 0, args[1] ?? 0);
         exports["_finite"] = (ctx, mem, args) => this.finite(args[0] ?? 0, args[1] ?? 0);
-        exports["_controlfp"] = (ctx, mem, args) => this.controlfp(args[0] ?? 0, args[1] ?? 0);
+        // Unlike _control87, it leaves the mask of the denormal exception alone.
+        exports["_controlfp"] = (ctx, mem, args) => this.controlfp(args[0] ?? 0, (args[1] ?? 0) & ~MSVC_EM_DENORMAL);
         exports["_control87"] = (ctx, mem, args) => this.controlfp(args[0] ?? 0, args[1] ?? 0);
         // _clearfp returns the status it is about to clear, in the CRT's layout — a caller that
         // reads the flags THEN clears them in one call gets nothing from a constant 0.
@@ -774,16 +776,24 @@ export class Msvcrt implements IModule {
             process: this.process,
             writeCString: (p, v) => this.writeCString(p, v),
             setErrno: (e) => { this.setErrno(e); },
-            hasCLocale: () => this.currentLocale === "C",
+            hasCLocale: () => this.localeOf(LC_CTYPE) === "C",
             caseLowerTableAddr: () => this.caseLowerTableAddr,
             caseUpperTableAddr: () => this.caseUpperTableAddr,
         });
-        exports["setlocale"] = (ctx, mem, args) => this.setlocale(args[1] ? this.readCString(args[1], CRT_LOCALE_UNITS) : "");
+        exports["setlocale"] = (ctx, mem, args) => {
+            const name = this.setlocale(args[0] ?? 0, args[1] ? this.readCString(args[1], CRT_LOCALE_UNITS) : "");
+            if (name === null) return 0;
+            if (!this.localeAddr || this.readCString(this.localeAddr, CRT_LOCALE_UNITS) !== name) {
+                this.localeAddr = this.process.memory.alloc(name.length + 1, "THUNK_DATA", "rw");
+                this.writeCString(this.localeAddr, name);
+            }
+            return this.localeAddr >>> 0;
+        };
         exports["_wsetlocale"] = (ctx, mem, args) => {
-            this.setlocale(args[1] ? this.readWString(args[1], CRT_LOCALE_UNITS - 1) : "");
-            const name = this.guestData("wideLocale");
-            this.writeWString(name, this.currentLocale, CRT_LOCALE_UNITS);
-            return name;
+            const name = this.setlocale(args[0] ?? 0, args[1] ? this.readWString(args[1], CRT_LOCALE_UNITS - 1) : "");
+            if (name === null) return 0;
+            this.writeWString(this.guestData("wideLocale"), name, CRT_LOCALE_UNITS);
+            return this.guestData("wideLocale");
         };
         exports["localeconv"] = () => this.localeconv();
 
@@ -1038,7 +1048,7 @@ export class Msvcrt implements IModule {
         // --- String formatting ---
         registerMsvcrtTimeLocaleExports(exports, {
             alloc: size => this.malloc(size),
-            hasCLocale: () => this.currentLocale === "C",
+            timeLocale: () => this.localeOf(LC_TIME),
             timezoneName: isDst => { this.timezoneState!.tzset(); return this.timezoneState!.name(isDst); },
             setErrno: value => { this.setErrno(value); },
         });
@@ -1357,7 +1367,7 @@ export class Msvcrt implements IModule {
         for (let i = 0x41; i <= 0x5a; i++) lower[i] = i + 0x20; // 'A'..'Z' -> 'a'..'z'
         for (let i = 0x61; i <= 0x7a; i++) upper[i] = i - 0x20; // 'a'..'z' -> 'A'..'Z'
 
-        const localeActive = this.currentLocale !== "" && this.currentLocale.toUpperCase() !== "C";
+        const localeActive = this.localeOf(LC_CTYPE).toUpperCase() !== "C";
         if (localeActive) {
             try {
                 const dec = getCodePageDecoder(EmulatorConfig.getInstance().ansiCodePage);
@@ -3057,7 +3067,7 @@ export class Msvcrt implements IModule {
     private localeAddr = 0;
     /** The C++ library's locale view of the CRT's current locale (VC6 _Locinfo). */
     getCppLocaleSnapshot(): Vc6LocaleSnapshot {
-        if (this.currentLocale !== "C") {
+        if (this.localeOf(LC_COLLATE) !== "C" || this.localeOf(LC_CTYPE) !== "C") {
             throw new Error(`msvcrt: non-C locale snapshot is not implemented (${this.currentLocale})`);
         }
         this.ensureRuntimeStorage();
@@ -3066,24 +3076,23 @@ export class Msvcrt implements IModule {
     }
 
     private currentLocale = "C";
-    /** An empty name leaves the locale as it is. */
-    private setlocale(requested: string): number {
-        if (requested.length > 0) {
-            this.currentLocale = requested;
-            const newAddr = this.process.memory.alloc(this.currentLocale.length + 1, "THUNK_DATA", "rw");
-            if (newAddr) {
-                this.localeAddr = newAddr;
-                this.writeCString(this.localeAddr, this.currentLocale);
-            }
-        }
-        if (!this.localeAddr) {
-            this.localeAddr = this.process.memory.alloc(this.currentLocale.length + 1, "THUNK_DATA", "rw");
-            this.writeCString(this.localeAddr, this.currentLocale);
-        }
+    private localeOf(category: number): string { return crtLocaleName(this.currentLocale, category); }
+    /** The code page of LC_CTYPE; 0 in the "C" locale. */
+    private localeCodePage(): number { return this.localeOf(LC_CTYPE) === "C" ? 0 : EmulatorConfig.getInstance().ansiCodePage; }
+
+    /**
+     * The name of the category after the change, or null when it is refused. An empty name means the default of
+     * the user in Windows; here it leaves the locale as it is, because only LC_CTYPE and LC_TIME have an effect.
+     */
+    private setlocale(category: number, requested: string): string | null {
+        if (category >>> 0 > LC_TIME) { this.setErrno(22); return null; } // EINVAL
+        const next = requested ? changeCrtLocale(this.currentLocale, category, requested) : this.currentLocale;
+        if (next === null) return null;
+        this.currentLocale = next;
         // A locale change flips tolower/toupper's 0x80-0xFF range between ASCII-only ("C")
         // and the ANSI codepage's case-folding — rebuild the shared LUTs (stub + JS read them).
         this.buildCaseTables();
-        return this.localeAddr >>> 0;
+        return this.localeOf(category);
     }
 
     /**
@@ -3568,7 +3577,7 @@ export class Msvcrt implements IModule {
             return ch;
         }
         if (stream.eof) return failure;
-        const codePage = this.currentLocale === 'C' ? 0 : EmulatorConfig.getInstance().ansiCodePage;
+        const codePage = this.localeCodePage();
         const textByte = () => this.nextByte(stream);
         const readValue = function* (self: Msvcrt): Generator<number, number, Uint8Array> {
             const first = yield* textByte();
@@ -3699,7 +3708,7 @@ export class Msvcrt implements IModule {
 
     /** Wide characters are stored as they are in a binary stream and converted by the locale in a text one. */
     private writeWide(units: Uint16Array, filePtr: number, result: number, failure: number): number | Promise<ThunkResult> {
-        const codePage = this.currentLocale === 'C' ? 0 : EmulatorConfig.getInstance().ansiCodePage;
+        const codePage = this.localeCodePage();
         return this.writeWhole(filePtr, (stream) => {
             if (!stream.text) return new Uint8Array(units.buffer, units.byteOffset, units.byteLength);
             const bytes: number[] = [];
@@ -3761,7 +3770,7 @@ export class Msvcrt implements IModule {
         if (!stream) { this.setErrno(filePtr ? 9 : 22); return 0xffff; }
         const code = ch & 0xffff;
         if (code === 0xffff || !stream.wideRead || stream.ungetWide !== undefined || !(stream.handle.access & 0x80000000)) return 0xffff;
-        if (stream.text && !encodeCrtFileChar(code, this.currentLocale === 'C' ? 0 : EmulatorConfig.getInstance().ansiCodePage)) {
+        if (stream.text && !encodeCrtFileChar(code, this.localeCodePage())) {
             this.setErrno(42);
             return 0xffff;
         }
@@ -3974,8 +3983,7 @@ export class Msvcrt implements IModule {
         let pos = stream.handle.position - this.bufferedBytes(stream);
         if (stream.ungetChar >= 0) pos--;
         if (stream.ungetWide !== undefined) {
-            const bytes = stream.text ? encodeCrtFileChar(stream.ungetWide,
-                this.currentLocale === "C" ? 0 : EmulatorConfig.getInstance().ansiCodePage) : new Uint8Array(2);
+            const bytes = stream.text ? encodeCrtFileChar(stream.ungetWide, this.localeCodePage()) : new Uint8Array(2);
             if (!bytes) return NaN;
             pos -= bytes.length + (stream.text && stream.ungetWide === 10 ? 1 : 0);
         }
