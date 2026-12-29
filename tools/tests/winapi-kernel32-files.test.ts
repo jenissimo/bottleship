@@ -114,6 +114,19 @@ describe("files by name", () => {
             expect(answers()).toEqual([5, 5, 5]);
         });
 
+        test("a directory is found by its own name, and the root of a drive only when it holds the game", () => {
+            const names = ["C:", "C:.", ".", "C:\\", "C:\\\\", "\\", "G:\\"], search = () => names.map(name => found(name).join());
+            expect(search()).toEqual(["", "", "", "", "", "", ""]);
+            files.programDir = "C:\\";
+            expect(search()).toEqual(["Game", "Game", "Game", "Game", "Game", "Game", ""]);
+            expect(found("")).toEqual([]);
+            expect(found("C:\\*")).toEqual(found("*"));
+            expect(found("C:\\*")).toContain("Setup.exe");
+            expect(rig.call("SetCurrentDirectoryW", wide("Data"))).toBe(1);
+            files.programDir = "C:\\Data\\";
+            expect(search()).toEqual(["Data", "Data", "Data", "", "", "", ""]);
+        });
+
         test.each(Object.entries(REFUSED))("%s says what is wrong with a name", async (name, errors) => {
             const result = name === "FindFirstFileW" || name === "GetFileAttributesW" ? NONE : 0;
             for (const [path, error] of Object.entries(errors)) {

@@ -54,7 +54,13 @@ export const matchesMask = (mask: string, name: string): boolean => matches(expr
 /** What the pattern finds, or the error when that is nothing. */
 function search(files: VirtualFileSystem, pattern: string): VfsEntry[] | number {
     const cut = /[^\\/:]*$/.exec(pattern)!.index, given = pattern.slice(0, cut), mask = pattern.slice(cut);
-    const one = mask !== "" && !/[*?]/.test(mask), path = files.resolvePath(pattern);
+    // "C:" is the current directory of the drive, and Windows finds that by its own name.
+    const one = mask ? !/[*?]/.test(mask) : /^[A-Za-z]:$/.test(given), path = files.resolvePath(pattern);
+    // The root of a drive has no name to be found by. A game in it takes the root for its own folder and expects to find
+    // that; some go through the parents of a path until they find one.
+    if (pattern && (one || !mask) && isDriveRoot(path) && path.toLowerCase() === files.programDir.toLowerCase()) {
+        return [{ path, name: "Game", kind: "dir", size: 0, source: "rom" }];
+    }
     // Most programs ask for one file this way, only to see whether it exists.
     const entry = one && !isDriveRoot(path) ? files.statEntry(path) ?? files.statVirtualSystemFile(path) : null;
     if (entry) return [entry];
