@@ -12,6 +12,8 @@ import { OpenGLFrameInput } from "./opengl-types";
 import type { GLWorkExecutorAudit } from "../../../modules/opengl32/work-digest";
 import { mapBlendFactor, mapCompareFunc, mapStencilOp } from "./gl-state-map";
 import { OpenGLPipelineConfig, pipelineConfigKey, polygonOffsetDepthBias } from "./opengl-pipeline-factory";
+import { RecentModules } from "../shared/shader-modules";
+import { STIPPLE_ROWS, stippledShader, stippleName } from "../../../modules/opengl32/polygon-stipple";
 import { ProgramRenderer, type TextureSource } from "./program-renderer";
 import { TextureStore, type DrawTexture } from "./texture-store";
 import { EmulatorConfig } from "../../../core/emulator-config-manager";
@@ -41,7 +43,7 @@ import {
     COMBINER_SRC_CONSTANT, COMBINER_SRC_PRIMARY, COMBINER_SRC_PREVIOUS,
     COMBINER_OP_ONE_MINUS_SRC_COLOR, COMBINER_OP_SRC_ALPHA, COMBINER_OP_ONE_MINUS_SRC_ALPHA,
     CF_CLEAR_R, CF_CLEAR_G, CF_CLEAR_B, CF_CLEAR_A, CF_CLEAR_DEPTH,
-    DF_DEPTH_TEST, DF_DEPTH_MASK, DF_BLEND, DF_ALPHA_TEST, DF_CULL, DF_FOG,
+    DF_DEPTH_TEST, DF_DEPTH_MASK, DF_BLEND, DF_ALPHA_TEST, DF_CULL, DF_FOG, DF_POLYGON_STIPPLE,
     DF_COLOR_MASK_R, DF_COLOR_MASK_G, DF_COLOR_MASK_B, DF_COLOR_MASK_A, DF_STENCIL_TEST, DF_SCISSOR,
 } from "../../../modules/opengl32/context";
 import {
@@ -106,6 +108,8 @@ const UNIFORM_BLOCK_SIZE = 176;
 const FORMAT_SHIFT = 24;
 const DEPTH_FORMAT: GPUTextureFormat = "depth24plus-stencil8";
 
+const MAX_STIPPLED_PIPELINES = 64;
+
 export class OpenGLBackendExecutor {
     /** Called when a frame with program draws was not drawn, or not as a whole: the front has to send the objects again. */
     onObjectsLost: (() => void) | null = null;
@@ -150,6 +154,9 @@ export class OpenGLBackendExecutor {
     private bindGroupLayout: GPUBindGroupLayout | null = null;
     private pipelineLayout: GPUPipelineLayout | null = null;
     private readonly pipelineCache = new Map<string, GPURenderPipeline>();
+    /** Pipelines with a stipple pattern, of which a program can have a new one for every draw. */
+    private readonly stippledPipelines = new Map<string, GPURenderPipeline>();
+    private readonly stippledModules = new RecentModules<GPUShaderModule>();
 
     private copyTexBindGroupLayout: GPUBindGroupLayout | null = null;
     private copyTexPipeline: GPURenderPipeline | null = null;
@@ -208,7 +215,7 @@ export class OpenGLBackendExecutor {
                 this.bindGroupLayout = null;
                 this.pipelineLayout = null;
                 this.programs = null;
-                this.pipelineCache.clear();
+                this.dropPipelines();
                 this.textures = null;
                 this.resetCopyTexResources();
                 this.bindGroupCache.clear();
@@ -488,7 +495,10 @@ export class OpenGLBackendExecutor {
                         stencilZPass: I[i + CI_STENCIL_ZPASS] >>> 0,
                     };
 
-                    const pipeline = this.getOrCreatePipeline(device, pipelineCfg);
+                    const behind = I[i + CI_VERT_OFFSET] + vertCount * VERT_FLOATS;
+                    const stipple = (flags & DF_POLYGON_STIPPLE) !== 0
+                        ? new Int32Array(input.vertArena.buffer, input.vertArena.byteOffset + behind * 4, STIPPLE_ROWS) : null;
+                    const pipeline = this.getOrCreatePipeline(device, pipelineCfg, stipple, scale, guestH);
                     const bindGroup = this.getOrCreateBindGroup(device, sampler0, view0, sampler1, view1);
                     const pass = beginDrawPass();
                     if (!this.applyScissor(pass, I, i, flags, guestW, guestH, scale, renderW, renderH)) break;
@@ -686,7 +696,7 @@ export class OpenGLBackendExecutor {
         this.textures?.destroy();
         this.textures = null;
         this.bindGroupCache.clear();
-        this.pipelineCache.clear();
+        this.dropPipelines();
 
         if (this.whiteTexture) {
             this.whiteTexture.destroy();
@@ -777,7 +787,7 @@ export class OpenGLBackendExecutor {
         }
 
         if (!sameFormat) {
-            this.pipelineCache.clear();
+            this.dropPipelines();
             this.bindGroupCache.clear();
         }
 
@@ -1318,10 +1328,21 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         return bindGroup;
     }
 
-    private getOrCreatePipeline(device: GPUDevice, cfg: OpenGLPipelineConfig): GPURenderPipeline {
-        const key = pipelineConfigKey(cfg);
-        const cached = this.pipelineCache.get(key);
+    private dropPipelines(): void {
+        this.pipelineCache.clear();
+        this.stippledPipelines.clear();
+        this.stippledModules.clear();
+    }
+
+    private getOrCreatePipeline(device: GPUDevice, cfg: OpenGLPipelineConfig, stipple: Int32Array | null, scale: number, guestH: number): GPURenderPipeline {
+        const cache = stipple ? this.stippledPipelines : this.pipelineCache;
+        const pattern = stipple ? stippleName(stipple, scale, guestH) : "", key = pipelineConfigKey(cfg) + pattern;
+        const cached = cache.get(key);
         if (cached) return cached;
+        if (stipple && cache.size >= MAX_STIPPLED_PIPELINES) cache.clear();
+        const module = stipple
+            ? this.stippledModules.get(pattern, () => device.createShaderModule({ code: stippledShader(this.buildShaderCode(), stipple, scale, guestH) }))
+            : this.shaderModule!;
 
         const colorWriteMask =
             (cfg.colorMaskR ? GPUColorWrite.RED : 0) |
@@ -1363,7 +1384,7 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         const pipeline = device.createRenderPipeline({
             layout: this.pipelineLayout!,
             vertex: {
-                module: this.shaderModule!,
+                module,
                 entryPoint: "vs_main",
                 buffers: [{
                     arrayStride: VERTEX_BYTE_STRIDE,
@@ -1378,7 +1399,7 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
                 }],
             },
             fragment: {
-                module: this.shaderModule!,
+                module,
                 entryPoint: "fs_main",
                 targets: [{
                     format: this.targetFormat ?? "bgra8unorm",
@@ -1404,7 +1425,7 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
                 stencilWriteMask: cfg.stencilTest ? (cfg.stencilWriteMask >>> 0) : 0,
             },
         });
-        this.pipelineCache.set(key, pipeline);
+        cache.set(key, pipeline);
         return pipeline;
     }
 

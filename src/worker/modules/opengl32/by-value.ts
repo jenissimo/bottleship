@@ -17,6 +17,12 @@ export function bitsToF64(low: number, high: number): number {
     return view.getFloat64(0, true);
 }
 
+/** A float as the dword of an argument. */
+export function f32ToBits(value: number): number {
+    view.setFloat32(0, value, true);
+    return view.getUint32(0, true);
+}
+
 export function pushF64(args: number[], value: number): void {
     view.setFloat64(0, value, true);
     args.push(view.getUint32(0, true), view.getUint32(4, true));

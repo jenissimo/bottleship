@@ -2,7 +2,7 @@
  * GLU32 — OpenGL Utility Library
  *
  * Implements gluPerspective, gluOrtho2D, gluLookAt, gluBuild2DMipmaps,
- * gluProject, gluUnProject, and quadric/error stubs.
+ * gluScaleImage, gluProject, gluUnProject and quadrics.
  *
  * All matrix functions operate on the opengl32 context's current matrix stack.
  */
@@ -17,9 +17,14 @@ import type { OpenGL32 } from "./opengl32";
 import { bitsToF64, pushF64 } from "./opengl32/by-value";
 import { maxTextureSize } from "./opengl32/capabilities";
 import { canConvert, decodePixels, pixelError, unpackStore } from "./opengl32/client-pixels";
-import { GL_INVALID_ENUM } from "./opengl32/constants";
+import { GL_COMPILE, GL_INVALID_ENUM, GL_INVALID_OPERATION } from "./opengl32/constants";
 import { boundTextureStorageId, mat4Multiply } from "./opengl32/context";
+import {
+    cylinder, disk, drawQuadric, GLU_FILL, GLU_FLAT, GLU_INSIDE, GLU_LINE, GLU_NONE, GLU_OUTSIDE, GLU_POINT, GLU_SILHOUETTE, GLU_SMOOTH, sphere, type GluQuadric, type QuadricSurface,
+} from "./opengl32/glu-quadrics";
+import { GLU_INVALID_ENUM, GLU_INVALID_VALUE, scaleImage } from "./opengl32/glu-scale-image";
 import { halveTexels, scaleTexels } from "./opengl32/mipmaps";
+import { fail } from "./opengl32/objects";
 import { applyInternalFormatComponents, resolveTexImage2DInternalFormat, textureObject } from "./opengl32/texture";
 import { imageTargetOf, sidesOf } from "./opengl32/texture-object";
 
@@ -74,6 +79,12 @@ function multiplyCurrentMatrix(process: Process, temp: Float32Array): void {
     const gl32 = process.getModule("opengl32") as OpenGL32 | undefined;
     const ctx = gl32?.getContext();
     if (!ctx) return;
+    if (ctx.immediateMode) { fail(ctx, GL_INVALID_OPERATION); return; }
+    if (ctx.compilingList !== null && !ctx.replayingList) {
+        // For a list this is the glMultMatrix that GLU calls.
+        ctx.compilingCommands.push({ fn: "glMultMatrixf", args: [0], data: new Uint8Array(temp.slice().buffer), pointers: [0, 0] });
+        if (ctx.compilingListMode === GL_COMPILE) return;
+    }
     const cur = ctx.currentMatrix();
     const result = new Float32Array(16);
     mat4Multiply(result, cur, temp);
@@ -88,28 +99,39 @@ function nearestTextureSize(size: number, largest: number): number {
     return Math.min(size >= lower * 1.5 ? lower * 2 : lower, largest);
 }
 
-const GLU_INVALID_ENUM = 100900;
-const GLU_INVALID_VALUE = 100901;
 const GLU_INVALID_OPERATION = 100904;
+const GLU_ERROR = 100103;
+const GLU_VERSION = 100800, GLU_EXTENSIONS = 100801;
 // ---- GLU error strings ----
 
 const GLU_ERRORS: Record<number, string> = {
     0: "no error",
-    0x0500: "invalid enum",
+    0x0500: "invalid enumerant",
     0x0501: "invalid value",
     0x0502: "invalid operation",
     0x0503: "stack overflow",
     0x0504: "stack underflow",
     0x0505: "out of memory",
+    [GLU_INVALID_ENUM]: "invalid enumerant",
+    [GLU_INVALID_VALUE]: "invalid value",
+    100902: "out of memory",
 };
+
+/** A text for the program, which ends with a zero. */
+function keepText(process: Process, text: string): number {
+    const at = process.memory.alloc(text.length + 1), mem = process.getCurrentMemory();
+    for (let i = 0; i < text.length; i++) mem[at + i] = text.charCodeAt(i);
+    mem[at + text.length] = 0;
+    return at;
+}
 
 // ---- Quadric state ----
 
-export interface GluQuadric {
-    normals: number;
-    texture: boolean;
-    orientation: number;
-    drawStyle: number;
+const NEW_QUADRIC: Readonly<GluQuadric> = { normals: GLU_SMOOTH, texture: false, orientation: GLU_OUTSIDE, drawStyle: GLU_FILL };
+
+function quadricError(name: string, error: number): 0 {
+    Logger.warn(LogCategory.SYSTEM, `GLU32: ${name}: ${GLU_ERRORS[error]}`);
+    return 0;
 }
 
 export interface GluState {
@@ -132,7 +154,9 @@ export function captureGluState(): GluState {
 export function restoreGluState(state: GluState): void {
     quadrics.clear();
     for (const [id, q] of state.quadrics) {
-        quadrics.set(id, { normals: q.normals, texture: q.texture, orientation: q.orientation, drawStyle: q.drawStyle });
+        // Before quadrics were drawn, a new one had numbers that mean nothing or something else in GLU.
+        const isUntouched = q.orientation !== GLU_OUTSIDE && q.orientation !== GLU_INSIDE && q.normals === GLU_FLAT;
+        quadrics.set(id, { normals: isUntouched ? GLU_SMOOTH : q.normals, texture: q.texture, orientation: q.orientation, drawStyle: q.drawStyle });
     }
     nextQuadricId = state.nextQuadricId;
 }
@@ -197,6 +221,8 @@ export class Glu32 implements IModule {
             const radFovy = fovy * (Math.PI / 180);
             const f = 1.0 / Math.tan(radFovy / 2);
             const nf = zNear - zFar;
+            // Without a frustum GLU leaves the matrix alone.
+            if (nf === 0 || aspect === 0 || Math.sin(radFovy / 2) === 0) return 0;
 
             _tempMat.fill(0);
             _tempMat[0] = f / aspect;
@@ -305,9 +331,9 @@ export class Glu32 implements IModule {
             return 0;
         };
         // ==================== gluScaleImage ====================
-        this.exports["gluScaleImage"] = () => {
-            Logger.verbose(LogCategory.SYSTEM, "GLU32: gluScaleImage stub");
-            return 0;
+        this.exports["gluScaleImage"] = (_ctx, _mem, args) => {
+            const ctx = (process.getModule("opengl32") as OpenGL32 | undefined)?.getContext();
+            return ctx ? scaleImage(ctx, args) : 0;
         };
 
         // ==================== gluProject ====================
@@ -429,74 +455,60 @@ export class Glu32 implements IModule {
         // ==================== Quadric Objects ====================
         this.exports["gluNewQuadric"] = () => {
             const id = nextQuadricId++;
-            quadrics.set(id, { normals: 0x186A1 /* GLU_SMOOTH */, texture: false, orientation: 0x186A2, drawStyle: 0x186A4 });
+            quadrics.set(id, { ...NEW_QUADRIC });
             return id;
         };
         this.exports["gluDeleteQuadric"] = (_ctx, _mem, args) => { quadrics.delete(args[0] >>> 0); return 0; };
-        this.exports["gluQuadricNormals"] = (_ctx, _mem, args) => {
-            const q = quadrics.get(args[0] >>> 0);
-            if (q) q.normals = args[1] >>> 0;
-            return 0;
+        const setQuadric = (name: string, values: readonly number[], set: (quadric: GluQuadric, value: number) => void): void => {
+            this.exports[name] = (_ctx, _mem, args) => {
+                const quadric = quadrics.get(args[0] >>> 0), value = args[1] >>> 0;
+                if (!quadric) return 0;
+                if (!values.includes(value)) return quadricError(name, GLU_INVALID_ENUM);
+                set(quadric, value);
+                return 0;
+            };
         };
+        setQuadric("gluQuadricNormals", [GLU_SMOOTH, GLU_FLAT, GLU_NONE], (quadric, value) => { quadric.normals = value; });
+        setQuadric("gluQuadricOrientation", [GLU_OUTSIDE, GLU_INSIDE], (quadric, value) => { quadric.orientation = value; });
+        setQuadric("gluQuadricDrawStyle", [GLU_POINT, GLU_LINE, GLU_FILL, GLU_SILHOUETTE], (quadric, value) => { quadric.drawStyle = value; });
         this.exports["gluQuadricTexture"] = (_ctx, _mem, args) => {
-            const q = quadrics.get(args[0] >>> 0);
-            if (q) q.texture = !!(args[1]);
+            const quadric = quadrics.get(args[0] >>> 0);
+            if (quadric) quadric.texture = (args[1] & 0xFF) !== 0;
             return 0;
         };
-        this.exports["gluQuadricOrientation"] = (_ctx, _mem, args) => {
-            const q = quadrics.get(args[0] >>> 0);
-            if (q) q.orientation = args[1] >>> 0;
-            return 0;
-        };
-        this.exports["gluQuadricDrawStyle"] = (_ctx, _mem, args) => {
-            const q = quadrics.get(args[0] >>> 0);
-            if (q) q.drawStyle = args[1] >>> 0;
-            return 0;
-        };
+        // Errors of quadrics go to the log only.
+        setQuadric("gluQuadricCallback", [GLU_ERROR], () => {});
 
-        // Quadric drawing — stubs (would need to emit glBegin/glVertex/glEnd calls)
-        this.exports["gluSphere"] = () => {
-            Logger.verbose(LogCategory.SYSTEM, "GLU32: gluSphere stub");
-            return 0;
+        const drawsQuadric = (name: string, surface: (args: number[]) => QuadricSurface | null): void => {
+            this.exports[name] = (sysCtx, mem, args) => {
+                const quadric = quadrics.get(args[0] >>> 0), gl = process.getModule("opengl32") as OpenGL32 | undefined;
+                if (!quadric || !gl) return 0;
+                const shape = surface(args);
+                if (!shape) return quadricError(name, GLU_INVALID_VALUE);
+                drawQuadric(gl.exports, sysCtx, mem, quadric, shape);
+                return 0;
+            };
         };
-        this.exports["gluCylinder"] = () => {
-            Logger.verbose(LogCategory.SYSTEM, "GLU32: gluCylinder stub");
-            return 0;
-        };
-        this.exports["gluDisk"] = () => {
-            Logger.verbose(LogCategory.SYSTEM, "GLU32: gluDisk stub");
-            return 0;
-        };
-        this.exports["gluPartialDisk"] = () => {
-            Logger.verbose(LogCategory.SYSTEM, "GLU32: gluPartialDisk stub");
-            return 0;
-        };
+        drawsQuadric("gluSphere", args => sphere(readF64(args, 1), args[3] | 0, args[4] | 0));
+        drawsQuadric("gluCylinder", args => cylinder(readF64(args, 1), readF64(args, 3), readF64(args, 5), args[7] | 0, args[8] | 0));
+        drawsQuadric("gluDisk", args => disk(readF64(args, 1), readF64(args, 3), args[5] | 0, args[6] | 0, 0, 360));
+        drawsQuadric("gluPartialDisk", args => disk(readF64(args, 1), readF64(args, 3), args[5] | 0, args[6] | 0, readF64(args, 7), readF64(args, 9)));
 
         // ==================== Error/String ====================
         this.exports["gluErrorString"] = (_ctx, _mem, args) => {
             const error = args[0] >>> 0;
             let ptr = this.errorStringPtrs.get(error);
-            if (!ptr) {
-                const str = GLU_ERRORS[error] || "unknown error";
-                ptr = process.memory.alloc(str.length + 1);
-                const mem = process.getCurrentMemory();
-                for (let ii = 0; ii < str.length; ii++) mem[ptr + ii] = str.charCodeAt(ii);
-                mem[ptr + str.length] = 0;
-                this.errorStringPtrs.set(error, ptr);
-            }
+            if (!GLU_ERRORS[error]) return 0;
+            if (!ptr) this.errorStringPtrs.set(error, ptr = keepText(process, GLU_ERRORS[error]));
             return ptr;
         };
 
         this.exports["gluGetString"] = (_ctx, _mem, args) => {
-            const name = args[0] >>> 0;
-            if (!this.gluStringPtr) {
-                const str = "1.2.2.0 Microsoft Corporation";
-                this.gluStringPtr = process.memory.alloc(str.length + 1);
-                const mem = process.getCurrentMemory();
-                for (let ii = 0; ii < str.length; ii++) mem[this.gluStringPtr + ii] = str.charCodeAt(ii);
-                mem[this.gluStringPtr + str.length] = 0;
-            }
-            return this.gluStringPtr;
+            const name = args[0] >>> 0, version = "1.2.2.0 Microsoft Corporation";
+            if (name !== GLU_VERSION && name !== GLU_EXTENSIONS) return 0;
+            if (!this.gluStringPtr) this.gluStringPtr = keepText(process, version);
+            // There are no extensions, and the end of the version is an empty text.
+            return this.gluStringPtr + (name === GLU_EXTENSIONS ? version.length : 0);
         };
 
         // ==================== NURBS stubs ====================

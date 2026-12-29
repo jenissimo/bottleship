@@ -10,7 +10,7 @@ import {
     CF_ALPHA_REF, CF_FOG_R, CF_FOG_G, CF_FOG_B, CF_FOG_A, CF_FOG_DENSITY, CF_FOG_START, CF_FOG_END,
     CF_DEPTH_RANGE_NEAR, CF_DEPTH_RANGE_FAR, CF_POLYGON_OFFSET_FACTOR, CF_POLYGON_OFFSET_UNITS,
     DF_DEPTH_TEST, DF_DEPTH_MASK, DF_BLEND, DF_ALPHA_TEST, DF_CULL, DF_FOG,
-    DF_COLOR_MASK_R, DF_COLOR_MASK_G, DF_COLOR_MASK_B, DF_COLOR_MASK_A, DF_STENCIL_TEST, DF_SCISSOR,
+    DF_COLOR_MASK_R, DF_COLOR_MASK_G, DF_COLOR_MASK_B, DF_COLOR_MASK_A, DF_STENCIL_TEST, DF_SCISSOR, DF_POLYGON_STIPPLE,
     writeTexEnvSlots, boundTextureStorageId, applyColorMaterial,
 } from "./context";
 import {
@@ -21,6 +21,7 @@ import {
 } from "./constants";
 import { bitsToF32, bitsToF64 } from "./by-value";
 import { selectDraw } from "./selection";
+import { isStippled, STIPPLE_ROWS, writeStippleRows } from "./polygon-stipple";
 import { transformTextureCoordinates } from "./texture-coordinates";
 import { TextureTarget } from "./texture-object";
 import { Logger, LogCategory } from "../../core/logger";
@@ -319,7 +320,18 @@ function drawStateEqual(i32: Int32Array, f32: Float32Array, a: number, b: number
 /** Cube maps and the other targets need a program. */
 const TEXTURES_2D = 1 << TextureTarget.D2;
 
-function pushGLDrawCommand(ctx: OpenGLContext, mode: number, vertOffset: number, vertCount: number, capture?: GLDrawEmissionCapture): void {
+/** Changes the record of a draw before it can join the one in front of it; i and f are where it begins. */
+export type DrawChange = (ctx: OpenGLContext, i32: Int32Array, f32: Float32Array, i: number, f: number) => void;
+
+/** Puts the rows of the stipple pattern behind the last vertices of the arena. */
+function keepStipple(ctx: OpenGLContext): void {
+    const { vertArena: arena } = ctx, vertices = Math.ceil(STIPPLE_ROWS / VERT_FLOATS);
+    arena.reserve(vertices);
+    writeStippleRows(ctx, new Int32Array(arena.data.buffer, arena.data.byteOffset), arena.used);
+    arena.used += vertices * VERT_FLOATS;
+}
+
+function pushGLDrawCommand(ctx: OpenGLContext, mode: number, vertOffset: number, vertCount: number, capture?: GLDrawEmissionCapture, change?: DrawChange): void {
     // GL_SELECT and GL_FEEDBACK do not touch the framebuffer (GL 1.3 §5.2). A picking
     // pass re-renders the whole scene, so rasterizing it would overwrite the frame the
     // guest just presented.
@@ -343,6 +355,10 @@ function pushGLDrawCommand(ctx: OpenGLContext, mode: number, vertOffset: number,
     if (ctx.colorMaskA) flags |= DF_COLOR_MASK_A;
     if (en.has(GL_STENCIL_TEST)) flags |= DF_STENCIL_TEST;
     if (en.has(0x0C11)) flags |= DF_SCISSOR;
+    if (mode >= GL_TRIANGLES && !change && isStippled(ctx)) {
+        flags |= DF_POLYGON_STIPPLE;
+        keepStipple(ctx);
+    }
 
     const stream = ctx.commands;
     const idx = stream.alloc(GLDrawCommandType.DRAW);
@@ -397,6 +413,7 @@ function pushGLDrawCommand(ctx: OpenGLContext, mode: number, vertOffset: number,
     const offsetFill = en.has(GL_POLYGON_OFFSET_FILL);
     F[f + CF_POLYGON_OFFSET_FACTOR] = offsetFill ? ctx.polygonOffsetFactor : 0;
     F[f + CF_POLYGON_OFFSET_UNITS] = offsetFill ? ctx.polygonOffsetUnits : 0;
+    change?.(ctx, I, F, i, f);
 
     ctx.frameSnapshot.vertexCount += vertCount;
 
@@ -458,6 +475,12 @@ export function emitArenaDraw(
     if (!preTransformed) transformFlatVerts(ctx, arena.data, base, count);
 
     pushGLDrawCommand(ctx, mode, base, count, capture);
+}
+
+/** Publishes triangles whose vertices have everything already: clip coordinates, colours and the coordinates of both units. */
+export function emitFinishedTriangles(ctx: OpenGLContext, base: number, count: number, change: DrawChange): void {
+    ctx.vertArena.used = base + count * VERT_FLOATS;
+    pushGLDrawCommand(ctx, GL_TRIANGLES, base, count, captureGLDrawEmissionIfArmed(ctx, base, count), change);
 }
 
 /** For pre-baked display list items — data is already triangle-assembled, apply texgen + transform now */
