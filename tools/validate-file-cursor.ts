@@ -12,7 +12,7 @@
  *
  *   1. OWNERSHIP — `<something>Handle.position` may only be touched by the layers that
  *      implement the file object: the VFS itself, and the two handle layers that wrap it
- *      for the guest (kernel32's FileHandleWrapper, the CRTs FILE-star/fd tables). Anywhere
+ *      for the guest (kernel32's FileObject, the CRTs FILE-star/fd tables). Anywhere
  *      else, take your own cursor (`vfs.duplicateHandle`) or use the offset-taking API.
  *
  *   2. A PINNED NUMBER OF MUTATION SITES — the hazard is two paths advancing the same
@@ -47,7 +47,7 @@ const SRC = join(ROOT, "src");
  * The file-object layers. These IMPLEMENT the cursor, so they are the only places its
  * representation may be touched directly.
  *   vfs.ts        — the file object itself (open/read/write/setPosition).
- *   file-io.ts    — kernel32 FileHandleWrapper: the Win32 HANDLE layer.
+ *   file-io.ts    — kernel32 file handles: the Win32 HANDLE layer.
  *   msvcrt/crtdll — the CRT FILE-star/fd tables: the C stream layer.
  */
 const OWNERS = new Set([

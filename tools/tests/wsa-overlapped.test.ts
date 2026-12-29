@@ -7,6 +7,7 @@ import { encodeDatagram, decodeDatagram, parseIpv6, PROTO_UDP6 } from "../../src
 import { Process } from "../../src/worker/core/process";
 import { System } from "../../src/worker/core/system";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
+import { FileObject } from "../../src/worker/winapi/kernel32/file-object";
 const disposers: Array<() => void> = [];
 afterEach(() => { for (const fn of disposers.splice(0).reverse()) fn(); });
 const tick = async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); };
@@ -659,13 +660,13 @@ describe("Winsock legacy receive and TransmitFile", () => {
     function file(h: ReturnType<typeof fixture>, data: Uint8Array, delayed = false) {
         const vfs = System.getInstance().fileSystem, handle = { kind: "file" as const, path: "C:\\transmit.dat",
             position: 3, access: 0x80000000, source: "rom" as const };
-        const resource = { vfsHandle: handle, get position() { return handle.position; }, get size() { return data.length; } };
+        const resource = new FileObject(handle), size = spyOn(vfs, "getFileSize").mockReturnValue(data.length);
         const reads: number[] = []; let complete!: () => void;
         const copy = (cursor: typeof handle, count: number) => { const out = data.slice(cursor.position, cursor.position + count); cursor.position += out.length; return out; };
-        const get = spyOn(System.getInstance().resourceProvider, "getFileHandle").mockImplementation(id => id === 0x51000 ? resource : undefined);
+        const get = spyOn(System.getInstance().resourceProvider, "getFileHandle").mockImplementation(id => id === 0x51000 ? resource : null);
         const sync = spyOn(vfs, "readSync").mockImplementation((cursor, length) => { reads.push(length); return delayed ? null : copy(cursor as typeof handle, length); });
         const async = spyOn(vfs, "read").mockImplementation((cursor, length) => new Promise(resolve => { complete = () => resolve(copy(cursor as typeof handle, length)); }));
-        disposers.push(() => { get.mockRestore(); sync.mockRestore(); async.mockRestore(); });
+        disposers.push(() => { get.mockRestore(); size.mockRestore(); sync.mockRestore(); async.mockRestore(); });
         h.memory()[0x1000] = 72; h.memory()[0x1100] = 84;
         h.set(0x100, 0x1000); h.set(0x104, 1); h.set(0x108, 0x1100); h.set(0x10c, 1);
         return { handle, reads, complete: () => complete() };

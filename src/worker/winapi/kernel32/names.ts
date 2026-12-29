@@ -25,9 +25,15 @@ export function giveName(guest: FileGuest, buffer: number, capacity: number, nam
 
 export const isDriveRoot = (path: string): boolean => /^[A-Za-z]:\\?$/.test(path);
 
-/** What is at a resolved path. The storage has no entry for the root of a drive. */
-export const entryAt = (files: VirtualFileSystem, path: string): VfsEntry | null =>
-    isDriveRoot(path) ? { path, name: "", kind: "dir", size: 0, source: "overlay" } : files.statEntry(path);
+/** What is at a resolved path. The storage has no entry for the root of a drive and for a shipped directory without files. */
+export const entryAt = (files: VirtualFileSystem, path: string): VfsEntry | null => (isDriveRoot(path) ? null : files.statEntry(path)) ??
+    (files.directoryExists(path) ? { path, name: path.slice(path.lastIndexOf("\\") + 1), kind: "dir", size: 0, source: "rom" } : null);
+
+/** A resolved path no longer tells it. */
+export const endsWithBackslash = (name: string): boolean => /[\\/]\s*$/.test(name);
+
+/** The backslash says that the name is one of a directory, and the entry is a file: ERROR_DIRECTORY. */
+export const isFileAsDirectory = (name: string, entry: VfsEntry | null): boolean => entry?.kind === "file" && endsWithBackslash(name);
 
 function useCodePage(ansi: boolean) {
     return (): number => {

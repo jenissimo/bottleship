@@ -135,8 +135,8 @@
  * KNOWN GAP: `Init` reports success and the slots clear the error. The offline classes of
  * 1.100.2 leave an error behind every call, and their storage keeps files on the disk.
  *
- * KNOWN GAP: the sub-interfaces of the 2015 releases carry arity only, except for GetGalaxyID.
- * The same "0 is not a pointer" hazard applies to them.
+ * The translators of 2015 catch every exception and then return what they put into the result
+ * at their start: "", 0, -1 or the caller's buffer. That is what the slots of those tables answer.
  */
 
 import { Process } from '../../core/process';
@@ -230,26 +230,30 @@ const GALAXY_ID = sret(8), EMPTY = str(''), INT64: SlotReturn = { kind: 'int64' 
 /** galaxy::api::IUser — UserTranslator vftable 0x102eb250, 13 slots. Slot 2 is GetGalaxyID in every release. */
 const IUser = offlineIface('IUser', [1, 0, 1, 0, 3, 2, 0, 1, 2, 0, 5, 1, 0], { 2: GALAXY_ID });
 /** galaxy::api::IFriends — FriendsTranslator vftable 0x102e9380, 9 slots. */
-const IFriends = iface('IFriends', [1, 0, 2, 3, 2, 2, 1, 0, 1]);
+const IFriends = offlineIface('IFriends', [1, 0, 2, 3, 2, 2, 1, 0, 1], { 1: EMPTY, 2: EMPTY, 3: EMPTY });
 /** galaxy::api::IMatchmaking — MatchmakingTranslator vftable 0x102e9bd4, 26 slots. */
-const IMatchmaking = iface('IMatchmaking', [
+const MATCHMAKING_2015_ANSWERS = { 6: GALAXY_ID, 11: GALAXY_ID, 13: EMPTY, 18: EMPTY, 23: GALAXY_ID };
+const IMatchmaking = offlineIface('IMatchmaking', [
     1, 2, 0, 3, 3, 2, 2, 2, 2, 2, 2, 4, 2, 3, 4, 2, 7, 3, 5, 4, 4, 9, 3, 3, 4, 6,
-]);
+], MATCHMAKING_2015_ANSWERS);
 /** galaxy::api::INetworking — NetworkingTranslator vftable 0x102ea668, 7 slots. */
-const INetworking = iface('INetworking', [1, 6, 5, 2, 5, 1, 2]);
+const INetworking = offlineIface('INetworking', [1, 6, 5, 2, 5, 1, 2], { 6: { kind: 'value', value: -1 } });
 /** galaxy::api::IStats — StatsTranslator vftable 0x102ea944, 24 slots. */
-const IStats = iface('IStats', [
+const STATS_2015_ANSWERS: Readonly<Record<number, SlotReturn>> = { 3: { kind: 'float' }, 12: EMPTY, 13: EMPTY, 16: EMPTY };
+const IStats = offlineIface('IStats', [
     1, 2, 3, 3, 2, 2, 4, 5, 1, 1, 0, 0, 1, 1, 1, 0, 1, 1, 1, 3, 5, 3, 4, 3,
-]);
+], STATS_2015_ANSWERS);
 /** The interfaces of the DLL linked in December 2015: vftables 0x1033247c, 0x1032fa7c, 0x1033083c and 0x1033170c. */
-const IUserDec2015 = offlineIface('IUserDec2015', [1, 0, 1, 1, 0, 3, 2, 0, 1, 2, 0, 5, 1, 0, 2, 3, 0, 1, 3, 2], { 2: GALAXY_ID });
-const IFriendsDec2015 = iface('IFriendsDec2015', [1, 0, 2, 2, 3, 0, 0, 2, 2, 1, 0, 1, 2, 4, 5]);
-const IMatchmakingDec2015 = iface('IMatchmakingDec2015', [
+const IUserDec2015 = offlineIface('IUserDec2015', [1, 0, 1, 1, 0, 3, 2, 0, 1, 2, 0, 5, 1, 0, 2, 3, 0, 1, 3, 2],
+    { 2: GALAXY_ID, 8: EMPTY, 16: EMPTY });
+const IFriendsDec2015 = offlineIface('IFriendsDec2015', [1, 0, 2, 2, 3, 0, 0, 2, 2, 1, 0, 1, 2, 4, 5],
+    { 1: EMPTY, 3: EMPTY, 4: EMPTY, 7: GALAXY_ID });
+const IMatchmakingDec2015 = offlineIface('IMatchmakingDec2015', [
     1, 2, 0, 3, 3, 2, 2, 2, 2, 2, 2, 4, 2, 3, 4, 2, 7, 3, 5, 4, 4, 9, 3, 3, 4, 6, 5, 7,
-]);
-const IStatsDec2015 = iface('IStatsDec2015', [
+], MATCHMAKING_2015_ANSWERS);
+const IStatsDec2015 = offlineIface('IStatsDec2015', [
     1, 2, 3, 3, 2, 2, 4, 5, 1, 1, 0, 0, 1, 1, 1, 0, 1, 3, 1, 1, 3, 5, 3, 4, 7, 3, 5, 1, 1, 4, 3, 3,
-]);
+], STATS_2015_ANSWERS);
 /**
  * galaxy::api::IListenerRegistrar — GalaxyPeer.dll vftable 0x1055048c, 3 slots.
  * Slot 1 Register(ListenerType, IGalaxyListener*) / slot 2 Unregister, two pushed args

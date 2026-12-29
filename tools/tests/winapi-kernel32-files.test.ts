@@ -3,17 +3,16 @@
  * https://learn.microsoft.com/en-us/windows/win32/fileio/file-management-functions
  */
 import { afterAll, beforeEach, describe, expect, test } from "bun:test";
-import type { ZipArchive, ZipEntry } from "@bottleship/formats/zip";
 import { EmulatorConfig } from "../../src/worker/core/emulator-config-manager";
 import { setFileApisAnsi } from "../../src/worker/modules/kernel32/file-io-strings";
 import { FILE_NOTIFY_CHANGE_ATTRIBUTES, setFsChangeListener } from "../../src/worker/runtime/filesystem/fs-change";
-import { VirtualFileSystem } from "../../src/worker/runtime/filesystem/vfs";
+import type { VirtualFileSystem } from "../../src/worker/runtime/filesystem/vfs";
 import { matchesMask } from "../../src/worker/winapi/kernel32/find";
 import { WHOLE_FILE_BYTES } from "../../src/worker/winapi/kernel32/moves";
 import { installFakeOpfs } from "./fixtures/fake-opfs";
 import { guestRigs, type GuestRig } from "./helpers/both-abis";
+import { contents, mount, mountShipped } from "./helpers/shipped-files";
 
-const GENERIC_READ = 0x80000000, OPEN_EXISTING = 3;
 const DIRECTORY = 0x10, FILE = 0x20, NONE = 0xffffffff;
 
 /** What a bundle has shipped. */
@@ -25,42 +24,17 @@ const REFUSED: Record<string, Record<string, number>> = {
         "": 3, "C:\\": 5, "G:\\": 5, "C:": 5, "Data": 183, "Data\\": 183, "Setup.exe": 183, "No\\a": 3, "Setup.exe\\a": 3,
         "a*": 123, "a|": 123, "No\\a*": 3, "*\\a": 123,
     },
-    RemoveDirectoryW: { "": 3, "Data": 145, "Setup.exe": 267, "No": 2, "No\\a": 3, "Setup.exe\\a": 3, "a*": 123 },
-    SetCurrentDirectoryW: { "": 123, "Setup.exe": 267, "No": 2, "No\\a": 3, "Setup.exe\\a": 3, "a*": 123, "No\\a*": 3, "*\\a": 123 },
-    GetFileAttributesW: { "": 3, "No": 2, "No\\a": 3, "Setup.exe\\a": 3, "*.exe": 123, "a|b": 123, "No\\*": 3, "*\\a": 123, "No\\*\\a": 3 },
-    SetFileAttributesW: { "": 3, "No": 2, "*.exe": 123 },
+    RemoveDirectoryW: { "Setup.exe\\": 267, "": 3, "Data": 145, "Setup.exe": 267, "No": 2, "No\\a": 3, "Setup.exe\\a": 3, "a*": 123 },
+    SetCurrentDirectoryW: { "Setup.exe\\": 267, "": 123, "Setup.exe": 267, "No": 2, "No\\a": 3, "Setup.exe\\a": 3, "a*": 123, "No\\a*": 3, "*\\a": 123 },
+    GetFileAttributesW: { "Setup.exe\\": 267, "No\\": 2, "": 3, "No": 2, "No\\a": 3, "Setup.exe\\a": 3, "*.exe": 123, "a|b": 123, "No\\*": 3, "*\\a": 123, "No\\*\\a": 3 },
+    SetFileAttributesW: { "Setup.exe\\": 267, "": 3, "No": 2, "*.exe": 123 },
     FindFirstFileW: {
         "": 3, "C:\\": 2, "Data\\": 2, "Data\\Deep\\": 2, "Data\\*.zz": 2, "No": 2, "No\\": 3, "No\\*": 3, "No\\a": 3, "No\\a\\*": 3,
         "Setup.exe\\": 267, "Setup.exe\\*": 267, "Setup.exe\\a": 267, "Setup.exe\\a\\*": 3, "Setup.exe\\a\\b": 3,
         "*\\a": 123, "*\\*": 123, "No\\*\\a": 3, "Data\\a|b": 123,
     },
-    DeleteFileW: { "": 3, "C:\\": 5, "Data": 5, "No": 2, "No\\a": 3, "Setup.exe\\a": 3, "Data\\*.zz": 123, "Data\\?.txt": 123, "No\\*": 3 },
+    DeleteFileW: { "Setup.exe\\": 267, "Data\\": 5, "": 3, "C:\\": 5, "Data": 5, "No": 2, "No\\a": 3, "Setup.exe\\a": 3, "Data\\*.zz": 123, "Data\\?.txt": 123, "No\\*": 3 },
 };
-
-function mount(files: VirtualFileSystem): void {
-    const entries = Object.entries(SHIPPED).map(([name, bytes]): [string, ZipEntry] =>
-        [name, { name, compressedSize: bytes.length, uncompressedSize: bytes.length, compression: 0, localHeaderOffset: 0, isDirectory: false }]);
-    files.mountRom({
-        readEntry: async (entry: ZipEntry) => Uint8Array.from(SHIPPED[entry.name]!), readEntryRangeSync: () => null,
-    } as unknown as ZipArchive, "", new Map(entries));
-}
-
-async function mounted(gameId: string): Promise<VirtualFileSystem> {
-    const files = new VirtualFileSystem();
-    await files.initOverlay(gameId);
-    await files.ensureOverlayIndex();
-    mount(files);
-    files.setCurrentDirectory("C:\\");
-    return files;
-}
-
-async function contents(files: VirtualFileSystem, path: string): Promise<number[] | undefined> {
-    const entry = files.statEntry(path), handle = entry && files.openSync(path, GENERIC_READ, OPEN_EXISTING);
-    if (!handle) return undefined;
-    const bytes = new Uint8Array(entry.size);
-    expect(await files.readInto(handle, bytes, 0, bytes.length)).toBe(bytes.length);
-    return [...bytes];
-}
 
 describe("the mask of FindFirstFile", () => {
     test.each([
@@ -86,7 +60,7 @@ describe("files by name", () => {
         config.ansiCodePage = 1252;
         setFileApisAnsi(true);
         installFakeOpfs();
-        files = await mounted("test:winapi-files-" + ++games);
+        files = await mountShipped("test:winapi-files-" + ++games, SHIPPED);
     });
     afterAll(() => {
         Object.assign(config, { ansiCodePage, oemCodePage });
@@ -129,6 +103,15 @@ describe("files by name", () => {
             expect(failure("CreateDirectoryW", wide("Saves"), 0)).toEqual([0, 183]);
             expect(failure("CreateDirectoryW", 0, 0)).toEqual([0, 3]);
             expect(failure("SetCurrentDirectoryW", 0)).toEqual([0, 87]);
+        });
+
+        test("the root of a drive that holds the game is a directory like the folder of any other", () => {
+            const answers = () => [".///", "c:\\", "G:\\"].map(name => failure("CreateDirectoryW", wide(name), 0)[1]);
+            expect(answers()).toEqual([5, 5, 5]);
+            files.programDir = "C:\\";
+            expect(answers()).toEqual([183, 183, 5]);
+            files.programDir = "C:\\Game\\";
+            expect(answers()).toEqual([5, 5, 5]);
         });
 
         test.each(Object.entries(REFUSED))("%s says what is wrong with a name", async (name, errors) => {
@@ -277,6 +260,7 @@ describe("files by name", () => {
             expect(await contents(files, "Copy.exe")).toEqual([1, 2, 3]);
             for (const [source, target, error] of [
                 ["Nothing", "Copy.exe", 2], ["Data", "Copy.exe", 5], ["Setup.exe", "Data", 5], ["Setup.exe", "Nowhere\\x", 3], ["Setup.exe", "SETUP.EXE", 32],
+                ["Setup.exe\\", "Copy.exe", 267], ["Setup.exe", "New\\", 267], ["Setup.exe", "Data\\b.txt\\", 267], ["Setup.exe", "Data\\", 3], ["Nothing", "", 2], ["Setup.exe", "", 3],
             ] as const) expect(await rig.finish("CopyFileW", wide(source), wide(target), 0)).toEqual({ result: 0, error });
             expect(await contents(files, "Setup.exe")).toEqual([1, 2, 3]);
         });
@@ -303,6 +287,7 @@ describe("files by name", () => {
             for (const [source, target, flags, error] of [
                 ["Nothing", "x", 2, 2], ["Nowhere\\Nothing", "x", 2, 3], ["Data", "Other", 2, 50], ["Setup.exe", "x", 4, 50],
                 ["Setup.exe", "D:\\x", 0, 17], ["Setup.exe", "Data", 1, 5], ["Setup.exe", "Nowhere\\x", 2, 3],
+                ["Setup.exe\\", "x", 2, 267], ["Nothing", "", 2, 2],
             ] as const) expect(await rig.finish("MoveFileExW", wide(source), wide(target), flags)).toEqual({ result: 0, error });
             expect(await contents(files, "Setup.exe")).toEqual([1, 2, 3]);
         });
@@ -341,7 +326,7 @@ describe("files by name", () => {
             await files.replaceFile("Large.dat", large);
             expect(await rig.finish("MoveFileW", wide("Large.dat"), wide("Moved.dat"))).toEqual({ result: 1, error: 0 });
             expect(files.statEntry("Large.dat")).toBeNull();
-            const moved = new Uint8Array(large.length), handle = files.openSync("Moved.dat", GENERIC_READ, OPEN_EXISTING)!;
+            const moved = new Uint8Array(large.length), handle = files.openSync("Moved.dat", 0x80000000, 3)!;
             expect(await files.readInto(handle, moved, 0, moved.length)).toBe(large.length);
             expect(Buffer.compare(moved, large)).toBe(0);
 
@@ -365,8 +350,8 @@ describe("files by name", () => {
             let gone = false;
             files.write = (...args) => { if (gone) after.push("write"); return write.apply(files, args); };
             files.deleteFile = path => { if (gone) after.push("delete"); return deleteFile.call(files, path); };
-            if (edge === "readInto") files.readInto = async (...args) => { const count = await readInto.apply(files, args); mount(files); gone = true; return count; };
-            else files.flushFile = async () => { mount(files); gone = true; throw new DOMException("full", "QuotaExceededError"); };
+            if (edge === "readInto") files.readInto = async (...args) => { const count = await readInto.apply(files, args); mount(files, SHIPPED); gone = true; return count; };
+            else files.flushFile = async () => { mount(files, SHIPPED); gone = true; throw new DOMException("full", "QuotaExceededError"); };
             expect(await rig.finish("CopyFileW", wide("Large.dat"), wide("Copy.dat"), 0)).toEqual({ result: 0, error: 995 });
             expect(after).toEqual([]);
         });

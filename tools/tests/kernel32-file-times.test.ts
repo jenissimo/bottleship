@@ -14,6 +14,8 @@ import { System } from "../../src/worker/core/system";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { exports as fileIo } from "../../src/worker/modules/kernel32/file-io";
 import { exports as time } from "../../src/worker/modules/kernel32/time/time";
+import type { X86Context } from "../../src/worker/core/thunking/thunk-dispatcher";
+import { FileObject } from "../../src/worker/winapi/kernel32/file-object";
 import type { VfsEntry } from "../../src/worker/runtime/filesystem/vfs";
 import { VFS_FILETIME, VFS_FILE_TIME_UNIX_SECONDS } from "../../src/worker/runtime/filesystem/file-time";
 
@@ -30,6 +32,9 @@ const ZONE = "Asia/Tokyo";
 const SHIPPED_FILETIME = (BigInt(SHIPPED - 9 * 3600) + 11644473600n) * 10_000_000n;
 const map: VfsEntry = { path: "C:\\Mods\\mp_castle.map", name: "mp_castle.map", kind: "file", size: 3214482, source: "rom", modified: SHIPPED };
 const SAVE_HANDLE = 0x50004, MAP_HANDLE = 0x50008;
+
+const opened = ({ path, source }: VfsEntry) => new FileObject({ kind: "file", path, position: 0, access: 0x80000000, source });
+const ctx = null as unknown as X86Context;
 
 let mem: Uint8Array;
 let view: DataView;
@@ -72,8 +77,7 @@ describe("kernel32 file times", () => {
             registerKernelObject: (o: unknown) => { objects.set(next += 4, o); return next; },
             getKernelObject: (h: number) => objects.get(h),
             unregisterKernelObject: (h: number) => objects.delete(h),
-            getFileHandle: (h: number) => h === SAVE_HANDLE ? { vfsHandle: { path: save.path } }
-                : h === MAP_HANDLE ? { vfsHandle: { path: map.path } } : null,
+            getFileHandle: (h: number) => h === SAVE_HANDLE ? opened(save) : h === MAP_HANDLE ? opened(map) : null,
         };
         restore.push(() => { system.resourceProvider = rp; });
     });
@@ -111,7 +115,7 @@ describe("kernel32 file times", () => {
     });
 
     test("GetFileTime reports the same instant as the find data", () => {
-        expect(time["GetFileTime"]!(null as any, mem, [SAVE_HANDLE, FT_OUT, FT_OUT + 8, FT_OUT + 16])).toBe(1);
+        expect(fileIo["GetFileTime"]!(ctx, mem, [SAVE_HANDLE, FT_OUT, FT_OUT + 8, FT_OUT + 16])).toBe(1);
         expect([0, 8, 16].map((o) => view.getBigUint64(FT_OUT + o, true)))
             .toEqual([VFS_FILETIME, VFS_FILETIME, VFS_FILETIME]);
     });
@@ -121,7 +125,7 @@ describe("kernel32 file times", () => {
         expect(fileIo["FindFirstFileA"]!(null as any, mem, [PATH, FIND_DATA])).not.toBe(-1);
         expect(findTimes()).toEqual([SHIPPED_FILETIME, SHIPPED_FILETIME, SHIPPED_FILETIME]);
 
-        expect(time["GetFileTime"]!(null as any, mem, [MAP_HANDLE, FT_OUT, FT_OUT + 8, FT_OUT + 16])).toBe(1);
+        expect(fileIo["GetFileTime"]!(ctx, mem, [MAP_HANDLE, FT_OUT, FT_OUT + 8, FT_OUT + 16])).toBe(1);
         expect([0, 8, 16].map((o) => view.getBigUint64(FT_OUT + o, true)))
             .toEqual([SHIPPED_FILETIME, SHIPPED_FILETIME, SHIPPED_FILETIME]);
 
@@ -131,7 +135,7 @@ describe("kernel32 file times", () => {
     });
 
     test("the guest's local view of a ROM entry's time is the recorded reading", () => {
-        expect(time["GetFileTime"]!(null as any, mem, [MAP_HANDLE, 0, 0, FT_OUT])).toBe(1);
+        expect(fileIo["GetFileTime"]!(ctx, mem, [MAP_HANDLE, 0, 0, FT_OUT])).toBe(1);
         time["FileTimeToLocalFileTime"]!(null as any, mem, [FT_OUT, FT_OUT + 8]);
         expect(view.getBigUint64(FT_OUT + 8, true)).toBe((BigInt(SHIPPED) + 11644473600n) * 10_000_000n);
     });

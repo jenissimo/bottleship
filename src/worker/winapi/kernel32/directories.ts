@@ -1,6 +1,6 @@
 import { LogCategory, Logger } from "../../core/logger";
 import { ansiAndWide, fail, type SharedExports } from "../guest";
-import { INVALID_NAME, INVALID_PARAMETER, NOT_A_DIRECTORY, type FileGuest } from "./file-guest";
+import { INVALID_NAME, INVALID_PARAMETER, NOT_A_DIRECTORY, settle, type FileGuest } from "./file-guest";
 import { giveName, isDriveRoot, readName } from "./names";
 
 const createDirectory = (wide: boolean) => (guest: FileGuest, name: number): number => {
@@ -14,7 +14,7 @@ const createDirectory = (wide: boolean) => (guest: FileGuest, name: number): num
 const removeDirectory = (wide: boolean) => (guest: FileGuest, name: number): number => {
     const path = readName(guest, name, wide);
     if (path === undefined) return 0;
-    return guest.settle(guest.files.removeDirectory(path).then(result => {
+    return settle(guest, guest.files.removeDirectory(path).then(result => {
         Logger.log(LogCategory.KERNEL32, `RemoveDirectory("${path}") -> ${result.ok ? "OK" : result.error}`);
         return result.ok ? 0 : result.error;
     }));

@@ -13,6 +13,8 @@ import { exports as environment } from './environment';
 import { exports as error } from './error';
 import { exports as exception, resetPointerCookie } from './exception';
 import { exports as file_io, resetFileIoState } from './file-io';
+import { fileGuest32 } from '../../winapi/kernel32/file-guest32';
+import { deleteCondemned } from '../../winapi/kernel32/file-object';
 import { exports as fls, resetFlsState } from './fls';
 import { exports as fiber, resetFiberState } from './fiber';
 import { exports as locale } from './locale';
@@ -87,6 +89,8 @@ export class Kernel32 implements IModule {
         // Vista+ thread / process / system queries
         Object.assign(this.exports, vista_system);
     }
+
+    cleanupProcessFiles(): Promise<void> { return deleteCondemned(fileGuest32); }
 
     reset(): void {
         resetAtomTable();

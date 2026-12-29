@@ -30,6 +30,9 @@ export const IO_COMPLETION_ALL_ACCESS = 0x001f0003;
 export const IO_COMPLETION_MODIFY_STATE = 2;
 export interface HandleAttributes { readonly grantedAccess: number; readonly flags: number; }
 
+import type { ConsoleDeviceHandle } from "../../modules/kernel32/file-io-console";
+import type { FileObject } from "../../winapi/kernel32/file-object";
+
 export interface DirectoryFileHandle {
     readonly kind: "directory-file";
     readonly path: string;
@@ -585,7 +588,7 @@ export class SystemResourceProvider {
     /**
      * Register a file handle
      */
-    registerFileHandle(obj: any): number {
+    registerFileHandle(obj: FileObject | DirectoryFileHandle | ConsoleDeviceHandle): number {
         let handle: number;
         if (this.freeFileHandles.length > 0) {
             handle = this.freeFileHandles.shift()!;
@@ -597,6 +600,7 @@ export class SystemResourceProvider {
             this.nextFileHandle += 4;
         }
         this.fileHandles.create(handle, obj);
+        this.kernelObjectReferences.set(obj, this.kernelObjectReferenceCount(obj) + 1);
         this.handleAttributes.set(handle, { grantedAccess: 0x001f01ff, flags: 0 });
 
         Logger.verbose(LogCategory.RESOURCE, `Registered file handle=0x${handle.toString(16)}`);
@@ -606,7 +610,7 @@ export class SystemResourceProvider {
     /**
      * Get a file handle object
      */
-    getFileHandle(handle: number): any {
+    getFileHandle(handle: number): FileObject | ConsoleDeviceHandle | null {
         const file = this.fileHandles.getByHandle(handle);
         return file?.kind === "directory-file" ? null : file;
     }
@@ -619,11 +623,14 @@ export class SystemResourceProvider {
     /**
      * Unregister a file handle
      */
-    unregisterFileHandle(handle: number): any {
+    unregisterFileHandle(handle: number): FileObject | DirectoryFileHandle | ConsoleDeviceHandle | null {
         const obj = this.fileHandles.release(handle);
         if (obj !== null) this.handleAttributes.delete(handle >>> 0);
         if (obj !== null && obj !== undefined) {
             this.freeFileHandles.push(handle >>> 0);
+            const remaining = this.kernelObjectReferenceCount(obj) - 1;
+            if (remaining > 0) this.kernelObjectReferences.set(obj, remaining);
+            else this.kernelObjectReferences.delete(obj);
         }
         return obj;
     }
@@ -766,7 +773,7 @@ export class SystemResourceProvider {
         fill(this.userObjects, state.user);
         fill(this.fileHandles, state.file);
         this.kernelObjectReferences = new WeakMap();
-        for (const [, ref] of state.kernel) {
+        for (const [, ref] of [...state.kernel, ...state.file]) {
             const obj = object(ref);
             if (obj !== null && typeof obj === 'object') this.kernelObjectReferences.set(obj, (this.kernelObjectReferences.get(obj) ?? 0) + 1);
         }

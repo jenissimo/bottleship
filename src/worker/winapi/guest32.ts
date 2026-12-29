@@ -70,7 +70,7 @@ export class Guest32 implements Guest {
         return PARKED;
     }
 
-    private park(): number {
+    private sleep(): number {
         return this.defer({ value: 0, blockedNoSwitch: true, stackCleanup: this.cleanup });
     }
 
@@ -83,14 +83,14 @@ export class Guest32 implements Guest {
         }
         const result = kernel.waitForObjectsWithContext(
             handles, all, timeoutMs, this.memory.u32(call.esp), call.esp + 4 + cleanup, call, alertable);
-        return result === WAIT_BLOCKED_NO_SWITCH ? this.park() : result;
+        return result === WAIT_BLOCKED_NO_SWITCH ? this.sleep() : result;
     }
 
     waitForSection(section: number, event: number): number {
         const { call, cleanup, kernel } = this, returnAddress = this.memory.u32(call.esp);
         if (kernel.handsSectionsOver) kernel.enterCriticalSectionWithContext(section, event, returnAddress, call.esp + 4 + cleanup, call);
         else kernel.waitForCriticalSection(event, returnAddress, call);
-        return this.park();
+        return this.sleep();
     }
 }
 
@@ -99,10 +99,11 @@ export const guest32 = new Guest32();
 
 /** How the parameters of a shared function are read from the arguments of a stdcall. */
 export function argumentsOf32(signature: string) {
-    const { letters, places, args: slots } = parametersOf(signature);
+    const { letters, places, args: slots } = parametersOf(signature, 2);
     const at = (args: number[], i: number) => {
         switch (letters[i]) {
             case "i": return args[places[i]!]! | 0;
+            case "q": return (args[places[i]! + 1]! | 0) * 0x100000000 + (args[places[i]!]! >>> 0);
             case "M": return 0;
             default: return args[places[i]!]! >>> 0;
         }

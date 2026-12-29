@@ -43,6 +43,15 @@ const DOS_DEVICE_TARGETS: Record<string, string> = {
 
 const ENUMERATED_DOS_DEVICES = ["AUX", "CON", "NUL", "PRN", "C:", "D:"];
 
+/** The serial number of the volume that a full path or a drive letter names. */
+export function volumeSerialNumber(path: string): number {
+    switch (path[0]?.toUpperCase()) {
+        case "D": return 0x2D44_4344;
+        case "A": case "B": return 0x0A0B_0001;
+        default: return 0x4A62_6840;
+    }
+}
+
 const FILE_NAME_OPENED = 0x8;
 const VOLUME_NAME_GUID = 0x1;
 const VOLUME_NAME_NT = 0x2;
@@ -446,20 +455,18 @@ export function registerFileIoVolumeExports(exports: Record<string, ThunkImpleme
         let fileSystemName = "FAT32";
         let maxComponentLength = 255;
         let fileSystemFlags = FILE_CASE_SENSITIVE_SEARCH | FILE_CASE_PRESERVED_NAMES | FILE_UNICODE_ON_DISK | FILE_SUPPORTS_LONG_NAMES;
-        let volumeSerial = 0x4A62_6840; // Stable per-emulator serial
+        const volumeSerial = volumeSerialNumber(driveLetter);
 
         if (driveLetter === "D") {
             volumeName = System.getInstance().fileSystem.getCdVolumeLabel() ?? "BOTTLESHIP_CD";
             fileSystemName = "CDFS";
             maxComponentLength = 110;
             fileSystemFlags = FILE_CASE_PRESERVED_NAMES | FILE_UNICODE_ON_DISK | FILE_READ_ONLY_VOLUME;
-            volumeSerial = 0x2D44_4344; // "D-CD" style marker
         } else if (driveLetter === "A" || driveLetter === "B") {
             volumeName = "FLOPPY";
             fileSystemName = "FAT";
             maxComponentLength = 12;
             fileSystemFlags = FILE_CASE_PRESERVED_NAMES;
-            volumeSerial = 0x0A0B_0001;
         } else if (driveLetter !== "C") {
             Logger.warn(LogCategory.KERNEL32, `GetVolumeInformationA: drive ${driveLetter}: not found`);
             System.getInstance().scheduler.setLastError(ERROR_PATH_NOT_FOUND);
@@ -525,14 +532,13 @@ export function registerFileIoVolumeExports(exports: Record<string, ThunkImpleme
         let fileSystemName = "FAT32";
         let maxComponentLength = 255;
         let fileSystemFlags = FILE_CASE_SENSITIVE_SEARCH | FILE_CASE_PRESERVED_NAMES | FILE_UNICODE_ON_DISK | FILE_SUPPORTS_LONG_NAMES;
-        let volumeSerial = 0x4A62_6840;
+        const volumeSerial = volumeSerialNumber(driveLetter);
 
         if (driveLetter === "D") {
             volumeName = System.getInstance().fileSystem.getCdVolumeLabel() ?? "BOTTLESHIP_CD";
             fileSystemName = "CDFS";
             maxComponentLength = 110;
             fileSystemFlags = FILE_CASE_PRESERVED_NAMES | FILE_UNICODE_ON_DISK | FILE_READ_ONLY_VOLUME;
-            volumeSerial = 0x2D44_4344;
         }
 
         const writeWideOut = (dest: number, capChars: number, value: string): boolean => {

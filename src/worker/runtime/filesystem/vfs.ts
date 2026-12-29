@@ -373,6 +373,8 @@ export class VirtualFileSystem {
     private staleWindowReports = 0;
 
     currentDir = "C:\\";
+    /** The folder of the program that the bundle starts, with its backslash. */
+    programDir = "";
     /** When set, D:\ (the CD-ROM drive) is redirected to this guest path. See manifest emulator.cdPath. */
     private cdRedirect: string | null = null;
     /** The disc's volume label, as GetVolumeInformation reports it for D:\. See manifest emulator.cdLabel. */
@@ -446,6 +448,7 @@ export class VirtualFileSystem {
         this.romPinnedBytes = 0;
         // Per-game path state must not leak across a game switch.
         this.currentDir = "C:\\";
+        this.programDir = "";
         this.cdRedirect = null;
         this.cdVolumeLabel = null;
     }
@@ -811,7 +814,9 @@ export class VirtualFileSystem {
     createDirectorySync(path: string): { ok: true } | { ok: false; error: number } {
         const full = normalizePath(this.resolvePath(path));
         if (/^[A-Za-z]:\\$/.test(full)) {
-            return { ok: false, error: 5 }; // ERROR_ACCESS_DENIED — drive root
+            // ERROR_ACCESS_DENIED. No installer puts a game into the root of a drive, but some bundles do. For such a game
+            // the root is its own folder, and creating that to be sure must say ERROR_ALREADY_EXISTS.
+            return { ok: false, error: full.toLowerCase() === this.programDir.toLowerCase() ? 183 : 5 };
         }
         if (this.overlay?.hasFile(full) || this.hasRomFile(full) || this.directoryExists(full)) {
             return { ok: false, error: 183 }; // ERROR_ALREADY_EXISTS
@@ -1686,6 +1691,7 @@ export class VirtualFileSystem {
         // windows on handles this call cannot see. Bump BEFORE the await so a read that
         // interleaves with the truncate cannot install bytes under the old epoch.
         this.bumpWindowEpoch(normalizePath(full));
+        await this.copyRomPrefix(this.overlay, normalizePath(full), size);
         await this.overlay.truncateFileAt(full, size);
         this.noteWritten(full, false);
         publishFsChange(full, FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE);
