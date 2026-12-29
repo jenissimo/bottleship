@@ -7,8 +7,8 @@
  *   Bink 0.8i — TLJ              Frames@0x10 FrameNum@0x14 rects@0x3C num@0xBC
  *   Bink 1.0f — Diablo II        Frames@0x08 FrameNum@0x0C rects@0x34 num@0xB4
  *   Bink 1.5a — Morrowind        as 1.0f, and so are 1.6g (Painkiller) and 1.8i (Assassin's Creed)
- *   Bink 1.9i — Batman: AA       rects@0x38 num@0xB8 FrameBuffers@0xBC
- *   Bink 1.99r — Half-Life 2     num@0x3C rects@0x40 FrameBuffers@0xD0
+ *   Bink 1.9i — Batman: AA       rects@0x38 num@0xB8 FrameBuffers@0xBC and 0x398
+ *   Bink 1.99r — Half-Life 2     num@0x3C rects@0x40 FrameBuffers@0xD0 and 0x4E4
  * A game reads these at the offsets its own bink.h declared, so one fixed layout
  * cannot serve all of them: on 0.8x a "video finished" test (FrameNum==Frames-1)
  * reads FrameRate vs LastFrameNum and never fires — the playback loop spins forever.
@@ -49,25 +49,25 @@ describe("HBINK layouts match the shipped DLLs", () => {
         expect(BINK_LAYOUT_V1).toMatchObject({
             width: 0x00, height: 0x04, frames: 0x08, frameNum: 0x0c,
             lastFrameNum: 0x10, frameRate: 0x14, frameRateDiv: 0x18,
-            frameRects: 0x34, numRects: 0xb4, frameBuffers: null,
+            frameRects: 0x34, numRects: 0xb4, frameBuffers: null, ownFrameBuffers: null,
         });
     });
 
     test("1.8 (Assassin's Creed) — the same, and it has frame buffers", () => {
-        expect(BINK_LAYOUT_V18).toEqual({ ...BINK_LAYOUT_V1, id: "1.8", frameBuffers: 0xb8 });
+        expect(BINK_LAYOUT_V18).toEqual({ ...BINK_LAYOUT_V1, id: "1.8", frameBuffers: 0xb8, ownFrameBuffers: 0x384 });
     });
 
     test("1.9 (Batman: Arkham Asylum) — FrameChangePercent pushes the rects by 4", () => {
         expect(BINK_LAYOUT_V19).toMatchObject({
             frames: 0x08, frameNum: 0x0c, lastFrameNum: 0x10, frameRate: 0x14, openFlags: 0x20, sndSize: 0x30,
-            frameChangePercent: 0x34, frameRects: 0x38, numRects: 0xb8, frameBuffers: 0xbc,
+            frameChangePercent: 0x34, frameRects: 0x38, numRects: 0xb8, frameBuffers: 0xbc, ownFrameBuffers: 0x398,
         });
     });
 
     test("1.99 (Half-Life 2) — the count stands before the rects", () => {
         expect(BINK_LAYOUT_V199).toMatchObject({
             frames: 0x08, frameNum: 0x0c, lastFrameNum: 0x10, frameRate: 0x14, openFlags: 0x20,
-            frameChangePercent: 0x34, numRects: 0x3c, frameRects: 0x40, frameBuffers: 0xd0,
+            frameChangePercent: 0x34, numRects: 0x3c, frameRects: 0x40, frameBuffers: 0xd0, ownFrameBuffers: 0x4e4,
         });
     });
 

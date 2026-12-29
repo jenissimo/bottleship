@@ -243,7 +243,7 @@ describe("the sound of a Bink movie", () => {
 });
 
 describe("Bink's own frame buffers", () => {
-    const AT = BINK + BINK_LAYOUT_V19.frameBuffers!, WHITE = 235, BLACK = 16;
+    const AT = BINK + BINK_LAYOUT_V19.frameBuffers!, OWN_AT = BINK + BINK_LAYOUT_V19.ownFrameBuffers!, WHITE = 235, BLACK = 16;
     /** FrameNum of a set, and the first luma pixel of both its pictures. */
     const look = (t: ReturnType<typeof setup>, set = OWN): number[] =>
         [t.u32(set + BFB.FrameNum), ...[0, 1].map(n => t.mem[t.u32(set + planeOffset(n, BinkPlane.Y) + 4)]!)];
@@ -251,7 +251,7 @@ describe("Bink's own frame buffers", () => {
     test("are where HBINK says, and take one picture after the other", async () => {
         const t = setup(stream(10));
         await t.call("_BinkOpen@8", NAME, 0);
-        expect([t.u32(AT), t.u32(OWN), t.u32(OWN + BFB.YABufferWidth), t.u32(OWN + BFB.YABufferHeight)]).toEqual([OWN, 2, 64, 48]);
+        expect([t.u32(AT), t.u32(OWN_AT), t.u32(OWN), t.u32(OWN + BFB.YABufferWidth), t.u32(OWN + BFB.YABufferHeight)]).toEqual([OWN, OWN, 2, 64, 48]);
         expect(look(t)).toEqual([0, BLACK, BLACK]);
         t.call("_BinkDoFrame@4", BINK);
         expect(look(t)).toEqual([1, BLACK, WHITE]);
@@ -282,7 +282,7 @@ describe("Bink's own frame buffers", () => {
         t.call("_BinkRegisterFrameBuffers@8", BINK, 0);
         expect(t.u32(AT)).toBe(OWN);
         t.call("_BinkRegisterFrameBuffers@8", BINK, REGISTERED);
-        expect(t.u32(AT)).toBe(REGISTERED);
+        expect([t.u32(AT), t.u32(OWN_AT)]).toEqual([REGISTERED, OWN]);
         t.call("_BinkDoFrame@4", BINK);
         expect([t.mem[0x6800], look(t)]).toEqual([WHITE, [0, BLACK, BLACK]]);
         t.call("_BinkClose@4", BINK);
@@ -292,7 +292,7 @@ describe("Bink's own frame buffers", () => {
     test("do not exist when the program wants none, nor before Bink 1.8", async () => {
         const t = setup(stream(10));
         await t.call("_BinkOpen@8", NAME, BINK_OPEN_NO_FRAME_BUFFERS);
-        expect(t.u32(AT)).toBe(0);
+        expect([t.u32(AT), t.u32(OWN_AT)]).toEqual([0, 0]);
         t.call("_BinkClose@4", BINK);
         expect(t.freed).toEqual([BINK]);
         Object.assign(t.module, { layout: BINK_LAYOUT_V1 });

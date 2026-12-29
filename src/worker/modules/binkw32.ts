@@ -733,14 +733,15 @@ export class BinkW32 implements IModule {
 
     /** Give the movie the set that BinkOpen allocates; false when there is no memory for it. */
     private openFrameBuffers(s: BinkSession): boolean {
-        const at = this.layout.frameBuffers;
-        if (at === null || s.openFlags & BINK_OPEN_NO_FRAME_BUFFERS) return true;
+        const { frameBuffers, ownFrameBuffers } = this.layout;
+        if (frameBuffers === null || ownFrameBuffers === null || s.openFlags & BINK_OPEN_NO_FRAME_BUFFERS) return true;
         const need = binkFrameBuffersNeed(s.width, s.height, s.frameCount, (s.openFlags & BINK_OPEN_ALPHA) !== 0);
         const set = this.process.memory.alloc(binkOwnFrameBuffersBytes(need), "HEAP", "rw", 16);
         if (!set) return false;
         const m = this.getMemory();
         writeBinkOwnFrameBuffers(m, set, need);
-        this.writeU32(m, s.guestPtr + at, set);
+        this.writeU32(m, s.guestPtr + frameBuffers, set);
+        this.writeU32(m, s.guestPtr + ownFrameBuffers, set);
         s.frameBuffers = s.ownFrameBuffers = set;
         return true;
     }
