@@ -5,7 +5,7 @@ import {Mem} from '../../src/worker/core/memory/mem-accessor';
 import {AddressSpace} from '../../src/worker/core/memory/address-space';
 import {getWsaProcessState,makeSocketExports} from '../../src/worker/modules/wsa-stub-shared';
 import {getWsaOverlapped} from '../../src/worker/modules/wsa-overlapped';
-import {exports as sync,resetSyncState} from '../../src/worker/modules/kernel32/sync';
+import {exports as fileIo,resetFileIoState} from '../../src/worker/modules/kernel32/file-io';
 import {WsaFailure,WSA} from '../../src/worker/modules/wsa-network';
 import {reserveControlApc} from '../../src/worker/modules/wsa-control-apc';
 import type {ApcCallbackLifetime} from '../../src/worker/core/scheduler/types';
@@ -21,11 +21,11 @@ beforeEach(()=>{
  ram=new Uint8Array(2<<20);const space=new AddressSpace(()=>ram);owner=Object.create(Process.prototype) as Process;let next=0x100000;freed=[];
  Object.assign(owner,{resetGeneration:0,addressSpace:space,getMemory:()=>ram,getCurrentMemory:()=>ram,memory:{alloc(n:number){const p=next;next+=n+16;space.registerRegion({base:p,size:n,perms:'rw',kind:'HEAP',owner:'test'});return p;},free(p:number){freed.push(p);}}});
  space.registerRegion({base:routine,size:4096,perms:'rx',kind:'ROM',owner:'test',allowOverlap:true});
- Mem.bind(()=>ram,(p,n,perms)=>space.validateRange(p,n,perms));sys.process=owner;resetSyncState();state=getWsaProcessState(owner);state.counter.startup();
+ Mem.bind(()=>ram,(p,n,perms)=>space.validateRange(p,n,perms));sys.process=owner;resetFileIoState();state=getWsaProcessState(owner);state.counter.startup();
  error=0;handles=[];undo=[];api=makeSocketExports(state.table,n=>{error=n;},state.counter,owner);socket=state.table.socket(2,2);
  set(returned,0xdeadbeef);set(ov,0xfeed);set(ov+4,0xbeef);set(ov+8,0xaaaa);
 });
-afterEach(()=>{for(const f of undo.reverse())f();state.reset();resetSyncState();for(const h of handles)sys.resourceProvider.unregisterKernelObject(h);sys.process=savedProcess;for(const key of ['memoryGetter','validateRange','getRegion'])Object.defineProperty(Mem,key,savedMem[key]!);});
+afterEach(()=>{for(const f of undo.reverse())f();state.reset();resetFileIoState();for(const h of handles)sys.resourceProvider.unregisterKernelObject(h);sys.process=savedProcess;for(const key of ['memoryGetter','validateRange','getRegion'])Object.defineProperty(Mem,key,savedMem[key]!);});
 function event(){const h=scheduler.createEvent(true,false);handles.push(h);set(ov+16,h);return sys.resourceProvider.getKernelObject(h) as any;}
 test('interface control overlapped publication signals its event after fresh owner writes',async()=>{
  const e=event();expect(answer(ioctl())).toBe(-1);expect(error).toBe(997);expect(get(returned)).toBe(0xdeadbeef);expect(e.signaled).toBe(false);
@@ -42,9 +42,9 @@ test('short control output completes with STATUS_BUFFER_TOO_SMALL and WSAEFAULT'
  expect(answer(api.WSAGetOverlappedResult(ctx,ram,[socket,ov,returned,0,returned+4]))).toBe(0);expect(error).toBe(10014);expect(get(returned)).toBe(0);
 });
 test('IOCP control completion defers status until dequeue and reports Win32 buffer-too-small',async()=>{
- const port=answer(sync.CreateIoCompletionPort(ctx,ram,[socket,0,42,0]));handles.push(port);expect(port).toBeGreaterThan(0);
+ const port=answer(fileIo.CreateIoCompletionPort!(ctx,ram,[socket,0,42,0]));handles.push(port);expect(port).toBeGreaterThan(0);
  expect(answer(ioctl(out,75))).toBe(-1);await tick();expect(get(ov)).toBe(259);
- expect(answer(sync.GetQueuedCompletionStatus(ctx,ram,[port,returned,returned+4,returned+8,0]))).toBe(0);
+ expect(answer(fileIo.GetQueuedCompletionStatus!(ctx,ram,[port,returned,returned+4,returned+8,0]))).toBe(0);
  expect(get(ov)).toBe(0xc0000023);expect(get(returned)).toBe(0);expect(get(returned+4)).toBe(42);expect(get(returned+8)).toBe(ov);
 });
 test('synchronous creation still updates OVERLAPPED and event, but an inaccessible output creates no completion',async()=>{

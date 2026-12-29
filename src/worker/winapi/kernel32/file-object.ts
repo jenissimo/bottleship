@@ -66,9 +66,10 @@ export class FileObject {
  * The last handle is closed. Returns the work that CloseHandle has to wait for: a file that goes with
  * its last handle is gone when the call returns.
  */
-export function closeFile({ files, sharing }: FileGuest, file: FileObject): Promise<void> | undefined {
+export function closeFile({ files, sharing, handles: { ports } }: FileGuest, file: FileObject): Promise<void> | undefined {
     const { path } = file.vfsHandle, generation = files.mountGeneration;
     function finish(): Promise<void> | undefined {
+        ports.forget(file);
         if (files.mountGeneration !== generation) return;
         if (!file.leave?.()) {
             if (file.vfsHandle.source === "overlay") files.holdFlush(path);

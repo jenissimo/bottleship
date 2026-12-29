@@ -6,7 +6,7 @@ import {LanNetwork} from "../../../src/worker/net/lan-network";
 import {createWsaActorTable} from "../../../src/worker/modules/wsa-actor-table";
 import {WSA,ipv4Address,ipv6Address} from "../../../src/worker/modules/wsa-network";
 import {getWsaProcessState,makeSocketExports,WsaStartupCount} from "../../../src/worker/modules/wsa-stub-shared";
-import {exports as sync,resetSyncState} from "../../../src/worker/modules/kernel32/sync";
+import {exports as fileIo,resetFileIoState} from "../../../src/worker/modules/kernel32/file-io";
 import type {WsaErrorSetter} from "../../../src/worker/winapi/ws2_32/socket-guest32";
 import type {ThunkResult} from "../../../src/worker/core/thunking/thunk-dispatcher";
 import {createWsaApiFixture} from "./wsa-api-context";
@@ -22,7 +22,7 @@ export async function actorFixture(){
     const system=System.getInstance(),owner=system.process!,state=getWsaProcessState(owner),oldTable=state.table;
     // Existing socket-file-io tests use this public process-state composition:
     // genuine kernel handle lookup and IOCP must resolve the same actor facade.
-    state.table=table;resetSyncState();
+    state.table=table;resetFileIoState();
     let thread=7;const errors=new Map([[7,0x1234],[9,0x2222]]);
     const setter:WsaErrorSetter=code=>{errors.set(thread,code);};
     setter.capture=()=>{const tid=thread;return code=>{errors.set(tid,code);};};
@@ -49,8 +49,8 @@ export async function actorFixture(){
         ...memory,api,table,host,owner,counter,cleanup,pid,value,tick,address,socket,ioctl,untilReadable,read,
         error:()=>errors.get(thread),thread:(id:number)=>{thread=id;},
         event(){const h=system.scheduler.createEvent(true,false);handles.push(h);memory.put(ov+16,h);return system.resourceProvider.getKernelObject(h) as {signaled:boolean};},
-        iocp(socket:number){const h=value(sync.CreateIoCompletionPort({} as never,memory.ram,[socket,0,42,0]));handles.push(h);return h;},
-        dequeue(port:number){return value(sync.GetQueuedCompletionStatus({} as never,memory.ram,[port,returned,returned+4,returned+8,0]));},
+        iocp(socket:number){const h=value(fileIo.CreateIoCompletionPort!({} as never,memory.ram,[socket,0,42,0]));handles.push(h);return h;},
+        dequeue(port:number){return value(fileIo.GetQueuedCompletionStatus!({} as never,memory.ram,[port,returned,returned+4,returned+8,0]));},
         apcs(){const captured:unknown[][]=[];spies.push(spyOn(system.scheduler,"queueWsaCompletionApc").mockImplementation((...args)=>{captured.push(args);return true;}));return captured;},
         async peers(af:number){
             const client=socket(af),dead=socket(af),live=socket(af);
@@ -69,7 +69,7 @@ export async function actorFixture(){
         },
         async disposeActor(){
             owner.resetGeneration++;for(const spy of spies.reverse())spy.mockRestore();
-            table.reset();counter.reset();resetSyncState();
+            table.reset();counter.reset();resetFileIoState();
             for(const h of handles)system.resourceProvider.unregisterKernelObject(h);
             state.table=oldTable;state.reset();
             try{memory.dispose();}finally{await host.close();}

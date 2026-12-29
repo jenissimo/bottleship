@@ -7,7 +7,8 @@ import { deferredWrites } from '../../winapi/ws2_32/socket-guest32';
 import { waitOperation } from '../../winapi/ws2_32/waiting';
 import { WsaFailure, WsaSocketTable, WSA, type WsaNativeIoLease } from '../wsa-network';
 import { getWsaOverlapped, publishWsaWrites, type WsaIoResult } from '../wsa-overlapped';
-import { hasIoCompletionAssociation } from './sync';
+import { socketFile } from '../../winapi/kernel32/completion-ports';
+import { ports32 } from '../../winapi/kernel32/completion-ports32';
 
 const word = (address: number, value: number): DeferredWrite => ({ address, value, size: 4 });
 /** Win32 file APIs translate NT socket status to DOS errors, rather than WSA codes. */
@@ -72,10 +73,10 @@ export function socketFileIo(process: Process, table: WsaSocketTable, direction:
         const info = descriptor.get(socket);
         // File mode is captured at issue; the alias may no longer exist when
         // an already-issued native request resumes through its I/O lease.
-        const state = { type: info.type, overlapped: info.overlapped };
+        const state = { type: info.type, overlapped: info.overlapped }, bound = ports32.isBound(socketFile(table, socket));
         if (routine) {
             guard(routine, 1, 'rx');
-            if (!state.overlapped || hasIoCompletionAssociation(socket)) return fail(87);
+            if (!state.overlapped || bound) return fail(87);
         }
         if (!overlapped && state.overlapped) return fail(87);
         if (overlapped) guard(overlapped, 20, 'rw');
@@ -135,9 +136,11 @@ export function socketFileIo(process: Process, table: WsaSocketTable, direction:
                 immediateErrorHasNoCompletion: true,
                 cancellable: state.overlapped,
                 forcePending: state.overlapped && !routine ? result => direction === 'write' || !!result.error : false,
-                deferStatusUntilDequeue: state.overlapped && !event && hasIoCompletionAssociation(socket),
-                completionError: routine ? error => error === WSA.EMSGSIZE ? 0 : socketIoWin32Error(error) : socketIoWin32Error,
-                ...(routine ? { completionRoutineKind: 'file' as const, initializePending: false } : {}),
+                deferStatusUntilDequeue: state.overlapped && !event && bound,
+                ...(routine ? {
+                    completionRoutineKind: 'file' as const, initializePending: false,
+                    completionError: error => error === WSA.EMSGSIZE ? 0 : socketIoWin32Error(error),
+                } : {}),
             });
         if (!state.overlapped && issued.error === 997) return new Promise(resolve => {
             provider.observeCompletion(socket, overlapped, result => resolve(answer({ ...result, writes: [] }, true)));

@@ -26,6 +26,7 @@ import { registerExternalWaitable } from '../../core/scheduler/sync-objects';
 import { SystemResourceProvider } from '../../core/resources/system-resource-provider';
 import { exports32 } from '../../winapi/guest32';
 import { FILE_ATTRIBUTE_EXPORTS } from '../../winapi/kernel32/attributes';
+import { COMPLETION_PORT_EXPORTS } from '../../winapi/kernel32/completion-ports';
 import { CREATE_FILE_EXPORTS } from '../../winapi/kernel32/create-file';
 import { DIRECTORY_EXPORTS } from '../../winapi/kernel32/directories';
 import { fileGuest32, type FileGuest32 } from '../../winapi/kernel32/file-guest32';
@@ -184,7 +185,7 @@ export const exports: Record<string, ThunkImplementation> = (() => {
     registerFileIoConsoleExports(exports);
     Object.assign(exports, exports32<FileGuest32>({
         ...FILE_NAME_EXPORTS, ...DIRECTORY_EXPORTS, ...FILE_ATTRIBUTE_EXPORTS, ...FIND_EXPORTS, ...FILE_MOVE_EXPORTS, ...CREATE_FILE_EXPORTS, ...OPEN_FILE_EXPORTS,
-        ...TRANSFER_EXPORTS, ...HANDLE_EXPORTS, ...FILE_MAPPING_EXPORTS,
+        ...TRANSFER_EXPORTS, ...HANDLE_EXPORTS, ...FILE_MAPPING_EXPORTS, ...COMPLETION_PORT_EXPORTS,
     }, fileGuest32));
     registerFileIoVolumeExports(exports);
     registerFileIoPathExports(exports);
@@ -318,6 +319,7 @@ export function resetFileIoState(): void {
     setFileApisAnsi(true);
     resetChangeNotifications();
     fileGuest32.sharing.clear();
+    fileGuest32.handles.ports.clear();
     fileGuest32.standard = standardHandles();
 }
 
@@ -406,7 +408,7 @@ export function registerFastPathFileIOFunctions(dispatcher: HleDispatcher): void
         if (bytesRead === null) return null;
         noteTransfer(fileGuest32, file, hFile, false, nBytesToRead, bytesRead);
         if (bytesRead) fileGuest32.filled(lpBuffer, bytesRead);
-        if (file.finished(bytesRead > 0 || nBytesToRead === 0, false, false)) fileGuest32.transferred(hFile, true, bytesRead, 0);
+        if (file.finished(bytesRead > 0 || nBytesToRead === 0, false, false)) fileGuest32.transferred(hFile);
         if (lpBytesRead) view.setUint32(lpBytesRead, bytesRead, true);
         return 1; // TRUE
     });

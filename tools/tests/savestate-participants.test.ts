@@ -35,7 +35,8 @@ import { resetResourceCache } from "../../src/worker/modules/kernel32/resource";
 import { resetCommandLineState } from "../../src/worker/modules/kernel32/command/command";
 import { resetConsoleModeState } from "../../src/worker/modules/kernel32/file-io-console";
 import { resetPointerCookie } from "../../src/worker/modules/kernel32/exception";
-import { resetIoCompletionWaiters, resetSyncState } from "../../src/worker/modules/kernel32/sync";
+import { resetSyncState } from "../../src/worker/modules/kernel32/sync";
+import { ports32 } from "../../src/worker/winapi/kernel32/completion-ports32";
 import { resetVistaRuntimeState } from "../../src/worker/modules/kernel32/vista-runtime";
 import { resetProcessApiState } from "../../src/worker/modules/kernel32/process/process";
 import { SystemResourceProvider } from "../../src/worker/core/resources/system-resource-provider";
@@ -111,7 +112,7 @@ function resetKernel32Session(): void {
     resetCommandLineState();
     resetConsoleModeState();
     resetPointerCookie();
-    resetIoCompletionWaiters();
+    ports32.clear();
     resetSyncState();
     resetVistaRuntimeState();
     resetProcessApiState();

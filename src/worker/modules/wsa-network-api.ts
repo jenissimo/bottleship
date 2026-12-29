@@ -11,7 +11,8 @@ import { System } from "../core/system";
 import type { DeferredWrite, ThunkImplementation, ThunkResult } from "../core/thunking/thunk-dispatcher";
 import { WsaSocketTable, WsaFailure, WSA, type WsaAddress, type WsaPacket, type WsaEventTarget } from "./wsa-network";
 import { wsaEventNotifier } from "./wsa-event-notify";
-import { hasIoCompletionAssociation } from "./kernel32/sync";
+import { socketFile } from "../winapi/kernel32/completion-ports";
+import { ports32 } from "../winapi/kernel32/completion-ports32";
 import { reserveControlApc } from "./wsa-control-apc";
 import { gateNetworkThunk } from "../net/network-consent";
 import { exports32, memory32 } from "../winapi/guest32";
@@ -283,9 +284,9 @@ export function makeNetworkSocketExports(table: WsaSocketTable, setError: WsaErr
             // The physical toggle precedes the measured IOCP+routine rejection. That error
             // initializes only Internal and promises neither an APC nor an IOCP packet.
             Mem.writeUint32(a[7], 259);
-            if (a[8] && hasIoCompletionAssociation(a[0])) fail(WSA.EINVAL);
+            if (a[8] && ports32.isBound(socketFile(table, a[0]))) fail(WSA.EINVAL);
             const event = u32(a[7] + 16);
-            const deferred = !a[8] && !(event & 1) && !(event & ~3) && hasIoCompletionAssociation(a[0]);
+            const deferred = !a[8] && !(event & 1) && !(event & ~3) && ports32.isBound(socketFile(table, a[0]));
             const provider = overlap(), lease = table.acquireNativeIo(a[0]);
             return provider.issue(a[0], a[7], a[8], "control", () => ({ bytes: 0, flags: 0, writes: [] }),
                 () => [], true, undefined,
@@ -331,8 +332,7 @@ export function makeNetworkSocketExports(table: WsaSocketTable, setError: WsaErr
             return provider.issue(a[0], a[7], a[8], "control", query,
                 result => [dword(a[6], result.bytes)], true, undefined,
                 { nativeIoLease: lease, completionApc, forcePending: !synchronous || !returnedWritable,
-                    deferStatusUntilDequeue: !a[8] && !(event & 1) && !(event & ~3) && hasIoCompletionAssociation(a[0]),
-                    completionError: error => error === WSA.EFAULT ? 122 : error,
+                    deferStatusUntilDequeue: !a[8] && !(event & 1) && !(event & ~3) && ports32.isBound(socketFile(table, a[0])),
                     suppressRoutineOnError: synchronous, completionBytes: synchronous ? () => 0 : undefined,
                     immediateErrorHasNoCompletion: true });
         }

@@ -4,7 +4,6 @@ import { invalidateGuestCode } from "../../core/memory/guest-code";
 import { System } from "../../core/system";
 import { ConsoleDeviceHandle, isWindowsDevice } from "../../modules/kernel32/file-io-console";
 import { sections32 } from "../../modules/kernel32/memory";
-import { postFileIoCompletion } from "../../modules/kernel32/sync";
 import { Guest32 } from "../guest32";
 import type { Device, FileGuest } from "./file-guest";
 import { FileSharing } from "./file-sharing";
@@ -44,10 +43,7 @@ export class FileGuest32 extends Guest32 implements FileGuest {
         if (System.getInstance().process?.addressSpace?.getRegion(address)?.perms.includes("x")) invalidateGuestCode(address, size);
     }
 
-    transferred(handle: number, signalled: boolean, bytes: number, overlapped: number): void {
-        if (signalled) this.kernel.signalExternalWaitable(handle);
-        if (overlapped) postFileIoCompletion(handle, bytes, overlapped);
-    }
+    transferred(handle: number): void { this.kernel.signalExternalWaitable(handle); }
 }
 
 // @transient(calls in progress, open files and standard handles: resetFileIoState forgets them)
