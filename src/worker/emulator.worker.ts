@@ -207,6 +207,10 @@ import {
   EMU_AUDIO_SAMPLE_UPDATE_INTERVAL_MS,
   EMU_NATIVE_VIDEO_DLLS
 } from "./core/cpu/emulator-config";
+import { applyLayers } from "./runtime/filesystem/bundle-layers";
+import { copySavesOnce } from "./runtime/filesystem/layer-saves";
+import { layerSavesId, nameList } from "@bottleship/formats/wgb/content-layers";
+import { MAX_WGB_ENTRYPOINT_BYTES } from "@bottleship/formats/wgb/limits";
 import { WgbLoader, buildRomIndex, readBundleShaders, readEntrypointBytes, type WgbManifest, type WgbWriteFileSpec } from "./runtime/filesystem/wgb-loader";
 import { parseWwtMode, resolveWwtMode, type WwtMode } from "./wwt/mode";
 import { processorsAreLeftToHost, resolveWwtProcessors } from "./wwt/processors/processor-count";
@@ -431,6 +435,8 @@ const resetHleReady = (): void => {
 type BundleLoadPayload = {
   desktop?: { width: number; height: number };
   data?: Uint8Array; url?: string; blob?: Blob; blobs?: File[]; preload?: boolean; io?: WgbIoPolicy; launchId?: number;
+  /** Ids of the content layers to use; without it the default ones are. */
+  layers?: string[];
 };
 let pendingPeData: { bytes: Uint8Array; launchId: number } | null = null;
 let pendingBundle: BundleLoadPayload | null = null;
@@ -2027,7 +2033,8 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
 
     // Apply a UI-authored manifest override (manifest editor) for cached bundles — a
     // non-destructive layer merged onto the bundle's manifest, so the .wgb is never rewritten.
-    if (overridePromise) {
+    // A bundle that comes back from a change of the runtime has it already, below its layers.
+    if (overridePromise && !bundle.layers) {
       const override = await overridePromise;
       if (override) {
         const prevEntrypoint = bundle.manifest.entrypoint;
@@ -2045,6 +2052,8 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
       }
     }
 
+    if (!bundle.layers) await applyLayers(bundle, payload.layers);
+
     if (await switchWwtRuntime(bundle.manifest, bundle.entrypointBytes, () => {
       bootsInThisWorker--;
       pendingBundle = payload;
@@ -2061,7 +2070,16 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     // Host overlay/title: surface the manifest display name as soon as we know it
     // (covers ?game=dev&load=… where the shell would otherwise keep saying "Dev").
     postBundleMeta(bundle.manifest, gameId);
-    await system.fileSystem.initOverlay(gameId);
+    const { layers } = bundle;
+    const savesId = layerSavesId(gameId, layers?.active ?? []);
+    if (layers) {
+      Logger.log(LogCategory.SYSTEM, `WGB: layers: ${layers.active.map(({ id }) => id).join(", ") || "none"}, saves of "${savesId}"`);
+      // The last start may have had other layers: no file may be open when the saves are copied or put aside.
+      await system.fileSystem.detachOverlay();
+      if (savesId !== gameId) await copySavesOnce(gameId, savesId, () =>
+        self.postMessage({ type: "loading_progress", phase: "loading", percent: 100, label: "Copying saves" }));
+    }
+    await system.fileSystem.initOverlay(savesId);
     void pipelineLibrary.open(gameId, "main");
     void pipelineLibrary.bring(readBundleShaders(bundle.archive));
     const streamed = (globalThis as { __wgbSabIo?: SabIoSource }).__wgbSabIo?.identity();
@@ -2080,8 +2098,13 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     bootMark("overlay-init-done");
 
     const romRoot = bundle.manifest.rom ?? "assets";
-    const romIndex = buildRomIndex(bundle.archive, romRoot);
+    const romIndex = layers?.files ?? buildRomIndex(bundle.archive, romRoot);
     system.fileSystem.mountRom(bundle.archive, romRoot, romIndex);
+    const setAside = await system.fileSystem.settleWrittenFiles(layers?.covered);
+    const notes = [...layers?.warnings ?? []];
+    if (setAside.length) notes.push(`The game changed these files while it had other layers, so they are put aside until you use those again: ${nameList(setAside)}.`);
+    for (const note of notes) Logger.warn(LogCategory.SYSTEM, `WGB: ${note}`);
+    if (notes.length) self.postMessage({ type: "layer_notes", notes });
     // Always set the CD redirect (null clears a prior game's redirect — no cross-game leak).
     const cdPath = bundle.manifest.emulator?.cdPath ?? null;
     system.fileSystem.setCdRedirect(cdPath);
@@ -2249,7 +2272,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     }
 
     // Registry persistence keys by the same namespaced gameId resolved above (container-scoped).
-    system.registry.setGameId(gameId);
+    system.registry.setGameId(savesId);
 
     // Baseline Windows compatibility keys expected by legacy installers/launchers.
     // Keep this before game-specific restore/seed so persisted values can override it.
@@ -2281,14 +2304,12 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     }
 
     // Restore persisted (game-written) registry LAST so it overrides the bundle defaults.
-    const persistedState = await RegistryPersistence.load(gameId);
-    if (persistedState) {
-      system.registry.restore(persistedState);
-      Logger.log(LogCategory.SYSTEM, `Restored persisted registry for game "${gameId}"`);
-    }
+    const persistedState = await RegistryPersistence.load(savesId);
+    system.registry.restoreWithLayers(persistedState, layers?.active.flatMap(({ registry = [] }) => registry) ?? []);
+    if (persistedState) Logger.log(LogCategory.SYSTEM, `Restored persisted registry for game "${savesId}"`);
 
     // Setup auto-save on registry changes (debounced, cancelled on game switch).
-    installRegistryAutosave(gameId);
+    installRegistryAutosave(savesId);
 
     // Apply emulator configuration from manifest (fresh per-bundle to avoid stale cross-game overrides)
     const emulatorConfig = EmulatorConfig.getInstance();
@@ -2352,23 +2373,19 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     let unpackedImagePath: string | null = null;
 
     // A launcher started another image (requestSelfReExec with a VFS path): that image is
-    // the entry point for THIS boot. The VFS root is the bundle's romRoot, so the archive
-    // entry is romRoot + the path minus its drive.
+    // the entry point for THIS boot. The VFS root is the bundle's romRoot, so the entry
+    // point is romRoot + the path minus its drive.
     if (pendingReExecImage) {
       // A guest joining cwd + name yields doubled separators when cwd is a bare root
       // ("C:\" + "\RF.exe"); the archive has no such entry, so normalize before lookup.
       const rel = pendingReExecImage
         .replace(/^[a-z]:/i, "").replace(/\\/g, "/").replace(/\/+/g, "/").replace(/^\//, "");
-      let candidate = romRoot ? `${romRoot.replace(/\/+$/, "")}/${rel}` : rel;
       // Win32 paths are case-insensitive and a launcher spells its target however it
-      // likes ("war3demo.exe" for an archive entry named "War3Demo.exe"); the archive
-      // index is a case-SENSITIVE map, so match the entry the guest means.
-      if (!bundle.archive.getEntry(candidate)) {
-        const lower = candidate.toLowerCase();
-        const match = bundle.archive.listEntries().find((e) => e.name.toLowerCase() === lower);
-        if (match) candidate = match.name;
-      }
-      const found = !!bundle.archive.getEntry(candidate);
+      // likes ("war3demo.exe" for a file named "War3Demo.exe").
+      const lower = rel.toLowerCase();
+      const [file, image] = [...romIndex].find(([name]) => name.toLowerCase() === lower) ?? [rel];
+      const candidate = romRoot ? `${romRoot.replace(/\/+$/, "")}/${file}` : file;
+      const found = image !== undefined;
       if (!found) {
         const path = pendingReExecImage.replace(/[\\/]+/g, "\\");
         changedImage = await readChangedImage(system.fileSystem, path);
@@ -2378,11 +2395,11 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
       // and log streaming does not survive the page reload that precedes it.
       (globalThis as Record<string, unknown>).__bsExecBoot =
         { image: pendingReExecImage, entry: candidate, romRoot, found, unpacked: unpackedImagePath !== null };
-      if (found) {
+      if (image) {
         Logger.log(LogCategory.SYSTEM,
           `WGB: exec entrypoint "${bundle.manifest.entrypoint}" -> "${candidate}"`);
         bundle.manifest.entrypoint = candidate;
-        bundle.entrypointBytes = await readEntrypointBytes(bundle.archive, candidate);
+        bundle.entrypointBytes = await bundle.archive.readEntry(image, MAX_WGB_ENTRYPOINT_BYTES);
       } else if (!unpackedImagePath) {
         Logger.warn(LogCategory.SYSTEM,
           `WGB: exec image "${pendingReExecImage}" (entry "${candidate}") is neither in the bundle nor on the disk — booting the manifest entrypoint`);
@@ -2471,7 +2488,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
         } catch { entries = []; }
         savestateStep = "identity";
         await noteBootIdentity({
-          gameId, manifest: bundle.manifest, entries,
+          gameId: savesId, manifest: bundle.manifest, entries,
           config: EmulatorConfig.getInstance().snapshotForChild(), layout,
         });
         savestateStep = "restore";
@@ -2663,7 +2680,7 @@ const requestSelfReExec = (commandLine: string, imagePath?: string, imagePatches
       }
       await owner.settleDurableState('[ReExec]', stopChildProcesses(), current);
       if (current()) self.postMessage({
-        type: "reexec", args: commandLine, url: payload.url, image: pendingReExecImage,
+        type: "reexec", args: commandLine, url: payload.url, layers: payload.layers, image: pendingReExecImage,
         patches: pendingReExecPatches, inherited: pendingInheritedObjects,
       });
     };
@@ -4272,7 +4289,8 @@ const handleWorkerMessage = (event: MessageEvent): void => {
     // this only replaces the manifest's boot args, and only for this load.
     bootArgsOverride = typeof message.args === "string" ? message.args : null;
     loadBundle({ data: message.data, url: message.url, blob: message.blob, blobs: message.blobs,
-      desktop: message.desktop, preload: message.preload, io: message.io, launchId: message.launchId });
+      desktop: message.desktop, preload: message.preload, io: message.io, launchId: message.launchId,
+      layers: Array.isArray(message.layers) ? message.layers.map(String) : undefined });
   }
 
   // --- WGB wizard build service (Stage 1) — additive, separate from the boot path above. -----

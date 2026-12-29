@@ -7,10 +7,13 @@
  */
 import type { RegSeed } from "../reg";
 import type { ZipArchive, ZipEntry } from "../zip";
+import { fnv1aHex } from "./container-id";
 import { contentLayerIds, WGB_CONTENT_DIR, WGB_LAYER_ID } from "./layers";
 
 const MAX_DESCRIPTOR_BYTES = 8 * 1024 * 1024;
 const MAX_NAMES = 5;
+/** Browser storage takes folder names of 255 characters, and the id of the game is in it too. */
+const MAX_SET_NAME = 120;
 
 export type LayerKind = "patch" | "mod" | "language";
 /** Size and CRC-32 as eight hex digits. */
@@ -181,7 +184,7 @@ export const sameStamp = (a: FileStamp, b: FileStamp): boolean => a[0] === b[0] 
 const groupOf = (layer: ContentLayer) => layer.kind === "language" ? "language" : layer.group;
 export const joinGuestPath = (dir: string, path: string): string => dir && path ? `${dir}/${path}` : dir || path;
 
-const list = (names: readonly string[]) =>
+export const nameList = (names: readonly string[]): string =>
     names.slice(0, MAX_NAMES).join(", ") + (names.length > MAX_NAMES ? ` and ${names.length - MAX_NAMES} more` : "");
 
 /** The folder in which the bundle has the game this layer was made for, or why there is none. */
@@ -193,7 +196,7 @@ function findDir<F>(files: ReadonlyMap<string, GuestFile<F>>, { dir = "", anchor
     const end = "/" + anchor.toLowerCase();
     const found = [...files].filter(([key]) => ("/" + key).endsWith(end)).map(([, { path }]) => folderOf(path));
     if (found.length === 1) return { dir: found[0]! };
-    return { problem: found.length ? `"${anchor}" is there more than once: ${list(found.map(name => `C:/${name}`))}` : `"${anchor}" is not there` };
+    return { problem: found.length ? `"${anchor}" is there more than once: ${nameList(found.map(name => `C:/${name}`))}` : `"${anchor}" is not there` };
 }
 
 /**
@@ -254,14 +257,26 @@ export function resolveLayers<F extends LayerFile>(
         }
         // Half a patch is a broken game. A mod or a language mostly brings whole files of its own and
         // is often used on another version than the one it was made for.
-        if (odd.length && layer.kind === "patch") report(layer.id, true, `"${layer.title}" does not fit this version of the game: ${list(odd)}.`);
-        else if (odd.length) report(layer.id, false, `"${layer.title}" was made for other files: ${list(odd)}. It is used anyway.`);
+        if (odd.length && layer.kind === "patch") report(layer.id, true, `"${layer.title}" does not fit this version of the game: ${nameList(odd)}.`);
+        else if (odd.length) report(layer.id, false, `"${layer.title}" was made for other files: ${nameList(odd)}. It is used anyway.`);
         if (layer.exe !== undefined && !files.has(joinGuestPath(place.dir, layer.exe).toLowerCase())) {
             report(layer.id, true, `"${layer.title}" starts ${layer.exe}, which is not there.`);
         }
         plan.active.push({ layer, dir: place.dir });
     }
     return plan;
+}
+
+/**
+ * The id of the save folder for these active layers. Each set of mods has its own, because a save of
+ * one is of little use in another; a patch and a language use the saves of the game. The versions do
+ * not count: an update of a mod keeps its saves.
+ */
+export function layerSavesId(gameId: string, active: readonly ContentLayer[]): string {
+    const own = active.filter(({ kind, saves = kind === "mod" ? "own" : "shared" }) => saves === "own").map(({ id }) => id).sort();
+    const name = own.join("..");
+    if (!name) return gameId;
+    return `${gameId}.mods.${name.length > MAX_SET_NAME ? `${name.slice(0, MAX_SET_NAME)}-${fnv1aHex(name)}` : name}`;
 }
 
 /** Puts a layer where it belongs: patches, then mods, then languages, after the layers it needs and before those that need it. */

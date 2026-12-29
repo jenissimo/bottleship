@@ -207,7 +207,9 @@ harness()
 ```
 
 Verbs cover loading bundles, waiting for events, synthetic input (clicks, keys), advancing
-frames, and asserting on rendered surfaces and engine state.
+frames, and asserting on rendered surfaces and engine state. `openWgb(url, { layers: ['ru'] })`
+starts a bundle with these [content layers](wgb-layers.md#which-layers-are-active) instead of
+its default ones.
 
 ### Two mouse coordinate systems
 

@@ -27,7 +27,7 @@ export interface GameIdParts {
 }
 
 /** Stable FNV-1a over UTF-16 code units → 8-hex-digit string. Not cryptographic; just deterministic. */
-function fnv1aHex(value: string): string {
+export function fnv1aHex(value: string): string {
     let hash = 0x811c9dc5;
     for (let i = 0; i < value.length; i++) {
         hash ^= value.charCodeAt(i);

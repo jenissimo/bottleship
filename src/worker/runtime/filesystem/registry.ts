@@ -192,6 +192,8 @@ function buildSystemDefaults(osVersion: {
 
 export class RegistryStore {
     private keys: Map<string, Map<string, RegistryValue>> = new Map();
+    /** What the active content layers give, see restoreWithLayers. */
+    private layerValues: Array<[key: string, value: RegistryValue]> = [];
     /** Lazily built system baseline (see buildSystemDefaults); null until first read. */
     private systemDefaults: Map<string, Map<string, RegistryValue>> | null = null;
     private gameId: string = "";
@@ -209,6 +211,7 @@ export class RegistryStore {
 
     reset(): void {
         this.keys.clear();
+        this.layerValues = [];
         this.redirects = [];
         this.systemDefaults = null;
         this.accessLogBuffer = [];
@@ -678,6 +681,7 @@ export class RegistryStore {
             gameId: this.gameId,
             lastModified: Date.now(),
             keys: keysObj,
+            ...(this.layerValues.length ? { layers: this.layerValues } : {}),
         };
     }
 
@@ -700,6 +704,37 @@ export class RegistryStore {
             if (existing) for (const [n, v] of values) existing.set(n, v);
             else this.keys.set(key, values);
         }
+    }
+
+    /**
+     * Restores the saved state, after the seeds of the bundle, together with the values of the active content
+     * layers. The saved state has every value, not only what the game wrote, so a layer's value wins when it is
+     * new or another one than the last time; from then on it is the game's to change, like all the others. A value
+     * whose layer is gone is the bundle's again, unless the game has changed it.
+     */
+    restoreWithLayers(saved: PersistedRegistryState | null, layers: readonly RegistrySeed[]): void {
+        const idOf = (key: string, { name }: { name: string }) => `${key}\0${name.toLowerCase()}`;
+        const same = (a: { type: string; data: unknown } | undefined, b: { type: string; data: unknown } | undefined) =>
+            a?.type === b?.type && a?.data === b?.data;
+        const before = new Map((saved?.layers ?? []).map(([key, value]) =>
+            [idOf(key, value), { key, value, own: this.keys.get(key)?.get(value.name.toLowerCase()), ownKey: this.keys.has(key) }]));
+        if (saved) this.restore(saved);
+
+        const given = new Map<string, [string, RegistryValue]>();
+        for (const { root, path, values } of layers) {
+            const key = keyOf(root, path);
+            if (!this.keys.has(key)) this.keys.set(key, new Map());
+            for (const value of values) given.set(idOf(key, value), [key, value]);
+        }
+        for (const [id, { key, value, own, ownKey }] of before) {
+            const values = this.keys.get(key), name = value.name.toLowerCase();
+            if (given.has(id) || !values || !same(values.get(name), value)) continue;
+            if (own) values.set(name, own);
+            else values.delete(name);
+            if (!ownKey && !values.size) this.keys.delete(key);
+        }
+        for (const [id, [key, value]] of given) if (!same(before.get(id)?.value, value)) this.keys.get(key)!.set(value.name.toLowerCase(), value);
+        this.layerValues = [...given.values()];
     }
 
     /**
