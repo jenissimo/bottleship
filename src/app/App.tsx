@@ -68,6 +68,7 @@ import WgbWizardModal from "../wizard/WgbWizardModal";
 import ManifestEditorModal from "../wizard/ManifestEditorModal";
 import { listAddedGames, removeAddedGame, type AddedGame } from "../wgb-library";
 import { ensurePersistentStorageRequested } from "../storage-manager";
+import { forgetDownload } from "../worker/runtime/filesystem/wgb-cache-identity";
 import { loadGamesCatalog } from "../games-catalog";
 import { browserPolicyBlock, loadDeploymentConfig } from "../deployment-config";
 import { DEFAULT_QUALITY, mergeQuality, parseStoredQuality, serializeStoredQuality } from "../worker/core/quality-config";
@@ -136,6 +137,7 @@ async function stageFilesAndLaunch(files: File[]): Promise<void> {
   if (files.length === 1 && files[0]!.name.toLowerCase().endsWith(".wgb")) {
     const f = files[0]!;
     const cacheDir = await bottleship.getDirectoryHandle("wgb-cache", { create: true });
+    await forgetDownload(cacheDir, f.name);
     await writeOpfsFile(cacheDir, f.name, f);
     window.location.assign(`?game=dev&load=${encodeURIComponent(`/apps/byo/${f.name}`)}`);
     return;

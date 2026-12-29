@@ -18,6 +18,7 @@ import type { FastPathImplementation } from "../../src/worker/core/thunking/thun
 import { TEB_OFFSETS } from "../../src/worker/core/teb-manager";
 import { setGuestProcessorCount } from "../../src/worker/core/guest-cpu-identity";
 import { hypercallDataManager } from "../../src/worker/core/cpu/hypercall-data";
+import { TimeService } from "../../src/worker/runtime/time";
 import { readRetiredInsns } from "../../src/worker/core/cpu/cpu-views";
 import { fpuPush } from "../../src/worker/core/fpu-helper";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
@@ -52,9 +53,9 @@ const HANDLERS: Record<number, string> = {
 /** What the dispatcher asks before the handlers above. */
 const fastPaths: Record<string, FastPathImplementation> = {};
 registerFastPathSyncFunctions({ registerFastPath: (_dll: string, name: string, impl: FastPathImplementation) => { fastPaths[name] = impl; } } as never);
-const HOST_CALL = 200, FINISHED = 201, HEAP_ALLOC = 202, HEAP_FREE = 203, SET_EVENT = 204, RELEASE_MUTEX = 205, WAIT = 206, SLEEP = 207, HOST_FLOAT = 208;
+const HOST_CALL = 200, FINISHED = 201, HEAP_ALLOC = 202, HEAP_FREE = 203, SET_EVENT = 204, RELEASE_MUTEX = 205, WAIT = 206, SLEEP = 207, HOST_FLOAT = 208, TICK_COUNT = 209, PERF_COUNTER = 210;
 /** Those that hypercall.rs has a handler for. */
-const NATIVE = [[HEAP_ALLOC, 70], [HEAP_FREE, 71], [SET_EVENT, 72], [RELEASE_MUTEX, 80], [WAIT, 81], [SLEEP, 63]] as const;
+const NATIVE = [[HEAP_ALLOC, 70], [HEAP_FREE, 71], [SET_EVENT, 72], [RELEASE_MUTEX, 80], [WAIT, 81], [SLEEP, 63], [TICK_COUNT, 1], [PERF_COUNTER, 3]] as const;
 /** Calls of the C runtime with a known answer. HOST_FLOAT is one that only the host answers. */
 const TEXTS = DATA + 0x800, OPERANDS = DATA + 0x900, ANSWERS = DATA + 0xa00;
 interface CrtCall { handler: number; text?: string; args?: number[]; doubles?: number[]; st?: number[]; answer: number; kind?: "eax" | "edx:eax" }
@@ -109,7 +110,8 @@ const u32 = (v: number) => [v & 255, (v >>> 8) & 255, (v >>> 16) & 255, (v >>> 2
 const trap = (id: number, pop: number) => [0xb8, ...u32(id), 0xba, ...u32(0xb077), 0xef, 0xc2, pop, 0];
 
 const HOST_STUB = STUBS + 0x1000, FINISHED_STUB = STUBS + 0x1020, ALLOC_STUB = STUBS + 0x1040, FREE_STUB = STUBS + 0x1060,
-    SET_STUB = STUBS + 0x1080, RELEASE_STUB = STUBS + 0x10a0, WAIT_STUB = STUBS + 0x10c0, SLEEP_STUB = STUBS + 0x10e0, CRT_STUBS = STUBS + 0x1100;
+    SET_STUB = STUBS + 0x1080, RELEASE_STUB = STUBS + 0x10a0, WAIT_STUB = STUBS + 0x10c0, SLEEP_STUB = STUBS + 0x10e0, CRT_STUBS = STUBS + 0x1100,
+    TICK_STUB = STUBS + 0x1300, PERF_STUB = STUBS + 0x1320;
 
 /**
  * ebx = rounds. Each round counts once with `lock`, once inside the critical section, once inside the
@@ -286,6 +288,8 @@ beforeAll(async () => {
     mem.set(trap(RELEASE_MUTEX, 4), RELEASE_STUB);
     mem.set(trap(WAIT, 8), WAIT_STUB);
     mem.set(trap(SLEEP, 4), SLEEP_STUB);
+    mem.set(trap(TICK_COUNT, 0), TICK_STUB);
+    mem.set(trap(PERF_COUNTER, 4), PERF_STUB);
     CRT_CALLS.forEach(({ handler }, i) => mem.set(trap(crtTrap(handler), 0), CRT_STUBS + 32 * i));
     heap = writeHeapSlabStubs({ alloc: (n: number) => { const a = bump; bump += (n + 15) & ~15; return a; } }, () => mem,
         SLAB, BINS, ALLOC_STUB, FREE_STUB);
@@ -293,10 +297,9 @@ beforeAll(async () => {
     hypercallDataManager.initialize(cpu, hypercall.pageAddress);
     for (const [call, handler] of NATIVE) hypercallDataManager.setDispatchEntry(call, handler);
     for (const { handler } of CRT_CALLS) if (handler) hypercallDataManager.setDispatchEntry(crtTrap(handler), handler);
-    // Enabled, slab control block (hypercall-data.ts).
-    const page = new DataView(machine.memory.buffer, hypercall.pageAddress);
-    page.setUint32(0x08, 1, true);
-    page.setUint32(0x1444, SLAB, true);
+    hypercallDataManager.enable();
+    // The slab control block (hypercall-data.ts).
+    new DataView(machine.memory.buffer, hypercall.pageAddress).setUint32(0x1444, SLAB, true);
     mem.set([0xeb, 0xfe], SPIN);
     cpu.wm.exports.set_wwt_park_exit!(SPIN);
     cpu.enterProtectedMode({ eip: CODE, esp: STACKS, gdtBase: 0, idtBase: 0 });
@@ -690,7 +693,9 @@ describe("two processors", () => {
         expect([MAIN, SECOND, THIRD].map(result)).toEqual([[1, 0], [2, 2], [1, 0]]);
     });
 
-    test("time runs for a thread that waits or sleeps on its processor", async () => {
+    const setClock = () => { const time = TimeService.getInstance(); time.restoreClock({ nowMs: time.nowMs() + 1000 }); };
+    test.each([["", () => {}], [", also while the main CPU has not read a clock that was set", setClock]] as const)("time runs for a thread that waits or sleeps on its processor%s", async (_case, prepare) => {
+        prepare();
         const WAIT_TIMEOUT = 0x102, event = scheduler.createEvent(false, false);
         writeCalls(event, [{ stub: WAIT_STUB, args: [event, 3] }, { stub: SLEEP_STUB, args: [3] }]);
         const served = spyServed(), before = performance.now();
@@ -764,6 +769,103 @@ type Part = Parameters<typeof assemble>[1][number];
 const JB = [0x0f, 0x82], JAE = [0x0f, 0x83], JE = [0x0f, 0x84], JNE = [0x0f, 0x85];
 const threadId = [0x64, 0xa1, ...u32(TEB_OFFSETS.clientIdThread)];  // mov eax, fs:[thread id]
 const countRound = [0xf0, 0xff, 0x05, ...u32(LOCKED)];              // lock inc [LOCKED]
+
+/** Each leaves the clock in edx:eax and keeps the other registers. */
+const CLOCKS: Array<[name: string, read: Part[]]> = [
+    // sub esp, 8 ; push esp ; call ; pop eax ; pop edx
+    ["QueryPerformanceCounter", [[0x83, 0xec, 8, 0x54], { call: PERF_STUB }, [0x58, 0x5a]]],
+    ["GetTickCount", [{ call: TICK_STUB }, [0x31, 0xd2]]],         // call ; xor edx, edx
+];
+describe.each(CLOCKS)("%s never goes back", (_name, read) => {
+    const LAST = DATA + 0xb00, TURN = DATA + 0xb08, WORST = DATA + 0xb0c;
+    /** Counts in esi when edx:eax is before [LAST], notes the largest step back, and stores it there. */
+    const compare: Part[] = [
+        [0x3b, 0x15, ...u32(LAST + 4)], { op: [0x0f, 0x87], to: "good" }, { op: [0x0f, 0x82], to: "bad" }, // cmp edx, [LAST+4] ; ja ; jb
+        [0x3b, 0x05, ...u32(LAST)], { op: [0x0f, 0x83], to: "good" }, // cmp eax, [LAST] ; jae good
+        "bad", [0x46, 0x8b, 0x3d, ...u32(LAST), 0x29, 0xc7],       // inc esi ; mov edi, [LAST] ; sub edi, eax
+        [0x3b, 0x3d, ...u32(WORST)], { op: [0x0f, 0x86], to: "good" }, [0x89, 0x3d, ...u32(WORST)], // cmp edi, [WORST] ; jbe ; mov [WORST], edi
+        "good", [0xa3, ...u32(LAST), 0x89, 0x15, ...u32(LAST + 4)], // mov [LAST], eax ; mov [LAST+4], edx
+    ];
+    const stepsBack = (...ids: number[]) => ({ steps: ids.reduce((sum, id) => sum + result(id)[0], 0), largest: view.getUint32(WORST, true) });
+    beforeAll(workerStarts);
+
+    test("for a thread that changes the processor", async () => {
+        assemble(CODE, [
+            [0xbb, ...u32(400), 0x31, 0xf6],                       // mov ebx, 400 ; xor esi, esi
+            "round",
+            [0xb9, ...u32(2000)],                                  // mov ecx, 2000
+            "read", ...read, ...compare, [0x49], { op: [0x0f, 0x85], to: "read" }, // dec ecx ; jnz read
+            [0x89, 0xd8, 0x83, 0xe0, 1, 0x50], { call: HOST_STUB }, // mov eax, ebx ; and eax, 1 ; push eax ; call
+            [0x4b], { op: [0x0f, 0x85], to: "round" },             // dec ebx ; jnz round
+            [0x6a, 0, 0x56], { call: FINISHED_STUB }, [0xeb, 0xfe],
+        ]);
+        onHostCall = away => { scheduler.assignThreads(away ? [SECOND] : []); cpu.requestYield(); };
+        const started = spyStarts();
+        start([SECOND]);
+        await runUntilFinished(1);
+        expect(started()).toBeGreaterThan(100);
+        expect(stepsBack(SECOND)).toEqual({ steps: 0, largest: 0 });
+    }, 60_000);
+
+    test.each([[1, 1], [50, 1], [1, 50]])("for two threads that read it in turns, %i and %i times", async (first, second) => {
+        const rounds = processorChaos() ? 500 : 20_000;
+        assemble(CODE, [
+            [0xbb, ...u32(rounds), 0x31, 0xf6],                    // mov ebx, rounds ; xor esi, esi
+            [0x64, 0x8b, 0x2d, ...u32(TEB_OFFSETS.clientIdThread)], // mov ebp, fs:[thread]
+            "round",
+            "wait", [0xf3, 0x90, 0x39, 0x2d, ...u32(TURN)], { op: [0x0f, 0x85], to: "wait" }, // pause ; cmp [TURN], ebp ; jne wait
+            [0xb9, ...u32(first), 0x83, 0xfd, MAIN], { op: [0x0f, 0x84], to: "read" }, // mov ecx, first ; cmp ebp, MAIN ; je read
+            [0xb9, ...u32(second)],                                // mov ecx, second
+            "read", ...read, [0x49], { op: [0x0f, 0x85], to: "read" }, // dec ecx ; jnz read
+            ...compare,
+            [0xb8, ...u32(MAIN + SECOND), 0x29, 0xe8, 0x87, 0x05, ...u32(TURN)], // mov eax, 3 ; sub eax, ebp ; xchg [TURN], eax
+            [0x4b], { op: [0x0f, 0x85], to: "round" },             // dec ebx ; jnz round
+            [0x6a, 0, 0x56], { call: FINISHED_STUB }, [0xeb, 0xfe],
+        ]);
+        view.setUint32(TURN, MAIN, true);
+        const started = spyStarts();
+        start([MAIN, SECOND]);
+        await runUntilFinished(2);
+        expect(started()).toBeGreaterThan(0);
+        expect(stepsBack(MAIN, SECOND)).toEqual({ steps: 0, largest: 0 });
+    }, 60_000);
+});
+
+test("both processors follow a clock that was set back, also while a thread reads it on the second one", async () => {
+    await workerStarts();
+    const time = TimeService.getInstance(), GO_ON = DATA + 0xb00, READS = DATA + 0xb04, TIME = DATA + 0xb08;
+    assemble(CODE, [
+        "read", [0x68, ...u32(TIME)], { call: PERF_STUB },         // push TIME ; call
+        [0xf0, 0xff, 0x05, ...u32(READS)],                         // lock inc [READS]
+        [0x83, 0x3d, ...u32(GO_ON), 0], { op: [0x0f, 0x84], to: "read" }, // cmp [GO_ON], 0 ; je read
+        [0x6a, 0, 0x6a, 0], { call: FINISHED_STUB }, [0xeb, 0xfe],
+    ]);
+    const shown = () => (view.getUint32(TIME, true) + view.getUint32(TIME + 4, true) * 2 ** 32) / 1000;
+    const reads = () => view.getUint32(READS, true);
+    const readAgain = async () => { const before = reads(); await runUntil(() => reads() > before + 100, "it reads the clock"); };
+    const setClock = (nowMs: number) => {
+        time.restoreClock({ nowMs });
+        hypercallDataManager.resetInsnBaseline();
+        hypercallDataManager.refreshTimeAfterThunk(cpu);
+    };
+    // The rest of the suite has a clock that never goes back.
+    const before = time.nowMs();
+    setClock(before + 3_600_000);
+    try {
+        for (const ids of [[MAIN], [SECOND]]) {
+            view.setUint32(GO_ON, 0, true);
+            finished.clear();
+            start(ids);
+            await readAgain();
+            expect(Math.abs(shown() - time.nowMs())).toBeLessThan(1000);
+            setClock(time.nowMs() - 60_000);
+            await readAgain();
+            expect(Math.abs(shown() - time.nowMs())).toBeLessThan(1000);
+            view.setUint32(GO_ON, 1, true);
+            await runUntilFinished(1);
+        }
+    } finally { setClock(Math.max(before, performance.now())); }
+});
 
 describe("memory that two processors share", () => {
     const X = DATA + 0x400, WORD = DATA + 0x480, TURN = DATA + 0x4c0, FLAGS = DATA + 0x500;

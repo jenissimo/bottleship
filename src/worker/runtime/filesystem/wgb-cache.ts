@@ -1,10 +1,11 @@
 import { persistentStorageBlocked } from "./memory-opfs";
 import { Logger, LogCategory } from "../../core/logger";
-import { SyncAccessHandleSource } from "@bottleship/formats/zip";
+import { SyncAccessHandleSource, ZipDamagedError } from "@bottleship/formats/zip";
 import { asWriteChunk } from "../../../dom-buffer";
 import type { SyncAccessHandleLike } from "@bottleship/formats/zip";
 
-import { WGB_CACHE_DIR as CACHE_DIR, urlToCacheKey, type WgbVersion } from "./wgb-cache-identity";
+import { forgetDownload, VERSION_SUFFIX, WGB_CACHE_DIR as CACHE_DIR, urlToCacheKey, type WgbVersion } from "./wgb-cache-identity";
+import { isDownload, isImportedBundleUrl } from "./wgb-cache-policy";
 
 /** Fallback OPFS key for a nameless Blob (a real File carries its filename → keyed by it,
  *  so a disk drop dedupes against the same game's URL cache entry). */
@@ -103,7 +104,7 @@ export class WgbCache {
 
     static async prepareSparseCache(size: number, key: string): Promise<FileSystemDirectoryHandle | null> {
         const dir = await this.getCacheDir();
-        if (!dir) return null;
+        if (!dir || await this.holdsImport(dir, key)) return null;
         let existing = 0;
         try { existing = (await (await dir.getFileHandle(`${key}.sparse`)).getFile()).size; } catch {}
         return await this.ensureSpaceFor(Math.max(0, size - existing), key) ? dir : null;
@@ -112,19 +113,30 @@ export class WgbCache {
     static async storeVersion(version: WgbVersion, directory?: FileSystemDirectoryHandle): Promise<void> {
         const dir = directory ?? await this.getCacheDir();
         if (!dir) return;
-        const file = await dir.getFileHandle(`${urlToCacheKey(version.url)}.version.json`, { create: true });
+        const file = await dir.getFileHandle(`${urlToCacheKey(version.url)}${VERSION_SUFFIX}`, { create: true });
         const writer = await file.createWritable();
         try { await writer.write(JSON.stringify(version)); await writer.close(); }
         catch (error) { await writer.abort(); throw error; }
     }
 
+    /** Is this name taken by a game the player imported? A download of the same name must not replace it. */
+    private static async holdsImport(dir: FileSystemDirectoryHandle, key: string): Promise<boolean> {
+        try { await dir.getFileHandle(key); } catch { return false; }
+        try { await dir.getFileHandle(`${key}${VERSION_SUFFIX}`); return false; } catch { return true; }
+    }
+
+    private static async removeDownload(dir: FileSystemDirectoryHandle, key: string): Promise<void> {
+        await dir.removeEntry(key);
+        await forgetDownload(dir, key);
+    }
+
     // ---- LRU bookkeeping + quota-pressure eviction ------------------------------
     //
-    // Cache entries are RECOVERABLE (the user still has the file; the server still
-    // has the URL) while saves are not, so storage pressure is always resolved by
-    // dropping least-recently-used wgb-cache entries — never by touching game
-    // containers. Keeping our own usage low is also the practical defense against
-    // the browser's origin-wide best-effort eviction (which would take saves too).
+    // Downloads are RECOVERABLE (the server still has the URL) while saves and
+    // imported games are not, so storage pressure is always resolved by dropping
+    // least-recently-used downloads — never by touching game containers. Keeping
+    // our own usage low is also the practical defense against the browser's
+    // origin-wide best-effort eviction (which would take saves too).
 
     /** Serializes best-effort LRU sidecar writes so touches don't clobber each other. */
     private static lruChain: Promise<void> = Promise.resolve();
@@ -163,8 +175,8 @@ export class WgbCache {
 
     /**
      * Make room for `bytesNeeded` of new cache data by evicting least-recently-used
-     * wgb-cache entries (skipping `excludeKey` and the currently-mounted bundle).
-     * Returns false when even a drained cache cannot fit the bundle — the caller
+     * downloads (skipping `excludeKey` and the currently-mounted bundle).
+     * Returns false when even then the bundle does not fit — the caller
      * then falls back to the no-copy blob path instead of thrashing the origin.
      */
     static async ensureSpaceFor(bytesNeeded: number, excludeKey?: string): Promise<boolean> {
@@ -178,13 +190,18 @@ export class WgbCache {
         const dir = await this.getCacheDir();
         if (!dir) return false;
         const meta = await this.readLruMeta(dir);
-        const victims: Array<{ key: string; size: number; used: number }> = [];
+        const files = new Map<string, FileSystemFileHandle>();
         for await (const [name, handle] of (dir as unknown as { entries(): AsyncIterable<[string, FileSystemHandle]> }).entries()) {
-            if (handle.kind !== "file" || name === LRU_META_FILE) continue;
+            if (handle.kind === "file") files.set(name, handle as FileSystemFileHandle);
+        }
+        const names = new Set(files.keys());
+        const victims: Array<{ key: string; size: number; used: number }> = [];
+        for (const [name, handle] of files) {
+            if (!isDownload(name, names)) continue;
             if ((excludeKey && (name === excludeKey || name.startsWith(`${excludeKey}.`)))
                 || (this.currentSourceKey && (name === this.currentSourceKey || name.startsWith(`${this.currentSourceKey}.`)))) continue;
             try {
-                const size = (await (handle as FileSystemFileHandle).getFile()).size;
+                const size = (await handle.getFile()).size;
                 victims.push({ key: name, size, used: meta[name] ?? 0 });
             } catch { /* locked — not evictable right now */ }
         }
@@ -192,7 +209,7 @@ export class WgbCache {
         for (const v of victims) {
             if (free >= bytesNeeded + STAGE_QUOTA_MARGIN) break;
             try {
-                await dir.removeEntry(v.key);
+                await this.removeDownload(dir, v.key);
                 delete meta[v.key];
                 free += v.size;
                 Logger.log(LogCategory.SYSTEM,
@@ -310,9 +327,12 @@ export class WgbCache {
 
         // Persist to OPFS (best-effort — don't fail the launch if OPFS is unavailable or locked).
         try {
-            await this.writeCacheFile(key, buffer);
-            await this.storeVersion({ url, size: buffer.length, etag: resp.headers.get("etag") ?? "" });
-            Logger.log(LogCategory.SYSTEM, `WgbCache: "${key}" cached (${mb} MB)`);
+            const dir = await this.getCacheDir();
+            if (dir && !(await this.holdsImport(dir, key))) {
+                await this.writeCacheFile(key, buffer);
+                await this.storeVersion({ url, size: buffer.length, etag: resp.headers.get("etag") ?? "" });
+                Logger.log(LogCategory.SYSTEM, `WgbCache: "${key}" cached (${mb} MB)`);
+            }
         } catch (e) {
             Logger.warn(LogCategory.SYSTEM, `WgbCache: OPFS write failed for "${key}": ${e}`);
         }
@@ -337,8 +357,8 @@ export class WgbCache {
         onProgress: (loaded: number, total: number) => void,
     ): Promise<SyncAccessHandleSource | null> {
         const dir = await this.getCacheDir();
-        if (!dir) return null;
         const key = urlToCacheKey(url);
+        if (!dir || await this.holdsImport(dir, key)) return null;
         const partKey = `${key}.part`;
 
         // SAH and any prior reader on this file are mutually exclusive (one SAH per file).
@@ -521,7 +541,8 @@ export class WgbCache {
      */
     private static async cacheMatchesServer(url: string, key: string): Promise<boolean> {
         const dir = await this.getCacheDir();
-        if (!dir) return true;
+        // A server that answers every path with its index page would "change" an imported game.
+        if (!dir || isImportedBundleUrl(url)) return true;
         let cachedSize: number;
         try {
             cachedSize = (await (await dir.getFileHandle(key)).getFile()).size;
@@ -532,16 +553,17 @@ export class WgbCache {
             const resp = await fetch(url, { method: "HEAD", cache: "no-cache", signal: AbortSignal.timeout(5000) });
             if (!resp.ok) return true;
             const len = Number(resp.headers.get("content-length") ?? "0");
+            if (await this.holdsImport(dir, key)) return len === 0 || len === cachedSize; // else only the name is the same
             let version: WgbVersion | null = null;
             try {
-                const file = await (await dir.getFileHandle(`${key}.version.json`)).getFile();
+                const file = await (await dir.getFileHandle(`${key}${VERSION_SUFFIX}`)).getFile();
                 version = JSON.parse(await file.text());
             } catch {}
             const etag = resp.headers.get("etag");
             const changed = (len > 0 && len !== cachedSize)
                 || (etag !== null && (version === null || version.url !== url || version.etag !== etag));
             if (!changed) return true;
-            try { await dir.removeEntry(key); } catch { /* another tab may hold its reader */ }
+            try { await this.removeDownload(dir, key); } catch { /* another tab may hold its reader */ }
             Logger.log(LogCategory.SYSTEM,
                 `WgbCache: "${key}" changed on the server (${cachedSize} → ${len} bytes) — re-downloading`);
             return false;
@@ -565,10 +587,10 @@ export class WgbCache {
             // error page written under the bundle's key, both survive a size test and then
             // make the loader fail with "EOCD not found" on this and every later launch.
             // Dropping the entry here is what re-downloads it and heals a cache poisoned
-            // before this check existed.
-            if (!hasZipEocd(sah, size)) {
+            // before this check existed. An imported game has nothing to be healed from.
+            if (!hasZipEocd(sah, size) && !(await this.holdsImport(dir, key))) {
                 try { sah.close(); } catch { /* best-effort */ }
-                try { await dir.removeEntry(key); } catch { /* best-effort */ }
+                try { await this.removeDownload(dir, key); } catch { /* best-effort */ }
                 Logger.warn(LogCategory.SYSTEM,
                     `WgbCache: discarded cache entry "${key}" (${size} bytes, no ZIP end-of-central-directory) — will re-download`);
                 return null;
@@ -636,6 +658,7 @@ export class WgbCache {
                 return null;
             }
             const sah = await createSah.call(fileHandle);
+            await forgetDownload(dir, key);
 
             if (needsWrite) {
                 const t0 = performance.now();
@@ -712,14 +735,19 @@ export class WgbCache {
     /** Cache identity + poison rejection, exposed for tools/tests/wgb-cache-key.test.ts. */
     static readonly __testing = { urlToCacheKey, hasZipEocd };
 
-    /** Removes a cached entry (e.g., for cache invalidation). */
-    static async evict(url: string): Promise<void> {
+    /**
+     * After a failed load: drop the archive if it is a damaged download, so that it is fetched
+     * again. Everything else stays — a bundle this version does not understand is a good one
+     * for a later version, and an imported game has no other copy. Returns whether it dropped it.
+     */
+    static async dropDamagedDownload(url: string, error: unknown): Promise<boolean> {
+        // A file with an open handle cannot be deleted.
+        this.releaseMountedSource();
         const dir = await this.getCacheDir();
-        if (!dir) return;
         const key = urlToCacheKey(url);
-        try {
-            await dir.removeEntry(key);
-            Logger.log(LogCategory.SYSTEM, `WgbCache: evicted "${key}"`);
-        } catch { /* not cached, ignore */ }
+        if (!(error instanceof ZipDamagedError) || isImportedBundleUrl(url) || !dir || await this.holdsImport(dir, key)) return false;
+        try { await this.removeDownload(dir, key); } catch { /* another tab has it open; the next load asks again */ }
+        Logger.warn(LogCategory.SYSTEM, `WgbCache: dropped damaged download "${key}" (${error.message})`);
+        return true;
     }
 }

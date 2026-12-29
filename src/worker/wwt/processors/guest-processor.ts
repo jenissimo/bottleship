@@ -12,7 +12,7 @@ type WasmFn = (...args: number[]) => number;
 /** Looks at the answer this many times before it sleeps: waking a thread costs more than most calls. */
 const ANSWER_SPINS = 2000;
 /** Fields of the hypercall page (hypercall-data.ts). */
-const TICK_COUNT = 0x10, PERF_COUNTER = 0x14, INSN_AT_TIME_UPDATE = 0x2c;
+const TICK_COUNT = 0x10, PERF_COUNTER = 0x14, INSN_AT_TIME_UPDATE = 0x2c, LATEST_TIME = 0x38, CLOCK_SETTING = 0x40, OBJECTS_PAGE = 0x1c60;
 
 /** Runs translated code in its own worker, over the main worker's guest memory and translations. */
 export class GuestProcessor {
@@ -203,11 +203,7 @@ export class GuestProcessor {
         const released = Atomics.load(this.ints, this.control + P.RELEASED);
         if (released) this.release(released);
         const setting = this.ints[this.control + P.CLOCK_SETTING];
-        if (setting !== this.clockSetting) {
-            this.clockSetting = setting;
-            this.clockOffset = -Infinity;
-            this.lastNow = 0;
-        }
+        if (setting !== this.clockSetting) this.followClock(setting, -Infinity);
         // The main worker read its clock before it answered, so this one never runs ahead of it.
         this.clockOffset = Math.max(this.clockOffset, this.times[P.ANSWERED_AT] - performance.now());
     }
@@ -228,10 +224,26 @@ export class GuestProcessor {
         return this.lastNow = Math.max(this.lastNow, performance.now() + this.clockOffset);
     }
 
+    /** The clock was set, maybe back. */
+    private followClock(setting: number, offset: number): void {
+        this.clockSetting = setting;
+        this.clockOffset = offset;
+        this.lastNow = 0;
+    }
+
     private refreshClock(): void {
-        const now = this.now(), page = this.start.hypercallPage >>> 2, micros = Math.floor(now * 1000);
+        const page = this.start.hypercallPage >>> 2, main = this.words[page + OBJECTS_PAGE / 4];
+        // A thread that reads the clock in a loop gets no answer that tells of a new setting.
+        const setting = this.words[(main + CLOCK_SETTING) >>> 2];
+        if (((setting - this.clockSetting) | 0) > 0) {
+            const latest = Atomics.load(new BigInt64Array(this.words.buffer, main + LATEST_TIME, 1), 0);
+            this.followClock(setting, Number(BigInt.asUintN(48, latest)) / 1000 - performance.now());
+        }
+        const now = this.now(), micros = Math.floor(now * 1000);
         // As on the main CPU, RDTSC keeps up with the clocks that a guest compares it with.
-        publishWwtWallTick(this.tick, now - this.times[P.TICK_ORIGIN]);
+        // The origin comes with the setting in an answer.
+        if (this.ints[this.control + P.CLOCK_SETTING] === this.clockSetting) publishWwtWallTick(this.tick, now - this.times[P.TICK_ORIGIN]);
+        this.words[page + CLOCK_SETTING / 4] = this.clockSetting;
         this.words[page + TICK_COUNT / 4] = Math.floor(micros / 1000) + this.start.bootUptimeMs;
         this.words[page + PERF_COUNTER / 4] = micros;
         this.words[page + PERF_COUNTER / 4 + 1] = Math.floor(micros / 0x100000000);

@@ -101,6 +101,9 @@ export interface ZipArchiveOptions {
 
 export class ZipReadLimitError extends Error {}
 
+/** The bytes contradict the archive's own structure: a fresh copy may help, another reader will not. */
+export class ZipDamagedError extends Error {}
+
 const DEFAULT_BLOCK_CACHE_BYTES = 16 * 1024 * 1024;
 
 export function isRangeReadableEntry(entry: ZipEntry): boolean {
@@ -348,7 +351,7 @@ export class ZipArchive {
             }
         }
         if (eocdOffset < 0) {
-            throw new Error("EOCD not found");
+            throw new ZipDamagedError("EOCD not found");
         }
 
         let cdSize = view.getUint32(eocdOffset + 12, true);
@@ -364,7 +367,7 @@ export class ZipArchive {
         if (cdSize === U32_MAX || cdOffset === U32_MAX || entryCount === U16_MAX) {
             const locRel = eocdOffset - 20;
             if (locRel < 0 || view.getUint32(locRel, true) !== EOCD64_LOC_SIGNATURE) {
-                throw new Error("ZIP64 EOCD locator not found");
+                throw new ZipDamagedError("ZIP64 EOCD locator not found");
             }
             // The locator's stored offset is archive-relative, so an SFX prefix would skew it
             // exactly like the CD offset — and it is the value we would need to MEASURE that
@@ -377,7 +380,7 @@ export class ZipArchive {
                     if (view.getUint32(i, true) === EOCD64_SIGNATURE) { z64Rel = i; break; }
                 }
             }
-            if (z64Rel < 0) throw new Error("ZIP64 EOCD record not found");
+            if (z64Rel < 0) throw new ZipDamagedError("ZIP64 EOCD record not found");
             cdSize = readU64(view, z64Rel + 40);
             cdOffset = readU64(view, z64Rel + 48);
             cdEndFileOffset = tailBase + z64Rel;
@@ -395,7 +398,7 @@ export class ZipArchive {
                 throw new ZipReadLimitError(`ZIP: central directory exceeds the ${this.maxIndexBytes}-byte read limit`);
             }
             if (cdStart + cdSize > cdEndFileOffset) {
-                throw new ZipReadLimitError("ZIP: central directory extends beyond the end of the index");
+                throw new ZipDamagedError("ZIP: central directory extends beyond the end of the index");
             }
         }
         const cd = await this.source.readRange(cdStart, cdStart + cdSize);
@@ -841,7 +844,7 @@ export class ZipArchive {
         const header = await this.source.readRange(locStart, locStart + 30);
         const view = new DataView(header.buffer, header.byteOffset, header.byteLength);
         if (view.getUint32(0, true) !== LOC_SIGNATURE) {
-            throw new Error(`Local header missing for ${entry.name}`);
+            throw new ZipDamagedError(`Local header missing for ${entry.name}`);
         }
         const nameLen = view.getUint16(26, true);
         const extraLen = view.getUint16(28, true);

@@ -13,6 +13,14 @@ export function urlToCacheKey(url: string): string {
     return `${query ? `${base}-${shortHash(query)}` : base}.wgb`;
 }
 
+/** Beside the copy of a URL bundle; a game the player imported has none. */
+export const VERSION_SUFFIX = ".version.json";
+
+/** An imported file replaces the download of the same name, so it must not be taken for one. */
+export async function forgetDownload(dir: FileSystemDirectoryHandle, key: string): Promise<void> {
+    try { await dir.removeEntry(`${key}${VERSION_SUFFIX}`); } catch { /* it was no download */ }
+}
+
 export interface WgbVersion { url: string; size: number; etag: string }
 
 export function sameWgbVersion(a: WgbVersion, b: WgbVersion): boolean {
