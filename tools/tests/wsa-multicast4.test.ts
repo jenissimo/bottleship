@@ -6,7 +6,7 @@ import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { LanNetwork } from "../../src/worker/net/lan-network";
 import { WsaSocketTable, WsaFailure, WSA, ipv4Address, FD_WRITE } from "../../src/worker/modules/wsa-network";
 import { WsaActorKernel } from "../../src/worker/modules/wsa-actor-kernel";
-import { makeSocketExports, makeSelect, WsaStartupCount } from "../../src/worker/modules/wsa-stub-shared";
+import { makeSocketExports, WsaStartupCount } from "../../src/worker/modules/wsa-stub-shared";
 
 // Independent native contracts: immutable692 n1738877145; stage29 pointer4882
 // n1757525950 and alias365 n1757340870. These tests exercise real AddressSpace
@@ -189,7 +189,7 @@ test("relay loss retires a refused datagram write latch and publishes local FD_W
     expect(table.writable(socket)).toBe(true);
     expect(table.enumEvents(socket).mask).toBe(FD_WRITE); expect(callbacks).toEqual([FD_WRITE]);
     put(request, 1); put(request + 4, socket);
-    expect(makeSelect(table, value => { error = value; })({} as never, ram, [0, 0, request, 0, 0])).toBe(1);
+    expect(call("select", [0, 0, request, 0, 0])).toBe(1);
     expect(get(request)).toBe(1); expect(get(request + 4)).toBe(socket);
     const receiver = table.socket(2); table.bind(receiver, ipv4Address(new Uint8Array(4), destination.port));
     table.changeMulticastMembership(receiver, group, new Uint8Array(4), true);

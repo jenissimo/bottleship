@@ -3,20 +3,13 @@ import type { DeferredWrite, ThunkResult } from '../../core/thunking/thunk-dispa
 import { Mem } from '../../core/memory/mem-accessor';
 import { System } from '../../core/system';
 import { getWsaNativeSocketTable } from '../wsa-stub-shared';
-import { waitOperation } from '../wsa-network-api';
+import { deferredWrites } from '../../winapi/ws2_32/socket-guest32';
+import { waitOperation } from '../../winapi/ws2_32/waiting';
 import { WsaFailure, WsaSocketTable, WSA, type WsaNativeIoLease } from '../wsa-network';
 import { getWsaOverlapped, publishWsaWrites, type WsaIoResult } from '../wsa-overlapped';
 import { hasIoCompletionAssociation } from './sync';
 
 const word = (address: number, value: number): DeferredWrite => ({ address, value, size: 4 });
-function patches(address: number, data: Uint8Array): DeferredWrite[] {
-    const writes: DeferredWrite[] = [];
-    let index = 0;
-    for (; index + 4 <= data.length; index += 4) writes.push(word(address + index,
-        (data[index] | data[index + 1] << 8 | data[index + 2] << 16 | data[index + 3] << 24) >>> 0));
-    for (; index < data.length; index++) writes.push({ address: address + index, value: data[index], size: 1 });
-    return writes;
-}
 /** Win32 file APIs translate NT socket status to DOS errors, rather than WSA codes. */
 export function socketIoWin32Error(error: number): number {
     switch (error) {
@@ -98,7 +91,7 @@ export function socketFileIo(process: Process, table: WsaSocketTable, direction:
             if (epoch !== process.resetGeneration) throw new WsaFailure(995);
             if (direction === 'read') {
                 const packet = native.receive(socket, length);
-                return { bytes: packet.data.length, flags: 0, writes: patches(buffer, packet.data),
+                return { bytes: packet.data.length, flags: 0, writes: deferredWrites(buffer, packet.data),
                     ...(packet.truncated ? { error: WSA.EMSGSIZE } : {}) };
             }
             while (sent < payload.length || (!payload.length && !sentEmpty)) {
@@ -118,7 +111,7 @@ export function socketFileIo(process: Process, table: WsaSocketTable, direction:
         if (!overlapped) {
             const controller = new AbortController();
             const result = native.withBlockingSignal(controller.signal, () =>
-                waitOperation(native, socket, attempt, 0, direction === 'write', undefined, true));
+                waitOperation(native, socket, attempt, { poll: direction === 'write', always: true }));
             if (!(result instanceof Promise)) return answer(result, false);
             let requests = synchronousRequests.get(process);
             if (!requests) { requests = new Set(); synchronousRequests.set(process, requests); }

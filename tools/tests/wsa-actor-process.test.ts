@@ -4,7 +4,7 @@ import { LanNetwork } from "../../src/worker/net/lan-network";
 import { createWsaActorTable } from "../../src/worker/modules/wsa-actor-table";
 import { ipv4Address, WSA } from "../../src/worker/modules/wsa-network";
 import { actorRequestFits } from "../../src/worker/modules/wsa-actor-protocol";
-import { waitOperation } from "../../src/worker/modules/wsa-network-api";
+import { waitOperation } from "../../src/worker/winapi/ws2_32/waiting";
 import { waitOn } from "./helpers/progress-wait";
 import { lanTraffic } from "./helpers/lan-progress";
 const until = waitOn(lanTraffic);
@@ -67,7 +67,7 @@ test("a synchronous kernel handle wait survives provider cleanup while its reser
         const source=table.socket(2),address=ipv4Address(network.ipv4,6213);table.bind(source,address);
         const reserved=table.duplicate(source,1234),native=table.nativeHandleView;
         const providerGeneration=table.generation,handleGeneration=native.generation;
-        const pending=waitOperation(native,reserved,()=>native.receive(reserved,8),0,false,undefined,true);
+        const pending=waitOperation(native,reserved,()=>native.receive(reserved,8),{always:true});
         expect(pending).toBeInstanceOf(Promise);table.reset();
         expect(table.generation).not.toBe(providerGeneration);expect(native.generation).toBe(handleGeneration);
         expect(native.isValid(reserved)).toBe(true);

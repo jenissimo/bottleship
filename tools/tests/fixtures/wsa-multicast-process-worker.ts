@@ -3,9 +3,9 @@ import { LanNetwork } from "../../../src/worker/net/lan-network";
 import { createWsaActorTable, type WsaActorTable } from "../../../src/worker/modules/wsa-actor-table";
 import { ipv4Address, WsaFailure } from "../../../src/worker/modules/wsa-network";
 import { Mem } from "../../../src/worker/core/memory/mem-accessor";
-import { makeSocketExports, makeWsaCleanup, WsaStartupCount } from "../../../src/worker/modules/wsa-stub-shared";
+import { makeSocketExports, WsaStartupCount } from "../../../src/worker/modules/wsa-stub-shared";
 let table: WsaActorTable, namespace: ChildProcessNetworkNamespace, counter: WsaStartupCount;
-let api: ReturnType<typeof makeSocketExports>, cleanup: ReturnType<typeof makeWsaCleanup>, error = 0;
+let api: ReturnType<typeof makeSocketExports>, error = 0;
 const ram = new Uint8Array(1 << 20), data = 0x20000, length = 0x22000, protocol = 0x24000;
 const put = (p: number, v: number) => new DataView(ram.buffer).setUint32(p, v, true);
 const get = (p: number) => new DataView(ram.buffer).getUint32(p, true);
@@ -21,7 +21,7 @@ self.onmessage = async ({ data: message }) => {
             const network = new LanNetwork(); namespace = new ChildProcessNetworkNamespace(network, message.boot);
             await namespace.barrier(); table = createWsaActorTable(network, () => namespace.socketActorClient());
             Mem.bind(() => ram); counter = new WsaStartupCount(() => table.reset()); counter.startup();
-            api = makeSocketExports(table, value => { error = value; }, counter); cleanup = makeWsaCleanup(counter, value => { error = value; });
+            api = makeSocketExports(table, value => { error = value; }, counter);
             self.postMessage({ id: message.id, result: true }); return;
         }
         const args = message.args ?? {}; let result: unknown;
@@ -48,7 +48,7 @@ self.onmessage = async ({ data: message }) => {
                 const packet = table.receive(args.socket, 65535);
                 result = { data: packet.data, ip: packet.from.ip }; break;
             }
-            case "cleanup": result = cleanup({} as never, ram, []); break;
+            case "cleanup": result = invoke("WSACleanup", []); break;
             case "startup": counter.startup(); result = true; break;
             default: throw Error("Unknown multicast actor test command");
         }
