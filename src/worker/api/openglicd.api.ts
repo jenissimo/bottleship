@@ -106,6 +106,19 @@ export const OPENGL_FUNCTIONS: Readonly<Record<number, Readonly<Record<string, s
     },
 };
 
+/** GL_ARB_vertex_program and GL_ARB_fragment_program, by the names of the extensions: no version took them over. */
+const ASSEMBLY_FUNCTIONS: Readonly<Record<string, string>> = {
+    "uuip": "glProgramStringARB",
+    "uu": "glBindProgramARB",
+    "ip": "glDeleteProgramsARB glGenProgramsARB",
+    "u=": "glIsProgramARB",
+    "uudddd": "glProgramEnvParameter4dARB glProgramLocalParameter4dARB",
+    "uuffff": "glProgramEnvParameter4fARB glProgramLocalParameter4fARB",
+    "uup": "glProgramEnvParameter4dvARB glProgramEnvParameter4fvARB glProgramLocalParameter4dvARB glProgramLocalParameter4fvARB"
+        + " glGetProgramEnvParameterdvARB glGetProgramEnvParameterfvARB glGetProgramLocalParameterdvARB glGetProgramLocalParameterfvARB"
+        + " glGetProgramivARB glGetProgramStringARB",
+};
+
 const WGL_FUNCTIONS: Readonly<Record<string, string>> = {
     // WGL_ARB_pixel_format, WGL_ARB_create_context
     "uppupp=": "wglChoosePixelFormatARB",
@@ -125,5 +138,5 @@ const describe = (functions: Readonly<Record<string, string>>): FunctionDescript
 
 export const openglIcdModule: ModuleDescriptor = {
     name: "openglicd",
-    functions: [...describe(WGL_FUNCTIONS), ...Object.values(OPENGL_FUNCTIONS).flatMap(describe)],
+    functions: [...describe(WGL_FUNCTIONS), ...Object.values(OPENGL_FUNCTIONS).flatMap(describe), ...describe(ASSEMBLY_FUNCTIONS)],
 };

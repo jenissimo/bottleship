@@ -1,10 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { internalFormatHasAlpha, applyInternalFormatComponents as apply } from "../../src/worker/modules/opengl32/texture";
+import { convertPixelsToRGBA8, internalFormatHasAlpha, applyInternalFormatComponents as apply } from "../../src/worker/modules/opengl32/texture";
 import {
     GL_RGB, GL_RGBA, GL_RGB5, GL_RGB8, GL_RGBA8, GL_RGB5_A1, GL_RGBA4,
     GL_R3_G3_B2, GL_RGB4, GL_RGB10, GL_RGB12, GL_RGB16,
     GL_LUMINANCE, GL_LUMINANCE8, GL_LUMINANCE_ALPHA, GL_LUMINANCE8_ALPHA8,
-    GL_ALPHA, GL_ALPHA8, GL_INTENSITY, GL_INTENSITY8,
+    GL_ALPHA, GL_ALPHA8, GL_INTENSITY, GL_INTENSITY8, GL_RED, GL_GREEN, GL_BLUE, GL_UNSIGNED_BYTE,
 } from "../../src/worker/modules/opengl32/constants";
 
 /**
@@ -91,5 +91,27 @@ describe("GL internal format component substitution", () => {
         const data = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
         apply(data, GL_ALPHA);
         expect(Array.from(data)).toEqual([0, 0, 0, 4, 0, 0, 0, 8]);
+    });
+});
+
+describe("client pixels of one component", () => {
+    // Rows of three pixels with an alignment of 4: the fourth byte belongs to nobody.
+    const MEMORY = Uint8Array.of(99, 1, 2, 3, 200, 4, 5, 255, 201, 7, 8, 9, 202);
+    const read = (format: number, width: number, height: number, rowLength = 0, skipPixels = 0, skipRows = 0): number[][] => {
+        const texels = convertPixelsToRGBA8(MEMORY, 1, width, height, format, GL_UNSIGNED_BYTE, 4, rowLength, skipPixels, skipRows);
+        return Array.from({ length: width * height }, (_, i) => [...texels.subarray(i * 4, i * 4 + 4)]);
+    };
+
+    test("take one byte each, and the other components are 0 and an alpha of 1", () => {
+        expect(read(GL_RED, 3, 2)).toEqual([[1, 0, 0, 255], [2, 0, 0, 255], [3, 0, 0, 255], [4, 0, 0, 255], [5, 0, 0, 255], [255, 0, 0, 255]]);
+        expect(read(GL_GREEN, 3, 2)[5]).toEqual([0, 255, 0, 255]);
+        expect(read(GL_BLUE, 3, 2)[5]).toEqual([0, 0, 255, 255]);
+        expect(read(GL_LUMINANCE, 3, 2)[5]).toEqual([255, 255, 255, 255]);
+        expect(read(GL_ALPHA, 3, 2)[5]).toEqual([0, 0, 0, 255]);
+        expect(read(GL_ALPHA, 3, 2)[0]).toEqual([0, 0, 0, 1]);
+    });
+
+    test("a row length and skipped pixels and rows count in bytes", () => {
+        expect(read(GL_RED, 1, 2, 3, 1, 1)).toEqual([[5, 0, 0, 255], [8, 0, 0, 255]]);
     });
 });

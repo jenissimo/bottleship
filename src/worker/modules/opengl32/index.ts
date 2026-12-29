@@ -12,6 +12,7 @@ import { createMatrixExports } from "./matrix";
 import { createQueryExports } from "./query";
 import { createImmediateExports, registerWriteBufferGLFunctions } from "./immediate";
 import { createTextureExports } from "./texture";
+import { createTextureGenerationExports } from "./texture-generation";
 import { createWglExports, createWglState, resetWglState, wglSwapInterval, type WglState } from "./wgl";
 import { createListExports } from "./lists";
 import { isProxyImage, listRecorder } from "./list-recorder";
@@ -21,6 +22,7 @@ import { createSecondaryAttributeExports } from "./secondary-attributes";
 import { createBufferExports } from "./buffers";
 import { createVertexArrayExports } from "./vertex-arrays";
 import { createProgramExports } from "./programs";
+import { createAssemblyExports } from "./assembly-programs";
 import { createSyncExports } from "./sync";
 import { registerWriteBufferGLStateFunctions } from "./wbuf-state";
 import { GL_COMPILE } from "./constants";
@@ -30,7 +32,7 @@ import { savestateParticipants, savestatesEnabled } from "../../savestate/partic
 import type { SaveValue } from "../../savestate/value-codec";
 import {
     OPENGL32_SCHEMA, captureOpenGL, createRestoreDebt, migrateBakedLists, migrateSharedSides, migrateSingleImages, migrateSingleTarget, migrateTwoCoordinateSets,
-    migrateWithoutObjects, migrateWithoutOffers, prepareOpenGL, restoreOpenGL, settleRestoreDebt,
+    migrateWithoutAssembly, migrateWithoutObjects, migrateWithoutOffers, prepareOpenGL, restoreOpenGL, settleRestoreDebt,
     type OpenGLSavedState,
 } from "./savestate";
 
@@ -44,7 +46,7 @@ export class OpenGL32 implements IModule {
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'opengl32', version: 13, order: 59, covers: ['opengl32', 'glu32'], schema: OPENGL32_SCHEMA as unknown as SaveValue,
+            id: 'opengl32', version: 14, order: 59, covers: ['opengl32', 'glu32'], schema: OPENGL32_SCHEMA as unknown as SaveValue,
             migrations: {
                 4: { schemaHash: 'd6f14fb250731270', migrate: migrateWithoutOffers },
                 5: { schemaHash: '2ca1f5508ce65350', migrate: migrateWithoutOffers },
@@ -56,6 +58,7 @@ export class OpenGL32 implements IModule {
                 10: { schemaHash: 'fb415f824edae212', migrate: migrateSingleImages },
                 11: { schemaHash: 'f314dee905f5052d', migrate: migrateSingleTarget },
                 12: { schemaHash: 'dcdaf96f8bb64f75', migrate: migrateTwoCoordinateSets },
+                13: { schemaHash: 'ee5c1c14b12b1fea', migrate: migrateWithoutAssembly },
             },
             prepare: () => prepareOpenGL(this.context),
             capture: (io) => {
@@ -84,6 +87,7 @@ export class OpenGL32 implements IModule {
         Object.assign(this.exports, createQueryExports(this.context));
         Object.assign(this.exports, createImmediateExports(this.context));
         Object.assign(this.exports, createTextureExports(this.context));
+        Object.assign(this.exports, createTextureGenerationExports(this.context));
         Object.assign(this.exports, createWglExports(this.context, undefined, this.wgl));
         Object.assign(this.exports, createListExports(this.context));
         Object.assign(this.exports, createArrayExports(this.context));
@@ -91,13 +95,13 @@ export class OpenGL32 implements IModule {
         Object.assign(this.exports, createSecondaryAttributeExports(this.context));
         const objectExports = {
             ...createBufferExports(this.context), ...createVertexArrayExports(this.context), ...createProgramExports(this.context),
-            ...createSyncExports(this.context),
+            ...createAssemblyExports(this.context), ...createSyncExports(this.context),
         };
         Object.assign(this.exports, objectExports);
 
         // While glNewList is active, a call goes into the list; only GL_COMPILE keeps it from running too.
         // Of the object calls a list takes only the ones that draw or feed a program.
-        const runsAtOnce = (name: string): boolean => name in objectExports && !/^gl(UseProgram|Uniform(Matrix)?\d|VertexAttribI?\d)/.test(name);
+        const runsAtOnce = (name: string): boolean => name in objectExports && !/^gl(UseProgram|Uniform(Matrix)?\d|VertexAttribI?\d|BindProgram|Program(String|Env|Local))/.test(name);
         for (const [name, impl] of Object.entries(this.exports)) {
             const record = runsAtOnce(name) ? null : listRecorder(name, this.exports);
             if (!record) continue;

@@ -13,7 +13,7 @@
  * mirrors (u32 wrapping subtract, truncating divide).
  */
 
-import { beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, beforeEach, describe, expect, it } from "bun:test";
 import { HypercallDataManager, interpolatedClockCeilingUs } from "../../src/worker/core/cpu/hypercall-data";
 import { TimeService } from "../../src/worker/runtime/time";
 
@@ -81,6 +81,12 @@ function restartMemory(cpu: FakeCpu): void {
 }
 
 let ts: TimeService;
+
+// Virtual time stands still without a guest, and the clock belongs to every file of the process.
+afterAll(() => {
+    ts.useWallTime();
+    ts.resetForGameSwitch();
+});
 
 function freshTime(): TimeService {
     const svc = TimeService.getInstance();

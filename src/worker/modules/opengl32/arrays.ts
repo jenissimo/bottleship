@@ -1,4 +1,5 @@
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
+import { programInUse } from "./assembly-programs";
 import { GLArrayPointer, OpenGLContext } from "./context";
 import { isValidAddress } from "../../core/memory/address-guard";
 import { ARRAY_BUFFER_SLOT, fail } from "./objects";
@@ -158,7 +159,8 @@ export function arrayDrawCalls({ vertices, elements }: ArrayDraws): Record<strin
 
 /** Every instance of the fixed functions is the same; a program can tell them apart. */
 function drawVertices(ctx: OpenGLContext, mode: number, first: number, count: number, instances: number): void {
-    const executable = ctx.objects.program?.executable;
+    const executable = programInUse(ctx);
+    if (executable === undefined) return;
     if (executable) drawWithProgram(ctx, executable, mode, first, count, 0, 0, instances);
     else if (count > 0) while (instances-- > 0) drawClientArrays(ctx, mode, sequentialIndices(first, count), count);
 }
@@ -166,7 +168,8 @@ function drawVertices(ctx: OpenGLContext, mode: number, first: number, count: nu
 function drawElements(
     ctx: OpenGLContext, mode: number, count: number, type: number, pointer: number, baseVertex: number, instances: number, low?: number, high?: number,
 ): void {
-    const executable = ctx.objects.program?.executable;
+    const executable = programInUse(ctx);
+    if (executable === undefined) return;
     if (executable) {
         if (type) drawWithProgram(ctx, executable, mode, pointer, count, type, baseVertex, instances, low, high);
         else fail(ctx, GL_INVALID_ENUM);

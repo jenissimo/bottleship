@@ -34,6 +34,15 @@ export class TimeService {
     }
 
     setMode(mode: TimeMode, nowMs?: number, unixMs?: number): void {
+        if (this.mode === "manual" && mode === "realtime") {
+            // The guest never sees time go back, so a wall clock behind the manual one would
+            // stand still until it had caught up.
+            const behind = Math.max(this.manualNowMs, this.lastReturnedMs) - this.wallMs();
+            if (behind > 0) {
+                this.settings++;
+                this.wallOffsetMs += behind;
+            }
+        }
         this.mode = mode;
         if (mode === "manual") {
             if (nowMs !== undefined) {

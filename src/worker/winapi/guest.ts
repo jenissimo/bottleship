@@ -45,7 +45,8 @@ export type GuestKernel = Pick<Scheduler,
     "createEvent" | "setEvent" | "resetEvent" | "pulseEvent" | "hasWaitersForHandle" |
     "createMutex" | "releaseMutex" | "createSemaphore" | "releaseSemaphore" |
     "registerCriticalSectionOwner" | "clearCriticalSectionOwner" | "getCriticalSectionOwner" |
-    "wakeMessageWaiters" | "registerCsLockSemaphore" | "unregisterCsLockSemaphore" | "getCsLockSemaphore" | "handsSectionsOver">;
+    "wakeMessageWaiters" | "registerCsLockSemaphore" | "unregisterCsLockSemaphore" | "getCsLockSemaphore" | "handsSectionsOver">
+    & Partial<Pick<Scheduler, "onlySuspendedWaiters">>;
 
 export interface Guest {
     readonly memory: GuestMemory;

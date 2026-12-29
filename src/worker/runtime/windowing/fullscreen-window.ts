@@ -295,6 +295,9 @@ function showFullscreenWindow(hwnd: number, source: string): void {
     // OnShowWindow(bShow=TRUE), and without the message the menu paints on bare black.
     system.windowManager?.postMessage(hwnd, WM_SHOWWINDOW, 1, 0);
 
+    // The host gives the screen to a child process when a window of it becomes visible.
+    system.notifyWindowTitle(sharedWin?.title ?? winObj?.title ?? "", source, true);
+
     Logger.log(LogCategory.SYSTEM,
         `${source}: fullscreen mode-set shows hwnd=0x${hwnd.toString(16)}`);
 }

@@ -1,13 +1,14 @@
 /** OpenGL 1.3 section 5.2. Selection stops before rasterization. */
 import { type OpenGLContext, VERT_FLOATS } from "./context";
 import * as GL from "./constants";
+import { planeToEyeSpace } from "./matrix";
 
 /** @transient(bounded clipping scratch; fully overwritten for each primitive) */
 const clipA = new Float64Array(16 * 8);
 /** @transient(bounded clipping scratch; fully overwritten before reading) */
 const clipB = new Float64Array(16 * 8);
-/** @transient(plane transform augmented matrix, overwritten per glClipPlane) */
-const planeSolve = new Float64Array(20);
+/** @transient(plane of one glClipPlane) */
+const clipPlane = new Float64Array(4);
 /** @transient(per-plane distances, overwritten before every clipping step) */
 const clipDistances = new Float64Array(16);
 
@@ -54,27 +55,9 @@ export function resetSelection(ctx: OpenGLContext): void {
     ctx.selectMaxZ = 0;
 }
 
-/** Store inverse-transpose(modelview) * equation, as required by glClipPlane. */
 export function setClipPlane(ctx: OpenGLContext, index: number, view: DataView, ptr: number): void {
-    const m = ctx.modelviewStack.stack[ctx.modelviewStack.top];
-    const a = planeSolve;
-    for (let r = 0; r < 4; r++) {
-        for (let c = 0; c < 4; c++) a[r * 5 + c] = m[r * 4 + c];
-        a[r * 5 + 4] = view.getFloat64(ptr + r * 8, true);
-    }
-    for (let c = 0; c < 4; c++) {
-        let pivot = c;
-        for (let r = c + 1; r < 4; r++) if (Math.abs(a[r * 5 + c]) > Math.abs(a[pivot * 5 + c])) pivot = r;
-        if (a[pivot * 5 + c] === 0) return; // singular modelview has undefined inverse
-        for (let j = 0; j < 5; j++) { const t = a[c * 5 + j]; a[c * 5 + j] = a[pivot * 5 + j]; a[pivot * 5 + j] = t; }
-        const scale = a[c * 5 + c];
-        for (let j = c; j < 5; j++) a[c * 5 + j] /= scale;
-        for (let r = 0; r < 4; r++) if (r !== c) {
-            const factor = a[r * 5 + c];
-            for (let j = c; j < 5; j++) a[r * 5 + j] -= factor * a[c * 5 + j];
-        }
-    }
-    for (let i = 0; i < 4; i++) ctx.clipPlanes[index * 4 + i] = a[i * 5 + 4];
+    for (let i = 0; i < 4; i++) clipPlane[i] = view.getFloat64(ptr + i * 8, true);
+    if (planeToEyeSpace(ctx, clipPlane)) ctx.clipPlanes.set(clipPlane, index * 4);
 }
 
 export function insideUserClipPlanes(ctx: OpenGLContext, x: number, y: number, z: number, w: number): boolean {
