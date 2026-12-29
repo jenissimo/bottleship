@@ -28,7 +28,7 @@ import { DRIVER_MODULE } from "./capabilities";
 import { savestateParticipants, savestatesEnabled } from "../../savestate/participant";
 import type { SaveValue } from "../../savestate/value-codec";
 import {
-    OPENGL32_SCHEMA, captureOpenGL, createRestoreDebt, migrateBakedLists, migrateSharedSides, migrateWithoutObjects, migrateWithoutOffers, prepareOpenGL, restoreOpenGL, settleRestoreDebt,
+    OPENGL32_SCHEMA, captureOpenGL, createRestoreDebt, migrateBakedLists, migrateSharedSides, migrateSingleImages, migrateWithoutObjects, migrateWithoutOffers, prepareOpenGL, restoreOpenGL, settleRestoreDebt,
     type OpenGLSavedState,
 } from "./savestate";
 
@@ -42,7 +42,7 @@ export class OpenGL32 implements IModule {
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'opengl32', version: 10, order: 59, covers: ['opengl32', 'glu32'], schema: OPENGL32_SCHEMA as unknown as SaveValue,
+            id: 'opengl32', version: 11, order: 59, covers: ['opengl32', 'glu32'], schema: OPENGL32_SCHEMA as unknown as SaveValue,
             migrations: {
                 4: { schemaHash: 'd6f14fb250731270', migrate: migrateWithoutOffers },
                 5: { schemaHash: '2ca1f5508ce65350', migrate: migrateWithoutOffers },
@@ -50,7 +50,8 @@ export class OpenGL32 implements IModule {
                 7: { schemaHash: 'ee465be233d41992', migrate: migrateBakedLists },
                 8: { schemaHash: 'db466857e009e4d3', migrate: migrateSharedSides },
                 // Only what a state leaves out has changed.
-                9: { schemaHash: 'e1272934aea649c6', migrate: state => state },
+                9: { schemaHash: 'e1272934aea649c6', migrate: migrateSingleImages },
+                10: { schemaHash: 'TODO', migrate: migrateSingleImages },
             },
             prepare: () => prepareOpenGL(this.context),
             capture: (io) => {

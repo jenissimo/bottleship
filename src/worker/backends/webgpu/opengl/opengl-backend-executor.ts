@@ -48,8 +48,6 @@ import {
     GL_ADD,
     GL_ALWAYS,
     GL_BACK,
-    GL_CLAMP,
-    GL_CLAMP_TO_EDGE,
     GL_CCW,
     GL_COLOR_BUFFER_BIT,
     GL_COMBINE,
@@ -65,22 +63,16 @@ import {
     GL_LEQUAL,
     GL_LESS,
     GL_LINEAR,
-    GL_LINEAR_MIPMAP_LINEAR,
-    GL_LINEAR_MIPMAP_NEAREST,
     GL_LINE,
     GL_LINES,
     GL_LINE_LOOP,
     GL_LINE_STRIP,
     GL_MODULATE,
-    GL_NEAREST,
-    GL_NEAREST_MIPMAP_LINEAR,
-    GL_NEAREST_MIPMAP_NEAREST,
     GL_NEVER,
     GL_NOTEQUAL,
     GL_POINT,
     GL_POINTS,
     GL_REPLACE,
-    GL_REPEAT,
     GL_STENCIL_BUFFER_BIT,
 } from "../../../modules/opengl32/constants";
 import { baseInternalFormat, BaseFormat } from "../../../modules/opengl32/texture";
@@ -536,6 +528,7 @@ export class OpenGLBackendExecutor {
         }
 
         endPass();
+        textures.end();
 
         this.flushCopyTexUniforms(queue);
 

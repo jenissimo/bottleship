@@ -11,7 +11,7 @@ import { baseInternalFormat, type BaseFormat } from "../../../modules/opengl32/t
 import { isPatch, type GLTextureChanges, type GLTextureDefinition, type GLTexturePatch } from "../../../modules/opengl32/texture-changes";
 import {
     keepTexels, levelsInUse, mipChainOf, parametersOf, sameChain, writeRectangle,
-    type GLTextureObject, type GLTextureParameters, type MipChain,
+    type GLTextureImage, type GLTextureObject, type GLTextureParameters, type MipChain,
 } from "../../../modules/opengl32/texture-object";
 import { readTextureRegion } from "../shared/gpu-readback";
 
@@ -64,7 +64,7 @@ export class TextureStore {
     /** `ownsTexels`: the objects are not the guest's own, so texels can go once the GPU has them. */
     constructor(readonly device: GPUDevice, private readonly ownsTexels: boolean, private readonly onReplaced: () => void) {}
 
-    /** The objects as they are at the first draw of the batch. */
+    /** The objects as they are after the batch; its changes know what they were before. */
     begin(objects: ReadonlyMap<number, GLTextureObject>, { bases, list }: Pick<GLTextureChanges, "bases" | "list">): void {
         let gone = this.replaced.length > 0;
         for (const texture of this.replaced.splice(0)) texture.destroy();
@@ -87,8 +87,16 @@ export class TextureStore {
         this.uploadPatches(list.filter(isPatch));
     }
 
-    /** What the changes of the batch made of the objects, for a map that does not get them otherwise. */
-    get changes(): ReadonlyMap<number, GLTextureObject | null> { return this.changed; }
+    /** After the last change of the batch: the objects of the front show nothing that only the list had. */
+    end(): void {
+        if (!this.ownsTexels) return;
+        for (const [id, changed] of this.changed) {
+            const object = this.objects.get(id), stored = this.stored.get(id);
+            if (!object || !changed) continue;
+            keepTexels(object, changed);
+            if (stored) for (let at = 0; at < stored.chain.count; at++) this.settle(stored, at, object.images[stored.chain.first + at]);
+        }
+    }
 
     texture(id: number): DrawTexture | null {
         const object = this.objectOf(id);
@@ -162,13 +170,12 @@ export class TextureStore {
         for (let at = 0; at < chain.count; at++) {
             const image = object.images[chain.first + at]!;
             if (chain.first + at === made) continue;
-            if (stored.versions[at] === image.version) { image.dirty = false; continue; }
+            if (this.settle(stored, at, image)) continue;
             if (!image.data) { this.lost = true; continue; }
             this.device.queue.writeTexture({ texture: stored.texture, mipLevel: at }, image.data as Uint8Array<ArrayBuffer>,
                 { bytesPerRow: image.width * 4 }, { width: image.width, height: image.height });
             stored.versions[at] = image.version;
-            image.dirty = false;
-            if (this.ownsTexels) image.data = null;
+            this.settle(stored, at, image);
         }
         const levels = levelsInUse(object, chain);
         stored.seen = object.version;
@@ -177,6 +184,14 @@ export class TextureStore {
             format: baseInternalFormat(object.images[object.baseLevel]!.internalFormat),
         };
         return stored;
+    }
+
+    /** Whether the GPU has the image, whose texels are then not needed any more. */
+    private settle({ versions }: StoredTexture, at: number, image: GLTextureImage | null | undefined): boolean {
+        if (image?.version !== versions[at]) return false;
+        image.dirty = false;
+        if (this.ownsTexels) image.data = null;
+        return true;
     }
 
     /** A GPU texture of another shape, with the levels of the old one that did not change. */
