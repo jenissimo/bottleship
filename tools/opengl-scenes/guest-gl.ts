@@ -104,15 +104,17 @@ export interface Guest {
     finish(): Promise<{ pixels: Uint8Array; lost: number; lostTextures: number; draws: number; encoded: number }>;
 }
 
-export function guestGL(backend: WebGPUBackend, kind: ExecutorKind): Guest {
+export function guestGL(backend: WebGPUBackend, kind: ExecutorKind, context?: "plain" | "plain with programs"): Guest {
     const rig = openGLRig(openglIcdModule.functions.map(({ name }) => name));
     const { call, mem, view, writeText } = rig;
-    // A compatibility context of version 3.2, which has the functions of every version before it.
-    (globalThis as { __gl32Contexts?: boolean }).__gl32Contexts = true;
+    Object.assign(globalThis, { __gl32Contexts: !context, __glPlainPrograms: context === "plain with programs" });
     rig.makeCurrent(call("wglCreateContext", 0xdc));
-    mem.set(new Uint8Array(Uint32Array.of(0x2091, 3, 0x2092, 2, 0x9126, 2, 0).buffer), SCRATCH);
-    const context = call("wglCreateContextAttribsARB", 0xdc, 0, SCRATCH);
-    if (!context || !rig.makeCurrent(context)) throw new Error("no 3.2 context");
+    if (!context) {
+        // A compatibility context of version 3.2, which has the functions of every version before it.
+        mem.set(new Uint8Array(Uint32Array.of(0x2091, 3, 0x2092, 2, 0x9126, 2, 0).buffer), SCRATCH);
+        const newer = call("wglCreateContextAttribsARB", 0xdc, 0, SCRATCH);
+        if (!newer || !rig.makeCurrent(newer)) throw new Error("no 3.2 context");
+    }
     EmulatorConfig.getInstance().quality.internalScale = kind === "scaled" ? 2 : 1;
     const ctx = rig.context();
     const audit: GLWorkExecutorAudit = { encodedDraws: 0, encodedVertices: 0, submissions: 0, fallback: false };

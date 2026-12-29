@@ -3,10 +3,12 @@ import { Mem } from "../../core/memory/mem-accessor";
 import { bitsToF32, bitsToF64 } from "./by-value";
 import { InheritedAttribute, ensureGatherScratch, fillInherited } from "./client-arrays";
 import { OpenGLContext, GLListCommand, GLPrebakedItem, VERT_FLOATS } from "./context";
-import { GL_COMPILE, GL_COMPILE_AND_EXECUTE, GL_INVALID_VALUE, GL_INVALID_OPERATION, GL_OUT_OF_MEMORY, GL_TEXTURE0,
+import { programInUse } from "./assembly-programs";
+import { GL_LINE, GL_TRIANGLES, GL_COMPILE, GL_COMPILE_AND_EXECUTE, GL_INVALID_VALUE, GL_INVALID_OPERATION, GL_OUT_OF_MEMORY, GL_TEXTURE0,
          GL_2_BYTES, GL_3_BYTES, GL_4_BYTES, GL_UNSIGNED_BYTE, GL_SHORT, GL_UNSIGNED_SHORT,
          GL_INT, GL_UNSIGNED_INT, GL_BYTE, GL_FLOAT } from "./constants";
 import { assembledVertCount, assembleFlatVerts, emitDrawCommandFlat, emitDrawCommandFromPrebaked } from "./immediate";
+import { drawFlatVertices } from "./program-draw";
 
 const GL_SELECT = 0x1C02;
 const GL_LIGHTING = 0x0B50;
@@ -34,8 +36,8 @@ function componentValue(args: readonly number[], before: number, component: numb
  * Null when that cannot give what the commands give one by one.
  */
 export function prebakeDisplayList(commands: readonly GLListCommand[]): GLPrebakedItem[] | null {
-    // Lit vertices need the material of their own time, and either of these can turn lighting on.
-    if (commands.some(({ fn, args }) => fn === "glCallList" || fn === "glCallLists" || (fn === "glEnable" && args[0] === GL_LIGHTING))) return null;
+    // Another list can change every attribute.
+    if (commands.some(({ fn }) => fn === "glCallList" || fn === "glCallLists")) return null;
 
     const items: GLPrebakedItem[] = [];
     /** One vertex with the attributes that the list has set so far. */
@@ -43,21 +45,33 @@ export function prebakeDisplayList(commands: readonly GLListCommand[]): GLPrebak
     let known = 0;
     let mode = -1;
     let vertices: number[] = [];
-    let saved = 0;
     /** Attributes whose current value the list has changed, but not yet told the context. */
     const pending = new Map<string, GLListCommand>();
     const settle = (): void => {
         for (const command of pending.values()) items.push({ kind: "cmd", ...command });
         pending.clear();
+        for (const item of row) item.complete = complete;
+        row = [];
+        complete = true;
     };
 
-    for (const command of commands) {
-        const { fn, args } = command;
+    /** Where the commands of the next primitive begin. */
+    let from = 0;
+    /** Primitives without another command between them: they hand attributes on, so they are all complete or none. */
+    let row: (GLPrebakedItem & { kind: "verts" })[] = [], complete = true;
+
+    for (let i = 0; i < commands.length; i++) {
+        const command = commands[i], { fn, args } = command;
         if (mode >= 0 && fn === "glEnd") {
             const count = vertices.length / VERT_FLOATS;
             const flatVerts = new Float32Array(assembledVertCount(mode, count) * VERT_FLOATS);
             const assembled = assembleFlatVerts(new Float32Array(vertices), count, mode, flatVerts);
-            if (assembled > 0) items.push({ kind: "verts", mode, flatVerts, count: assembled, inherited: InheritedAttribute.ALL & ~known });
+            // A primitive without a vertex leaves what it sets to the commands of the next one.
+            if (assembled > 0) {
+                row.push({ kind: "verts", mode, flatVerts, count: assembled, inherited: InheritedAttribute.ALL & ~known, from, to: i + 1, complete });
+                items.push(row[row.length - 1]);
+                from = i + 1;
+            }
             mode = -1;
             vertices = [];
             continue;
@@ -69,12 +83,9 @@ export function prebakeDisplayList(commands: readonly GLListCommand[]): GLPrebak
                 continue;
             }
             settle();
+            from = i + 1;
             items.push({ kind: "cmd", ...command });
-            if (fn === "glPushAttrib") saved++;
-            if (fn !== "glPopAttrib") continue;
-            // What was saved outside of the list can have the lighting on.
-            if (saved-- === 0) return null;
-            known = 0;
+            if (fn === "glPopAttrib") known = 0;
             continue;
         }
         if (!attribute) return null;
@@ -82,23 +93,24 @@ export function prebakeDisplayList(commands: readonly GLListCommand[]): GLPrebak
         const [, family, size, suffix] = attribute;
         const multi = family === "MultiTexCoord", unit = multi ? args[0] - GL_TEXTURE0 : 0;
         const normalized = family === "Color" || family === "Normal";
-        const value = (i: number, absent: number): number =>
-            i < Number(size) ? componentValue(args, multi ? 1 : 0, i, suffix, normalized) : absent;
+        const value = (k: number, absent: number): number =>
+            k < Number(size) ? componentValue(args, multi ? 1 : 0, k, suffix, normalized) : absent;
         if (family === "Vertex") {
-            for (let i = 0; i < 4; i++) vertex[i] = value(i, i === 3 ? 1 : 0);
+            for (let k = 0; k < 4; k++) vertex[k] = value(k, k === 3 ? 1 : 0);
             vertices.push(...vertex);
             continue;
         }
         pending.set(normalized ? family : `TexCoord${unit}`, command);
         const bit = family === "Color" ? InheritedAttribute.COLOR : family === "Normal" ? InheritedAttribute.NORMAL
             : unit === 0 ? InheritedAttribute.TEXTURE0 : unit === 1 ? InheritedAttribute.TEXTURE1 : 0;
+        if (!bit || (!normalized && Number(size) > 2)) complete = false;
         if (!bit) continue;
         // The vertices before this one have the value from outside of the list.
         if (vertices.length > 0 && !(known & bit)) return null;
         known |= bit;
-        if (family === "Color") for (let i = 0; i < 4; i++) vertex[4 + i] = value(i, 1);
-        else if (family === "Normal") for (let i = 0; i < 3; i++) vertex[8 + i] = value(i, 0);
-        else for (let i = 0; i < 2; i++) vertex[11 + unit * 2 + i] = value(i, 0);
+        if (family === "Color") for (let k = 0; k < 4; k++) vertex[4 + k] = value(k, 1);
+        else if (family === "Normal") for (let k = 0; k < 3; k++) vertex[8 + k] = value(k, 0);
+        else for (let k = 0; k < 2; k++) vertex[11 + unit * 2 + k] = value(k, 0);
     }
     if (mode >= 0) return null;
     settle();
@@ -138,6 +150,9 @@ export function createListExports(ctx: OpenGLContext): Record<string, ThunkImple
     };
 
     const drawKept = ([mode, , count, inherited]: number[], vertices: Float32Array): void => {
+        const executable = programInUse(ctx);
+        if (executable === undefined) return;
+        if (executable) { drawFlatVertices(ctx, executable, mode, vertices, count, inherited); return; }
         if (inherited) {
             const scratch = ensureGatherScratch(count);
             scratch.set(vertices);
@@ -162,6 +177,18 @@ export function createListExports(ctx: OpenGLContext): Record<string, ThunkImple
         }
     };
 
+    const drawPrimitive = (
+        sysCtx: any, mem: Uint8Array, table: Record<string, ThunkImplementation>, commands: readonly GLListCommand[], item: GLPrebakedItem & { kind: "verts" },
+    ): void => {
+        const { mode, flatVerts, count, inherited, from, to, complete } = item, executable = programInUse(ctx);
+        if (executable === undefined) return;
+        // Triangles have lost the outlines of their primitives, and lighting without a program needs the material of each vertex.
+        if (executable ? !complete || ctx.polygonModeFront === GL_LINE : ctx.enableFlags.has(GL_LIGHTING)) {
+            for (let i = from; i < to; i++) run(sysCtx, mem, table, commands[i]);
+        } else if (executable) drawFlatVertices(ctx, executable, Math.min(mode, GL_TRIANGLES), flatVerts, count, inherited);
+        else emitDrawCommandFromPrebaked(ctx, mode, flatVerts, count, inherited);
+    };
+
     const replayList = (sysCtx: any, mem: Uint8Array, name: number): void => {
         const list = ctx.displayLists.get(name >>> 0);
         if (!list || depth >= MAX_LIST_NESTING) return;
@@ -172,11 +199,11 @@ export function createListExports(ctx: OpenGLContext): Record<string, ThunkImple
         ctx.replayingList = true;
         depth++;
         try {
-            // Lighting needs the material of each vertex, and selection the primitives as they were given.
-            if (list.prebaked && ctx.renderMode !== GL_SELECT && !ctx.enableFlags.has(GL_LIGHTING)) {
+            // Selection needs the primitives as they were given.
+            if (list.prebaked && ctx.renderMode !== GL_SELECT) {
                 for (const item of list.prebaked) {
                     if (item.kind === "cmd") run(sysCtx, mem, table, item);
-                    else emitDrawCommandFromPrebaked(ctx, item.mode, item.flatVerts, item.count, item.inherited);
+                    else drawPrimitive(sysCtx, mem, table, list.commands, item);
                 }
             } else {
                 for (const command of list.commands) run(sysCtx, mem, table, command);

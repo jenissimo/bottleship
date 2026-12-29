@@ -1,15 +1,16 @@
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { programInUse } from "./assembly-programs";
-import { GLArrayPointer, OpenGLContext } from "./context";
+import { applyColorMaterial, GLArrayPointer, OpenGLContext } from "./context";
 import { isValidAddress } from "../../core/memory/address-guard";
 import { Mem } from "../../core/memory/mem-accessor";
-import { ARRAY_BUFFER_SLOT, fail } from "./objects";
+import { ARRAY_BUFFER_SLOT, AttributeClass, fail } from "./objects";
 import { freeIfUnused } from "./buffers";
 import { immediateMaterialIndex } from "./lighting";
 import { drawWithProgram } from "./program-draw";
 import {
-    emitDrawCommandFlat, arenaReserve, emitArenaDraw, immediateReserveVertex,
+    emitDrawCommandFlat, arenaReserve, emitArenaDraw, immediateReserveVertex, pushInputs,
 } from "./immediate";
+import { element, readElement } from "./vertex-streams";
 import {
     guestViews, decodeIndices, moveIndices, sequentialIndices, gatherVertices, ensureGatherScratch,
     cvaLock, cvaUnlock, VertexSpace, validateClientArrayRange,
@@ -307,7 +308,25 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
         if (array) array.enabled = false;
         return 0;
     };
+    /** The value of an array becomes the current one, and that of the position a vertex. */
+    const takeElement = (attribute: number, generic: boolean, kind: AttributeClass): void => {
+        const { floats, words } = element;
+        if (generic || attribute === 0) {
+            ctx.objects.attributeBits.set(words, attribute * 4);
+            ctx.objects.attributeClasses[attribute] = kind;
+            if (attribute === 0) pushInputs(ctx, ctx.immediateProgram!);
+            return;
+        }
+        switch (attribute) {
+            case 2: for (let k = 0; k < 3; k++) ctx.currentNormal[k] = floats[k]; return;
+            case 3: ctx.currentColor.set(floats); applyColorMaterial(ctx); return;
+            case 4: for (let k = 0; k < 3; k++) ctx.currentSecondaryColor[k] = floats[k]; return;
+            case 5: ctx.currentFogCoord = floats[0]; return;
+            default: ctx.currentTexCoord[attribute - 8].set(floats);
+        }
+    };
     exports['glArrayElement'] = (_c, _m, args): number => {
+        if (ctx.immediateProgram) return readElement(ctx, guestViews(ctx), args[0] | 0, takeElement) ? 0 : fail(ctx, GL_INVALID_OPERATION);
         const idx = sequentialIndices(args[0] | 0, 1);
         if (!validateClientArrayRange(ctx, lastIndexMin(), lastIndexMax())) {
             ctx.error = GL_INVALID_OPERATION;
