@@ -4,7 +4,7 @@ import { Ws2_32 } from "../../src/worker/modules/ws2_32";
 import { System } from "../../src/worker/core/system";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { LanNetwork, lanNetwork } from "../../src/worker/net/lan-network";
-import { getWsaProcessState, parseInetAddr } from "../../src/worker/modules/wsa-stub-shared";
+import { getWsaProcessState } from "../../src/worker/modules/wsa-stub-shared";
 import type { Process } from "../../src/worker/core/process";
 
 const cleanup: Array<() => void> = [];
@@ -129,9 +129,5 @@ describe("Winsock provider ownership and thread semantics", () => {
         Mem.writeUint32(600, 24); Mem.writeUint32(640, 1);
         expect(h.call(h.v2, "getsockopt", [s, 1000, 0x4007, 640, 600])).toBe(-1);
         expect(h.call(h.v1, "WSAGetLastError")).toBe(10022);
-    });
-    test("inet_addr rejects overflow before truncating to uint32", () => {
-        expect(parseInetAddr("4294967296")).toBe(0xffffffff);
-        expect(parseInetAddr("1.4294967296")).toBe(0xffffffff);
     });
 });

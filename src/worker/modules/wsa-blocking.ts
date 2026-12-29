@@ -199,7 +199,7 @@ export function installWsaBlockingHooks(exports:Record<string,ThunkImplementatio
         "WSAGetOverlappedResult","AcceptEx","ConnectEx","DisconnectEx","TransmitFile","inet_ntop","InetNtopA","InetNtopW",
         "WSAAsyncGetHostByAddr","WSAAsyncGetHostByName","WSAAsyncGetProtoByNumber","WSAAsyncGetProtoByName","WSAAsyncGetServByPort","WSAAsyncGetServByName"])
         if(exports[name])failures.set(exports[name],0);
-    for(const name of ["getaddrinfo","getnameinfo","WSAStartup"])if(exports[name])failures.set(exports[name],WSA.EINPROGRESS);
+    for(const name of ["getaddrinfo","GetAddrInfoW","getnameinfo","GetNameInfoW","WSAStartup"])if(exports[name])failures.set(exports[name],WSA.EINPROGRESS);
     const helpers=new Set(Object.values(hooks.exports));
     const wrapped=new Map<ThunkImplementation,ThunkImplementation>();
     for(const fn of descriptor.functions) {

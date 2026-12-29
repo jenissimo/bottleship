@@ -3,7 +3,7 @@ import { Process } from "../../src/worker/core/process";
 import { System } from "../../src/worker/core/system";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { lanNetwork } from "../../src/worker/net/lan-network";
-import { createDnsStubs, createAddrInfoStubs, createAsyncLookupStubs, getWsaProcessState } from "../../src/worker/modules/wsa-stub-shared";
+import { createAsyncLookupStubs, getWsaProcessState, makeSocketExports } from "../../src/worker/modules/wsa-stub-shared";
 const disposers: Array<() => void> = [];
 afterEach(() => { for (const fn of disposers.splice(0).reverse()) fn(); });
 const tick = async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); };
@@ -26,9 +26,9 @@ function fixture() {
     const post = spyOn(System.getInstance().windowManager, "postMessage").mockImplementation((...args) => { messages.push(args as number[]); });
     const wake = spyOn(System.getInstance().scheduler, "wakeMessageWaiters").mockImplementation(() => {});
     disposers.push(() => { state.reset(); spy.mockRestore(); errorRead.mockRestore(); errorWrite.mockRestore(); errorOwnerWrite.mockRestore(); post.mockRestore(); wake.mockRestore(); });
-    const api = { ...createDnsStubs(process, state.setError), ...createAddrInfoStubs(process, state.setError), ...createAsyncLookupStubs(state.setError, process) };
+    const api: Record<string, unknown> = { ...makeSocketExports(state.table, state.setError, state.counter, process), ...createAsyncLookupStubs(state.setError, process) };
     Mem.bind(() => memory);
-    const call = (name: keyof typeof api, args: number[]) => (api[name] as any)({}, memory, args);
+    const call = (name: string, args: number[]) => (api[name] as any)({}, memory, args);
     const put = (ptr: number, value: string) => memory.set(new TextEncoder().encode(value + "\0"), ptr);
     const get = (ptr: number) => new DataView(memory.buffer).getUint32(ptr, true);
     const set = (ptr: number, value: number) => new DataView(memory.buffer).setUint32(ptr, value, true);
@@ -61,9 +61,9 @@ describe("Winsock DNS gateway ABI and asynchronous publication", () => {
         disposers.push(() => resolver.mockRestore());
         h.put(0x100, "alias.allowed"); h.put(0x180, "1234"); h.set(0x200, 2);
         const result = await h.call("getaddrinfo", [0x100, 0x180, 0x200, 0x300]); expect(result.value).toBe(0); h.apply(result);
-        const head = h.get(0x300), next = h.get(head + 28), sa = h.get(head + 24);
-        expect(h.get(head + 4)).toBe(2); expect(h.get(head + 8)).toBe(1); expect(h.get(next + 8)).toBe(2);
-        expect(h.get(next + 20)).toBe(0); expect(h.get(next + 28)).toBe(0);
+        const head = h.get(0x300), name = h.get(head + 20), sa = h.get(head + 24);
+        expect([h.get(head + 4), h.get(head + 8), h.get(head + 28)]).toEqual([2, 0, 0]);
+        expect(new TextDecoder().decode(h.memory().slice(name, name + 15))).toBe("server.allowed\0");
         expect([...h.memory().slice(sa + 2, sa + 8)]).toEqual([4, 210, 198, 51, 100, 11]);
         expect(h.call("freeaddrinfo", [head])).toBe(0);
     });
@@ -109,7 +109,7 @@ describe("Winsock DNS gateway ABI and asynchronous publication", () => {
         h.put(0x100, "alias.allowed"); const pending = h.call("gethostbyname", [0x100]);
         h.state.reset(); h.state.setError(71);
         finish({ canonicalName: "server.allowed", addresses: [{ address: "203.0.113.2", family: 4 }] });
-        const result = await pending; expect(result.value).toBe(0); expect(result.deferredWrites).toBeUndefined(); expect(h.state.getError()).toBe(71);
+        const result = await pending; expect(result.value).toBe(0); expect(result.deferredWrites).toEqual([]); expect(h.state.getError()).toBe(71);
     });
     test("getaddrinfo returns IPv6 sockaddr_in6 records and getnameinfo retains the scope", async () => {
         const h = fixture(); h.put(0x100, "fe80::1234%7"); h.put(0x180, "1234"); h.set(0x204, 23); h.set(0x208, 2);

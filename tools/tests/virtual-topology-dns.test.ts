@@ -5,7 +5,7 @@ import {AddressSpace} from '../../src/worker/core/memory/address-space';
 import {Mem} from '../../src/worker/core/memory/mem-accessor';
 import {lanNetwork} from '../../src/worker/net/lan-network';
 import {getVirtualNetworkTopology} from '../../src/worker/net/virtual-topology';
-import {createDnsStubs,createAddrInfoStubs,getWsaProcessState} from '../../src/worker/modules/wsa-stub-shared';
+import {getWsaProcessState,makeSocketExports} from '../../src/worker/modules/wsa-stub-shared';
 const system=System.getInstance(),savedProcess=system.process,savedMem=Object.getOwnPropertyDescriptors(Mem);
 let ram:Uint8Array,owner:Process,state:ReturnType<typeof getWsaProcessState>,api:any,connected:boolean;
 const ctx={}as never,host=0x18000,returned=0x19000;
@@ -14,7 +14,7 @@ beforeEach(()=>{
  ram=new Uint8Array(4<<20);const space=new AddressSpace(()=>ram);let allocation=0x100000;owner=Object.create(Process.prototype)as Process;
  Object.assign(owner,{resetGeneration:0,addressSpace:space,getCurrentMemory:()=>ram,getMemory:()=>ram,memory:{alloc(size:number){const p=allocation;allocation+=size+16;space.registerRegion({base:p,size,perms:'rw',kind:'HEAP',owner:'test'});return p;},free(){}}});
  Mem.bind(()=>ram,(p,n,perms)=>space.validateRange(p,n,perms));system.process=owner;state=getWsaProcessState(owner);state.counter.startup();
- api={...createDnsStubs(owner,()=>{}),...createAddrInfoStubs(owner,()=>{})};connected=lanNetwork.connected;
+ api=makeSocketExports(state.table,()=>{},state.counter,owner);connected=lanNetwork.connected;
 });
 afterEach(()=>{state.reset();lanNetwork.setConnected(connected);system.process=savedProcess;for(const key of ['memoryGetter','validateRange','getRegion'])Object.defineProperty(Mem,key,savedMem[key]!);});
 function addresses(name:string):number[][]{
