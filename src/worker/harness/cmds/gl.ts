@@ -116,10 +116,11 @@ export function countGLPasses({ count, i32, textureChanges }: Pick<GLFrameCaptur
     const rectangles = new Set(textureChanges.filter(({ rectangle }) => rectangle).map(({ at }) => at));
     let all = 0, afterRectangles = 0, open = false;
     for (let k = 0; k < count; k++) {
-        const type = i32[k * CMD_I32 + CI_TYPE];
-        if (type === GLDrawCommandType.CLEAR || type === GLDrawCommandType.COPY_TEX_IMAGE) { all++; open = false; continue; }
+        const type = i32[k * CMD_I32 + CI_TYPE], isClear = type === GLDrawCommandType.CLEAR;
+        if (type === GLDrawCommandType.COPY_TEX_IMAGE) { all++; open = false; continue; }
+        if (isClear && !(i32[k * CMD_I32 + CI_CLEAR_MASK] & CLEAR_PART)) { all++; open = true; continue; }
         if (type === GLDrawCommandType.TARGET) open = false;
-        if (type !== GLDrawCommandType.DRAW && type !== GLDrawCommandType.PROGRAM_DRAW && type !== GLDrawCommandType.BLIT) continue;
+        if (type !== GLDrawCommandType.DRAW && type !== GLDrawCommandType.PROGRAM_DRAW && type !== GLDrawCommandType.BLIT && !isClear) continue;
         if (open && rectangles.has(k)) { afterRectangles++; open = false; }
         if (!open) all++;
         open = true;

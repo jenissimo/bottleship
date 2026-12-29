@@ -8,6 +8,7 @@ import {
     CF_CLEAR_DEPTH, CI_CLEAR_COMPONENTS, CI_CLEAR_MASK, CI_CLEAR_STENCIL, CI_CLEAR_STENCIL_MASK, CI_SCISSOR_X, CLEAR_PART, CMD_I32, createOpenGLContext, GLCommandStream,
     GLDrawCommandType,
 } from "../../src/worker/modules/opengl32/context";
+import { countGLPasses } from "../../src/worker/harness/cmds/gl";
 import { createStateExports } from "../../src/worker/modules/opengl32/state";
 import { probeOfflineWgslValidator, validateWgslOffline } from "../d3d9-parity/wgsl-validator";
 import { bits, COLOR, newerContext, OUT, resetNewerContexts } from "./helpers/opengl-objects-rig";
@@ -222,6 +223,16 @@ describe("the renderer", () => {
         expect([[...fragment!.targets][0]!.writeMask, depthStencil!.depthWriteEnabled, depthStencil!.stencilWriteMask]).toEqual([5, true, 0x0F]);
         const [color] = play(target({ depthStencil: null }), C, { components: 1 }).pipelines, [depth] = play(target({ colors: [], outputSet: 0, components: 0 }), D, { box: [0, 0, 1, 1] }).pipelines;
         expect([color.depthStencil, depth.fragment, depth.depthStencil!.stencilWriteMask]).toEqual([undefined, undefined, 0]);
+    });
+
+    test("is what the harness counts passes by", () => {
+        const stream = new GLCommandStream(), { CLEAR, DRAW, COPY_TEX_IMAGE } = { CLEAR: GLDrawCommandType.CLEAR, DRAW: GLDrawCommandType.DRAW, COPY_TEX_IMAGE: GLDrawCommandType.COPY_TEX_IMAGE };
+        const passes = (...records: [GLDrawCommandType, number?][]): number => {
+            stream.reset();
+            for (const [type, mask = 0] of records) stream.i32[stream.alloc(type) * CMD_I32 + CI_CLEAR_MASK] = mask;
+            return countGLPasses({ count: stream.count, i32: stream.i32, textureChanges: [] }).all;
+        };
+        expect([passes([CLEAR, C], [DRAW]), passes([CLEAR, C], [DRAW], [CLEAR, D | CLEAR_PART], [DRAW]), passes([CLEAR, D | CLEAR_PART]), passes([DRAW], [CLEAR, D], [COPY_TEX_IMAGE], [DRAW])]).toEqual([1, 1, 1, 4]);
     });
 
     test("does nothing where the box is off the target", () => {
