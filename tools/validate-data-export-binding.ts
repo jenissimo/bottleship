@@ -44,6 +44,7 @@ const IMAGE_EXPORT_OWNERS = new Set([
  */
 const PINNED_DOUBLE_DECLARED = new Set([
     "msvcrt:_eh_prolog",       // SHARP: rewrites the CALLER's frame (FS:[0], EBP, return address)
+    "msvcrt:_chkesp",          // SHARP: reads the caller's flags and keeps EAX
     "msvcrt:qsort",            // SHARP: native x86, calls the guest comparator
     "msvcrt:bsearch",          // SHARP: native x86, calls the guest comparator
     "msvcr90:qsort",           // SHARP
