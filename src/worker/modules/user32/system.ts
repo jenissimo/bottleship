@@ -13,7 +13,7 @@ import { Mem } from '../../core/memory/mem-accessor';
 import { isValidAddress } from '../../core/memory/address-guard';
 import { System } from '../../core/system';
 import { KEY_TEXT_NONE, KEY_TEXT_UNKNOWN } from '../../../input/sab-layout';
-import { CONTROL_NONE, controlChar, hostTextToChar } from './translate-message';
+import { CONTROL_NONE, controlChar, hostTextToBytes, hostTextToChar } from './translate-message';
 import { EMU_NATIVE_VIDEO_DLLS } from '../../core/cpu/emulator-config';
 import { EmulatorConfig } from '../../core/emulator-config-manager';
 import { doubleBytePage } from '../../core/double-byte-page';
@@ -1224,9 +1224,10 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
             return 1;
         }
 
+        // Only a character the guest's ANSI code page has, as in WM_CHAR of an ANSI window.
         const hostUnit = heldKeyHostText(args[0], args[1]);
         if (hostUnit === KEY_TEXT_NONE) return 0;
-        if (hostUnit !== KEY_TEXT_UNKNOWN) {
+        if (hostUnit !== KEY_TEXT_UNKNOWN && hostTextToBytes(hostUnit)) {
             mem[pwszBuff] = hostUnit & 0xFF;
             mem[pwszBuff + 1] = (hostUnit >> 8) & 0xFF;
             return 1;

@@ -101,7 +101,7 @@ export function controlChar(vk: number, shiftDown: boolean): number {
 }
 
 /** A host-typed UTF-16 unit in the ANSI code page; null when the page has no such character. */
-function hostTextToBytes(unit: number): Uint8Array | null {
+export function hostTextToBytes(unit: number): Uint8Array | null {
     if (unit < 0x80) return Uint8Array.of(unit);
     const bytes = encodeAnsiString(String.fromCharCode(unit), EmulatorConfig.getInstance().ansiCodePage, 0);
     return bytes[0] === 0 ? null : bytes;

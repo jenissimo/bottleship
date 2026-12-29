@@ -109,20 +109,21 @@ interface EditState {
     undoText: string;
     undoPos: number;
     undoInsertCount: number;
-    /** First byte of a character of two, between its two WM_CHAR messages; 0 for none. */
-    leadByte: number;
 }
 
 export const EDIT_STATE_FIELDS = {
     selStart: 'save', selEnd: 'save', limit: 'save', modified: 'save', passwordChar: 'save', scrollX: 'save', scrollTop: 'save',
     lineCacheKey: 'derive', lineCache: 'derive', undoText: 'save', undoPos: 'save', undoInsertCount: 'save',
-    leadByte: 'transient',
 } as const satisfies Record<keyof EditState, FieldPolicy>;
 
-export type SavedEditState = Omit<EditState, 'lineCacheKey' | 'lineCache' | 'leadByte'>;
+export type SavedEditState = Omit<EditState, 'lineCacheKey' | 'lineCache'>;
 
 // @participant(user32)
 const editStates = new Map<number, EditState>();
+
+/** The first byte of a character of two, between its two WM_CHAR messages. */
+// @transient(half of a key press)
+let leadByte = { hwnd: 0, value: 0 };
 
 export function captureEditControls(): Array<[number, SavedEditState]> {
     return [...editStates].sort((a, b) => a[0] - b[0]).map(([hwnd, state]) => [hwnd, pickSaved(state, EDIT_STATE_FIELDS)]);
@@ -130,7 +131,7 @@ export function captureEditControls(): Array<[number, SavedEditState]> {
 
 export function restoreEditControls(saved: ReadonlyArray<readonly [number, SavedEditState]>): void {
     editStates.clear();
-    for (const [hwnd, state] of saved) editStates.set(hwnd, { ...state, lineCacheKey: '', lineCache: [], leadByte: 0 });
+    for (const [hwnd, state] of saved) editStates.set(hwnd, { ...state, lineCacheKey: '', lineCache: [] });
 }
 
 // Registered lazily: shared-state sits in an import cycle with this module
@@ -161,7 +162,6 @@ function getOrCreateEditState(child: WindowInfo): EditState {
             undoText: '',
             undoPos: 0,
             undoInsertCount: 0,
-            leadByte: 0,
         };
         editStates.set(child.handle, state);
     }
@@ -867,8 +867,9 @@ export function handleEditMessage(
             return 1;
 
         case WM_CHAR: {
-            const ch = unitOfCharMessage(wParam, textWidth ? textWidth === 'wide' : takesWideText(child) ?? false, state.leadByte);
-            state.leadByte = ch < 0 ? wParam & 0xFF : 0;
+            const ch = unitOfCharMessage(wParam, textWidth ? textWidth === 'wide' : takesWideText(child) ?? false,
+                leadByte.hwnd === child.handle ? leadByte.value : 0);
+            leadByte = { hwnd: child.handle, value: ch < 0 ? wParam & 0xFF : 0 };
             if (ch < 0) return 0;
             if (ch === 0x08) { // backspace
                 if (isReadOnly(child)) return 0;
