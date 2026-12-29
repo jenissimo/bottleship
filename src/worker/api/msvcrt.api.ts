@@ -17,6 +17,9 @@ const makeFunc = (name: string, argCount: number, overrides: Partial<FunctionDes
     callingConvention: overrides.callingConvention ?? "cdecl",
 });
 
+/** Cdecl functions that take as many u32 stack slots as `count` and return a u32. */
+const makeFuncs = (count: number, ...names: string[]): FunctionDescriptor[] => names.map((name) => makeFunc(name, count));
+
 /** MSVC thiscall: callee RET N — use stdcall + stackCleanupBytes in stub generator. */
 const makeThiscall = (
     name: string,
@@ -700,8 +703,17 @@ export const msvcrtModule: ModuleDescriptor = {
         makeFunc("_ecvt", 5),   // double (two dwords) + ndigit + int *dec + int *sign
         makeFunc("_fcvt", 5),
         makeFunc("_ismbblead", 1),
-        makeFunc("localtime", 1),
-        makeFunc("ctime", 1),
+        ...makeFuncs(1, "localtime", "ctime", "_wctime", "_wasctime",
+            "_time32", "_gmtime32", "_localtime32", "_mktime32", "_mkgmtime32", "_ctime32", "_wctime32", "_ctime64", "_wctime64"),
+        ...makeFuncs(2, "_gmtime32_s", "_gmtime64_s", "_localtime32_s", "_localtime64_s"),
+        ...makeFuncs(3, "asctime_s", "_wasctime_s", "_ctime32_s", "_ctime64_s", "_wctime32_s", "_wctime64_s"),
+        makeFunc("_difftime32", 2, { returnType: "f64" }),
+        ...makeFuncs(4, "wcsftime"),
+        ...makeFuncs(5, "_strftime_l", "_wcsftime_l"),
+        ...makeFuncs(0, "__timezone", "__daylight", "__dstbias", "__tzname",
+            "__p__timezone", "__p__daylight", "__p__dstbias", "__p__tzname"),
+        ...makeFuncs(1, "_get_timezone", "_get_daylight", "_get_dstbias"),
+        makeFunc("_get_tzname", 4),
         makeFunc("clearerr", 1),
         makeFunc("_open_osfhandle", 2),
         makeFunc("_fdopen", 2),
