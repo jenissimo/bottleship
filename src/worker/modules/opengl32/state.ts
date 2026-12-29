@@ -6,7 +6,7 @@
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { legacyReadbackCounters } from "../../backends/webgpu/shared/gpu-readback";
 import {
-    OpenGLContext, GLDrawCommandType, GLTexGenState, mat4Multiply, VERT_FLOATS, applyColorMaterial,
+    OpenGLContext, GLDrawCommandType, mat4Multiply, VERT_FLOATS, applyColorMaterial,
     CMD_I32, CMD_F32, CI_TYPE,
     CI_MODE, CI_VERT_OFFSET, CI_VERT_COUNT, CI_FLAGS, CI_DEPTH_FUNC, CI_BLEND_SRC, CI_BLEND_DST,
     CI_ALPHA_FUNC, CI_CULL_FACE, CI_FRONT_FACE, CI_TEX_ID0, CI_TEX_ID1, CI_TEXENV0, CI_TEXENV1,
@@ -53,10 +53,6 @@ import {
     GL_CLIP_PLANE0, GL_CLIP_PLANE5,
     GL_UNPACK_ALIGNMENT, GL_UNPACK_ROW_LENGTH, GL_UNPACK_SKIP_PIXELS,
     GL_UNPACK_SKIP_ROWS, GL_PACK_ALIGNMENT,
-    GL_S, GL_T, GL_R, GL_Q,
-    GL_TEXTURE_GEN_MODE, GL_OBJECT_PLANE, GL_EYE_PLANE,
-    GL_OBJECT_LINEAR, GL_EYE_LINEAR, GL_SPHERE_MAP,
-    GL_NORMAL_MAP, GL_REFLECTION_MAP,
 } from "./constants";
 import { Logger, LogCategory } from "../../core/logger";
 import { Mem } from "../../core/memory/mem-accessor";
@@ -134,23 +130,6 @@ function readF32x3(mem: Uint8Array, ptr: number, out: Float32Array): void {
     out[0] = view.getFloat32(ptr, true);
     out[1] = view.getFloat32(ptr + 4, true);
     out[2] = view.getFloat32(ptr + 8, true);
-}
-
-function getTexGenState(ctx: OpenGLContext, coord: number): GLTexGenState | null {
-    switch (coord) {
-        case GL_S: return ctx.texGenS;
-        case GL_T: return ctx.texGenT;
-        case GL_R: return ctx.texGenR;
-        case GL_Q: return ctx.texGenQ;
-        default: return null;
-    }
-}
-
-/** GL_TEXTURE_GEN_MODE, which the functions for floats and doubles take as a number of their type. */
-function setTexGenMode(ctx: OpenGLContext, state: GLTexGenState, mode: number): void {
-    if (mode === GL_OBJECT_LINEAR || mode === GL_EYE_LINEAR || mode === GL_SPHERE_MAP || mode === GL_NORMAL_MAP || mode === GL_REFLECTION_MAP) {
-        state.mode = mode;
-    } else ctx.error = GL_INVALID_ENUM;
 }
 
 // ---- Known enable caps ----
@@ -1199,126 +1178,5 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
         glRectf: () => stubWarn("glRectf"), glRectfv: () => stubWarn("glRectfv"),
         glRecti: () => stubWarn("glRecti"), glRectiv: () => stubWarn("glRectiv"),
         glRects: () => stubWarn("glRects"), glRectsv: () => stubWarn("glRectsv"),
-
-        // TexGen
-        glTexGeni: (_c, _m, args) => {
-            const tg = getTexGenState(ctx, args[0] >>> 0);
-            if (!tg) { ctx.error = GL_INVALID_ENUM; return 0; }
-            if ((args[1] >>> 0) === GL_TEXTURE_GEN_MODE) {
-                setTexGenMode(ctx, tg, args[2] >>> 0);
-            } else { ctx.error = GL_INVALID_ENUM; }
-            return 0;
-        },
-        glTexGenf: (_c, _m, args) => {
-            const tg = getTexGenState(ctx, args[0] >>> 0);
-            if (!tg) { ctx.error = GL_INVALID_ENUM; return 0; }
-            if ((args[1] >>> 0) === GL_TEXTURE_GEN_MODE) {
-                setTexGenMode(ctx, tg, bitsToF32(args[2]));
-            } else { ctx.error = GL_INVALID_ENUM; }
-            return 0;
-        },
-        glTexGend: (_c, _m, args) => {
-            const tg = getTexGenState(ctx, args[0] >>> 0);
-            if (!tg) { ctx.error = GL_INVALID_ENUM; return 0; }
-            if ((args[1] >>> 0) === GL_TEXTURE_GEN_MODE) {
-                setTexGenMode(ctx, tg, bitsToF64(args[2], args[3]));
-            } else { ctx.error = GL_INVALID_ENUM; }
-            return 0;
-        },
-        glTexGenfv: (_c, _m, args) => {
-            const tg = getTexGenState(ctx, args[0] >>> 0);
-            if (!tg) { ctx.error = GL_INVALID_ENUM; return 0; }
-            const pname = args[1] >>> 0;
-            const ptr = args[2] >>> 0;
-            const mem = getMem();
-            if (pname === GL_TEXTURE_GEN_MODE) {
-                setTexGenMode(ctx, tg, readF32(mem, ptr));
-            } else if (pname === GL_OBJECT_PLANE) {
-                readF32x4(mem, ptr, tg.objectPlane);
-            } else if (pname === GL_EYE_PLANE) {
-                readF32x4(mem, ptr, tg.eyePlane);
-            } else { ctx.error = GL_INVALID_ENUM; }
-            return 0;
-        },
-        glTexGeniv: (_c, _m, args) => {
-            const tg = getTexGenState(ctx, args[0] >>> 0);
-            if (!tg) { ctx.error = GL_INVALID_ENUM; return 0; }
-            const pname = args[1] >>> 0;
-            const ptr = args[2] >>> 0;
-            const mem = getMem();
-            const view = new DataView(mem.buffer, mem.byteOffset);
-            if (pname === GL_TEXTURE_GEN_MODE) {
-                setTexGenMode(ctx, tg, view.getInt32(ptr, true));
-            } else if (pname === GL_OBJECT_PLANE) {
-                for (let i = 0; i < 4; i++) tg.objectPlane[i] = view.getInt32(ptr + i * 4, true);
-            } else if (pname === GL_EYE_PLANE) {
-                for (let i = 0; i < 4; i++) tg.eyePlane[i] = view.getInt32(ptr + i * 4, true);
-            } else { ctx.error = GL_INVALID_ENUM; }
-            return 0;
-        },
-        glTexGendv: (_c, _m, args) => {
-            const tg = getTexGenState(ctx, args[0] >>> 0);
-            if (!tg) { ctx.error = GL_INVALID_ENUM; return 0; }
-            const pname = args[1] >>> 0;
-            const ptr = args[2] >>> 0;
-            const mem = getMem();
-            const view = new DataView(mem.buffer, mem.byteOffset);
-            if (pname === GL_TEXTURE_GEN_MODE) {
-                setTexGenMode(ctx, tg, view.getFloat64(ptr, true));
-            } else if (pname === GL_OBJECT_PLANE) {
-                for (let i = 0; i < 4; i++) tg.objectPlane[i] = view.getFloat64(ptr + i * 8, true);
-            } else if (pname === GL_EYE_PLANE) {
-                for (let i = 0; i < 4; i++) tg.eyePlane[i] = view.getFloat64(ptr + i * 8, true);
-            } else { ctx.error = GL_INVALID_ENUM; }
-            return 0;
-        },
-        glGetTexGenfv: (_c, _m, args) => {
-            const tg = getTexGenState(ctx, args[0] >>> 0);
-            if (!tg) { ctx.error = GL_INVALID_ENUM; return 0; }
-            const pname = args[1] >>> 0;
-            const ptr = args[2] >>> 0;
-            const mem = getMem();
-            const view = new DataView(mem.buffer, mem.byteOffset);
-            if (pname === GL_TEXTURE_GEN_MODE) {
-                view.setFloat32(ptr, tg.mode, true);
-            } else if (pname === GL_OBJECT_PLANE) {
-                for (let i = 0; i < 4; i++) view.setFloat32(ptr + i * 4, tg.objectPlane[i], true);
-            } else if (pname === GL_EYE_PLANE) {
-                for (let i = 0; i < 4; i++) view.setFloat32(ptr + i * 4, tg.eyePlane[i], true);
-            } else { ctx.error = GL_INVALID_ENUM; }
-            return 0;
-        },
-        glGetTexGeniv: (_c, _m, args) => {
-            const tg = getTexGenState(ctx, args[0] >>> 0);
-            if (!tg) { ctx.error = GL_INVALID_ENUM; return 0; }
-            const pname = args[1] >>> 0;
-            const ptr = args[2] >>> 0;
-            const mem = getMem();
-            const view = new DataView(mem.buffer, mem.byteOffset);
-            if (pname === GL_TEXTURE_GEN_MODE) {
-                view.setInt32(ptr, tg.mode, true);
-            } else if (pname === GL_OBJECT_PLANE) {
-                for (let i = 0; i < 4; i++) view.setInt32(ptr + i * 4, tg.objectPlane[i], true);
-            } else if (pname === GL_EYE_PLANE) {
-                for (let i = 0; i < 4; i++) view.setInt32(ptr + i * 4, tg.eyePlane[i], true);
-            } else { ctx.error = GL_INVALID_ENUM; }
-            return 0;
-        },
-        glGetTexGendv: (_c, _m, args) => {
-            const tg = getTexGenState(ctx, args[0] >>> 0);
-            if (!tg) { ctx.error = GL_INVALID_ENUM; return 0; }
-            const pname = args[1] >>> 0;
-            const ptr = args[2] >>> 0;
-            const mem = getMem();
-            const view = new DataView(mem.buffer, mem.byteOffset);
-            if (pname === GL_TEXTURE_GEN_MODE) {
-                view.setFloat64(ptr, tg.mode, true);
-            } else if (pname === GL_OBJECT_PLANE) {
-                for (let i = 0; i < 4; i++) view.setFloat64(ptr + i * 8, tg.objectPlane[i], true);
-            } else if (pname === GL_EYE_PLANE) {
-                for (let i = 0; i < 4; i++) view.setFloat64(ptr + i * 8, tg.eyePlane[i], true);
-            } else { ctx.error = GL_INVALID_ENUM; }
-            return 0;
-        },
     };
 }

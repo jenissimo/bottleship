@@ -12,6 +12,7 @@ import { createMatrixExports } from "./matrix";
 import { createQueryExports } from "./query";
 import { createImmediateExports, registerWriteBufferGLFunctions } from "./immediate";
 import { createTextureExports } from "./texture";
+import { createTextureGenerationExports } from "./texture-generation";
 import { createWglExports, createWglState, resetWglState, wglSwapInterval, type WglState } from "./wgl";
 import { createListExports } from "./lists";
 import { isProxyImage, listRecorder } from "./list-recorder";
@@ -86,6 +87,7 @@ export class OpenGL32 implements IModule {
         Object.assign(this.exports, createQueryExports(this.context));
         Object.assign(this.exports, createImmediateExports(this.context));
         Object.assign(this.exports, createTextureExports(this.context));
+        Object.assign(this.exports, createTextureGenerationExports(this.context));
         Object.assign(this.exports, createWglExports(this.context, undefined, this.wgl));
         Object.assign(this.exports, createListExports(this.context));
         Object.assign(this.exports, createArrayExports(this.context));

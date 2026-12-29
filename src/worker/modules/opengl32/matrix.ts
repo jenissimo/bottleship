@@ -142,6 +142,33 @@ function multiplyCurrentByTemp(ctx: OpenGLContext, temp: Float32Array): void {
 /** @transient(matrix scratch, written before every read) */
 const _tempMat = new Float32Array(16);
 
+/** @transient(the equations of one plane, written before every read) */
+const equations = new Float64Array(20);
+
+/** Turns a plane that a program gives into one of eye space: its row vector times the inverse of the modelview
+ *  matrix. False for a matrix without an inverse, for which GL leaves the plane open. */
+export function planeToEyeSpace({ modelviewStack }: OpenGLContext, plane: Float64Array): boolean {
+    const m = modelviewStack.stack[modelviewStack.top], a = equations;
+    for (let r = 0; r < 4; r++) {
+        for (let c = 0; c < 4; c++) a[r * 5 + c] = m[r * 4 + c];
+        a[r * 5 + 4] = plane[r];
+    }
+    for (let c = 0; c < 4; c++) {
+        let pivot = c;
+        for (let r = c + 1; r < 4; r++) if (Math.abs(a[r * 5 + c]) > Math.abs(a[pivot * 5 + c])) pivot = r;
+        if (a[pivot * 5 + c] === 0) return false;
+        for (let j = 0; j < 5; j++) { const t = a[c * 5 + j]; a[c * 5 + j] = a[pivot * 5 + j]; a[pivot * 5 + j] = t; }
+        const scale = a[c * 5 + c];
+        for (let j = c; j < 5; j++) a[c * 5 + j] /= scale;
+        for (let r = 0; r < 4; r++) if (r !== c) {
+            const factor = a[r * 5 + c];
+            for (let j = c; j < 5; j++) a[r * 5 + j] -= factor * a[c * 5 + j];
+        }
+    }
+    for (let i = 0; i < 4; i++) plane[i] = a[i * 5 + 4];
+    return true;
+}
+
 // ---- Export ----
 
 export function createMatrixExports(ctx: OpenGLContext): Record<string, ThunkImplementation> {

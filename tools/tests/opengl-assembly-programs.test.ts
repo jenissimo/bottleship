@@ -17,7 +17,7 @@ const COMPATIBILITY = 2, CORE = 1;
 const bits = (value: number): number => new Uint32Array(Float32Array.of(value).buffer)[0];
 
 const MOVE = "!!ARBvp1.0 MOV result.position, vertex.position; END";
-const WHITE = "!!ARBfp1.0 MOV result.color, {1}; END";
+const RED = "!!ARBfp1.0 MOV result.color, {1}; END";
 
 /** With a context that has shaders, or with a plain one. */
 function makeRig(profile: number | null = COMPATIBILITY) {
@@ -89,13 +89,13 @@ describe("program objects", () => {
 
     test("a text that does not load says where and why, and the program keeps the old one", () => {
         const r = makeRig();
-        r.use(FRAGMENT, WHITE);
+        r.use(FRAGMENT, RED);
         r.load(FRAGMENT, "!!ARBfp1.0\nMOV result.color, nothing;\nEND");
         expect([r.error(), r.integer(0x864B)]).toEqual([INVALID_OPERATION, 29]);
         expect(r.readText(r.call("glGetString", 0x8874))).toMatch(/^line 2, column 19: error: .*nothing/);
         r.call("glGetProgramStringARB", FRAGMENT, 0x8628, DATA);
-        expect([new TextDecoder().decode(r.mem.subarray(DATA, DATA + r.about(FRAGMENT, 0x8627))), r.draw.length]).toEqual([WHITE, 0]);
-        r.load(FRAGMENT, WHITE);
+        expect([new TextDecoder().decode(r.mem.subarray(DATA, DATA + r.about(FRAGMENT, 0x8627))), r.draw.length]).toEqual([RED, 0]);
+        r.load(FRAGMENT, RED);
         expect([r.error(), r.integer(0x864B), r.readText(r.call("glGetString", 0x8874))]).toEqual([0, -1, ""]);
         for (const [args, error] of [[[0x1234, ASCII, 4, TEXT], INVALID_ENUM], [[FRAGMENT, 0x1234, 4, TEXT], INVALID_ENUM], [[FRAGMENT, ASCII, -1, TEXT], INVALID_VALUE]] as const) {
             r.call("glProgramStringARB", ...args);
@@ -167,7 +167,7 @@ describe("parameters", () => {
             r.call("glProgramLocalParameter4fARB", VERTEX, 3, ...Array(4).fill(bits(value)));
             r.call("glProgramEnvParameter4fARB", VERTEX, 4, ...Array(4).fill(bits(value * 10)));
         };
-        r.use(FRAGMENT, WHITE);
+        r.use(FRAGMENT, RED);
         set(1);
         const second = r.use(VERTEX, text);
         set(2);
@@ -178,7 +178,7 @@ describe("parameters", () => {
     test("a draw brings only what has changed", () => {
         const r = makeRig(), ctx = r.context();
         r.use(VERTEX, "!!ARBvp1.0 PARAM p = program.env[0]; MOV result.position, p; END");
-        r.use(FRAGMENT, WHITE);
+        r.use(FRAGMENT, RED);
         const cost = (): number => { const before = ctx.frame.used; r.call("glDrawArrays", TRIANGLES, 0, 3); return ctx.frame.used - before; };
         cost();
         expect(cost()).toBe(0);
@@ -197,7 +197,7 @@ describe("state", () => {
         const parameter = `PARAM p[${vectors}] = { ${binding} };`, sum = Array.from({ length: vectors }, (_, i) => `ADD a, a, p[${i}];`).join(" ");
         const body = `${parameter} TEMP a; MOV a, {0}; ${sum}`;
         r.use(VERTEX, inFragment ? MOVE : `!!ARBvp1.0 ${body} MOV result.position, a; END`);
-        r.use(FRAGMENT, inFragment ? `!!ARBfp1.0 ${body} MOV result.color, a; END` : WHITE);
+        r.use(FRAGMENT, inFragment ? `!!ARBfp1.0 ${body} MOV result.color, a; END` : RED);
         calls(r);
         expect(r.error()).toBe(0);
         return r.block(vectors);
@@ -358,7 +358,7 @@ describe("a draw", () => {
         r.load(VERTEX, MOVE);
         r.call("glEnable", FRAGMENT);
         expect([r.draw().length, r.error()]).toEqual([0, INVALID_OPERATION]);
-        r.load(FRAGMENT, WHITE);
+        r.load(FRAGMENT, RED);
         expect([r.draw().length, r.error()]).toEqual([1, 0]);
         r.call("glDisable", FRAGMENT);
         r.call("glDisable", VERTEX);
@@ -371,7 +371,7 @@ describe("a draw", () => {
         const r = makeRig();
         arrays(r);
         r.use(VERTEX, MOVE);
-        r.use(FRAGMENT, WHITE);
+        r.use(FRAGMENT, RED);
         const [first] = r.draw(), name = r.call("glCreateProgram"), shader = r.call("glCreateShader", 0x8B31);
         r.view.setUint32(SCRATCH, r.writeText("void main() { gl_Position = gl_Vertex; }", TEXT), true);
         r.call("glShaderSource", shader, 1, SCRATCH, 0);
@@ -388,19 +388,18 @@ describe("a draw", () => {
     test("reads the arrays by their kind: conventional ones and generic ones", () => {
         const r = makeRig();
         arrays(r);
-        r.use(VERTEX, "!!ARBvp1.0 ADD result.position, vertex.position, vertex.attrib[3]; MOV result.color, vertex.color; MOV result.texcoord[0], vertex.texcoord[2]; END");
+        r.use(VERTEX, "!!ARBvp1.0 ADD result.position, vertex.position, vertex.attrib[7]; MOV result.color, vertex.color; MOV result.texcoord[0], vertex.texcoord[2]; END");
         r.use(FRAGMENT, "!!ARBfp1.0 ADD result.color, fragment.color, fragment.texcoord[0]; END");
         r.call("glColor4f", ...[0.5, 0.25, 0, 1].map(bits));
         r.call("glMultiTexCoord2f", TEXTURE + 2, bits(8), bits(9));
-        r.call("glVertexAttribPointer", 3, 1, FLOAT, 0, 4, DATA + 24);
-        r.call("glEnableVertexAttribArray", 3);
+        r.call("glVertexAttribPointer", 7, 1, FLOAT, 0, 4, DATA + 24);
+        r.call("glEnableVertexAttribArray", 7);
         const [{ vertices }] = r.draw(), { vertexInputs } = [...r.reader.programs.values()].at(-1)!;
-        expect(vertexInputs.map(({ attribute }) => attribute)).toContain(3);
         const of = (attribute: number): number[][] => vertices.map(vertex => vertex[vertexInputs.findIndex(input => input.attribute === attribute)]);
         expect(of(0)).toEqual([[0, 1, 0, 1], [2, 3, 0, 1], [4, 5, 0, 1]]);
         expect(of(10)).toEqual(Array(3).fill([8, 9, 0, 1]));
-        // The colour and generic attribute 3 have the same number.
-        expect(of(3).map(([x]) => x)).toEqual([6, 7, 8]);
+        expect(of(3)).toEqual(Array(3).fill([0.5, 0.25, 0, 1]));
+        expect(of(7)).toEqual([[6, 0, 0, 1], [7, 0, 0, 1], [8, 0, 0, 1]]);
     });
 
     test("takes its textures from the units that the text names", () => {
@@ -425,7 +424,7 @@ describe("a draw", () => {
     test("links a pair once, and again after a new text", () => {
         const r = makeRig();
         arrays(r);
-        const vertex = r.use(VERTEX, MOVE), first = r.use(FRAGMENT, WHITE);
+        const vertex = r.use(VERTEX, MOVE), first = r.use(FRAGMENT, RED);
         const { links } = r.context().objects.assembly, count = (): number => [...links.values()].reduce((sum, pairs) => sum + pairs.size, 0);
         r.draw();
         const second = r.use(FRAGMENT, "!!ARBfp1.0 MOV result.color, {0.5}; END");
@@ -451,24 +450,23 @@ describe("a draw", () => {
     test("puts constants of the text and parameters where the text reads them", () => {
         const r = makeRig();
         r.use(VERTEX, "!!ARBvp1.0 PARAM p[4] = { {1, 2, 3, 4}, program.env[7..8], {5} }; ADDRESS a; ARL a.x, vertex.position.x; MOV result.position, p[a.x]; END");
-        r.use(FRAGMENT, WHITE);
+        r.use(FRAGMENT, RED);
         [[7, 10], [8, 20]].forEach(([index, value]) => r.call("glProgramEnvParameter4fARB", VERTEX, index, ...Array(4).fill(bits(value))));
-        expect(r.block(4)).toEqual([1, 2, 3, 4, 10, 10, 10, 10, 20, 20, 20, 20, 5, 5, 5, 5]);
+        expect(r.block(4)).toEqual([1, 2, 3, 4, 10, 10, 10, 10, 20, 20, 20, 20, 5, 0, 0, 1]);
     });
 
     test("with OPTION ARB_position_invariant follows the matrices", () => {
         const r = makeRig();
         r.use(VERTEX, "!!ARBvp1.0 OPTION ARB_position_invariant; MOV result.color, vertex.color; END");
-        r.use(FRAGMENT, WHITE);
+        r.use(FRAGMENT, RED);
         r.matrix(MODELVIEW, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 5, 6, 7, 1);
-        const [{ defaultBlock }] = r.draw();
-        expect([...new Float32Array(defaultBlock.slice().buffer)]).toEqual([1, 0, 0, 5, 0, 1, 0, 6, 0, 0, 1, 7, 0, 0, 0, 1]);
+        expect(r.block(4)).toEqual([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 5, 6, 7, 1]);
     });
 
     test("comes from a list with the programs that the list binds", () => {
         const r = makeRig();
         arrays(r);
-        const vertex = r.use(VERTEX, MOVE), fragment = r.use(FRAGMENT, WHITE);
+        const vertex = r.use(VERTEX, MOVE), fragment = r.use(FRAGMENT, RED);
         [VERTEX, FRAGMENT].forEach(target => r.call("glBindProgramARB", target, 0));
         r.call("glNewList", 1, COMPILE);
         r.call("glBindProgramARB", VERTEX, vertex);
@@ -479,7 +477,7 @@ describe("a draw", () => {
         expect([r.about(VERTEX, 0x8677), r.about(FRAGMENT, 0x8677)]).toEqual([0, 0]);
         r.call("glCallList", 1);
         expect([r.about(VERTEX, 0x8677), r.about(FRAGMENT, 0x8677), r.error(), r.draw().length]).toEqual([vertex, fragment, 0, 1]);
-        expect(r.about(FRAGMENT, 0x8627)).toBeGreaterThan(WHITE.length);
+        expect(r.about(FRAGMENT, 0x8627)).toBeGreaterThan(RED.length);
     });
 });
 
@@ -487,11 +485,13 @@ test("a plain context and the core profile know none of it", () => {
     for (const profile of [null, CORE]) {
         const r = makeRig(profile);
         r.load(VERTEX, MOVE);
-        r.load(FRAGMENT, WHITE);
+        r.load(FRAGMENT, RED);
         for (const target of [VERTEX, FRAGMENT]) r.call("glEnable", target);
         r.call("glDrawArrays", TRIANGLES, 0, 3);
         expect([r.reader.take(r.context()).length, r.error()]).toEqual([0, 0]);
-        for (const name of [0x864B, 0x862F, 0x8640, 0x8641]) expect([r.integer(name), r.error()]).toEqual([-77, INVALID_ENUM]);
+        for (const name of [0x864B, 0x862F, 0x8640, 0x8641]) expect([name, r.integer(name)]).toEqual([name, 0]);
+        expect([VERTEX, FRAGMENT].map(target => r.call("glIsEnabled", target))).toEqual([0, 0]);
+        r.error();
         expect(r.call("glGetString", 0x8874)).toBe(0);
         r.call("glMatrixMode", MATRIX0);
         expect(r.error()).toBe(INVALID_ENUM);

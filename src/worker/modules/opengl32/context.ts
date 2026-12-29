@@ -489,7 +489,7 @@ export interface GLArrayPointer {
 export interface GLTexGenState {
     mode: number;              // GL_OBJECT_LINEAR, GL_EYE_LINEAR, GL_SPHERE_MAP, etc.
     objectPlane: Float32Array; // 4 floats
-    eyePlane: Float32Array;    // 4 floats (transformed by modelview inverse at set time)
+    eyePlane: Float32Array;    // 4 floats, in eye space
 }
 
 // ---- Display list ----
