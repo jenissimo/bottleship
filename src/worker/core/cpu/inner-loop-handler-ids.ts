@@ -19,3 +19,5 @@ export const HANDLER_EAGL_COMMIT_CLUSTER = 133; // FUN_005d02d7 → FUN_005cf304
 export const HANDLER_EAGL_PASS_DRIVER = 134;    // FUN_005d01ec pass-commit element loop
 // inflate_fast of a linked-in zlib 1.2 (libs/zlib-inflate).
 export const HANDLER_INFLATE_FAST = 135;
+// _BuildHierarchy of a linked-in OPCODE (libs/opcode).
+export const HANDLER_OPCODE_TREE = 136;

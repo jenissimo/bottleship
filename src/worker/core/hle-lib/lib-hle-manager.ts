@@ -253,6 +253,7 @@ class LibHleManager {
         for (const fm of functionMatches) {
             const decl = descriptor.functions[fm.name];
             const prologueLen = fm.prologueLen ?? decl.prologueLen;
+            const entryFilter = fm.entryFilter ?? decl.entryFilter;
             const key = LibHleManager.patchKey(descriptor.id, module.name, fm.name);
 
             // Guarded Inner-Loop HLE: shadow-enabled hooks derive their handler
@@ -297,7 +298,7 @@ class LibHleManager {
                 Logger.warn(LogCategory.SYSTEM, `[HLE-lib] ${descriptor.id}: no handler for '${fm.name}' — skipping patch`);
                 continue;
             }
-            if (decl.entryFilter && prologueLen === undefined) {
+            if (entryFilter && prologueLen === undefined) {
                 Logger.error(LogCategory.SYSTEM,
                     `[HLE-lib] ${descriptor.id}:${fm.name} declares entryFilter but no prologueLen — ` +
                     `the filter's decline path (trampoline) is impossible; skipping hook`);
@@ -311,8 +312,8 @@ class LibHleManager {
                 callingConvention: decl.callingConvention,
                 argCount: decl.argCount,
                 handler,
-                prologueLen: (needsTrampoline || decl.entryFilter) ? prologueLen : undefined,
-                entryFilter: decl.entryFilter,
+                prologueLen: (needsTrampoline || entryFilter) ? prologueLen : undefined,
+                entryFilter,
             });
             if (handle) {
                 patched = true;
