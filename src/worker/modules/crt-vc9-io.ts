@@ -282,12 +282,13 @@ export function registerVc9IoExports(exports: Record<string, ThunkImplementation
         pathPtr: number,
         structPtr: number,
         fill: (ptr: number, size: number, isDir: boolean, h: Vc9IoHost, time?: number) => void,
+        wide = false,
     ): number => {
         if (!pathPtr || !structPtr) {
             host.setErrno(22);
             return -1;
         }
-        const path = host.readCString(pathPtr, 512);
+        const path = wide ? readCrtWString(pathPtr, 512) : host.readCString(pathPtr, 512);
         const vfs = System.getInstance().fileSystem;
         if (vfs.directoryExists(path)) {
             fill(structPtr, 0, true, host);
@@ -319,6 +320,7 @@ export function registerVc9IoExports(exports: Record<string, ThunkImplementation
     };
 
     exports["_stat64i32"] = (_ctx, _mem, args) => statByPath(args[0] ?? 0, args[1] ?? 0, fillStat64i32);
+    exports["_wstat64i32"] = withCrtAccessFault((_ctx, _mem, args) => statByPath(args[0] ?? 0, args[1] ?? 0, fillStat64i32, true));
     exports["_stat64"] = (_ctx, _mem, args) => statByPath(args[0] ?? 0, args[1] ?? 0, fillStat64);
     exports["_fstat64i32"] = (_ctx, _mem, args) => statByFd(args[0] ?? 0, args[1] ?? 0, fillStat64i32);
     exports["_fstat64"] = (_ctx, _mem, args) => statByFd(args[0] ?? 0, args[1] ?? 0, fillStat64);

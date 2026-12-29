@@ -6,12 +6,17 @@
 import { Mem } from "../core/memory/mem-accessor";
 import { CRT_ERROR_BUFFER_UNITS, CRT_ERROR_TEXT_BYTES, CRT_ERROR_TEXTS, writeCrtErrorTable } from "./crt-error-text";
 
+/** The longest name of a locale, with its terminator. */
+export const CRT_LOCALE_UNITS = 128;
+
 const SIZES = {
     sysNerr: 4,
     sysErrlist: 4 * CRT_ERROR_TEXTS.length,
     errorTexts: CRT_ERROR_TEXT_BYTES,
     wideErrorText: 2 * CRT_ERROR_BUFFER_UNITS,
     wideTokenCursor: 4,
+    invalidParameterHandler: 4,
+    wideLocale: 2 * CRT_LOCALE_UNITS,
 };
 
 export type CrtGuestDataField = keyof typeof SIZES;

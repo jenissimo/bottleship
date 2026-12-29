@@ -214,7 +214,8 @@ export function registerUcrtExports(exports: Record<string, ThunkImplementation>
         const secure = (options & SCANF_SECURECRT) !== 0;
         const maxSlots = countScanfSlots(format, secure);
         for (let i = 0; i < maxSlots; i++) slots.push(reader.nextUint32() >>> 0);
-        const { assigned, eof } = scanfCore(input.text, format, slots, 0, secure, input.more);
+        const { assigned, eof } = scanfCore(input.text, format, slots, 0, secure, input.more,
+            wide && (options & SCANF_LEGACY_WIDE_SPECIFIERS) !== 0);
         return eof && assigned === 0 ? -1 : assigned;
     };
 

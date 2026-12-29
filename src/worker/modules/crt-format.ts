@@ -59,7 +59,7 @@ export function encodeAnsi(text: string): Uint8Array {
 }
 
 /** The character a byte of the active code page stands for. */
-function ansiChar(byte: number): string {
+export function ansiChar(byte: number): string {
     return byte < 0x80 ? String.fromCharCode(byte)
         : getCodePageDecoder(EmulatorConfig.getInstance().ansiCodePage).decode(Uint8Array.of(byte));
 }

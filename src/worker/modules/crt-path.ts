@@ -239,8 +239,8 @@ export function registerCrtPathExports(exports: Record<string, ThunkImplementati
         return -1;
     }
 
-    function access(pathPtr: number, _mode: number): number {
-        const path = host.readCString(pathPtr, 512);
+    function access(pathPtr: number, read = narrow): number {
+        const path = read(pathPtr);
         if (!path) {
             host.setErrno(2);
             return -1;
@@ -392,7 +392,8 @@ export function registerCrtPathExports(exports: Record<string, ThunkImplementati
         return -1;
     }
 
-    exports["_access"] = (ctx, mem, args) => access(args[0] ?? 0, args[1] ?? 0);
+    exports["_access"] = (ctx, mem, args) => access(args[0] ?? 0);
+    exports["_waccess"] = withCrtAccessFault((ctx, mem, args) => access(args[0] ?? 0, wide));
     exports["_chmod"] = (ctx, mem, args) => chmodImpl(args[0] ?? 0);
     exports["_mkdir"] = (ctx, mem, args) => mkdir(args[0] ?? 0);
     exports["_rmdir"] = (ctx, mem, args) => rmdirImpl(args[0] ?? 0);

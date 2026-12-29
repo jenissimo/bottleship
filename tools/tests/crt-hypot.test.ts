@@ -20,15 +20,16 @@ test('_hypot passes two stack doubles and returns ST(0), avoiding intermediate o
         u32PairToDouble(lo, hi) { bits[0] = lo; bits[1] = hi; return values[0]; },
         setErrno(value) { error = value; },
     });
-    const call = (x: number, y: number) => {
+    const call = (x: number, y: number, name = '_hypot') => {
         values[0] = x;
         const args = [bits[0], bits[1]];
         values[0] = y;
         args.push(bits[0], bits[1]);
-        exports._hypot(null as never, new Uint8Array(0), args);
+        exports[name]!(null as never, new Uint8Array(0), args);
         const view = new DataView(v86.cpu.wasm_memory.buffer);
         return view.getFloat64(FPU_ST_OFFSET + (view.getUint8(1032) & 7) * 16, true);
     };
+    expect([call(3, -0, '_copysign'), call(-Infinity, 1, '_copysign'), call(-0, -5, '_copysign')]).toEqual([-3, Infinity, -0]);
     expect(call(-3, 4)).toBe(5);
     expect(call(3e200, 4e200) / 1e200).toBeCloseTo(5, 12);
     expect(call(3e-200, 4e-200) / 1e-200).toBeCloseTo(5, 12);
