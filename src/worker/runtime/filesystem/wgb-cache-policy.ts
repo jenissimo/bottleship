@@ -1,4 +1,4 @@
-import { WGB_CACHE_DIR } from "./wgb-cache-identity";
+import { VERSION_SUFFIX, WGB_CACHE_DIR } from "./wgb-cache-identity";
 
 /**
  * Which bundle URLs are worth a copy in OPFS, and how to drop the copies that were not.
@@ -30,8 +30,17 @@ export function shouldPersistBundleUrl(url: string): boolean {
     return !isLocalDiskBundleUrl(url);
 }
 
+/** True for a game of the player's own library (src/wgb-library.ts): its only copy is in OPFS, no server has it. */
+export function isImportedBundleUrl(url: string): boolean {
+    return url.startsWith("/apps/byo/");
+}
+
 const STREAM_SIDECARS = [".sparse", ".bitmap", ".part"];
-const VERSION_SUFFIX = ".version.json";
+
+/** Can this entry be fetched again? An imported game cannot, so only the player deletes it. */
+export function isDownload(name: string, all: ReadonlySet<string>): boolean {
+    return all.has(`${name}${VERSION_SUFFIX}`) || STREAM_SIDECARS.some(suffix => name.endsWith(suffix));
+}
 
 /**
  * The wgb-cache entries that are copies of URL bundles: every streaming sidecar (sparse
@@ -42,16 +51,11 @@ const VERSION_SUFFIX = ".version.json";
  */
 export function bundleCacheClearPlan(names: Iterable<string>): string[] {
     const all = new Set(names);
-    const out = new Set<string>();
+    const out: string[] = [];
     for (const name of all) {
-        if (STREAM_SIDECARS.some(suffix => name.endsWith(suffix))) out.add(name);
-        else if (name.endsWith(VERSION_SUFFIX)) {
-            out.add(name);
-            const archive = name.slice(0, -VERSION_SUFFIX.length);
-            if (all.has(archive)) out.add(archive);
-        }
+        if (name.endsWith(VERSION_SUFFIX) || isDownload(name, all)) out.push(name);
     }
-    return [...out].sort();
+    return out.sort();
 }
 
 export interface BundleCacheClearResult {

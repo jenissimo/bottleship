@@ -103,6 +103,10 @@ export class GlideRemoteExecutor {
         });
     }
 
+    redrawBeneath(): void {
+        this.screen.repaint();
+    }
+
     readBackFramebuffer(): Promise<GlidePixels | null> {
         return this.enqueue({ type: "read" }) as Promise<GlidePixels | null>;
     }

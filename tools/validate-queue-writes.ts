@@ -52,7 +52,7 @@ const PINS: Record<string, Census> = {
     // DepthTransfer uses private staging buffers and the executor flushes before attachment copies.
     "src/worker/backends/webgpu/ddraw/depth-transfer.ts": { writeTexture: 0, copyExternalImageToTexture: 0, submit: 4, guardedSubmit: 0 },
     // canvas readback, canvas present, phase blend, palette convert (after flush), RGB565 convert (guarded).
-    "src/worker/modules/ddraw/presenter.ts": { writeTexture: 0, copyExternalImageToTexture: 0, submit: 5, guardedSubmit: 2 },
+    "src/worker/modules/ddraw/presenter.ts": { writeTexture: 0, copyExternalImageToTexture: 0, submit: 6, guardedSubmit: 2 },
     // fresh-texture clear; partial, RGB565 x2 and full uploads (guarded).
     "src/worker/modules/ddraw/gpu-texture-utils.ts": { writeTexture: 4, copyExternalImageToTexture: 0, submit: 1, guardedSubmit: 0 },
     // Blt copy branch (after the GPU-path flush).

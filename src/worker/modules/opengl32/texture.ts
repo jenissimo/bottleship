@@ -12,6 +12,8 @@ import {
     GL_PROXY_TEXTURE_2D, GL_PROXY_TEXTURE_CUBE_MAP,
     GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_TEXTURE_MAG_FILTER, GL_TEXTURE_MIN_FILTER,
     GL_TEXTURE_BASE_LEVEL, GL_TEXTURE_MAX_LEVEL, GL_TEXTURE_MIN_LOD, GL_TEXTURE_MAX_LOD,
+    GL_TEXTURE_SWIZZLE_R, GL_TEXTURE_SWIZZLE_A, GL_TEXTURE_SWIZZLE_RGBA, GL_ZERO, GL_ONE,
+    GL_RG, GL_R8, GL_R16, GL_R16F, GL_R32F, GL_RG8, GL_RG16, GL_RG16F, GL_RG32F,
     GL_INVALID_ENUM, GL_INVALID_VALUE, GL_INVALID_OPERATION,
     GL_BGR, GL_BGRA, GL_RED, GL_GREEN, GL_BLUE, GL_UNSIGNED_BYTE,
     GL_RGB, GL_R3_G3_B2, GL_RGB4, GL_RGB5, GL_RGB8, GL_RGB10, GL_RGB12, GL_RGB16,
@@ -66,14 +68,14 @@ export function convertPixelsToRGBA8(
  * an unwritten uniform means "every component present".
  */
 export const BaseFormat = {
-    RGBA: 0, RGB: 1, ALPHA: 2, LUMINANCE: 3, LUMINANCE_ALPHA: 4, INTENSITY: 5,
+    RGBA: 0, RGB: 1, ALPHA: 2, LUMINANCE: 3, LUMINANCE_ALPHA: 4, INTENSITY: 5, RED: 6, RG: 7,
 } as const;
 export type BaseFormat = (typeof BaseFormat)[keyof typeof BaseFormat];
 
 /**
  * The internal format — not the client format — decides which components the texture
  * STORES; every component it does not store is substituted at sample time (GL 1.x
- * §3.8.7 table 3.21): missing RGB reads 0, missing A reads 1, and LUMINANCE/INTENSITY
+ * §3.8.7 table 3.21): missing R, G or B reads 0, missing A reads 1, and LUMINANCE/INTENSITY
  * replicate their single stored value.
  *
  * GL 1.0 also allows a bare component COUNT (1/2/3/4) in place of an enum.
@@ -99,12 +101,17 @@ export function baseInternalFormat(internalFormat: number): BaseFormat {
         case GL_COMPRESSED_RED_RGTC1: case GL_COMPRESSED_SIGNED_RED_RGTC1:
         case GL_COMPRESSED_RG_RGTC2: case GL_COMPRESSED_SIGNED_RG_RGTC2:
             return BaseFormat.RGB;
+        case GL_RED: case GL_R8: case GL_R16: case GL_R16F: case GL_R32F:
+            return BaseFormat.RED;
+        case GL_RG: case GL_RG8: case GL_RG16: case GL_RG16F: case GL_RG32F:
+            return BaseFormat.RG;
         default:
             return BaseFormat.RGBA;
     }
 }
 
-function isCopyTexImageInternalFormat(format: number): boolean {
+function isCopyTexImageInternalFormat(format: number, version: number): boolean {
+    if (version >= 30 && [GL_RED, GL_RG, GL_R8, GL_R16, GL_RG8, GL_RG16].includes(format)) return true;
     return [
         1, 2, 3, 4,
         GL_ALPHA, GL_ALPHA4, GL_ALPHA8, GL_ALPHA12, GL_ALPHA16,
@@ -137,8 +144,10 @@ export function resolveTexImage2DInternalFormat(requestedFormat: number): number
  * `format = GL_RGBA` and A = 0. Keeping that alpha renders the whole video invisible.
  */
 export function internalFormatHasAlpha(internalFormat: number): boolean {
-    const base = baseInternalFormat(internalFormat);
-    return base !== BaseFormat.LUMINANCE && base !== BaseFormat.RGB;
+    switch (baseInternalFormat(internalFormat)) {
+        case BaseFormat.LUMINANCE: case BaseFormat.RGB: case BaseFormat.RED: case BaseFormat.RG: return false;
+        default: return true;
+    }
 }
 
 /**
@@ -153,6 +162,12 @@ export function applyInternalFormatComponents(data: Uint8Array, internalFormat: 
             return;
         case BaseFormat.RGB:
             for (let i = 3; i < data.length; i += 4) data[i] = 255;
+            return;
+        case BaseFormat.RED:
+            for (let i = 0; i + 3 < data.length; i += 4) { data[i + 1] = data[i + 2] = 0; data[i + 3] = 255; }
+            return;
+        case BaseFormat.RG:
+            for (let i = 0; i + 3 < data.length; i += 4) { data[i + 2] = 0; data[i + 3] = 255; }
             return;
         case BaseFormat.ALPHA:
             for (let i = 0; i + 3 < data.length; i += 4) data[i] = data[i + 1] = data[i + 2] = 0;
@@ -174,6 +189,9 @@ export function applyInternalFormatComponents(data: Uint8Array, internalFormat: 
             return;
     }
 }
+
+/** The values of GL_TEXTURE_SWIZZLE_*, each at the place of its selector. */
+export const SWIZZLE_VALUES: readonly number[] = [GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA, GL_ZERO, GL_ONE];
 
 /** The object behind a storage id, made with the first use of the name. */
 export function textureObject(ctx: OpenGLContext, id: number, target: TextureTarget | null): GLTextureObject {
@@ -456,7 +474,27 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
         }
     };
 
-    /** Every parameter we have is one value, whichever call brings it; null for memory that cannot be read. */
+    const canSwizzle = (): boolean => capabilitiesOf(ctx.offer).extensions.includes("GL_ARB_texture_swizzle");
+
+    /** Gives the components from `first` on what they show. */
+    function setSwizzle(texture: GLTextureObject, first: number, values: readonly number[]): 0 {
+        const selectors = values.map(value => SWIZZLE_VALUES.indexOf(value));
+        if (selectors.includes(-1)) return fail(ctx, GL_INVALID_OPERATION);
+        const swizzle = selectors.reduce((sum, selector, i) => sum & ~(7 << (first + i) * 3) | selector << (first + i) * 3, texture.swizzle);
+        if (swizzle !== texture.swizzle) ctx.commands.textureChanges.define(texture, () => { texture.swizzle = swizzle; });
+        return 0;
+    }
+
+    /** Null for memory that cannot be read. */
+    type ReadValue = (address: number) => number | null;
+    function setTextureParameters(name: number, pname: number, address: number, read: ReadValue): 0 {
+        if (pname !== GL_TEXTURE_SWIZZLE_RGBA || !canSwizzle()) return setTextureParameter(name, pname, read(address));
+        const target = textureTargetOf(name), values = [0, 4, 8, 12].map(offset => read(address + offset));
+        if (target === null) return fail(ctx, GL_INVALID_ENUM);
+        return values.includes(null) ? 0 : setSwizzle(bound(target), 0, values as number[]);
+    }
+
+    /** Every other parameter is one value, whichever call brings it. */
     function setTextureParameter(name: number, pname: number, value: number | null): 0 {
         const target = textureTargetOf(name);
         if (target === null) return fail(ctx, GL_INVALID_ENUM);
@@ -483,6 +521,10 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
                 if (!(value >= 1)) return fail(ctx, GL_INVALID_VALUE);
                 set("maxAnisotropy", value);
                 break;
+            case GL_TEXTURE_SWIZZLE_RGBA:
+                return canSwizzle() ? fail(ctx, GL_INVALID_ENUM) : 0;
+            default:
+                if (pname >= GL_TEXTURE_SWIZZLE_R && pname <= GL_TEXTURE_SWIZZLE_A && canSwizzle()) return setSwizzle(texture, pname - GL_TEXTURE_SWIZZLE_R, [value]);
         }
         return 0;
     }
@@ -490,9 +532,9 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
     exports['glTexParameteri'] = (_c, _m, args): number => setTextureParameter(args[0] >>> 0, args[1] >>> 0, args[2] | 0);
     exports['glTexParameterf'] = (_c, _m, args): number => setTextureParameter(args[0] >>> 0, args[1] >>> 0, bitsToF32(args[2]));
     exports['glTexParameteriv'] = (_c, _m, args): number =>
-        setTextureParameter(args[0] >>> 0, args[1] >>> 0, Mem.readInt32(args[2] >>> 0));
+        setTextureParameters(args[0] >>> 0, args[1] >>> 0, args[2] >>> 0, address => Mem.readInt32(address));
     exports['glTexParameterfv'] = (_c, _m, args): number =>
-        setTextureParameter(args[0] >>> 0, args[1] >>> 0, Mem.readFloat32(args[2] >>> 0));
+        setTextureParameters(args[0] >>> 0, args[1] >>> 0, args[2] >>> 0, address => Mem.readFloat32(address));
 
     exports['glTexImage1D'] = (): number => 0;
     exports['glTexSubImage1D'] = (): number => 0;
@@ -518,7 +560,7 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
         const replacing = "format" in copyTo;
         if (replacing) {
             if (copyTo.border !== 0 || !canHaveSize(place, width, height)) return fail(ctx, GL_INVALID_VALUE);
-            if (!isCopyTexImageInternalFormat(copyTo.format)) return fail(ctx, GL_INVALID_ENUM);
+            if (!isCopyTexImageInternalFormat(copyTo.format, capabilitiesOf(ctx.offer).version)) return fail(ctx, GL_INVALID_ENUM);
             const image = texture.images[index], internalFormat = copyTo.format;
             if (width === 0 || height === 0) {
                 changes.setImage(texture, index, null);

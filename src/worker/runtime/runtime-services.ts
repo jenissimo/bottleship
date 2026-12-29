@@ -77,6 +77,11 @@ export interface RenderActive {
      * refresh rate instead of going black between the renderer's sparse presents.
      */
     repaintLastFrame?(): void;
+    /**
+     * The last frame once more, without overlays: the GDI loop draws a dialog over it next, and the
+     * canvas is empty again for every picture. For a presenter that needs no `repaintLastFrame`.
+     */
+    redrawBeneath?(): void;
 }
 
 /** `video` is OURS: the compositor that puts a fallback video-overlay frame on the

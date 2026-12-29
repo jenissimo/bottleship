@@ -544,6 +544,13 @@ export function getOverlayCompositePlan(renderActive?: RenderActive | null): Ove
     return { mode: 'full' };
 }
 
+/** The game clears its picture, and what it drew there through GDI goes with it. The dialogs above it stay. */
+export function clearOverlayUnderDialogs(): void {
+    let dialogs = false;
+    for (const win of windows.values()) dialogs ||= !!win.overlayOnFlipScreen;
+    System.getInstance().gdiContext.clearOverlay(dialogs ? getLiveDialogOverlayRects() : undefined);
+}
+
 /** True if any live dialog must be composited over the flip-chain frame. */
 export function hasLiveDialogOverlay(): boolean {
     return getLiveDialogOverlayRects().length > 0;

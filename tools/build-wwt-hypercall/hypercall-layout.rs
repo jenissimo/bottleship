@@ -13,6 +13,8 @@
 //!   0x2c: INSN_AT_TIME_UPDATE u32
 //!   0x30: MIPS_ESTIMATE u32
 //!   0x34: CURRENT_THREAD_ID u32
+//!   0x38: LATEST_TIME u64: microseconds, and the low 16 bits of CLOCK_SETTING above bit 48
+//!   0x40: CLOCK_SETTING u32
 //!   0x80: CURSOR_X u32
 //!   0x84: CURSOR_Y u32
 //!   0x88: WINDOW_X u32
@@ -70,6 +72,8 @@ pub const OFF_HC_TEB_BASE: u32 = 0x28;
 pub const OFF_HC_INSN_AT_TIME_UPDATE: u32 = 0x2c;
 pub const OFF_HC_MIPS_ESTIMATE: u32 = 0x30;
 pub const OFF_HC_CURRENT_THREAD_ID: u32 = 0x34;
+pub const OFF_HC_LATEST_TIME: u32 = 0x38;
+pub const OFF_HC_CLOCK_SETTING: u32 = 0x40;
 pub const OFF_HC_CURSOR_X: u32 = 0x80;
 pub const OFF_HC_CURSOR_Y: u32 = 0x84;
 pub const OFF_HC_WINDOW_X: u32 = 0x88;

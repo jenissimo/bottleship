@@ -68,7 +68,7 @@ export class DDrawPresenter implements RenderActive {
     private process: Process;
     private canvas: OffscreenCanvas | null = null;
     /** Last frame handed to the canvas — the source captureFrame() reads back. */
-    private lastPresented: { view: GPUTextureView; width: number; height: number } | null = null;
+    private lastPresented: { view: GPUTextureView; width: number; height: number; surface: DirectDrawSurfaceState } | null = null;
     private ctx: OffscreenCanvasRenderingContext2D | null = null;
     private counters: Record<string, number> = { frames: 0 };
     private lastPresentLog = 0;
@@ -214,6 +214,19 @@ export class DDrawPresenter implements RenderActive {
     /** The presented guest surface alone — no video plane, no GDI dialog rects, no stats. */
     async capturePresentedLayer(): Promise<Blob | null> {
         return this.lastPresented ? this.captureFromGpu(this.lastPresented) : null;
+    }
+
+    /** From the surface and not the recorded view: its texture is gone once the game has released it. */
+    redrawBeneath(): void {
+        const system = System.getInstance(), backend = system.services.render.getBackend(), surface = this.lastPresented?.surface;
+        if (!surface?.gpuTextureView || this.blendEnabled || !WebGPUBackend.supports(backend)) return;
+        const webgpu = backend as WebGPUBackend, device = webgpu.getDevice(), queue = webgpu.getQueue(), canvas = webgpu.getContext()?.getCurrentTexture();
+        if (!device || !queue || !canvas) return;
+        const encoder = device.createCommandEncoder();
+        webgpu.drawTexture(surface.gpuTextureView, canvas.createView(), encoder, true, undefined, undefined,
+            EmulatorConfig.getInstance().screenBackgroundColor, undefined,
+            primaryPresentGeometry(surface.width, surface.height, canvas.width, canvas.height, system.ddrawContext));
+        queue.submit([encoder.finish()]);
     }
 
     private async captureFromGpu(src: { view: GPUTextureView; width: number; height: number }): Promise<Blob | null> {
@@ -683,7 +696,7 @@ export class DDrawPresenter implements RenderActive {
                             });
                         }
                     }
-                    this.lastPresented = { view: presentTextureView, width: surface.width, height: surface.height };
+                    this.lastPresented = { view: presentTextureView, width: surface.width, height: surface.height, surface };
 
                     // Flush pending GPU resource destruction at end of frame
                     // WebGPU queue.submit() only sends commands but doesn't guarantee completion.

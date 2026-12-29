@@ -1,4 +1,4 @@
-/** Cube maps, and images made of S3TC blocks. */
+/** Cube maps, images made of S3TC blocks, and components that show another one. */
 
 import { compressedLayout, texelBytes, unpackTexels } from "../../src/worker/modules/opengl32/texel-layout";
 import type { SceneGL } from "./guest-gl";
@@ -256,4 +256,86 @@ const chosenLevel: Scene = {
     }, "texture(picture, at) + level * 0.0"),
 };
 
-export const TEXTURE_FORMATS: readonly Scene[] = [...cubes, chosenLevel, cubeOfBlocks, ...blockScenes(BLOCKS, asBrowserBlocks), ...blockScenes(UNPACKED, asTexels)];
+// ---- Components
+
+const LETTERS = "RGBA01", SWIZZLES = [0x1903, 0x1904, 0x1905, 0x1906, 0, 1], GL_TEXTURE_SWIZZLE_R = 0x8E42;
+const ALPHA8 = 0x803C, INTENSITY8 = 0x804B, R8 = 0x8229, RG8 = 0x822B, GL_RG = 0x8227, GL_LUMINANCE = 0x1909;
+
+/** An image of 8 x 8. */
+interface Picture {
+    upload(gl: SceneGL): void;
+    /** What a sample of it is before any swizzle, as RGBA. */
+    readonly texels: Uint8Array;
+}
+
+/** `order` says which of its bytes, or 0 or 1, are the components of a sample. */
+function bytesPicture(internalFormat: number, format: number, bytes: number, order: string, seed: number): Picture {
+    const data = Uint8Array.from({ length: 64 * bytes }, () => (seed = Math.imul(seed, 1103515245) + 12345) >>> 16);
+    const wide = Uint8Array.from({ length: 256 }, (_, i) => (i & 3) < bytes ? data[(i >> 2) * bytes + (i & 3)] : 0);
+    return { upload: gl => gl.texImage2D(gl.TEXTURE_2D, 0, internalFormat, 8, 8, 0, format, gl.UNSIGNED_BYTE, data), texels: inOrder(wide, order) };
+}
+
+function blockPicture(format: number, seed: number): Picture {
+    const data = blocks(format, 8, 8, seed);
+    return { upload: gl => gl.compressedTexImage2D(gl.TEXTURE_2D, 0, format, 8, 8, 0, data), texels: unpackTexels(data, 8, 8, format) };
+}
+
+const inOrder = (texels: Uint8Array, order: string): Uint8Array =>
+    texels.map((_, i) => { const from = LETTERS.indexOf(order[i & 3]); return from < 4 ? texels[(i & ~3) + from] : (from - 4) * 255; });
+
+/** Draws with an order such as "111G", and with `want` where the fixed functions make something else of it. */
+type Show = (order: string, want?: string) => void;
+type SwizzleStory = (page: Page, open: (picture: Picture) => Show) => void;
+
+function playOrders(page: Page, story: SwizzleStory, hasSwizzles: boolean): void {
+    const { gl } = page;
+    story(page, ({ upload, texels }) => {
+        page.texture();
+        page.filter(gl.NEAREST);
+        if (hasSwizzles) upload(gl);
+        return (order, want = order) => {
+            if (hasSwizzles) [...order].forEach((letter, i) => gl.texParameteri(gl.TEXTURE_2D, GL_TEXTURE_SWIZZLE_R + i, SWIZZLES[LETTERS.indexOf(letter)]));
+            else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 8, 8, 0, gl.RGBA, gl.UNSIGNED_BYTE, inOrder(texels, want));
+            page.draw(8, 0);
+        };
+    });
+}
+
+/** WebGL2 has no swizzles and gets texels in the order that they ask for. */
+const swizzled = (name: string, story: SwizzleStory): Scene[] => bothWays(
+    name, page => playOrders(page, story, true), page => playOrders(page, story, false), { blocks: true, tolerance: DECODERS_DIFFER });
+
+const [RGBA, RGB, RED] = [0x1908, 0x1907, 0x1903];
+const SWIZZLED: readonly Scene[] = [
+    ...swizzled("components that show another one", ({ gl }, open) => {
+        const texels = open(bytesPicture(RGBA, RGBA, 4, "RGBA", 3));
+        for (const order of ["RGBA", "ABGR", "111G", "0R1A"]) texels(order);
+        gl.submit();
+        for (const order of ["0R1A", "GGGG", "RGBA"]) texels(order);
+        const letters = open(blockPicture(DXT1, 7));
+        for (const order of ["111G", "RGBA", "RRRG", "BBB1"]) letters(order);
+        open(blockPicture(DXT5, 8))("ARGB");
+    }),
+    swizzled("formats without all components, in a shader", (_, open) => {
+        for (const picture of [bytesPicture(R8, RED, 1, "R001", 11), bytesPicture(RG8, GL_RG, 2, "RG01", 12), bytesPicture(RGB, RGBA, 4, "RGB1", 13), blockPicture(DXT1_RGB, 14)]) {
+            const show = open(picture);
+            for (const order of ["RGBA", "RRRG", "111R", "BAGA"]) show(order);
+        }
+    })[0],
+    swizzled("components that the texture functions leave alone", (_, open) => {
+        const noAlpha = open(bytesPicture(RGB, RGBA, 4, "RGB1", 21));
+        noAlpha("RGBA");
+        noAlpha("111G", "1111");
+        open(bytesPicture(R8, RED, 1, "R001", 22))("RRRR", "RRR1");
+        const onlyAlpha = open(bytesPicture(ALPHA8, 0x1906, 1, "000R", 23));
+        onlyAlpha("RGBA");
+        onlyAlpha("111A", "000A");
+        const all = open(bytesPicture(INTENSITY8, GL_LUMINANCE, 1, "RRRR", 24));
+        all("RGBA");
+        all("111R");
+    })[1],
+];
+
+export const TEXTURE_FORMATS: readonly Scene[] = [
+    ...cubes, chosenLevel, cubeOfBlocks, ...blockScenes(BLOCKS, asBrowserBlocks), ...blockScenes(UNPACKED, asTexels), ...SWIZZLED,
+];

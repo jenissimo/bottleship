@@ -94,7 +94,7 @@ import {
     type VolumeTextureDescriptor,
 } from "../../../modules/d3d9/volume-resources";
 import * as frameCapture from "../../../modules/ddraw/frame-capture";
-import { getOverlayCompositePlan } from "../../../modules/user32/dialog-overlay";
+import { clearOverlayUnderDialogs, getOverlayCompositePlan } from "../../../modules/user32/dialog-overlay";
 import { getVideoPlanePlan, notifyVideoPlaneComposited } from "../../../video/video-plane-policy";
 import { Logger, LogCategory } from "../../../core/logger";
 import {
@@ -6899,7 +6899,7 @@ export class D3D9Device {
         d3d9PerfInc("clear");
         if (this.role === "front") {
             // The GDI overlay is guest-thread state (see the TARGET branch below).
-            if (flags & 1) this.getGdiContext()?.clearOverlay();
+            if (flags & 1) clearOverlayUnderDialogs();
             return 0;
         }
         // D3D9 clears the VIEWPORT (intersected with the scissor when the test is on), not the
@@ -6943,12 +6943,7 @@ export class D3D9Device {
         // Not clearing the overlay causes text to accumulate (draw over itself),
         // which destroys antialiasing and causes "rough edges".
         const D3DCLEAR_TARGET = 1;
-        if ((flags & D3DCLEAR_TARGET) && this.role !== "render") {
-            const gdiContext = this.getGdiContext();
-            if (gdiContext) {
-                gdiContext.clearOverlay();
-            }
-        }
+        if ((flags & D3DCLEAR_TARGET) && this.role !== "render") clearOverlayUnderDialogs();
 
         return 0;
     }
@@ -7128,8 +7123,7 @@ export class D3D9Device {
         }
         if (ok) {
             if (this.frameSnapshot.frameCounters) this.frameSnapshot.frameCounters.clears++;
-            const gdiContext = this.getGdiContext();
-            if (gdiContext) gdiContext.clearOverlay();
+            clearOverlayUnderDialogs();
         }
         return ok;
     }

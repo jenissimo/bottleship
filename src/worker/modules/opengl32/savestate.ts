@@ -13,7 +13,7 @@ import {
     type GLTexGenState, type GLTextureGeneration, type GLTextureUnit, type OpenGLContext,
 } from "./context";
 import type { TexelLayout } from "./texel-layout";
-import { createTexture, nextTextureVersion, TextureTarget, textureTargetOf, type GLTextureImage, type GLTextureObject } from "./texture-object";
+import { createTexture, nextTextureVersion, RGBA_ORDER, TextureTarget, textureTargetOf, type GLTextureImage, type GLTextureObject } from "./texture-object";
 import type { GLCvaAttrib, GLCvaState } from "./client-arrays";
 import { prebakeDisplayList } from "./lists";
 import { captureImmediateMaterials, restoreImmediateMaterials, resetImmediateMaterials, type ImmediateMaterialSnapshot } from "./lighting";
@@ -203,6 +203,7 @@ export const GL_TEXTURE_FIELDS = {
     maxLevel: "save",
     minLod: "save",
     maxLod: "save",
+    swizzle: "save",
     version: "derive",
 } as const satisfies Record<keyof GLTextureObject, FieldPolicy>;
 
@@ -394,6 +395,13 @@ function withDoublesAsDwords(commands: SaveValue): SaveValue {
     }) as unknown as SaveValue;
 }
 
+/** Version 15 sampled every texture in the order of its components. */
+export function migrateUnswizzled(state: SaveValue): SaveValue {
+    const saved = state as unknown as OpenGLSavedState;
+    const textures = (saved.context.textures as [number, Record<string, SaveValue>][]).map(([id, texture]) => [id, { ...texture, swizzle: RGBA_ORDER }]);
+    return { ...saved, context: { ...saved.context, textures } } as unknown as SaveValue;
+}
+
 /** Version 14 enabled only 2D textures by unit, and had one texture generation, which the first unit used. */
 export function migrateSharedGeneration(state: SaveValue): SaveValue {
     const saved = state as unknown as OpenGLSavedState;
@@ -401,7 +409,7 @@ export function migrateSharedGeneration(state: SaveValue): SaveValue {
     const flags = context.enableFlags as number[];
     const generated = [GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T, GL_TEXTURE_GEN_R, GL_TEXTURE_GEN_Q].map(name => flags.includes(name));
     const first = { enabled: generated.reduce((bits, on, i) => bits | +on << i, 0), coordinates: [texGenS, texGenT, texGenR, texGenQ] };
-    return {
+    return migrateUnswizzled({
         ...saved,
         context: {
             ...context,
@@ -409,7 +417,7 @@ export function migrateSharedGeneration(state: SaveValue): SaveValue {
             textureUnits: (context.textureUnits as Record<string, SaveValue>[]).map(({ enabled2d, ...unit }) => ({ enabled: enabled2d ? 1 << TextureTarget.D2 : 0, ...unit })),
             textureGeneration: [first, ...Array.from({ length: MAX_TEXTURE_COORDS - 1 }, createTextureGeneration)],
         },
-    } as unknown as SaveValue;
+    } as unknown as SaveValue);
 }
 
 /** Version 13 knew no assembly programs. */

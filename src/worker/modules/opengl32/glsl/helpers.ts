@@ -20,6 +20,10 @@ export const TEXTURE_FLAG = {
     compareShift: 20,
 } as const;
 
+/** Gives a sample the order that the swizzle bits of `f` describe. */
+export const SWIZZLE_FUNCTION = "fn bsSwizzle(c: vec4f, f: u32) -> vec4f {\n    let s = array<f32, 8>(c.x, c.y, c.z, c.w, 0.0f, 1.0f, 0.0f, 1.0f);\n"
+    + `    return vec4f(${COLUMNS.map(i => `s[(f >> ${TEXTURE_FLAG.swizzleShift + i * 3}u) & 7u]`).join(", ")});\n}`;
+
 export class HelperLibrary {
     private readonly functions = new Map<string, string>();
 
@@ -153,11 +157,7 @@ export class HelperLibrary {
     }
 
     swizzle(): string {
-        const { swizzleShift } = TEXTURE_FLAG;
-        const pick = (i: number): string => `s[(f >> ${swizzleShift + i * 3}u) & 7u]`;
-        return this.add("bsSwizzle", () =>
-            "fn bsSwizzle(c: vec4f, f: u32) -> vec4f {\n    let s = array<f32, 8>(c.x, c.y, c.z, c.w, 0.0f, 1.0f, 0.0f, 1.0f);\n"
-            + `    return vec4f(${COLUMNS.map(pick).join(", ")});\n}`);
+        return this.add("bsSwizzle", () => SWIZZLE_FUNCTION);
     }
 
     /**

@@ -5,6 +5,7 @@ import {
     GL_R3_G3_B2, GL_RGB4, GL_RGB10, GL_RGB12, GL_RGB16,
     GL_LUMINANCE, GL_LUMINANCE8, GL_LUMINANCE_ALPHA, GL_LUMINANCE8_ALPHA8,
     GL_ALPHA, GL_ALPHA8, GL_INTENSITY, GL_INTENSITY8, GL_RED, GL_GREEN, GL_BLUE, GL_UNSIGNED_BYTE,
+    GL_RG, GL_R8, GL_R32F, GL_RG8, GL_RG16F,
 } from "../../src/worker/modules/opengl32/constants";
 
 /**
@@ -85,6 +86,16 @@ describe("GL internal format component substitution", () => {
     test("INTENSITY feeds all four components from the one stored value", () => {
         expect(texel([77, 20, 30, 40], GL_INTENSITY)).toEqual([77, 77, 77, 77]);
         expect(texel([77, 20, 30, 40], GL_INTENSITY8)).toEqual([77, 77, 77, 77]);
+    });
+
+    test("RED and RG have zeros for the rest and A = 1", () => {
+        for (const format of [GL_RED, GL_R8, GL_R32F]) expect([texel([77, 20, 30, 40], format), internalFormatHasAlpha(format)]).toEqual([[77, 0, 0, 255], false]);
+        for (const format of [GL_RG, GL_RG8, GL_RG16F]) expect([texel([77, 20, 30, 40], format), internalFormatHasAlpha(format)]).toEqual([[77, 20, 0, 255], false]);
+    });
+
+    test("pixels of GL_RG are two bytes", () => {
+        const pixels = Uint8Array.of(1, 2, 3, 4, 0, 0, 0, 0, 5, 6, 7, 8);
+        expect([...convertPixelsToRGBA8(pixels, 0, 2, 2, GL_RG, GL_UNSIGNED_BYTE, 8, 0, 0, 0)]).toEqual([1, 2, 0, 255, 3, 4, 0, 255, 5, 6, 0, 255, 7, 8, 0, 255]);
     });
 
     test("substitution is per texel, not per buffer", () => {
