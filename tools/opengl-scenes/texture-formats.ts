@@ -1,4 +1,4 @@
-/** Cube maps, images made of S3TC blocks, and components that show another one. */
+/** Cube maps, images made of S3TC blocks, components that show another one, and borders. */
 
 import { compressedLayout, texelBytes, unpackTexels } from "../../src/worker/modules/opengl32/texel-layout";
 import type { SceneGL } from "./guest-gl";
@@ -336,6 +336,73 @@ const SWIZZLED: readonly Scene[] = [
     })[1],
 ];
 
+// ---- Borders
+
+/** Draws a picture that goes on in these ways behind its edges, from the coordinate `start` on. */
+type ShowEdges = (wrapS: number, wrapT: number, start: number) => void;
+/** `want` is the border as RGBA, where the format makes another one of it. */
+type BorderStory = (page: Page, open: (picture: Picture, filter: number, border: readonly number[], want?: readonly number[]) => ShowEdges) => void;
+
+const REPEAT = 0x2901, CLAMP_TO_EDGE = 0x812F, CLAMP_TO_BORDER = 0x812D, NEAREST = 0x2600, LINEAR = 0x2601, GL_TEXTURE_BORDER_COLOR = 0x1004;
+
+/** The texel at `x` of a row of 8, -1 for the border. */
+const texelAt = (x: number, wrap: number): number =>
+    wrap === REPEAT ? x & 7 : wrap === CLAMP_TO_EDGE ? Math.min(7, Math.max(0, x)) : x === (x & 7) ? x : -1;
+
+/** The picture in the middle of an image of 24 x 24, with what is around it. */
+const surrounded = (texels: Uint8Array, border: readonly number[], wrapS: number, wrapT: number): Uint8Array => Uint8Array.from({ length: 24 * 24 * 4 }, (_, i) => {
+    const s = texelAt((i >> 2) % 24 - 8, wrapS), t = texelAt(Math.floor((i >> 2) / 24) - 8, wrapT);
+    return s < 0 || t < 0 ? border[i & 3] * 255 : texels[(t * 8 + s) * 4 + (i & 3)];
+});
+
+function playBorders(page: Page, story: BorderStory, hasBorders: boolean): void {
+    const { gl } = page;
+    story(page, ({ upload, texels }, filter, border, want = border) => {
+        page.texture();
+        page.filter(filter);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+        if (hasBorders) {
+            upload(gl);
+            gl.texParameterfv(gl.TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, Float32Array.from(border));
+        }
+        return (wrapS, wrapT, start) => {
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, hasBorders ? wrapS : CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, hasBorders ? wrapT : CLAMP_TO_EDGE);
+            if (!hasBorders) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 24, 24, 0, gl.RGBA, gl.UNSIGNED_BYTE, surrounded(texels, want, wrapS, wrapT));
+            if (hasBorders) page.draw(8, -1, start);
+            else page.draw(24, -1, (start + 1) / 3);
+        };
+    });
+}
+
+/** WebGL2 has no borders and gets an image that contains them. */
+const bordered = (name: string, story: BorderStory): Scene[] => bothWays(name, page => playBorders(page, story, true), page => playBorders(page, story, false), { tolerance: 2 });
+
+const BORDERED: readonly Scene[] = [
+    ...bordered("a border behind the edges", ({ gl }, open) => {
+        for (const filter of [NEAREST, LINEAR]) {
+            const show = open(bytesPicture(RGBA, RGBA, 4, "RGBA", 31), filter, [1, 0.6, 0, 0.2]);
+            for (const start of [-0.5, 0.5]) {
+                show(CLAMP_TO_BORDER, CLAMP_TO_BORDER, start);
+                show(CLAMP_TO_BORDER, REPEAT, start);
+                show(CLAMP_TO_EDGE, CLAMP_TO_BORDER, start);
+            }
+            gl.submit();
+        }
+    }),
+    ...bordered("borders of formats without all components", (_, open) => {
+        const color = [0.2, 0.4, 0.6, 0.8];
+        open(bytesPicture(RGB, RGBA, 4, "RGB1", 32), LINEAR, color, [0.2, 0.4, 0.6, 1])(CLAMP_TO_BORDER, CLAMP_TO_BORDER, -0.5);
+        open(bytesPicture(ALPHA8, 0x1906, 1, "000R", 33), LINEAR, color, [0, 0, 0, 0.8])(CLAMP_TO_BORDER, REPEAT, -0.5);
+        open(bytesPicture(INTENSITY8, GL_LUMINANCE, 1, "RRRR", 34), LINEAR, color, [0.2, 0.2, 0.2, 0.2])(REPEAT, CLAMP_TO_BORDER, -0.5);
+        open(bytesPicture(0x8040, GL_LUMINANCE, 1, "RRR1", 35), LINEAR, color, [0.2, 0.2, 0.2, 1])(CLAMP_TO_BORDER, CLAMP_TO_BORDER, 0.5);
+        open(bytesPicture(0x8045, 0x190A, 2, "RRRG", 36), LINEAR, color, [0.2, 0.2, 0.2, 0.8])(CLAMP_TO_BORDER, CLAMP_TO_BORDER, 0.5);
+        // What is stored has values from 0 to 1.
+        open(bytesPicture(RGBA, RGBA, 4, "RGBA", 37), NEAREST, [2, 0, -1, 1], [1, 0, 0, 1])(CLAMP_TO_BORDER, CLAMP_TO_BORDER, 0.5);
+        open(bytesPicture(RGBA, RGBA, 4, "RGBA", 38), NEAREST, [0, 0, 0, 0])(CLAMP_TO_BORDER, CLAMP_TO_BORDER, 0.5);
+    }),
+];
+
 export const TEXTURE_FORMATS: readonly Scene[] = [
-    ...cubes, chosenLevel, cubeOfBlocks, ...blockScenes(BLOCKS, asBrowserBlocks), ...blockScenes(UNPACKED, asTexels), ...SWIZZLED,
+    ...cubes, chosenLevel, cubeOfBlocks, ...blockScenes(BLOCKS, asBrowserBlocks), ...blockScenes(UNPACKED, asTexels), ...SWIZZLED, ...BORDERED,
 ];

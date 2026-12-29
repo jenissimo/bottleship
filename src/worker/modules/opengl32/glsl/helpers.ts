@@ -24,6 +24,20 @@ export const TEXTURE_FLAG = {
 export const SWIZZLE_FUNCTION = "fn bsSwizzle(c: vec4f, f: u32) -> vec4f {\n    let s = array<f32, 8>(c.x, c.y, c.z, c.w, 0.0f, 1.0f, 0.0f, 1.0f);\n"
     + `    return vec4f(${COLUMNS.map(i => `s[(f >> ${TEXTURE_FLAG.swizzleShift + i * 3}u) & 7u]`).join(", ")});\n}`;
 
+/**
+ * How much of a sample is texture and not border. With an edge-clamped sampler this is what
+ * filtering across a real border gives: exact while magnifying, one pixel wide when minifying.
+ */
+export function borderFunction(dims: 2 | 3): string {
+    const t = `vec${dims}f`;
+    return `fn bsInside${dims}(uv: ${t}, size: ${t}, footprint: ${t}, f: u32) -> f32 {\n`
+        + `    let d = (0.5f - abs(uv - 0.5f)) * size / max(footprint, ${t}(1.0f));\n`
+        + `    let soft = clamp(d + 0.5f, ${t}(0.0f), ${t}(1.0f));\n`
+        + `    let w = select(soft, step(${t}(0.0f), d), (f & ${TEXTURE_FLAG.nearest}u) != 0u);\n`
+        + `    let axis = select(${t}(1.0f), w, (vec${dims}u(f) & vec${dims}u(1u, 2u${dims === 3 ? ", 4u" : ""})) != vec${dims}u());\n`
+        + `    return axis.x * axis.y${dims === 3 ? " * axis.z" : ""};\n}`;
+}
+
 export class HelperLibrary {
     private readonly functions = new Map<string, string>();
 
@@ -160,19 +174,7 @@ export class HelperLibrary {
         return this.add("bsSwizzle", () => SWIZZLE_FUNCTION);
     }
 
-    /**
-     * How much of a sample is texture and not border. With an edge-clamped sampler this is what
-     * filtering across a real border gives: exact while magnifying, one pixel wide when minifying.
-     */
     borderWeight(dims: 2 | 3): string {
-        const name = `bsInside${dims}`;
-        const t = `vec${dims}f`;
-        return this.add(name, () =>
-            `fn ${name}(uv: ${t}, size: ${t}, footprint: ${t}, f: u32) -> f32 {\n`
-            + `    let d = (0.5f - abs(uv - 0.5f)) * size / max(footprint, ${t}(1.0f));\n`
-            + `    let soft = clamp(d + 0.5f, ${t}(0.0f), ${t}(1.0f));\n`
-            + `    let w = select(soft, step(${t}(0.0f), d), (f & ${TEXTURE_FLAG.nearest}u) != 0u);\n`
-            + `    let axis = select(${t}(1.0f), w, (vec${dims}u(f) & vec${dims}u(1u, 2u${dims === 3 ? ", 4u" : ""})) != vec${dims}u());\n`
-            + `    return axis.x * axis.y${dims === 3 ? " * axis.z" : ""};\n}`);
+        return this.add(`bsInside${dims}`, () => borderFunction(dims));
     }
 }

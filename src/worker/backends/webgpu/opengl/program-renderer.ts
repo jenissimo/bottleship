@@ -7,7 +7,7 @@ import { GL_CONSTANT_ALPHA, GL_CONSTANT_COLOR } from "../../../modules/opengl32/
 import { TOPOLOGIES, PipelineFlag, PipelineWord, unpackVertexInput } from "../../../modules/opengl32/pipeline-key";
 import { BUFFER_PADDING, FRAME_BYTES, KEPT_BYTES, UNIFORM_ALIGNMENT, type GLFramePacket, type GLProgramPacket } from "../../../modules/opengl32/frame-data";
 import {
-    CF_ALPHA_REF, CF_PROGRAM_BLEND_COLOR, CI_FLAGS, CI_PROGRAM_BASE, CI_PROGRAM_COUNT, CI_PROGRAM_FIRST, CI_PROGRAM_INDEX_BUFFER,
+    CF_PROGRAM_BLEND_COLOR, CI_FLAGS, CI_PROGRAM_BASE, CI_PROGRAM_COUNT, CI_PROGRAM_DRIVER, CI_PROGRAM_FIRST, CI_PROGRAM_INDEX_BUFFER,
     CI_PROGRAM_INDEX_SIZE, CI_PROGRAM_INSTANCES, CI_PROGRAM_LINKS, CI_PROGRAM_PIPELINE, CI_PROGRAM_UNIFORMS, CI_STENCIL_REF, CI_TYPE,
     CMD_F32, CMD_I32, DF_ALPHA_TEST, DF_STENCIL_TEST, GLDrawCommandType, type GLCommandStream,
 } from "../../../modules/opengl32/context";
@@ -54,8 +54,6 @@ const enum BlendConstant { NONE, COLOR, ALPHA }
 
 /** WebGPU allows eight uniform buffers with an offset of their own: driver block, default block and these. */
 const MAX_MOVING_BLOCKS = 6;
-const DRIVER_WORDS = (32 + 16 * 2 * 32) / 4;
-const DRIVER_STRIDE = Math.ceil(DRIVER_WORDS * 4 / UNIFORM_ALIGNMENT) * UNIFORM_ALIGNMENT;
 const MAX_BIND_GROUPS = 4096;
 const CLASS_NAMES: readonly ComponentClass[] = ["float", "int", "uint"];
 const VIEW_DIMENSIONS: Readonly<Record<string, GPUTextureViewDimension>> = { "3d": "3d", cube: "cube", "1d-array": "2d-array", "2d-array": "2d-array" };
@@ -78,8 +76,6 @@ export class ProgramRenderer {
     private target: ProgramTarget | null = null;
     /** The bytes of the batch. */
     private bytes: GPUBuffer | null = null;
-    private driver: GPUBuffer | null = null;
-    private readonly driverOffsets = new Map<number, number>();
 
     // What the pass has set. Zero or null: unknown.
     private pipeline: RenderPipeline | null = null;
@@ -97,7 +93,7 @@ export class ProgramRenderer {
 
     constructor(readonly device: GPUDevice) {}
 
-    begin(packet: GLFramePacket, stream: GLCommandStream, target: ProgramTarget): void {
+    begin(packet: GLFramePacket, target: ProgramTarget): void {
         this.packet = packet;
         this.target = target;
         this.missing = 0;
@@ -124,13 +120,13 @@ export class ProgramRenderer {
             });
             this.uniformGroups.clear();
         }
+        this.completeDriverBlocks(packet);
         if (bytes.length) queue.writeBuffer(this.bytes, 0, bytes as Uint8Array<ArrayBuffer>);
         for (const program of packet.programs) this.programs.set(program.id, this.createProgram(program));
         for (const { id, key } of packet.pipelines) {
             const program = this.programs.get(key[PipelineWord.PROGRAM]);
             if (program) this.pipelines.set(id, { key, program, pipeline: null, scale: 0, format: null, constant: blendConstant(key) });
         }
-        this.writeDriverBlocks(stream);
         this.newPass();
     }
 
@@ -205,8 +201,7 @@ export class ProgramRenderer {
     destroy(): void {
         this.clear();
         this.bytes?.destroy();
-        this.driver?.destroy();
-        this.bytes = this.driver = null;
+        this.bytes = null;
         this.placeholders.clear();
     }
 
@@ -237,7 +232,7 @@ export class ProgramRenderer {
         const { blocks, textures: slots } = program.packet;
         const known = this.boundProgram === program ? this.boundLink : -1;
         const pictures = link + blocks.length * 2;
-        offsets[0] = this.driverOffsets.get(alphaReference(stream, command))!;
+        offsets[0] = I[i + CI_PROGRAM_DRIVER];
         offsets[1] = I[i + CI_PROGRAM_UNIFORMS];
         const moving = 2 + program.movingBlocks;
         for (let b = 0; b < program.movingBlocks; b++) offsets[2 + b] = links[link + b * 2 + 1];
@@ -264,14 +259,14 @@ export class ProgramRenderer {
         return id === FRAME_BYTES ? this.bytes : this.buffers.get(id) ?? null;
     }
 
-    private uniformGroupOf({ packet: { id, blocks, defaultBlockSize }, uniformLayout, movingBlocks }: RenderProgram, link: number): GPUBindGroup | null {
+    private uniformGroupOf({ packet: { id, blocks, defaultBlockSize, driverBlockSize }, uniformLayout, movingBlocks }: RenderProgram, link: number): GPUBindGroup | null {
         const { links } = this.packet!;
         let name = `${id}`;
         for (let b = 0; b < blocks.length; b++) name += `|${links[link + b * 2]}${b < movingBlocks ? "" : `@${links[link + b * 2 + 1]}`}`;
         const known = this.uniformGroups.get(name);
         if (known) return known;
         const entries: GPUBindGroupEntry[] = [
-            { binding: BINDING_DRIVER, resource: { buffer: this.driver!, size: DRIVER_WORDS * 4 } },
+            { binding: BINDING_DRIVER, resource: { buffer: this.bytes!, size: driverBlockSize } },
             { binding: BINDING_DEFAULT_BLOCK, resource: { buffer: this.bytes!, size: Math.max(16, defaultBlockSize) } },
         ];
         for (let b = 0; b < blocks.length; b++) {
@@ -326,25 +321,15 @@ export class ProgramRenderer {
         return picture;
     }
 
-    /** One driver block for every alpha reference of the batch: all else in it is the same for all draws. */
-    private writeDriverBlocks(stream: GLCommandStream): void {
-        const { driverOffsets, device } = this, { scale, guestHeight } = this.target!;
-        driverOffsets.clear();
-        for (let command = 0; command < stream.count; command++) {
-            if (stream.i32[command * CMD_I32 + CI_TYPE] !== GLDrawCommandType.PROGRAM_DRAW) continue;
-            const reference = alphaReference(stream, command);
-            if (!driverOffsets.has(reference)) driverOffsets.set(reference, driverOffsets.size * DRIVER_STRIDE);
+    /** Where a pixel of the target is for the program. */
+    private completeDriverBlocks({ bytes, driverBlocks }: GLFramePacket): void {
+        const { scale, guestHeight } = this.target!, floats = new Float32Array(bytes.buffer, bytes.byteOffset, bytes.length >>> 2);
+        for (const block of driverBlocks) {
+            const at = block >>> 2;
+            floats[at] = 1 / scale;
+            floats[at + 1] = -1 / scale;
+            floats[at + 3] = floats[at + 5] = guestHeight;
         }
-        const size = driverOffsets.size * DRIVER_STRIDE;
-        if (!size) return;
-        if (!this.driver || this.driver.size < size) {
-            this.driver?.destroy();
-            this.driver = device.createBuffer({ label: "OpenGL driver blocks", size: size * 2, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-            this.uniformGroups.clear();
-        }
-        const blocks = new Float32Array(size / 4);
-        for (const [reference, offset] of driverOffsets) blocks.set([1 / scale, -1 / scale, 0, guestHeight, reference, guestHeight], offset / 4);
-        device.queue.writeBuffer(this.driver, 0, blocks);
     }
 
     private createProgram(packet: GLProgramPacket): RenderProgram {
@@ -454,9 +439,6 @@ function sameBlocks(links: Int32Array, a: number, b: number, count: number, movi
     for (let k = 0; k < moving; k++) if (links[a + k * 2] !== links[b + k * 2]) return false;
     return sameLinks(links, a + moving * 2, b + moving * 2, (count - moving) * 2);
 }
-
-const alphaReference = (stream: GLCommandStream, command: number): number =>
-    stream.i32[command * CMD_I32 + CI_FLAGS] & DF_ALPHA_TEST ? Math.min(1, Math.max(0, stream.f32[command * CMD_F32 + CF_ALPHA_REF])) : 0;
 
 /** GL has factors for the colour and for its alpha, WebGPU one constant: a pipeline that uses both gets the colour. */
 function blendConstant(key: Int32Array): BlendConstant {

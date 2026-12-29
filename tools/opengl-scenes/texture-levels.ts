@@ -13,11 +13,13 @@ const WHITE = [255, 255, 255, 255];
 
 export interface Page {
     readonly gl: SceneGL;
-    /** Fills the next square with a texture of `size` texels, 2 ** detail of them to a pixel. */
-    draw(size: number, detail: number): void;
+    /** Fills the next square with a texture of `size` texels, 2 ** detail of them to a pixel, from the coordinate `start` on. */
+    draw(size: number, detail: number, start?: number): void;
     image(level: number, width: number, height: number, color?: number[]): void;
     rectangle(level: number, x: number, y: number, width: number, height: number, color: number[]): void;
     filter(min: number): void;
+    /** GL_TEXTURE_LOD_BIAS, which WebGL2 has only in the shader. */
+    bias(levels: number): void;
     /** Goes on with a new texture. */
     texture(): void;
 }
@@ -88,6 +90,28 @@ const STORIES: Readonly<Record<string, (page: Page) => void>> = {
         gl.texParameterf(gl.TEXTURE_2D, gl.TEXTURE_MAX_LOD, 0);
         everyDetail(page);
     },
+    "a bias of the level"(page) {
+        const { gl } = page;
+        whole(page);
+        page.bias(1);
+        everyDetail(page);
+        page.bias(-1);
+        everyDetail(page);
+        page.filter(gl.LINEAR_MIPMAP_LINEAR);
+        page.bias(0.5);
+        everyDetail(page);
+        page.bias(0);
+        page.draw(8, 0.5);
+    },
+    "coordinates that are mirrored"({ gl, draw, filter }) {
+        filter(gl.NEAREST);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 8, 8, 0, gl.RGBA, gl.UNSIGNED_BYTE, Uint8Array.from({ length: 256 }, (_, i) => [(i >> 2 & 7) * 32, (i >> 5) * 32, 128, 255][i & 3]));
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.MIRRORED_REPEAT);
+        for (const start of [-1.5, 0.5]) draw(8, 0, start);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.MIRRORED_REPEAT);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        for (const start of [-1.5, 0.5]) draw(8, -1, start);
+    },
     "levels that change between the draws"(page) {
         const { gl, image, rectangle, draw } = page;
         whole(page);
@@ -142,7 +166,7 @@ const STORIES: Readonly<Record<string, (page: Page) => void>> = {
     },
 };
 
-function play(gl: SceneGL, story: (page: Page) => void, square: (index: number, coordinate: number) => void): void {
+function play(gl: SceneGL, story: (page: Page) => void, bias: (levels: number) => void, square: (index: number, length: number, start: number) => void): void {
     gl.viewport(0, 0, 64, 64);
     gl.clearColor(0.25, 0.25, 0.25, 1);
     gl.clear(gl.COLOR_BUFFER_BIT);
@@ -156,8 +180,8 @@ function play(gl: SceneGL, story: (page: Page) => void, square: (index: number, 
     texture();
     let index = 0;
     story({
-        gl, filter, texture,
-        draw: (size, detail) => square(index++, SQUARE * 2 ** detail / size),
+        gl, filter, texture, bias,
+        draw: (size, detail, start = 0) => square(index++, SQUARE * 2 ** detail / size, start),
         image: (level, width, height, color = COLORS[level]) =>
             gl.texImage2D(gl.TEXTURE_2D, level, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, texels(width * height, color)),
         rectangle: (level, x, y, width, height, color) =>
@@ -169,18 +193,22 @@ function play(gl: SceneGL, story: (page: Page) => void, square: (index: number, 
 /** Left and bottom edge of a square, counted in squares. */
 const place = (index: number): [number, number] => [index % SQUARES, Math.floor(index / SQUARES)];
 
-function withProgram(gl: SceneGL, story: (page: Page) => void): void {
+const textureBias = (gl: SceneGL) => (levels: number): void => gl.texParameterf(gl.TEXTURE_2D, 0x8501, levels);
+
+/** `lookup` may have the bias of the page as `shift`. */
+function withProgram(gl: SceneGL, story: (page: Page) => void, lookup: string): void {
     const program = gl.program(
-        `in vec2 corner; uniform vec3 square; out vec2 at; void main() { gl_Position = vec4((corner + square.xy) * ${2 / SQUARES} - 1.0, 0.0, 1.0); at = corner * square.z; }`,
-        "in vec2 at; uniform sampler2D picture; out vec4 result; void main() { result = texture(picture, at); }", { corner: 0 });
+        `in vec2 corner; uniform vec4 square; out vec2 at; void main() { gl_Position = vec4((corner + square.xy) * ${2 / SQUARES} - 1.0, 0.0, 1.0); at = corner * square.z + square.w; }`,
+        `in vec2 at; uniform sampler2D picture; uniform float shift; out vec4 result; void main() { result = ${lookup}; }`, { corner: 0 });
     gl.useProgram(program);
     const square = gl.getUniformLocation(program, "square");
     gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
     gl.bufferData(gl.ARRAY_BUFFER, Float32Array.of(0, 0, 1, 0, 0, 1, 1, 1), gl.STATIC_DRAW);
     gl.enableVertexAttribArray(0);
     gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
-    play(gl, story, (index, coordinate) => {
-        gl.uniform3f(square, ...place(index), coordinate);
+    const shift = gl.getUniformLocation(program, "shift");
+    play(gl, story, lookup.includes("shift") ? levels => gl.uniform1f(shift, levels) : textureBias(gl), (index, length, start) => {
+        gl.uniform4f(square, ...place(index), length, start);
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     });
 }
@@ -193,11 +221,11 @@ function withFixedFunctions({ gl, call }: Guest, story: (page: Page) => void): v
     call("glTexEnvi", GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
     // What a texture that is not complete reads as in a shader.
     call("glColor3f", 0, 0, 0);
-    play(gl, story, (index, coordinate) => {
+    play(gl, story, textureBias(gl), (index, length, start) => {
         const [left, bottom] = place(index);
         call("glBegin", GL_QUADS);
         for (const [x, y] of [[0, 0], [1, 0], [1, 1], [0, 1]]) {
-            call("glTexCoord2f", word(x * coordinate), word(y * coordinate));
+            call("glTexCoord2f", word(x * length + start), word(y * length + start));
             call("glVertex2f", word((left + x) * 2 / SQUARES - 1), word((bottom + y) * 2 / SQUARES - 1));
         }
         call("glEnd");
@@ -206,11 +234,22 @@ function withFixedFunctions({ gl, call }: Guest, story: (page: Page) => void): v
 
 /** Our side tells `story` twice, and WebGL2 `reference`. */
 export function bothWays(name: string, story: (page: Page) => void, reference = story, more: Partial<Scene> = {}): Scene[] {
-    const draw = (gl: SceneGL): void => withProgram(gl, reference);
+    const draw = (gl: SceneGL): void => withProgram(gl, reference, "texture(picture, at, shift)");
     return [
-        { ...more, name, oneScale: true, draw, guest: ({ gl }) => withProgram(gl, story) },
+        { ...more, name, oneScale: true, draw, guest: ({ gl }) => withProgram(gl, story, "texture(picture, at)") },
         { ...more, name: `${name}, with glBegin`, oneScale: true, draw, guest: guest => withFixedFunctions(guest, story) },
     ];
 }
 
-export const TEXTURE_LEVELS: readonly Scene[] = Object.entries(STORIES).flatMap(([name, story]) => bothWays(name, story));
+/** Ways to ask for a level, and each with the bias in the shader. */
+const LOOKUPS = {
+    "a level that the shader gives": ["textureLod(picture, at, 1.0)", "textureLod(picture, at, 1.0 + shift)"],
+    "gradients that the shader gives": ["textureGrad(picture, at, dFdx(at), dFdy(at))", "texture(picture, at, shift)"],
+    "a bias of the shader": ["texture(picture, at, 0.5)", "texture(picture, at, 0.5 + shift)"],
+};
+const biased = Object.entries(LOOKUPS).map(([name, [ours, reference]]): Scene => ({
+    name: `the bias of a texture and ${name}`, oneScale: true,
+    draw: gl => withProgram(gl, STORIES["a bias of the level"], reference), guest: ({ gl }) => withProgram(gl, STORIES["a bias of the level"], ours),
+}));
+
+export const TEXTURE_LEVELS: readonly Scene[] = [...Object.entries(STORIES).flatMap(([name, story]) => bothWays(name, story)), ...biased];
