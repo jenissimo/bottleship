@@ -5,7 +5,7 @@
  * A file with no known date gets no stamp, so a bundle does not record when it was built.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -27,17 +27,21 @@ afterAll(() => {
 
 async function pack(add: (w: ZipStoreWriter, src: string) => void, mtime?: number): Promise<ZipArchive> {
     const dir = mkdtempSync(join(tmpdir(), "wgb-times-"));
-    const src = join(dir, "mp_castle.map");
-    writeFileSync(src, "map");
-    if (mtime !== undefined) utimesSync(src, mtime, mtime);
-    const out = join(dir, "t.wgb");
-    const w = new ZipStoreWriter(out);
-    w.addBuffer("manifest.json", Buffer.from("{}"));
-    add(w, src);
-    w.finish();
-    const zip = new ZipArchive(new BufferSource(new Uint8Array(readFileSync(out))));
-    await zip.init();
-    return zip;
+    try {
+        const src = join(dir, "mp_castle.map");
+        writeFileSync(src, "map");
+        if (mtime !== undefined) utimesSync(src, mtime, mtime);
+        const out = join(dir, "t.wgb");
+        const w = new ZipStoreWriter(out);
+        w.addBuffer("manifest.json", Buffer.from("{}"));
+        add(w, src);
+        w.finish();
+        const zip = new ZipArchive(new BufferSource(new Uint8Array(readFileSync(out))));
+        await zip.init();
+        return zip;
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
 }
 
 describe("DOS date/time", () => {
