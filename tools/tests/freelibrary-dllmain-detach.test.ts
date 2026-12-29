@@ -6,6 +6,9 @@ import { exports as api, captureModuleRefs, resetModuleRefs } from "../../src/wo
 // Helpers restore System.process; drop their process-owned refs before another fixture captures them.
 afterEach(resetModuleRefs);
 
+// The loader calls DllMain through a routine of its own; its first argument is the entry point.
+const GUARD = 0x21000000;
+
 type Res = { value: number; suspendedForCallback?: boolean };
 
 async function loadAndFree(over: Partial<LoadedPEModule>, failure: "save" | "invoke" | null = null) {
@@ -28,7 +31,7 @@ async function loadAndFree(over: Partial<LoadedPEModule>, failure: "save" | "inv
             calls.push({ entry, args }); finish = done; return { callbackId: 1 };
         },
     };
-    system.process = { moduleRegistry: registry, loader, resetGeneration: 0, dispatcher: { callbackManager } } as never;
+    system.process = { moduleRegistry: registry, loader, resetGeneration: 0, dispatcher: { callbackManager }, thunkGenerator: { getDataExportAddress: () => GUARD } } as never;
     const mem = new Uint8Array(0x1000);
     for (let i = 0; i < mod.name.length; i++) mem[0x100 + i] = mod.name.charCodeAt(i);
     try {
@@ -41,7 +44,7 @@ async function loadAndFree(over: Partial<LoadedPEModule>, failure: "save" | "inv
 test("FreeLibrary of an attached DLL runs DllMain(DLL_PROCESS_DETACH) before unloading", async () => {
     const { res, mod, registry, calls, finish } = await loadAndFree({});
     expect(res.value).toBe(1);
-    expect(calls).toEqual([{ entry: mod.baseAddress + 0x1234, args: [mod.baseAddress, 0, 0] }]);
+    expect(calls).toEqual([{ entry: GUARD, args: [mod.baseAddress + 0x1234, mod.baseAddress, 0, 0] }]);
     expect(registry.getByBase(mod.baseAddress)).toBe(mod);
     finish!(1);
     expect(registry.getByBase(mod.baseAddress)).toBeUndefined();

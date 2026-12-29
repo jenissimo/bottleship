@@ -80,6 +80,8 @@ const finished = new Set<number>();
 let retired = 0, retiredSteppedBack = false;
 /** What HOST_CALL does besides. */
 let onHostCall: ((argument: number) => void) | undefined;
+const rethrow = (error: unknown): void => { throw error; };
+let onFailure = rethrow;
 const system = System.getInstance() as any;
 const savedProcess = system.process, savedScheduler = system.scheduler, savedHypercallData = { ...hypercallDataManager };
 
@@ -375,7 +377,8 @@ beforeEach(() => {
     scheduler.spinLoopEnd = SPIN + 0x1000;
     // The event loop of the test is the host's.
     scheduler.yieldToHost = () => {};
-    scheduler.attachSecondProcessor(cpu.second);
+    onFailure = rethrow;
+    scheduler.attachSecondProcessor(cpu.second, (error: unknown) => onFailure(error));
     scheduler.registerNonPreemptibleRange(stubs.regionBase, stubs.atomicEnd, true);
     scheduler.registerNonPreemptibleRange(heap.regionBase, heap.regionEnd, true);
     scheduler.setContendedEnter(contendedEnter(stubs));
@@ -722,6 +725,39 @@ describe("two processors", () => {
         expect(started()).toBeGreaterThan(0);
         expect([result(MAIN), result(SECOND)]).toEqual([[20_000, 20_000], [20_000, 20_000]]);
     }, 60_000);
+
+    test("an exception there that nobody handles is reported with its thread, and the others go on", async () => {
+        const rounds = 1_000_000, SITE = 0x240000, failures: unknown[] = [];
+        mem.set([0x8b, 0x06], SITE);                               // mov eax, [esi]
+        assemble(CODE, [
+            threadId, [0x83, 0xf8, SECOND], { op: JE, to: "second" },
+            [0xbb, ...u32(rounds)],                                // mov ebx, rounds
+            "round", countRound, [0x4b], { op: JNE, to: "round" }, // dec ebx ; jnz round
+            [0x6a, 0, 0x6a, 1], { call: FINISHED_STUB }, [0xeb, 0xfe],
+            "second", cpuNumber, { op: JE, to: "second" },         // until it is there
+            [0xbe, 0x18, 0, 0, 0],                               // mov esi, 0x18
+            [0x68, ...u32(SITE), 0xc3],                            // push SITE ; ret
+        ]);
+        onFailure = error => {
+            failures.push([(error as Error).message, scheduler.getCurrentThreadId(), cpu.instruction_pointer[0], cpu.reg32[6], cpu.segment_offsets[4]]);
+            scheduler.terminateThread(SECOND, 0xc0000005);
+        };
+        start([MAIN, SECOND]);
+        await runUntilFinished(1);
+        expect(failures).toEqual([[`Unhandled WWT exception 0xc0000005 at 0x${SITE.toString(16)}`, SECOND, SITE, 0x18, TEBS + SECOND * 0x1000]]);
+        expect([finished.has(MAIN), view.getUint32(LOCKED, true)]).toEqual([true, rounds]);
+
+        // The processor is free for another thread.
+        finished.clear();
+        view.setUint32(LOCKED, 0, true);
+        writeProgram(5000);
+        scheduler.assignThreads([THIRD]);
+        const there = spyThreads();
+        start([THIRD]);
+        await runUntilFinished(1);
+        expect(there()).toEqual(new Set([THIRD]));
+        expect(result(THIRD)).toEqual([5000, 5000]);
+    }, 60_000);
 });
 
 type Part = Parameters<typeof assemble>[1][number];
@@ -869,6 +905,20 @@ test("a process that starts anew may have other code where the last one had its 
     expect([cpu.second!.canRun(CODE), cpu.second!.canRun(SPIN)]).toEqual([false, false]);
     scheduler.reset();
     expect([cpu.second!.canRun(CODE), cpu.second!.canRun(SPIN)]).toEqual([true, false]);
+});
+
+test("a process on a new CPU has nothing to do with the second processor of the CPU before", async () => {
+    await workerStarts();
+    writeProgram(1000);
+    scheduler.initialize({ ...system.process, memory: { alloc: () => 0x1b00000 } });
+    scheduler.spinLoopBase = SPIN;
+    scheduler.spinLoopEnd = SPIN + 0x1000;
+    scheduler.assignThreads([SECOND]);
+    const started = spyStarts();
+    start([SECOND]);
+    await runUntilFinished(1);
+    expect(started()).toBe(0);
+    expect(result(SECOND)).toEqual([1000, 1000]);
 });
 
 function spy(method: string): () => number {

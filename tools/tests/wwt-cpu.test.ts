@@ -351,14 +351,15 @@ test("Fast runtime DLLs link on first load by default and verify warm and deferr
     const file = minimalPe(0x1000);
     file.set([0xb8, 19, 0, 0, 0, 0xef, 0x90, 0xc3], 0x200); // mov eax,19; out dx,eax; nop; ret
     const asset = (path: string) => Bun.file(new URL("../../public/" + path, import.meta.url)).arrayBuffer();
+    const previous = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    // It also reports the processors, by which the machine decides when to translate again.
+    installFakeOpfs();
     const host = new BottleShipMachine(await WwtCompiler.fromBytes(await asset("wwt-provider/wwt_abi11.wasm"), "fast"), ram);
     await host.init();
-    const previous = Object.getOwnPropertyDescriptor(globalThis, "navigator");
     const options = globalThis as { __wwtPeAot?: unknown; __wwtBackgroundDllAot?: boolean };
     const oldBackground = options.__wwtBackgroundDllAot;
     const oldMode = options.__wwtPeAot;
     try {
-        installFakeOpfs();
         delete options.__wwtPeAot;
         options.__wwtBackgroundDllAot = true;
         const state = host.nativeAlloc(4096, 4096);
