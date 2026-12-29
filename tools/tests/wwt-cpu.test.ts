@@ -276,6 +276,43 @@ test("packs a small mapped PE even when the original has a large file overlay", 
     expect(() => packMappedPe(new Uint8Array((128 << 20) + 1), file, base)).toThrow("Unsupported AOT image size or address");
 });
 
+test("the flags of a comparison reach _chkesp through its import slot", async () => {
+    const base = 0x90000, entry = base + 0x1000, slot = base + 0x1100, outside = 0xa0000, ram = 4 << 20;
+    const file = minimalPe(0x1000), view = new DataView(file.buffer);
+    const word = (rva: number, value: number) => view.setUint32(rva - 0xe00, value, true);
+    view.setUint32(0xc0, 0x1200, true);
+    view.setUint32(0xc4, 40, true);
+    for (const [at, value] of [[0x1200, 0x1240], [0x120c, 0x1260], [0x1210, 0x1100], [0x1240, 0x1270], [0x1100, 0x1270]]) word(at, value);
+    file.set(new TextEncoder().encode("crt.dll\0"), 0x460);
+    file.set(new TextEncoder().encode("_chkesp"), 0x472);
+    file.set([
+        0x55, 0x89, 0xe5, // push ebp; mov ebp,esp
+        0x31, 0xc0, 0x40, // xor eax,eax; inc eax: not equal
+        0x39, 0xec, // cmp esp,ebp: equal
+        0xe8, 0x13, 0, 0, 0, 0x5d, 0xc3, // call the stub; pop ebp; ret
+    ], 0x200);
+    file.set([0xff, 0x25, 0, 0x11, 9, 0], 0x220); // jmp [slot]
+    const host = new BottleShipMachine(await WwtCompiler.fromBytes(compilerBytes, "fast"), ram);
+    await host.init();
+    host.canWriteCode = () => false;
+    try {
+        const guest = new Uint8Array(host.memory.buffer), values = new Uint32Array(host.memory.buffer);
+        guest.set(file.subarray(0x200), entry);
+        values[slot >>> 2] = outside;
+        guest.set([0x75, 6, 0xb8, 1, 0, 0, 0, 0xc3, 0xb8, 2, 0, 0, 0, 0xc3], outside); // jne +6; mov eax,1; ret; mov eax,2; ret
+        const packed = packMappedPe(guest.slice(base, base + 0x3000), file, base);
+        await host.loadPeAot(packed, "checked.exe", (at: number) => at >= entry && at < base + 0x3000, () => true, [],
+            { base, end: base + 0x3000, executableRanges: [{ start: entry, end: base + 0x3000 }] });
+        expect(host.lookup(entry)).toBeGreaterThan(0);
+        const state = host.newCpu(), A = host.abi.cpu;
+        values[(state + A.PREEMPT_AT) >>> 2] = 0x70000000;
+        values[(state + A.GPR + 16) >>> 2] = stack;
+        values[stack >>> 2] = host.stopAddress;
+        expect(host.run(state, entry)).toBe(host.stopAddress);
+        expect(values[(state + A.GPR) >>> 2]).toBe(1);
+    } finally { host.dispose(); }
+});
+
 test.each(["default", "explicit auto", "off", "no OPFS", "fast default", "fast off"])("PE loading with %s policy preserves guest execution across resets", async (mode) => {
     const fast = mode.startsWith("fast ");
     const off = mode.endsWith("off");

@@ -3,6 +3,7 @@
  * The compiler is WebWindows, distributed under MIT OR Apache-2.0.
  * Loading, relocation and imports remain owned by BottleShip's PE loader.
  */
+import { parsePeImports } from "@bottleship/formats/pe";
 import { holdsCode } from "./idle-translations";
 
 /** Bounds what a damaged header can make us copy; the largest known game image is 39 MB. */
@@ -17,6 +18,32 @@ const BOUND_IMPORT_DIRECTORY = 11;
 
 function align(value: number, alignment: number): number {
     return Math.ceil(value / alignment) * alignment;
+}
+
+/**
+ * Import tables at `rva` that name only the functions that read the flags of their caller: the compiler
+ * leaves the flags behind at a call through any other import slot. The check of /GZ is the one it knows.
+ */
+function flagReaderImports(file: Uint8Array, rva: number): Uint8Array {
+    const slots = parsePeImports(file).dlls.flatMap(({ dll, entries }) =>
+        entries.flatMap(({ name, iatRva }) => name?.includes("chkesp") ? { dll, name, iatRva } : []));
+    if (!slots.length) return new Uint8Array(0);
+    const bytes = new Array<number>((slots.length + 1) * 20).fill(0);
+    const word = (at: number, value: number) => { for (let i = 0; i < 4; i++) bytes[at + i] = value >>> i * 8 & 0xff; };
+    const text = (value: string) => { for (const c of value) bytes.push(c.charCodeAt(0)); bytes.push(0); };
+    slots.forEach(({ dll, name, iatRva }, i) => {
+        while (bytes.length % 4) bytes.push(0);
+        const lookup = bytes.length;
+        bytes.push(0, 0, 0, 0, 0, 0, 0, 0);
+        word(lookup, rva + bytes.length);
+        bytes.push(0, 0); // Hint
+        text(name);
+        word(i * 20, rva + lookup);
+        word(i * 20 + 12, rva + bytes.length);
+        word(i * 20 + 16, iatRva);
+        text(dll);
+    });
+    return Uint8Array.from(bytes);
 }
 
 export function packMappedPe(image: Uint8Array, originalFile: Uint8Array, imageBase: number): Uint8Array<ArrayBuffer> {
@@ -45,7 +72,9 @@ export function packMappedPe(image: Uint8Array, originalFile: Uint8Array, imageB
     if (alignment < 0x200 || alignment > 0x10000 || (alignment & (alignment - 1)) !== 0) {
         throw new Error("Unsupported PE file alignment");
     }
-    const headerLength = align(Math.max(headerEnd, original.getUint32(optional + 60, true)), alignment);
+    const imports = flagReaderImports(originalFile, align(headerEnd, 4));
+    const importsEnd = align(headerEnd, 4) + imports.length;
+    const headerLength = align(Math.max(importsEnd, original.getUint32(optional + 60, true)), alignment);
     if (headerLength > image.length || headerLength > MAX_FILE_SIZE) throw new Error("Invalid AOT header range");
     let cursor = headerLength;
     const sections: { header: number; address: number; length: number; fileOffset: number; fileLength: number }[] = [];
@@ -59,6 +88,7 @@ export function packMappedPe(image: Uint8Array, originalFile: Uint8Array, imageB
         if (originalLength && address >= image.length) throw new Error("AOT section is outside mapped RAM");
         const length = Math.min(originalLength, image.length - address);
         if (length <= 0) continue;
+        if (imports.length && address < importsEnd) throw new Error("No room for the import names of an AOT image");
         const fileLength = align(length, alignment);
         sections.push({ header: at, address, length, fileOffset: cursor, fileLength });
         cursor += fileLength;
@@ -74,11 +104,13 @@ export function packMappedPe(image: Uint8Array, originalFile: Uint8Array, imageB
     header.setUint32(optional + 64, 0, true); // CheckSum
     // The linked IAT may also have been the lookup table. Keep its linked bytes
     // for code discovery, without attempting to parse them as import names.
+    packed.set(imports, align(headerEnd, 4));
     const directoryCount = Math.min(original.getUint32(optional + 92, true), (optionalSize - 96) >>> 3);
     for (const directory of [IMPORT_DIRECTORY, SECURITY_DIRECTORY, BOUND_IMPORT_DIRECTORY]) {
         if (directory >= directoryCount) continue;
-        header.setUint32(optional + 96 + directory * 8, 0, true);
-        header.setUint32(optional + 100 + directory * 8, 0, true);
+        const names = directory === IMPORT_DIRECTORY && imports.length;
+        header.setUint32(optional + 96 + directory * 8, names ? align(headerEnd, 4) : 0, true);
+        header.setUint32(optional + 100 + directory * 8, names || 0, true);
     }
     for (let i = 0; i < sectionCount; i++) {
         const at = sectionTable + i * 40;

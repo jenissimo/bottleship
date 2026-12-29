@@ -71,6 +71,7 @@ import { registerCrtNumberTextExports } from "./crt-number-text";
 import { registerCrtVc8Exports } from "./crt-vc8";
 import { CTYPE_MASK } from "./crt-char-stubs";
 import { decodeAnsi, readAnsi, readAnsiBytes, readByteText, textToBytes } from "../core/memory/ansi-text";
+import { writeChkesp } from "./crt-chkesp";
 import { ensureNativeEHProlog } from "./crt-eh-prolog";
 import { TYPE_INFO_EXPORTS } from "../api/crt-cpp-exports";
 import { registerRttiExports } from "./crt-rtti";
@@ -599,7 +600,7 @@ export class Msvcrt implements IModule {
             timezone: () => this.timezoneState!,
         });
 
-        // /GZ stack-check stub — no-op in HLE (release builds omit calls).
+        // Programs are bound to the native code of crt-chkesp.ts.
         exports["_chkesp"] = () => 0;
         // The function that reports what the checks of /RTC find; a release runtime has none.
         exports["_CRT_RTC_INITW"] = () => 0;
@@ -1516,6 +1517,10 @@ export class Msvcrt implements IModule {
 
         if (this.exceptionClassesAddr === 0) this.exceptionClassesAddr = this.exceptionClasses.publish(this.process);
         this.exceptionClasses.registerDataExports(this.process);
+
+        if (tg.getDataExportAddress("msvcrt", "_chkesp") === undefined) {
+            tg.registerDataExport("msvcrt", "_chkesp", writeChkesp(tg, this.process.getCurrentMemory()));
+        }
 
         tg.registerDataExport("msvcrt", "_sys_nerr", this.guestData("sysNerr"));
         tg.registerDataExport("msvcrt", "_sys_errlist", this.guestData("sysErrlist"));
