@@ -10,7 +10,7 @@ import type { MSSContext, MSSQuickAudio } from "./context";
 import type { MSSListener3D, MSSSample, MSSSequence, MSSStream, MSSStreamSource, MSSTimer, MSSWaveOut, RedbookHandle } from "./types";
 import { convertToFloat, decodeStreamFile, parseWav, DIG_F_ADPCM_MASK } from "./audio-decode";
 import { decodeRawSampleImage } from "./raw-sample-cache";
-import { getBytesPerSecond, isEncodedFormat, MSS_SAMPLE_USER_DATA_OFFSET, MSS_SAMPLE_USER_DATA_SLOTS } from "./helpers";
+import { getBytesPerSecond, isEncodedFormat, isMp3, isOgg, MSS_SAMPLE_USER_DATA_OFFSET, MSS_SAMPLE_USER_DATA_SLOTS } from "./helpers";
 import {
     armStreamingRing, playStream, hasStreamingRing, incrementalStreamPosition, pcmRingDataBytes, pcmRingEnded, pcmRingPlayFrame,
     resetMssRingBuffers, restorePcmRing, streamingRingBytes, streamingRingFreeBytes,
@@ -356,8 +356,9 @@ async function restoreStream(ctx: MSSContext, st: MssStreamState, blob?: (key: s
         if (!data || data.length === 0) throw new Error(`mss32: stream file "${s.filename}" cannot be read again`);
         if (span) {
             const head = new DataView(data.buffer, data.byteOffset, data.byteLength);
-            if (data.length !== span.length || head.getUint32(0, true) !== 0x46464952 || head.getUint32(8, true) !== 0x45564157) {
-                throw new Error(`mss32: stream file "${s.filename}" no longer holds the embedded WAVE at ${span.at}`);
+            const isWave = head.getUint32(0, true) === 0x46464952 && head.getUint32(8, true) === 0x45564157;
+            if (data.length !== span.length || !(isWave || isMp3(data) || isOgg(data))) {
+                throw new Error(`mss32: stream file "${s.filename}" no longer holds the embedded audio at ${span.at}`);
             }
         }
         s.fileData = data;
