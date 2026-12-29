@@ -1084,9 +1084,15 @@ export class CallbackManager {
     /** True while a thunk is suspended inside a guest callback (diagnostics gate). */
     public isInsideSuspendedCallback(): boolean { return this.frameStackDepth > 0; }
 
+    /** The innermost frame of the calling thread: others can be suspended at the same time. */
     private getTopSuspendedFrameId(): number {
         if (this.frameStackDepth <= 0) return 0;
-        const idx = this.frameStack[this.frameStackDepth - 1];
+        const thread = System.getInstance().scheduler.getCurrentThreadId() >>> 0;
+        let top = this.frameStackDepth - 1;
+        while (top > 0 && this.frameThreadId[this.frameStack[top]!] !== thread) --top;
+        // A host timer steps the pump of a dialog while another thread is current.
+        if (this.frameThreadId[this.frameStack[top]!] !== thread) top = this.frameStackDepth - 1;
+        const idx = this.frameStack[top];
         if (idx < 0 || idx >= SUSPENDED_FRAME_RING_SIZE) return 0;
         if (this.frameActive[idx] !== 1) return 0;
         return this.frameIdRing[idx] >>> 0;

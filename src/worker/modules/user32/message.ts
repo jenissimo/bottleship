@@ -18,7 +18,7 @@ import type { SaveValue } from '../../savestate/value-codec';
 import { hypercallDataManager } from '../../core/cpu/hypercall-data';
 import { installHook, uninstallHook, getHooksOfType, getNextHookInChain, hasHooksOfType, pushActiveHook, popActiveHook, currentActiveHook, WH_KEYBOARD, WH_GETMESSAGE, WH_CBT, HC_ACTION, HC_NOREMOVE } from './hooks';
 import { isSentinelWndProc } from './dialog';
-import { converse, guestWndProcOf, sendToPlainDialog } from './window-guest';
+import { converse, guestWndProcOf, one, sendToPlainDialog } from './window-guest';
 import { windowGuest32 } from './window-screen';
 import { handleSystemControlMessage, isContentChangingMessage } from './dialog-control-messages';
 import type { Message } from '../../runtime/windowing/message-queue';
@@ -47,8 +47,11 @@ import { isValidUserAddress } from '../../core/memory/address-guard';
 import { deliverPendingApcs } from '../kernel32/sync';
 import { exports32 } from '../../winapi/guest32';
 import { POST_EXPORTS } from '../../winapi/user32/messages';
+import { REPLY_EXPORTS, sendMessage, sendMessageTimeout, sendWithoutWaiting } from '../../winapi/user32/send-message';
+import type { Sending, Sent } from '../../winapi/user32/sending';
+import { hasSentMessages, otherThread, takeSentMessages } from '../../winapi/user32/sent-messages';
 import { userGuest32 } from '../../winapi/user32/user-guest32';
-import { defaultText, sendText, WM_GETTEXT, WM_GETTEXTLENGTH, WM_SETTEXT } from '../../winapi/user32/window-text';
+import { WM_GETTEXT, WM_GETTEXTLENGTH, WM_SETTEXT } from '../../winapi/user32/window-text';
 
 // Input message ranges (GetInputState).
 const WM_KEYFIRST = 0x0100;
@@ -61,6 +64,7 @@ const MWMO_WAITALL = 0x0001;
 const MWMO_ALERTABLE = 0x0002;
 const MWMO_INPUTAVAILABLE = 0x0004;
 const QS_MOUSEMOVE = 0x0002;
+const QS_SENDMESSAGE = 0x0040;
 const MAXIMUM_WAIT_OBJECTS = 64;
 const WAIT_OBJECT_0 = 0;
 const ERROR_INVALID_PARAMETER = 87;
@@ -329,10 +333,35 @@ export function invokeWindowMessageSync(
 ): ThunkResult | null {
     const wndProc = guestWndProcOf(hwnd);
     if (!wndProc) return null;
+    if (otherThread(windowGuest32, hwnd) !== 0) {
+        const answer = converse(ctx, one(hwnd, message, wParam, lParam), tag, stackCleanup, undefined, onReturn);
+        return typeof answer === 'number' ? { value: answer, stackCleanup } : answer;
+    }
     return invokeGuestWndProcSync(
         ctx, mem, wndProc, hwnd, message, wParam, lParam,
         stackCleanup, tag, onReturn,
     );
+}
+
+/** Whether another thread has called into `thread`, which runs that when it takes messages. */
+const hasCalls = (thread: number): boolean =>
+    hasSentMessages(thread) || hasApartmentCalls(System.getInstance().process, thread);
+
+/**
+ * Runs what other threads have called here. Then the message function starts over at `stub`, with its
+ * stack as it was. `returnAddr` is given when the caller's return address is not on the stack any more.
+ */
+function runCalls(
+    ctx: X86Context, mem: Uint8Array, name: 'GetMessageW' | 'PeekMessageW', stackCleanup: number, stub: number, returnAddr?: number,
+): ThunkResult | null {
+    const system = System.getInstance(), thread = system.scheduler.getCurrentThreadId();
+    if (hasSentMessages(thread) && stub) {
+        if (returnAddr !== undefined) Mem.writeUint32(ctx.esp, returnAddr);
+        const entryEsp = ctx.esp >>> 0;
+        const running = converse(ctx, takeSentMessages(windowGuest32, thread), name, stackCleanup, { returnAddr: stub, postEsp: entryEsp, entryEsp });
+        if (typeof running !== 'number') return running;
+    }
+    return pumpApartmentCalls(system.process, thread, ctx, mem, name, stackCleanup, returnAddr);
 }
 
 const HTCLIENT = 1;
@@ -414,10 +443,6 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
     const WM_NULL = 0x0000;
     const PM_NOREMOVE = 0x0000;
     const PM_REMOVE = 0x0001;
-    const ERROR_TIMEOUT = 1460;
-    const ERROR_INVALID_WINDOW_HANDLE = 1400;
-    const SMTO_ABORTIFHUNG = 0x0002;
-    const SMTO_ERRORONEXIT = 0x0020;
     // @transient(diagnostics)
     let lastPeekLog = 0;
     // @transient(diagnostics)
@@ -1158,8 +1183,8 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
             if (live) writeMsgToMemory(live, lpMsg, { hwnd: 0, message: WM_NULL, wParam: 0, lParam: 0, time: 0, ptX: 0, ptY: 0 });
             return 1;
         };
-        const dispatched = pumpApartmentCalls(system.process, currentThreadId, ctx, mem, "GetMessageW", 16);
-        if (dispatched) return dispatched;
+        const called = runCalls(ctx, mem, 'GetMessageW', 16, stubAddress);
+        if (called) return called;
         const msg = system.windowManager.peekMessage(true, wMsgFilterMin, wMsgFilterMax, currentThreadId);
         if (msg?.hitPending) {
             return resolvePendingHit(
@@ -1233,12 +1258,16 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
             // causes crashes when null messages are processed (e.g. some galaxy.dll builds).
             let waitMsg: { hwnd: number; message: number; wParam: number; lParam: number; time: number; ptX?: number; ptY?: number; extraInfo?: number };
             for (;;) {
-                if (hasApartmentCalls(system.process, currentThreadId)) {
+                if (hasCalls(currentThreadId)) {
                     holdsMessage = true;
                     return {
-                        value: -1, stackCleanup: 16,
-                        startCallbackChain: ({ esp, returnAddr, mem }: { esp: number; returnAddr: number; mem: Uint8Array }) =>
-                            pumpApartmentCalls(system.process, currentThreadId, { ...ctx, esp }, mem, "GetMessageW", 16, returnAddr) !== null,
+                        value: 1, stackCleanup: 16,
+                        startCallbackChain: ({ esp, returnAddr, mem }: { esp: number; returnAddr: number; mem: Uint8Array }) => {
+                            if (runCalls({ ...ctx, esp }, mem, 'GetMessageW', 16, stubAddress, returnAddr)) return true;
+                            // The program must not take what is in its MSG for a message.
+                            writeMsgToMemory(mem, lpMsg, { hwnd: 0, message: WM_NULL, wParam: 0, lParam: 0, time: 0, ptX: 0, ptY: 0 });
+                            return false;
+                        },
                     };
                 }
                 waitMsg = await system.windowManager.waitForMessage(currentThreadId, wMsgFilterMin, wMsgFilterMax);
@@ -1362,7 +1391,8 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
 
         system.inputManager.poll(true);
 
-        const present = system.windowManager.hasMessages(0, 0, currentThreadId) ? flags & 0xffff : 0;
+        const present = system.windowManager.hasMessages(0, 0, currentThreadId) ? flags & 0xffff
+            : hasSentMessages(currentThreadId) ? flags & QS_SENDMESSAGE : 0;
         return ((present << 16) | present) >>> 0;
     };
 
@@ -1387,7 +1417,7 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
         // Flush SAB input before checking — same as GetMessage.
         system.inputManager.poll(true);
 
-        if (hasApartmentCalls(system.process, currentThreadId) || system.windowManager.hasMessages(0, 0, currentThreadId)) {
+        if (hasCalls(currentThreadId) || system.windowManager.hasMessages(0, 0, currentThreadId)) {
             return 1; // TRUE — queue already has a message
         }
         // PostQuitMessage marks the queue as holding a posted message (Wine: post_quit_message
@@ -1469,7 +1499,7 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
         // Flush SAB input into the queue first — same as GetMessage/WaitMessage, so
         // "is there input" is asked of a queue that is up to date.
         system.inputManager.poll(true);
-        if (!(waitAll && nCount > 0) && hasApartmentCalls(system.process, currentThreadId)) return inputResult;
+        if (!(waitAll && nCount > 0) && hasCalls(currentThreadId)) return inputResult;
         if ((dwFlags & MWMO_INPUTAVAILABLE) !== 0
             && system.windowManager.hasMessages(0, 0, currentThreadId)) {
             return inputResult;
@@ -1539,8 +1569,8 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
         maybeLogTimerDiag();
 
         const callerThreadId = system.scheduler.getCurrentThreadId();
-        const dispatched = pumpApartmentCalls(system.process, callerThreadId, ctx, mem, "PeekMessageW", 20);
-        if (dispatched) return dispatched;
+        const called = runCalls(ctx, mem, 'PeekMessageW', 20, system.process?.dispatcher?.getCurrentThunkStubAddress?.() ?? 0);
+        if (called) return called;
         const msg = system.windowManager.peekMessage((wRemoveMsg & 1) !== 0, wMsgFilterMin, wMsgFilterMax, callerThreadId);
         const now = performance.now();
         peekCalls++;
@@ -2004,12 +2034,14 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
         return 0; // FALSE
     };
 
-    // SendMessage - sends a message to a window procedure and waits for it to process.
-    // `allowGuestDispatch` gates the synchronous re-entry into the guest WndProc: the
-    // direct SendMessage entry points enable it, while wrappers that cannot thread a
-    // suspended-thunk result back to the guest (SendMessageTimeout) pass false and only
-    // use the JS-handled subset (see note at the call site).
-    const sendMessageImpl = (ctx: X86Context, mem: Uint8Array, args: number[], allowGuestDispatch: boolean, wide: boolean): number | ThunkResult => {
+    const isText = (msg: number): boolean => msg === WM_SETTEXT || msg === WM_GETTEXT || msg === WM_GETTEXTLENGTH;
+
+    /**
+     * The answer to a sent message where no procedure of the program gives one: our controls have none,
+     * and a few messages we handle for every window. Undefined for all others. Only SendMessage itself
+     * `suspends`, for a control that has to call the program back.
+     */
+    const answerOf = (ctx: X86Context, mem: Uint8Array, args: number[], suspends: boolean, wide: boolean): number | ThunkResult | undefined => {
         const hWnd = args[0];
         const msg = args[1];
         const wParam = args[2];
@@ -2031,11 +2063,7 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
             const mciWndResult = handleMciWndMessage(ctx, hWnd, msg, wParam, lParam, mem);
             if (mciWndResult !== null) return mciWndResult;
 
-            if (msg === WM_SETTEXT || msg === WM_GETTEXT || msg === WM_GETTEXTLENGTH) {
-                if (!allowGuestDispatch) return defaultText(windowGuest32, hWnd, msg, wParam, lParam, wide) ?? 0;
-                const answer = sendText(windowGuest32, hWnd, msg, wParam, lParam, wide);
-                return typeof answer === 'number' ? answer : converse(ctx, answer, 'SendMessage', 16);
-            }
+            if (isText(msg)) return undefined;
 
             // System controls: delegate all messages to our built-in control behavior —
             // UNLESS the guest has subclassed the control (SetWindowLong GWL_WNDPROC). Once
@@ -2045,10 +2073,8 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
             // guard the DispatchMessage/postMessage path uses.
             if (targetWindow.isSystemControl && !targetWindow.wndProcSubclassed) {
                 // EM_STREAMIN/OUT call back into the guest, so they need this thunk's
-                // return frame — the generic sink below has no way to suspend. Gated on
-                // allowGuestDispatch for the same reason the WndProc re-entry below is:
-                // the SendMessageTimeout wrapper cannot thread a suspended result back.
-                const stream = allowGuestDispatch
+                // return frame — the generic sink below has no way to suspend.
+                const stream = suspends
                     ? tryRichEditStreamMessage(ctx, mem, targetWindow, msg, wParam, lParam, 16, 'SendMessage')
                     : null;
                 if (stream) return stream;
@@ -2090,7 +2116,7 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
                     return buttonCheckStates.get(hWnd) ?? 0;
                 default: {
                     // Listbox/Combobox/Static messages: route through handleSystemControlMessage
-                    if ((!allowGuestDispatch || !targetWindow.wndProcSubclassed)
+                    if (!targetWindow.wndProcSubclassed
                         && ((msg >= 0x0140 && msg <= 0x0160) || (msg >= 0x0170 && msg <= 0x0174)
                             || (msg >= 0x0180 && msg <= 0x01A0))) {
                         return handleSystemControlMessage(targetWindow, msg, wParam, lParam, mem);
@@ -2099,96 +2125,44 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
                 }
             }
 
-            // Win32 contract: SendMessage delivers the message SYNCHRONOUSLY to the target
-            // window's WndProc and returns its LRESULT. Messages not short-circuited above
-            // (which emulate DefWindowProc for a handful of well-known messages) must reach
-            // the guest's own WndProc — DispatchMessage already does exactly this via the
-            // shared suspended-thunk re-entry. SendMessage(hwnd,msg,wParam,lParam) is stdcall
-            // with 4 args → 16 bytes of stack cleanup. The WndProc's return value becomes the
-            // SendMessage LRESULT.
-            if (allowGuestDispatch && targetWindow.wndProc && !isSentinelWndProc(targetWindow.wndProc)) {
-                const dialog = sendToPlainDialog(ctx, targetWindow, msg, wParam, lParam, 'SendMessage', 16);
-                if (dialog !== undefined) return dialog;
-                const dispatchResult = invokeGuestWndProcSync(
-                    ctx, mem, targetWindow.wndProc, hWnd, msg, wParam, lParam,
-                    16, 'SendMessageW',
-                    (wndRet: number): number | null => wndRet >>> 0,
-                );
-                if (dispatchResult) return dispatchResult;
-            }
+            return guestWndProcOf(hWnd) === 0 ? 0 : undefined;
         }
 
-        return 0;
-    };
-    exports['SendMessageW'] = (ctx, mem, args) => sendMessageImpl(ctx, mem, args, true, true);
-    exports['SendMessageA'] = (ctx, mem, args) => sendMessageImpl(ctx, mem, args, true, false);
-
-    // BOOL InSendMessage(void) — TRUE when processing a synchronously sent message.
-    // NOTE: SendMessage now re-enters the guest WndProc synchronously (via the shared
-    // suspended-thunk chain); tracking an in-send-message depth counter for a faithful
-    // TRUE return is a follow-up refinement and is intentionally left out of scope here.
-    exports['InSendMessage'] = (ctx, mem, args) => {
-        Logger.verbose(LogCategory.USER32, 'InSendMessage() -> FALSE');
-        return 0;
+        return undefined;
     };
 
-    const sendMessageTimeout = (ctx: X86Context, mem: Uint8Array, args: number[], wide: boolean): number => {
-        const hWnd = args[0];
-        const msg = args[1];
-        const wParam = args[2];
-        const lParam = args[3];
-        const fuFlags = args[4];
-        const uTimeout = args[5];
-        const lpdwResult = args[6];
-        const system = System.getInstance();
-        Logger.verbose(
-            LogCategory.USER32,
-            `SendMessageTimeoutA(hwnd=0x${hWnd.toString(16)}, msg=0x${msg.toString(16)}, flags=0x${fuFlags.toString(16)}, timeout=${uTimeout}, lpdwResult=0x${lpdwResult.toString(16)})`,
-        );
-
-        if ((fuFlags & SMTO_ABORTIFHUNG) !== 0 && uTimeout === 0) {
-            system.scheduler.setLastError(ERROR_TIMEOUT);
-            return 0;
+    const send = (ctx: X86Context, mem: Uint8Array, args: number[], wide: boolean): number | ThunkResult => {
+        const answer = answerOf(ctx, mem, args, true, wide);
+        if (answer !== undefined) return answer;
+        const [hwnd, message, wParam, lParam] = args, window = windows.get(hwnd);
+        // The usual case, without a conversation: a window of the calling thread.
+        if (window && !isText(message) && otherThread(windowGuest32, hwnd) === 0) {
+            const dialog = sendToPlainDialog(ctx, window, message, wParam, lParam, 'SendMessage', 16);
+            if (dialog !== undefined) return dialog;
+            return invokeGuestWndProcSync(ctx, mem, window.wndProc, hwnd, message, wParam, lParam, 16, 'SendMessageW', result => result >>> 0) ?? 0;
         }
-
-        if (hWnd !== 0 && !getWindowByHandle(hWnd)) {
-            if ((fuFlags & SMTO_ERRORONEXIT) !== 0) {
-                system.scheduler.setLastError(ERROR_INVALID_WINDOW_HANDLE);
-                return 0;
-            }
-            if (lpdwResult !== 0) {
-                const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-                view.setUint32(lpdwResult, 0, true);
-            }
-            system.scheduler.setLastError(0);
-            return 1;
-        }
-
-        // allowGuestDispatch=false: SendMessageTimeout returns via lpdwResult and cannot
-        // thread a suspended-thunk result back to the guest, so it uses only the JS-handled
-        // (DefWindowProc-equivalent) subset. A synchronous guest-WndProc re-entry through the
-        // timeout wrapper is a follow-up; the direct SendMessage path handles it.
-        const raw = sendMessageImpl(ctx, mem, [hWnd, msg, wParam, lParam], false, wide);
-        const result = (typeof raw === 'number' ? raw : (raw.value ?? 0)) >>> 0;
-        if (lpdwResult !== 0) {
-            const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-            view.setUint32(lpdwResult, result, true);
-        }
-        system.scheduler.setLastError(0);
-        return 1; // TRUE
+        const sending = sendMessage(windowGuest32, { hwnd, message, wParam, lParam, wide });
+        return typeof sending === 'number' ? sending : converse(ctx, sending, 'SendMessage', 16);
     };
-    exports['SendMessageTimeoutA'] = (ctx, mem, args) => sendMessageTimeout(ctx, mem, args, false);
-    exports['SendMessageTimeoutW'] = (ctx, mem, args) => sendMessageTimeout(ctx, mem, args, true);
+    exports['SendMessageW'] = (ctx, mem, args) => send(ctx, mem, args, true);
+    exports['SendMessageA'] = (ctx, mem, args) => send(ctx, mem, args, false);
 
-    exports['SendNotifyMessageA'] = (ctx, mem, args) => {
-        const hWnd = args[0];
-        const msg = args[1];
-        const wParam = args[2];
-        const lParam = args[3];
-        Logger.verbose(LogCategory.USER32, `SendNotifyMessageA(hwnd=0x${hWnd.toString(16)}, msg=0x${msg.toString(16)})`);
-        System.getInstance().windowManager.postMessage(hWnd, msg, wParam, lParam);
-        return 1;
+    type Run = (sent: Sent, known: number | undefined, args: number[]) => number | Sending;
+    const defineSend = (name: string, stackCleanup: number, run: Run): void => {
+        for (const wide of [false, true]) {
+            exports[name + (wide ? 'W' : 'A')] = (ctx, mem, args) => {
+                const [hwnd, message, wParam, lParam] = args;
+                const answer = answerOf(ctx, mem, args, false, wide);
+                const sending = run({ hwnd, message, wParam, lParam, wide }, typeof answer === 'object' ? answer.value : answer, args);
+                return typeof sending === 'number' ? sending : converse(ctx, sending, name, stackCleanup);
+            };
+        }
     };
+    defineSend('SendMessageTimeout', 28, (sent, known, args) => sendMessageTimeout(windowGuest32, sent, args[4], args[5], args[6], known));
+    defineSend('SendNotifyMessage', 16, (sent, known) => sendWithoutWaiting(windowGuest32, sent, undefined, known));
+    defineSend('SendMessageCallback', 24, (sent, known, args) =>
+        sendWithoutWaiting(windowGuest32, sent, args[4] ? { address: args[4], data: args[5], dataUpper: 0 } : undefined, known));
+    Object.assign(exports, exports32(REPLY_EXPORTS, windowGuest32));
 
     exports['SetWindowsHookExA'] = (ctx, mem, args) => {
         const idHook = args[0];
@@ -2294,7 +2268,7 @@ export function registerFastPathMessageFunctions(dispatcher: HleDispatcher): voi
         system.inputManager.poll();
 
         const callerThreadId = system.scheduler.getCurrentThreadId();
-        if (hasApartmentCalls(system.process, callerThreadId)) return null;
+        if (hasCalls(callerThreadId)) return null;
 
         // WH_KEYBOARD / WH_GETMESSAGE dispatch needs the thunk machinery — bail to the
         // slow path BEFORE removing the message. One non-removing peek covers both:
@@ -2405,7 +2379,7 @@ export function registerFastPathMessageFunctions(dispatcher: HleDispatcher): voi
         system.inputManager.poll(true);
 
         const callerThreadId = system.scheduler.getCurrentThreadId();
-        if (hasApartmentCalls(system.process, callerThreadId)) return null;
+        if (hasCalls(callerThreadId)) return null;
 
         // Same WH_KEYBOARD / WH_GETMESSAGE bail as the PeekMessage fast path (see above).
         if (hasHooksOfType(WH_KEYBOARD) || hasHooksOfType(WH_GETMESSAGE)) {

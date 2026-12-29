@@ -1,6 +1,6 @@
 /**
  * One small guest per ABI for WinAPI behaviour that exists once (src/worker/winapi). The first
- * thread calls straight from the test. Peers are guest threads that make one call each, which may park.
+ * thread calls straight from the test, so it cannot park. Every other thread runs a script, which can.
  */
 import { afterAll } from "bun:test";
 import { Mem } from "../../../src/worker/core/memory/mem-accessor";
@@ -8,7 +8,7 @@ import { SystemResourceProvider } from "../../../src/worker/core/resources/syste
 import { Scheduler } from "../../../src/worker/core/scheduler/scheduler";
 import { ThreadState, type Thread, type V86Cpu } from "../../../src/worker/core/scheduler/types";
 import { System } from "../../../src/worker/core/system";
-import type { ThunkImplementation } from "../../../src/worker/core/thunking/thunk-dispatcher";
+import type { ThunkImplementation, ThunkResult } from "../../../src/worker/core/thunking/thunk-dispatcher";
 import { exports as files32, resetFileIoState } from "../../../src/worker/modules/kernel32/file-io";
 import { exports as heap32 } from "../../../src/worker/modules/kernel32/memory";
 import { exports as process32 } from "../../../src/worker/modules/kernel32/process/process";
@@ -30,6 +30,7 @@ import { DPI_AWARENESS_EXPORTS, METRIC_EXPORTS } from "../../../src/worker/winap
 import { USER_ATOM_EXPORTS, resetUserAtoms } from "../../../src/worker/winapi/user32/user-atoms";
 import { userGuest32 } from "../../../src/worker/winapi/user32/user-guest32";
 import { WwtCompiler } from "../../../src/worker/wwt/translator";
+import type { Win64Handler, Win64Result } from "../../../src/worker/wwt/win64/abi";
 import { installWin64Desktop } from "../../../src/worker/wwt/win64/desktop";
 import { installWin64Files } from "../../../src/worker/wwt/win64/files";
 import { WRITE } from "../../../src/worker/wwt/win64/memory";
@@ -46,9 +47,14 @@ export interface Peer {
     result(): Promise<number | undefined>;
 }
 
+/** The name of a function and its arguments. */
+export type Call = readonly [name: string, ...args: number[]];
+/** Code of the program that can wait: it yields its calls and gets what they return. */
+export type Script = Generator<Call, number | void, number>;
+
 export interface Heard { readonly hwnd: number; readonly message: number; readonly wParam: number; readonly lParam: number }
 /** A window procedure. Without an answer DefWindowProc gives it. */
-export type Procedure = (heard: Heard) => number | void;
+export type Procedure = (heard: Heard) => number | void | Script;
 
 export interface WindowOptions {
     /** Without one the window is a control of the system. */
@@ -64,7 +70,7 @@ export interface GuestRig {
     readonly kernel: GuestKernel;
     readonly me: number;
     readonly windows: WindowManager;
-    /** A kernel32 or user32 call of the first thread. Negative arguments are sign-extended. */
+    /** A kernel32 or user32 call of the first thread, or of the one whose code runs. Negative arguments are sign-extended. */
     call(name: string, ...args: number[]): number;
     /** `call` for a function that returns a pointer: `call` tells only the lower half. */
     pointer(name: string, ...args: number[]): number;
@@ -74,6 +80,13 @@ export interface GuestRig {
     /** A window made by CreateWindowEx: 10 by 10 at the origin without a frame, unless told otherwise. It must be closed. */
     window(options?: WindowOptions): number;
     closeWindow(hwnd: number): void;
+    /** Other code of the program that takes four arguments, and gets them as `Heard`. */
+    code(procedure: Procedure): number;
+    /** A guest thread that runs `script` from the next `settle` on. */
+    thread(script: Script): Peer;
+    /** Every other thread goes on until it has to wait or has finished. */
+    settle(): Promise<void>;
+    /** A thread that makes this one call. */
     peer(name: string, ...args: number[]): Promise<Peer>;
     /** A call of a thread of its own that may wait for the storage: what it returned, and the last error of that thread. */
     finish(name: string, ...args: number[]): Promise<{ result: number; error: number }>;
@@ -94,6 +107,13 @@ function desktop(threadId: () => number) {
 
 const WS_POPUP = 0x80000000;
 
+/** So often a promise can be handed on before what waits for it sees it. */
+const IDLE_ROUNDS = 8;
+
+function* once(call: Call): Script {
+    return yield call;
+}
+
 /** Extra bytes of every window with a procedure. */
 export const EXTRA_BYTES = 18;
 
@@ -105,9 +125,13 @@ class Procedures {
 
     constructor(private readonly address: number, private readonly pointerSize: 4 | 8) {}
 
-    answer(rig: GuestRig, heard: Heard): number {
+    answer(heard: Heard): number | Script {
         const { procedure, wide } = this.ofWindow.get(heard.hwnd) ?? this.creating, answer = procedure?.(heard);
-        return typeof answer === "number" ? answer : rig.call(wide ? "DefWindowProcW" : "DefWindowProcA", heard.hwnd, heard.message, heard.wParam, heard.lParam);
+        return typeof answer === "number" ? answer : this.orDefault(answer, heard, !!wide);
+    }
+
+    private *orDefault(answer: Script | void, { hwnd, message, wParam, lParam }: Heard, wide: boolean): Script {
+        return (answer && (yield* answer)) ?? (yield [wide ? "DefWindowProcW" : "DefWindowProcA", hwnd, message, wParam, lParam]);
     }
 
     /** `Static` needs no procedure and no registration on either ABI. */
@@ -131,8 +155,26 @@ class Procedures {
     }
 }
 
-/** Where the i386 stubs are that callbacks return to. */
-const STUBS = 0xf0000000;
+/** Where the i386 stubs are that callbacks return to, those of our functions, and code of the program. */
+const STUBS = 0x70000000, FUNCTIONS = 0x71000000, PROCEDURE32 = 0x00405000;
+
+/** A call of the program from inside a function of ours. */
+interface Entered {
+    readonly address: number;
+    readonly args: number[];
+    readonly complete: (answer: number) => number | null;
+    /** Where the function goes on when it has its value. */
+    readonly after?: number;
+}
+/** An i386 thread, or one call of the first. */
+interface Runner {
+    /** What it is inside of, the innermost one last: a script, or a function that has called the program. */
+    readonly inside: ({ readonly script: Script } | { readonly call: Call; entered: Entered })[];
+    /** What the last call has returned. */
+    value: number;
+    wait?: { readonly over: () => boolean; readonly resume: () => boolean };
+    finished: boolean;
+}
 
 function i386(files?: VirtualFileSystem): GuestRig {
     const mem = new Uint8Array(0x30000), system = System.getInstance() as any;
@@ -158,27 +200,36 @@ function i386(files?: VirtualFileSystem): GuestRig {
     const memory = {
         alloc, allocHeapBlock: alloc, getSize: (at: number) => blocks.get(at), free: (at: number) => blocks.delete(at),
     };
-    // The procedures that run inside the current call, the innermost one last.
-    const sent: { heard: Heard; complete(answer: number): number | null }[] = [];
-    let depth = 0;
+    let entered: Entered | undefined;
     const callbackManager = {
         getStubPoolRange: () => ({ base: STUBS, end: STUBS + 0x1000 }),
         saveSuspendedThunkContext: () => 1,
         invokeCallback(
-            _procedure: number, [hwnd, message, wParam, lParam]: number[], _bytes: number, complete: typeof sent[number]["complete"],
-            _async?: boolean, _label?: string, _frame?: number, options?: { directThunkReturn?: { complete: typeof complete } },
+            address: number, args: number[], _bytes: number, complete: Entered["complete"],
+            _cdecl?: boolean, _label?: string, _frame?: number, options?: { directThunkReturn?: { returnAddr: number; complete: Entered["complete"] } },
         ) {
-            sent.push({ heard: { hwnd: hwnd!, message: message!, wParam: wParam!, lParam: lParam! }, complete: options?.directThunkReturn?.complete ?? complete });
+            const direct = options?.directThunkReturn;
+            entered = { address, args, complete: direct?.complete ?? complete, after: direct?.returnAddr };
             return { callbackId: 1 };
         },
     };
-    system.process = { getCurrentMemory: () => mem, memory, addressSpace: { validateRange: (at: number, size: number) => at + size <= mem.length }, v86: { cpu, mem8: mem }, dispatcher: { callbackManager }, getModule: () => undefined, environment: new Map() };
+    const names: string[] = [];
+    const addressOf = (name: string): number => FUNCTIONS + 16 * (names.includes(name) ? names.indexOf(name) : names.push(name) - 1);
+    const nameOf = (address = 0): string | undefined => names[(address - FUNCTIONS) / 16];
+    let stub = 0;
+    const dispatcher = {
+        callbackManager, getCurrentThunkStubAddress: () => stub,
+        thunkGenerator: { getExportAddress: (name: string) => addressOf(name.slice(name.indexOf(":") + 1)) },
+    };
+    system.process = { getCurrentMemory: () => mem, memory, addressSpace: { validateRange: (at: number, size: number) => at + size <= mem.length }, v86: { cpu, mem8: mem }, dispatcher, getModule: () => undefined, environment: new Map() };
     const { windowManager: windows } = Object.assign(system, desktop(() => (sched as any).currentThreadId));
     installUser32WindowObservers(windows);
     sched.onThreadTerminated = tid => windows.threadEnded(tid);
     const handlers = { ...HANDLERS32, ...createMessageExports(), ...createWindowExports() };
-    const procedures = new Procedures(0x00405000, 4);
-    const espOf = (id: number) => 0x1000 + id * 0x100 - depth * 0x10;
+    const procedures = new Procedures(PROCEDURE32, 4), codes: Procedure[] = [];
+    // How many procedures run on the stack of each thread.
+    const depths = new Map<number, number>(), depthOf = (id: number) => depths.get(id) ?? 0;
+    const espOf = (id: number) => 0x1000 + id * 0x100 - depthOf(id) * 0x10;
     const add = (id: number, state: ThreadState) => {
         threads.set(id, {
             id, handle: SystemResourceProvider.getInstance().registerKernelObject({ kind: "thread", threadId: id }), state, context: null,
@@ -190,25 +241,85 @@ function i386(files?: VirtualFileSystem): GuestRig {
         } satisfies Partial<Thread> as Thread);
         view.setUint32(espOf(id), 0x00401000, true);
     };
-    const as = (rig: GuestRig, id: number, name: string, args: number[]): number | Promise<number> | undefined => {
-        (sched as any).currentThreadId = id;
-        if (depth > 0) view.setUint32(espOf(id), STUBS + 0x10, true);
-        const context = { eax: 0, ecx: 0, edx: 0, ebx: 0, esp: espOf(id), ebp: 0, esi: 0, edi: 0, eip: 0, eflags: 0x202 };
-        const result = handlers[name]!(context, mem, args.map(arg => arg >>> 0));
-        if (typeof result === "number") return result >>> 0;
-        if (result instanceof Promise) return result.then(value => (value as number) >>> 0);
-        const thunk = result as { blockedNoSwitch?: boolean; suspendedForCallback?: boolean; value: number };
-        if (!thunk.suspendedForCallback) return thunk.blockedNoSwitch ? undefined : thunk.value >>> 0;
-        let value: number | null = null;
-        while (value === null) {
-            const { heard, complete } = sent.pop()!;
-            ++depth;
-            const answer = procedures.answer(rig, heard);
-            --depth;
-            value = complete(answer);
-        }
-        return value >>> 0;
+    /** These give false when the thread has to wait. */
+    const make = (id: number, runner: Runner, call: Call): boolean => {
+        const [name, ...args] = call, esp = espOf(id);
+        view.setUint32(esp, depthOf(id) > 0 ? STUBS + 0x10 : 0x00401000, true);
+        stub = addressOf(name);
+        const context = { eax: 0, ecx: 0, edx: 0, ebx: 0, esp, ebp: 0, esi: 0, edi: 0, eip: 0, eflags: 0x202 };
+        return receive(id, runner, call, handlers[name]!(context, mem, args.map(arg => arg >>> 0)));
     };
+    const receive = (id: number, runner: Runner, call: Call, result: unknown): boolean => {
+        if (result instanceof Promise) {
+            let late: unknown;
+            void result.then(value => { late = value; });
+            runner.wait = { over: () => late !== undefined, resume: () => receive(id, runner, call, late) };
+            return false;
+        }
+        const thunk = (typeof result === "number" ? { value: result } : result) as Partial<ThunkResult>;
+        if (thunk.blockedNoSwitch) {
+            const thread = threads.get(id)!;
+            runner.wait = {
+                over: () => thread.state === ThreadState.READY,
+                resume: () => {
+                    runner.value = thread.context!.eax >>> 0;
+                    return true;
+                },
+            };
+            return false;
+        }
+        if (thunk.suspendedForCallback || thunk.startCallbackChain?.({ esp: espOf(id), returnAddr: 0x00401000, mem } as never)) {
+            runner.inside.push({ call, entered: entered! });
+            depths.set(id, depthOf(id) + 1);
+            return run(id, runner, entered!);
+        }
+        runner.value = thunk.value! >>> 0;
+        return true;
+    };
+    const run = (id: number, runner: Runner, { address, args }: Entered): boolean => {
+        const name = nameOf(address);
+        if (name) return make(id, runner, [name, ...args]);
+        const [hwnd, message, wParam, lParam] = args as [number, number, number, number], heard = { hwnd, message, wParam, lParam };
+        const answer = address === PROCEDURE32 ? procedures.answer(heard) : codes[address - PROCEDURE32 - 1]!(heard) ?? 0;
+        if (typeof answer === "number") runner.value = answer >>> 0;
+        else runner.inside.push({ script: answer });
+        return true;
+    };
+    const step = (id: number, runner: Runner): boolean => {
+        const top = runner.inside.at(-1)!;
+        if ("script" in top) {
+            const { done, value } = top.script.next(runner.value);
+            if (!done) return make(id, runner, value as Call);
+            runner.inside.pop();
+            runner.value = ((value as number | void) ?? 0) >>> 0;
+            return true;
+        }
+        const { complete, after } = top.entered, value = complete(runner.value);
+        if (value === null) return run(id, runner, top.entered = entered!);
+        runner.inside.pop();
+        depths.set(id, depthOf(id) - 1);
+        if (nameOf(after)) return make(id, runner, top.call);
+        runner.value = value >>> 0;
+        return true;
+    };
+    const advance = (id: number, runner: Runner): void => {
+        const { wait } = runner, thread = threads.get(id)!, before: number = (sched as any).currentThreadId, outer = threads.get(before)!;
+        runner.wait = undefined;
+        outer.state = ThreadState.READY;
+        thread.state = ThreadState.RUNNING;
+        (sched as any).currentThreadId = id;
+        try {
+            let runs = wait?.resume() ?? true;
+            while (runs && runner.inside.length > 0) runs = step(id, runner);
+            runner.finished = runs;
+        } finally {
+            if (thread.state === ThreadState.RUNNING) thread.state = ThreadState.READY;
+            outer.state = ThreadState.RUNNING;
+            (sched as any).currentThreadId = before;
+        }
+    };
+    const runners = new Map<number, Runner>();
+    const runnerOf = (script: Script): Runner => ({ inside: [{ script }], value: 0, finished: false });
     // Above 64 KiB, because a lower address in place of a name is an atom.
     let next = 0x20000, peers = 1;
     add(1, ThreadState.RUNNING);
@@ -216,9 +327,10 @@ function i386(files?: VirtualFileSystem): GuestRig {
     return {
         memory: memory32, kernel: sched, me: 1, windows,
         call(name, ...args) {
-            const result = as(this, 1, name, args);
-            if (typeof result !== "number") throw new Error(`${name} parked the first thread`);
-            return result;
+            const runner = runnerOf(once([name, ...args]));
+            advance((sched as any).currentThreadId, runner);
+            if (!runner.finished) throw new Error(`${name} parked a thread that cannot wait here`);
+            return runner.value;
         },
         pointer(name, ...args) { return this.call(name, ...args); },
         lastError: () => threads.get(1)!.lastError,
@@ -228,18 +340,33 @@ function i386(files?: VirtualFileSystem): GuestRig {
             if (typeof bytes !== "number") mem.set(bytes, at);
             return at;
         },
+        code(procedure) { return PROCEDURE32 + codes.push(procedure); },
+        thread(script) {
+            const id = ++peers, runner = runnerOf(script);
+            add(id, ThreadState.READY);
+            runners.set(id, runner);
+            return { id, result: async () => { await this.settle(); return runner.finished ? runner.value : undefined; } };
+        },
+        async settle() {
+            for (let idle = 0; idle < IDLE_ROUNDS; ++idle) {
+                sched.pollTimeouts();
+                for (const [id, runner] of runners) {
+                    if (runner.finished || threads.get(id)?.state !== ThreadState.READY || runner.wait?.over() === false) continue;
+                    advance(id, runner);
+                    idle = 0;
+                }
+                await Promise.resolve();
+            }
+        },
         async peer(name, ...args) {
-            const id = ++peers;
-            add(id, ThreadState.RUNNING);
-            threads.get(1)!.state = ThreadState.READY;
-            const value = as(this, id, name, args), thread = threads.get(id)!;
-            if (value !== undefined) thread.state = ThreadState.READY;
-            threads.get(1)!.state = ThreadState.RUNNING;
-            (sched as any).currentThreadId = 1;
-            return { id, result: async () => value ?? (thread.state === ThreadState.READY ? thread.context!.eax >>> 0 : undefined) };
+            const peer = this.thread(once([name, ...args]));
+            await this.settle();
+            return peer;
         },
         async finish(name, ...args) {
             const { id, result } = await this.peer(name, ...args);
+            // The storage answers in turns of its own.
+            while (await result() === undefined) await new Promise(resolve => setTimeout(resolve, 0));
             return { result: (await result())!, error: threads.get(id)!.lastError };
         },
         window(options) { return procedures.create(this, options); },
@@ -250,7 +377,7 @@ function i386(files?: VirtualFileSystem): GuestRig {
 }
 
 const compiler = await WwtCompiler.fromBytes(await Bun.file("public/wwt-provider/wwt_abi11.wasm").arrayBuffer(), "fast");
-const BASE = 0x400000n, PEER = 0x40, JUMP = 0x50, PROCEDURE = BASE + 0x1060n, RETURN = BASE + 0x1010n;
+const BASE = 0x400000n, THREAD = 0x40, PROCEDURE = 0x60, RETURN = BASE + 0x1010n;
 
 function amd64(files?: VirtualFileSystem): GuestRig {
     const machine = new Win64Machine(compiler, { memory64: false, guestMiB: 16, nativeMiB: 8 });
@@ -268,58 +395,48 @@ function amd64(files?: VirtualFileSystem): GuestRig {
 
     const find = (name: string) => (imports.resolve("kernel32.dll", name) ?? imports.resolve("user32.dll", name))!;
 
-    // The first thread gives its turn away for ever. A peer finds its call in `jobs`.
+    // The first thread gives its turn away for ever. Another one finds its script in `jobs`.
     const turn = imports.thunk(() => machine.suspend({ kind: "sleep", milliseconds: 0 }));
-    const jobs: { name: string; args: number[]; result?: number; error?: number }[] = [];
+    const drive = (script: Script, finish: (value: number) => Win64Result, result = 0): Win64Result => {
+        const { done, value } = script.next(result);
+        if (done) return finish((value as number | void) ?? 0);
+        const [name, ...args] = value as Call;
+        return { address: find(name), args: args.map(word), complete: value => drive(script, finish, Number(BigInt.asUintN(32, value))) };
+    };
+    const jobs: { script: Script; result?: number; error?: number }[] = [];
     const run = imports.thunk(c => {
         const job = jobs[c.u32(0)]!;
-        c.setReg(0, find(job.name));
-        return {
-            address: BASE + 0x1000n + BigInt(JUMP), args: job.args.map(word),
-            complete: value => {
-                job.result = Number(BigInt.asUintN(32, value));
-                job.error = memory.u32(c.teb + 0x68n);
-                return 0;
-            },
-        };
+        return drive(job.script, value => {
+            job.result = value;
+            job.error = memory.u32(c.teb + 0x68n);
+            return 0;
+        });
     });
+    const procedures = new Procedures(Number(BASE) + 0x1000 + PROCEDURE, 8);
+    const hearing = (answer: (heard: Heard) => number | Script): Win64Handler => c => {
+        const said = answer({ hwnd: c.u32(0), message: c.u32(1), wParam: c.ptr(2), lParam: c.ptr(3) });
+        return typeof said === "number" ? word(said) : drive(said, word);
+    };
+    const procedure = imports.thunk(hearing(heard => procedures.answer(heard)));
     const image = fixture();
     image.u64(OPT + 24, BASE);
     image.u64(OPT + 72, 0x100000n);
     image.u64(DIR + 40, 0n);
     image.file.set([0x48, 0x83, 0xec, 0x28, 0x48, 0xb8, ...words(turn), 0xff, 0xd0, 0xeb, 0xfc], TEXT + 0x10);
-    image.file.set([0x48, 0xb8, ...words(run), 0xff, 0xe0], TEXT + PEER);
-    image.file.set([0xff, 0xe0], TEXT + JUMP);
+    image.file.set([0x48, 0xb8, ...words(run), 0xff, 0xe0], TEXT + THREAD);
+    image.file.set([0x48, 0xb8, ...words(procedure), 0xff, 0xe0], TEXT + PROCEDURE);
     imports.define("d3d11.dll", 0xf00d, () => 1);
     imports.define("d3d11.dll", "D3D11CreateDevice", () => 0);
     machine.load(image.file);
 
-    const main = machine.activeContext, call = main.call;
-    /** Everybody who can run does, and the first thread is the current one again. */
-    const settle = async () => {
-        for (let round = 0; round < 3; ++round) {
-            do threads.run(); while (machine.activeContext !== main);
-            await Promise.resolve();
-            await Promise.resolve();
-        }
-    };
-    const procedures = new Procedures(Number(PROCEDURE), 8);
-    const invoke = (rig: GuestRig, name: string, args: bigint[]) => {
-        const saved = Array.from({ length: 16 }, (_, i) => call.reg(i));
+    const main = machine.activeContext;
+    /** Runs functions of ours, and what they call, without the guest code of the current thread. */
+    const invoke = (name: string, args: bigint[]) => {
+        const { call } = machine.activeContext, saved = Array.from({ length: 16 }, (_, i) => call.reg(i));
         call.enter(RETURN, call.rsp - 0x400n, args);
         try {
-            let next = imports.dispatch(call, find(name));
-            while (next !== RETURN) {
-                if (next !== PROCEDURE) {
-                    next = imports.dispatch(call, next);
-                    continue;
-                }
-                const back = memory.u64(call.rsp);
-                const answer = procedures.answer(rig, { hwnd: call.u32(0), message: call.u32(1), wParam: call.ptr(2), lParam: call.ptr(3) });
-                call.setReg(0, word(answer));
-                call.setReg(4, call.rsp + 8n);
-                next = imports.dispatch(call, back);
-            }
+            let next = find(name);
+            while (next !== RETURN) next = imports.dispatch(call, next === BASE + 0x1000n + BigInt(PROCEDURE) ? procedure : next);
             return call.reg(0);
         } finally {
             saved.forEach((value, i) => call.setReg(i, value));
@@ -328,20 +445,38 @@ function amd64(files?: VirtualFileSystem): GuestRig {
     threads.run();
     return {
         memory, kernel: threads, me: main.tid, windows,
-        call(name, ...args) { return Number(BigInt.asUintN(32, invoke(this, name, args.map(word)))); },
-        pointer(name, ...args) { return Number(invoke(this, name, args.map(word))); },
-        lastError: () => memory.u32(call.teb + 0x68n),
+        call(name, ...args) { return Number(BigInt.asUintN(32, invoke(name, args.map(word)))); },
+        pointer(name, ...args) { return Number(invoke(name, args.map(word))); },
+        lastError: () => memory.u32(machine.call.teb + 0x68n),
         data(bytes) {
             const at = memory.allocate(typeof bytes === "number" ? bytes : bytes.length);
             if (typeof bytes !== "number") memory.bytes(at, bytes.length, WRITE).set(bytes);
             return Number(at);
         },
+        code(procedure) {
+            return Number(imports.thunk(hearing(heard => {
+                const answer = procedure(heard);
+                return typeof answer === "object" ? answer : answer ?? 0;
+            })));
+        },
+        thread(script) {
+            const id = this.data(4), job: typeof jobs[number] = { script };
+            if (!invoke("CreateThread", [0n, 0n, BASE + 0x1000n + BigInt(THREAD), BigInt(jobs.push(job) - 1), 0n, BigInt(id)])) throw new Error("CreateThread");
+            return { id: memory.u32(id), result: async () => { await this.settle(); return job.result; } };
+        },
+        async settle() {
+            for (let idle = 0; idle < IDLE_ROUNDS; ++idle) {
+                const { switches } = threads.stats;
+                // The first thread has its turn after everybody else who can run.
+                do threads.run(); while (machine.activeContext !== main);
+                if (threads.stats.switches > switches) idle = 0;
+                await Promise.resolve();
+            }
+        },
         async peer(name, ...args) {
-            const id = this.data(4), job: typeof jobs[number] = { name, args };
-            jobs.push(job);
-            if (!invoke(this, "CreateThread", [0n, 0n, BASE + 0x1000n + BigInt(PEER), BigInt(jobs.length - 1), 0n, BigInt(id)])) throw new Error("CreateThread");
-            await settle();
-            return { id: memory.u32(id), result: async () => { await settle(); return job.result; } };
+            const peer = this.thread(once([name, ...args]));
+            await this.settle();
+            return peer;
         },
         async finish(name, ...args) {
             const index = jobs.length, { result } = await this.peer(name, ...args), job = jobs[index]!;
