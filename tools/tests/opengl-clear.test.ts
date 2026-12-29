@@ -203,9 +203,9 @@ describe("the renderer", () => {
     }
 
     test("clears whole images at the start of a pass, with a box or masks that take nothing away as well", () => {
-        const start = ({ began: [{ colorAttachments, depthStencilAttachment: other }] }: ReturnType<typeof play>) =>
+        const start = ({ began: [{ colorAttachments, depthStencilAttachment: other }] }: ReturnType<typeof play>): unknown[] =>
             [[...colorAttachments].map(color => color && [color.loadOp, ...Object.values(color.clearValue as GPUColorDict)]), other?.depthLoadOp, other?.depthClearValue, other?.stencilLoadOp, other?.stencilClearValue];
-        const everything = [[["clear", 1, 0.5, 0, 0.25]], "clear", 0.75, "clear", 0xA5];
+        const everything: unknown[] = [[["clear", 1, 0.5, 0, 0.25]], "clear", 0.75, "clear", 0xA5];
         expect(start(play(target(), C | D | S))).toEqual(everything);
         expect(start(play(target(), C | D | S, { components: 15, stencilMask: 0xFF, box: [-1, 0, 9, 8] }))).toEqual(everything);
         const one = play(target({ colors: [{}, null, {}] as (GPUTextureView | null)[], components: 0xF07 }), C, { components: 0xF00 });

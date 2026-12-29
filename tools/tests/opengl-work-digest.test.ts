@@ -9,6 +9,7 @@ import { OpenGLBackendExecutor } from '../../src/worker/backends/webgpu/opengl/o
 import { OpenGLPresenter } from '../../src/worker/modules/opengl32/presenter';
 import { System } from '../../src/worker/core/system';
 import { GL_TRIANGLES } from '../../src/worker/modules/opengl32/constants';
+import { createTexture, TextureTarget } from '../../src/worker/modules/opengl32/texture-object';
 import type { GLWorkExecutorAudit } from '../../src/worker/modules/opengl32/work-digest';
 
 afterEach(() => { offGLWorkDigest(); });
@@ -141,7 +142,7 @@ test('count-only mode exposes observer mode and leaves digest absent', () => {
 // Real executeFrame loop, with only device/resource creation replaced. This proves that
 // counters advance at actual pass.draw / successful queue.submit, not from expected input.
 function executorProbe(dropDraw = false) {
-    let draws = 0, submits = 0;
+    let draws = 0, submits = 0; const presented: string[] = [];
     const pass = { setViewport() {}, setPipeline() {}, setBindGroup() {}, setVertexBuffer() {}, draw() { draws++; }, end() {} };
     const encoder = { beginRenderPass() { return pass; }, finish() { return {}; } };
     const device = { limits: { maxTextureDimension2D: 8192 }, createCommandEncoder() { return encoder; } };
@@ -154,10 +155,11 @@ function executorProbe(dropDraw = false) {
         applyColorSeed() {}, prepareDrawData: () => dropDraw ? null : ({ data: new Float32Array(48), byteLength: 192, vertexCount: 3, topology: 'triangle-list' }),
         uploadVertices: () => 0, resolveTexture: () => null, getDefaultSampler: () => ({}), getWhiteTextureView: () => ({}),
         allocateUniformSlot: () => 0, writeUniforms() {}, getOrCreatePipeline: () => ({}), getOrCreateBindGroup: () => ({}),
-        applyScissor: () => true, resolveFallbackPresentTexture: () => null, encodeClearPass: () => true,
-        blitOffscreenToCanvas() {}, compositeStatsOverlay() {},
+        applyScissor: () => true, encodeClearPass: () => true,
+        blitOffscreenToCanvas() { presented.push('window'); }, compositeStatsOverlay() {},
     }) as OpenGLBackendExecutor;
-    return { e, draws: () => draws, submits: () => submits };
+    Object.assign(backend, { drawTexture() { presented.push('texture'); } });
+    return { e, draws: () => draws, submits: () => submits, presented };
 }
 test('real presenter records before arena reset, seals after notify, and observer does not change submitted work', () => {
     const original = System.getInstance;
@@ -184,10 +186,17 @@ test('real presenter records before arena reset, seals after notify, and observe
     } finally { System.getInstance = original; }
 });
 
+test('a frame without draws shows the window as it is', () => {
+    const ctx = context(), p = executorProbe(), I = ctx.commands.i32; I[0] = GLDrawCommandType.CLEAR; I[CI_CLEAR_MASK] = 0x4000;
+    const textures = new Map([[1, createTexture(1, TextureTarget.D2)]]);
+    p.e.executeFrame({ commands: ctx.commands, vertArena: ctx.vertArena.data, textures });
+    expect([p.presented, p.draws(), p.submits()]).toEqual([['window'], 0, 1]);
+});
+
 test('actual executor proves encoded vs submitted and catches an internally dropped draw', () => {
     const windows: ReturnType<GLWorkWindow['read']>[] = [];
     for (const drop of [false, true]) {
-        const ctx = context(), p = executorProbe(drop), audit = { encodedDraws: 0, encodedVertices: 0, submissions: 0, fallback: false };
+        const ctx = context(), p = executorProbe(drop), audit = { encodedDraws: 0, encodedVertices: 0, submissions: 0 };
         p.e.executeFrame({ commands: ctx.commands, vertArena: ctx.vertArena.data, textures: new Map() }, audit);
         expect(audit.encodedDraws).toBe(p.draws()); expect(audit.submissions).toBe(p.submits());
         expect(audit.encodedDraws).toBe(drop ? 0 : 1); expect(audit.encodedVertices).toBe(drop ? 0 : 3);

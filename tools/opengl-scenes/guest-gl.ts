@@ -125,7 +125,7 @@ export function guestGL(backend: WebGPUBackend, kind: ExecutorKind, context?: "p
     }
     EmulatorConfig.getInstance().quality.internalScale = kind === "scaled" ? 2 : 1;
     const ctx = rig.context();
-    const audit: GLWorkExecutorAudit = { encodedDraws: 0, encodedVertices: 0, submissions: 0, fallback: false };
+    const audit: GLWorkExecutorAudit = { encodedDraws: 0, encodedVertices: 0, submissions: 0 };
     let client = CLIENT, lost = 0, lostTextures = 0, draws = 0, encoded = 0;
     const pending: Promise<unknown>[] = [];
 

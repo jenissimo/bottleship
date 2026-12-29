@@ -8,7 +8,7 @@ import {
 } from './context';
 
 export interface GLWorkExecutorAudit {
-    encodedDraws: number; encodedVertices: number; submissions: number; fallback: boolean;
+    encodedDraws: number; encodedVertices: number; submissions: number;
 }
 export interface GLCounterSample { value: number | null; unavailable: string | null; }
 export interface GLWorkFrame extends GLWorkExecutorAudit {
@@ -141,7 +141,7 @@ export class GLWorkWindow {
         try {
             const work = canonical(ctx, this.hashing);
             const row: GLWorkFrame = { frame: ctx.frameId, hostSerialBefore: hostSerial, hostSerialAfter: null,
-                ...work, encodedDraws: 0, encodedVertices: 0, submissions: 0, fallback: false,
+                ...work, encodedDraws: 0, encodedVertices: 0, submissions: 0,
                 executorCalled: false, returned: false, error: null,
                 counterBegin: this.counterAddress === null ? null : counter(ctx, this.counterAddress), counterEnd: null };
             this.counterContext = ctx;
@@ -205,7 +205,7 @@ export function compareGLWorkDigests(a: ReturnType<GLWorkWindow['read']>, b: Ret
     if (a.status !== 'complete' || b.status !== 'complete') failures.push('both windows must be complete');
     if (!a.hashing || !b.hashing) failures.push('canonical hashing must be enabled in both windows');
     if (a.frames.length === 0 || a.frames.length !== b.frames.length) failures.push('nonempty frame counts differ');
-    const fields = ['commands', 'draws', 'vertices', 'digest', 'encodedDraws', 'encodedVertices', 'submissions', 'fallback'] as const;
+    const fields = ['commands', 'draws', 'vertices', 'digest', 'encodedDraws', 'encodedVertices', 'submissions'] as const;
     for (let f = 0; f < Math.min(a.frames.length, b.frames.length); f++) {
         const x = a.frames[f]!, y = b.frames[f]!;
         for (const k of fields) if (x[k] !== y[k]) failures.push('frame ' + f + ': ' + k + ' differs');
