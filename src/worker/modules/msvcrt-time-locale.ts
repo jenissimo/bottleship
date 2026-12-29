@@ -46,28 +46,29 @@ const C_NAMES = [
 const TIME_PREFIX_SIZE = 46 * 4;
 class InvalidTime extends Error {}
 
-function readBytesString(ptr: number): string {
+/** One character per byte or, in the wide form, per UTF-16 unit. */
+function readTimeString(ptr: number, wide = false): string {
     if (!ptr) throw new InvalidTime("NULL time string");
     let out = "";
     for (let i = 0; i < 0x100000; i++) {
-        const value = Mem.readUint8(ptr + i);
+        const value = wide ? Mem.readUint16(ptr + 2 * i) : Mem.readUint8(ptr + i);
         if (value == null) throw new Error("msvcrt: unreadable time string");
         if (value === 0) return out;
         out += String.fromCharCode(value);
     }
     throw new Error("msvcrt: unterminated time string");
 }
-function writeBytesString(ptr: number, text: string): void {
-    const bytes = new Uint8Array(text.length + 1);
-    for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i);
-    if (Mem.writeBytes(ptr, bytes) !== bytes.length) throw new Error("msvcrt: time string write failed");
+function writeTimeString(ptr: number, text: string, wide = false): void {
+    const units = wide ? new Uint16Array(text.length + 1) : new Uint8Array(text.length + 1);
+    for (let i = 0; i < text.length; i++) units[i] = text.charCodeAt(i);
+    if (Mem.writeBytes(ptr, new Uint8Array(units.buffer)) !== units.byteLength) throw new Error("msvcrt: time string write failed");
 }
 
 function writeTimeWord(ptr: number, value: number): void {
     if (!Mem.writeUint32(ptr, value)) throw new Error("msvcrt: time-data write failed");
 }
-function clearTimeString(ptr: number): void {
-    if (!Mem.writeUint8(ptr, 0)) throw new Error("msvcrt: time terminator write failed");
+function clearTimeString(ptr: number, wide: boolean): void {
+    if (!(wide ? Mem.writeUint16(ptr, 0) : Mem.writeUint8(ptr, 0))) throw new Error("msvcrt: time terminator write failed");
 }
 
 /** One function call's tm fields are consumed without normalizing the date. */
@@ -201,7 +202,7 @@ export function registerMsvcrtTimeLocaleExports(
     };
     const ownedString = (text: string): number => {
         const p = allocate(text.length + 1);
-        if (p) writeBytesString(p, text);
+        if (p) writeTimeString(p, text);
         return p;
     };
     // Only the C locale's names exist here; another locale stops the process rather than
@@ -225,7 +226,7 @@ export function registerMsvcrtTimeLocaleExports(
         let data = p + TIME_PREFIX_SIZE;
         C_NAMES.forEach((s, i) => {
             writeTimeWord(p + 4 * i, data);
-            writeBytesString(data, s);
+            writeTimeString(data, s);
             data += s.length + 1;
         });
         writeTimeWord(p + 172, 9); // C time-data uses English LCID in the narrow ABI.
@@ -233,7 +234,7 @@ export function registerMsvcrtTimeLocaleExports(
         writeTimeWord(p + 180, 0xffffffff); // C locale snapshot's refcount field.
         return p;
     };
-    const strftime = (dest: number, size: number, fmt: number, tm: number, data: number): number => {
+    const format = (dest: number, size: number, fmt: number, tm: number, data: number, wide: boolean): number => {
         size >>>= 0;
         if (!dest || !size || !fmt || !host.hasCLocale()) {
             host.setErrno(22);
@@ -243,28 +244,30 @@ export function registerMsvcrtTimeLocaleExports(
             ? C_NAMES.map((_, i) => {
                   const p = Mem.readUint32(data + 4 * i);
                   if (p == null) throw new Error("msvcrt: unreadable time-data prefix");
-                  return readBytesString(p);
+                  return readTimeString(p);
               })
             : C_NAMES;
         // Only the C locale's date patterns are understood; refuse others rather than guess.
         for (let i = 40; i < 43; i++)
             if (names[i] !== C_NAMES[i]) throw new Error("msvcrt: unsupported LC_TIME date pattern");
         try {
-            const output = formatTime(readBytesString(fmt), tm, names, host.timezoneName);
+            const output = formatTime(readTimeString(fmt, wide), tm, names, host.timezoneName);
             if (output.length >= size) {
-                clearTimeString(dest);
+                clearTimeString(dest, wide);
                 host.setErrno(34);
                 return 0;
             }
-            writeBytesString(dest, output);
+            writeTimeString(dest, output, wide);
             return output.length;
         } catch (error) {
             if (!(error instanceof InvalidTime)) throw error;
-            clearTimeString(dest);
+            clearTimeString(dest, wide);
             host.setErrno(22);
             return 0;
         }
     };
-    exports["_Strftime"] = (_c, _m, a) => strftime(a[0] ?? 0, a[1] ?? 0, a[2] ?? 0, a[3] ?? 0, a[4] ?? 0);
-    exports["strftime"] = (_c, _m, a) => strftime(a[0] ?? 0, a[1] ?? 0, a[2] ?? 0, a[3] ?? 0, 0);
+    exports["_Strftime"] = (_c, _m, a) => format(a[0] ?? 0, a[1] ?? 0, a[2] ?? 0, a[3] ?? 0, a[4] ?? 0, false);
+    // The locale the _l forms take behind these four is not looked at: only the C locale has data here.
+    exports["strftime"] = exports["_strftime_l"] = (_c, _m, a) => format(a[0] ?? 0, a[1] ?? 0, a[2] ?? 0, a[3] ?? 0, 0, false);
+    exports["wcsftime"] = exports["_wcsftime_l"] = (_c, _m, a) => format(a[0] ?? 0, a[1] ?? 0, a[2] ?? 0, a[3] ?? 0, 0, true);
 }
