@@ -2280,9 +2280,10 @@ export class VirtualFileSystem {
         return key !== "" && this.romWhiteouts.has(key);
     }
 
+    /** A new file gets the name of a deleted one that the bundle has shipped, and shows nothing of it. */
     private clearRomWhiteout(path: string): void {
         const key = this.romWhiteoutKey(path);
-        if (key) this.romWhiteouts.delete(key);
+        if (key && this.romWhiteouts.delete(key)) this.overlay?.markShadowed(path);
     }
 
     private romPathFromRel(rel: string): string {
