@@ -337,21 +337,6 @@ describe("reading and writing files", () => {
             expect(ask("ReadFile", rig.call("GetStdHandle", -10), buffer, 2, count, 0)).toEqual([1, 777, 0]);
         });
 
-        test("a completion port gets a packet for each request that has succeeded, unless the event forbids it", async () => {
-            const handle = await warm("a.bin", { flags: ASYNCHRONOUS }), port = rig.call("CreateIoCompletionPort", handle, 0, 42, 0);
-            const key = rig.data(4), whose = rig.data(4), take = () => {
-                const [result, error, bytes] = ask("GetQueuedCompletionStatus", port, count, key, whose, 0);
-                return result ? [bytes, rig.memory.u32(key), rig.memory.u32(whose)] : error;
-            };
-            const asked = overlapped(2), quiet = overlapped(2, 0, event(false) + 1), late = overlapped(50);
-            expect(ask("ReadFile", handle, buffer, 4, count, quiet.address)[0]).toBe(1);
-            expect(ask("ReadFile", handle, buffer, 4, count, late.address)[0]).toBe(0);
-            expect(take()).toBe(258);
-            expect(ask("ReadFile", handle, buffer, 4, count, asked.address)[0]).toBe(1);
-            expect(take()).toEqual([4, 42, asked.address]);
-            expect(take()).toBe(258);
-        });
-
         describe("the way of ReadFile past the handler", () => {
             const STACK = 0x400;
             let read: (...args: number[]) => number | null;

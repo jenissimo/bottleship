@@ -2,6 +2,7 @@ import type { Process } from '../../core/process';
 import type { ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
 import { System } from '../../core/system';
 import { trySocketFileEx } from './socket-file-io';
+import { ports32 } from '../../winapi/kernel32/completion-ports32';
 import { FileObject } from '../../winapi/kernel32/file-object';
 import { SHARE_READ } from '../../winapi/kernel32/file-sharing';
 
@@ -53,6 +54,8 @@ export function installReadFileEx(exports: Record<string, ThunkImplementation>):
         const opened = system.resourceProvider.getFileHandle(handle);
         if (!(opened instanceof FileObject)) return fail(6);
         if (!(opened.rights & SHARE_READ)) return fail(5);
+        // A request ends either in a routine or at a port.
+        if (ports32.isBound(opened)) return fail(87);
         const file = opened.vfsHandle;
         const memory = process.getCurrentMemory(), view = new DataView(memory.buffer, memory.byteOffset, memory.byteLength);
         const offset = view.getUint32(overlapped + 8, true) + view.getUint32(overlapped + 12, true) * 0x100000000;

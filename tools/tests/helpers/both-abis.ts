@@ -3,7 +3,9 @@
  * thread calls straight from the test, so it cannot park. Every other thread runs a script, which can.
  */
 import { afterAll, afterEach } from "bun:test";
+import { AddressSpace, type RegionKind, type RegionPerms } from "../../../src/worker/core/memory/address-space";
 import { Mem } from "../../../src/worker/core/memory/mem-accessor";
+import { MemoryManager } from "../../../src/worker/core/process";
 import { SystemResourceProvider } from "../../../src/worker/core/resources/system-resource-provider";
 import { Scheduler } from "../../../src/worker/core/scheduler/scheduler";
 import { ThreadState, type KernelThreadObject, type Thread, type V86Cpu } from "../../../src/worker/core/scheduler/types";
@@ -28,6 +30,8 @@ import { TimeService } from "../../../src/worker/runtime/time";
 import { WindowManager } from "../../../src/worker/runtime/windowing/window-manager";
 import type { GuestKernel, GuestMemory } from "../../../src/worker/winapi/guest";
 import { exports32, memory32 } from "../../../src/worker/winapi/guest32";
+import type { FileHandles } from "../../../src/worker/winapi/kernel32/file-guest";
+import { fileGuest32 } from "../../../src/worker/winapi/kernel32/file-guest32";
 import { CLIPBOARD_EXPORTS } from "../../../src/worker/winapi/user32/clipboard";
 import { DPI_AWARENESS_EXPORTS, METRIC_EXPORTS } from "../../../src/worker/winapi/user32/metrics";
 import { USER_ATOM_EXPORTS, resetUserAtoms } from "../../../src/worker/winapi/user32/user-atoms";
@@ -79,6 +83,7 @@ export interface GuestRig {
     readonly me: number;
     readonly windows: WindowManager;
     readonly sockets: WsaSocketTable;
+    readonly handles: FileHandles;
     /** A kernel32, user32 or ws2_32 call of the first thread, or of the one whose code runs. Negative arguments are sign-extended. */
     call(name: string, ...args: number[]): number;
     /** `call` for a function that returns a pointer: `call` tells only the lower half. */
@@ -164,6 +169,9 @@ class Procedures {
     }
 }
 
+/** From here on VirtualAlloc has its memory on i386. */
+const PAGES = 0x100000;
+
 /** Where the i386 stubs are that callbacks return to, those of our functions, and code of the program. */
 const STUBS = 0x70000000, FUNCTIONS = 0x71000000, PROCEDURE32 = 0x00405000;
 
@@ -186,7 +194,7 @@ interface Runner {
 }
 
 function i386(files?: VirtualFileSystem): GuestRig {
-    const mem = new Uint8Array(0x30000), system = System.getInstance() as any;
+    const mem = new Uint8Array(0x600000), system = System.getInstance() as any;
     if (files) system.fileSystem = files;
     const view = new DataView(mem.buffer);
     Mem.bind(() => mem);
@@ -206,8 +214,16 @@ function i386(files?: VirtualFileSystem): GuestRig {
         blocks.set(at, bytes);
         return at;
     };
+    const addressSpace = new AddressSpace(() => mem);
+    addressSpace.registerRegion({ base: PAGES, size: mem.length - PAGES, kind: "HEAP", perms: "rw", owner: "Layout" });
+    const pages = new MemoryManager(addressSpace);
+    pages.refreshLayoutBuckets();
     const memory = {
-        alloc, allocHeapBlock: alloc, getSize: (at: number) => blocks.get(at), free: (at: number) => blocks.delete(at),
+        alloc: (bytes: number, ...rest: [RegionKind?, RegionPerms?, number?]) => rest[2] ? pages.alloc(bytes, ...rest) : alloc(bytes),
+        allocHeapBlock: alloc, getSize: (at: number) => blocks.get(at) ?? pages.getSize(at),
+        free: (at: number) => { if (!blocks.delete(at)) pages.free(at); },
+        allocAt: pages.allocAt.bind(pages), liveBlockOverlapping: pages.liveBlockOverlapping.bind(pages),
+        getBucketFrontier: pages.getBucketFrontier.bind(pages),
     };
     let entered: Entered | undefined;
     const callbackManager = {
@@ -230,7 +246,7 @@ function i386(files?: VirtualFileSystem): GuestRig {
         callbackManager, getCurrentThunkStubAddress: () => stub,
         thunkGenerator: { getExportAddress: (name: string) => addressOf(name.slice(name.indexOf(":") + 1)) },
     };
-    system.process = { getCurrentMemory: () => mem, memory, addressSpace: { validateRange: (at: number, size: number) => at + size <= mem.length, getRegion: () => null }, v86: { cpu, mem8: mem }, dispatcher, getModule: () => undefined, environment: new Map() };
+    system.process = { getCurrentMemory: () => mem, memory, addressSpace: Object.assign(addressSpace, { validateRange: (at: number, size: number) => at + size <= mem.length }), v86: { cpu, mem8: mem }, dispatcher, getModule: () => undefined, environment: new Map() };
     const { windowManager: windows } = Object.assign(system, desktop(() => (sched as any).currentThreadId));
     installUser32WindowObservers(windows);
     sched.onThreadTerminated = tid => windows.threadEnded(tid);
@@ -344,7 +360,7 @@ function i386(files?: VirtualFileSystem): GuestRig {
     add(1, ThreadState.RUNNING);
     (sched as any).currentThreadId = 1;
     return {
-        memory: memory32, kernel: sched, me: 1, windows, sockets: winsock.table,
+        memory: memory32, kernel: sched, me: 1, windows, sockets: winsock.table, handles: fileGuest32.handles,
         call(name, ...args) {
             const runner = runnerOf(once([name, ...args]));
             advance((sched as any).currentThreadId, runner);
@@ -468,7 +484,7 @@ function amd64(files?: VirtualFileSystem): GuestRig {
     };
     threads.run();
     return {
-        memory, kernel: threads, me: main.tid, windows, sockets,
+        memory, kernel: threads, me: main.tid, windows, sockets, handles,
         call(name, ...args) { return Number(BigInt.asUintN(32, invoke(name, args.map(word)))); },
         pointer(name, ...args) { return Number(invoke(name, args.map(word))); },
         lastError: () => memory.u32(machine.call.teb + 0x68n),

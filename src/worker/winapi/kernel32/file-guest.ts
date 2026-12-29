@@ -1,8 +1,10 @@
 import type { VirtualFileSystem } from "../../runtime/filesystem/vfs";
 import type { DirectoryFileHandle } from "../../core/resources/system-resource-provider";
+import type { CompletionPorts, PortFile } from "./completion-ports";
 import type { FileObject } from "./file-object";
 import type { FileSharing } from "./file-sharing";
 import type { HandleGuest, Handles } from "./handles";
+import type { Sections } from "./sections";
 
 export const FILE_NOT_FOUND = 2, PATH_NOT_FOUND = 3, ACCESS_DENIED = 5, INVALID_HANDLE = 6, NOT_ENOUGH_MEMORY = 8;
 export const NOT_SAME_DEVICE = 17, NO_MORE_FILES = 18, BAD_LENGTH = 24, SHARING_VIOLATION = 32, NOT_SUPPORTED = 50, FILE_EXISTS = 80;
@@ -21,9 +23,12 @@ export const DIRECTORY = 0x10, ARCHIVE = 0x20;
 export type OpenedFile = FileObject | DirectoryFileHandle;
 
 export interface FileHandles extends Handles {
+    readonly ports: CompletionPorts;
     /** The handle of an open file or directory, which are kept apart from other objects. 0 when the table is full. */
     addFile(file: OpenedFile): number;
     file(handle: number): OpenedFile | undefined;
+    /** What a completion port can be told of: an open file or directory, or a socket. */
+    portFile(handle: number): PortFile | undefined;
 }
 
 /** What is no file although ReadFile and WriteFile take its handle. */
@@ -37,17 +42,15 @@ export interface Device {
 export interface FileGuest extends HandleGuest {
     readonly files: VirtualFileSystem;
     readonly sharing: FileSharing;
+    readonly sections: Sections;
     readonly handles: FileHandles;
     /** Opens what is no file although it has a name, such as the console. Returns its handle, or 0 when the name is no such one. */
     openDevice?(name: string): number;
     device?(handle: number): Device | undefined;
     /** The storage has filled memory of the program, which may hold code. */
     filled?(address: number, size: number): void;
-    /**
-     * A request on the file behind `handle` is done. `signalled`: threads that wait for the file go on.
-     * With `overlapped`, which is 0 otherwise, its completion port gets a packet.
-     */
-    transferred?(handle: number, signalled: boolean, bytes: number, overlapped: number): void;
+    /** A request on the file behind `handle` is done, and threads that wait for the file go on. */
+    transferred?(handle: number): void;
 }
 
 /**

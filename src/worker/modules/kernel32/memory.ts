@@ -22,6 +22,7 @@ import { profiler } from '../../core/profiler';
 import { guestProcessorCount, guestProcessorMask, GUEST_PROCESSOR_TYPE, GUEST_PROCESSOR_LEVEL, GUEST_PROCESSOR_REVISION } from '../../core/guest-cpu-identity';
 import { hypercallDataManager } from '../../core/cpu/hypercall-data';
 import { toPlainGuestMemory } from '../../core/memory/guest-memory';
+import { Sections } from '../../winapi/kernel32/sections';
 import {
     MEM_HEAP_BASE,
     MEM_THUNK_DATA_BASE,
@@ -1496,7 +1497,7 @@ export const exports: Record<string, ThunkImplementation> = (() => {
 
             // MEM states / types
             const MEM_COMMIT = 0x1000, MEM_RESERVE = 0x2000, MEM_FREE = 0x10000;
-            const MEM_PRIVATE = 0x20000, MEM_IMAGE = 0x01000000;
+            const MEM_PRIVATE = 0x20000, MEM_MAPPED = 0x40000, MEM_IMAGE = 0x01000000;
             const PAGE_EXECUTE_READ_C = 0x20;
             // FREE-coalesce ceiling = backed guest RAM. GetSystemInfo still reports
             // 0x7FFEFFFF (Win32 userspace), but advertising MEM_FREE for the unbacked
@@ -1577,9 +1578,15 @@ export const exports: Record<string, ThunkImplementation> = (() => {
             //    every exe patcher performs (ASI loaders, SilentPatch, packers) then restores
             //    RX over .data and .bss too, and the game's next global write takes an access
             //    violation far from the patcher.
+            const mapped = sections32.viewAt(pageBase);
             const stack = system.scheduler?.findStackReservation(pageBase) ?? null;
             const mod = stack ? null : (moduleRegistry?.getModuleContainingAddress(lpAddress) ?? null);
-            if (stack) {
+            if (mapped) {
+                allocationBase = mapped.base;
+                regionSize = mapped.base + mapped.size - pageBase;
+                memType = MEM_MAPPED;
+                protect = mapped.protection;
+            } else if (stack) {
                 // 0) Thread stack. AllocationBase is the reservation, the bottom every
                 //    stack-bounds helper reads; the REGION starts at the queried page and runs
                 //    to the top of the committed stack, as for any other run of like pages.
@@ -1696,9 +1703,10 @@ export const exports: Record<string, ThunkImplementation> = (() => {
                 // describes whole pages, so a fragment ending inside this page cannot
                 // truncate the reported run to a non-page boundary (or stall a walker).
                 if (!dc) regionSize = Math.min(regionSize, Math.ceil((region.base + region.size) / 0x1000) * 0x1000 - pageBase);
-                if (region.protection !== undefined) {
+                // The memory of a view has the protection of its section until VirtualProtect gives it another one.
+                if (region.protection !== undefined && (!mapped || region.protection !== region.allocationProtect)) {
                     protect = region.protection;
-                    allocationProtect = region.allocationProtect ??
+                    if (!mapped) allocationProtect = region.allocationProtect ??
                         permsToProtect(region.allocationPerms ?? region.perms);
                     baseAddress = pageBase;
                 }
@@ -2650,6 +2658,12 @@ export const exports: Record<string, ThunkImplementation> = (() => {
             return 0; // FALSE
         }
 
+        // UnmapViewOfFile frees the memory of views.
+        if (sections32.owns(lpAddress)) {
+            System.getInstance().scheduler.setLastError(sections32.viewAt(lpAddress) ? ERROR_INVALID_PARAMETER : ERROR_INVALID_ADDRESS);
+            return 0;
+        }
+
         if (dwFreeType === MEM_RELEASE) {
             // Win32: MEM_RELEASE requires dwSize == 0 and exact base from VirtualAlloc.
             if (dwSize !== 0) {
@@ -2775,9 +2789,12 @@ export const exports: Record<string, ThunkImplementation> = (() => {
         for (const [base, size] of virtualAllocRegions) {
             if (base < end && base + size > alignedAddr && base !== owner?.base) invalid = true;
         }
+        const mapped = sections32.viewAt(alignedAddr, alignedSize);
+        if (!mapped && sections32.viewAt(alignedAddr)) invalid = true;
         if (invalid || !region) return fail(ERROR_INVALID_ADDRESS, PAGE_NOACCESS);
+        if (mapped && !sections32.admits(alignedAddr, baseProtection)) return fail(ERROR_INVALID_PARAMETER, PAGE_NOACCESS);
         const mod = process.moduleRegistry?.getModuleContainingAddress(alignedAddr);
-        const oldProtect = region.protection ?? (mod
+        const oldProtect = mapped && region.protection === region.allocationProtect ? mapped.protection : region.protection ?? (mod
             ? imageProtectionRun(mod, alignedAddr).protect : permsToProtect(region.perms));
         const newPerms = mapProtectToPerms(flNewProtect);
         if (!process.addressSpace.protect(alignedAddr, alignedSize, newPerms, flNewProtect)) {
@@ -3396,6 +3413,41 @@ export const exports: Record<string, ThunkImplementation> = (() => {
     return exports;
 })();
 
+const MEM_COMMIT = 0x1000, MEM_RESERVE = 0x2000, MEM_RELEASE = 0x8000, PAGE_READWRITE = 4, PAGE_EXECUTE_READWRITE = 0x40;
+
+/** Calls a memory function as the program would. */
+const callAsGuest = (name: 'VirtualAlloc' | 'VirtualFree', ...args: number[]): number =>
+    exports[name]!(undefined as never, System.getInstance().process!.getCurrentMemory(), args) as number;
+
+/** The sections of an i386 program. VirtualAlloc gives them their memory, so VirtualAlloc, VirtualProtect and VirtualQuery work with views too. */
+// @participant(resources)
+export const sections32 = new Sections({
+    allocate(size, address, executable, reserved) {
+        const { scheduler } = System.getInstance(), error = scheduler.getLastError();
+        const base = callAsGuest('VirtualAlloc', address, size, reserved ? MEM_RESERVE : MEM_RESERVE | MEM_COMMIT,
+            executable ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE);
+        if (!base) scheduler.setLastError(error);
+        return base;
+    },
+    free(address) {
+        if (virtualAllocRegions.has(address)) callAsGuest('VirtualFree', address, 0, MEM_RELEASE);
+        // A view of an older savestate has a block of the heap.
+        else freeHeapBlock(System.getInstance().process, address);
+    },
+    blockBytes: (address, size) => System.getInstance().process!.getCurrentMemory().subarray(address, address + size),
+    changed: invalidateGuestCode,
+    unprotect(address, size) {
+        const { addressSpace, pageTableManager } = System.getInstance().process!, end = address + size;
+        for (const region of addressSpace.findRegionsIntersecting?.(address, size) ?? []) {
+            const { allocationProtect, protection } = region, from = Math.max(address, region.base), length = Math.min(end, region.base + region.size) - from;
+            // Memory that is only reserved gets its protection when it is committed.
+            if (allocationProtect === undefined || protection === allocationProtect || decommittedPages.intersects(from, length)) continue;
+            addressSpace.protect(from, length, allocationProtect === PAGE_EXECUTE_READWRITE ? 'rwx' : 'rw', allocationProtect);
+            if (pageTableManager?.isPagingEnabled()) pageTableManager.setProtection(from, length, allocationProtect);
+        }
+    },
+});
+
 /**
  * What the GUEST is told about one address — the real VirtualQuery, decoded.
  *
@@ -3800,7 +3852,7 @@ const virtualQueryFastPath: FastPathImplementation = (esp: number, view: DataVie
     if (!process) { vqFastDefers++; return null; }
     if (system.scheduler?.findStackReservation(pageBase)) { vqFastDefers++; return null; }
     if (process.moduleRegistry?.getModuleContainingAddress(lpAddress)) { vqFastDefers++; return null; }
-    if (virtualAllocRegions.find(pageBase)) { vqFastDefers++; return null; }
+    if (virtualAllocRegions.find(pageBase) || sections32.viewAt(pageBase)) { vqFastDefers++; return null; }
     if (process.addressSpace.getRegion(pageBase)?.protection !== undefined) { vqFastDefers++; return null; }
     if (decommittedPages.find(pageBase) || freeVirtualPages.find(pageBase)) { vqFastDefers++; return null; }
 

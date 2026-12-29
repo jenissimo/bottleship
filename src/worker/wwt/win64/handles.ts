@@ -2,6 +2,7 @@ import { SystemResourceProvider, type HandleAttributes } from "../../core/resour
 import type { SyncObjectManager } from "../../core/scheduler/sync-objects";
 import { namedObjects } from "../../modules/kernel32/named-objects";
 import type { WsaSocketTable } from "../../modules/wsa-network";
+import { CompletionPorts, socketFile, type CompletionPort, type PortFile } from "../../winapi/kernel32/completion-ports";
 import type { FileHandles, OpenedFile } from "../../winapi/kernel32/file-guest";
 import { FileObject } from "../../winapi/kernel32/file-object";
 import { ALL_ACCESS, CURRENT_PROCESS, CURRENT_THREAD } from "../../winapi/kernel32/handles";
@@ -15,6 +16,7 @@ const SOCKET: Win64Object = { kind: "socket" };
 export class Win64Handles implements FileHandles {
     private readonly table = SystemResourceProvider.getInstance();
     private readonly own = new Set<number>();
+    readonly ports = new CompletionPorts();
     /** The running program, as its handles name it. */
     private readonly process: Win64Object = { kind: "process" };
     threads?: { readonly syncObjects: SyncObjectManager; currentObject(): Win64Object };
@@ -46,11 +48,16 @@ export class Win64Handles implements FileHandles {
     }
 
     addFile(file: OpenedFile): number {
-        return file instanceof FileObject ? this.create("file", file, () => this.closeFile?.(file)) : this.create("directory", file);
+        return file instanceof FileObject ? this.create("file", file, () => this.closeFile?.(file))
+            : this.create("directory", file, () => { this.ports.forget(file); });
     }
 
     file(handle: number): OpenedFile | undefined {
         return this.data<OpenedFile>(handle, "file") ?? this.data<OpenedFile>(handle, "directory");
+    }
+
+    portFile(handle: number): PortFile | undefined {
+        return this.file(handle) ?? (this.isSocket(handle) ? socketFile(this.sockets!, handle) : undefined);
     }
 
     attributes(handle: number): HandleAttributes | undefined {
@@ -85,10 +92,12 @@ export class Win64Handles implements FileHandles {
         this.own.delete(value);
         this.table.unregisterKernelObject(value);
         if (this.table.hasKernelObjectReference(object)) return true;
+        if (object.kind === "iocp") this.ports.close(object as CompletionPort);
         return object.close?.() ?? true;
     }
 
     dispose(): void {
+        this.ports.clear();
         for (const handle of this.own) void this.close(handle);
     }
 

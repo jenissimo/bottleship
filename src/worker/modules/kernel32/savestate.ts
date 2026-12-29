@@ -17,7 +17,7 @@ import { captureProcessApiState, restoreProcessApiState } from './process/proces
 import { captureVistaSystemState, restoreVistaSystemState, type VistaSystemState } from './process/vista-system';
 import { captureActCtxState, restoreActCtxState, type ActCtxState } from './process/actctx';
 import { captureVistaRuntimeState, restoreVistaRuntimeState } from './vista-runtime';
-import { ioCompletionInUse } from './sync';
+import { ports32 } from '../../winapi/kernel32/completion-ports32';
 import { pendingReadExCount } from './file-io-ex';
 import { changeNotificationCount } from './file-io-change';
 import { pendingSocketFileIoCount } from './socket-file-io';
@@ -47,7 +47,7 @@ export interface Kernel32State {
 
 export function captureKernel32State(): Kernel32State {
     const process = System.getInstance().process;
-    if (ioCompletionInUse()) throw new Error('kernel32: I/O completion ports are not part of a v1 savestate');
+    if (ports32.inUse) throw new Error('kernel32: I/O completion ports are not part of a v1 savestate');
     if (process && (pendingReadExCount(process) > 0 || pendingSocketFileIoCount(process) > 0)) {
         throw new Error('kernel32: an overlapped or socket read is pending');
     }

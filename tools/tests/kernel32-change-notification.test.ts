@@ -15,6 +15,7 @@ import { SystemResourceProvider } from "../../src/worker/core/resources/system-r
 import { VirtualFileSystem } from "../../src/worker/runtime/filesystem/vfs";
 import { exports as fileIo, resetFileIoState } from "../../src/worker/modules/kernel32/file-io";
 import { exports as sync } from "../../src/worker/modules/kernel32/sync";
+import { ports32 } from "../../src/worker/winapi/kernel32/completion-ports32";
 import { installFakeOpfs } from "./fixtures/fake-opfs";
 
 const ESP = 0x1000, STR = 0x3000;
@@ -174,6 +175,29 @@ describe("ReadDirectoryChangesW", () => {
         expect(view.getUint32(OVERLAPPED, true)).toBe(0xc0000120);
         expect(view.getUint32(OVERLAPPED + 4, true)).toBe(0);
         expect(await call(fileIo, "CloseHandle", handle)).toBe(1);
+    });
+
+    test("a completion port hears of a change, of a cancelled request and of the end of the directory", async () => {
+        const OUT = 0x11000, handle = await open(true), port = await call(fileIo, "CreateIoCompletionPort", handle, 0, 42, 0);
+        const view = new DataView(mem.buffer), word = (address: number) => view.getUint32(address, true);
+        const packet = async () => {
+            sched.setLastError(777);
+            const result = await call(fileIo, "GetQueuedCompletionStatus", port, OUT, OUT + 4, OUT + 8, 0);
+            return [result, sched.getLastError(), word(OUT), word(OUT + 4), word(OUT + 8), word(OVERLAPPED)];
+        };
+        for (const [end, expected] of [
+            [() => create("C:\\save\\game.sav"), [1, 777, 28, 42, OVERLAPPED, 0]],
+            [() => call(fileIo, "CancelIoEx", handle, OVERLAPPED), [0, 995, 0, 42, OVERLAPPED, 0xc0000120]],
+            // STATUS_NOTIFY_CLEANUP is a success.
+            [() => call(fileIo, "CloseHandle", handle), [1, 777, 0, 42, OVERLAPPED, 0x10b]],
+        ] as const) {
+            expect(await call(fileIo, "ReadDirectoryChangesW", handle, BUF, 512, 0, FILE_NAME, 0, OVERLAPPED, 0)).toBe(1);
+            expect((await packet()).slice(0, 2)).toEqual([0, 258]);
+            await end();
+            expect(await packet()).toEqual([...expected]);
+        }
+        expect(ports32.inUse).toBe(false);
+        expect(await call(fileIo, "CloseHandle", port)).toBe(1);
     });
 });
 

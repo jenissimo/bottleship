@@ -19,6 +19,12 @@ export function rightsOf(access: number): number {
     return rights;
 }
 
+/** Whether an open file lets its owner make a section for views that change it or hold code. */
+export function mayMap(access: number, write: boolean, execute: boolean): boolean {
+    const has = (bits: number): boolean => (access & (bits | GENERIC_ALL | MAXIMUM_ALLOWED)) !== 0;
+    return has(GENERIC_READ | READ_DATA) && (!write || has(GENERIC_WRITE | WRITE_DATA)) && (!execute || has(GENERIC_EXECUTE | EXECUTE));
+}
+
 /** An open file. All handles that DuplicateHandle makes of one name the same object and share its position. */
 export class FileObject {
     /** FILE_FLAG_OVERLAPPED: not FO_SYNCHRONOUS_IO, so every request goes to the driver as an IRP. */
@@ -60,9 +66,10 @@ export class FileObject {
  * The last handle is closed. Returns the work that CloseHandle has to wait for: a file that goes with
  * its last handle is gone when the call returns.
  */
-export function closeFile({ files, sharing }: FileGuest, file: FileObject): Promise<void> | undefined {
+export function closeFile({ files, sharing, handles: { ports } }: FileGuest, file: FileObject): Promise<void> | undefined {
     const { path } = file.vfsHandle, generation = files.mountGeneration;
     function finish(): Promise<void> | undefined {
+        ports.forget(file);
         if (files.mountGeneration !== generation) return;
         if (!file.leave?.()) {
             if (file.vfsHandle.source === "overlay") files.holdFlush(path);

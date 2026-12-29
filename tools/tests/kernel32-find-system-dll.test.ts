@@ -7,6 +7,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { System } from "../../src/worker/core/system";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
+import { VirtualFileSystem } from "../../src/worker/runtime/filesystem/vfs";
 import { exports as fileIo } from "../../src/worker/modules/kernel32/file-io";
 
 const PATH = 0x100, FIND_DATA = 0x400, ATTR = 0x800;
@@ -64,6 +65,25 @@ describe("HLE system DLLs are visible to directory probes", () => {
         writeA("C:\\WINDOWS\\SYSTEM\\nosuchlib.dll");
         expect(fileIo["FindFirstFileA"]!(null as any, mem, [PATH, FIND_DATA])).toBe(-1);
         writeA("C:\\GAME\\ddraw.dll");
+        expect(fileIo["FindFirstFileA"]!(null as any, mem, [PATH, FIND_DATA])).toBe(-1);
+    });
+
+    test("a file the package keeps in SYSTEM is found in the directory GetSystemDirectory names, and the reverse", async () => {
+        const system = System.getInstance() as any, before = system.fileSystem;
+        restore.push(() => { system.fileSystem = before; });
+        const vfs = new VirtualFileSystem();
+        const file = (name: string, size: number) => [name, { name, uncompressedSize: size, isDirectory: false, compression: 0 } as any] as const;
+        vfs.mountRom(null as any, "rom", new Map([
+            file("WINDOWS/SYSTEM/ddraw.dll", 1024), file("WINDOWS/SYSTEM32/runtime.dll", 7),
+        ]));
+        system.fileSystem = vfs;
+        for (const [path, size] of [["SYSTEM32\\ddraw.dll", 1024], ["SYSTEM\\ddraw.dll", 1024], ["SYSTEM\\runtime.dll", 7]] as const) {
+            writeA(`C:\\WINDOWS\\${path}`);
+            expect(fileIo["FindFirstFileA"]!(null as any, mem, [PATH, FIND_DATA])).not.toBe(-1);
+            expect(view.getUint32(FIND_DATA + 32, true)).toBe(size);
+        }
+        expect(vfs.listDirectory("C:\\WINDOWS\\SYSTEM32").map(e => e.name.toLowerCase()).sort()).toEqual(["ddraw.dll", "runtime.dll"]);
+        writeA("C:\\WINDOWS\\SYSTEM32\\runtime2.dll");
         expect(fileIo["FindFirstFileA"]!(null as any, mem, [PATH, FIND_DATA])).toBe(-1);
     });
 });

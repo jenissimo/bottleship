@@ -35,7 +35,8 @@ import { resetResourceCache } from "../../src/worker/modules/kernel32/resource";
 import { resetCommandLineState } from "../../src/worker/modules/kernel32/command/command";
 import { resetConsoleModeState } from "../../src/worker/modules/kernel32/file-io-console";
 import { resetPointerCookie } from "../../src/worker/modules/kernel32/exception";
-import { resetIoCompletionWaiters, resetSyncState } from "../../src/worker/modules/kernel32/sync";
+import { resetSyncState } from "../../src/worker/modules/kernel32/sync";
+import { ports32 } from "../../src/worker/winapi/kernel32/completion-ports32";
 import { resetVistaRuntimeState } from "../../src/worker/modules/kernel32/vista-runtime";
 import { resetProcessApiState } from "../../src/worker/modules/kernel32/process/process";
 import { SystemResourceProvider } from "../../src/worker/core/resources/system-resource-provider";
@@ -111,7 +112,7 @@ function resetKernel32Session(): void {
     resetCommandLineState();
     resetConsoleModeState();
     resetPointerCookie();
-    resetIoCompletionWaiters();
+    ports32.clear();
     resetSyncState();
     resetVistaRuntimeState();
     resetProcessApiState();
@@ -474,7 +475,7 @@ describe("schema pin and mutation", () => {
             "memory-manager": { version: 1, schemaHash: "4a5dbc8ebbd40e94" },
             "kernel32-memory": { version: 2, schemaHash: "4e2a2400e2517640" },
             "thunk-generator": { version: 2, schemaHash: "9f7d06b4decc7b7c" },
-            "resources": { version: 2, schemaHash: "1796a780e89b3c64" },
+            "resources": { version: 3, schemaHash: "f1ca94d2925f036a" },
             "imm32": { version: 1, schemaHash: "5fd012243a1898bc" },
             "mscoree": { version: 1, schemaHash: "77074ba4e0edcef4" },
             "xinput1_3": { version: 1, schemaHash: "78d4d081771bd1ad" },

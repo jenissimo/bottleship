@@ -6,6 +6,7 @@ import { System } from '../../src/worker/core/system';
 import { Mem } from '../../src/worker/core/memory/mem-accessor';
 import type { ThunkImplementation, X86Context } from '../../src/worker/core/thunking/thunk-dispatcher';
 import type { VfsFileHandle } from '../../src/worker/runtime/filesystem/vfs';
+import { ports32 } from '../../src/worker/winapi/kernel32/completion-ports32';
 import { FileObject } from '../../src/worker/winapi/kernel32/file-object';
 
 const system = System.getInstance(), savedProcess = system.process, savedVfs = system.fileSystem;
@@ -81,6 +82,12 @@ test('file API cancellation routes to pending file reads and reports not found a
     expect(callbacks).toEqual([[7, 0x4000, 995, 0, 0x1000]]);
     expect(invoke('CancelIoEx', [handle, 0])).toMatchObject({ value: 0 });
     expect(errors).toEqual([0, 1168]);
+});
+test('a file that reports to a completion port takes no completion routine', () => {
+    const file = resources.getFileHandle(handle) as unknown as FileObject;
+    ports32.bind(file, { kind: 'iocp', queue: [] }, 0, 0);
+    expect(call()).toBe(0); expect(errors).toEqual([87]); expect(reads).toEqual([]);
+    ports32.forget(file);
 });
 test('invalid guest range fails before creating a cursor or submitting an operation', () => {
     expect(call(ram.length - 4)).toBe(0); expect(errors).toEqual([998]); expect(reads).toEqual([]);
