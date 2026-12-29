@@ -230,7 +230,7 @@ const consumeActiveLeaseWriteState = (
         const pitch = Math.max(state.pitch, state.width * bpp);
         // Only a writable lease reaches here, so the class is never in doubt.
         const lcDirty = lockCostProfiler.now();
-        const box = dirtyBoxFromLeaseDiff(mem, base, snapshot, pitch, bpp, state.width, state.height);
+        const box = dirtyBoxFromLeaseDiff(mem, base, snapshot, pitch, bpp, lease.rect ?? buildFullRect(state));
         lockCostProfiler.add(LP.udirty, lcDirty, LC.write);
         if (box) {
             // Earlier writes may still await upload when presents are coalesced: keep them.
@@ -245,16 +245,16 @@ const consumeActiveLeaseWriteState = (
     return { hadLease: true, wasReadOnly: false, changed };
 };
 
-/** Bounding box of bytes that differ from the pre-Lock snapshot (pitch-aware). */
+/** Bounding box, on the surface, of the pixels of the locked rect that differ from the pre-Lock snapshot. */
 function dirtyBoxFromLeaseDiff(
     mem: Uint8Array,
     base: number,
     snapshot: Uint8Array,
     pitch: number,
     bpp: number,
-    width: number,
-    height: number
+    locked: Rect
 ): Rect | null {
+    const width = locked.right - locked.left, height = locked.bottom - locked.top;
     const rowBytes = width * bpp;
     let top = -1;
     let bottom = 0;
@@ -285,7 +285,7 @@ function dirtyBoxFromLeaseDiff(
         if (rowRight > right) right = rowRight;
     }
     if (top < 0) return null;
-    return { left, top, right, bottom };
+    return { left: locked.left + left, top: locked.top + top, right: locked.left + right, bottom: locked.top + bottom };
 }
 
 /** True when attached surface caps satisfy requested DDSCAPS (DirectDraw semantics). */
