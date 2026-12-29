@@ -1,6 +1,6 @@
 import type { System } from "../../core/system";
 import { ERROR_CANNOT_FIND_WND_CLASS } from "../../core/thunking/thunk-errors";
-import { CONTROL_NONE, controlChar, keyDownChar, vkToChar } from "../../modules/user32/translate-message";
+import { CONTROL_NONE, controlChar, keyDownChars } from "../../modules/user32/translate-message";
 import { recordLastActive } from "../../modules/user32/activation-messages";
 import { addBuiltinSystemClasses, findWindowClass, presentWindowClass, resetUser32Classes, takesWideText, windowClassOf } from "../../modules/user32/class";
 import { defWindowProcSetCursor, type WindowCursorSource } from "../../modules/user32/window";
@@ -12,6 +12,7 @@ import type { WindowObject } from "../../runtime/windowing/window-manager";
 import type { Guest } from "../../winapi/guest";
 import { ACTIVATION_EXPORTS } from "../../winapi/user32/activation";
 import { CLASS_EXPORTS, classNameAt } from "../../winapi/user32/classes";
+import { CHARACTER_EXPORTS } from "../../winapi/user32/characters";
 import { CLIPBOARD_EXPORTS, resetClipboard } from "../../winapi/user32/clipboard";
 import { CURSOR_EXPORTS } from "../../winapi/user32/cursor";
 import { defaultProcedure } from "../../winapi/user32/default-procedure";
@@ -228,7 +229,7 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, pro
         interrupt: (thread: number) => { windows.interruptWait(thread); },
     });
     defineShared(imports, "user32.dll", guest, {
-        ...CLIPBOARD_EXPORTS, ...METRIC_EXPORTS, ...DPI_AWARENESS_EXPORTS, ...USER_ATOM_EXPORTS, ...POST_EXPORTS,
+        ...CLIPBOARD_EXPORTS, ...METRIC_EXPORTS, ...DPI_AWARENESS_EXPORTS, ...USER_ATOM_EXPORTS, ...CHARACTER_EXPORTS, ...POST_EXPORTS,
         ...WINDOW_EXPORTS, ...CURSOR_EXPORTS, ...CLASS_EXPORTS, ...FAMILY_EXPORTS, ...WINDOW_LONG_EXPORTS, ...REPLY_EXPORTS,
     });
     defineSending(imports, "user32.dll", guest, {
@@ -243,11 +244,10 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, pro
             const hwnd = m.getUint32(0, true), vk = m.getUint32(16, true) & 0xff;
             const shift = !!(input.getKeyState(16) & 0x8000), caps = !!(input.getKeyState(20) & 1);
             const ctrl = !!(input.getKeyState(17) & 0x8000) && !(input.getKeyState(18) & 0x8000);
-            const unit = input.getKeyDownText(vk);
-            const ch = ctrl ? controlChar(vk, shift) : takesWideText(views.get(hwnd) ?? {}) === false
-                ? keyDownChar(unit, vk, shift, caps) : unit || vkToChar(vk, shift, caps);
-            if (ch !== CONTROL_NONE && ch !== 0xffff && (ch || ctrl)) {
-                windows.postMessage(hwnd, id === WM_KEYDOWN ? WM_CHAR : 0x106, ch, m.getUint32(24, true));
+            const codes = ctrl ? [controlChar(vk, shift)]
+                : keyDownChars(input.getKeyDownText(vk), vk, shift, caps, takesWideText(views.get(hwnd) ?? {}) ?? true);
+            for (let i = 0; i < codes.length; i++) {
+                if (codes[i] !== CONTROL_NONE) windows.postMessage(hwnd, id === WM_KEYDOWN ? WM_CHAR : 0x106, codes[i]!, m.getUint32(24, true));
             }
         }
         return +(id === WM_KEYDOWN || id === 0x101 || id === 0x104 || id === 0x105);

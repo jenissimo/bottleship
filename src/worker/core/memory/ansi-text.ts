@@ -4,7 +4,8 @@
  * the call into a TextDecoder costs more than the characters.
  */
 import { asBufferSource } from '../../../dom-buffer';
-import { EmulatorConfig, getCodePageDecoder, isSingleByteCodePage } from '../emulator-config-manager';
+import { doubleBytePage } from '../double-byte-page';
+import { EmulatorConfig, encodeAnsiString, getCodePageDecoder, isSingleByteCodePage } from '../emulator-config-manager';
 import { Mem } from './mem-accessor';
 
 /** From this length on the native decoder is faster than the table. */
@@ -58,6 +59,41 @@ export function readAnsi(ptr: number, limit: number): string {
 export function readAnsiBytes(ptr: number, limit: number): Uint8Array | null {
     const end = Mem.cStringEnd(ptr, limit);
     return end > ptr ? Mem.readBytes(ptr, end - ptr) : null;
+}
+
+/**
+ * As MultiByteToWideChar reads the bytes: what is no character of the page becomes its default one.
+ * `decodeAnsi` keeps such bytes, so that the text can go back to the program as it came.
+ */
+export function convertFromAnsi(bytes: Uint8Array, codePage: number): string {
+    return doubleBytePage(codePage)?.decode(bytes) ?? getCodePageDecoder(codePage).decode(asBufferSource(bytes));
+}
+
+/** How many of the first `limit` bytes are whole characters: a character that does not fit is left out. */
+export function wholeAnsi(bytes: Uint8Array, limit: number, codePage = EmulatorConfig.getInstance().ansiCodePage): number {
+    if (limit >= bytes.length) return bytes.length;
+    if (limit <= 0) return 0;
+    const page = doubleBytePage(codePage);
+    if (page) return page.wholeCharacters(bytes, limit);
+    if (codePage === 65001) while (limit > 0 && (bytes[limit]! & 0xC0) === 0x80) limit--;
+    return limit;
+}
+
+/** The first characters of `text` that take at most `limit` bytes. */
+export function encodeAnsiWithin(text: string, limit: number, codePage = EmulatorConfig.getInstance().ansiCodePage): Uint8Array {
+    const bytes = encodeAnsiString(text, codePage);
+    return bytes.subarray(0, wholeAnsi(bytes, limit, codePage));
+}
+
+/** `bytes` without the half of a character that a count of bytes can leave at the end. */
+export function withoutHalf(bytes: Uint8Array, codePage = EmulatorConfig.getInstance().ansiCodePage): Uint8Array {
+    return doubleBytePage(codePage)?.endsInHalf(bytes) ? bytes.subarray(0, -1) : bytes;
+}
+
+/** How many bytes each unit of decoded text takes; null when it is always one. */
+export function ansiUnitSizes(text: string, codePage = EmulatorConfig.getInstance().ansiCodePage): number[] | null {
+    const page = doubleBytePage(codePage);
+    return page && Array.from({ length: text.length }, (_, i) => page.codes[text.charCodeAt(i)]! > 0xFF ? 2 : 1);
 }
 
 const BYTE_UNITS = Uint16Array.from({ length: 256 }, (_, i) => i);

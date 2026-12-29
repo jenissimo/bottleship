@@ -31,7 +31,7 @@ import { System } from "../core/system";
 import { isValidAddress } from "../core/memory/address-guard";
 import { borrowGuestMemory } from "../core/memory/guest-memory";
 import { Gsm610Decoder, GSM610_WAV49_BLOCK_BYTES, GSM610_WAV49_SAMPLES_PER_BLOCK } from "../core/audio/directmusic/gsm610";
-import { encodeAnsi } from "./codepage-utils";
+import { encodeAnsiWithin } from "../core/memory/ansi-text";
 import { savestateParticipants, savestatesEnabled, stateKeys, type FieldPolicy } from "../savestate/participant";
 import type { SaveValue } from "../savestate/value-codec";
 import { reportSoundFailure } from "../core/audio/host-audio";
@@ -472,8 +472,7 @@ export class Msacm32 implements IModule {
     }
 
     private writeFixedAnsi(mem: Uint8Array, ptr: number, chars: number, text: string): void {
-        const bytes = encodeAnsi(text);
-        const n = Math.min(bytes.length, chars - 1);
+        const bytes = encodeAnsiWithin(text, chars - 1), n = bytes.length;
         for (let i = 0; i < n; i++) mem[ptr + i] = bytes[i]!;
         for (let i = n; i < chars; i++) mem[ptr + i] = 0;
     }

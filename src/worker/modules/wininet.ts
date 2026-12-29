@@ -4,7 +4,7 @@ import { ThunkImplementation } from "../core/thunking/thunk-dispatcher";
 import { Logger, LogCategory } from "../core/logger";
 import { Mem } from "../core/memory/mem-accessor";
 import { System } from "../core/system";
-import { decodeAnsiString, encodeAnsiString, getAnsiCodePage } from "./codepage-utils";
+import { decodeAnsiString, getAnsiCodePage, writeAnsiToGuest } from "./codepage-utils";
 
 // WinInet error codes
 const ERROR_INTERNET_INVALID_URL         = 12005;
@@ -74,11 +74,7 @@ function writeGuestStringA(mem: Uint8Array, ptr: number, str: string, maxLen: nu
     if (!ptr || maxLen <= 0) return 0;
     // Encode with the active ANSI code page (was UTF-8, which round-tripped every
     // byte >= 0x80 to a different, longer sequence than readGuestStringA decoded).
-    const encoded = encodeAnsiString(str, getAnsiCodePage());
-    const copyLen = Math.min(encoded.length, maxLen - 1);
-    for (let i = 0; i < copyLen; i++) mem[ptr + i] = encoded[i]!;
-    mem[ptr + copyLen] = 0;
-    return copyLen + 1;
+    return writeAnsiToGuest(mem, ptr, str, maxLen) + 1;
 }
 
 /** Percent-encode characters not allowed in URLs (ASCII safe subset). */

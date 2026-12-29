@@ -1064,22 +1064,23 @@ export class Advapi32 implements IModule {
             }
 
             const name = subKeys[dwIndex] ?? "";
-            const requiredChars = name.length;
+            const required = encodeAnsi(name).length;
             const bufChars = Mem.readUint32(lpcName);
             if (bufChars === null) {
                 return { value: 998, stackCleanup: 32 }; // ERROR_NOACCESS
             }
-            Mem.writeUint32(lpcName, requiredChars);
 
             if (!lpName || lpName + Math.max(bufChars, 1) > mem.length || !isValidAddress(mem, lpName, Math.max(bufChars, 1), "rw")) {
                 return { value: 87, stackCleanup: 32 };
             }
 
-            if (bufChars <= requiredChars) {
+            // The count keeps its value when the name does not fit.
+            if (bufChars <= required) {
                 return { value: 234, stackCleanup: 32 }; // ERROR_MORE_DATA
             }
 
             writeAnsi(mem, lpName, name, bufChars);
+            Mem.writeUint32(lpcName, required);
 
             if (lpClass && lpcClass && isValidAddress(mem, lpcClass, 4, "rw")) {
                 Mem.writeUint32(lpcClass, 0);
@@ -1118,7 +1119,6 @@ export class Advapi32 implements IModule {
 
             const name = subKeys[dwIndex] ?? "";
             const bufChars = Mem.readUint32(lpcName) ?? 0;
-            Mem.writeUint32(lpcName, name.length);
 
             if (!lpName || !isValidAddress(mem, lpName, Math.max(bufChars, 1) * 2, "rw"))
                 return { value: 87, stackCleanup: 32 };
@@ -1127,6 +1127,7 @@ export class Advapi32 implements IModule {
                 return { value: 234, stackCleanup: 32 }; // ERROR_MORE_DATA
 
             writeWide(mem, lpName, name, bufChars);
+            Mem.writeUint32(lpcName, name.length);
 
             if (lpClass && lpcClass && isValidAddress(mem, lpcClass, 4, "rw")) {
                 Mem.writeUint32(lpcClass, 0);
@@ -1162,7 +1163,7 @@ export class Advapi32 implements IModule {
             }
 
             const name = subKeys[dwIndex] ?? "";
-            if (cchName <= name.length) {
+            if (cchName <= encodeAnsi(name).length) {
                 return { value: 234, stackCleanup: 16 }; // ERROR_MORE_DATA
             }
 
@@ -1203,7 +1204,7 @@ export class Advapi32 implements IModule {
 
             const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
             const str = String(value.data);
-            const requiredSize = str.length + 1; // null terminator
+            const requiredSize = encodeAnsi(str).length + 1; // null terminator
 
             if (lpcbValue && isValidAddress(mem, lpcbValue, 4, "rw")) {
                 const bufSize = view.getInt32(lpcbValue, true);
@@ -1240,18 +1241,6 @@ export class Advapi32 implements IModule {
             const entry = values[dwIndex];
             const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
 
-            // Write value name
-            if (lpcchValueName && lpcchValueName + 4 <= mem.length) {
-                const bufChars = view.getUint32(lpcchValueName, true);
-                const nameLen = entry.name.length;
-                view.setUint32(lpcchValueName, nameLen, true);
-                if (lpValueName && bufChars > nameLen) {
-                    writeAnsi(mem, lpValueName, entry.name, bufChars);
-                } else if (lpValueName) {
-                    return { value: 234, stackCleanup: 32 }; // ERROR_MORE_DATA
-                }
-            }
-
             // Write type
             if (lpType && lpType + 4 <= mem.length) {
                 const typeCode = entry.type === "REG_DWORD" ? 4 : entry.type === "REG_BINARY" ? 3 : entry.type === "REG_MULTI_SZ" ? 7 : 1;
@@ -1284,6 +1273,15 @@ export class Advapi32 implements IModule {
                 }
             }
 
+            // The name is last: the caller tries again with the count that it passed.
+            if (lpcchValueName && lpcchValueName + 4 <= mem.length) {
+                const bufChars = view.getUint32(lpcchValueName, true);
+                const nameLen = encodeAnsi(entry.name).length;
+                if (lpValueName && bufChars <= nameLen) return { value: ERROR_MORE_DATA, stackCleanup: 32 };
+                view.setUint32(lpcchValueName, nameLen, true);
+                if (lpValueName) writeAnsi(mem, lpValueName, entry.name, bufChars);
+            }
+
             return { value: 0, stackCleanup: 32 };
         };
 
@@ -1307,18 +1305,6 @@ export class Advapi32 implements IModule {
 
             const entry = values[dwIndex];
             const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-
-            // Write value name (wide)
-            if (lpcchValueName && lpcchValueName + 4 <= mem.length) {
-                const bufChars = view.getUint32(lpcchValueName, true);
-                const nameLen = entry.name.length;
-                view.setUint32(lpcchValueName, nameLen, true);
-                if (lpValueName && bufChars > nameLen) {
-                    writeWide(mem, lpValueName, entry.name, bufChars);
-                } else if (lpValueName) {
-                    return { value: 234, stackCleanup: 32 }; // ERROR_MORE_DATA
-                }
-            }
 
             // Write type
             if (lpType && lpType + 4 <= mem.length) {
@@ -1357,6 +1343,15 @@ export class Advapi32 implements IModule {
                     }
                     mem.set(dataBytes, lpData);
                 }
+            }
+
+            // The name is last: the caller tries again with the count that it passed.
+            if (lpcchValueName && lpcchValueName + 4 <= mem.length) {
+                const bufChars = view.getUint32(lpcchValueName, true);
+                const nameLen = entry.name.length;
+                if (lpValueName && bufChars <= nameLen) return { value: ERROR_MORE_DATA, stackCleanup: 32 };
+                view.setUint32(lpcchValueName, nameLen, true);
+                if (lpValueName) writeWide(mem, lpValueName, entry.name, bufChars);
             }
 
             return { value: 0, stackCleanup: 32 };

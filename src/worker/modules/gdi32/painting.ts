@@ -13,6 +13,7 @@ import { Marshaler } from '../../core/memory/marshaler';
 import { Logger, LogCategory } from '../../core/logger';
 import { profiler } from '../../core/profiler';
 import { EmulatorConfig } from '../../core/emulator-config-manager';
+import { ansiUnitSizes } from '../../core/memory/ansi-text';
 import { SystemResourceProvider } from '../../core/resources/system-resource-provider';
 import { toPlainGuestMemory } from '../../core/memory/guest-memory';
 import { LOGPEN_OFFSETS, LOGPEN_SIZE, STOCK_NULL_BRUSH, colorToCss, getStockObject, isStockObject } from './gdi-objects';
@@ -2224,13 +2225,14 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
         }
 
         const cx = text.length > 0 ? cum[text.length - 1] : 0;
-        // fitCount = how many leading chars fit within nMaxExtent
-        let fitCount = text.length;
+        // Both bytes of a character have the width up to its end.
+        const sizes = ansiUnitSizes(text);
+        const extents = sizes ? cum.flatMap((width, i) => sizes[i] === 2 ? [width, width] : [width]) : cum;
+        // fitCount = how many leading bytes fit within nMaxExtent
+        let fitCount = extents.length;
         if (nMaxExtent > 0) {
             fitCount = 0;
-            for (let i = 0; i < text.length; i++) {
-                if (cum[i] <= nMaxExtent) fitCount = i + 1; else break;
-            }
+            while (fitCount < extents.length && extents[fitCount]! <= nMaxExtent) fitCount++;
         }
         Logger.verbose(LogCategory.GDI32, `GetTextExtentExPointA: '${text}' cx=${cx} fit=${fitCount}`);
 
@@ -2239,8 +2241,8 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
             view.setInt32(lpnFit, fitCount, true);
         }
         if (lpDx) {
-            for (let i = 0; i < text.length; i++) {
-                view.setInt32(lpDx + i * 4, cum[i], true);
+            for (let i = 0; i < extents.length; i++) {
+                view.setInt32(lpDx + i * 4, extents[i]!, true);
             }
         }
         if (lpSize) {

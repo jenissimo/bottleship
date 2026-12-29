@@ -1,3 +1,4 @@
+import { ansiUnitSizes } from '../../core/memory/ansi-text';
 import { Mem } from '../../core/memory/mem-accessor';
 import { System } from '../../core/system';
 import { decodeAnsiString, getAnsiCodePage } from '../codepage-utils';
@@ -49,10 +50,14 @@ export function extTextOut(args: number[], wide: boolean): number {
         const previousAlign = state.textAlign;
         state.textAlign &= ~1;
         try {
-            for (let i = 0; i < text.length; i++) {
+            // The spacing of an ANSI text is per byte.
+            const sizes = wide || indexed ? null : ansiUnitSizes(text);
+            for (let i = 0, at = 0; i < text.length; i++) {
                 if (!gdi.textOut(hdc, x, y, text[i])) return 0;
-                x += advances[i * (paired ? 2 : 1)];
-                if (paired) y += advances[i * 2 + 1];
+                for (const end = at + (sizes?.[i] ?? 1); at < end; at++) {
+                    x += advances[at * (paired ? 2 : 1)] ?? 0;
+                    if (paired) y += advances[at * 2 + 1] ?? 0;
+                }
             }
         } finally { state.textAlign = previousAlign; }
         if (updatePosition) gdi.setCurrentPosition(hdc, x, y);

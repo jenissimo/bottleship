@@ -287,12 +287,13 @@ describe("LCMapStringW uses Win32 simple case mapping", () => {
         });
     }
 
-    test("dotted capital I takes its simple lowercase, not the two-char full mapping", () => {
+    // Windows leaves it alone without LCMAP_LINGUISTIC_CASING; toLowerCase() makes two characters of it.
+    test("dotted capital I has no lowercase", () => {
         const r = compare("LCMapStringW",
             (m) => putWide(m, SRC, "İ"),
             [0x409, 0x100, SRC, -1, DST, 8]);
         expect(r.slow).toBe(2);
-        expect(new DataView(r.slowMem.buffer).getUint16(DST, true)).toBe(0x0069);
+        expect(new DataView(r.slowMem.buffer).getUint16(DST, true)).toBe(0x0130);
         expect(r.fast).toBe(r.slow);
     });
 

@@ -9,7 +9,7 @@ import { Logger, LogCategory } from '../../core/logger';
 import { Marshaler } from '../../core/memory/marshaler';
 import { windows } from './shared-state';
 import { findResourceInPE } from '../kernel32/resource';
-import { encodeAnsi, readAnsiFromGuest } from '../codepage-utils';
+import { readAnsiFromGuest, writeAnsiToGuest } from '../codepage-utils';
 import { isValidUserAddress } from '../../core/memory/address-guard';
 import { System } from '../../core/system';
 
@@ -567,17 +567,10 @@ export function createMenuExports(): Record<string, ThunkImplementation> {
             return 0;
         }
 
-        if (lpString && cchMax > 0) {
-            const text = item.text;
-            const encoded = encodeAnsi(text);
-            const writeLen = Math.min(encoded.length, cchMax - 1);
-            mem.set(encoded.subarray(0, writeLen), lpString);
-            mem[lpString + writeLen] = 0;
-            Logger.verbose(LogCategory.USER32,
-                `GetMenuStringA(0x${hMenu.toString(16)}, ${uIDItem}) -> "${text.slice(0, writeLen)}"`);
-            return writeLen;
-        }
-        return 0;
+        // Without a buffer it answers with the number of characters.
+        if (!lpString || cchMax <= 0) return item.text.length;
+        Logger.verbose(LogCategory.USER32, `GetMenuStringA(0x${hMenu.toString(16)}, ${uIDItem}) -> "${item.text}"`);
+        return writeAnsiToGuest(mem, lpString, item.text, cchMax);
     };
 
     exports['LoadMenuA'] = (ctx, mem, args) => {

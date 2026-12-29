@@ -403,7 +403,7 @@ export function handleRichEditMessage(
             if (!isValidAddress(buffer, bytes.length + 1, 'rw')) return 0;
             if (bytes.length) Mem.writeBytes(buffer, bytes);
             Mem.writeUint8(buffer + bytes.length, 0);
-            return slice.length;
+            return bytes.length;
         }
 
         case EM_LINESCROLL:
