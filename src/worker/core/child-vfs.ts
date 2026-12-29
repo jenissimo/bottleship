@@ -368,6 +368,7 @@ export function createChildVfsClient(
         if (changed !== null) publishContentChange(changed);
         if (response.error) throw new Error(response.error);
         const value = response.value;
+        if (value && (method === 'deleteFile' || method === 'replaceFile')) local.mapped?.gone(String(args[0]));
         if (value && typeof value === 'object' && 'childHandle' in value) {
             Object.defineProperty(value, 'position', {
                 get: () => call('tell', [value]),
@@ -390,6 +391,7 @@ export function createChildVfsClient(
         const out = new Uint8Array(total);
         let offset = 0;
         for (const chunk of chunks) { out.set(chunk, offset); offset += chunk.length; }
+        if (total) local.mapped?.overlay(handle.path, handle.position - total, out);
         return out;
     };
     const write = (handle: VfsFileHandle, data: Uint8Array): number => {
@@ -400,6 +402,7 @@ export function createChildVfsClient(
             total += written;
             if (written < size) break;
         }
+        if (total > 0) local.mapped?.written(handle, handle.position - total, data.subarray(0, total));
         return total;
     };
     const overrides: Record<string, unknown> = {

@@ -70,6 +70,16 @@ export interface VfsFileHandle {
     keepsWriteTime?: boolean;
 }
 
+/** Files in the memory of the program, which has to agree with them. */
+export interface MappedFiles {
+    /** Puts what the program has changed in memory over `bytes`, which were read at `position`. */
+    overlay(path: string, position: number, bytes: Uint8Array): void;
+    /** `by` has written `bytes` at `position`. */
+    written(by: VfsFileHandle, position: number, bytes: Uint8Array): void;
+    /** The file is deleted, or another one has got its name. */
+    gone(path: string): void;
+}
+
 /**
  * Direct children of one ROM directory, in ROM index order. Parallel arrays (DOD):
  * `keys` is the romIndex key for a file or the lowercase directory path for a
@@ -305,6 +315,9 @@ function censusAsync(path: string, bytes: number, ms: number, pos: number, sizeO
 }
 
 export class VirtualFileSystem {
+    /** Set while the program has a file mapped. */
+    // @participant(resources)
+    mapped: MappedFiles | null = null;
     private romArchive: ZipArchive | null = null;
     private romPrefix = "assets";
     private readonly ROM_CACHE_MAX_BYTES = 256 * 1024 * 1024; // 256MB LRU cache
@@ -1284,6 +1297,7 @@ export class VirtualFileSystem {
         const previousPolicy = enterIoReadPolicy(policy);
         let n: number | null;
         try { n = this.readIntoSyncInner(handle, target, targetOffset, length); } finally { restoreIoReadPolicy(previousPolicy); }
+        if (n && this.mapped) this.mapped.overlay(handle.path, pos, target.subarray(targetOffset, targetOffset + n));
         censusSync(handle.path, n ?? 0, performance.now() - t0, this.lastSyncArm, n !== null,
             pos, this.censusSizeOf);
         return n;
@@ -1361,7 +1375,9 @@ export class VirtualFileSystem {
                     const data = await this.readLocked(handle, chunk, generation);
                     this.checkMount(generation);
                     if (data.length === 0) break;
-                    currentTarget().set(data, targetOffset + totalRead);
+                    const to = currentTarget(), start = targetOffset + totalRead;
+                    to.set(data, start);
+                    this.mapped?.overlay(handle.path, startPos + totalRead, to.subarray(start, start + data.length));
                     totalRead += data.length;
                     if (data.length < chunk) break;
                 }
@@ -1435,7 +1451,7 @@ export class VirtualFileSystem {
             if (written < 0) return -1;
             if (handle.source === "rom") handle.source = "overlay";
             this.bumpEpochOf(handle);
-            if (written > 0) this.publishWrite(handle, sizeBefore, offset + written);
+            if (written > 0) this.publishWrite(handle, sizeBefore, offset, data.subarray(0, written));
             // Harness fileWritten event (gated — this is the hot guest-write path).
             if (harnessBus.fileEvents && written > 0) harnessBus.emit("fileWritten", { path: handle.path, offset, length: written, sync: true });
             if (appendOnly) this.setPosition(handle, offset, 0);
@@ -1480,7 +1496,7 @@ export class VirtualFileSystem {
             this.checkMount(generation);
             this.bumpEpochOf(handle);
             const writeTime = performance.now() - writeStart;
-            if (written > 0) this.publishWrite(handle, sizeBefore, offset + written);
+            if (written > 0) this.publishWrite(handle, sizeBefore, offset, payload.subarray(0, written));
             if (harnessBus.fileEvents && written > 0) harnessBus.emit("fileWritten", { path: handle.path, offset, length: written, sync: false });
             if (appendOnly) this.setPosition(handle, offset, 0);
             this.advanceCursor(handle, written);
@@ -1495,9 +1511,11 @@ export class VirtualFileSystem {
     }
 
     /** A write always changes the last-write time; it changes the size only past the old EOF. */
-    private publishWrite({ path, keepsWriteTime }: VfsFileHandle, sizeBefore: number, end: number): void {
+    private publishWrite(handle: VfsFileHandle, sizeBefore: number, offset: number, bytes: Uint8Array): void {
+        const { path, keepsWriteTime } = handle;
+        this.mapped?.written(handle, offset, bytes);
         if (!keepsWriteTime) this.noteWritten(path, false);
-        publishFsChange(path, FILE_NOTIFY_CHANGE_LAST_WRITE | (end > sizeBefore ? FILE_NOTIFY_CHANGE_SIZE : 0));
+        publishFsChange(path, FILE_NOTIFY_CHANGE_LAST_WRITE | (offset + bytes.length > sizeBefore ? FILE_NOTIFY_CHANGE_SIZE : 0));
     }
 
     /** The write time of a file is now, and with `made` every time of it. */
@@ -1540,6 +1558,7 @@ export class VirtualFileSystem {
         const generation = this.mountVersion;
         if (!await overlay.replaceFile(full, bytes, overwrite)) return false;
         this.checkMount(generation);
+        this.mapped?.gone(full);
         this.bumpWindowEpoch(full);
         this.clearRomWhiteout(full);
         if (existsInRom) overlay.markShadowed(full);
@@ -1582,6 +1601,7 @@ export class VirtualFileSystem {
         const generation = this.mountVersion;
         const deletedOverlay = await this.overlay.deleteFile(full);
         this.checkMount(generation);
+        if (hasRomFile || deletedOverlay) this.mapped?.gone(full);
         if (hasRomFile) {
             this.romWhiteouts.add(rel);
             publishFsChange(full, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_REMOVED);

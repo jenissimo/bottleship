@@ -4,7 +4,7 @@ import {
     ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_FILENAME_EXCED_RANGE, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
     ERROR_NO_SYSTEM_RESOURCES, ERROR_NOACCESS, ERROR_NOT_OWNER, ERROR_TOO_MANY_POSTS,
 } from "../../core/thunking/thunk-errors";
-import { namedObjects, type NamedObjectKind, type NamedObjectSpec } from "../../modules/kernel32/named-objects";
+import { namedObjects, sessionName, type NamedObjectKind, type NamedObjectSpec } from "../../modules/kernel32/named-objects";
 import { ansiAndWide, fail, readHandle, readText, type Guest, type GuestMemory, type SharedExports } from "../guest";
 import { applyInheritance, markInheritable } from "./security-attributes";
 
@@ -14,8 +14,10 @@ const CREATE_EVENT_MANUAL_RESET = 1, CREATE_EVENT_INITIAL_SET = 2;
 const CREATE_MUTEX_INITIAL_OWNER = 1;
 
 /** Undefined for a name that is too long. As in Wine, MAX_PATH is the limit of the A functions only. */
-const readName = (memory: GuestMemory, name: number, wide: boolean): string | undefined =>
-    name ? readText(memory, name, wide, wide ? undefined : MAX_PATH) : "";
+function readName(memory: GuestMemory, name: number, wide: boolean): string | undefined {
+    const given = name ? readText(memory, name, wide, wide ? undefined : MAX_PATH) : "";
+    return given && sessionName(given);
+}
 
 /** Opens the object that has the name already, or makes a new one. */
 function create(guest: Guest, attributes: number, pName: number, wide: boolean, spec: Omit<NamedObjectSpec, "name">, make: () => number): number {

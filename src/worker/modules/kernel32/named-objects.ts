@@ -20,6 +20,9 @@
 const KINDS = ['event', 'mutex', 'semaphore'] as const;
 export type NamedObjectKind = typeof KINDS[number];
 
+/** The name of an object without the directory of the session, which is where a name without one is. */
+export const sessionName = (name: string): string => name.startsWith('Local\\') ? name.slice(6) : name;
+
 export type ReleaseResult = 'not-named' | 'still-open' | 'destroyed';
 
 /** Create-time shape of a named object, kept so the name can be re-materialized in a
@@ -67,13 +70,16 @@ class NamedObjectRegistry {
     // Reverse index: every handle value that currently references a named entry.
     private byHandle = new Map<number, NamedEntry>();
 
+    /** The names of file mappings, which take part in the namespace but not in the counting of handles. */
+    readonly sections = new Set<string>();
+
     private keyOf(kind: NamedObjectKind, name: string): string {
         return `${kind}\0${name}`;
     }
 
     /** Objects of all kinds share one namespace, so a taken name makes Create* and Open* of another kind fail. */
     isTaken(name: string): boolean {
-        return KINDS.some(kind => this.byKey.has(this.keyOf(kind, name))) || this.session?.kindOf(name) !== undefined;
+        return this.sections.has(name) || KINDS.some(kind => this.byKey.has(this.keyOf(kind, name))) || this.session?.kindOf(name) !== undefined;
     }
 
     /** Peek an existing entry without changing its refcount. */
@@ -163,7 +169,7 @@ class NamedObjectRegistry {
     restoreState(entries: ReadonlyArray<NamedObjectSpec & { handle: number; refCount: number }>): void {
         this.reset();
         for (const saved of entries) {
-            const entry: NamedEntry = { ...saved };
+            const entry: NamedEntry = { ...saved, name: sessionName(saved.name) };
             this.byKey.set(this.keyOf(entry.kind, entry.name), entry);
             this.byHandle.set(entry.handle >>> 0, entry);
         }
