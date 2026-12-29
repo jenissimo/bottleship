@@ -89,7 +89,6 @@ export function measureMnemonicText(
     return ctx.measureText(parseMnemonicText(raw, processPrefix).display).width;
 }
 
-/** GDI TEXTMETRIC fields the control painters lay text out with. */
 /** The lines that DrawText makes of a text with DT_EDITCONTROL | DT_WORDBREAK | DT_EXPANDTABS: a word that is too long is cut. */
 export function wrapEditText(text: string, maxWidth: number, widthOf: (line: string) => number): string[] {
     const lines: string[] = [];
@@ -110,6 +109,7 @@ export function wrapEditText(text: string, maxWidth: number, widthOf: (line: str
     return lines;
 }
 
+/** GDI TEXTMETRIC fields the control painters lay text out with. */
 export interface GdiTextMetrics {
     /** tmAscent — baseline offset from the top of the text cell. */
     ascent: number;

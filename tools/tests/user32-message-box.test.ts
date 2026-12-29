@@ -16,6 +16,7 @@ import { createWindowExports } from "../../src/worker/modules/user32/window";
 import { installUser32WindowObservers } from "../../src/worker/modules/user32/window-observers";
 import { wrapEditText } from "../../src/worker/modules/win32-text";
 import { pendingMessageBoxes, resetMessageBoxes, resolveMessageBox } from "../../src/worker/runtime/dialog-bridge";
+import { TimeService } from "../../src/worker/runtime/time";
 import { WindowManager } from "../../src/worker/runtime/windowing/window-manager";
 import { layoutMessageBox, messageBoxCopy, type MessageBoxMeasure } from "../../src/worker/winapi/user32/message-box";
 import { progress, waitOn } from "./helpers/progress-wait";
@@ -291,10 +292,13 @@ describe("the answer", () => {
 
     test("MessageBoxTimeout", async () => {
         write(TEXT, "Hi");
+        let now = 5000;
+        spies.push(spyOn(TimeService.getInstance(), "nowMs").mockImplementation(() => now) as never);
         for (const [type, expected] of [[4, 32000], [0, 1]] as const) {
             returned = undefined;
             start("MessageBoxTimeoutA", 0, TEXT, 0, type, 0, 20);
             answer();
+            now += 20;
             expect(await result()).toBe(expected);
         }
     });
