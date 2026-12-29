@@ -14,6 +14,7 @@ import {
     GL_LUMINANCE,
     GL_LUMINANCE_ALPHA,
     GL_RED,
+    GL_RG,
     GL_RGB,
     GL_RGBA,
     GL_UNSIGNED_BYTE,
@@ -1052,6 +1053,7 @@ export function decodeOpenGLPixelsToRgba8(
             srcBpp = 3;
             break;
         case GL_LUMINANCE_ALPHA:
+        case GL_RG:
             srcBpp = 2;
             break;
         default:
@@ -1137,6 +1139,11 @@ export function decodeOpenGLPixelsToRgba8(
                     rgba[dstOff + 3] = mem[srcOff + 1];
                     break;
                 }
+                case GL_RG:
+                    rgba[dstOff] = mem[srcOff];
+                    rgba[dstOff + 1] = mem[srcOff + 1];
+                    rgba[dstOff + 3] = 255;
+                    break;
                 default:
                     rgba[dstOff] = mem[srcOff];
                     rgba[dstOff + 1] = mem[srcOff + 1];

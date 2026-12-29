@@ -10,7 +10,7 @@ import { elemSize, guestViews, type GuestViews } from "./client-arrays";
 import {
     GL_ALPHA_TEST, GL_BLEND, GL_CULL_FACE, GL_CW, GL_DEPTH_TEST, GL_FRONT, GL_FRONT_AND_BACK, GL_INVALID_ENUM, GL_INVALID_OPERATION,
     GL_LINE, GL_LINE_LOOP, GL_NEVER, GL_POLYGON, GL_POLYGON_OFFSET_FILL, GL_RENDER, GL_SCISSOR_TEST, GL_STENCIL_TEST, GL_TRIANGLE_FAN,
-    GL_COMPRESSED_RGB_S3TC_DXT1_EXT, GL_TRIANGLES, GL_UNSIGNED_BYTE, GL_UNSIGNED_INT, GL_UNSIGNED_SHORT,
+    GL_TRIANGLES, GL_UNSIGNED_BYTE, GL_UNSIGNED_INT, GL_UNSIGNED_SHORT,
 } from "./constants";
 import {
     boundTextureStorageId, CF_ALPHA_REF, CF_DEPTH_RANGE_FAR, CF_DEPTH_RANGE_NEAR, CF_PROGRAM_BLEND_COLOR, CI_FLAGS, CI_PROGRAM_BASE,
@@ -20,11 +20,10 @@ import {
     CI_VP_X, CI_VP_Y, CMD_F32, CMD_I32, DF_ALPHA_TEST, DF_SCISSOR, DF_STENCIL_TEST, GLDrawCommandType, type OpenGLContext,
 } from "./context";
 import { BUFFER_PADDING, FRAME_BYTES, UNIFORM_ALIGNMENT, type GLFrameData } from "./frame-data";
-import { TEXTURE_FLAG } from "./glsl/helpers";
 import { fail, MAX_VERTEX_ATTRIBS, type GLBuffer } from "./objects";
 import { packVertexInput, PipelineFlag, PipelineWord, Topology } from "./pipeline-key";
 import { assembledCount, assembleIndices } from "./primitive-indices";
-import { sidesOf, TextureTarget, type GLTextureObject } from "./texture-object";
+import { samplingFlags, TextureTarget } from "./texture-object";
 import type { GLExecutable } from "./uniforms";
 import { inputs, inputsOf, layOutStreams, MAX_ARRAY_STREAMS, streams, writeLastStream, type ProgramInput } from "./vertex-streams";
 
@@ -135,15 +134,6 @@ function describeState(ctx: OpenGLContext, executable: GLExecutable, topology: T
     if (enableFlags.has(GL_VERTEX_PROGRAM_TWO_SIDE)) flags |= PipelineFlag.TWO_SIDED;
     if (ctx.depthRangeNear > ctx.depthRangeFar) flags |= PipelineFlag.DEPTH_REVERSED;
     key[PipelineWord.FLAGS] = flags;
-}
-
-/** Red, green, blue, 1. */
-const OPAQUE = TEXTURE_FLAG.swizzle | (0 | 1 << 3 | 2 << 6 | 5 << 9) << TEXTURE_FLAG.swizzleShift;
-
-/** What a sampler has to do that the texture and the sampler of the GPU do not. */
-function samplingFlags(texture: GLTextureObject | undefined): number {
-    // The blocks of this format can give alpha 0 where RGB has none.
-    return texture?.images[texture.baseLevel * sidesOf(texture.target)]?.internalFormat === GL_COMPRESSED_RGB_S3TC_DXT1_EXT ? OPAQUE : 0;
 }
 
 /** Fills the key and returns its length. The textures are linked already. */

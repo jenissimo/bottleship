@@ -12,7 +12,7 @@ import {
     type GLTexGenState, type GLTextureUnit, type OpenGLContext,
 } from "./context";
 import type { TexelLayout } from "./texel-layout";
-import { createTexture, nextTextureVersion, TextureTarget, type GLTextureImage, type GLTextureObject } from "./texture-object";
+import { createTexture, nextTextureVersion, RGBA_ORDER, TextureTarget, type GLTextureImage, type GLTextureObject } from "./texture-object";
 import type { GLCvaAttrib, GLCvaState } from "./client-arrays";
 import { prebakeDisplayList } from "./lists";
 import { captureImmediateMaterials, restoreImmediateMaterials, resetImmediateMaterials, type ImmediateMaterialSnapshot } from "./lighting";
@@ -203,6 +203,7 @@ export const GL_TEXTURE_FIELDS = {
     maxLevel: "save",
     minLod: "save",
     maxLod: "save",
+    swizzle: "save",
     version: "derive",
 } as const satisfies Record<keyof GLTextureObject, FieldPolicy>;
 
@@ -385,12 +386,19 @@ function withDoublesAsDwords(commands: SaveValue): SaveValue {
     }) as unknown as SaveValue;
 }
 
+/** Version 13 sampled every texture in the order of its components. */
+export function migrateUnswizzled(state: SaveValue): SaveValue {
+    const saved = state as unknown as OpenGLSavedState;
+    const textures = (saved.context.textures as [number, Record<string, SaveValue>][]).map(([id, texture]) => [id, { ...texture, swizzle: RGBA_ORDER }]);
+    return { ...saved, context: { ...saved.context, textures } } as unknown as SaveValue;
+}
+
 /** Version 12 had two sets of texture coordinates and one texture matrix, and neither secondary colours nor fog coordinates. */
 export function migrateTwoCoordinateSets(state: SaveValue): SaveValue {
     const saved = state as unknown as OpenGLSavedState;
     const { textureStack, ...context } = saved.context;
     const coordinates = context.currentTexCoord as Float32Array[];
-    return {
+    return migrateUnswizzled({
         ...saved,
         context: {
             ...context,
@@ -399,7 +407,7 @@ export function migrateTwoCoordinateSets(state: SaveValue): SaveValue {
             currentTexCoord: [...coordinates, ...Array.from({ length: MAX_TEXTURE_COORDS - coordinates.length }, createTexCoord)],
             currentSecondaryColor: new Float32Array([0, 0, 0, 1]), currentFogCoord: 0,
         },
-    } as unknown as SaveValue;
+    } as unknown as SaveValue);
 }
 
 /** Version 11 had one binding for all targets and drew only from 2D textures, all of them RGBA8. */

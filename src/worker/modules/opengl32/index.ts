@@ -30,7 +30,7 @@ import { savestateParticipants, savestatesEnabled } from "../../savestate/partic
 import type { SaveValue } from "../../savestate/value-codec";
 import {
     OPENGL32_SCHEMA, captureOpenGL, createRestoreDebt, migrateBakedLists, migrateSharedSides, migrateSingleImages, migrateSingleTarget, migrateTwoCoordinateSets,
-    migrateWithoutObjects, migrateWithoutOffers, prepareOpenGL, restoreOpenGL, settleRestoreDebt,
+    migrateUnswizzled, migrateWithoutObjects, migrateWithoutOffers, prepareOpenGL, restoreOpenGL, settleRestoreDebt,
     type OpenGLSavedState,
 } from "./savestate";
 
@@ -44,7 +44,7 @@ export class OpenGL32 implements IModule {
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'opengl32', version: 13, order: 59, covers: ['opengl32', 'glu32'], schema: OPENGL32_SCHEMA as unknown as SaveValue,
+            id: 'opengl32', version: 14, order: 59, covers: ['opengl32', 'glu32'], schema: OPENGL32_SCHEMA as unknown as SaveValue,
             migrations: {
                 4: { schemaHash: 'd6f14fb250731270', migrate: migrateWithoutOffers },
                 5: { schemaHash: '2ca1f5508ce65350', migrate: migrateWithoutOffers },
@@ -56,6 +56,7 @@ export class OpenGL32 implements IModule {
                 10: { schemaHash: 'fb415f824edae212', migrate: migrateSingleImages },
                 11: { schemaHash: 'f314dee905f5052d', migrate: migrateSingleTarget },
                 12: { schemaHash: 'dcdaf96f8bb64f75', migrate: migrateTwoCoordinateSets },
+                13: { schemaHash: 'ee5c1c14b12b1fea', migrate: migrateUnswizzled },
             },
             prepare: () => prepareOpenGL(this.context),
             capture: (io) => {

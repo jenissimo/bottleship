@@ -4,9 +4,10 @@
  */
 
 import {
-    GL_LINEAR, GL_NEAREST, GL_NEAREST_MIPMAP_LINEAR, GL_REPEAT, GL_TEXTURE_1D, GL_TEXTURE_2D, GL_TEXTURE_3D, GL_TEXTURE_CUBE_MAP,
+    GL_COMPRESSED_RGB_S3TC_DXT1_EXT, GL_LINEAR, GL_NEAREST, GL_NEAREST_MIPMAP_LINEAR, GL_REPEAT, GL_TEXTURE_1D, GL_TEXTURE_2D, GL_TEXTURE_3D, GL_TEXTURE_CUBE_MAP,
     GL_TEXTURE_CUBE_MAP_POSITIVE_X,
 } from "./constants";
+import { TEXTURE_FLAG } from "./glsl/helpers";
 import { isBlocks, texelBytes, type TexelLayout } from "./texel-layout";
 
 /** What a texture object is, and the place of its binding in a texture unit. */
@@ -60,7 +61,13 @@ export interface GLTextureParameters {
     maxLevel: number;
     minLod: number;
     maxLod: number;
+    /** GL_TEXTURE_SWIZZLE_R to _A as selectors of 3 bits: 0 to 3 a component of the texel, 4 zero, 5 one. */
+    swizzle: number;
 }
+
+/** Every component where it is. */
+export const RGBA_ORDER = 0 | 1 << 3 | 2 << 6 | 3 << 9;
+const RGB_ONE_ORDER = 0 | 1 << 3 | 2 << 6 | 5 << 9;
 
 export interface GLTextureObject extends GLTextureParameters {
     id: number;
@@ -81,13 +88,31 @@ export function createTexture(id: number, target: TextureTarget | null): GLTextu
     return {
         id, target, images: [], version: nextTextureVersion(),
         wrapS: GL_REPEAT, wrapT: GL_REPEAT, minFilter: GL_NEAREST_MIPMAP_LINEAR, magFilter: GL_LINEAR, maxAnisotropy: 1,
-        baseLevel: 0, maxLevel: 1000, minLod: -1000, maxLod: 1000,
+        baseLevel: 0, maxLevel: 1000, minLod: -1000, maxLod: 1000, swizzle: RGBA_ORDER,
     };
 }
 
 export function parametersOf(texture: GLTextureParameters): GLTextureParameters {
-    const { wrapS, wrapT, minFilter, magFilter, maxAnisotropy, baseLevel, maxLevel, minLod, maxLod } = texture;
-    return { wrapS, wrapT, minFilter, magFilter, maxAnisotropy, baseLevel, maxLevel, minLod, maxLod };
+    const { wrapS, wrapT, minFilter, magFilter, maxAnisotropy, baseLevel, maxLevel, minLod, maxLod, swizzle } = texture;
+    return { wrapS, wrapT, minFilter, magFilter, maxAnisotropy, baseLevel, maxLevel, minLod, maxLod, swizzle };
+}
+
+/** What the shader does with a sample, because the texture and the sampler of the GPU do not: bits of TEXTURE_FLAG. */
+export function samplingFlags(texture: GLTextureObject | undefined): number {
+    const image = texture?.images[texture.baseLevel * sidesOf(texture.target)];
+    if (!image) return 0;
+    const { swizzle } = texture!;
+    // The blocks of this format can give alpha 0 where RGB has none.
+    let order = image.internalFormat === GL_COMPRESSED_RGB_S3TC_DXT1_EXT ? RGB_ONE_ORDER : RGBA_ORDER;
+    if (swizzle !== RGBA_ORDER) {
+        const of = order;
+        order = 0;
+        for (let shift = 0; shift < 12; shift += 3) {
+            const selector = swizzle >> shift & 7;
+            order |= (selector < 4 ? of >> selector * 3 & 7 : selector) << shift;
+        }
+    }
+    return order === RGBA_ORDER ? 0 : TEXTURE_FLAG.swizzle | order << TEXTURE_FLAG.swizzleShift;
 }
 
 /** The object as it is now, for whoever gets the texels only where they are new. */

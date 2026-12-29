@@ -2,6 +2,7 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { decodeValue, encodeValue, type SaveValue } from "../../src/worker/savestate/value-codec";
 import { CaptureRefusal, newObjectGraph, restoreObjectGraph, type ObjectGraph } from "../../src/worker/savestate/object-codecs";
 import { savestateParticipants, type Participant } from "../../src/worker/savestate/participant";
+import { RGBA_ORDER } from "../../src/worker/modules/opengl32/texture-object";
 import { OpenGL32 } from "../../src/worker/modules/opengl32";
 import { Glu32 } from "../../src/worker/modules/glu32";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
@@ -93,8 +94,14 @@ function makeRig(mem: Uint8Array = new Uint8Array(1 << 20)): Rig {
     };
 }
 
+/** Takes a saved context back to version 13. */
+function withoutSwizzles(context: Record<string, SaveValue>): void {
+    for (const [, texture] of context.textures as unknown as [number, Record<string, SaveValue>][]) delete texture.swizzle;
+}
+
 /** Takes a saved context back to version 12: two sets of texture coordinates, one texture matrix. */
 function withTwoCoordinateSets(context: Record<string, SaveValue>): void {
+    withoutSwizzles(context);
     const [textureStack] = context.textureStacks as SaveValue[];
     delete context.textureStacks;
     delete context.currentSecondaryColor;
@@ -777,10 +784,25 @@ describe("opengl32 savestate participant", () => {
         expect(bytes(capture(restored).saved)).toBe(bytes(saved));
     });
 
-    test("the schema is version 13 with a pinned hash", () => {
+    test("a version 13 save samples its textures as they are", () => {
+        const r = makeRig(), GREEN_ALPHA = 5 | 5 << 3 | 5 << 6 | 1 << 9;
+        r.call("glBindTexture", GL_TEXTURE_2D, 7);
+        const [texture] = r.ctx.textures.values();
+        texture.swizzle = GREEN_ALPHA;
+        const { saved, graph } = capture(r), restored = makeRig();
+        restoreInto(restored, saved, graph);
+        expect(restored.ctx.textures.get(texture.id)!.swizzle).toBe(GREEN_ALPHA);
+        const old = structuredClone(saved) as { context: Record<string, SaveValue> };
+        withoutSwizzles(old.context);
+        const migration = savestateParticipants.migrationFor("opengl32", { version: 13, schemaHash: "ee5c1c14b12b1fea" })!;
+        restoreInto(restored, migration.migrate(old as unknown as SaveValue), graph);
+        expect([...restored.ctx.textures.values()].map(({ swizzle }) => swizzle)).toEqual([...r.ctx.textures.keys()].map(() => RGBA_ORDER));
+    });
+
+    test("the schema is version 14 with a pinned hash", () => {
         const r = makeRig();
-        expect(r.participant.version).toBe(13);
-        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 13, schemaHash: "ee5c1c14b12b1fea" });
+        expect(r.participant.version).toBe(14);
+        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 14, schemaHash: "6e77a567438fe741" });
     });
 });
 

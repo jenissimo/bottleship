@@ -1,4 +1,4 @@
-import { baseInternalFormat, BaseFormat } from "./texture";
+import { baseInternalFormat, BaseFormat, internalFormatHasAlpha, SWIZZLE_VALUES } from "./texture";
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { Mem } from "../../core/memory/mem-accessor";
 import { OpenGLContext, boundTextureStorageId } from "./context";
@@ -44,7 +44,7 @@ import {
     GL_OPERAND0_RGB, GL_OPERAND1_RGB, GL_OPERAND2_RGB,
     GL_OPERAND0_ALPHA, GL_OPERAND1_ALPHA, GL_OPERAND2_ALPHA,
     GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER,
-    GL_TEXTURE_BASE_LEVEL, GL_TEXTURE_MAX_LEVEL, GL_TEXTURE_MIN_LOD, GL_TEXTURE_MAX_LOD,
+    GL_TEXTURE_BASE_LEVEL, GL_TEXTURE_MAX_LEVEL, GL_TEXTURE_MIN_LOD, GL_TEXTURE_MAX_LOD, GL_TEXTURE_SWIZZLE_R, GL_TEXTURE_SWIZZLE_A, GL_TEXTURE_SWIZZLE_RGBA,
     GL_TEXTURE_WIDTH, GL_TEXTURE_HEIGHT, GL_TEXTURE_DEPTH, GL_TEXTURE_INTERNAL_FORMAT,
     GL_TEXTURE_BORDER, GL_TEXTURE_RED_SIZE, GL_TEXTURE_GREEN_SIZE, GL_TEXTURE_BLUE_SIZE,
     GL_TEXTURE_ALPHA_SIZE, GL_TEXTURE_LUMINANCE_SIZE, GL_TEXTURE_INTENSITY_SIZE,
@@ -448,7 +448,7 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
     const boundTexture = (target: TextureTarget): GLTextureObject | undefined =>
         ctx.textures.get(boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit], target));
 
-    function texParameterValue(name: number, pname: number): number | null {
+    function texParameterValue(name: number, pname: number): number | readonly number[] | null {
         const target = textureTargetOf(name), tex = target === null ? null : boundTexture(target);
         if (target === null) fail(ctx, GL_INVALID_ENUM);
         if (!tex) return null;
@@ -462,27 +462,23 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
             case GL_TEXTURE_MIN_LOD: return tex.minLod;
             case GL_TEXTURE_MAX_LOD: return tex.maxLod;
             case GL_TEXTURE_MAX_ANISOTROPY: return GL_MAX_TEXTURE_MAX_ANISOTROPY in capabilitiesOf(ctx.offer).limits ? tex.maxAnisotropy : null;
-            default: return null;
         }
+        if (pname < GL_TEXTURE_SWIZZLE_R || pname > GL_TEXTURE_SWIZZLE_RGBA || !capabilitiesOf(ctx.offer).extensions.includes("GL_ARB_texture_swizzle")) return null;
+        const shown = [0, 3, 6, 9].map(shift => SWIZZLE_VALUES[tex.swizzle >> shift & 7]);
+        return pname <= GL_TEXTURE_SWIZZLE_A ? shown[pname - GL_TEXTURE_SWIZZLE_R] : shown;
     }
 
     exports['glGetTexParameterfv'] = (_ctx, _mem, args): number => {
-        const ptr = args[2] >>> 0;
-        const v = texParameterValue(args[0] >>> 0, args[1] >>> 0);
-        if (!ptr || v === null) return 0;
-        const mem = ctx.process.getCurrentMemory();
-        new DataView(mem.buffer, mem.byteOffset).setFloat32(ptr, v, true);
+        const ptr = args[2] >>> 0, value = texParameterValue(args[0] >>> 0, args[1] >>> 0);
+        if (ptr && value !== null) [value].flat().forEach((one, i) => Mem.writeFloat32(ptr + i * 4, one));
         return 0;
     };
 
     exports['glGetTexParameteriv'] = (_ctx, _mem, args): number => {
-        const ptr = args[2] >>> 0;
-        const v = texParameterValue(args[0] >>> 0, args[1] >>> 0);
-        if (!ptr || v === null) return 0;
-        Mem.writeUint32(ptr, v | 0);
+        const ptr = args[2] >>> 0, value = texParameterValue(args[0] >>> 0, args[1] >>> 0);
+        if (ptr && value !== null) [value].flat().forEach((one, i) => Mem.writeUint32(ptr + i * 4, one | 0));
         return 0;
     };
-
     /**
      * glGetTexLevelParameter — for a proxy target this is the OTHER half of the
      * "will this texture fit?" probe: the proxy glTexImage2D records the verdict and
@@ -502,7 +498,7 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
             // What a level without an image has: one component is the first internal format of all.
             ({ width, height, internalFormat, layout } = image ?? { width: 0, height: 0, internalFormat: 1, layout });
         }
-        const present = width > 0 && height > 0;
+        const present = width > 0 && height > 0, base = baseInternalFormat(internalFormat);
         switch (pname) {
             case GL_TEXTURE_WIDTH: return width;
             case GL_TEXTURE_HEIGHT: return height;
@@ -510,9 +506,10 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
             case GL_TEXTURE_INTERNAL_FORMAT: return internalFormat;
             case GL_TEXTURE_BORDER: return 0;
             // What a program samples, of blocks as well.
-            case GL_TEXTURE_RED_SIZE: case GL_TEXTURE_GREEN_SIZE:
-            case GL_TEXTURE_BLUE_SIZE: return present ? 8 : 0;
-            case GL_TEXTURE_ALPHA_SIZE: return present && baseInternalFormat(internalFormat) !== BaseFormat.RGB ? 8 : 0;
+            case GL_TEXTURE_RED_SIZE: return present ? 8 : 0;
+            case GL_TEXTURE_GREEN_SIZE: return present && base !== BaseFormat.RED ? 8 : 0;
+            case GL_TEXTURE_BLUE_SIZE: return present && base !== BaseFormat.RED && base !== BaseFormat.RG ? 8 : 0;
+            case GL_TEXTURE_ALPHA_SIZE: return present && internalFormatHasAlpha(internalFormat) ? 8 : 0;
             case GL_TEXTURE_LUMINANCE_SIZE: case GL_TEXTURE_INTENSITY_SIZE: return 0;
             case GL_TEXTURE_COMPRESSED: return isBlocks(layout) ? GL_TRUE : GL_FALSE;
             case GL_TEXTURE_COMPRESSED_IMAGE_SIZE:

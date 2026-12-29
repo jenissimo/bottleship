@@ -10,7 +10,7 @@ import {
 import { baseInternalFormat, type BaseFormat } from "../../../modules/opengl32/texture";
 import { isPatch, type GLTextureChanges, type GLTextureDefinition, type GLTexturePatch } from "../../../modules/opengl32/texture-changes";
 import {
-    keepTexels, levelsInUse, mipChainOf, parametersOf, placeInChain, sameChain, TextureTarget,
+    keepTexels, levelsInUse, mipChainOf, parametersOf, placeInChain, sameChain, samplingFlags, TextureTarget,
     type GLTextureImage, type GLTextureObject, type GLTextureParameters, type MipChain,
 } from "../../../modules/opengl32/texture-object";
 import { copySize, isBlocks, rowBytes, rowCount, unpackTexels, writeRectangle, type TexelLayout } from "../../../modules/opengl32/texel-layout";
@@ -22,6 +22,8 @@ export interface DrawTexture {
     readonly sampler: GPUSampler;
     /** The components that its samples have. */
     readonly format: BaseFormat;
+    /** samplingFlags of the object. */
+    readonly flags: number;
 }
 
 interface StoredTexture {
@@ -199,7 +201,7 @@ export class TextureStore {
         stored.seen = object.version;
         stored.bound = levels && {
             view: this.view(stored, levels.base, levels.count), sampler: this.sampler(object),
-            format: baseInternalFormat(object.images[object.baseLevel * chain.sides]!.internalFormat),
+            format: baseInternalFormat(object.images[object.baseLevel * chain.sides]!.internalFormat), flags: samplingFlags(object),
         };
         return stored;
     }
