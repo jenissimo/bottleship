@@ -22,6 +22,7 @@ import { createStateExports } from "../../src/worker/modules/d3d9/state";
 import { devices } from "../../src/worker/modules/d3d9/shared-state";
 import { apiCensus } from "../../src/worker/core/diagnostics/api-census";
 import { System } from "../../src/worker/core/system";
+import { runGuest } from "./helpers/run-guest";
 
 const asset = (path: string) => Bun.file(new URL(`../../public/${path}`, import.meta.url)).arrayBuffer();
 const D3DERR_INVALIDCALL = 0x8876086c;
@@ -72,7 +73,7 @@ describe("the counted-capture trampoline, executed", () => {
                     args.forEach((a, i) => put(STACK + 4 + i * 4, a));
                     core.reg32.set([FID, 0x0c0c0c0c, 0x0d0d0d0d, 0x0b0b0b0b, STACK, 0x0e0e0e0e, 0x51515151, 0xd1d1d1d1 | 0]);
                     core.instruction_pointer[0] = tramp;
-                    for (let i = 0; i < 8 && answer < 0; i++) core.main_loop();
+                    runGuest(core, () => answer >= 0);
                     expect(answer).not.toBe(-1);
                     // stdcall: four arguments popped, callee-saved registers intact.
                     expect(core.reg32[4]! >>> 0).toBe(STACK + 20);
