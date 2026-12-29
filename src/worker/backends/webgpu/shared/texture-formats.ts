@@ -9,8 +9,11 @@ import {
     GL_ALPHA,
     GL_BGRA,
     GL_BGR,
+    GL_BLUE,
+    GL_GREEN,
     GL_LUMINANCE,
     GL_LUMINANCE_ALPHA,
+    GL_RED,
     GL_RGB,
     GL_RGBA,
     GL_UNSIGNED_BYTE,
@@ -981,6 +984,12 @@ export function decodeSurfaceFormatToRgba8(
     return convertSurfaceToRGBA(src, srcPtr, width, height, pitch, format, out, colorKey, palette);
 }
 
+/** Formats of one byte: what it is multiplied by to be at its place in a texel, and the components that they do not have. */
+const ONE_COMPONENT: Readonly<Record<number, readonly [factor: number, rest: number]>> = {
+    [GL_RED]: [0x1, 0xff000000], [GL_GREEN]: [0x100, 0xff000000], [GL_BLUE]: [0x10000, 0xff000000],
+    [GL_LUMINANCE]: [0x10101, 0xff000000], [GL_ALPHA]: [0x1000000, 0],
+};
+
 export function decodeOpenGLPixelsToRgba8(
     mem: Uint8Array,
     srcPtr: number,
@@ -1021,6 +1030,16 @@ export function decodeOpenGLPixelsToRgba8(
         }
     }
 
+    const single = type === GL_UNSIGNED_BYTE ? ONE_COMPONENT[format] : undefined;
+    if (single) {
+        const [factor, rest] = single, texels = new Uint32Array(rgba.buffer);
+        const stride = ((unpackRowLength > 0 ? unpackRowLength : width) + unpackAlignment - 1) & ~(unpackAlignment - 1);
+        for (let y = 0, to = 0, row = srcPtr + unpackSkipRows * stride + unpackSkipPixels; y < height; y++, row += stride) {
+            for (let x = 0; x < width; x++) texels[to++] = mem[row + x]! * factor | rest;
+        }
+        return rgba;
+    }
+
     const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
     let srcBpp: number;
     switch (format) {
@@ -1031,10 +1050,6 @@ export function decodeOpenGLPixelsToRgba8(
         case GL_RGB:
         case GL_BGR:
             srcBpp = 3;
-            break;
-        case GL_LUMINANCE:
-        case GL_ALPHA:
-            srcBpp = 1;
             break;
         case GL_LUMINANCE_ALPHA:
             srcBpp = 2;
@@ -1115,16 +1130,6 @@ export function decodeOpenGLPixelsToRgba8(
                     rgba[dstOff + 1] = mem[srcOff + 1];
                     rgba[dstOff + 2] = mem[srcOff];
                     rgba[dstOff + 3] = 255;
-                    break;
-                case GL_LUMINANCE: {
-                    const l = mem[srcOff];
-                    rgba[dstOff] = rgba[dstOff + 1] = rgba[dstOff + 2] = l;
-                    rgba[dstOff + 3] = 255;
-                    break;
-                }
-                case GL_ALPHA:
-                    rgba[dstOff] = rgba[dstOff + 1] = rgba[dstOff + 2] = 0;
-                    rgba[dstOff + 3] = mem[srcOff];
                     break;
                 case GL_LUMINANCE_ALPHA: {
                     const l2 = mem[srcOff];
