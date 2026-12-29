@@ -59,8 +59,8 @@ issue. A named stub with a call stack is a ready-to-implement work item — the 
 artifact in any bug tracker.
 
 A game that runs but is slow is worth a diagnosis too: `bun tools/harness.ts processors game.wgb`
-says whether it is faster with [two processors](performance.md#a-second-guest-processor), and a
-bundle setting may be all it needs.
+compares it with one and with [two processors](performance.md#a-second-guest-processor). A game that
+fails with two only is a finding for every game.
 
 ### Tier 2 — the fix
 

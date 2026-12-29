@@ -1712,6 +1712,7 @@ export default function App() {
           crashed: !!event.data.crashed,
           fault: event.data.fault ?? undefined,
           unsavedFiles: Array.isArray(event.data.unsavedFiles) ? event.data.unsavedFiles : undefined,
+          nextWithOneProcessor: event.data.nextWithOneProcessor === true,
         };
         exitInfoRef.current = info;
         setExitInfo(info);
