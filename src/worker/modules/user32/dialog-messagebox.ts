@@ -25,7 +25,7 @@ import {
 import { loadStringFromPE } from './system';
 import { resolveModuleWndProcStub } from './system-classes';
 import { getSystemIconHandle } from './system-icons';
-import { getWindowFrameMetrics } from './window-geometry';
+import { getWindowFrameMetrics, pointOf } from './window-geometry';
 import { converse } from './window-guest';
 
 const WM_INITDIALOG = 0x0110, WM_COMMAND = 0x0111, WM_HELP = 0x0053, WM_COPY = 0x0301, WM_KEYDOWN = 0x0100, WM_LBUTTONUP = 0x0202;
@@ -135,7 +135,7 @@ function procedure(ctx: X86Context, mem: Uint8Array, [hwnd, message, wParam, lPa
         case WM_LBUTTONUP: {
             // We do not have the messages of the title bar, so a click there has negative coordinates.
             const { x, y, w, h } = closeButtonRect(window!);
-            const left = window!.x + ((lParam! << 16) >> 16), top = window!.y + (lParam! >> 16);
+            const point = pointOf(lParam!), left = window!.x + point.x, top = window!.y + point.y;
             if (messageBoxCloses(box.type) && left >= x && left < x + w && top >= y && top < y + h) cancelDialog(hwnd!);
             return 0;
         }

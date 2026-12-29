@@ -17,7 +17,7 @@ import { translateKeyMessage } from './translate-message';
 import { WH_CBT, HCBT_ACTIVATE, HCBT_CREATEWND, getHooksOfType, popActiveHook, pushActiveHook } from './hooks';
 import { encodeAnsi } from '../codepage-utils';
 import { ERROR_INVALID_PARAMETER } from '../../core/thunking/thunk-errors';
-import { windowRectFromClientRect } from './window-geometry';
+import { pointOf, windowRectFromClientRect } from './window-geometry';
 import { parseDlgTemplate, dluToPixelX, dluToPixelY, getDialogBaseUnits, logDlgTemplateDump, ParsedDlgTemplate } from './dialog-template';
 import { findResourceInPE } from '../../modules/kernel32/resource';
 import { loadBitmapFromPeResource, parseResourceNameFromTitle } from '../kernel32/bitmap-extractor';
@@ -705,8 +705,7 @@ const WM_CTLCOLORMSGBOX = 0x0132;
 const WM_CTLCOLORSTATIC = 0x0138;
 
 function clientLParamToScreen(hwnd: number, lParam: number): { x: number; y: number } {
-    const clientX = lParam & 0xFFFF;
-    const clientY = (lParam >>> 16) & 0xFFFF;
+    const { x: clientX, y: clientY } = pointOf(lParam);
     const win = windows.get(hwnd);
     if (!win) return { x: clientX, y: clientY };
     const { x, y } = getAbsoluteWindowPosition(win);
