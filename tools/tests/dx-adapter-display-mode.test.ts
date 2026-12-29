@@ -15,6 +15,8 @@ import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { createFactoryExports as createD3D9FactoryExports } from "../../src/worker/modules/d3d9/factory";
 import { createFactoryExports as createD3D8FactoryExports } from "../../src/worker/modules/d3d8/factory";
 import { createPaintingExports } from "../../src/worker/modules/gdi32/painting";
+import { monitorFromRect } from "../../src/worker/modules/user32/monitor";
+import { hostScreen } from "../../src/worker/winapi/d3d1x/host-screen";
 
 const D3DFMT_X8R8G8B8 = 22;
 const D3DFMT_R5G6B5 = 23;
@@ -45,6 +47,15 @@ const screenCaps = (): [number, number] => [
     gdi32.GetDeviceCaps!({} as never, mem, [0x20000, HORZRES] as never) as number,
     gdi32.GetDeviceCaps!({} as never, mem, [0x20000, VERTRES] as never) as number,
 ];
+
+test("the monitor of the adapter is the one that MonitorFromPoint finds", () => {
+    const monitor = monitorFromRect(0, 0, 1, 1, 0, 0);
+    expect(monitor).not.toBe(0);
+    expect(d3d9.IDirect3D9_GetAdapterMonitor!({} as never, mem, [0x5000, 0] as never)).toBe(monitor);
+    expect(d3d9.IDirect3D9_GetAdapterMonitor!({} as never, mem, [0x5000, 1] as never)).toBe(0);
+    expect(d3d8.IDirect3D8_GetAdapterMonitor!({} as never, mem, [0x5000, 0] as never)).toBe(monitor);
+    expect(hostScreen.monitor).toBe(monitor);
+});
 
 describe("adapter display mode follows the current display mode", () => {
     const system = System.getInstance();
