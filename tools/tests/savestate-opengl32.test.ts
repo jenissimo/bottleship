@@ -94,8 +94,14 @@ function makeRig(mem: Uint8Array = new Uint8Array(1 << 20)): Rig {
     };
 }
 
+/** Takes a saved context back to version 17. */
+function withOneByteOrder(context: Record<string, SaveValue>): void {
+    for (const name of ["unpackSwapBytes", "unpackLsbFirst", "packSwapBytes", "packLsbFirst"]) delete context[name];
+}
+
 /** Takes a saved context back to version 16. */
 function withoutBorders(context: Record<string, SaveValue>): void {
+    withOneByteOrder(context);
     for (const [, texture] of context.textures as unknown as [number, Record<string, SaveValue>][]) {
         for (const name of ["wrapR", "lodBias", "borderColor"]) delete texture[name];
     }
@@ -903,10 +909,22 @@ describe("opengl32 savestate participant", () => {
         }
     });
 
-    test("the schema is version 17 with a pinned hash", () => {
+    test("a version 17 save has its pixels in the byte order of the PC", () => {
+        const r = makeRig(), order = (rig: Rig) => [rig.ctx.unpackSwapBytes, rig.ctx.unpackLsbFirst, rig.ctx.packSwapBytes, rig.ctx.packLsbFirst];
+        for (const name of [0x0CF0, 0x0D01]) r.call("glPixelStorei", name, 1);
+        const { saved, graph } = capture(r), restored = makeRig();
+        restoreInto(restored, saved, graph);
+        expect(order(restored)).toEqual([true, false, false, true]);
+        const old = structuredClone(saved) as { context: Record<string, SaveValue> };
+        withOneByteOrder(old.context);
+        restoreInto(restored, savestateParticipants.migrationFor("opengl32", { version: 17, schemaHash: "ca3b8ca069c43ce8" })!.migrate(old as unknown as SaveValue), graph);
+        expect(order(restored)).toEqual([false, false, false, false]);
+    });
+
+    test("the schema is version 18 with a pinned hash", () => {
         const r = makeRig();
-        expect(r.participant.version).toBe(17);
-        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 17, schemaHash: "ca3b8ca069c43ce8" });
+        expect(r.participant.version).toBe(18);
+        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 18, schemaHash: "be8d38a26fc5dd1c" });
     });
 });
 

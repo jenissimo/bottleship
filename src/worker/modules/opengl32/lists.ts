@@ -101,7 +101,7 @@ export function prebakeDisplayList(commands: readonly GLListCommand[]): GLPrebak
 }
 
 /** The unpack state that the images of a list are kept in. */
-const PACKED = { unpackAlignment: 1, unpackRowLength: 0, unpackSkipPixels: 0, unpackSkipRows: 0 };
+const PACKED = { unpackSwapBytes: false, unpackLsbFirst: false, unpackAlignment: 1, unpackRowLength: 0, unpackSkipPixels: 0, unpackSkipRows: 0 };
 
 export function createListExports(ctx: OpenGLContext): Record<string, ThunkImplementation> {
     const exports: Record<string, ThunkImplementation> = {};
@@ -146,12 +146,12 @@ export function createListExports(ctx: OpenGLContext): Record<string, ThunkImple
         const fn = table[command.fn];
         if (!fn || (data && pointers && !lend(args, data, pointers))) return;
         if (!command.packed) { fn(sysCtx, mem, args); return; }
-        const { unpackAlignment, unpackRowLength, unpackSkipPixels, unpackSkipRows } = ctx;
+        const { unpackSwapBytes, unpackLsbFirst, unpackAlignment, unpackRowLength, unpackSkipPixels, unpackSkipRows } = ctx;
         Object.assign(ctx, PACKED);
         try {
             fn(sysCtx, mem, args);
         } finally {
-            Object.assign(ctx, { unpackAlignment, unpackRowLength, unpackSkipPixels, unpackSkipRows });
+            Object.assign(ctx, { unpackSwapBytes, unpackLsbFirst, unpackAlignment, unpackRowLength, unpackSkipPixels, unpackSkipRows });
         }
     };
 

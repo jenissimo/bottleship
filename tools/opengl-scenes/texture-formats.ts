@@ -1,4 +1,4 @@
-/** Cube maps, images made of S3TC blocks, components that show another one, and borders. */
+/** Cube maps, images made of S3TC blocks, components that show another one, borders, and pixels of every type. */
 
 import { compressedLayout, texelBytes, unpackTexels } from "../../src/worker/modules/opengl32/texel-layout";
 import type { SceneGL } from "./guest-gl";
@@ -403,6 +403,50 @@ const BORDERED: readonly Scene[] = [
     }),
 ];
 
+// ---- Client pixels
+
+const BGRA = 0x80E1, UNPACK_SWAP_BYTES = 0x0CF0;
+
+/** Numbers with these bits for each component of the format, the first one highest. */
+function numbersPicture(format: number, type: number, bits: readonly number[], order: string, seed: number, swapped = false): Picture {
+    const total = bits.reduce((sum, one) => sum + one, 0), wide = new Uint8Array(256).fill(255), view = new DataView(new ArrayBuffer(64 * total / 8));
+    for (let i = 0; i < 64; i++) {
+        let number = 0;
+        bits.forEach((size, k) => {
+            const value = ((seed = Math.imul(seed, 1103515245) + 12345) >>> 16) % 2 ** size;
+            number = number * 2 ** size + value;
+            wide[i * 4 + k] = Math.round(value * 255 / (2 ** size - 1));
+        });
+        if (total === 16) view.setUint16(i * 2, number, !swapped);
+        else view.setUint32(i * 4, number, !swapped);
+    }
+    return {
+        texels: inOrder(wide, order),
+        upload(gl) {
+            gl.pixelStorei(UNPACK_SWAP_BYTES, +swapped);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 8, 8, 0, format, type, new Uint8Array(view.buffer));
+            gl.pixelStorei(UNPACK_SWAP_BYTES, 0);
+        },
+    };
+}
+
+function floatsPicture(seed: number): Picture {
+    const texels = Uint8Array.from({ length: 256 }, () => (seed = Math.imul(seed, 1103515245) + 12345) >>> 16);
+    return { texels, upload: gl => gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 8, 8, 0, gl.RGBA, gl.FLOAT, Float32Array.from(texels, value => value / 255)) };
+}
+
+/** Types and orders that WebGL2 does not have: it gets bytes. */
+const TYPED: readonly Scene[] = swizzled("pixels of types with several components in one number, and floats", ({ gl }, open) => {
+    for (const picture of [
+        numbersPicture(RGB, 0x8363, [5, 6, 5], "RGBA", 41), numbersPicture(RGB, 0x8363, [5, 6, 5], "RGBA", 42, true),
+        numbersPicture(RGBA, 0x8034, [5, 5, 5, 1], "RGBA", 43), numbersPicture(BGRA, 0x8033, [4, 4, 4, 4], "BGRA", 44, true),
+        numbersPicture(BGRA, 0x8035, [8, 8, 8, 8], "BGRA", 45), numbersPicture(RGBA, 0x8367, [8, 8, 8, 8], "ABGR", 46),
+        numbersPicture(BGRA, 0x8367, [8, 8, 8, 8], "GBAR", 47), numbersPicture(RGBA, 0x8036, [10, 10, 10, 2], "RGBA", 48, true),
+    ]) open(picture)("RGBA");
+    gl.submit();
+    open(floatsPicture(49))("RGBA");
+});
+
 export const TEXTURE_FORMATS: readonly Scene[] = [
-    ...cubes, chosenLevel, cubeOfBlocks, ...blockScenes(BLOCKS, asBrowserBlocks), ...blockScenes(UNPACKED, asTexels), ...SWIZZLED, ...BORDERED,
+    ...cubes, chosenLevel, cubeOfBlocks, ...blockScenes(BLOCKS, asBrowserBlocks), ...blockScenes(UNPACKED, asTexels), ...SWIZZLED, ...BORDERED, ...TYPED,
 ];

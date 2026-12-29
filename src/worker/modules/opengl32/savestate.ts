@@ -98,10 +98,14 @@ export const OPENGL_CONTEXT_FIELDS = {
     scissorY: "save",
     scissorW: "save",
     scissorH: "save",
+    unpackSwapBytes: "save",
+    unpackLsbFirst: "save",
     unpackAlignment: "save",
     unpackRowLength: "save",
     unpackSkipPixels: "save",
     unpackSkipRows: "save",
+    packSwapBytes: "save",
+    packLsbFirst: "save",
     packAlignment: "save",
     packRowLength: "save",
     packSkipPixels: "save",
@@ -406,8 +410,14 @@ function withParameters(state: SaveValue, ...names: (keyof GLTextureParameters)[
     return { ...saved, context: { ...saved.context, textures } } as unknown as SaveValue;
 }
 
+/** Version 17 had no byte and bit order in its pixel store. */
+export function migrateOneByteOrder(state: SaveValue): SaveValue {
+    const saved = state as unknown as OpenGLSavedState;
+    return { ...saved, context: { ...saved.context, unpackSwapBytes: false, unpackLsbFirst: false, packSwapBytes: false, packLsbFirst: false } } as unknown as SaveValue;
+}
+
 /** Version 16 sampled every texture without a border and a bias. */
-export const migrateBorderless = (state: SaveValue): SaveValue => withParameters(state, "wrapR", "lodBias", "borderColor");
+export const migrateBorderless = (state: SaveValue): SaveValue => migrateOneByteOrder(withParameters(state, "wrapR", "lodBias", "borderColor"));
 
 /** Version 15 sampled every texture in the order of its components. */
 export const migrateUnswizzled = (state: SaveValue): SaveValue => migrateBorderless(withParameters(state, "swizzle"));

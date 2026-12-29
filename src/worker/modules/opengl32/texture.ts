@@ -17,7 +17,7 @@ import {
     GL_TEXTURE_SWIZZLE_R, GL_TEXTURE_SWIZZLE_A, GL_TEXTURE_SWIZZLE_RGBA, GL_ZERO, GL_ONE,
     GL_RG, GL_R8, GL_R16, GL_R16F, GL_R32F, GL_RG8, GL_RG16, GL_RG16F, GL_RG32F,
     GL_INVALID_ENUM, GL_INVALID_VALUE, GL_INVALID_OPERATION,
-    GL_BGR, GL_BGRA, GL_RED, GL_GREEN, GL_BLUE, GL_UNSIGNED_BYTE,
+    GL_RED, GL_GREEN, GL_BLUE, GL_DEPTH_COMPONENT,
     GL_RGB, GL_R3_G3_B2, GL_RGB4, GL_RGB5, GL_RGB8, GL_RGB10, GL_RGB12, GL_RGB16,
     GL_LUMINANCE, GL_LUMINANCE4, GL_LUMINANCE8, GL_LUMINANCE12, GL_LUMINANCE16,
     GL_ALPHA, GL_ALPHA4, GL_ALPHA8, GL_ALPHA12, GL_ALPHA16,
@@ -32,6 +32,7 @@ import {
 } from "./constants";
 import { bitsToF32 } from "./by-value";
 import { capabilitiesOf, maxTextureSize } from "./capabilities";
+import { decodePixels, encodePixels, packStore, pixelError, pixelLayout, unpackStore } from "./client-pixels";
 import { GL_MAX_TEXTURE_MAX_ANISOTROPY, GL_TEXTURE_MAX_ANISOTROPY } from "./extensions";
 import { fail } from "./objects";
 import { compressedBytes, compressedLayout, isBlocks, unpackTexels } from "./texel-layout";
@@ -39,30 +40,7 @@ import {
     createTexture, imageTargetOf, sidesOf, TextureTarget, textureTargetOf, type GLTextureObject, type GLTextureParameters,
 } from "./texture-object";
 import { Logger, LogCategory } from "../../core/logger";
-import {
-    decodeOpenGLPixelsToRgba8,
-    isOpenGLCompressedTextureFormat,
-} from "../../backends/webgpu/shared/texture-formats";
-
-export function convertPixelsToRGBA8(
-    mem: Uint8Array,
-    srcPtr: number, width: number, height: number,
-    format: number, type: number, unpackAlignment: number,
-    unpackRowLength: number, unpackSkipPixels: number, unpackSkipRows: number
-): Uint8Array {
-    return decodeOpenGLPixelsToRgba8(
-        mem,
-        srcPtr,
-        width,
-        height,
-        format,
-        type,
-        unpackAlignment,
-        unpackRowLength,
-        unpackSkipPixels,
-        unpackSkipRows,
-    );
-}
+import { isOpenGLCompressedTextureFormat } from "../../backends/webgpu/shared/texture-formats";
 
 /**
  * Base internal format a sized/legacy internal format resolves to (GL 1.x table 3.15).
@@ -190,6 +168,18 @@ export function applyInternalFormatComponents(data: Uint8Array, internalFormat: 
             }
             return;
     }
+}
+
+/** Texels as glGetTexImage has them: what the format does not store is 0 and an alpha of 1, and one value counts as red. */
+function storedComponents(texels: Uint8Array, base: BaseFormat): Uint8Array {
+    if (base === BaseFormat.RGBA) return texels;
+    const result = texels.slice(), hasAlpha = base === BaseFormat.ALPHA || base === BaseFormat.LUMINANCE_ALPHA;
+    const kept = base === BaseFormat.RGB ? 3 : base === BaseFormat.RG ? 2 : base === BaseFormat.ALPHA ? 0 : 1;
+    for (let i = 0; i < result.length; i += 4) {
+        for (let k = kept; k < 3; k++) result[i + k] = 0;
+        if (!hasAlpha) result[i + 3] = 255;
+    }
+    return result;
 }
 
 /** The values of GL_TEXTURE_SWIZZLE_*, each at the place of its selector. */
@@ -333,6 +323,8 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
         if (border < 0 || border > 1 || (args[3] | 0) < 0 || (args[4] | 0) < 0 || !canHaveSize(place, Math.max(0, width), Math.max(0, height))) {
             return fail(ctx, GL_INVALID_VALUE);
         }
+        const error = pixelError(format, type);
+        if (error) return fail(ctx, error);
         const { texture, index } = place;
         if (width <= 0 || height <= 0) {
             ctx.commands.textureChanges.setImage(texture, index, null);
@@ -340,12 +332,11 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
         }
         let rgba: Uint8Array;
         if (pixels !== 0) {
-            const mem = ctx.process.getCurrentMemory();
+            const store = unpackStore(ctx);
             // The border is left out: no sampler here reads it.
-            rgba = convertPixelsToRGBA8(
-                mem, pixels, width, height, format, type, ctx.unpackAlignment,
-                ctx.unpackRowLength || width + border * 2, ctx.unpackSkipPixels + border, ctx.unpackSkipRows + border
-            );
+            rgba = decodePixels(ctx.process.getCurrentMemory(), pixels, width, height, format, type, border ? {
+                ...store, rowLength: store.rowLength || width + 2, skipPixels: store.skipPixels + 1, skipRows: store.skipRows + 1,
+            } : store);
             applyInternalFormatComponents(rgba, internalformat);
             ctx.frameSnapshot.texUploads++;
             if (texUploadDiagCount < 8) {
@@ -383,12 +374,11 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
 
         const place = placeOf(target, level);
         if (!place || !isInside(place, xoffset, yoffset, width, height) || pixels === 0) return 0;
+        const error = pixelError(format, type);
+        if (error) return fail(ctx, error);
         const { texture, index } = place;
         const mem = ctx.process.getCurrentMemory();
-        const sub = convertPixelsToRGBA8(
-            mem, pixels, width, height, format, type,
-            ctx.unpackAlignment, ctx.unpackRowLength, ctx.unpackSkipPixels, ctx.unpackSkipRows
-        );
+        const sub = decodePixels(mem, pixels, width, height, format, type, unpackStore(ctx));
         applyInternalFormatComponents(sub, texture.images[index]!.internalFormat);
         unpackImages(texture);
         ctx.commands.textureChanges.patch(texture, index, xoffset, yoffset, width, height, sub);
@@ -420,15 +410,8 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
         const target = args[0] >>> 0, level = args[1] | 0;
         const format = args[2] >>> 0, type = args[3] >>> 0, dst = args[4] >>> 0;
         if (ctx.immediateMode) { ctx.error = GL_INVALID_OPERATION; return 0; }
-        const components = format === GL_RGB || format === GL_BGR ? 3
-            : format === GL_RGBA || format === GL_BGRA ? 4
-            : format === GL_LUMINANCE_ALPHA ? 2
-            : format === GL_RED || format === GL_GREEN || format === GL_BLUE
-                || format === GL_ALPHA || format === GL_LUMINANCE ? 1 : 0;
-        if (components === 0 || type !== GL_UNSIGNED_BYTE) {
-            ctx.error = GL_INVALID_ENUM;
-            return 0;
-        }
+        const error = format === GL_DEPTH_COMPONENT ? GL_INVALID_OPERATION : pixelError(format, type);
+        if (error) return fail(ctx, error);
         const place = placeOf(target, level);
         // An undefined level has no texels, so the destination stays as it is.
         const image = place?.texture.images[place.index];
@@ -448,45 +431,10 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
         return pack(isBlocks(image.layout) ? unpackTexels(image.data, width, height, internalFormat) : image.data);
 
         function pack(rgba: Uint8Array): number {
-            const rowLength = ctx.packRowLength || width;
-            const skipPixels = ctx.packSkipPixels || 0, skipRows = ctx.packSkipRows || 0;
-            const alignment = ctx.packAlignment || 4;
-            const stride = Math.ceil(rowLength * components / alignment) * alignment;
-            const start = skipRows * stride + skipPixels * components;
-            const extent = start + (height - 1) * stride + width * components;
+            const store = packStore(ctx), { end } = pixelLayout(width, height, format, type, store);
             const mem = ctx.process.getCurrentMemory();
-            if (!dst || !Number.isSafeInteger(extent) || extent < 0 || dst + extent > mem.length
-                || !isValidAddress(mem, dst, extent, "rw")) {
-                ctx.error = GL_INVALID_OPERATION;
-                return 0;
-            }
-            // One validated per-turn view; row padding and skipped bytes are not written.
-            const base = baseInternalFormat(internalFormat);
-            const swapRb = format === GL_BGR || format === GL_BGRA;
-            for (let y = 0; y < height; y++) {
-                const source = y * width * 4, output = dst + start + y * stride;
-                if (format === GL_RGBA && base === BaseFormat.RGBA) {
-                    mem.set(rgba.subarray(source, source + width * 4), output);
-                    continue;
-                }
-                for (let x = 0; x < width; x++) {
-                    const s = source + x * 4, d = output + x * components;
-                    const r = base === BaseFormat.ALPHA ? rgba[s + 3] : rgba[s];
-                    const single = base === BaseFormat.ALPHA || base === BaseFormat.LUMINANCE || base === BaseFormat.INTENSITY;
-                    const g = single || base === BaseFormat.LUMINANCE_ALPHA ? 0 : rgba[s + 1];
-                    const b = single || base === BaseFormat.LUMINANCE_ALPHA ? 0 : rgba[s + 2];
-                    const a = single || base === BaseFormat.RGB ? 255 : rgba[s + 3];
-                    if (components >= 3) {
-                        mem[d] = swapRb ? b : r; mem[d + 1] = g; mem[d + 2] = swapRb ? r : b;
-                        if (components === 4) mem[d + 3] = a;
-                    } else if (format === GL_LUMINANCE || format === GL_LUMINANCE_ALPHA) {
-                        mem[d] = Math.min(255, r + g + b);
-                        if (components === 2) mem[d + 1] = a;
-                    } else {
-                        mem[d] = format === GL_GREEN ? g : format === GL_BLUE ? b : format === GL_ALPHA ? a : r;
-                    }
-                }
-            }
+            if (!dst || !Number.isSafeInteger(end) || dst + end > mem.length || !isValidAddress(mem, dst, end, "rw")) return fail(ctx, GL_INVALID_OPERATION);
+            encodePixels(storedComponents(rgba, baseInternalFormat(internalFormat)), mem, dst, width, height, format, type, store);
             return 0;
         }
     };
