@@ -13,6 +13,7 @@ import type { GLWorkExecutorAudit } from "../../../modules/opengl32/work-digest"
 import { mapBlendFactor, mapCompareFunc, mapStencilOp } from "./gl-state-map";
 import { OpenGLPipelineConfig, pipelineConfigKey, polygonOffsetDepthBias } from "./opengl-pipeline-factory";
 import { ProgramRenderer, type TextureSource } from "./program-renderer";
+import { TextureStore } from "./texture-store";
 import { EmulatorConfig } from "../../../core/emulator-config-manager";
 import { registerBackendQualitySupport } from "../shared/quality-capabilities";
 import { resolveInternalScaleFactor } from "../shared/internal-resolution";
@@ -21,7 +22,7 @@ import { readTextureRegion, releaseReadbackStaging } from "../shared/gpu-readbac
 import { scissorRect, viewportRect } from "./opengl-render-space";
 import { registerGpuDeviceObserver } from "../../../core/gpu/gpu-device-lifecycle";
 import {
-    GLCommandStream, GLDrawCommandType, GLTextureObject, VERT_FLOATS, VERT_FOG_DIST, VERT_SECONDARY_COLOR,
+    GLCommandStream, GLDrawCommandType, VERT_FLOATS, VERT_FOG_DIST, VERT_SECONDARY_COLOR,
     CMD_I32, CMD_F32, CI_TYPE,
     CI_MODE, CI_VERT_OFFSET, CI_VERT_COUNT, CI_FLAGS, CI_DEPTH_FUNC, CI_BLEND_SRC, CI_BLEND_DST,
     CI_ALPHA_FUNC, CI_CULL_FACE, CI_FRONT_FACE, CI_TEX_ID0, CI_TEX_ID1, CI_TEXENV0, CI_TEXENV1,
@@ -30,7 +31,7 @@ import {
     CI_SCISSOR_X, CI_SCISSOR_Y, CI_SCISSOR_W, CI_SCISSOR_H, CI_VP_X, CI_VP_Y, CI_VP_W, CI_VP_H,
     CI_CLEAR_MASK, CI_CLEAR_STENCIL, CI_PROGRAM_COUNT, CI_PROGRAM_INSTANCES,
     CI_COPY_TEX_ID, CI_COPY_TEX_REPLACING, CI_COPY_TEX_FORMAT, CI_COPY_TEX_X, CI_COPY_TEX_Y,
-    CI_COPY_TEX_W, CI_COPY_TEX_H, CI_COPY_TEX_DST_X, CI_COPY_TEX_DST_Y, CI_COPY_TEX_TEX_W, CI_COPY_TEX_TEX_H,
+    CI_COPY_TEX_W, CI_COPY_TEX_H, CI_COPY_TEX_DST_X, CI_COPY_TEX_DST_Y, CI_COPY_TEX_LEVEL,
     CF_ALPHA_REF, CF_FOG_R, CF_FOG_G, CF_FOG_B, CF_FOG_A, CF_FOG_DENSITY, CF_FOG_START, CF_FOG_END,
     CF_DEPTH_RANGE_NEAR, CF_DEPTH_RANGE_FAR, CF_POLYGON_OFFSET_FACTOR, CF_POLYGON_OFFSET_UNITS,
     CI_COMBINE0_RGB, CI_COMBINE0_ALPHA, CI_COMBINE1_RGB, CI_COMBINE1_ALPHA,
@@ -47,8 +48,6 @@ import {
     GL_ADD,
     GL_ALWAYS,
     GL_BACK,
-    GL_CLAMP,
-    GL_CLAMP_TO_EDGE,
     GL_CCW,
     GL_COLOR_BUFFER_BIT,
     GL_COMBINE,
@@ -64,53 +63,25 @@ import {
     GL_LEQUAL,
     GL_LESS,
     GL_LINEAR,
-    GL_LINEAR_MIPMAP_LINEAR,
-    GL_LINEAR_MIPMAP_NEAREST,
     GL_LINE,
     GL_LINES,
     GL_LINE_LOOP,
     GL_LINE_STRIP,
     GL_MODULATE,
-    GL_NEAREST,
-    GL_NEAREST_MIPMAP_LINEAR,
-    GL_NEAREST_MIPMAP_NEAREST,
     GL_NEVER,
     GL_NOTEQUAL,
     GL_POINT,
     GL_POINTS,
     GL_REPLACE,
-    GL_REPEAT,
     GL_STENCIL_BUFFER_BIT,
 } from "../../../modules/opengl32/constants";
 import { baseInternalFormat, BaseFormat } from "../../../modules/opengl32/texture";
-import { isPatch, type GLTextureChange, type GLTextureDefinition, type GLTexturePatch } from "../../../modules/opengl32/texture-changes";
+import type { GLTextureObject } from "../../../modules/opengl32/texture-object";
 import { Logger, LogCategory } from "../../../core/logger";
 import { WebGPUBackend } from "../webgpu-backend";
 import { statsOverlay } from "../../../core/stats-overlay";
 
 type OpenGLTopology = "triangle-list" | "line-list" | "line-strip" | "point-list";
-
-/** What a sampler is made from. */
-type SamplerState = Pick<GLTextureObject, "wrapS" | "wrapT" | "minFilter" | "magFilter" | "maxAnisotropy">;
-const NEW_SAMPLER: SamplerState = { wrapS: GL_REPEAT, wrapT: GL_REPEAT, minFilter: GL_LINEAR, magFilter: GL_LINEAR, maxAnisotropy: 1 };
-
-/** Of a row in a buffer that is copied to a texture. */
-const patchPitch = (width: number): number => Math.ceil(width * 4 / 256) * 256;
-const patchBytes = ({ width, height }: GLTexturePatch): number => patchPitch(width) * height;
-
-function samplerStateOf({ wrapS, wrapT, minFilter, magFilter, maxAnisotropy }: SamplerState): SamplerState {
-    return { wrapS, wrapT, minFilter, magFilter, maxAnisotropy };
-}
-
-interface CachedTexture extends SamplerState {
-    id: number;
-    texture: GPUTexture;
-    view: GPUTextureView;
-    width: number;
-    height: number;
-    version: number;
-    internalFormat: number;
-}
 
 interface PreparedDrawData {
     topology: OpenGLTopology;
@@ -133,11 +104,13 @@ const UNIFORM_BLOCK_SIZE = 144;
 const DEPTH_FORMAT: GPUTextureFormat = "depth24plus-stencil8";
 
 export class OpenGLBackendExecutor {
-    readonly gpuCopies = new WeakSet<GLTextureObject>();
     /** Called when a frame with program draws was not drawn, or not as a whole: the front has to send the objects again. */
     onObjectsLost: (() => void) | null = null;
+    /** Called when images are missing here: the front has to send all it has. */
+    onTexturesLost: (() => void) | null = null;
     private readonly backend: WebGPUBackend;
     private programs: ProgramRenderer | null = null;
+    private textures: TextureStore | null = null;
 
     private offscreenTexture: GPUTexture | null = null;
     private offscreenView: GPUTextureView | null = null;
@@ -175,11 +148,6 @@ export class OpenGLBackendExecutor {
     private pipelineLayout: GPUPipelineLayout | null = null;
     private readonly pipelineCache = new Map<string, GPURenderPipeline>();
 
-    private readonly textureCache = new Map<number, CachedTexture>();
-    /** Alive until the batch that still draws with them is submitted. */
-    private readonly replacedTextures: GPUTexture[] = [];
-    private patchBuffer: GPUBuffer | null = null;
-    private patchStaging = new Uint8Array(0);
     private copyTexBindGroupLayout: GPUBindGroupLayout | null = null;
     private copyTexPipeline: GPURenderPipeline | null = null;
     private copyTexSamplerLinear: GPUSampler | null = null;
@@ -190,7 +158,6 @@ export class OpenGLBackendExecutor {
     private copyTexBindGroup: GPUBindGroup | null = null;
     private copyTexBindGroupView: GPUTextureView | null = null;
     private copyTexBindGroupNearest = false;
-    private readonly samplerCache = new Map<string, GPUSampler>();
     private readonly bindGroupCache = new Map<string, GPUBindGroup>();
 
     private whiteTexture: GPUTexture | null = null;
@@ -221,7 +188,8 @@ export class OpenGLBackendExecutor {
     private readonly textureViewIds = new WeakMap<GPUTextureView, number>();
     private nextObjectId = 1;
 
-    constructor(backend: WebGPUBackend) {
+    /** `ownsTexels`: the textures of a frame are not the guest's own, so the renderer can let go of texels that the GPU has. */
+    constructor(backend: WebGPUBackend, private readonly ownsTexels = false) {
         this.backend = backend;
         registerBackendQualitySupport("opengl", ["anisotropy", "forceTrilinear", "internalScale"]);
         // All of this is rebuilt lazily by ensureStaticResources/ensureTargets/resolveTexture
@@ -238,11 +206,8 @@ export class OpenGLBackendExecutor {
                 this.pipelineLayout = null;
                 this.programs = null;
                 this.pipelineCache.clear();
-                this.textureCache.clear();
-                this.replacedTextures.length = 0;
-                this.patchBuffer = null;
+                this.textures = null;
                 this.resetCopyTexResources();
-                this.samplerCache.clear();
                 this.bindGroupCache.clear();
                 this.whiteTexture = null;
                 this.whiteTextureView = null;
@@ -310,6 +275,7 @@ export class OpenGLBackendExecutor {
     executeFrame(input: OpenGLFrameInput, audit?: GLWorkExecutorAudit, presentToCanvas = true): boolean {
         const submitted = this.encodeFrame(input, audit, presentToCanvas);
         if (input.programs && (!submitted || this.programs?.missing)) this.onObjectsLost?.();
+        if (this.textures?.lost || (!submitted && input.commands.textureChanges.list.length)) this.onTexturesLost?.();
         this.programs?.end();
         return submitted;
     }
@@ -357,14 +323,9 @@ export class OpenGLBackendExecutor {
         this.presentSourceH = renderH;
         this.ensureStaticResources(device);
         this.ensureTargets(device, renderW, renderH, format);
-        if (this.replacedTextures.length) {
-            for (const texture of this.replacedTextures.splice(0)) texture.destroy();
-            this.dropTextureGroups();
-        }
-        const { list: changes, bases } = input.commands.textureChanges;
-        const textures = changes.length ? new Map([...input.textures, ...bases]) : input.textures;
-        this.pruneTextureCache(textures);
-        this.uploadTexturePatches(device, queue, changes);
+        if (this.textures?.device !== device) this.textures = new TextureStore(device, this.ownsTexels, () => this.dropTextureGroups());
+        const { textures } = this, { list: changes } = input.commands.textureChanges;
+        textures.begin(input.textures, input.commands.textureChanges);
 
         const drawCount = this.countDrawCommands(input.commands);
         this.ensureUniformCapacity(device, drawCount);
@@ -428,19 +389,13 @@ export class OpenGLBackendExecutor {
         const I = stream.i32;
         const F = stream.f32;
 
-        const programTextures: TextureSource = id => {
-            const texture = this.resolveTexture(device, queue, textures, id);
-            return texture && { view: texture.view, sampler: this.getOrCreateSampler(device, texture) };
-        };
-        let change = 0, patchOffset = 0;
+        const programTextures: TextureSource = id => textures.texture(id);
+        const betweenDraws = (): GPUCommandEncoder => { endPass(); return encoder; };
+        let change = 0;
         for (let c = 0; c <= stream.count; c++) {
             for (; change < changes.length && changes[change].at === c; change++) {
-                const next = changes[change];
-                if (isPatch(next)) {
-                    endPass();
-                    this.encodeTexturePatch(device, queue, encoder, textures, next, patchOffset);
-                    patchOffset += patchBytes(next);
-                } else this.redefineTexture(textures, next);
+                textures.apply(changes[change], betweenDraws);
+                this.programs?.forgetBoundTextures();
             }
             if (c === stream.count) break;
             const i = c * CMD_I32;
@@ -481,17 +436,14 @@ export class OpenGLBackendExecutor {
                     const vertexOffset = this.uploadVertices(queue, prepared.data, prepared.byteLength);
                     if (vertexOffset < 0) break;
 
-                    const tex0 = this.resolveTexture(device, queue, textures, I[i + CI_TEX_ID0]);
-                    const tex1 = this.resolveTexture(device, queue, textures, I[i + CI_TEX_ID1]);
+                    const id0 = I[i + CI_TEX_ID0], id1 = I[i + CI_TEX_ID1];
+                    const tex0 = id0 ? textures.texture(id0) : null;
+                    const tex1 = id1 ? textures.texture(id1) : null;
                     const useTex0 = !!tex0;
                     const useTex1 = !!tex1;
 
-                    const sampler0 = tex0
-                        ? this.getOrCreateSampler(device, tex0)
-                        : this.getDefaultSampler(device);
-                    const sampler1 = tex1
-                        ? this.getOrCreateSampler(device, tex1)
-                        : this.getDefaultSampler(device);
+                    const sampler0 = tex0?.sampler ?? this.getDefaultSampler(device);
+                    const sampler1 = tex1?.sampler ?? this.getDefaultSampler(device);
 
                     const view0 = tex0?.view ?? this.getWhiteTextureView(device, queue);
                     const view1 = tex1?.view ?? this.getWhiteTextureView(device, queue);
@@ -500,8 +452,8 @@ export class OpenGLBackendExecutor {
                     const uniformOffset = this.allocateUniformSlot();
                     if (uniformOffset < 0) break;
 
-                    const format0 = tex0 ? baseInternalFormat(tex0.internalFormat) : BaseFormat.RGBA;
-                    const format1 = tex1 ? baseInternalFormat(tex1.internalFormat) : BaseFormat.RGBA;
+                    const format0 = tex0?.format ?? BaseFormat.RGBA;
+                    const format1 = tex1?.format ?? BaseFormat.RGBA;
                     this.writeUniforms(queue, uniformOffset, guestW, guestH, I, F, i, f, useTex0, useTex1, format0, format1);
 
                     const stencilTest = (flags & DF_STENCIL_TEST) !== 0;
@@ -565,8 +517,7 @@ export class OpenGLBackendExecutor {
                     break;
                 }
                 case GLDrawCommandType.COPY_TEX_IMAGE: {
-                    endPass();
-                    this.encodeCopyTexImage(device, queue, encoder, textures, I, i, colorHasContent);
+                    this.encodeCopyTexImage(device, queue, textures, betweenDraws, I, i, colorHasContent);
                     break;
                 }
                 case GLDrawCommandType.VIEWPORT:
@@ -577,10 +528,7 @@ export class OpenGLBackendExecutor {
         }
 
         endPass();
-        for (const id of bases.keys()) {
-            const texture = input.textures.get(id);
-            if (texture && this.textureCache.get(id)?.version === texture.gpuVersion) texture.dirty = false;
-        }
+        textures.end();
 
         this.flushCopyTexUniforms(queue);
 
@@ -589,7 +537,7 @@ export class OpenGLBackendExecutor {
         // may be missing due partial list/FFP emulation gaps. If no draws were issued,
         // present the most relevant GL texture directly to avoid a hard black screen.
         if (presentToCanvas && drawsIssued === 0 && !this.offscreenBatchPending) {
-            const fallbackTex = this.resolveFallbackPresentTexture(device, queue, textures);
+            const fallbackTex = this.resolveFallbackPresentTexture(textures, input.textures);
             if (fallbackTex) {
                 const targetView = context.getCurrentTexture().createView();
                 this.backend.drawTexture(
@@ -735,14 +683,8 @@ export class OpenGLBackendExecutor {
         this.programs = null;
         this.resetCopyTexResources();
         releaseReadbackStaging(this);
-        for (const tex of this.textureCache.values()) {
-            tex.texture.destroy();
-        }
-        this.textureCache.clear();
-        for (const texture of this.replacedTextures.splice(0)) texture.destroy();
-        this.patchBuffer?.destroy();
-        this.patchBuffer = null;
-        this.samplerCache.clear();
+        this.textures?.destroy();
+        this.textures = null;
         this.bindGroupCache.clear();
         this.pipelineCache.clear();
 
@@ -895,25 +837,9 @@ export class OpenGLBackendExecutor {
         return pixels;
     }
 
-    async readTexture(id: number): Promise<Uint8Array | null> {
-        const device = this.backend.getDevice();
-        const cached = this.textureCache.get(id);
-        if (!device || !cached) return null;
-        const { texture, width, height } = cached;
-        let result: Uint8Array | null = null;
-        await readTextureRegion(device, {
-            owner: this, texture, region: { x: 0, y: 0, width, height },
-            stillCurrent: () => this.textureCache.get(id) === cached,
-        }, (rows, stride, rowBytes) => {
-            result = new Uint8Array(rowBytes * height);
-            for (let y = 0; y < height; y++) {
-                result.set(rows.subarray(y * stride, y * stride + rowBytes), y * rowBytes);
-            }
-            return true;
-        });
-        return result;
+    async readTexture(id: number, level: number): Promise<Uint8Array | null> {
+        return this.textures?.read(id, level) ?? null;
     }
-
     seedColor(rgba: Uint8Array, width: number, height: number): void {
         this.colorSeed = width > 0 && height > 0 && rgba.length === width * height * 4 ? { rgba, width, height } : null;
     }
@@ -931,17 +857,6 @@ export class OpenGLBackendExecutor {
             { width: renderW, height: renderH, depthOrArrayLayers: 1 },
         );
         this.offscreenInitialized = true;
-    }
-
-    private pruneTextureCache(textures: Map<number, GLTextureObject>): void {
-        let removed = false;
-        for (const [id, cached] of this.textureCache.entries()) {
-            if (textures.has(id)) continue;
-            cached.texture.destroy();
-            this.textureCache.delete(id);
-            removed = true;
-        }
-        if (removed) this.dropTextureGroups();
     }
 
     /** Bind groups hold views of the textures they were made with. */
@@ -1175,120 +1090,6 @@ export class OpenGLBackendExecutor {
             mode !== GL_LINE_LOOP;
     }
 
-    private resolveTexture(device: GPUDevice, queue: GPUQueue, textures: Map<number, GLTextureObject>, texId: number): CachedTexture | null {
-        if (!texId) return null;
-        const src = textures.get(texId);
-        if (!src || src.width <= 0 || src.height <= 0) return null;
-
-        let cached = this.textureCache.get(texId);
-        if (!src.data) {
-            if (cached && cached.width === src.width && cached.height === src.height) {
-                this.takeSamplerState(cached, src);
-                cached.internalFormat = src.internalFormat;
-                return cached;
-            }
-            return null;
-        }
-
-        const expectedBytes = src.width * src.height * 4;
-        if (src.data.length < expectedBytes) return null;
-
-        const recreate = !cached || cached.width !== src.width || cached.height !== src.height;
-        if (recreate) {
-            if (cached) {
-                cached.texture.destroy();
-            }
-            const texture = device.createTexture({
-                size: { width: src.width, height: src.height, depthOrArrayLayers: 1 },
-                format: "rgba8unorm",
-                usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
-            });
-            cached = {
-                id: texId,
-                texture,
-                view: texture.createView(),
-                width: src.width,
-                height: src.height,
-                version: -1,
-                ...samplerStateOf(src),
-                internalFormat: src.internalFormat,
-            };
-            this.textureCache.set(texId, cached);
-            this.dropTextureGroups();
-        }
-        if (!cached) return null;
-
-        if (recreate || cached.version !== src.gpuVersion || src.dirty) {
-            queue.writeTexture(
-                { texture: cached.texture },
-                src.data.subarray(0, expectedBytes),
-                { bytesPerRow: src.width * 4 },
-                { width: src.width, height: src.height, depthOrArrayLayers: 1 },
-            );
-            cached.version = src.gpuVersion;
-            src.dirty = false;
-        }
-
-        this.takeSamplerState(cached, src);
-        cached.internalFormat = src.internalFormat;
-        return cached;
-    }
-
-    /** Texels of the patches go into one buffer, because a copy out of it keeps its place between the draws. */
-    private uploadTexturePatches(device: GPUDevice, queue: GPUQueue, changes: readonly GLTextureChange[]): void {
-        let size = 0;
-        for (const change of changes) if (isPatch(change)) size += patchBytes(change);
-        if (!size) return;
-        if (this.patchStaging.length < size) this.patchStaging = new Uint8Array(size * 2);
-        if (!this.patchBuffer || this.patchBuffer.size < size) {
-            this.patchBuffer?.destroy();
-            this.patchBuffer = device.createBuffer({ size: size * 2, usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
-        }
-        let to = 0;
-        for (const change of changes) {
-            if (!isPatch(change)) continue;
-            const row = change.width * 4, pitch = patchPitch(change.width);
-            for (let y = 0; y < change.height; y++, to += pitch) this.patchStaging.set(change.rgba.subarray(y * row, (y + 1) * row), to);
-        }
-        queue.writeBuffer(this.patchBuffer, 0, this.patchStaging, 0, size);
-    }
-
-    private encodeTexturePatch(
-        device: GPUDevice, queue: GPUQueue, encoder: GPUCommandEncoder, textures: Map<number, GLTextureObject>, patch: GLTexturePatch, offset: number,
-    ): void {
-        const cached = this.resolveTexture(device, queue, textures, patch.id);
-        if (!cached) return;
-        const { x, y, width, height, version } = patch;
-        encoder.copyBufferToTexture(
-            { buffer: this.patchBuffer!, offset, bytesPerRow: patchPitch(width) }, { texture: cached.texture, origin: { x, y } }, { width, height });
-        cached.version = version;
-        textures.set(patch.id, { ...textures.get(patch.id)!, gpuVersion: version });
-    }
-
-    /** Draws before this one keep the texture they were recorded with. */
-    private redefineTexture(textures: Map<number, GLTextureObject>, { id, object, image }: GLTextureDefinition): void {
-        this.programs?.forgetBoundTextures();
-        if (!image) {
-            const current = textures.get(id);
-            if (current && object) textures.set(id, { ...current, ...samplerStateOf(object) });
-            return;
-        }
-        if (object) textures.set(id, object);
-        else textures.delete(id);
-        const cached = this.textureCache.get(id);
-        if (!cached) return;
-        this.textureCache.delete(id);
-        this.replacedTextures.push(cached.texture);
-    }
-
-    private takeSamplerState(cached: CachedTexture, src: SamplerState): void {
-        cached.wrapS = src.wrapS;
-        cached.wrapT = src.wrapT;
-        cached.minFilter = src.minFilter;
-        cached.magFilter = src.magFilter;
-        cached.maxAnisotropy = src.maxAnisotropy;
-    }
-
     private ensureCopyTexResources(device: GPUDevice): void {
         if (!this.copyTexBindGroupLayout) {
             this.copyTexBindGroupLayout = device.createBindGroupLayout({
@@ -1360,8 +1161,8 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
     private encodeCopyTexImage(
         device: GPUDevice,
         queue: GPUQueue,
-        encoder: GPUCommandEncoder,
-        textures: Map<number, GLTextureObject>,
+        textures: TextureStore,
+        open: () => GPUCommandEncoder,
         I: Int32Array,
         i: number,
         colorHasContent: boolean,
@@ -1375,36 +1176,8 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         const height = I[i + CI_COPY_TEX_H] | 0;
         const dstX = I[i + CI_COPY_TEX_DST_X] | 0;
         const dstY = I[i + CI_COPY_TEX_DST_Y] | 0;
-        const texW = I[i + CI_COPY_TEX_TEX_W] | 0;
-        const texH = I[i + CI_COPY_TEX_TEX_H] | 0;
-        if (texW <= 0 || texH <= 0) return;
-
-        const src = textures.get(texId);
-        let cached = replacing ? this.textureCache.get(texId) : (this.resolveTexture(device, queue, textures, texId) ?? this.textureCache.get(texId));
-        if (!cached || cached.width !== texW || cached.height !== texH) {
-            const texture = device.createTexture({
-                size: { width: texW, height: texH, depthOrArrayLayers: 1 },
-                format: "rgba8unorm",
-                usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
-            });
-            cached = {
-                id: texId,
-                texture,
-                view: texture.createView(),
-                width: texW,
-                height: texH,
-                version: src?.gpuVersion ?? 0,
-                ...samplerStateOf(src ?? NEW_SAMPLER),
-                internalFormat,
-            };
-            this.textureCache.set(texId, cached);
-            this.dropTextureGroups();
-        } else if (replacing) {
-            cached.version = src?.gpuVersion ?? cached.version;
-            cached.internalFormat = internalFormat;
-        }
-        if (src) src.dirty = false;
-
+        const view = textures.target(texId, I[i + CI_COPY_TEX_LEVEL], replacing, open);
+        if (!view) return;
         const guestW = this.offscreenGuestW > 0 ? this.offscreenGuestW : (this.offscreenSize?.width ?? 0);
         const guestH = this.offscreenGuestH > 0 ? this.offscreenGuestH : (this.offscreenSize?.height ?? 0);
         const left = Math.max(x, 0);
@@ -1415,9 +1188,9 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         const canDraw = clippedW > 0 && clippedH > 0 && guestW > 0 && guestH > 0 && !!this.offscreenView && colorHasContent;
         if (!replacing && !canDraw) return;
 
-        const pass = encoder.beginRenderPass({
+        const pass = open().beginRenderPass({
             colorAttachments: [{
-                view: cached.view,
+                view,
                 loadOp: replacing ? "clear" : "load",
                 clearValue: { r: 0, g: 0, b: 0, a: format === BaseFormat.RGB || format === BaseFormat.LUMINANCE ? 1 : 0 },
                 storeOp: "store",
@@ -1471,26 +1244,18 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
     }
 
     private resolveFallbackPresentTexture(
-        device: GPUDevice,
-        queue: GPUQueue,
-        textures: Map<number, GLTextureObject>,
-    ): CachedTexture | null {
-        // Prefer texture #1 (common for simple fixed-function video quads).
-        const preferred = textures.get(1);
-        if (preferred?.data && preferred.width > 0 && preferred.height > 0) {
-            return this.resolveTexture(device, queue, textures, 1);
-        }
-
-        // Otherwise choose the most recently updated valid texture.
-        let best: GLTextureObject | null = null;
-        for (const tex of textures.values()) {
-            if (!tex.data || tex.width <= 0 || tex.height <= 0) continue;
-            if (!best || tex.gpuVersion > best.gpuVersion) {
-                best = tex;
+        store: TextureStore, textures: ReadonlyMap<number, GLTextureObject>,
+    ): { id: number; view: GPUTextureView; width: number; height: number } | null {
+        // Texture 1 is common for simple fixed-function video quads; otherwise the one that changed last.
+        let best = textures.get(1);
+        if (!best?.images[best.baseLevel]) {
+            best = undefined;
+            for (const texture of textures.values()) {
+                if (texture.images[texture.baseLevel] && (!best || texture.version > best.version)) best = texture;
             }
         }
-        if (!best) return null;
-        return this.resolveTexture(device, queue, textures, best.id);
+        const image = best && store.baseImage(best);
+        return image ? { id: best!.id, ...image } : null;
     }
     private getWhiteTextureView(device: GPUDevice, queue: GPUQueue): GPUTextureView | null {
         if (this.whiteTextureView) return this.whiteTextureView;
@@ -1519,37 +1284,6 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
             addressModeV: "repeat",
         });
         return this.defaultSampler;
-    }
-
-    private getOrCreateSampler(device: GPUDevice, { wrapS, wrapT, minFilter, magFilter, maxAnisotropy }: SamplerState): GPUSampler {
-        const addrU = this.mapAddressMode(wrapS);
-        const addrV = this.mapAddressMode(wrapT);
-        let wMin = this.mapMinMagFilter(minFilter);
-        let wMag = this.mapMinMagFilter(magFilter);
-        let wMip = this.mapMipmapFilter(minFilter);
-
-        // Quality overrides — same policy as the ddraw sampler: never
-        // upgrade point-sampled textures; maxAnisotropy>1 forces all-linear filters.
-        const q = EmulatorConfig.getInstance().quality;
-        const usesPoint = wMin === "nearest" || wMag === "nearest";
-        const aniso = usesPoint ? 1 : Math.min(16, Math.max(1, q.anisotropy, Math.floor(maxAnisotropy)));
-        if (q.forceTrilinear && !usesPoint) wMip = "linear";
-        if (aniso > 1) { wMin = "linear"; wMag = "linear"; wMip = "linear"; }
-
-        const key = `${addrU}|${addrV}|${wMin}|${wMag}|${wMip}|${aniso}`;
-        const cached = this.samplerCache.get(key);
-        if (cached) return cached;
-
-        const sampler = device.createSampler({
-            addressModeU: addrU,
-            addressModeV: addrV,
-            minFilter: wMin,
-            magFilter: wMag,
-            mipmapFilter: wMip,
-            maxAnisotropy: aniso,
-        });
-        this.samplerCache.set(key, sampler);
-        return sampler;
     }
 
     private getOrCreateBindGroup(
@@ -1846,42 +1580,6 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         });
         pass.end();
         return true;
-    }
-
-    private mapAddressMode(wrap: number): GPUAddressMode {
-        switch (wrap >>> 0) {
-            case GL_REPEAT:
-                return "repeat";
-            case GL_CLAMP:
-            case GL_CLAMP_TO_EDGE:
-                return "clamp-to-edge";
-            default:
-                return "repeat";
-        }
-    }
-
-    private mapMinMagFilter(filter: number): GPUFilterMode {
-        switch (filter >>> 0) {
-            case GL_NEAREST:
-            case GL_NEAREST_MIPMAP_NEAREST:
-            case GL_NEAREST_MIPMAP_LINEAR:
-                return "nearest";
-            default:
-                return "linear";
-        }
-    }
-
-    private mapMipmapFilter(filter: number): GPUFilterMode {
-        switch (filter >>> 0) {
-            case GL_NEAREST_MIPMAP_LINEAR:
-            case GL_LINEAR_MIPMAP_LINEAR:
-                return "linear";
-            case GL_NEAREST_MIPMAP_NEAREST:
-            case GL_LINEAR_MIPMAP_NEAREST:
-                return "nearest";
-            default:
-                return "linear";
-        }
     }
 
     private getWeakId<T extends object>(map: WeakMap<T, number>, obj: T): number {

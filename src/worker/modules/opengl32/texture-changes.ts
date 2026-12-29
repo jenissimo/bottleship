@@ -2,31 +2,34 @@
  * What happens to texture objects between the draws of a batch.
  *
  * The renderer draws a batch after the guest has recorded all of it, and a texture object keeps only
- * its newest image. A change of a texture that the batch has already used is therefore kept here,
- * with its place in the command stream. A change before the first use needs no entry: that draw
- * finds the texture as it then is.
+ * its newest images. A change of a texture that the batch has already used is therefore kept here,
+ * with its place in the command stream. Before the first use only a rectangle of an image that the
+ * renderer already has needs an entry, so that it travels alone.
  */
 
 import {
     CI_COPY_TEX_ID, CI_PROGRAM_TEXTURE_COUNT, CI_PROGRAM_TEXTURES, CI_TEX_ID0, CI_TEX_ID1, CI_TYPE, CMD_I32, GLDrawCommandType,
-    type GLCommandStream, type GLTextureObject,
+    type GLCommandStream,
 } from "./context";
 import type { GLFrameData } from "./frame-data";
+import { nextTextureVersion, snapshotTexture, writeRectangle, type GLTextureImage, type GLTextureObject } from "./texture-object";
 
 /** The object from here on, null once it is deleted. Without `image` only its parameters are new. */
 export type GLTextureDefinition = { at: number; id: number; object: GLTextureObject | null; image: boolean };
 /** New texels of a rectangle, RGBA8. */
-export type GLTexturePatch = { at: number; id: number; x: number; y: number; width: number; height: number; rgba: Uint8Array; version: number };
+export type GLTexturePatch = {
+    at: number; id: number; level: number; x: number; y: number; width: number; height: number; texels: Uint8Array; version: number;
+};
 export type GLTextureChange = GLTextureDefinition | GLTexturePatch;
 
-export const isPatch = (change: GLTextureChange): change is GLTexturePatch => "rgba" in change;
+export const isPatch = (change: GLTextureChange): change is GLTexturePatch => "texels" in change;
 
 export class GLTextureChanges {
     readonly list: GLTextureChange[] = [];
-    /** Every changed texture as the batch first used it; without data where the renderer has the image. */
+    /** Every texture of the list as it was before its first entry; see snapshotTexture. */
     readonly bases = new Map<number, GLTextureObject>();
     private readonly last = new Map<number, GLTextureChange>();
-    /** Images that `bases` or an entry shows. */
+    /** Texels that `bases` or an entry shows to a draw. */
     private readonly shown = new Set<Uint8Array>();
     /** The newest command that uses a texture, for the first `indexed` commands. */
     private readonly lastUse = new Map<number, number>();
@@ -36,31 +39,60 @@ export class GLTextureChanges {
 
     constructor(private readonly stream: GLCommandStream) {}
 
-    /** Runs `change`, which gives the texture other parameters or, with `image`, another image. */
-    define(texture: GLTextureObject, image: boolean, change: () => void): void {
-        const last = this.last.get(texture.id), used = this.keepBase(texture, last);
+    /** Runs `change`, which gives the texture other parameters. */
+    define(texture: GLTextureObject, change: () => void): void {
+        const used = this.keepBase(texture);
         change();
-        if (used || last) this.addDefinition(texture.id, texture, image, used ? undefined : last);
+        texture.version = nextTextureVersion();
+        this.addDefinition(texture.id, texture, false, used);
+    }
+
+    /** Gives a level a new image or none. `data` is RGBA8, which the entry may keep, or null when the renderer makes the image. */
+    setImage(texture: GLTextureObject, level: number, image: Pick<GLTextureImage, "width" | "height" | "internalFormat" | "data"> | null): void {
+        const { images } = texture, old = images[level];
+        if (image?.data && old && old.width === image.width && old.height === image.height && old.internalFormat === image.internalFormat) {
+            this.patch(texture, level, 0, 0, image.width, image.height, image.data);
+            return;
+        }
+        const used = this.keepBase(texture);
+        texture.version = nextTextureVersion();
+        while (images.length <= level) images.push(null);
+        images[level] = image && { ...image, dirty: image.data !== null, version: texture.version };
+        this.addDefinition(texture.id, texture, true, used);
     }
 
     /** For a texture that is about to be deleted. */
     remove(texture: GLTextureObject): void {
-        const last = this.last.get(texture.id), used = this.keepBase(texture, last);
-        if (used || last) this.addDefinition(texture.id, null, true, used ? undefined : last);
+        this.addDefinition(texture.id, null, true, this.keepBase(texture));
     }
 
     /** Replaces a rectangle, which lies inside the image, by RGBA8 texels that the entry may keep. */
-    patch(texture: GLTextureObject & { data: Uint8Array }, x: number, y: number, width: number, height: number, rgba: Uint8Array): void {
-        const { id } = texture, last = this.last.get(id), used = this.keepBase(texture, last);
-        const unseen = !used && last && !isPatch(last) && last.image && last.object?.data === texture.data ? last.object : null;
-        texture.gpuVersion++;
-        texture.dirty = true;
-        if (unseen) unseen.gpuVersion = texture.gpuVersion;
-        else if (used || last) {
-            if (this.shown.has(texture.data)) texture.data = texture.data.slice();
-            this.add({ at: this.stream.count, id, x, y, width, height, rgba, version: texture.gpuVersion });
+    patch(texture: GLTextureObject, level: number, x: number, y: number, width: number, height: number, texels: Uint8Array): void {
+        const { id } = texture, image = texture.images[level]!, whole = width === image.width && height === image.height;
+        const used = this.keepBase(texture), last = this.last.get(id);
+        // The renderer gets the texels with the image itself: at the end of the batch, or with an entry that no draw has seen.
+        const joined = !used && image.dirty && (!last || !isPatch(last));
+        if (!joined && !last) this.begin(texture);
+        const version = image.version = texture.version = nextTextureVersion();
+        if (!joined) {
+            if (whole) this.shown.add(texels);
+            this.add({ at: this.stream.count, id, level, x, y, width, height, texels, version });
         }
-        writeRectangle(texture.data, texture.width, x, y, width, height, rgba);
+        if (whole) image.data = texels;
+        else if (image.data) {
+            if (this.shown.has(image.data)) image.data = image.data.slice();
+            writeRectangle(image.data, image.width, x, y, width, height, texels);
+        }
+        if (joined && last && !isPatch(last)) last.object = snapshotTexture(texture);
+    }
+
+    /** The commands from here on have the renderer write into an image, so the texels here are out of date. */
+    leaveToRenderer(texture: GLTextureObject, level: number): void {
+        const image = texture.images[level]!;
+        if (!image.data) return;
+        if (image.dirty && !this.last.has(texture.id)) this.begin(texture);
+        image.data = null;
+        image.dirty = false;
     }
 
     /** Whether something changed after the last command, so that a draw must not join the one before. */
@@ -71,7 +103,7 @@ export class GLTextureChanges {
     reset(): void {
         if (this.indexed) this.lastUse.clear();
         this.indexed = 0;
-        if (!this.list.length) return;
+        if (!this.bases.size) return;
         this.list.length = 0;
         this.bases.clear();
         this.last.clear();
@@ -90,25 +122,31 @@ export class GLTextureChanges {
         this.last.set(change.id, change);
     }
 
-    /** Joins `last` where nothing used the texture since. */
-    private addDefinition(id: number, texture: GLTextureObject | null, image: boolean, last: GLTextureChange | undefined): void {
-        const joined = last && !isPatch(last) ? last : null;
-        const shows = image || !!joined?.image;
-        const object = texture && { ...texture, data: shows ? texture.data : null };
-        if (object?.data) this.shown.add(object.data);
-        if (joined) Object.assign(joined, { object, image: shows });
-        else this.add({ at: this.stream.count, id, object, image: shows });
+    /** Nothing to do for a texture that no draw has seen; otherwise joins an entry that no draw has seen. */
+    private addDefinition(id: number, texture: GLTextureObject | null, image: boolean, used: boolean): void {
+        const last = this.last.get(id);
+        if (!used && !last) return;
+        const object = texture && snapshotTexture(texture);
+        if (last && !used && !isPatch(last)) Object.assign(last, { object, image: image || last.image });
+        else this.add({ at: this.stream.count, id, object, image });
     }
 
-    /** Whether the batch used the texture since its last entry; before the first entry its state is kept. */
-    private keepBase(texture: GLTextureObject, last: GLTextureChange | undefined): boolean {
+    /** Whether the batch used the texture since its last entry. What the draws saw then stays as it is. */
+    private keepBase(texture: GLTextureObject): boolean {
+        const last = this.last.get(texture.id);
         if (!this.usedSince(texture.id, last?.at ?? 0)) return false;
-        if (!last) {
-            const data = texture.dirty ? texture.data : null;
-            if (data) this.shown.add(data);
-            this.bases.set(texture.id, { ...texture, data });
-        }
+        this.begin(texture);
         return true;
+    }
+
+    /** From here on the renderer has the images, or finds them in the list. */
+    private begin(texture: GLTextureObject): void {
+        if (!this.bases.has(texture.id)) this.bases.set(texture.id, snapshotTexture(texture));
+        for (const image of texture.images) {
+            if (!image?.dirty) continue;
+            this.shown.add(image.data!);
+            image.dirty = false;
+        }
     }
 
     private usedSince(id: number, first: number): boolean {
@@ -125,22 +163,4 @@ export class GLTextureChanges {
         }
         return (this.lastUse.get(id) ?? -1) >= first;
     }
-}
-
-function writeRectangle(image: Uint8Array, imageWidth: number, x: number, y: number, width: number, height: number, rgba: Uint8Array): void {
-    for (let row = 0; row < height; row++) {
-        image.set(rgba.subarray(row * width * 4, (row + 1) * width * 4), ((y + row) * imageWidth + x) * 4);
-    }
-}
-
-/** The image of each changed texture after all its changes; null where only the renderer has it. */
-export function latestImages({ list, bases }: Pick<GLTextureChanges, "list" | "bases">): Map<number, Uint8Array | null> {
-    const latest = new Map<number, GLTextureObject | null>(bases);
-    for (const change of list) {
-        const current = latest.get(change.id);
-        if (!isPatch(change)) {
-            if (change.image) latest.set(change.id, change.object);
-        } else if (current?.data) writeRectangle(current.data, current.width, change.x, change.y, change.width, change.height, change.rgba);
-    }
-    return new Map([...latest].map(([id, object]) => [id, object?.data ?? null]));
 }

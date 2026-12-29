@@ -11,6 +11,7 @@ import { DEFAULT_LIMITS } from "./glsl/builtins";
 import { createGLObjects, type GLBuffer, type GLObjects } from "./objects";
 import { GLFrameData } from "./frame-data";
 import { GLTextureChanges } from "./texture-changes";
+import type { GLTextureObject } from "./texture-object";
 import { GL_MODELVIEW, GL_LESS, GL_ONE, GL_ZERO, GL_FUNC_ADD, GL_ALWAYS, GL_BACK, GL_CCW, GL_SMOOTH,
          GL_FILL, GL_LINEAR, GL_MODULATE, GL_NEAREST, GL_REPEAT, GL_TEXTURE0,
          GL_EYE_LINEAR,
@@ -122,8 +123,7 @@ export const CI_COPY_TEX_W = 6;
 export const CI_COPY_TEX_H = 7;
 export const CI_COPY_TEX_DST_X = 8;
 export const CI_COPY_TEX_DST_Y = 9;
-export const CI_COPY_TEX_TEX_W = 10;
-export const CI_COPY_TEX_TEX_H = 11;
+export const CI_COPY_TEX_LEVEL = 10;
 
 // PROGRAM_DRAW; flags, stencil reference, scissor and viewport lie where DRAW has them
 /** Number of its description (pipeline-key.ts). */
@@ -279,21 +279,6 @@ export class GLVertexArena {
 }
 
 // ---- Texture state ----
-
-export interface GLTextureObject {
-    id: number;
-    width: number;
-    height: number;
-    internalFormat: number;
-    data: Uint8Array | null; // RGBA8
-    wrapS: number;
-    wrapT: number;
-    minFilter: number;
-    magFilter: number;
-    maxAnisotropy: number;
-    dirty: boolean;
-    gpuVersion: number;
-}
 
 /** GL name 0 is the DEFAULT texture object, not "no texture": it exists per target from
  *  context creation, takes uploads and parameters, and is sampled when texturing is on.

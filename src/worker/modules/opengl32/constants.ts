@@ -325,6 +325,10 @@ export const GL_TEXTURE_WRAP_S = 0x2802;
 export const GL_TEXTURE_WRAP_T = 0x2803;
 export const GL_TEXTURE_MAG_FILTER = 0x2800;
 export const GL_TEXTURE_MIN_FILTER = 0x2801;
+export const GL_TEXTURE_MIN_LOD = 0x813A;
+export const GL_TEXTURE_MAX_LOD = 0x813B;
+export const GL_TEXTURE_BASE_LEVEL = 0x813C;
+export const GL_TEXTURE_MAX_LEVEL = 0x813D;
 export const GL_TEXTURE_BORDER_COLOR = 0x1004;
 export const GL_TEXTURE_WIDTH = 0x1000;
 export const GL_TEXTURE_HEIGHT = 0x1001;
@@ -398,10 +402,6 @@ export const GL_ALL_ATTRIB_BITS = 0x000FFFFF;
 export const GL_PROXY_TEXTURE_1D = 0x8063;
 export const GL_PROXY_TEXTURE_2D = 0x8064;
 
-/** The GL_MAX_TEXTURE_SIZE we publish. One constant, because the proxy-texture probe
- *  and glGetIntegerv must agree — a probe that says "fits" for a size the query calls
- *  too large is worse than either answer alone. */
-export const GL_IMPL_MAX_TEXTURE_SIZE = 2048;
 export const GL_TEXTURE_BINDING_1D = 0x8068;
 export const GL_TEXTURE_BINDING_2D = 0x8069;
 export const GL_ALPHA4 = 0x803B;

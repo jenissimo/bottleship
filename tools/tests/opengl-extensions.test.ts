@@ -1,12 +1,17 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { openglIcdModule } from "../../src/worker/api/openglicd.api";
-import { OpenGLBackendExecutor } from "../../src/worker/backends/webgpu/opengl/opengl-backend-executor";
 import { Logger } from "../../src/worker/core/logger";
+import { GLCommandStream } from "../../src/worker/modules/opengl32/context";
 import { driverFunctionOf, extensionsOfVersion } from "../../src/worker/modules/opengl32/extensions";
+import { GLTextureChanges } from "../../src/worker/modules/opengl32/texture-changes";
+import { createTexture, nextTextureVersion } from "../../src/worker/modules/opengl32/texture-object";
 import { openGLRig } from "./helpers/opengl-rig";
 import { preserveMemBinding } from "./helpers/scoped-process-state";
+import { newStore, textureGpu } from "./helpers/texture-gpu";
+import { useWebGpuFlags } from "./helpers/scoped-globals";
 
 preserveMemBinding();
+useWebGpuFlags("GPUBufferUsage", "GPUTextureUsage");
 
 const flags = globalThis as { __gl32Contexts?: boolean };
 afterEach(() => { delete flags.__gl32Contexts; });
@@ -311,11 +316,35 @@ test("a value has the same meaning in every type it can be asked in", () => {
         as("glGetDoublev", at => r.view.getFloat64(at, true), pname), as("glGetInteger64v", at => Number(r.view.getBigInt64(at, true)), pname),
     ];
     expect(all(MAX_ANISOTROPY)).toEqual([16, 16, 16, 16]);
-    expect(all(0x0D33)).toEqual([2048, 2048, 2048, 2048]);
+    expect(all(0x0D33)).toEqual([8192, 8192, 8192, 8192]);
     r.call("glViewport", -5, 0, 640, 480);
     expect(all(0x0BA2)).toEqual([-5, -5, -5, -5]);
     r.call("glLineWidth", bits(2.5));
     expect([as("glGetFloatv", at => r.view.getFloat32(at, true), 0x0B21), as("glGetDoublev", at => r.view.getFloat64(at, true), 0x0B21)]).toEqual([2.5, 2.5]);
+});
+
+test.each([[null, 8192], [16384, 8192], [2048, 2048]])("textures of a device with %p texels can have %p", (device, largest) => {
+    const r = plain();
+    if (device) r.context().backend = { getMaxTextureSize: () => device } as never;
+    const PROXY = 0x8064, WIDTH = 0x1000, RGBA = 0x1908, BYTE = 0x1401;
+    const image = (target: number, level: number, width: number, height: number) => {
+        r.call("glTexImage2D", target, level, RGBA, width, height, 0, RGBA, BYTE, 0);
+        return r.error();
+    };
+    const proxyWidth = (width: number) => {
+        image(PROXY, 0, width, 1);
+        r.call("glGetTexLevelParameteriv", PROXY, 0, WIDTH, OUT);
+        return r.view.getInt32(OUT, true);
+    };
+    r.call("glGetIntegerv", 0x0D33, OUT);
+    r.call("glGetIntegerv", 0x0D3A, OUT + 4);
+    expect([0, 4, 8].map(at => r.view.getInt32(OUT + at, true))).toEqual([largest, largest, largest]);
+    expect([proxyWidth(largest), proxyWidth(largest * 2)]).toEqual([largest, 0]);
+    expect([image(TEXTURE_2D, 0, largest, 1), image(TEXTURE_2D, 0, 1, largest + 1)]).toEqual([0, INVALID_VALUE]);
+    const last = Math.log2(largest);
+    expect([image(TEXTURE_2D, last, 1, 1), image(TEXTURE_2D, last + 1, 1, 1)]).toEqual([0, INVALID_VALUE]);
+    r.call("glCompressedTexImage2D", TEXTURE_2D, 0, 0x83F1, largest * 2, 4, 0, largest * 4, 0);
+    expect(r.error()).toBe(INVALID_VALUE);
 });
 
 describe("texture parameters", () => {
@@ -361,25 +390,19 @@ describe("texture parameters", () => {
     });
 
     test("anisotropy reaches the sampler as far as WebGPU allows it", () => {
-        const samplers: GPUSamplerDescriptor[] = [];
-        const device = { createSampler: (descriptor: GPUSamplerDescriptor) => { samplers.push(descriptor); return descriptor; } };
-        const executor = Object.create(OpenGLBackendExecutor.prototype) as {
-            samplerCache: Map<string, unknown>; textureCache: Map<number, object>;
-            getOrCreateSampler(device: unknown, state: object): unknown; resolveTexture(device: unknown, queue: unknown, textures: Map<number, object>, id: number): object;
-        };
-        executor.samplerCache = new Map();
-        // On the GPU since an earlier frame, with other parameters.
-        executor.textureCache = new Map([[7, { width: 4, height: 4, wrapS: 0, wrapT: 0, minFilter: 0, magFilter: 0, maxAnisotropy: 3 }]]);
+        const gpu = textureGpu(), store = newStore(gpu), texture = createTexture(7);
+        texture.images = [4, 2, 1].map(size => ({ width: size, height: size, internalFormat: 4, data: new Uint8Array(size * size * 4), dirty: true, version: nextTextureVersion() }));
         const sampler = (minFilter: number, maxAnisotropy: number) => {
-            const texture = { width: 4, height: 4, data: null, wrapS: 0x2901, wrapT: 0x2901, minFilter, magFilter: 0x2601, maxAnisotropy };
-            executor.getOrCreateSampler(device, executor.resolveTexture(device, null, new Map([[7, texture]]), 7));
-            return [samplers.at(-1)!.maxAnisotropy, samplers.at(-1)!.minFilter, samplers.at(-1)!.mipmapFilter];
+            Object.assign(texture, { minFilter, maxAnisotropy, version: nextTextureVersion() });
+            store.begin(new Map([[7, texture]]), new GLTextureChanges(new GLCommandStream()));
+            const { sampler } = store.texture(7) as unknown as { sampler: GPUSamplerDescriptor };
+            return [sampler.maxAnisotropy, sampler.minFilter, sampler.mipmapFilter];
         };
         const LINEAR = 0x2601, NEAREST = 0x2600, LINEAR_MIPMAP_NEAREST = 0x2701;
         expect(sampler(LINEAR_MIPMAP_NEAREST, 1)).toEqual([1, "linear", "nearest"]);
         expect(sampler(LINEAR_MIPMAP_NEAREST, 7.9)).toEqual([7, "linear", "linear"]);
         expect(sampler(LINEAR, 99)).toEqual([16, "linear", "linear"]);
         expect(sampler(NEAREST, 8)[0]).toBe(1);
-        expect(samplers).toHaveLength(4);
+        expect(gpu.counts.textures).toBe(1);
     });
 });

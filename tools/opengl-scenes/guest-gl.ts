@@ -10,6 +10,7 @@ import { EmulatorConfig } from "../../src/worker/core/emulator-config-manager";
 import { openglIcdModule } from "../../src/worker/api/openglicd.api";
 import { CI_TYPE, CMD_I32, GLDrawCommandType } from "../../src/worker/modules/opengl32/context";
 import { OpenGLRemoteExecutor } from "../../src/worker/modules/opengl32/remote-executor";
+import { forgetTextures } from "../../src/worker/modules/opengl32/texture-object";
 import type { GLWorkExecutorAudit } from "../../src/worker/modules/opengl32/work-digest";
 import { openGLRig } from "../tests/helpers/opengl-rig";
 import { doubleWords } from "../tests/helpers/stack-words";
@@ -68,7 +69,7 @@ export function referenceGL(): SceneGL {
 
 /** Arguments that are not integers: `i` integer, `f` float, `d` double. */
 const SIGNATURES: Readonly<Record<string, string>> = {
-    clearColor: "ffff", blendColor: "ffff", clearDepth: "d", depthRange: "dd", polygonOffset: "ff", alphaFunc: "if", lineWidth: "f",
+    clearColor: "ffff", blendColor: "ffff", clearDepth: "d", depthRange: "dd", polygonOffset: "ff", alphaFunc: "if", lineWidth: "f", texParameterf: "iif",
     uniform1f: "if", uniform2f: "iff", uniform3f: "ifff", uniform4f: "iffff", vertexAttrib2f: "iff", vertexAttrib4f: "iffff",
     color4f: "ffff", vertex2f: "ff",
 };
@@ -115,6 +116,7 @@ export function guestGL(backend: WebGPUBackend, kind: ExecutorKind): Guest {
         const executor = kind === "packet" ? new OpenGLRemoteExecutor(backend, Promise.resolve(null), () => true) : new OpenGLBackendExecutor(backend);
         executor.setDrawableSize(SIZE, SIZE);
         executor.onObjectsLost = () => { lost++; ctx.frame.forget(); };
+        executor.onTexturesLost = () => forgetTextures(ctx.textures.values());
         ctx.executor = executor;
         return executor;
     };
@@ -214,7 +216,9 @@ export function guestGL(backend: WebGPUBackend, kind: ExecutorKind): Guest {
         lose(told) {
             executor.destroy();
             executor = createExecutor();
-            if (told) ctx.frame.forget();
+            if (!told) return;
+            ctx.frame.forget();
+            forgetTextures(ctx.textures.values());
         },
         batchBytes: () => ctx.frame.used,
         answered: () => Promise.all(pending),

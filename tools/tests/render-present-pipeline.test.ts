@@ -11,6 +11,7 @@ import { GLFrameData } from "../../src/worker/modules/opengl32/frame-data";
 import { GL_TRIANGLES } from "../../src/worker/modules/opengl32/constants";
 import { OpenGLPresenter } from "../../src/worker/modules/opengl32/presenter";
 import { OpenGLRemoteExecutor } from "../../src/worker/modules/opengl32/remote-executor";
+import { createTexture, nextTextureVersion } from "../../src/worker/modules/opengl32/texture-object";
 import { armGLWorkDigest, offGLWorkDigest, readGLWorkDigest, type GLWorkExecutorAudit } from "../../src/worker/modules/opengl32/work-digest";
 import { GlidePresenter } from "../../src/worker/modules/glide2x/presenter";
 import type { GlideContext } from "../../src/worker/modules/glide2x/context";
@@ -196,8 +197,9 @@ describe("OpenGL remote executor", () => {
         const { client, sent } = heldClient();
         const executor = new OpenGLRemoteExecutor(fakeBackend, Promise.resolve(client), () => true);
         const ctx = glContext();
-        ctx.textures.set(5, { id: 5, width: 1, height: 1, internalFormat: 4, data: new Uint8Array(4),
-            wrapS: 0, wrapT: 0, minFilter: 0, magFilter: 0, dirty: true, gpuVersion: 1 });
+        const texture = createTexture(5);
+        texture.images = [{ width: 1, height: 1, internalFormat: 4, data: new Uint8Array(4), dirty: true, version: nextTextureVersion() }];
+        ctx.textures.set(5, texture);
         const input = () => ({ commands: ctx.commands, vertArena: ctx.vertArena.data, usedVertices: 0, textures: ctx.textures });
         const first = executor.executeFrame(input());
         await settle();
@@ -215,7 +217,7 @@ describe("OpenGL remote executor", () => {
         expect(sent[2]!.command.changed).toHaveLength(0);
         sent[2]!.reply.resolve(frameReply);
         await settle();
-        ctx.textures.get(5)!.maxAnisotropy = 8;
+        ctx.commands.textureChanges.define(texture, () => { texture.maxAnisotropy = 8; });
         void executor.executeFrame(input());
         await settle();
         expect(sent[3]!.command.changed).toHaveLength(1);

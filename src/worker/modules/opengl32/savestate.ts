@@ -9,8 +9,9 @@ import { createOpenGLExecutor } from "./remote-executor";
 import {
     CMD_F32, CMD_I32, LEGACY_CMD_F32, TEXTURE_UNITS, VERT_FLOATS, createTextureUnit, resetOpenGLContext,
     type GLDisplayList, type GLLightState, type GLListCommand, type GLMatrixStack,
-    type GLTexGenState, type GLTextureObject, type GLTextureUnit, type OpenGLContext,
+    type GLTexGenState, type GLTextureUnit, type OpenGLContext,
 } from "./context";
+import { createTexture, nextTextureVersion, type GLTextureImage, type GLTextureObject } from "./texture-object";
 import type { GLCvaAttrib, GLCvaState } from "./client-arrays";
 import { prebakeDisplayList } from "./lists";
 import { captureImmediateMaterials, restoreImmediateMaterials, resetImmediateMaterials, type ImmediateMaterialSnapshot } from "./lighting";
@@ -188,18 +189,27 @@ export const OPENGL_CONTEXT_FIELDS = {
 
 export const GL_TEXTURE_FIELDS = {
     id: "save",
-    width: "save",
-    height: "save",
-    internalFormat: "save",
-    data: "save",
+    images: "save",
     wrapS: "save",
     wrapT: "save",
     minFilter: "save",
     magFilter: "save",
     maxAnisotropy: "save",
-    dirty: "derive",
-    gpuVersion: "save",
+    baseLevel: "save",
+    maxLevel: "save",
+    minLod: "save",
+    maxLod: "save",
+    version: "derive",
 } as const satisfies Record<keyof GLTextureObject, FieldPolicy>;
+
+export const GL_TEXTURE_IMAGE_FIELDS = {
+    width: "save",
+    height: "save",
+    internalFormat: "save",
+    data: "save",
+    dirty: "derive",
+    version: "derive",
+} as const satisfies Record<keyof GLTextureImage, FieldPolicy>;
 
 export const GL_TEXTURE_UNIT_FIELDS = {
     enabled2d: "save",
@@ -312,6 +322,7 @@ export interface OpenGLSavedState {
 export const OPENGL32_SCHEMA = {
     context: OPENGL_CONTEXT_FIELDS,
     texture: GL_TEXTURE_FIELDS,
+    textureImage: GL_TEXTURE_IMAGE_FIELDS,
     unit: GL_TEXTURE_UNIT_FIELDS,
     displayList: GL_DISPLAY_LIST_FIELDS,
     light: GL_LIGHT_FIELDS,
@@ -369,6 +380,17 @@ function withDoublesAsDwords(commands: SaveValue): SaveValue {
     }) as unknown as SaveValue;
 }
 
+/** Version 10 knew one image per texture and no levels, so what drew then draws with that image alone. */
+export function migrateSingleImages(state: SaveValue): SaveValue {
+    const saved = state as unknown as OpenGLSavedState;
+    const textures = (saved.context.textures as [number, Record<string, SaveValue>][])
+        .map(([id, { width, height, internalFormat, data, gpuVersion: _version, ...parameters }]) => [id, {
+            ...parameters, images: data === null ? [] : [{ width, height, internalFormat, data }],
+            baseLevel: 0, maxLevel: data === null ? 1000 : 0, minLod: -1000, maxLod: 1000,
+        }]);
+    return { ...saved, context: { ...saved.context, textures } } as unknown as SaveValue;
+}
+
 /** Version 8 had one blending for colour and alpha, one stencil for both faces, two texture units, and
  *  neither fences nor anisotropic textures. */
 export function migrateSharedSides(state: SaveValue): SaveValue {
@@ -376,7 +398,7 @@ export function migrateSharedSides(state: SaveValue): SaveValue {
     const { context } = saved;
     const units = context.textureUnits as SaveValue[];
     const objects = context.objects as Record<string, SaveValue>;
-    return {
+    return migrateSingleImages({
         ...saved,
         context: {
             ...context,
@@ -393,7 +415,7 @@ export function migrateSharedSides(state: SaveValue): SaveValue {
                 zFail: context.stencilZFail, zPass: context.stencilZPass, writeMask: context.stencilWriteMask,
             },
         },
-    } as unknown as SaveValue;
+    } as unknown as SaveValue);
 }
 
 export interface OpenGLRestoreDebt {
@@ -414,8 +436,8 @@ let colorReadbackError: string | null = null;
 /** @transient(read back by prepare() and consumed by the capture that follows it; never survives one capture) */
 let colorReadback: { width: number; height: number; rgba: Uint8Array } | null = null;
 
-/** @transient(copies handed to the blob store, so later in-place writes by the guest cannot change saved bytes; each copy is valid for one gpuVersion) */
-const textureCopies = new WeakMap<GLTextureObject, { version: number; source: Uint8Array; bytes: Uint8Array }>();
+/** @transient(copies handed to the blob store, so later in-place writes by the guest cannot change saved bytes; each copy is valid for one version of the image) */
+const textureCopies = new WeakMap<GLTextureImage, { version: number; source: Uint8Array; bytes: Uint8Array }>();
 
 type TypedCtor =
     | Uint8ArrayConstructor | Uint16ArrayConstructor | Uint32ArrayConstructor
@@ -507,14 +529,16 @@ function ownedBytes(view: ArrayBufferView): Uint8Array {
 const encodePixels: Encoder = (value, _where, io, owner) => {
     const data = value as Uint8Array | null;
     if (!data || data.length === 0) return null;
-    const tex = owner as GLTextureObject;
-    let copy = textureCopies.get(tex);
-    if (!copy || copy.version !== tex.gpuVersion || copy.source !== data || copy.bytes.length !== data.length) {
-        copy = { version: tex.gpuVersion, source: data, bytes: data.slice() };
-        textureCopies.set(tex, copy);
+    const image = owner as GLTextureImage;
+    let copy = textureCopies.get(image);
+    if (!copy || copy.version !== image.version || copy.source !== data) {
+        copy = { version: image.version, source: data, bytes: data.slice() };
+        textureCopies.set(image, copy);
     }
     return io.blob(copy.bytes);
 };
+
+const encodeImage = record(GL_TEXTURE_IMAGE_FIELDS, { data: encodePixels });
 
 const CONTEXT_ENCODERS: Readonly<Record<string, Encoder>> = {
     modelviewStack: record(GL_MATRIX_STACK_FIELDS),
@@ -528,7 +552,7 @@ const CONTEXT_ENCODERS: Readonly<Record<string, Encoder>> = {
     texGenR: record(GL_TEXGEN_FIELDS),
     texGenQ: record(GL_TEXGEN_FIELDS),
     cva: record(GL_CVA_FIELDS, { attribs: listOf(record(GL_CVA_ATTRIB_FIELDS)) }),
-    textures: mapOf(record(GL_TEXTURE_FIELDS, { data: encodePixels })),
+    textures: mapOf(record(GL_TEXTURE_FIELDS, { images: listOf((image, where, io, owner) => image ? encodeImage(image, where, io, owner) : null) })),
     displayLists: mapOf(record(GL_DISPLAY_LIST_FIELDS)),
 };
 
@@ -629,20 +653,15 @@ function restoreMap(saved: SaveValue, value: (v: SaveValue) => unknown): Map<unk
 
 function restoreTexture(saved: SaveValue, blob: RestoreContext["blob"]): GLTextureObject {
     const s = saved as Record<string, SaveValue>;
-    return {
-        id: s.id as number,
-        width: s.width as number,
-        height: s.height as number,
-        internalFormat: s.internalFormat as number,
-        data: decodePixels(s.data!, blob),
-        wrapS: s.wrapS as number,
-        wrapT: s.wrapT as number,
-        minFilter: s.minFilter as number,
-        magFilter: s.magFilter as number,
-        maxAnisotropy: s.maxAnisotropy as number,
+    const images = (s.images as (Record<string, SaveValue> | null)[]).map((image): GLTextureImage | null => image && {
+        width: image.width as number,
+        height: image.height as number,
+        internalFormat: image.internalFormat as number,
+        data: decodePixels(image.data!, blob),
         dirty: true,
-        gpuVersion: s.gpuVersion as number,
-    };
+        version: nextTextureVersion(),
+    });
+    return { ...createTexture(s.id as number), ...decodePlain({ ...s, images: null }) as object, images };
 }
 
 function restoreDisplayList(saved: SaveValue): GLDisplayList {
@@ -784,13 +803,14 @@ export async function prepareOpenGL(ctx: OpenGLContext | null): Promise<void> {
     if (!executor || !ctx) return;
     try {
         if (ctx.commands.textureChanges.list.length || ctx.frame.packet()) ctx.presenter?.flushForReadback();
-        for (const tex of ctx.textures.values()) {
-            if (!executor.gpuCopies?.has(tex)) continue;
-            ctx.presenter?.flushForReadback();
-            const data = await executor.readTexture(tex.id);
-            if (!data || data.length !== tex.width * tex.height * 4) throw new Error("OpenGL texture readback failed");
-            tex.data = data;
-            executor.gpuCopies.delete(tex);
+        for (const texture of ctx.textures.values()) {
+            for (const [level, image] of texture.images.entries()) {
+                if (!image || image.data) continue;
+                ctx.presenter?.flushForReadback();
+                const data = await executor.readTexture(texture.id, level);
+                if (data?.length !== image.width * image.height * 4) throw new Error("OpenGL texture readback failed");
+                image.data = data;
+            }
         }
         const [width, height] = executor.getDrawableSize();
         if (width <= 0 || height <= 0) return;

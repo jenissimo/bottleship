@@ -129,7 +129,7 @@ describe("data behind the pointers of a list", () => {
         listed.mem.fill(0, DATA, DATA + 256);
         listed.call("glPixelStorei", 0x0CF5, 8); listed.call("glPixelStorei", 0x0CF2, 0);
         listed.call("glCallList", 1);
-        const [pixels, expected] = [listed, direct].map(r => [...[...r.context().textures.values()][0].data!]);
+        const [pixels, expected] = [listed, direct].map(r => [...[...r.context().textures.values()][0].images[0]!.data!]);
         expect(pixels).toEqual(expected);
         expect(new Set(expected).size).toBeGreaterThan(10);
         const { unpackAlignment, unpackRowLength, unpackSkipPixels, unpackSkipRows } = listed.context();
