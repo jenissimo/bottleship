@@ -60,6 +60,22 @@ test("other guest processors are told that the clock was set", () => {
     expect(now - time.fromPerformanceNow(origin)).toBeCloseTo(host - origin, 3);
 });
 
+test("the clock goes on, and other processors are told, when the host's clock steps back", () => {
+    const { time } = start(false);
+    const origin = host;
+    host += 40_000;
+    const before = time.nowMs(), setting = time.settings;
+    // A sample from before the last answer is no step back.
+    expect(time.nowMs(host - 5)).toBe(before);
+    expect(time.settings).toBe(setting);
+    host -= 40_000;
+    expect(time.nowMs()).toBe(before);
+    expect(time.settings).not.toBe(setting);
+    host += 25;
+    expect(time.nowMs()).toBeCloseTo(before + 25, 3);
+    expect(time.nowMs() - time.fromPerformanceNow(origin)).toBeCloseTo(host - origin, 3);
+});
+
 test("the instruction-paced clock still continues from the clamped value", () => {
     const { time, warnings } = start(true);
     const before = time.nowMs();
