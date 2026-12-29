@@ -1,15 +1,15 @@
 /** Names of files as a program gives and gets them, in the code page of the file API when they are ANSI. */
 import { encodeAnsiString } from "../../core/emulator-config-manager";
 import { areFileApisAnsi, fileApiCodePage, setFileApisAnsi } from "../../modules/kernel32/file-io-strings";
-import type { VirtualFileSystem } from "../../runtime/filesystem/vfs";
+import type { VfsEntry, VirtualFileSystem } from "../../runtime/filesystem/vfs";
 import { fail, readText, writeText, type SharedExports } from "../guest";
-import { FILE_NOT_FOUND, NAME_TOO_LONG, NOACCESS, PATH_NOT_FOUND, type FileGuest } from "./file-guest";
+import { NAME_TOO_LONG, NOACCESS, PATH_NOT_FOUND, type FileGuest } from "./file-guest";
 
-/** The name at `address`. Undefined when there is none, and the last error says why. */
-export function readName(guest: FileGuest, address: number, wide: boolean): string | undefined {
+/** The name at `address`. Undefined after an error, which is `empty` for a name without characters. */
+export function readName(guest: FileGuest, address: number, wide: boolean, empty = PATH_NOT_FOUND): string | undefined {
     const name = address === 0 ? "" : readText(guest.memory, address, wide, 0x8000, fileApiCodePage());
     if (!name) {
-        fail(guest, name === undefined ? NAME_TOO_LONG : PATH_NOT_FOUND);
+        fail(guest, name === undefined ? NAME_TOO_LONG : empty);
         return undefined;
     }
     // \\?\C:\ only tells Windows to leave the name alone.
@@ -23,11 +23,11 @@ export function giveName(guest: FileGuest, buffer: number, capacity: number, nam
     return writeText(guest.memory, buffer, capacity, name, wide, codePage) || fail(guest, NOACCESS);
 }
 
-/** Why there is nothing at a resolved path. */
-export const missing = (files: VirtualFileSystem, path: string): number =>
-    files.parentDirectoryExists(path) ? FILE_NOT_FOUND : PATH_NOT_FOUND;
-
 export const isDriveRoot = (path: string): boolean => /^[A-Za-z]:\\?$/.test(path);
+
+/** What is at a resolved path. The storage has no entry for the root of a drive. */
+export const entryAt = (files: VirtualFileSystem, path: string): VfsEntry | null =>
+    isDriveRoot(path) ? { path, name: "", kind: "dir", size: 0, source: "overlay" } : files.statEntry(path);
 
 function useCodePage(ansi: boolean) {
     return (): number => {

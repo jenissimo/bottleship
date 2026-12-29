@@ -19,6 +19,24 @@ const DIRECTORY = 0x10, FILE = 0x20, NONE = 0xffffffff;
 /** What a bundle has shipped. */
 const SHIPPED: Record<string, number[]> = { "Setup.exe": [1, 2, 3], "Data/a.dat": [4], "Data/b.txt": [5, 6], "Data/Deep/c.dat": [7], "Data/Deep/c.dat~": [8] };
 
+/** The errors for names of what SHIPPED has and has not, as measured on Windows 11. */
+const REFUSED: Record<string, Record<string, number>> = {
+    CreateDirectoryW: {
+        "": 3, "C:\\": 5, "G:\\": 5, "C:": 5, "Data": 183, "Data\\": 183, "Setup.exe": 183, "No\\a": 3, "Setup.exe\\a": 3,
+        "a*": 123, "a|": 123, "No\\a*": 3, "*\\a": 123,
+    },
+    RemoveDirectoryW: { "": 3, "Data": 145, "Setup.exe": 267, "No": 2, "No\\a": 3, "Setup.exe\\a": 3, "a*": 123 },
+    SetCurrentDirectoryW: { "": 123, "Setup.exe": 267, "No": 2, "No\\a": 3, "Setup.exe\\a": 3, "a*": 123, "No\\a*": 3, "*\\a": 123 },
+    GetFileAttributesW: { "": 3, "No": 2, "No\\a": 3, "Setup.exe\\a": 3, "*.exe": 123, "a|b": 123, "No\\*": 3, "*\\a": 123, "No\\*\\a": 3 },
+    SetFileAttributesW: { "": 3, "No": 2, "*.exe": 123 },
+    FindFirstFileW: {
+        "": 3, "C:\\": 2, "Data\\": 2, "Data\\Deep\\": 2, "Data\\*.zz": 2, "No": 2, "No\\": 3, "No\\*": 3, "No\\a": 3, "No\\a\\*": 3,
+        "Setup.exe\\": 267, "Setup.exe\\*": 267, "Setup.exe\\a": 267, "Setup.exe\\a\\*": 3, "Setup.exe\\a\\b": 3,
+        "*\\a": 123, "*\\*": 123, "No\\*\\a": 3, "Data\\a|b": 123,
+    },
+    DeleteFileW: { "": 3, "C:\\": 5, "Data": 5, "No": 2, "No\\a": 3, "Setup.exe\\a": 3, "Data\\*.zz": 123, "Data\\?.txt": 123, "No\\*": 3 },
+};
+
 function mount(files: VirtualFileSystem): void {
     const entries = Object.entries(SHIPPED).map(([name, bytes]): [string, ZipEntry] =>
         [name, { name, compressedSize: bytes.length, uncompressedSize: bytes.length, compression: 0, localHeaderOffset: 0, isDirectory: false }]);
@@ -108,10 +126,27 @@ describe("files by name", () => {
             expect(rig.call("CreateDirectoryW", wide("Saves"), 0)).toBe(1);
             expect(rig.call("CreateDirectoryA", ansi("Saves\\One"), 0)).toBe(1);
             expect(rig.call("GetFileAttributesW", wide("C:\\saves\\ONE"))).toBe(DIRECTORY);
-            for (const taken of ["Saves", "Data", "C:\\", "Setup.exe"]) expect(failure("CreateDirectoryW", wide(taken), 0)).toEqual([0, 183]);
-            expect(failure("CreateDirectoryW", wide("No\\Way"), 0)).toEqual([0, 3]);
-            expect(failure("CreateDirectoryW", wide(""), 0)).toEqual([0, 3]);
+            expect(failure("CreateDirectoryW", wide("Saves"), 0)).toEqual([0, 183]);
             expect(failure("CreateDirectoryW", 0, 0)).toEqual([0, 3]);
+            expect(failure("SetCurrentDirectoryW", 0)).toEqual([0, 87]);
+        });
+
+        test.each(Object.entries(REFUSED))("%s says what is wrong with a name", async (name, errors) => {
+            const result = name === "FindFirstFileW" || name === "GetFileAttributesW" ? NONE : 0;
+            for (const [path, error] of Object.entries(errors)) {
+                const answer = await rig.finish(name, wide(path), rig.data(592));
+                expect([path, answer.result >>> 0, answer.error]).toEqual([path, result, error]);
+            }
+        });
+
+        test.each([
+            ["CopyFileW", 0, 0, 5], ["CopyFileW", 1, 80, 5], ["MoveFileExW", 0, 183, 183], ["MoveFileExW", 1, 0, 5],
+        ] as const)("%s with %d says what is wrong with its names", async (name, flag, onFile, onDirectory) => {
+            for (const [source, target, error] of [
+                ["Setup.exe", "Data", onDirectory], ["Setup.exe", "No\\a", 3], ["Setup.exe", "Data\\b.txt\\a", 3],
+                ["Setup.exe", "*.x", 123], ["Setup.exe", "No\\*", 3], ["*.exe", "a", 123], ["No\\*", "a", 3], ["Data\\b.txt\\a", "a", 3],
+                ["No", "a", 2], ["No", "*.x", 2], ["No", "Data\\b.txt", 2], ["", "a", 3], ["Setup.exe", "", 3], ["Setup.exe", "Data\\b.txt", onFile],
+            ] as const) expect([source, target, await rig.finish(name, wide(source), wide(target), flag)]).toEqual([source, target, { result: +!error, error }]);
         });
 
         test("only an empty directory is removed", async () => {

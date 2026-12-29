@@ -6,6 +6,8 @@ import type { FileTimeStore } from "./file-times";
 export const FILE_NOT_FOUND = 2, PATH_NOT_FOUND = 3, ACCESS_DENIED = 5, INVALID_HANDLE = 6, NOT_ENOUGH_MEMORY = 8;
 export const NOT_SAME_DEVICE = 17, NO_MORE_FILES = 18, SHARING_VIOLATION = 32, NOT_SUPPORTED = 50, FILE_EXISTS = 80;
 export const INVALID_PARAMETER = 87, DISK_FULL = 112, INVALID_NAME = 123, ALREADY_EXISTS = 183, NAME_TOO_LONG = 206;
+/** A file is where a directory should be. */
+export const NOT_A_DIRECTORY = 267;
 export const OPERATION_ABORTED = 995, NOACCESS = 998, IO_ERROR = 1117, NO_SYSTEM_RESOURCES = 1450;
 
 /** The answer of a function that opens something and could not. */

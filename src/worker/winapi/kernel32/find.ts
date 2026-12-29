@@ -4,10 +4,10 @@ import type { VfsEntry, VirtualFileSystem } from "../../runtime/filesystem/vfs";
 import { ansiAndWide, fail, writeText, type SharedExports } from "../guest";
 import { giveAttributeData } from "./attributes";
 import {
-    FILE_NOT_FOUND, INVALID_HANDLE, INVALID_HANDLE_VALUE, INVALID_PARAMETER, NO_MORE_FILES, NO_SYSTEM_RESOURCES, NOACCESS, PATH_NOT_FOUND,
-    type FileGuest,
+    FILE_NOT_FOUND, INVALID_HANDLE, INVALID_HANDLE_VALUE, INVALID_NAME, INVALID_PARAMETER, NO_MORE_FILES, NO_SYSTEM_RESOURCES, NOACCESS,
+    NOT_A_DIRECTORY, PATH_NOT_FOUND, type FileGuest,
 } from "./file-guest";
-import { isDriveRoot, missing, readName } from "./names";
+import { isDriveRoot, readName } from "./names";
 
 /** What FindFirstFile has found, behind its handle. */
 export interface FindHandle { kind: "find"; entries: VfsEntry[]; index: number }
@@ -53,15 +53,18 @@ export const matchesMask = (mask: string, name: string): boolean => matches(expr
 
 /** What the pattern finds, or the error when that is nothing. */
 function search(files: VirtualFileSystem, pattern: string): VfsEntry[] | number {
-    const cut = /[^\\/:]*$/.exec(pattern)!.index, mask = pattern.slice(cut);
-    if (!mask) return FILE_NOT_FOUND;
-    if (!/[*?]/.test(mask)) {
-        // Most programs ask for one file this way, only to see whether it exists.
-        const path = files.resolvePath(pattern), entry = isDriveRoot(path) ? null : files.statEntry(path) ?? files.statVirtualSystemFile(path);
-        return entry ? [entry] : isDriveRoot(path) ? FILE_NOT_FOUND : missing(files, path);
+    const cut = /[^\\/:]*$/.exec(pattern)!.index, given = pattern.slice(0, cut), mask = pattern.slice(cut);
+    const one = mask !== "" && !/[*?]/.test(mask), path = files.resolvePath(pattern);
+    // Most programs ask for one file this way, only to see whether it exists.
+    const entry = one && !isDriveRoot(path) ? files.statEntry(path) ?? files.statVirtualSystemFile(path) : null;
+    if (entry) return [entry];
+    const directory = files.resolvePath(given || ".");
+    if (!files.directoryExists(directory)) {
+        if (files.fileExists(directory)) return NOT_A_DIRECTORY;
+        return files.missingError(directory) === INVALID_NAME ? INVALID_NAME : PATH_NOT_FOUND;
     }
-    const given = pattern.slice(0, cut), directory = files.resolvePath(given || ".");
-    if (!files.directoryExists(directory)) return PATH_NOT_FOUND;
+    if (one) return files.missingError(path);
+    if (!mask) return FILE_NOT_FOUND;
     const expression = expressionOf(mask), all = files.listDirectory(directory);
     if (expression !== "*") return all.filter(entry => matches(expression, entry.name.toLowerCase()));
     // The root of a CD can be a directory of the bundle.

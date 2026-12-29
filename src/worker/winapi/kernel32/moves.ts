@@ -3,12 +3,12 @@ import { LogCategory, Logger } from "../../core/logger";
 import type { VfsEntry, VirtualFileSystem } from "../../runtime/filesystem/vfs";
 import { ansiAndWide, fail, type SharedExports } from "../guest";
 import {
-    ACCESS_DENIED, ALREADY_EXISTS, CREATE_ALWAYS, DISK_FULL, FILE_EXISTS, GENERIC_READ, GENERIC_WRITE, IO_ERROR, NOT_SAME_DEVICE,
-    NOT_SUPPORTED, OPEN_EXISTING, OPERATION_ABORTED, PATH_NOT_FOUND, SHARING_VIOLATION, storageError, type FileGuest,
+    ACCESS_DENIED, ALREADY_EXISTS, CREATE_ALWAYS, DISK_FULL, FILE_EXISTS, FILE_NOT_FOUND, GENERIC_READ, GENERIC_WRITE, IO_ERROR, NOT_SAME_DEVICE,
+    NOT_SUPPORTED, OPEN_EXISTING, OPERATION_ABORTED, SHARING_VIOLATION, storageError, type FileGuest,
 } from "./file-guest";
 import { SHARE_DELETE, SHARE_READ, SHARE_WRITE } from "./file-sharing";
 import { fileTimeNow } from "./file-times";
-import { missing, readName } from "./names";
+import { entryAt, readName } from "./names";
 
 const REPLACE_EXISTING = 1, COPY_ALLOWED = 2, WRITE_THROUGH = 8;
 
@@ -20,7 +20,7 @@ const CHUNK_BYTES = 256 << 10;
 async function copyContents(files: VirtualFileSystem, source: string, size: number, target: string, overwrite: boolean): Promise<number> {
     const generation = files.mountGeneration, gone = () => files.mountGeneration !== generation;
     const input = files.openSync(source, GENERIC_READ, OPEN_EXISTING);
-    if (!input) return missing(files, source);
+    if (!input) return files.missingError(source);
     if (size <= WHOLE_FILE_BYTES) {
         const bytes = new Uint8Array(size);
         if (await files.readInto(input, bytes, 0, size) !== size) return IO_ERROR;
@@ -50,12 +50,12 @@ async function copyContents(files: VirtualFileSystem, source: string, size: numb
     return error;
 }
 
-/** Why no file can come to be at `target`, or 0. */
-function obstacle(files: VirtualFileSystem, target: string, overwrite: boolean, exists: number): number {
-    if (!files.parentDirectoryExists(target)) return PATH_NOT_FOUND;
-    const existing = files.statEntry(target);
-    if (existing && !overwrite) return exists;
-    return existing?.kind === "dir" ? ACCESS_DENIED : 0;
+/** Why no file can come to be at `target`, or 0. The caller says what a file and a directory that are there mean. */
+function obstacle(files: VirtualFileSystem, target: string, onFile: number, onDirectory: number): number {
+    const existing = entryAt(files, target);
+    if (existing) return existing.kind === "dir" ? onDirectory : onFile;
+    const error = files.missingError(target);
+    return error === FILE_NOT_FOUND ? 0 : error;
 }
 
 /**
@@ -75,8 +75,8 @@ const note = (what: string, error: number): number => {
 const deleteFile = (wide: boolean) => (guest: FileGuest, name: number): number => {
     const { files, sharing, times } = guest, text = readName(guest, name, wide);
     if (text === undefined) return 0;
-    const path = files.resolvePath(text), what = `DeleteFile("${path}")`, entry = files.statEntry(path);
-    if (!entry || entry.kind === "dir") return fail(guest, note(what, entry ? ACCESS_DENIED : missing(files, path)));
+    const path = files.resolvePath(text), what = `DeleteFile("${path}")`, entry = entryAt(files, path);
+    if (!entry || entry.kind === "dir") return fail(guest, note(what, entry ? ACCESS_DENIED : files.missingError(path)));
     const release = sharing.claim(path);
     if (!release) return fail(guest, note(what, SHARING_VIOLATION));
     return guest.settle(files.deleteFile(path).then(deleted => {
@@ -90,9 +90,9 @@ const copyFile = (wide: boolean) => (guest: FileGuest, from: number, to: number,
     const newName = name === undefined ? undefined : readName(guest, to, wide);
     if (name === undefined || newName === undefined) return 0;
     const source = files.resolvePath(name), target = files.resolvePath(newName), what = `CopyFile("${source}", "${target}")`;
-    const entry = files.statEntry(source);
-    if (!entry || entry.kind === "dir") return fail(guest, note(what, entry ? ACCESS_DENIED : missing(files, source)));
-    const error = obstacle(files, target, failIfExists === 0, FILE_EXISTS);
+    const entry = entryAt(files, source);
+    if (!entry || entry.kind === "dir") return fail(guest, note(what, entry ? ACCESS_DENIED : files.missingError(source)));
+    const error = obstacle(files, target, failIfExists ? FILE_EXISTS : 0, ACCESS_DENIED);
     if (error) return fail(guest, note(what, error));
     const readable = sharing.admits(source, { rights: SHARE_READ, share: SHARE_READ | SHARE_WRITE | SHARE_DELETE });
     const release = readable && source.toLowerCase() !== target.toLowerCase() ? sharing.claim(target) : undefined;
@@ -112,12 +112,12 @@ function move(guest: FileGuest, from: number, to: number, flags: number, wide: b
     const newName = readName(guest, to, wide);
     if (newName === undefined) return 0;
     const source = files.resolvePath(name), target = files.resolvePath(newName), what = `MoveFile("${source}", "${target}")`;
-    const entry = files.statEntry(source);
-    if (!entry || entry.kind === "dir") return fail(guest, note(what, entry ? NOT_SUPPORTED : missing(files, source)));
+    const entry = entryAt(files, source);
+    if (!entry || entry.kind === "dir") return fail(guest, note(what, entry ? NOT_SUPPORTED : files.missingError(source)));
     if (source.toLowerCase() === target.toLowerCase()) return 1;
     if (source[0]!.toLowerCase() !== target[0]!.toLowerCase() && !(flags & COPY_ALLOWED)) return fail(guest, note(what, NOT_SAME_DEVICE));
     const overwrite = (flags & REPLACE_EXISTING) !== 0 || isLeftover(files, entry, source, target);
-    const error = obstacle(files, target, overwrite, ALREADY_EXISTS);
+    const error = obstacle(files, target, overwrite ? 0 : ALREADY_EXISTS, overwrite ? ACCESS_DENIED : ALREADY_EXISTS);
     if (error) return fail(guest, note(what, error));
     const release = sharing.claim(source, target);
     if (!release) return fail(guest, note(what, SHARING_VIOLATION));

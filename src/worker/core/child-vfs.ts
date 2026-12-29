@@ -11,14 +11,14 @@ const methods = new Set([
     'duplicateHandle', 'flushFile', 'holdFlush', 'holdFlushUnlessRepeated', 'flushAll', 'truncateAt', 'fileExists', 'hasRomFile',
     'resolveStoredFile', 'getFileSize', 'directoryExists', 'listDirectory', 'statEntry', 'unsavedOverlayFiles',
     'createDirectory', 'createDirectorySync', 'deleteFile', 'removeDirectory', 'replaceFile',
-    'classifyOpenFailure', 'parentDirectoryExists', 'ensureParentDirsSync', 'ensureDirTreeSync',
+    'classifyOpenFailure', 'missingError', 'parentDirectoryExists', 'ensureParentDirsSync', 'ensureDirTreeSync',
     'resolveRomMediaPath',
 ]);
 const pathMethods = new Set([
     'open', 'openSync', 'flushFile', 'holdFlush', 'holdFlushUnlessRepeated', 'truncateAt', 'fileExists', 'hasRomFile',
     'resolveStoredFile', 'getFileSize', 'directoryExists', 'listDirectory', 'statEntry',
     'createDirectory', 'createDirectorySync', 'deleteFile', 'removeDirectory', 'replaceFile',
-    'classifyOpenFailure', 'parentDirectoryExists', 'ensureParentDirsSync', 'ensureDirTreeSync',
+    'classifyOpenFailure', 'missingError', 'parentDirectoryExists', 'ensureParentDirsSync', 'ensureDirTreeSync',
     'resolveRomMediaPath',
 ]);
 // @transient(constant set)

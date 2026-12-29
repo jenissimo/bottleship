@@ -1,10 +1,7 @@
 import { LogCategory, Logger } from "../../core/logger";
 import { ansiAndWide, fail, type SharedExports } from "../guest";
-import type { FileGuest } from "./file-guest";
-import { giveName, isDriveRoot, missing, readName } from "./names";
-
-/** SetCurrentDirectory was told the name of a file. */
-const NOT_A_DIRECTORY = 267;
+import { INVALID_NAME, INVALID_PARAMETER, NOT_A_DIRECTORY, type FileGuest } from "./file-guest";
+import { giveName, isDriveRoot, readName } from "./names";
 
 const createDirectory = (wide: boolean) => (guest: FileGuest, name: number): number => {
     const path = readName(guest, name, wide);
@@ -29,11 +26,11 @@ const getCurrentDirectory = (wide: boolean) => (guest: FileGuest, capacity: numb
 };
 
 const setCurrentDirectory = (wide: boolean) => (guest: FileGuest, name: number): number => {
-    const { files } = guest, path = readName(guest, name, wide);
+    const { files } = guest, path = readName(guest, name, wide, name === 0 ? INVALID_PARAMETER : INVALID_NAME);
     if (path === undefined) return 0;
     const done = files.setCurrentDirectory(path);
     Logger.log(LogCategory.KERNEL32, `SetCurrentDirectory("${path}") -> ${done ? files.currentDir : "FALSE"}`);
-    return done ? 1 : fail(guest, files.fileExists(path) ? NOT_A_DIRECTORY : missing(files, files.resolvePath(path)));
+    return done ? 1 : fail(guest, files.fileExists(path) ? NOT_A_DIRECTORY : files.missingError(files.resolvePath(path)));
 };
 
 export const DIRECTORY_EXPORTS: SharedExports<FileGuest> = {

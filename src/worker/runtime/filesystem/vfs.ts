@@ -752,6 +752,16 @@ export class VirtualFileSystem {
     }
 
     /**
+     * The Win32 error for a resolved path where nothing is: ERROR_INVALID_NAME, ERROR_PATH_NOT_FOUND or
+     * ERROR_FILE_NOT_FOUND. NT follows the path name by name and stops at the first that is wrong or missing.
+     */
+    missingError(fullPath: string): number {
+        const wrong = fullPath.search(/[*?<>|"]/);
+        if (wrong >= 0) return this.parentDirectoryExists(fullPath.slice(0, wrong + 1)) ? 123 : 3;
+        return this.parentDirectoryExists(fullPath) ? 2 : 3;
+    }
+
+    /**
      * Map a failed open to a Win32 error code (GetLastError after INVALID_HANDLE_VALUE).
      */
     classifyOpenFailure(path: string, disposition: number): number {
@@ -790,17 +800,13 @@ export class VirtualFileSystem {
     createDirectorySync(path: string): { ok: true } | { ok: false; error: number } {
         const full = normalizePath(this.resolvePath(path));
         if (/^[A-Za-z]:\\$/.test(full)) {
+            return { ok: false, error: 5 }; // ERROR_ACCESS_DENIED — drive root
+        }
+        if (this.overlay?.hasFile(full) || this.hasRomFile(full) || this.directoryExists(full)) {
             return { ok: false, error: 183 }; // ERROR_ALREADY_EXISTS
         }
-        if (!this.parentDirectoryExists(full)) {
-            return { ok: false, error: 3 }; // ERROR_PATH_NOT_FOUND
-        }
-        if (this.overlay?.hasFile(full) || this.hasRomFile(full)) {
-            return { ok: false, error: 183 }; // path is a file
-        }
-        if (this.directoryExists(full)) {
-            return { ok: false, error: 183 }; // ERROR_ALREADY_EXISTS
-        }
+        const error = this.missingError(full);
+        if (error !== 2) return { ok: false, error };
         if (!this.overlay) {
             return { ok: false, error: 5 }; // ERROR_ACCESS_DENIED
         }
@@ -1590,7 +1596,7 @@ export class VirtualFileSystem {
         }
         if (!this.directoryExists(full)) {
             if (this.fileExists(full)) return { ok: false, error: 267 }; // ERROR_DIRECTORY
-            return { ok: false, error: this.parentDirectoryExists(full) ? 2 : 3 };
+            return { ok: false, error: this.missingError(full) };
         }
         if ((this.listDirectory(full) ?? []).length > 0) {
             return { ok: false, error: 145 }; // ERROR_DIR_NOT_EMPTY
