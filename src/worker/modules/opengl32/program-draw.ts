@@ -6,11 +6,12 @@
 
 import { Logger, LogCategory } from "../../core/logger";
 import { isValidAddress } from "../../core/memory/address-guard";
+import { namesInUse } from "./assembly-programs";
 import { elemSize, guestViews, type GuestViews } from "./client-arrays";
 import {
     GL_ALPHA_TEST, GL_BLEND, GL_CULL_FACE, GL_CW, GL_DEPTH_TEST, GL_FRONT, GL_FRONT_AND_BACK, GL_INVALID_ENUM, GL_INVALID_OPERATION,
     GL_LINE, GL_LINE_LOOP, GL_NEVER, GL_POLYGON, GL_POLYGON_OFFSET_FILL, GL_RENDER, GL_SCISSOR_TEST, GL_STENCIL_TEST, GL_TRIANGLE_FAN,
-    GL_TRIANGLES, GL_UNSIGNED_BYTE, GL_UNSIGNED_INT, GL_UNSIGNED_SHORT,
+    GL_TRIANGLES, GL_UNSIGNED_BYTE, GL_UNSIGNED_INT, GL_UNSIGNED_SHORT, MAX_VERTEX_ATTRIBS,
 } from "./constants";
 import {
     boundTextureStorageId, CF_ALPHA_REF, CF_DEPTH_RANGE_FAR, CF_DEPTH_RANGE_NEAR, CF_PROGRAM_BLEND_COLOR, CI_FLAGS, CI_PROGRAM_BASE,
@@ -21,7 +22,7 @@ import {
 } from "./context";
 import { updateDerived } from "./derived-values";
 import { BUFFER_PADDING, FRAME_BYTES, UNIFORM_ALIGNMENT, type GLFrameData } from "./frame-data";
-import { fail, MAX_VERTEX_ATTRIBS, type GLBuffer } from "./objects";
+import { fail, type GLBuffer } from "./objects";
 import { packVertexInput, PipelineFlag, PipelineWord, Topology } from "./pipeline-key";
 import { assembledCount, assembleIndices } from "./primitive-indices";
 import { TEXTURE_FLAG } from "./glsl/helpers";
@@ -82,8 +83,8 @@ const draw = {
 let leftOut = 0;
 
 function leaveOut(ctx: OpenGLContext, reason: string): false {
-    const { program, assembly: { vertex, fragment } } = ctx.objects;
-    const name = program ? `program ${program.name}` : `vertex program ${vertex.program.name} and fragment program ${fragment.program.name}`;
+    const { program } = ctx.objects;
+    const name = program ? `program ${program.name}` : namesInUse(ctx);
     if (leftOut++ < 8) Logger.warn(LogCategory.SYSTEM, `opengl32: a draw with ${name} is left out: ${reason}`);
     return false;
 }
@@ -139,7 +140,7 @@ function describeState(ctx: OpenGLContext, executable: GLExecutable, topology: T
     }
     if (ctx.frontFace === GL_CW) flags |= PipelineFlag.FRONT_CW;
     if (triangles && enableFlags.has(GL_CULL_FACE)) flags |= ctx.cullFace === GL_FRONT ? PipelineFlag.CULL_FRONT : PipelineFlag.CULL_BACK;
-    if (enableFlags.has(GL_VERTEX_PROGRAM_TWO_SIDE)) flags |= PipelineFlag.TWO_SIDED;
+    if (executable.twoSided ?? enableFlags.has(GL_VERTEX_PROGRAM_TWO_SIDE)) flags |= PipelineFlag.TWO_SIDED;
     if (ctx.depthRangeNear > ctx.depthRangeFar) flags |= PipelineFlag.DEPTH_REVERSED;
     key[PipelineWord.FLAGS] = flags;
 }
@@ -154,10 +155,11 @@ function describeTextures(ctx: OpenGLContext, { program, units }: GLExecutable, 
     driverValues.fill(0, 0, size);
     if (ctx.enableFlags.has(GL_ALPHA_TEST)) driverValues[ALPHA_REFERENCE] = Math.min(1, Math.max(0, ctx.alphaRef));
     for (let slot = 0, at = 8; slot < units.length; slot++, at += 8) {
-        const texture = ctx.textures.get(links[draw.textures + slot]), flags = samplingFlags(texture);
+        const texture = ctx.textures.get(links[draw.textures + slot]), unitBias = ctx.textureUnits[units[slot]]?.lodBias ?? 0;
+        const flags = samplingFlags(texture) | (unitBias ? TEXTURE_FLAG.lodBias : 0);
         key[length++] = flags;
         if (flags & BORDER_FLAGS) writeBorder(texture!, driverValues, at);
-        if (flags & TEXTURE_FLAG.lodBias) driverValues[at + 4] = Math.min(15, Math.max(-15, texture!.lodBias));
+        if (flags & TEXTURE_FLAG.lodBias) driverValues[at + 4] = Math.min(15, Math.max(-15, (texture?.lodBias ?? 0) + unitBias));
     }
     draw.driver = feed.driver = frame.driverBlock(driverValues, size, feed.driverBatch === frame.batch ? feed.driver : -1);
     feed.driverBatch = frame.batch;

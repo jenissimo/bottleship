@@ -9,7 +9,7 @@ import { GLCvaState, createCvaState } from "./client-arrays";
 import { plainContextOffer, type GLContextOffer } from "./capabilities";
 import { DEFAULT_LIMITS } from "./glsl/builtins";
 import { PROGRAM_MATRICES } from "./assembly-programs";
-import { createGLObjects, MAX_TEXTURE_COORDS, type GLBuffer, type GLObjects } from "./objects";
+import { createGLObjects, type GLBuffer, type GLObjects } from "./objects";
 import { GLFrameData } from "./frame-data";
 import { GLTextureChanges } from "./texture-changes";
 import { TEXTURE_TARGETS, TextureTarget, type GLTextureObject } from "./texture-object";
@@ -20,9 +20,10 @@ import { GL_MODELVIEW, GL_LESS, GL_ONE, GL_ZERO, GL_FUNC_ADD, GL_ALWAYS, GL_BACK
          GL_DOT3_RGB, GL_DOT3_RGBA, GL_DOT3_RGB_EXT, GL_DOT3_RGBA_EXT,
          GL_TEXTURE, GL_CONSTANT, GL_PRIMARY_COLOR, GL_PREVIOUS,
          GL_SRC_COLOR, GL_ONE_MINUS_SRC_COLOR, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA,
-         GL_COMBINE, GL_RENDER, NAME_STACK_MAX_DEPTH,
+         GL_COMBINE, GL_FRAGMENT_DEPTH, GL_RENDER, NAME_STACK_MAX_DEPTH,
          GL_MATRIX0, GL_COLOR_MATERIAL, GL_FRONT, GL_AMBIENT, GL_DIFFUSE, GL_SPECULAR,
          GL_EMISSION, GL_AMBIENT_AND_DIFFUSE, GL_DITHER, GL_MULTISAMPLE,
+         MAX_TEXTURE_COORDS,
        } from "./constants";
 
 // ---- Draw command types ----
@@ -309,6 +310,8 @@ export interface GLTextureUnit {
     opAlpha: Int32Array;
     rgbScale: number;      // GL_RGB_SCALE: 1, 2 or 4
     alphaScale: number;    // GL_ALPHA_SCALE
+    /** GL_TEXTURE_LOD_BIAS of GL_TEXTURE_FILTER_CONTROL, added to that of the texture. */
+    lodBias: number;
 }
 
 /** Storage key of a texture name. */
@@ -335,6 +338,7 @@ export function createTextureUnit(): GLTextureUnit {
         opAlpha: new Int32Array([GL_SRC_ALPHA, GL_SRC_ALPHA, GL_SRC_ALPHA]),
         rgbScale: 1,
         alphaScale: 1,
+        lodBias: 0,
     };
 }
 
@@ -623,6 +627,8 @@ export interface OpenGLContext {
 
     // Fog
     fogMode: number;
+    /** GL_FRAGMENT_DEPTH or GL_FOG_COORD. */
+    fogCoordSource: number;
     fogDensity: number;
     fogStart: number;
     fogEnd: number;
@@ -956,6 +962,7 @@ export function createOpenGLContext(process: Process): OpenGLContext {
         polygonModeBack: GL_FILL,
 
         fogMode: GL_LINEAR,
+        fogCoordSource: GL_FRAGMENT_DEPTH,
         fogDensity: 1,
         fogStart: 0,
         fogEnd: 1,
