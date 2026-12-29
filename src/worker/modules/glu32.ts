@@ -16,7 +16,7 @@ import { System } from "../core/system";
 import type { OpenGL32 } from "./opengl32";
 import { bitsToF64, pushF64 } from "./opengl32/by-value";
 import { maxTextureSize } from "./opengl32/capabilities";
-import { decodePixels, pixelError, unpackStore } from "./opengl32/client-pixels";
+import { canConvert, decodePixels, pixelError, unpackStore } from "./opengl32/client-pixels";
 import { GL_INVALID_ENUM } from "./opengl32/constants";
 import { boundTextureStorageId, mat4Multiply } from "./opengl32/context";
 import { halveTexels, scaleTexels } from "./opengl32/mipmaps";
@@ -279,12 +279,12 @@ export class Glu32 implements IModule {
 
             if (!place || dataPtr === 0) return 0;
             if (width < 1 || height < 1) return GLU_INVALID_VALUE;
-            const error = pixelError(format, type);
-            if (error) return error === GL_INVALID_ENUM ? GLU_INVALID_ENUM : GLU_INVALID_OPERATION;
-
             const gl32 = process.getModule("opengl32") as OpenGL32 | undefined;
             const ctx = gl32?.getContext();
             if (!ctx) return 0;
+            const error = pixelError(ctx, format, type);
+            if (error) return error === GL_INVALID_ENUM ? GLU_INVALID_ENUM : GLU_INVALID_OPERATION;
+            if (!canConvert(format, type)) return 0;
 
             let texels = decodePixels(process.getCurrentMemory(), dataPtr, width, height, format, type, unpackStore(ctx));
             applyInternalFormatComponents(texels, internalFormat);

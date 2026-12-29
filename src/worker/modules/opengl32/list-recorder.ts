@@ -10,8 +10,8 @@ import { pushF64 } from "./by-value";
 import {
     attributesWithoutArray, gatherVertices, InheritedAttribute, lastIndexMax, lastIndexMin, sequentialIndices, validateClientArrayRange,
 } from "./client-arrays";
-import { numberSize, pixelError, pixelLayout, pixelSize, unpackStore } from "./client-pixels";
-import { GL_INVALID_OPERATION, GL_TEXTURE0 } from "./constants";
+import { canConvert, numberSize, pixelError, pixelLayout, pixelSize, unpackStore } from "./client-pixels";
+import { GL_BITMAP, GL_COLOR_INDEX, GL_INVALID_OPERATION, GL_TEXTURE0 } from "./constants";
 import { VERT_FLOATS, type GLListCommand, type OpenGLContext } from "./context";
 
 export type ListRecorder = (ctx: OpenGLContext, args: number[]) => void;
@@ -148,8 +148,6 @@ function recordAttribute(name: string, [, indexed, count, type]: RegExpExecArray
     };
 }
 
-const GL_BITMAP = 0x1A00;
-const GL_COLOR_INDEX = 0x1900;
 
 /** Where an image call has its pointer, format, type, width, height and depth. */
 const IMAGES: Readonly<Record<string, readonly number[]>> = {
@@ -165,7 +163,7 @@ const PROXY_TARGETS: ReadonlySet<number> = new Set([0x8063, 0x8064, 0x8070]);
 function packedImage(ctx: OpenGLContext, address: number, format: number, type: number, width: number, rows: number): Uint8Array | null {
     if (!address || width <= 0 || rows <= 0) return null;
     if (type === GL_BITMAP) return packedBits(ctx, address, width, rows);
-    if (pixelError(format, type)) return null;
+    if (pixelError(ctx, format, type) || !canConvert(format, type)) return null;
     const memory = ctx.process.getCurrentMemory(), store = unpackStore(ctx);
     const { start, stride, end } = pixelLayout(width, rows, format, type, store), first = address + start;
     if (!readable(memory, first, end - start)) return null;
