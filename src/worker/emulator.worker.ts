@@ -3138,7 +3138,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       msimg32.initialize(process);
       wing32.initialize(process);
       d3dxof.initialize(process);
-      direct3d10.initialize(process);
+      for (const dll of direct3d10.dlls) dll.initialize(process);
       uxtheme.initialize(process);
       wintrust.initialize(process);
       crypt32.initialize(process);
