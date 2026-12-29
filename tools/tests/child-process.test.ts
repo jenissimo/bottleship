@@ -411,6 +411,9 @@ describe('child filesystem ownership', () => {
     test('real worker transport preserves bytes, readInto guards, cursors and async contracts', async () => {
         const bytes = Uint8Array.from({ length: 150_000 }, (_, index) => index & 255);
         const vfs = filesystem(bytes);
+        const held: string[] = [];
+        vfs.holdFlush = path => { held.push(path); };
+        vfs.holdFlushUnlessRepeated = path => { held.push(path); };
         const buffer = new SharedArrayBuffer(CHILD_IO_BYTES);
         const serve = createChildVfsServer(vfs, buffer);
         const worker = new Worker(new URL('./fixtures/child-vfs-worker.ts', import.meta.url).href);
@@ -427,6 +430,7 @@ describe('child filesystem ownership', () => {
             expect(result).toEqual({ type: 'done', isPromise: true, size: 140_000, mismatch: -1,
                 position: 140_000, duplicatePosition: 50, read: 8, cwd: 'C:\\',
                 target: [0xee, 0xee, 42, 43, 44, 45, 46, 47, 48, 49, 0xee, 0xee] });
+            expect(held).toEqual(['C:\\closed.dat', 'C:\\closed-by-crt.dat']);
         } finally { worker.terminate(); }
     });
 

@@ -12,6 +12,8 @@ self.onmessage = async (event: MessageEvent) => {
         const target = new Uint8Array(12);
         target.fill(0xee);
         const read = await vfs.readInto(duplicate, target, 2, 8);
+        vfs.holdFlush('closed.dat');
+        vfs.holdFlushUnlessRepeated('closed-by-crt.dat');
         self.postMessage({ type: 'done', isPromise, size: bytes.length,
             mismatch: bytes.findIndex((byte, index) => byte !== (index & 255)),
             position: file.position, duplicatePosition: duplicate.position,
