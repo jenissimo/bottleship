@@ -12,6 +12,7 @@ import type { WindowObject } from "../../runtime/windowing/window-manager";
 import type { Guest } from "../../winapi/guest";
 import { ACTIVATION_EXPORTS } from "../../winapi/user32/activation";
 import { CLASS_EXPORTS, classNameAt } from "../../winapi/user32/classes";
+import { CHARACTER_EXPORTS } from "../../winapi/user32/characters";
 import { CLIPBOARD_EXPORTS, resetClipboard } from "../../winapi/user32/clipboard";
 import { CURSOR_EXPORTS } from "../../winapi/user32/cursor";
 import { defaultProcedure } from "../../winapi/user32/default-procedure";
@@ -228,7 +229,7 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, pro
         interrupt: (thread: number) => { windows.interruptWait(thread); },
     });
     defineShared(imports, "user32.dll", guest, {
-        ...CLIPBOARD_EXPORTS, ...METRIC_EXPORTS, ...DPI_AWARENESS_EXPORTS, ...USER_ATOM_EXPORTS, ...POST_EXPORTS,
+        ...CLIPBOARD_EXPORTS, ...METRIC_EXPORTS, ...DPI_AWARENESS_EXPORTS, ...USER_ATOM_EXPORTS, ...CHARACTER_EXPORTS, ...POST_EXPORTS,
         ...WINDOW_EXPORTS, ...CURSOR_EXPORTS, ...CLASS_EXPORTS, ...FAMILY_EXPORTS, ...WINDOW_LONG_EXPORTS, ...REPLY_EXPORTS,
     });
     defineSending(imports, "user32.dll", guest, {

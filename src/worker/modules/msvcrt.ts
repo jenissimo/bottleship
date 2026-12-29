@@ -31,7 +31,7 @@ import { withCrtAccessFault } from "./crt-checked-strings";
 import type { PrintfDialect } from "./crt-format-number";
 import { countScanfSlots, scanfCore, scanfText } from "./crt-scanf";
 import { getCodePageDecoder } from "./codepage-utils";
-import { characterType } from "./kernel32/locale";
+import { characterType } from "../core/character-tables";
 import { invalidateLocaleCache, retireLocaleStubTable } from "./kernel32/locale-data";
 import { retireMbwcStubTable } from "./kernel32/codepage-lut";
 import { EmulatorConfig, isSingleByteCodePage } from "../core/emulator-config-manager";

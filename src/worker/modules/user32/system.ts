@@ -17,6 +17,7 @@ import { CONTROL_NONE, controlChar, hostTextToChar } from './translate-message';
 import { EMU_NATIVE_VIDEO_DLLS } from '../../core/cpu/emulator-config';
 import { EmulatorConfig } from '../../core/emulator-config-manager';
 import { doubleBytePage } from '../../core/double-byte-page';
+import { bytesToText, convertFromAnsi } from '../../core/memory/ansi-text';
 import { encodeAnsi, getAnsiCodePage, getCodePageDecoder, decodeAnsiString, readAnsiFromGuest, writeAnsiToGuest, encodeAnsiString } from '../codepage-utils';
 import { variadicArgs, VaListReader, type ArrayVaListReader } from '../crt-format';
 import { findResourceInPE } from '../kernel32/resource';
@@ -42,6 +43,7 @@ import { sendDisplayChange } from './message';
 import { PRIMARY_HMONITOR, monitorFromRect, monitorFallback } from './monitor';
 import { DESKTOP_HWND } from '../../runtime/windowing/window-manager';
 import { exports32 } from '../../winapi/guest32';
+import { CHARACTER_EXPORTS } from '../../winapi/user32/characters';
 import { CLIPBOARD_EXPORTS } from '../../winapi/user32/clipboard';
 import { SM_SWAPBUTTON, systemMetric } from '../../winapi/user32/metrics';
 import { USER_ATOM_EXPORTS, captureUserAtoms, resetUserAtoms, restoreUserAtoms } from '../../winapi/user32/user-atoms';
@@ -454,7 +456,7 @@ export function loadStringFromPE(mem: Uint8Array, hInstance: number, uID: number
 
 export function createSystemExports(): Record<string, ThunkImplementation> {
     const exports: Record<string, ThunkImplementation> = {
-        ...exports32(CLIPBOARD_EXPORTS, userGuest32), ...exports32(USER_ATOM_EXPORTS),
+        ...exports32(CLIPBOARD_EXPORTS, userGuest32), ...exports32({ ...USER_ATOM_EXPORTS, ...CHARACTER_EXPORTS }),
     };
     resetUserAtoms();
     // @participant(user32-system)
@@ -708,112 +710,6 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
         return 0;
     };
 
-    exports['CharUpperA'] = (ctx, mem, args) => {
-        const lpStr = args[0] >>> 0;
-        const cp = EmulatorConfig.getInstance().ansiCodePage;
-        const decoder = getCodePageDecoder(cp);
-        if (lpStr <= 0xFFFF) {
-            const ch = decoder.decode(new Uint8Array([lpStr & 0xFF]));
-            const encoded = encodeAnsi(ch.toUpperCase());
-            return encoded.length > 0 ? encoded[0] : (lpStr & 0xFF);
-        }
-
-        let i = 0;
-        while (lpStr + i < mem.length) {
-            const c = mem[lpStr + i];
-            if (c === 0) break;
-            const ch = decoder.decode(new Uint8Array([c]));
-            const encoded = encodeAnsi(ch.toUpperCase());
-            mem[lpStr + i] = encoded.length > 0 ? encoded[0] : c;
-            i++;
-        }
-        return lpStr;
-    };
-
-    exports['CharLowerA'] = (_ctx, mem, args) => {
-        const lpStr = args[0] >>> 0;
-        const cp = EmulatorConfig.getInstance().ansiCodePage;
-        const decoder = getCodePageDecoder(cp);
-        if (lpStr <= 0xFFFF) {
-            const ch = decoder.decode(new Uint8Array([lpStr & 0xFF]));
-            const encoded = encodeAnsi(ch.toLowerCase());
-            return encoded.length > 0 ? encoded[0] : (lpStr & 0xFF);
-        }
-
-        let i = 0;
-        while (lpStr + i < mem.length) {
-            const c = mem[lpStr + i];
-            if (c === 0) break;
-            const ch = decoder.decode(new Uint8Array([c]));
-            const encoded = encodeAnsi(ch.toLowerCase());
-            mem[lpStr + i] = encoded.length > 0 ? encoded[0] : c;
-            i++;
-        }
-        return lpStr;
-    };
-
-    // BOOL IsChar{Lower,Upper,Alpha,AlphaNumeric}{A,W}(TCHAR ch)
-    // The ANSI entry points classify the byte on the system ANSI code page, the wide
-    // ones the UTF-16 unit. A character is lower (upper) case only when it has a
-    // distinct other-case form and is already its lower (upper) form; a letter is any
-    // character of Unicode category L, which includes the uncased ones.
-    const ansiChar = (arg: number): string =>
-        getCodePageDecoder(EmulatorConfig.getInstance().ansiCodePage).decode(new Uint8Array([arg & 0xFF]));
-    const wideChar = (arg: number): string => String.fromCharCode(arg & 0xFFFF);
-    const isLower = (ch: string): boolean => ch === ch.toLowerCase() && ch !== ch.toUpperCase();
-    const isUpper = (ch: string): boolean => ch === ch.toUpperCase() && ch !== ch.toLowerCase();
-    const isAlpha = (ch: string): boolean => /^\p{L}$/u.test(ch);
-    const isAlphaNumeric = (ch: string): boolean => /^[\p{L}\p{Nd}]$/u.test(ch);
-    exports['IsCharLowerA'] = (_ctx, _mem, args) => isLower(ansiChar(args[0])) ? 1 : 0;
-    exports['IsCharLowerW'] = (_ctx, _mem, args) => isLower(wideChar(args[0])) ? 1 : 0;
-    exports['IsCharUpperA'] = (_ctx, _mem, args) => isUpper(ansiChar(args[0])) ? 1 : 0;
-    exports['IsCharUpperW'] = (_ctx, _mem, args) => isUpper(wideChar(args[0])) ? 1 : 0;
-    exports['IsCharAlphaA'] = (_ctx, _mem, args) => isAlpha(ansiChar(args[0])) ? 1 : 0;
-    exports['IsCharAlphaW'] = (_ctx, _mem, args) => isAlpha(wideChar(args[0])) ? 1 : 0;
-    exports['IsCharAlphaNumericA'] = (_ctx, _mem, args) => isAlphaNumeric(ansiChar(args[0])) ? 1 : 0;
-    exports['IsCharAlphaNumericW'] = (_ctx, _mem, args) => isAlphaNumeric(wideChar(args[0])) ? 1 : 0;
-
-    // LPWSTR CharUpperW(LPWSTR lpsz)
-    // If lpsz <= 0xFFFF it is a single wide character passed as atom; return uppercased code point.
-    // Otherwise it is a pointer to a null-terminated UTF-16LE string; upper-case in-place.
-    exports['CharUpperW'] = (_ctx, mem, args) => {
-        const lpStr = args[0] >>> 0;
-        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        if (lpStr <= 0xFFFF) {
-            const ch = String.fromCharCode(lpStr & 0xFFFF).toUpperCase();
-            return ch.charCodeAt(0);
-        }
-        let off = 0;
-        while (lpStr + off + 1 < mem.length) {
-            const code = view.getUint16(lpStr + off, true);
-            if (code === 0) break;
-            const upper = String.fromCharCode(code).toUpperCase().charCodeAt(0);
-            view.setUint16(lpStr + off, upper, true);
-            off += 2;
-        }
-        return lpStr;
-    };
-
-    // LPWSTR CharLowerW(LPWSTR lpsz)
-    // Same contract as CharUpperW but lower-cases.
-    exports['CharLowerW'] = (_ctx, mem, args) => {
-        const lpStr = args[0] >>> 0;
-        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        if (lpStr <= 0xFFFF) {
-            const ch = String.fromCharCode(lpStr & 0xFFFF).toLowerCase();
-            return ch.charCodeAt(0);
-        }
-        let off = 0;
-        while (lpStr + off + 1 < mem.length) {
-            const code = view.getUint16(lpStr + off, true);
-            if (code === 0) break;
-            const lower = String.fromCharCode(code).toLowerCase().charCodeAt(0);
-            view.setUint16(lpStr + off, lower, true);
-            off += 2;
-        }
-        return lpStr;
-    };
-
     const loadCursorCommon = (apiName: string, hInstance: number, lpCursorName: number, mem?: Uint8Array, isWide = false): number => {
         if (hInstance && mem && lpCursorName) {
             const name = lpCursorName < 0x10000
@@ -968,17 +864,26 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
             return n;
         };
 
-        // Helper: copy a guest string; same-width stays mem-to-mem (no decode round-trip)
-        const writeGuestStr = (addr: number, srcWide: boolean, len: number): void => {
-            if (srcWide === wide) {
-                // Same width on both sides: a byte copy, UTF-16LE included.
-                const n = Math.min(len * unit, outEnd - out, memEnd - addr);
-                if (n > 0) { scratch.set(mem.subarray(addr, addr + n), out); out += n; }
-                return;
-            }
-            writeStr(srcWide
-                ? Marshaler.readWideString(mem, addr).slice(0, len)
-                : readAnsiFromGuest(mem, addr, len));
+        // Helper: a guest string of the output's own width stays mem-to-mem (no decode round-trip)
+        const copyGuestStr = (addr: number, len: number): void => {
+            const n = Math.min(len * unit, outEnd - out, memEnd - addr);
+            if (n > 0) { scratch.set(mem.subarray(addr, addr + n), out); out += n; }
+        };
+
+        // Helper: text of the other width as code units of the output, which is what the width
+        // and the precision count. A character has one or two bytes.
+        const convertedUnits = (addr: number, srcWide: boolean, maxUnits: number): string => {
+            const length = guestStrLen(addr, srcWide, srcWide ? maxUnits : maxUnits * 2);
+            if (!srcWide) return readAnsiFromGuest(mem, addr, length).slice(0, maxUnits);
+            let text = '';
+            for (let i = 0; i < length; i++) text += String.fromCharCode(view.getUint16(addr + i * 2, true));
+            return bytesToText(encodeAnsi(text)).slice(0, maxUnits);
+        };
+
+        // Helper: code units with spaces up to the width
+        const writePadded = (units: string, width: number, leftAlign: boolean): void => {
+            const padded = leftAlign ? units.padEnd(width) : units.padStart(width);
+            for (let i = 0; i < padded.length; i++) writeUnit(padded.charCodeAt(i));
         };
 
         // Helper: format a number and write directly
@@ -1012,14 +917,6 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
 
             const text = head + str;
             writeStr(leftAlign ? text.padEnd(width) : text.padStart(width));
-        };
-
-        // Helper: write one character argument, converting if its width differs from the output's
-        const writeChar = (raw: number, srcWide: boolean): void => {
-            if (srcWide === wide) { writeUnit(srcWide ? raw & 0xFFFF : raw & 0xFF); return; }
-            writeStr(srcWide
-                ? String.fromCharCode(raw & 0xFFFF)
-                : getCodePageDecoder(getAnsiCodePage()).decode(Uint8Array.of(raw & 0xFF)));
         };
 
         // Parse format string directly from guest memory
@@ -1105,10 +1002,12 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
                         ? (isBigS ? (modLong || modWide) : !(modShort && !modWide))
                         : (isBigS ? !(modShort || modWide) : (modLong || modWide));
                     const strAddr = reader.nextUint32() >>> 0;
-                    if (strAddr) {
-                        const slen = guestStrLen(strAddr, srcWide, precision !== null ? precision : 0x7FFFFFFF);
+                    const most = precision ?? 0x3FFFFFFF;
+                    if (strAddr && srcWide !== wide) writePadded(convertedUnits(strAddr, srcWide, most), width, leftAlign);
+                    else if (strAddr) {
+                        const slen = guestStrLen(strAddr, srcWide, most);
                         if (!leftAlign) for (let p = slen; p < width; p++) writeUnit(0x20);
-                        writeGuestStr(strAddr, srcWide, slen);
+                        copyGuestStr(strAddr, slen);
                         if (leftAlign) for (let p = slen; p < width; p++) writeUnit(0x20);
                     }
                     break;
@@ -1134,9 +1033,10 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
                     const isBigC = spec === 0x43;
                     const srcWide = wide ? (isBigC ? modLong : !modShort) : (isBigC ? !modShort : modLong);
                     const charVal = reader.nextUint32();
-                    if (!leftAlign) for (let p = 1; p < width; p++) writeUnit(0x20);
-                    writeChar(charVal, srcWide);
-                    if (leftAlign) for (let p = 1; p < width; p++) writeUnit(0x20);
+                    const units = srcWide === wide ? String.fromCharCode(charVal & (wide ? 0xFFFF : 0xFF))
+                        : srcWide ? bytesToText(encodeAnsi(String.fromCharCode(charVal & 0xFFFF)))
+                            : doubleBytePage(getAnsiCodePage())?.isLead(charVal & 0xFF) ? '\0' : convertFromAnsi(Uint8Array.of(charVal), getAnsiCodePage());
+                    writePadded(units, width, leftAlign);
                     break;
                 }
                 case 0x25: // '%'
@@ -2144,10 +2044,7 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
             return { value: 0, stackCleanup: 16 };
         }
 
-        const encoded = encodeAnsi(versionString);
-        const writeLen = Math.min(encoded.length, cchBufferMax - 1);
-        mem.set(encoded.subarray(0, writeLen), lpBuffer);
-        mem[lpBuffer + writeLen] = 0;
+        const writeLen = writeAnsiToGuest(mem, lpBuffer, versionString, cchBufferMax);
 
         Logger.log(LogCategory.USER32, `LoadStringA(hInst=0x${hInstance.toString(16)}, uID=${uID}) -> ${writeLen} "${versionString.slice(0, 40)}"`);
         return { value: writeLen, stackCleanup: 16 };
@@ -2631,81 +2528,6 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
         const start = args[0] >>> 0;
         const current = args[1] >>> 0;
         return current > start ? current - 2 : current;
-    };
-
-    // DWORD CharUpperBuffA(LPSTR lpsz, DWORD cchLength)
-    exports['CharUpperBuffA'] = (ctx, mem, args) => {
-        const lpsz = args[0] >>> 0;
-        const cchLength = args[1] >>> 0;
-        if (!lpsz || lpsz + cchLength > mem.length) return 0;
-        let processed = 0;
-        for (let i = 0; i < cchLength; i++) {
-            const ch = mem[lpsz + i];
-            if (ch >= 0x61 && ch <= 0x7A) { // a-z
-                mem[lpsz + i] = ch - 0x20;
-            }
-            processed++;
-        }
-        return processed;
-    };
-
-    // DWORD CharLowerBuffA(LPSTR lpsz, DWORD cchLength)
-    exports['CharLowerBuffA'] = (ctx, mem, args) => {
-        const lpsz = args[0] >>> 0;
-        const cchLength = args[1] >>> 0;
-        if (!lpsz || lpsz + cchLength > mem.length) return 0;
-        let processed = 0;
-        for (let i = 0; i < cchLength; i++) {
-            const ch = mem[lpsz + i];
-            if (ch >= 0x41 && ch <= 0x5A) { // A-Z
-                mem[lpsz + i] = ch + 0x20;
-            }
-            processed++;
-        }
-        return processed;
-    };
-
-    // BOOL CharToOemBuffA(LPCSTR lpszSrc, LPSTR lpszDst, DWORD cchDstLength)
-    // For ASCII range, OEM and ANSI are identical (code page 437 ≈ Latin-1 for 0x00-0x7F)
-    exports['CharToOemBuffA'] = (ctx, mem, args) => {
-        const lpszSrc = args[0] >>> 0;
-        const lpszDst = args[1] >>> 0;
-        const cchDstLength = args[2] >>> 0;
-        if (!lpszSrc || !lpszDst) return 0;
-        // Simple copy — for games using ASCII range this is sufficient
-        for (let i = 0; i < cchDstLength; i++) {
-            mem[lpszDst + i] = mem[lpszSrc + i];
-        }
-        return 1; // TRUE
-    };
-
-    // BOOL CharToOemA(LPCSTR lpszSrc, LPSTR lpszDst)
-    exports['CharToOemA'] = (ctx, mem, args) => {
-        const lpszSrc = args[0] >>> 0;
-        const lpszDst = args[1] >>> 0;
-        if (!lpszSrc || !lpszDst) return 0;
-        const cfg = EmulatorConfig.getInstance();
-        let srcLen = 0;
-        while (lpszSrc + srcLen < mem.length && mem[lpszSrc + srcLen] !== 0) srcLen++;
-        const text = decodeAnsiString(mem, lpszSrc, srcLen, cfg.ansiCodePage);
-        const encoded = encodeAnsiString(text, cfg.oemCodePage);
-        if (lpszDst + encoded.length + 1 > mem.length) return 0;
-        mem.set(encoded, lpszDst);
-        mem[lpszDst + encoded.length] = 0;
-        return 1;
-    };
-
-    // BOOL OemToCharA(LPCSTR lpszSrc, LPSTR lpszDst)
-    exports['OemToCharA'] = (ctx, mem, args) => {
-        const lpszSrc = args[0] >>> 0;
-        const lpszDst = args[1] >>> 0;
-        if (!lpszSrc || !lpszDst) return 0;
-        const cfg = EmulatorConfig.getInstance();
-        let srcLen = 0;
-        while (lpszSrc + srcLen < mem.length && mem[lpszSrc + srcLen] !== 0) srcLen++;
-        const text = decodeAnsiString(mem, lpszSrc, srcLen, cfg.oemCodePage);
-        writeAnsiToGuest(mem, lpszDst, text);
-        return 1;
     };
 
     // BOOL TrackMouseEvent(LPTRACKMOUSEEVENT lpEventTrack)

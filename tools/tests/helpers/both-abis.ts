@@ -30,6 +30,7 @@ import type { GuestKernel, GuestMemory } from "../../../src/worker/winapi/guest"
 import { exports32, memory32 } from "../../../src/worker/winapi/guest32";
 import { CLIPBOARD_EXPORTS } from "../../../src/worker/winapi/user32/clipboard";
 import { DPI_AWARENESS_EXPORTS, METRIC_EXPORTS } from "../../../src/worker/winapi/user32/metrics";
+import { CHARACTER_EXPORTS } from "../../../src/worker/winapi/user32/characters";
 import { USER_ATOM_EXPORTS, resetUserAtoms } from "../../../src/worker/winapi/user32/user-atoms";
 import { userGuest32 } from "../../../src/worker/winapi/user32/user-guest32";
 import { CONVERSION_EXPORTS } from "../../../src/worker/winapi/ws2_32/conversions";
@@ -106,7 +107,7 @@ export interface GuestRig {
 
 const HANDLERS32: Record<string, ThunkImplementation> = {
     ...heap32, ...sync, ...time32, ...files32, ...exports32(CLIPBOARD_EXPORTS, userGuest32),
-    ...exports32({ ...METRIC_EXPORTS, ...DPI_AWARENESS_EXPORTS, ...USER_ATOM_EXPORTS }),
+    ...exports32({ ...METRIC_EXPORTS, ...DPI_AWARENESS_EXPORTS, ...USER_ATOM_EXPORTS, ...CHARACTER_EXPORTS }),
 };
 
 function desktop(threadId: () => number) {

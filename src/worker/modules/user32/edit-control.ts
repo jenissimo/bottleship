@@ -11,7 +11,8 @@ import { System } from '../../core/system';
 import { Mem } from '../../core/memory/mem-accessor';
 import { WindowInfo, windows, registerControlStatePurger } from './shared-state';
 import { getClipboardText, setClipboardText } from './clipboard-text';
-import { readAnsiOrWideFromGuest, encodeAnsi } from '../codepage-utils';
+import { encodeAnsiWithin } from '../../core/memory/ansi-text';
+import { readAnsiOrWideFromGuest } from '../codepage-utils';
 import { SB_WIDTH } from './scrollbar-paint';
 import { textCellHeight } from '../win32-text';
 
@@ -778,7 +779,7 @@ export function handleEditMessage(
                 for (let i = 0; i < length; ++i) Mem.writeUint16(lParam + 2 * i, text.charCodeAt(i));
                 return length;
             }
-            const encoded = encodeAnsi(text).subarray(0, cap);
+            const encoded = encodeAnsiWithin(text, cap);
             if (encoded.length > 0) Mem.writeBytes(lParam, encoded);
             return encoded.length;
         }

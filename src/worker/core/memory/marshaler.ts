@@ -2,8 +2,7 @@
 // Handles data translation between x86 memory and JS objects
 
 import { MemoryGuard } from "./mem-guard";
-import { EmulatorConfig, encodeAnsiString } from "../emulator-config-manager";
-import { decodeAnsi } from "./ansi-text";
+import { decodeAnsi, encodeAnsiWithin } from "./ansi-text";
 
 export interface StructField {
     name: string;
@@ -137,16 +136,12 @@ export class Marshaler {
         return str;
     }
 
-    static writeString(memory: Uint8Array, address: number, value: string, maxSize?: number): number {
-        if (address <= 0 || address >= memory.length) return 0;
-        const encoded = encodeAnsiString(value, EmulatorConfig.getInstance().ansiCodePage);
-        // +1 for null terminator
-        const total = encoded.length + 1;
-        const toWrite = maxSize !== undefined ? Math.min(total, maxSize) : total;
-        const data = new Uint8Array(toWrite);
-        data.set(encoded.subarray(0, Math.min(encoded.length, toWrite)));
-        // Null terminator (last byte or at end of encoded data)
-        if (toWrite > encoded.length) data[encoded.length] = 0;
+    /** ANSI text and its zero: as many whole characters as `maxSize` bytes have room for beside it. */
+    static writeString(memory: Uint8Array, address: number, value: string, maxSize = Infinity): number {
+        if (address <= 0 || address >= memory.length || maxSize <= 0) return 0;
+        const encoded = encodeAnsiWithin(value, maxSize - 1);
+        const data = new Uint8Array(encoded.length + 1);
+        data.set(encoded);
         return MemoryGuard.writeBytes(memory, address, data, "Marshaler.writeString");
     }
 

@@ -8,6 +8,8 @@ import { Mem } from '../../core/memory/mem-accessor';
 import { System } from '../../core/system';
 import { EmulatorConfig, getCodePageDecoder, encodeAnsiString, isKnownCodePage, isSingleByteCodePage } from '../../core/emulator-config-manager';
 import { doubleBytePage, type DoubleBytePage } from '../../core/double-byte-page';
+import { caseTable, typeTable } from '../../core/character-tables';
+import { convertFromAnsi, wholeAnsi } from '../../core/memory/ansi-text';
 import { encodeAnsi } from '../codepage-utils';
 import { asBufferSource } from '../../../dom-buffer';
 import { borrowGuestMemory } from '../../core/memory/guest-memory';
@@ -22,6 +24,7 @@ import {
 // The same tables the trap-free MultiByteToWideChar/WideCharToMultiByte stubs are
 // serialised from, so both tiers translate a byte identically by construction.
 import { codePageToUnicodeLut, codePageToByteLut } from './codepage-lut';
+import { areMapFlagsValid, LCMAP_LOWERCASE, LCMAP_SORTKEY, LCMAP_UPPERCASE, mapCharacters } from './character-map';
 import { localeString } from './locale-db';
 import { LocaleField } from './locale-db-schema';
 
@@ -220,9 +223,10 @@ export const exports: Record<string, ThunkImplementation> = {
             setLastError(ERROR_INVALID_FLAGS);
             return 0;
         }
-        const encoded = encodeLocaleAnsi(localeWideData(lcType, value), localeAnsiCodePage(entry, lcType));
+        const codePage = localeAnsiCodePage(entry, lcType);
+        const encoded = encodeLocaleAnsi(localeWideData(lcType, value), codePage);
         if (cchData === 0) return encoded.length;
-        mem.set(cchData < encoded.length ? encoded.subarray(0, cchData) : encoded, lpLCData);
+        mem.set(encoded.subarray(0, wholeAnsi(encoded, cchData, codePage)), lpLCData);
         if (encoded.length > cchData) { setLastError(ERROR_INSUFFICIENT_BUFFER); return 0; }
         return encoded.length;
     },
@@ -387,7 +391,7 @@ export const exports: Record<string, ThunkImplementation> = {
         const terminator = cbMultiByte === -1 ? mem.indexOf(0, lpMultiByteStr) : -1;
         const end = cbMultiByte !== -1 ? lpMultiByteStr + cbMultiByte : terminator < 0 ? mem.length : terminator + 1;
         const bytes = mem.subarray(lpMultiByteStr, end);
-        const wideStr = doubleBytePage(effectiveCp)?.decode(bytes) ?? getCodePageDecoder(effectiveCp).decode(asBufferSource(bytes));
+        const wideStr = convertFromAnsi(bytes, effectiveCp);
         if ((dwFlags & MB_ERR_INVALID_CHARS) && !isValidText(bytes, wideStr, effectiveCp)) {
             setLastError(ERROR_NO_UNICODE_TRANSLATION);
             return 0;
@@ -416,229 +420,43 @@ export const exports: Record<string, ThunkImplementation> = {
         return toWrite;
     },
 
-    'GetStringTypeA': (ctx, mem, args) => {
-        // BOOL GetStringTypeA(LCID Locale, DWORD dwInfoType, LPCSTR lpSrcStr, int cchSrc, LPWORD lpCharType)
-        const locale = args[0];
-        const dwInfoType = args[1];
-        const lpSrcStr = args[2];
-        const cchSrc = args[3] | 0;
-        const lpCharType = args[4];
-
-        if (!lpSrcStr || !lpCharType || cchSrc === 0) return 0;
-
-        const count = (cchSrc === -1) ? (() => {
-            let len = 0;
-            while (lpSrcStr + len < mem.length && mem[lpSrcStr + len] !== 0) len++;
-            return len + 1;
-        })() : cchSrc;
-
-        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-
-        for (let i = 0; i < count; i++) {
-            if (lpSrcStr + i >= mem.length) break;
-            const ch = mem[lpSrcStr + i];
-            let type = 0;
-
-            if (dwInfoType === 1) { // CT_CTYPE1
-                if (ch >= 0x41 && ch <= 0x5A) type |= 0x0001 | 0x0100; // C1_UPPER | C1_ALPHA
-                if (ch >= 0x61 && ch <= 0x7A) type |= 0x0002 | 0x0100; // C1_LOWER | C1_ALPHA
-                if (ch >= 0x30 && ch <= 0x39) type |= 0x0004 | 0x0080; // C1_DIGIT | C1_XDIGIT
-                if (ch >= 0x41 && ch <= 0x46) type |= 0x0080; // C1_XDIGIT (A-F)
-                if (ch >= 0x61 && ch <= 0x66) type |= 0x0080; // C1_XDIGIT (a-f)
-                if (ch === 0x20 || ch === 0x09) type |= 0x0008 | 0x0040; // C1_SPACE | C1_BLANK
-                if (ch === 0x0A || ch === 0x0D || ch === 0x0B || ch === 0x0C) type |= 0x0008; // C1_SPACE
-                if (ch < 0x20 || ch === 0x7F) type |= 0x0020; // C1_CNTRL
-                if ((ch >= 0x21 && ch <= 0x2F) || (ch >= 0x3A && ch <= 0x40) ||
-                    (ch >= 0x5B && ch <= 0x60) || (ch >= 0x7B && ch <= 0x7E)) {
-                    type |= 0x0010; // C1_PUNCT
-                }
-            }
-
-            const dstAddr = lpCharType + i * 2;
-            if (dstAddr + 1 < mem.length) {
-                view.setUint16(dstAddr, type, true);
-            }
-        }
-
-        return 1; // TRUE
+    // BOOL GetStringTypeA(LCID Locale, DWORD dwInfoType, LPCSTR lpSrcStr, int cchSrc, LPWORD lpCharType):
+    // one type for each character, so a pair of bytes has one.
+    'GetStringTypeA': (_ctx, mem, args) => {
+        const [lcid, infoType, src, , dst] = args as [number, number, number, number, number];
+        const text = src ? readMapSourceA(mem, src, args[3]! | 0, lcid) : '';
+        if (!text || !isStringTypeKind(infoType) || !dst) { setLastError(ERROR_INVALID_PARAMETER); return 0; }
+        writeStringTypes(text, infoType, dst);
+        return 1;
     },
 
     // BOOL GetStringTypeW(DWORD dwInfoType, LPCWSTR lpSrcStr, int cchSrc, LPWORD lpCharType)
     'GetStringTypeW': (_ctx, mem, args) => stringTypeW(mem, args[0]!, args[1]!, args[2]! | 0, args[3]!),
 
-    'LCMapStringW': (ctx, mem, args) => {
-        const Locale = args[0];
-        const dwMapFlags = args[1];
-        const lpSrcStr = args[2];
-        const cchSrc = args[3] | 0;
-        const lpDestStr = args[4];
-        const cchDest = args[5] | 0;
+    'LCMapStringW': (_ctx, mem, args) => mapStringW(mem, args[0]!, args[1]!, args[2]!, args[3]! | 0, args[4]!, args[5]! | 0),
 
-        if (lpSrcStr === 0) return 0;
-
-        const LCMAP_SORTKEY = 0x00000400;
-
-        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-
-        const src = (cchSrc === -1) ?
-            Marshaler.readWideString(mem, lpSrcStr) :
-            (() => {
-                let s = "";
-                const count = Math.min(cchSrc, (mem.length - lpSrcStr) / 2);
-                for (let i = 0; i < count; i++) {
-                    s += String.fromCharCode(view.getUint16(lpSrcStr + i * 2, true));
-                }
-                return s;
-            })();
-
-        if (dwMapFlags & LCMAP_SORTKEY) {
-            // Sort key is a BYTE array (not wide string), return value is byte count
-            // Simple sort key: write low byte of each char + separator bytes + null
-            const srcChars = (cchSrc === -1) ? src.length : cchSrc;
-            const keyLen = srcChars + 3; // chars + 0x01 + 0x01 + 0x00
-            if (cchDest === 0) return keyLen;
-            if (!lpDestStr) return 0;
-
-            const toWrite = Math.min(keyLen, cchDest);
-            for (let i = 0; i < Math.min(srcChars, toWrite); i++) {
-                const ch = src.charCodeAt(i);
-                mem[lpDestStr + i] = (ch & 0xFF) || 0x01; // replace null bytes with 0x01
-            }
-            let pos = Math.min(srcChars, toWrite);
-            if (pos < toWrite) mem[lpDestStr + pos++] = 0x01;
-            if (pos < toWrite) mem[lpDestStr + pos++] = 0x01;
-            if (pos < toWrite) mem[lpDestStr + pos++] = 0x00;
-            return toWrite;
-        }
-
-        let result = src;
-        if (dwMapFlags & 0x00000100) { // LCMAP_LOWERCASE
-            result = mapCaseSimple(src, false);
-        } else if (dwMapFlags & 0x00000200) { // LCMAP_UPPERCASE
-            result = mapCaseSimple(src, true);
-        }
-
-        return writeCaseMappedW(mem, lpDestStr, cchDest, result, cchSrc === -1);
+    // Through the ANSI page of the locale and back, which is what makes the counts bytes.
+    'LCMapStringA': (_ctx, mem, args) => {
+        const [lcid, flags, src] = args as [number, number, number];
+        const cchSrc = args[3]! | 0, dst = args[4]!, cchDest = args[5]! | 0;
+        if (!src || cchSrc === 0 || cchDest < 0) { setLastError(ERROR_INVALID_PARAMETER); return 0; }
+        if (flags & LCMAP_SORTKEY) return writeSortKey(mem, mem.subarray(src, ansiSourceEnd(mem, src, cchSrc)), dst, cchDest);
+        if (!areMapFlagsValid(flags)) { setLastError(ERROR_INVALID_FLAGS); return 0; }
+        const codePage = lcidAnsiCodePage(lcid, flags), text = mapCharacters(readMapSourceA(mem, src, cchSrc, lcid, flags), flags, lcid);
+        const page = doubleBytePage(codePage);
+        const bytes = page ? page.encode(text, defaultCharacter(mem, 0, page)) : encodeAnsiString(text, codePage);
+        if (cchDest === 0) return bytes.length;
+        const fits = wholeAnsi(bytes, cchDest, codePage);
+        if (!dst || dst + fits > mem.length) { setLastError(ERROR_INVALID_PARAMETER); return 0; }
+        mem.set(bytes.subarray(0, fits), dst);
+        if (bytes.length > cchDest) { setLastError(ERROR_INSUFFICIENT_BUFFER); return 0; }
+        return bytes.length;
     },
 
-    'LCMapStringA': (ctx, mem, args) => {
-        const Locale = args[0];
-        const dwMapFlags = args[1];
-        const lpSrcStr = args[2];
-        const cchSrc = args[3] | 0;
-        const lpDestStr = args[4];
-        const cchDest = args[5] | 0;
-
-        if (lpSrcStr === 0) return 0;
-
-        const LCMAP_SORTKEY = 0x00000400;
-
-        // Read ANSI source string
-        let srcLen: number;
-        if (cchSrc === -1) {
-            srcLen = 0;
-            while (lpSrcStr + srcLen < mem.length && mem[lpSrcStr + srcLen] !== 0) srcLen++;
-            srcLen++; // include null terminator
-        } else {
-            srcLen = cchSrc;
-        }
-
-        if (dwMapFlags & LCMAP_SORTKEY) {
-            // Sort key is a byte array: copy bytes + add null terminator
-            // Simple sort key: each byte as-is, terminated by 0x01, 0x01, 0x00
-            const keyLen = srcLen + 3; // bytes + separator + separator + null
-            if (cchDest === 0) return keyLen;
-            if (!lpDestStr) return 0;
-
-            const toWrite = Math.min(keyLen, cchDest);
-            for (let i = 0; i < Math.min(srcLen, toWrite); i++) {
-                mem[lpDestStr + i] = mem[lpSrcStr + i] || 0x01; // replace nulls with 0x01
-            }
-            // Append terminators if space allows
-            let pos = Math.min(srcLen, toWrite);
-            if (pos < toWrite) mem[lpDestStr + pos++] = 0x01;
-            if (pos < toWrite) mem[lpDestStr + pos++] = 0x01;
-            if (pos < toWrite) mem[lpDestStr + pos++] = 0x00;
-            return toWrite;
-        }
-
-        // Case mapping
-        const src = getCodePageDecoder(EmulatorConfig.getInstance().ansiCodePage).decode(asBufferSource(mem.subarray(lpSrcStr, lpSrcStr + srcLen)));
-        let result: string;
-        if (dwMapFlags & 0x00000100) { // LCMAP_LOWERCASE
-            result = src.toLowerCase();
-        } else if (dwMapFlags & 0x00000200) { // LCMAP_UPPERCASE
-            result = src.toUpperCase();
-        } else {
-            result = src;
-        }
-
-        const resultLen = cchSrc === -1 ? result.length : srcLen;
-        if (cchDest === 0) return resultLen;
-        if (!lpDestStr) return 0;
-
-        const toWrite = Math.min(resultLen, cchDest);
-        const resultBytes = encodeAnsi(result);
-        mem.set(resultBytes.subarray(0, toWrite), lpDestStr);
-        return toWrite;
-    },
-
-    'LCMapStringEx': (ctx, mem, args) => {
-        const lpLocaleName = args[0];
-        const dwMapFlags = args[1];
-        const lpSrcStr = args[2];
-        const cchSrc = args[3] | 0;
-        const lpDestStr = args[4];
-        const cchDest = args[5] | 0;
-        const lpVersionInformation = args[6];
-        const lpReserved = args[7];
-        const sortHandle = args[8];
-
-        const localeName = lpLocaleName ? Marshaler.readWideString(mem, lpLocaleName) : 'invariant';
-        
-        Logger.verbose(LogCategory.KERNEL32, `LCMapStringEx(locale="${localeName}", flags=0x${dwMapFlags.toString(16)}, src=0x${lpSrcStr.toString(16)}, cchSrc=${cchSrc}, dest=0x${lpDestStr.toString(16)}, cchDest=${cchDest})`);
-
-        if (lpSrcStr === 0) return 0;
-
-        const LCMAP_SORTKEY = 0x00000400;
-        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-
-        const src = (cchSrc === -1) ?
-            Marshaler.readWideString(mem, lpSrcStr) :
-            (() => {
-                let s = "";
-                const count = Math.min(cchSrc, (mem.length - lpSrcStr) / 2);
-                for (let i = 0; i < count; i++) {
-                    s += String.fromCharCode(view.getUint16(lpSrcStr + i * 2, true));
-                }
-                return s;
-            })();
-
-        if (dwMapFlags & LCMAP_SORTKEY) {
-            const srcChars = (cchSrc === -1) ? src.length : cchSrc;
-            const keyLen = srcChars + 3;
-            if (cchDest === 0) return keyLen;
-            if (!lpDestStr) return 0;
-            const toWrite = Math.min(keyLen, cchDest);
-            for (let i = 0; i < Math.min(srcChars, toWrite); i++) {
-                const ch = src.charCodeAt(i);
-                mem[lpDestStr + i] = (ch & 0xFF) || 0x01;
-            }
-            let pos = Math.min(srcChars, toWrite);
-            if (pos < toWrite) mem[lpDestStr + pos++] = 0x01;
-            if (pos < toWrite) mem[lpDestStr + pos++] = 0x01;
-            if (pos < toWrite) mem[lpDestStr + pos++] = 0x00;
-            return toWrite;
-        }
-
-        let result = src;
-        if (dwMapFlags & 0x00000100) { // LCMAP_LOWERCASE
-            result = src.toLowerCase();
-        } else if (dwMapFlags & 0x00000200) { // LCMAP_UPPERCASE
-            result = src.toUpperCase();
-        }
-
-        return writeCaseMappedW(mem, lpDestStr, cchDest, result, cchSrc === -1);
+    // The last three arguments are reserved for Windows.
+    'LCMapStringEx': (_ctx, mem, args) => {
+        const entry = localeFromName(args[0] ? Marshaler.readWideString(mem, args[0]) : null);
+        return mapStringW(mem, entry?.lcid ?? 0, args[1]!, args[2]!, args[3]! | 0, args[4]!, args[5]! | 0);
     },
 
     'GetCPInfo': (ctx, mem, args) => {
@@ -1098,69 +916,81 @@ export const exports: Record<string, ThunkImplementation> = {
 // Pre-built fast-path caches (built once at module load time)
 // ============================================================================
 
-// CT_CTYPE1 LUT for all 65536 Unicode codepoints — avoids per-char branches in GetStringTypeW
-const _ctype1LUT: Uint16Array = (() => {
-    const t = new Uint16Array(65536);
-    for (let c = 0; c < 65536; c++) {
-        let v = 0;
-        // ASCII block
-        if (c >= 0x41 && c <= 0x5A) v |= 0x0101; // C1_UPPER | C1_ALPHA
-        if (c >= 0x61 && c <= 0x7A) v |= 0x0102; // C1_LOWER | C1_ALPHA
-        if (c >= 0x30 && c <= 0x39) v |= 0x0084; // C1_DIGIT | C1_XDIGIT
-        if ((c >= 0x41 && c <= 0x46) || (c >= 0x61 && c <= 0x66)) v |= 0x0080; // C1_XDIGIT
-        if (c === 0x20 || c === 0x09) v |= 0x0048; // C1_SPACE | C1_BLANK
-        if (c >= 0x0A && c <= 0x0D) v |= 0x0008;  // C1_SPACE (LF/VT/FF/CR)
-        if (c < 0x20 || c === 0x7F) v |= 0x0020;  // C1_CNTRL
-        if ((c >= 0x21 && c <= 0x2F) || (c >= 0x3A && c <= 0x40) ||
-            (c >= 0x5B && c <= 0x60) || (c >= 0x7B && c <= 0x7E)) v |= 0x0010; // C1_PUNCT
-        // Latin-1 supplement (0x80-0xBF and the two signs among the letters)
-        if (c >= 0x80 && c <= 0x9F) v |= 0x0020; // C1_CNTRL
-        if (c === 0xA0) v |= 0x0048;
-        if ((c >= 0xA1 && c <= 0xBF) || c === 0xD7 || c === 0xF7) v |= 0x0010;
-        if (c === 0xB2 || c === 0xB3 || c === 0xB9) v |= 0x0004; // superscript digits
-        // Latin-1 supplement (0xC0-0xFF)
-        if ((c >= 0xC0 && c <= 0xD6) || (c >= 0xD8 && c <= 0xDE)) v |= 0x0101; // C1_UPPER
-        if ((c >= 0xE0 && c <= 0xF6) || (c >= 0xF8 && c <= 0xFF) || c === 0xDF) v |= 0x0102; // C1_LOWER
-        // Basic Multilingual Plane letter ranges
-        if ((c >= 0x0100 && c <= 0x024F) || (c >= 0x0370 && c <= 0x03FF) ||
-            (c >= 0x0400 && c <= 0x04FF)) v |= 0x0100; // C1_ALPHA (Latin Extended, Greek, Cyrillic)
-        t[c] = v;
+/** The ANSI page of a locale argument, which the narrow functions here convert through. */
+function lcidAnsiCodePage(lcid: number, flags = 0): number {
+    const entry = localeFromLcid(lcid);
+    return entry ? localeAnsiCodePage(entry, flags) : EmulatorConfig.getInstance().ansiCodePage;
+}
+
+/** Where a source of `count` bytes ends; a negative count means up to and with its zero. */
+function ansiSourceEnd(mem: Uint8Array, src: number, count: number): number {
+    if (count >= 0) return Math.min(src + count, mem.length);
+    const zero = mem.indexOf(0, src);
+    return zero < 0 ? mem.length : zero + 1;
+}
+
+/** As MultiByteToWideChar reads it. */
+function readMapSourceA(mem: Uint8Array, src: number, count: number, lcid: number, flags = 0): string {
+    return convertFromAnsi(mem.subarray(src, ansiSourceEnd(mem, src, count)), lcidAnsiCodePage(lcid, flags));
+}
+
+function readMapSourceW(mem: Uint8Array, src: number, count: number): string {
+    if (count < 0) return Marshaler.readWideString(mem, src) + '\0';
+    const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+    let text = '';
+    for (let i = 0, end = Math.min(count, (mem.length - src) >> 1); i < end; i++) text += String.fromCharCode(view.getUint16(src + i * 2, true));
+    return text;
+}
+
+function mapStringW(mem: Uint8Array, lcid: number, flags: number, src: number, cchSrc: number, dst: number, cchDest: number): number {
+    if (!src || cchSrc === 0 || cchDest < 0) { setLastError(ERROR_INVALID_PARAMETER); return 0; }
+    const text = readMapSourceW(mem, src, cchSrc);
+    if (flags & LCMAP_SORTKEY) {
+        // A key is bytes, one for each character here.
+        return writeSortKey(mem, Uint8Array.from({ length: text.length - (cchSrc < 0 ? 1 : 0) }, (_, i) => text.charCodeAt(i)), dst, cchDest);
     }
-    return t;
-})();
+    if (!areMapFlagsValid(flags)) { setLastError(ERROR_INVALID_FLAGS); return 0; }
+    const mapped = mapCharacters(text, flags, lcid);
+    if (cchDest === 0) return mapped.length;
+    if (cchDest < mapped.length) { setLastError(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    if (!dst || dst + mapped.length * 2 > mem.length) { setLastError(ERROR_INVALID_PARAMETER); return 0; }
+    const bytes = new Uint8Array(mapped.length * 2);
+    for (let i = 0; i < mapped.length; i++) {
+        bytes[i * 2] = mapped.charCodeAt(i);
+        bytes[i * 2 + 1] = mapped.charCodeAt(i) >> 8;
+    }
+    mem.set(bytes, dst);
+    return mapped.length;
+}
 
-/** The CT_CTYPE1 bits of a UTF-16 unit. */
-export const characterType = (unit: number): number => _ctype1LUT[unit & 0xffff]!;
+/** A key that compares as the characters do: each as a byte, then 01 01 00. */
+function writeSortKey(mem: Uint8Array, characters: Uint8Array, dst: number, cbDest: number): number {
+    const size = characters.length + 3;
+    if (cbDest === 0) return size;
+    if (!dst) return 0;
+    const key = new Uint8Array(size), length = Math.min(size, cbDest);
+    for (let i = 0; i < characters.length; i++) key[i] = characters[i] || 1;
+    key[size - 3] = key[size - 2] = 1;
+    mem.set(key.subarray(0, length), dst);
+    return length;
+}
 
-/**
- * GetStringTypeW: one WORD of CT_CTYPE1/2/3 bits per source character; -1 counts through
- * the terminator. CT_CTYPE1 is the same LUT the fast path answers from, so the two tiers
- * cannot classify a character differently.
- */
-function stringTypeW(mem: Uint8Array, infoType: number, src: number, cch: number, dst: number): number {
-    if (!src) { setLastError(ERROR_INVALID_PARAMETER); return 0; }
-    if (infoType !== 1 && infoType !== 2 && infoType !== 4) { setLastError(ERROR_INVALID_PARAMETER); return 0; }
-    const count = cch === -1 ? Marshaler.readWideString(mem, src).length + 1 : cch;
-    if (count <= 0) return 1;
-    if (!dst) { setLastError(ERROR_INVALID_PARAMETER); return 0; }
-    const types = new Uint8Array(count * 2);
-    for (let i = 0; i < count; i++) {
-        const c = Mem.readUint16(src + i * 2) ?? 0;
-        let type = 0;
-        if (infoType === 1) {
-            type = _ctype1LUT[c]!;
-        } else if (infoType === 2) {
-            if ((c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a)) type = 0x0001; // C2_LEFTTORIGHT
-            else if (c >= 0x30 && c <= 0x39) type = 0x0003;                          // C2_EUROPENUMBER
-            else if (c === 0x20) type = 0x000a;                                       // C2_WHITESPACE
-            else if (c < 0x20) type = 0x000b;                                         // C2_OTHERNEUTRAL
-        } else if ((c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || (c >= 0xc0 && c <= 0xff)) {
-            type = 0x8000;                                                            // C3_ALPHA
-        }
-        types[i * 2] = type & 0xff;
+const isStringTypeKind = (infoType: number): infoType is 1 | 2 | 4 => infoType === 1 || infoType === 2 || infoType === 4;
+
+function writeStringTypes(text: string, infoType: 1 | 2 | 4, dst: number): void {
+    const table = typeTable(infoType), types = new Uint8Array(text.length * 2);
+    for (let i = 0; i < text.length; i++) {
+        const type = table[text.charCodeAt(i)]!;
+        types[i * 2] = type;
         types[i * 2 + 1] = type >> 8;
     }
     Mem.writeBytes(dst, types);
+}
+
+/** GetStringTypeW, from the table that the fast path reads. */
+function stringTypeW(mem: Uint8Array, infoType: number, src: number, cch: number, dst: number): number {
+    if (!src || cch === 0 || !isStringTypeKind(infoType) || !dst) { setLastError(ERROR_INVALID_PARAMETER); return 0; }
+    writeStringTypes(readMapSourceW(mem, src, cch), infoType, dst);
     return 1;
 }
 
@@ -1210,66 +1040,6 @@ function getLocaleInfoWFor(mem: Uint8Array, entry: LocaleEntry, lcType: number, 
 /** A 4-byte LPBOOL destination must sit wholly inside guest RAM before anything writes it. */
 function validGuestDword(mem8: Uint8Array, ptr: number): boolean {
     return ptr > 0 && ptr + 4 <= mem8.length;
-}
-
-
-/**
- * Win32 case mapping is SIMPLE case mapping: one code point in, one out, length preserved.
- * JS `toUpperCase`/`toLowerCase` implement Unicode FULL case mapping, which expands
- * ß → "SS", ﬁ → "FI", ŉ → "ʼN". LCMapString/CharUpper do none of that — a caller that
- * sized its destination from the source length is entitled to have it fit.
- *
- * So: take the JS mapping where it is one character, and where it is not, fall back to the
- * code point itself. That fallback IS the simple mapping for every code point whose full
- * mapping expands — except the one below, where the simple mapping is a different single
- * character that JS never exposes.
- */
-const SIMPLE_CASE_EXCEPTIONS: ReadonlyArray<readonly [number, number, number]> = [
-    // [code point, simple lowercase, simple uppercase]
-    [0x0130, 0x0069, 0x0130],  // LATIN CAPITAL LETTER I WITH DOT ABOVE
-];
-
-const _caseLut: (Uint16Array | null)[] = [null, null];
-
-function caseMapLut(upper: boolean): Uint16Array {
-    const idx = upper ? 1 : 0;
-    let lut = _caseLut[idx];
-    if (lut) return lut;
-    lut = new Uint16Array(65536);
-    for (let c = 0; c < 65536; c++) {
-        const ch = String.fromCharCode(c);
-        const m = upper ? ch.toUpperCase() : ch.toLowerCase();
-        lut[c] = m.length === 1 ? m.charCodeAt(0) : c;
-    }
-    for (const [cp, lower, upperCp] of SIMPLE_CASE_EXCEPTIONS) lut[cp] = upper ? upperCp : lower;
-    _caseLut[idx] = lut;
-    return lut;
-}
-
-/** The one definition of Win32 case mapping, shared by the thunk and its fast path. */
-function mapCaseSimple(src: string, upper: boolean): string {
-    const lut = caseMapLut(upper);
-    let out = "";
-    for (let i = 0; i < src.length; i++) out += String.fromCharCode(lut[src.charCodeAt(i)]!);
-    return out;
-}
-
-/** LCMapStringW's copy-out: exactly the mapped source, NUL included only when cchSrc = -1
- *  counted one. The CRT's _tolower maps ONE character with cchSrc = cchDest = 1, so a
- *  writer that reserves a terminator slot hands it back L'\0' for every capital. */
-function writeCaseMappedW(mem: Uint8Array, lpDestStr: number, cchDest: number, mapped: string, withNul: boolean): number {
-    const outLen = mapped.length + (withNul ? 1 : 0);
-    if (cchDest < 0) { setLastError(ERROR_INVALID_PARAMETER); return 0; }
-    if (cchDest === 0) return outLen;
-    if (cchDest < outLen) { setLastError(ERROR_INSUFFICIENT_BUFFER); return 0; }
-    if (!lpDestStr || lpDestStr + outLen * 2 > mem.length) { setLastError(ERROR_INVALID_PARAMETER); return 0; }
-    for (let i = 0; i < outLen; i++) {
-        if (!Mem.writeUint16(lpDestStr + i * 2, i < mapped.length ? mapped.charCodeAt(i) : 0)) {
-            setLastError(ERROR_INVALID_PARAMETER);
-            return 0;
-        }
-    }
-    return outLen;
 }
 
 /** Why the MultiByteToWideChar fast path handed a call back to the full thunk. A thunk
@@ -1562,9 +1332,8 @@ export function registerFastPathLocaleFunctions(dispatcher: HleDispatcher): void
         const cchSrc     = view.getInt32(esp + 12, true);
         const lpCharType = view.getUint32(esp + 16, true);
 
-        if (!lpSrcStr || !lpCharType) return 0;
-        // Only fast-path CT_CTYPE1 (most common); other types fall to slow path
-        if (dwInfoType !== 1) return null;
+        // Only fast-path CT_CTYPE1 (most common); other types and errors fall to slow path
+        if (!lpSrcStr || !lpCharType || !cchSrc || cchSrc < -1 || dwInfoType !== 1) return null;
 
         // Determine count
         let count: number;
@@ -1577,10 +1346,11 @@ export function registerFastPathLocaleFunctions(dispatcher: HleDispatcher): void
         }
 
         if (lpCharType + count * 2 > mem8.length || lpSrcStr + count * 2 > mem8.length) return null;
+        const types = typeTable(1);
 
         for (let i = 0; i < count; i++) {
             const ch = view.getUint16(lpSrcStr + i * 2, true);
-            view.setUint16(lpCharType + i * 2, _ctype1LUT[ch < 65536 ? ch : 0], true);
+            view.setUint16(lpCharType + i * 2, types[ch]!, true);
         }
         return 1; // TRUE
     }, { trivial: true });
@@ -1602,9 +1372,8 @@ export function registerFastPathLocaleFunctions(dispatcher: HleDispatcher): void
         const lpDestStr = view.getUint32(esp + 20, true);
         const cchDest = view.getInt32(esp + 24, true);
 
-        if (!lpSrcStr) return 0;
+        if (!lpSrcStr || !cchSrc) return null;
         localeFastPathStats.lcmapFlags.set(dwMapFlags, (localeFastPathStats.lcmapFlags.get(dwMapFlags) ?? 0) + 1);
-        const LCMAP_LOWERCASE = 0x100, LCMAP_UPPERCASE = 0x200;
         if (dwMapFlags !== LCMAP_LOWERCASE && dwMapFlags !== LCMAP_UPPERCASE) { localeFastPathStats.lcmapDeclined++; return null; }
         if (cchSrc < -1 || cchDest < 0) { localeFastPathStats.lcmapBail.badLength++; return null; }
 
@@ -1617,9 +1386,9 @@ export function registerFastPathLocaleFunctions(dispatcher: HleDispatcher): void
         }
         if (lpSrcStr + srcLen * 2 > mem8.length) { localeFastPathStats.lcmapBail.srcOutOfRange++; return null; }
 
-        const lut = caseMapLut(dwMapFlags === LCMAP_UPPERCASE);
+        const lut = caseTable(dwMapFlags === LCMAP_UPPERCASE);
 
-        // Same contract as writeCaseMappedW; failures go to the thunk, which owns last-error.
+        // Same contract as mapStringW; failures go to the thunk, which owns last-error.
         const withNul = cchSrc === -1;
         const outLen = srcLen + (withNul ? 1 : 0);
         if (cchDest === 0) return outLen;
