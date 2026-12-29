@@ -23,7 +23,7 @@ export function installWin64Runtime(machine: Win64Machine, system: System, scree
     installWin64Crypt32(machine, system, handles, heap);
     const audio = installWin64Audio(machine, threads);
     const com = installD3D1x(machine.imports, machine.memory, screen, hwnd => {
-        const window = system.windowManager.getWindow(Number(hwnd));
+        const window = system.windowManager.getWindow(hwnd);
         return window && { width: window.rect.w, height: window.rect.h };
     }, work => machine.suspendAsync(work));
     const desktop = installWin64Desktop(machine, system, threads.guest, heap);

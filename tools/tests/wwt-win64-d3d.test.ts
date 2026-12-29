@@ -3,13 +3,15 @@ import type { D3D1xDepth, D3D1xDraw, D3D1xTarget } from "../../src/worker/backen
 import { getGpuErrorReport, resetGpuErrors } from "../../src/worker/core/gpu-error-log";
 import { Logger, LogCategory } from "../../src/worker/core/logger";
 import { Win64Call, Win64Imports } from "../../src/worker/wwt/win64/abi";
-import { E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER } from "../../src/worker/wwt/win64/com";
+import { E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER } from "../../src/worker/winapi/com";
 import { installD3D1x } from "../../src/worker/wwt/win64/d3d";
 import { Win64Memory } from "../../src/worker/wwt/win64/memory";
 
 const iid10 = "044c7e9b2c340641a19f4f2704f689f0";
 const iid11 = "f2aa156f08d2894e9ab4489535d34f9c";
 const unknown = "0000000000000000c000000000000046";
+// The number of a window has 32 bits. Windows gives it to a program sign-extended.
+const window = 0x92345678, windowHandle = 0xffffffff_92345678n;
 
 function harness(clientSize?: Parameters<typeof installD3D1x>[3]) {
     const memory = new Win64Memory(new WebAssembly.Memory({ initial: 9 }), 8 << 16);
@@ -53,7 +55,7 @@ function harness(clientSize?: Parameters<typeof installD3D1x>[3]) {
     for (const [offset, value] of [[0, 80], [4, 56], [16, 28], [28, 1], [36, 32], [40, 1], [56, 1]]) {
         memory.set32(desc + BigInt(offset), value);
     }
-    memory.set64(desc + 48n, 0x1_12345678n);
+    memory.set64(desc + 48n, windowHandle);
     const swap = at, device = at + 8n, level = at + 16n, context = at + 24n;
     const create11 = imports.resolve("D3D11.DLL", "D3D11CreateDeviceAndSwapChain")!;
     function create(api: number) {
@@ -375,7 +377,7 @@ describe("Win64 DXGI ResizeBuffers", () => {
 
     test("uses the client area per dimension and preserves state on a failed backend resize", () => {
         const h = harness(hwnd => {
-            expect(hwnd).toBe(0x1_12345678n);
+            expect(hwnd).toBe(window);
             return { width: 101, height: 66 };
         });
         const { memory: m, method, resize, data } = h;
@@ -407,7 +409,7 @@ describe("Win64 DXGI ResizeBuffers", () => {
         resize.hr = 0;
         expect(method(swap, 13, 1n, 88n, 0n, 87n, 0n)).toBe(0);
         expect(resize.calls[0][0]).toBe(resize.calls[1][0]);
-        expect(resize.calls[1][1]).toEqual({ api: 110, hwnd: 0x1_12345678n, width: 88, height: 66, format: 87 });
+        expect(resize.calls[1][1]).toEqual({ api: 110, hwnd: window, width: 88, height: 66, format: 87 });
         expect(h.stats.liveObjects).toBe(before - 1);
         method(context, 89, 1n, h.out, 0n);
         expect(m.u64(h.out)).toBe(0n);
@@ -457,7 +459,7 @@ describe("Win64 DXGI and D3D COM calls", () => {
         expect(method(swap, 8, 5n, 0n)).toBe(0x887a0001);
         expect(h.frames.length).toBe(0);
         expect(method(swap, 8, 1n, 0n)).toBe(0);
-        expect(h.frames).toEqual([{ api, hwnd: 0x1_12345678n, width: 80, height: 56, format: 28 }]);
+        expect(h.frames).toEqual([{ api, hwnd: window, width: 80, height: 56, format: 28 }]);
         method(swap, 2);
         method(device, 2);
         method(view, 7, out);
@@ -518,10 +520,8 @@ describe("Win64 DXGI and D3D COM calls", () => {
     test("recycles guest slots without allocating new thunks", () => {
         const h = harness();
         const { memory: m, method } = h;
-        const before = h.imports.thunk(() => 0);
-        const initial = m.findSpace(4096);
         const slots = new Set<bigint>();
-        for (let i = 0; i < 32; ++i) {
+        const use = () => {
             expect(h.create(110)).toBe(0);
             for (const out of [h.context, h.swap, h.device]) {
                 const object = m.u64(out);
@@ -529,7 +529,12 @@ describe("Win64 DXGI and D3D COM calls", () => {
                 method(object, 2);
             }
             expect(h.stats.liveObjects).toBe(0);
-        }
+        };
+        // The first device brings the tables of its interfaces.
+        use();
+        const before = h.imports.thunk(() => 0);
+        const initial = m.findSpace(4096);
+        for (let i = 0; i < 32; ++i) use();
         expect(slots.size).toBeLessThanOrEqual(4);
         expect(m.findSpace(4096)).toBe(initial);
         expect(h.imports.thunk(() => 0)).toBe(before + 16n);

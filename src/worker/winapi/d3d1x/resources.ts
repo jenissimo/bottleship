@@ -1,13 +1,17 @@
 import type { D3D1xDepth, D3D1xMip, D3D1xSampler, D3D1xTexture } from "../../backends/d3d1x/commands";
 import { dxgiDepthFormat, dxgiTargetFormat, validSampler } from "../../backends/d3d1x/formats";
-import type { Win64Call } from "./abi";
-import { E_INVALIDARG } from "./com";
+import { E_INVALIDARG, pointerIn, readableBytes, reading } from "../com";
+import type { GuestMemory } from "../guest";
+import { struct } from "../struct";
 
 export const UNSUPPORTED = 0x887a0004;
 export const VERTEX_BUFFER = 1, INDEX_BUFFER = 2, CONSTANT_BUFFER = 4;
 const SHADER_RESOURCE = 8, DEPTH_STENCIL = 0x40;
 export const DEFAULT = 0, DYNAMIC = 2;
 const IMMUTABLE = 1, STAGING = 3, CPU_WRITE = 0x10000, CPU_READ = 0x20000;
+
+/** D3D10_SUBRESOURCE_DATA and D3D11_SUBRESOURCE_DATA */
+const INITIAL = struct({ data: "ptr", rowPitch: "u32", slicePitch: "u32" });
 
 interface BufferResource {
     bindFlags: number;
@@ -16,21 +20,21 @@ interface BufferResource {
     descriptor: Uint8Array;
 }
 
-export function readBuffer(c: Win64Call, d11: boolean, validateOnly: boolean): BufferResource | number {
-    const desc = c.memory.view(c.arg(1), d11 ? 24 : 20);
+export function readBuffer(memory: GuestMemory, description: number, initial: number, d11: boolean, validateOnly: boolean): BufferResource | number {
+    const descriptor = readableBytes(memory, description, d11 ? 24 : 20).slice();
+    const desc = new DataView(descriptor.buffer);
     const size = desc.getUint32(0, true), usage = desc.getUint32(4, true);
     const bindFlags = desc.getUint32(8, true);
-    if (!size || !bindFlags || usage === IMMUTABLE && !c.arg(2)) return E_INVALIDARG;
+    if (!size || !bindFlags || usage === IMMUTABLE && !initial) return E_INVALIDARG;
     if (bindFlags & CONSTANT_BUFFER && (bindFlags !== CONSTANT_BUFFER || size % 16 || size > 65536)) return E_INVALIDARG;
     if (size > (256 << 20) || usage > (d11 ? DYNAMIC : IMMUTABLE) ||
         (bindFlags & ~(VERTEX_BUFFER | INDEX_BUFFER | CONSTANT_BUFFER)) ||
         desc.getUint32(12, true) !== (usage === DYNAMIC ? CPU_WRITE : 0) || desc.getUint32(16, true)) return UNSUPPORTED;
-    const data = c.arg(2) && c.memory.view(c.arg(2), 16).getBigUint64(0, true);
-    if (c.arg(2) && !data) return E_INVALIDARG;
-    const src = data ? c.memory.bytes(data, size) : undefined;
+    const data = initial && pointerIn(memory, reading(memory, initial, INITIAL[memory.pointerSize].size), initial);
+    if (initial && !data) return E_INVALIDARG;
+    const src = data ? readableBytes(memory, data, size) : undefined;
     if (validateOnly) return 1;
-    return { bindFlags, usage, bytes: src?.slice() ?? new Uint8Array(size),
-        descriptor: c.memory.bytes(c.arg(1), desc.byteLength).slice() };
+    return { bindFlags, usage, bytes: src?.slice() ?? new Uint8Array(size), descriptor };
 }
 
 interface TextureResource {
@@ -47,34 +51,34 @@ function copyRows(dest: Uint8Array, offset: number, stride: number, src: Uint8Ar
     else for (let y = 0; y < height; ++y) dest.set(src.subarray(y * pitch, y * pitch + width), offset + y * stride);
 }
 
-export function readTexture(c: Win64Call, validateOnly: boolean, d11: boolean): TextureResource | number {
-    const descriptor = c.memory.bytes(c.arg(1), 44).slice();
+export function readTexture(memory: GuestMemory, description: number, initial: number, d11: boolean, validateOnly: boolean): TextureResource | number {
+    const descriptor = readableBytes(memory, description, 44).slice();
     const desc = new DataView(descriptor.buffer);
     const width = desc.getUint32(0, true), height = desc.getUint32(4, true), format = desc.getUint32(16, true);
     const usage = desc.getUint32(28, true), bindFlags = desc.getUint32(32, true);
-    if (!width || !height || !desc.getUint32(12, true) || usage === IMMUTABLE && !c.arg(2)) return E_INVALIDARG;
+    if (!width || !height || !desc.getUint32(12, true) || usage === IMMUTABLE && !initial) return E_INVALIDARG;
     const maxMips = Math.floor(Math.log2(Math.max(width, height))) + 1;
     const count = desc.getUint32(8, true) || maxMips;
     if (width > 8192 || height > 8192 || count > maxMips || desc.getUint32(12, true) !== 1 ||
         desc.getUint32(20, true) !== 1 || desc.getUint32(24, true) || desc.getUint32(40, true)) return UNSUPPORTED;
     desc.setUint32(8, count, true);
-    if (d11 && usage === STAGING && !bindFlags && !c.arg(2) && count === 1 && dxgiTargetFormat(format) &&
+    if (d11 && usage === STAGING && !bindFlags && !initial && count === 1 && dxgiTargetFormat(format) &&
         desc.getUint32(36, true) === CPU_READ) return { descriptor, usage, staging: { width, height, format } };
     if (desc.getUint32(36, true)) return UNSUPPORTED;
     if (bindFlags === DEPTH_STENCIL) {
-        if (!dxgiDepthFormat(format) || usage !== DEFAULT || c.arg(2) || count !== 1) return UNSUPPORTED;
+        if (!dxgiDepthFormat(format) || usage !== DEFAULT || initial || count !== 1) return UNSUPPORTED;
         return { descriptor, usage, depth: { width, height, format } };
     }
     if (bindFlags !== SHADER_RESOURCE || !dxgiTargetFormat(format) || usage > IMMUTABLE) return UNSUPPORTED;
-    const initial = c.arg(2) ? c.memory.view(c.arg(2), 16 * count) : undefined;
+    const at = INITIAL[memory.pointerSize], given = initial ? reading(memory, initial, at.size * count) : undefined;
     const levels: D3D1xMip[] = [];
     for (let i = 0; i < count; ++i) {
-        const rowPitch = Math.max(1, width >> i) * 4, rows = Math.max(1, height >> i);
-        const ptr = initial?.getBigUint64(i * 16, true), pitch = initial?.getUint32(i * 16 + 8, true) ?? 0;
-        if (initial && !ptr) return i ? UNSUPPORTED : E_INVALIDARG;
-        if (initial && pitch < rowPitch) return E_INVALIDARG;
+        const rowPitch = Math.max(1, width >> i) * 4, rows = Math.max(1, height >> i), level = initial + i * at.size;
+        const ptr = given ? pointerIn(memory, given, level + at.data) : 0, pitch = given?.getUint32(level + at.rowPitch, true) ?? 0;
+        if (given && !ptr) return i ? UNSUPPORTED : E_INVALIDARG;
+        if (given && pitch < rowPitch) return E_INVALIDARG;
         // SysMemPitch may include padding. The final row need not include trailing padding.
-        const src = ptr ? c.memory.bytes(ptr, pitch * (rows - 1) + rowPitch) : undefined;
+        const src = ptr ? readableBytes(memory, ptr, pitch * (rows - 1) + rowPitch) : undefined;
         if (validateOnly) continue;
         const bytes = new Uint8Array(rowPitch * rows);
         if (src) copyRows(bytes, 0, rowPitch, src, pitch, rowPitch, rows);
@@ -87,18 +91,17 @@ export function readTexture(c: Win64Call, validateOnly: boolean, d11: boolean): 
 }
 
 /** Replace only the touched level. Snapshots already passed to draw must stay immutable. */
-export function updateTexture(c: Win64Call, texture: D3D1xTexture): D3D1xTexture | undefined {
-    const level = c.u32(2);
+export function updateTexture(memory: GuestMemory, texture: D3D1xTexture, level: number, area: number, from: number, pitch: number): D3D1xTexture | undefined {
     const mip = level ? texture.mips?.[level - 1] : texture;
     if (!mip) return;
     const width = Math.max(1, texture.width >> level), height = Math.max(1, texture.height >> level);
-    const box = c.arg(3) ? c.memory.view(c.arg(3), 24) : undefined;
-    const x = box?.getUint32(0, true) ?? 0, y = box?.getUint32(4, true) ?? 0;
-    const right = box?.getUint32(12, true) ?? width, bottom = box?.getUint32(16, true) ?? height;
-    if (right <= x || bottom <= y || box && box.getUint32(20, true) <= box.getUint32(8, true)) return texture;
-    const bytesPerRow = (right - x) * 4, rows = bottom - y, pitch = c.u32(5);
-    if (right > width || bottom > height || pitch < bytesPerRow || box && box.getUint32(20, true) !== 1) return;
-    const src = c.memory.bytes(c.arg(4), pitch * (rows - 1) + bytesPerRow);
+    const box = area ? reading(memory, area, 24) : undefined;
+    const x = box?.getUint32(area, true) ?? 0, y = box?.getUint32(area + 4, true) ?? 0;
+    const right = box?.getUint32(area + 12, true) ?? width, bottom = box?.getUint32(area + 16, true) ?? height;
+    if (right <= x || bottom <= y || box && box.getUint32(area + 20, true) <= box.getUint32(area + 8, true)) return texture;
+    const bytesPerRow = (right - x) * 4, rows = bottom - y;
+    if (right > width || bottom > height || pitch < bytesPerRow || box && box.getUint32(area + 20, true) !== 1) return;
+    const src = readableBytes(memory, from, pitch * (rows - 1) + bytesPerRow);
     const bytes = bytesPerRow === mip.rowPitch && height === rows ? new Uint8Array(mip.bytes.length) : mip.bytes.slice();
     copyRows(bytes, y * mip.rowPitch + x * 4, mip.rowPitch, src, pitch, bytesPerRow, rows);
     if (!level) return { ...texture, bytes };
@@ -107,8 +110,8 @@ export function updateTexture(c: Win64Call, texture: D3D1xTexture): D3D1xTexture
     return { ...texture, mips };
 }
 
-export function readSampler(c: Win64Call): { sampler: D3D1xSampler; descriptor: Uint8Array; samplerKey: string } | number {
-    const descriptor = c.memory.bytes(c.arg(1), 52).slice();
+export function readSampler(memory: GuestMemory, description: number): { sampler: D3D1xSampler; descriptor: Uint8Array; samplerKey: string } | number {
+    const descriptor = readableBytes(memory, description, 52).slice();
     const desc = new DataView(descriptor.buffer);
     const sampler = {
         filter: desc.getUint32(0, true), addressU: desc.getUint32(4, true), addressV: desc.getUint32(8, true),
@@ -121,18 +124,18 @@ export function readSampler(c: Win64Call): { sampler: D3D1xSampler; descriptor: 
 
 export type ViewKind = "target" | "sampled" | "depth";
 
-export function viewDescriptor(c: Win64Call, d11: boolean, kind: ViewKind, format: number, mipCount = 1): Uint8Array | number {
+export function viewDescriptor(memory: GuestMemory, description: number, d11: boolean, kind: ViewKind, format: number, mipCount = 1): Uint8Array | number {
     const dimension = kind === "depth" ? 3 : 4;
     const size = kind === "sampled" || kind === "depth" && d11 ? 24 : 20;
-    if (c.arg(2)) {
-        const src = c.memory.view(c.arg(2), size);
-        const requested = src.getUint32(0, true);
-        if (requested && requested !== format || src.getUint32(4, true) !== dimension) return E_INVALIDARG;
+    if (description) {
+        const src = reading(memory, description, size);
+        const requested = src.getUint32(description, true);
+        if (requested && requested !== format || src.getUint32(description + 4, true) !== dimension) return E_INVALIDARG;
         // D3D11 inserts Flags before the DSV union. Read-only depth/stencil views need different pass state.
-        if (kind === "depth" && d11 && src.getUint32(8, true)) return UNSUPPORTED;
-        if (src.getUint32(kind === "depth" && d11 ? 12 : 8, true)) return E_INVALIDARG;
+        if (kind === "depth" && d11 && src.getUint32(description + 8, true)) return UNSUPPORTED;
+        if (src.getUint32(description + (kind === "depth" && d11 ? 12 : 8), true)) return E_INVALIDARG;
         if (kind === "sampled") {
-            const levels = src.getUint32(12, true);
+            const levels = src.getUint32(description + 12, true);
             if (levels !== mipCount && levels !== 0xffffffff) return UNSUPPORTED;
         }
     }

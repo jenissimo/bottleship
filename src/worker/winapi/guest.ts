@@ -48,13 +48,16 @@ export type GuestKernel = Pick<Scheduler,
     "wakeMessageWaiters" | "registerCsLockSemaphore" | "unregisterCsLockSemaphore" | "getCsLockSemaphore" | "handsSectionsOver">
     & Partial<Pick<Scheduler, "onlySuspendedWaiters">>;
 
-export interface Guest {
+export interface Caller {
+    /** The upper half of a result with the letter m. Nobody reads it on i386. */
+    upper: number;
+}
+
+export interface Guest extends Caller {
     readonly memory: GuestMemory;
     readonly kernel: GuestKernel;
     /** Logical processors of the machine that the program sees. */
     readonly processors: number;
-    /** The upper half of a result with the letter m. Nobody reads it on i386. */
-    upper: number;
     /** The access violation of a program that made Windows write `size` bytes at `address` without a probe. */
     fault(address: number, size: number): number;
     /** Waits for the objects as WaitForMultipleObjectsEx does: the answer, or PARKED. */
@@ -69,7 +72,8 @@ export const PARKED = Number.MIN_SAFE_INTEGER;
 /**
  * One exported function: its signature and its behaviour. The signature has a letter per argument,
  * a colon and the letter of the result:
- *   p pointer or SIZE_T, h handle, u unsigned 32 bits (also BOOL), i signed 32 bits,
+ *   p pointer or SIZE_T, h handle, u unsigned 32 bits (also BOOL), i signed 32 bits, f FLOAT (only
+ *     as an argument), v no result,
  *   q LARGE_INTEGER by value, which takes two arguments or two registers on i386. A number is exact
  *     up to 2^53,
  *   m WPARAM or LPARAM, which can be any 64 bits: the function gets the lower half and the upper
@@ -78,8 +82,8 @@ export const PARKED = Number.MIN_SAFE_INTEGER;
  * Win64 needs it. The upper half of a register is undefined for a 32-bit argument, and a handle is
  * returned sign-extended.
  */
-export type SharedExport<G extends Guest = Guest> = readonly [signature: string, run: (guest: G, ...args: number[]) => number];
-export type SharedExports<G extends Guest = Guest> = Readonly<Record<string, SharedExport<G>>>;
+export type SharedExport<G extends Caller = Guest> = readonly [signature: string, run: (guest: G, ...args: number[]) => number];
+export type SharedExports<G extends Caller = Guest> = Readonly<Record<string, SharedExport<G>>>;
 
 /** The A and W variants of a function that differ only in how they read text. */
 export function ansiAndWide<G extends Guest = Guest, Result = number>(
@@ -104,7 +108,7 @@ export function parametersOf(signature: string, large = 1): { letters: string; p
 }
 
 /** Runs a shared function with `count` parameters read by `at`. The usual numbers of them take no array. */
-export function invokeShared<G extends Guest, Source, Result = number>(
+export function invokeShared<G extends Caller, Source, Result = number>(
     run: (guest: G, ...args: number[]) => Result, guest: G, count: number, at: (source: Source, index: number) => number, source: Source,
 ): Result {
     switch (count) {
@@ -115,6 +119,7 @@ export function invokeShared<G extends Guest, Source, Result = number>(
         case 4: return run(guest, at(source, 0), at(source, 1), at(source, 2), at(source, 3));
         case 5: return run(guest, at(source, 0), at(source, 1), at(source, 2), at(source, 3), at(source, 4));
         case 6: return run(guest, at(source, 0), at(source, 1), at(source, 2), at(source, 3), at(source, 4), at(source, 5));
+        case 7: return run(guest, at(source, 0), at(source, 1), at(source, 2), at(source, 3), at(source, 4), at(source, 5), at(source, 6));
         default: return run(guest, ...Array.from({ length: count }, (_, i) => at(source, i)));
     }
 }

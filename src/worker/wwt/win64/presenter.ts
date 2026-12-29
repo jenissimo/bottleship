@@ -7,7 +7,7 @@ import { Logger, LogCategory } from "../../core/logger";
 import type { System } from "../../core/system";
 import type { RenderActive } from "../../runtime/runtime-services";
 import { publishPresentedClient } from "../../runtime/windowing/fullscreen-window";
-import { UNSUPPORTED } from "./d3d-resources";
+import { UNSUPPORTED } from "../../winapi/d3d1x/resources";
 
 const DEVICE_REMOVED = 0x887a0005;
 
@@ -114,7 +114,7 @@ class Win64Surface extends D3D1xWebGpu implements RenderActive {
         if (this.removed || this.gpu !== this.backend.getDevice() || !this.backend.isDeviceUsable()) return DEVICE_REMOVED;
         const result = super.present(target, interval, flags);
         if (result || (flags & 1)) return result;
-        this.hwnd = Number(target.hwnd ?? 0n);
+        this.hwnd = target.hwnd ?? 0;
         if (!this.blit()) return DEVICE_REMOVED;
         this.api = target.api;
         this.lastDraws = this.stats.submittedDraws - this.submitted;

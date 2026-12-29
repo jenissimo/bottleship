@@ -1,4 +1,4 @@
-import { invokeShared, PARKED, parametersOf, type Guest, type SharedExport, type SharedExports } from "../../winapi/guest";
+import { invokeShared, PARKED, parametersOf, type Caller, type SharedExport, type SharedExports } from "../../winapi/guest";
 import type { Sending, SendingExports } from "../../winapi/user32/sending";
 import type { UserGuest } from "../../winapi/user32/user-guest";
 import type { Win64Call, Win64Handler, Win64Imports, Win64Result } from "./abi";
@@ -12,12 +12,13 @@ function conventionOf(signature: string) {
             case "p": return call.ptr(place);
             case "h": return call.handle(place);
             case "i": return call.i32(place);
+            case "f": return call.f32(place);
             case "q": return (call.upper(place) | 0) * 0x100000000 + call.u32(place);
             case "M": return call.upper(place);
             default: return call.u32(place);
         }
     };
-    const answer = (guest: Guest, value: number) => {
+    const answer = (guest: Caller, value: number) => {
         switch (result) {
             case "h": return BigInt(value | 0);
             case "p": case "q": return BigInt(value);
@@ -28,7 +29,8 @@ function conventionOf(signature: string) {
     return { count: letters.length, at, answer };
 }
 
-function bind<G extends Guest>([signature, run]: SharedExport<G>, guest: G): Win64Handler {
+/** What an AMD64 program calls for a shared function. */
+export function bindShared<G extends Caller>([signature, run]: SharedExport<G>, guest: G): Win64Handler {
     const { count, at, answer } = conventionOf(signature);
     return call => {
         const value = invokeShared(run, guest, count, at, call);
@@ -37,8 +39,8 @@ function bind<G extends Guest>([signature, run]: SharedExport<G>, guest: G): Win
 }
 
 /** Exports shared functions to an AMD64 program. */
-export function defineShared<G extends Guest>(imports: Pick<Win64Imports, "define">, dll: string, guest: G, table: SharedExports<G>): void {
-    for (const [name, shared] of Object.entries(table)) imports.define(dll, name, bind(shared, guest));
+export function defineShared<G extends Caller>(imports: Pick<Win64Imports, "define">, dll: string, guest: G, table: SharedExports<G>): void {
+    for (const [name, shared] of Object.entries(table)) imports.define(dll, name, bindShared(shared, guest));
 }
 
 /** Lets the window procedures answer what `conversation` sends, and returns what `finish` makes of its result. */
