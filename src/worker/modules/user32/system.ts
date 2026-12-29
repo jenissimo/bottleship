@@ -16,6 +16,7 @@ import { KEY_TEXT_NONE, KEY_TEXT_UNKNOWN } from '../../../input/sab-layout';
 import { CONTROL_NONE, controlChar, hostTextToChar } from './translate-message';
 import { EMU_NATIVE_VIDEO_DLLS } from '../../core/cpu/emulator-config';
 import { EmulatorConfig } from '../../core/emulator-config-manager';
+import { doubleBytePage } from '../../core/double-byte-page';
 import { encodeAnsi, getAnsiCodePage, getCodePageDecoder, decodeAnsiString, readAnsiFromGuest, writeAnsiToGuest, encodeAnsiString } from '../codepage-utils';
 import { variadicArgs, VaListReader, type ArrayVaListReader } from '../crt-format';
 import { findResourceInPE } from '../kernel32/resource';
@@ -2589,11 +2590,24 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
         return pos;
     };
 
-    exports['CharNextA'] = (_ctx, _mem, args) => {
-        const lpsz = args[0];
-        // Simple: advance by 1 byte unless at NUL terminator (no DBCS support)
-        return (lpsz && lpsz < _mem.length && _mem[lpsz] !== 0) ? lpsz + 1 : lpsz;
+    /** The next character of an ANSI string: a lead byte takes the byte after it along, but never the terminator. */
+    const charNext = (mem: Uint8Array, codePage: number, ptr: number): number => {
+        const first = ptr ? mem[ptr] : 0;
+        if (!first) return ptr;
+        return ptr + (mem[ptr + 1] && doubleBytePage(codePage)?.isLead(first) ? 2 : 1);
     };
+    /** The byte before `current` is a trail byte when an odd number of lead bytes stands before it. */
+    const charPrev = (mem: Uint8Array, codePage: number, start: number, current: number): number => {
+        if (current <= start) return current;
+        const page = doubleBytePage(codePage);
+        let leads = 0;
+        if (page) while (current - 2 - leads >= start && page.isLead(mem[current - 2 - leads]!)) leads++;
+        return current - 1 - (leads & 1);
+    };
+
+    exports['CharNextA'] = (_ctx, mem, args) => charNext(mem, getAnsiCodePage(), args[0]! >>> 0);
+    // LPSTR CharNextExA(WORD CodePage, LPCSTR lpCurrentChar, DWORD dwFlags)
+    exports['CharNextExA'] = (_ctx, mem, args) => charNext(mem, args[0]! & 0xFFFF, args[1]! >>> 0);
 
     // LPWSTR CharNextW(LPCWSTR lpsz) — one UTF-16 code unit, and a pointer that stops
     // ON the terminator rather than walking past it (a caller's loop ends on == prev).
@@ -2604,19 +2618,16 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
         return ch === 0 ? lpsz : lpsz + 2;
     };
 
-    // LPSTR CharPrevA(LPCSTR start, LPCSTR current) — every ANSI code page we provide is
-    // single-byte (IsDBCSLeadByte answers FALSE), so the previous character is one byte back.
-    exports['CharPrevA'] = (_ctx, _mem, args) => {
-        const start = args[0] >>> 0;
-        const current = args[1] >>> 0;
-        return current > start ? current - 1 : start;
-    };
+    // LPSTR CharPrevA(LPCSTR start, LPCSTR current)
+    exports['CharPrevA'] = (_ctx, mem, args) => charPrev(mem, getAnsiCodePage(), args[0]! >>> 0, args[1]! >>> 0);
+    // LPSTR CharPrevExA(WORD CodePage, LPCSTR lpStart, LPCSTR lpCurrentChar, DWORD dwFlags)
+    exports['CharPrevExA'] = (_ctx, mem, args) => charPrev(mem, args[0]! & 0xFFFF, args[1]! >>> 0, args[2]! >>> 0);
 
     // LPWSTR CharPrevW(LPCWSTR start, LPCWSTR current)
     exports['CharPrevW'] = (_ctx, _mem, args) => {
         const start = args[0] >>> 0;
         const current = args[1] >>> 0;
-        return current > start ? current - 2 : start;
+        return current > start ? current - 2 : current;
     };
 
     // DWORD CharUpperBuffA(LPSTR lpsz, DWORD cchLength)

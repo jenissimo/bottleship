@@ -10,7 +10,6 @@ import { Marshaler } from '../../core/memory/marshaler';
 import { windows } from './shared-state';
 import { findResourceInPE } from '../kernel32/resource';
 import { encodeAnsi, getAnsiCodePage, readAnsiFromGuest } from '../codepage-utils';
-import { decodeDbcsText } from '../gdi32/font-charset';
 import { isValidUserAddress } from '../../core/memory/address-guard';
 import { System } from '../../core/system';
 
@@ -190,13 +189,6 @@ function findMenuCommand(
     }
 }
 
-function readAnsiMenuText(mem: Uint8Array, address: number): string {
-    const text = readAnsiFromGuest(mem, address);
-    const codePage = getAnsiCodePage();
-    if (codePage !== 932 && codePage !== 936 && codePage !== 949 && codePage !== 950) return text;
-    return decodeDbcsText(new Uint8Array(encodeAnsi(text)), codePage) ?? text;
-}
-
 function insertMenu(mem: Uint8Array, args: number[], wide: boolean): number {
     const handle = args[0] >>> 0;
     const position = args[1] >>> 0;
@@ -211,7 +203,7 @@ function insertMenu(mem: Uint8Array, args: number[], wide: boolean): number {
     const stringItem = !(flags & (MF_BITMAP | MF_OWNERDRAW | MF_SEPARATOR));
     if (stringItem && data && !isValidUserAddress(mem, data, wide ? 2 : 1, 'r')) return 0;
     const text = stringItem && data
-        ? (wide ? Marshaler.readWideString(mem, data) : readAnsiMenuText(mem, data))
+        ? (wide ? Marshaler.readWideString(mem, data) : readAnsiFromGuest(mem, data))
         : '';
     const target = (flags & MF_BYPOSITION)
         ? { menu, index: Math.min(position, menu.items.length) }

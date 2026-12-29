@@ -1,5 +1,6 @@
 import { Logger, LogCategory } from "../../core/logger";
 import { getContainerDir, listContainerDirs } from "./container-store";
+import type { StoredTextReader } from "./stored-text";
 
 /**
  * Serialized registry state for persistence
@@ -50,7 +51,7 @@ export class RegistryPersistence {
     /**
      * Load persisted registry state for a game
      */
-    static async load(gameId: string): Promise<PersistedRegistryState | null> {
+    static async load(gameId: string, readText?: StoredTextReader | null): Promise<PersistedRegistryState | null> {
         try {
             const gameDir = await this.getGameRegistryDir(gameId, false);
             if (!gameDir) {
@@ -70,6 +71,12 @@ export class RegistryPersistence {
                     `Discarding stale v${state.version ?? 0} registry for game ${gameId} (REG_MULTI_SZ fix)`
                 );
                 return null;
+            }
+
+            if (readText) {
+                state.keys = Object.fromEntries(Object.entries(state.keys).map(([path, values]) => [readText(path),
+                    Object.fromEntries(Object.entries(values).map(([key, { name, type, data }]) => [readText(key),
+                        { name: readText(name), type, data: typeof data === "string" ? readText(data) : data }]))]));
             }
 
             Logger.log(

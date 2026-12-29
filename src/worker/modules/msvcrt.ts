@@ -34,7 +34,7 @@ import { getCodePageDecoder } from "./codepage-utils";
 import { characterType } from "./kernel32/locale";
 import { invalidateLocaleCache, retireLocaleStubTable } from "./kernel32/locale-data";
 import { retireMbwcStubTable } from "./kernel32/codepage-lut";
-import { EmulatorConfig } from "../core/emulator-config-manager";
+import { EmulatorConfig, isSingleByteCodePage } from "../core/emulator-config-manager";
 import { hypercallDataManager } from "../core/cpu/hypercall-data";
 import { asBufferSource } from "../../dom-buffer";
 import { getSlabSizeForPtr, maybeGrowHeapSlab, HEAP_SMALL_ALLOC_MAX } from "./kernel32/memory";
@@ -1569,10 +1569,16 @@ export class Msvcrt implements IModule {
             return -1;
         }
 
+        // A double-byte page is the CRT's own matter, as on Windows: the A functions of the system,
+        // and with them the names of files, stay with the page they had.
+        const separate = resolved !== config.ansiCodePage
+            && !(isSingleByteCodePage(resolved) && isSingleByteCodePage(config.ansiCodePage));
+        config.crtCodePage = separate ? resolved : 0;
+
         // The trap-free locale/MBWC stubs and the JS answer cache were built from the page
         // that was current when kernel32 was loaded. Retire both before the config moves, or
         // the guest-side tier keeps translating with the old LUT while JS uses the new one.
-        if (resolved !== config.ansiCodePage) {
+        if (!separate && resolved !== config.ansiCodePage) {
             const mem = getMemory(this.process.v86);
             if (mem) {
                 retireLocaleStubTable(mem);
@@ -1581,7 +1587,7 @@ export class Msvcrt implements IModule {
             invalidateLocaleCache();
         }
 
-        config.ansiCodePage = resolved;
+        if (!separate) config.ansiCodePage = resolved;
         hypercallDataManager.refreshMultibyteHandlers();
         const mbCurMax = Msvcrt.DBCS_CODE_PAGES.has(resolved) ? 2 : 1;
         Mem.writeUint32(this.mbCurMaxAddr, mbCurMax);
@@ -1600,7 +1606,7 @@ export class Msvcrt implements IModule {
 
     /** int _getmbcp(void) — the active multibyte code page, or 0 when the locale is SBCS. */
     private getMbcp(): number {
-        const cp = EmulatorConfig.getInstance().ansiCodePage;
+        const cp = EmulatorConfig.getInstance().multibyteCodePage;
         return Msvcrt.DBCS_CODE_PAGES.has(cp) ? cp : 0;
     }
 
@@ -4380,7 +4386,7 @@ export function registerFastPathMsvcrtFunctions(dispatcher: HleDispatcher): void
  * cannot read, they return null and the slow handler answers (including its errors).
  */
 function registerFastPathMbsFunctions(dispatcher: HleDispatcher): void {
-    const sbcs = (): boolean => !DBCS_PAGES_FOR_FAST_PATH.has(EmulatorConfig.getInstance().ansiCodePage);
+    const sbcs = (): boolean => !DBCS_PAGES_FOR_FAST_PATH.has(EmulatorConfig.getInstance().multibyteCodePage);
     /** Bytes before the terminator, at most `max`; -1 when the view ends first. */
     const count = (mem8: Uint8Array, ptr: number, max: number): number => {
         if (!ptr) return -1;

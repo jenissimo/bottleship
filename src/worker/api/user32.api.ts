@@ -347,6 +347,8 @@ export const user32Module: ModuleDescriptor = {
         makeFunc("LoadBitmapA", 2),
         // String functions
         makeFunc("CharNextA", 1),
+        makeFunc("CharNextExA", 3),
+        makeFunc("CharPrevExA", 4),
         makeFunc("CharNextW", 1),
         makeFunc("CharPrevA", 2),
         makeFunc("CharPrevW", 2),

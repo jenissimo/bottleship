@@ -9,6 +9,7 @@ import { OverlayJournal, type JournalFile, type JournalRecord } from "./overlay-
 import { isVirtualHleSystemFile, VIRTUAL_HLE_DLL_SIZE } from "../../core/hle-system-catalog";
 import { expandFileLookupPaths } from "./guest-path-resolver";
 import { asArrayBuffer } from "../../../dom-buffer";
+import type { StoredTextReader } from "./stored-text";
 import { fileTimeNow, fileTimeOfUnix, fileTimesOf, type FileTimes } from "./file-time";
 import {
     publishFsChange, fsChangeWatched, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_DIR_NAME,
@@ -511,6 +512,11 @@ export class VirtualFileSystem {
     async ensureOverlayIndex(): Promise<void> {
         if (!this.overlay) return;
         await this.overlay.loadIndex();
+    }
+
+    /** Files of the program whose names `read` reads differently get those names. Call it before the program runs. */
+    async restoreStoredNames(read: StoredTextReader): Promise<void> {
+        await this.overlay?.restoreNames(read);
     }
 
     /** Install the per-game persist/ephemeral policy on the active overlay. */
@@ -2984,6 +2990,51 @@ class OpfsOverlay {
             if (!this.root) return;
             this.entries.clear();
             await this.scanDirectory(this.root, []);
+        });
+    }
+
+    /** Files and directories whose path `read` reads differently move to that path, unless it is taken. */
+    async restoreNames(read: StoredTextReader): Promise<void> {
+        const moves = [...this.entries].flatMap(([key, { path, kind }]) => {
+            const target = normalizePath(read(path));
+            return target === path ? [] : [{ key, path, kind, target }];
+        });
+        if (moves.length === 0) return;
+        // The sidecar first: a moved file that it does not know would show the shipped file behind its end.
+        for (const { key, target } of moves) {
+            const times = this.times.get(key);
+            if (this.shadowed.has(key)) this.shadowed.add(toKey(target));
+            if (times) this.times.set(toKey(target), times);
+        }
+        if (this.container) await this.persistShadowIndex();
+        const directories = moves.filter(({ kind }) => kind === "dir");
+        for (const { target } of directories) await this.ensureDirectory(target);
+        for (const { path, target, kind } of moves) {
+            if (kind !== "file" || this.hasFile(target)) continue;
+            try {
+                await this.moveFile(path, target);
+            } catch (error) {
+                Logger.warn(LogCategory.SYSTEM, `OPFS: "${path}" keeps its name instead of "${target}": ${error}`);
+            }
+        }
+        for (const { path } of directories.sort((a, b) => b.path.length - a.path.length)) {
+            // One that still has files stays.
+            await this.removePhysicalEntry(path, "directory").catch(() => {});
+        }
+        Logger.log(LogCategory.SYSTEM, `OPFS: ${moves.length} stored names restored`);
+        await this.loadIndex();
+    }
+
+    private async moveFile(path: string, target: string): Promise<void> {
+        await this.inNamespace(async () => {
+            const from = await this.getDirectoryHandle(path, false), to = await this.getDirectoryHandle(target, true);
+            const handle = await from.dirHandle.getFileHandle(from.name) as FileSystemFileHandle & {
+                move?: (directory: FileSystemDirectoryHandle, name: string) => Promise<void>;
+            };
+            if (handle.move) return handle.move(to.dirHandle, to.name);
+            const copy = await (await to.dirHandle.getFileHandle(to.name, { create: true })).createWritable();
+            await (await handle.getFile()).stream().pipeTo(copy);
+            await from.dirHandle.removeEntry(from.name);
         });
     }
 
