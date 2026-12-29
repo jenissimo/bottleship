@@ -4,6 +4,8 @@ import {
     BLOCK_STREAM_END, deflateRawBlock, encodeBlockIndex, unixToDosDateTime, WGB_BLOCK_INDEX_ENTRY, WGB_BLOCK_INDEX_VERSION, ZipArchive,
     type BlockIndexRow, type ZipSource,
 } from "@bottleship/formats/zip";
+import { isWgbLayerMember } from "@bottleship/formats/wgb/layers";
+import { isLayerPayload } from "@bottleship/formats/wgb/content-layers";
 import { crc32, ZipStoreWriter } from "./internal/zip-store-writer";
 
 const ALWAYS_STORED = ["manifest.json", "registry.json"];
@@ -107,7 +109,9 @@ export async function compressWgb(input: string, output: string, options: Compre
                 crc = crc32(data);
             }
             const ext = entry.name.slice(entry.name.lastIndexOf(".") + 1).toLowerCase();
-            if (entry.isDirectory || data.byteLength === 0 || keep.has(entry.name.toLowerCase()) || skipExt.has(ext)) {
+            // The descriptions of layers and the translated code are read as they are; files for the guest go through the block index.
+            const layerData = isWgbLayerMember(entry.name) && !isLayerPayload(entry.name);
+            if (entry.isDirectory || data.byteLength === 0 || keep.has(entry.name.toLowerCase()) || layerData || skipExt.has(ext)) {
                 writer.addStored(entry.name, data, stamp, crc);
                 stored++;
                 continue;

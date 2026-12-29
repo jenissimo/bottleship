@@ -8,7 +8,9 @@ import { detectFormat, detectSourceFormat, sniffBlobHead, type DetectedFormat } 
 import { buildInstallerOnDisk, blobRandomAccess } from "./installer-opfs";
 import { writeZipStream, type ZipStreamEntry } from "@bottleship/formats/wgb/zip-stream";
 import { buildZip } from "@bottleship/formats/wgb/zip-build";
-import { attachAotLayer, isWgbLayerMember, normalizeWgbZipPath } from "@bottleship/formats/wgb/layers";
+import {
+    attachAotLayer, contentLayerIds, encodeLayerIndex, isWgbContentMember, isWgbLayerMember, normalizeWgbZipPath, WGB_LAYERS_INDEX,
+} from "@bottleship/formats/wgb/layers";
 import { bakeBundlePeAot } from "../../wwt/pe-aot-layer";
 import {
     guessCacheKey,
@@ -837,9 +839,13 @@ export async function finalizeBundle(args: FinalizeArgs): Promise<FinalizeResult
         } else {
             layer = await bakeBundlePeAot(archive, romRoot);
         }
+    } else if (changedRom) {
+        const contentIds = await contentLayerIds(archive);
+        if (contentIds.length) layer = [{ name: WGB_LAYERS_INDEX, source: new ZipBufferSource(encodeLayerIndex(undefined, contentIds)) }];
     }
     for (const entry of archive.listEntries()) {
-        if (entry.isDirectory || replacements.has(entry.name) || ((buildLayer || changedRom) && isWgbLayerMember(entry.name))) continue;
+        if (entry.isDirectory || replacements.has(entry.name)) continue;
+        if ((buildLayer || changedRom) && isWgbLayerMember(entry.name) && !isWgbContentMember(entry.name)) continue;
         if (entry.compression !== 0) throw new Error(`WGB finalization requires store-only entries; ${entry.name} is compressed. Run "bun tools/wgb.ts repack <bundle>" first (a block-compressed bundle is made from the store-only one with tools/wgb-compress.ts).`);
         sources.push({ name: entry.name, source: { size: entry.uncompressedSize,
             readRange: (start, end) => archive.readEntryRange(entry, start, end - start) } });
