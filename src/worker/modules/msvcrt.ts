@@ -39,7 +39,7 @@ import { ensureNativeQsort } from "./crt-qsort";
 import { ensureNativeCBsearch } from "./crt-cbsearch";
 import { LARGE_IO_TRACE_ENABLED, traceLargeRead } from "../core/diagnostics/large-io-trace";
 import { CRT_LOCK_COUNT, registerVc9AbiExports, type Vc9AbiState } from "./crt-vc9-abi";
-import { captureVc9IoStatics, openFindHandleCount, registerVc9IoExports, resetVc9TimeStatics, restoreVc9IoStatics, fillStatStruct, STAT32_OFFSETS, type Vc9IoStatics } from "./crt-vc9-io";
+import { captureVc9IoStatics, openFindHandleCount, registerVc9IoExports, restoreVc9IoStatics, fillStatStruct, STAT32_OFFSETS, type Vc9IoStatics } from "./crt-vc9-io";
 import { unixTimeOf } from "../runtime/filesystem/file-time";
 import { registerVc9SetjmpExports } from "./crt-vc9-setjmp";
 import { CI_X87_LEAVES, registerCrtMathExports } from "./crt-math";
@@ -182,8 +182,8 @@ export const MSVCRT_SCHEMA = {
     environmentBlock: ['ptr', 'values'],
     signals: stateKeys<CrtSignalStatics>({ handlers: true, purecallHandler: true }),
     signalRow: ['signal', 'handler'],
-    time: stateKeys<CrtTimeStatics>({ gmtimeBuf: true, localtimeBuf: true, ctimeBuf: true }),
-    vc9Io: stateKeys<Vc9IoStatics>({ nextFindHandle: true, asctimeBuf: true, localtime64Buf: true }),
+    time: stateKeys<CrtTimeStatics>({ gmtimeBuf: true, localtimeBuf: true, textBuf: true, wideTextBuf: true }),
+    vc9Io: stateKeys<Vc9IoStatics>({ nextFindHandle: true }),
     state: stateKeys<MsvcrtState>({
         randSeed: true, envpVectorAddr: true, tmpnamBuf: true, appType: true, userMathErrHandler: true, newHandlerPtr: true,
         newMode: true, strerrorBuf: true, lockTable: true, sbhThreshold: true, signals: true, crtDbgFlag: true, controlFpDnBits: true, tempnamCounter: true, exitHandlers: true,
@@ -198,6 +198,16 @@ export const MSVCRT_SCHEMA = {
 /** What a snapshot of version 3 or older does not have. */
 // @transient(constant)
 const ADDED_IN_4 = { sbhThreshold: 0, signals: NO_SIGNALS as unknown as SaveValue };
+
+/** A snapshot of version 5 or older as one of version 6, where the time functions share fewer buffers. */
+function migrateTimeBuffers(saved: SaveValue, added: Record<string, SaveValue> = {}): SaveValue {
+    const old = saved as Record<string, Record<string, SaveValue>>;
+    const { gmtimeBuf, localtimeBuf, ctimeBuf } = old.time!;
+    return {
+        ...old, ...added, vc9Io: { nextFindHandle: old.vc9Io!.nextFindHandle! },
+        time: { gmtimeBuf: gmtimeBuf!, localtimeBuf: localtimeBuf!, textBuf: ctimeBuf!, wideTextBuf: 0 },
+    };
+}
 
 export class Msvcrt implements IModule {
     name = "msvcrt";
@@ -470,12 +480,13 @@ export class Msvcrt implements IModule {
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'msvcrt', version: 5, order: 7, covers: ['msvcrt'], schema: MSVCRT_SCHEMA as unknown as SaveValue,
+            id: 'msvcrt', version: 6, order: 7, covers: ['msvcrt'], schema: MSVCRT_SCHEMA as unknown as SaveValue,
             migrations: {
-                1: { schemaHash: '1f2216ea6607ed22', migrate: saved => ({ ...(saved as Record<string, SaveValue>), files: [], streams: [], lockTable: 0, ...ADDED_IN_4 }) },
-                2: { schemaHash: '50c26570761fd01a', migrate: saved => ({ ...(saved as Record<string, SaveValue>), lockTable: 0, ...ADDED_IN_4 }) },
-                3: { schemaHash: '38e054dda3e267b5', migrate: saved => ({ ...(saved as Record<string, SaveValue>), ...ADDED_IN_4 }) },
-                4: { schemaHash: 'b1242f7b447a004f', migrate: saved => saved },
+                1: { schemaHash: '1f2216ea6607ed22', migrate: saved => migrateTimeBuffers(saved, { files: [], streams: [], lockTable: 0, ...ADDED_IN_4 }) },
+                2: { schemaHash: '50c26570761fd01a', migrate: saved => migrateTimeBuffers(saved, { lockTable: 0, ...ADDED_IN_4 }) },
+                3: { schemaHash: '38e054dda3e267b5', migrate: saved => migrateTimeBuffers(saved, ADDED_IN_4) },
+                4: { schemaHash: 'b1242f7b447a004f', migrate: saved => migrateTimeBuffers(saved) },
+                5: { schemaHash: 'badf0eddc3dac6e5', migrate: saved => migrateTimeBuffers(saved) },
             },
             capture: () => {
                 try {
@@ -561,9 +572,8 @@ export class Msvcrt implements IModule {
         registerCrtTimeExports(exports, {
             process: this.process,
             writeUint16: (addr, value) => this.writeUint16(addr, value),
-            writeCString: (ptr, value) => this.writeCString(ptr, value),
             setErrno: (e) => { this.setErrno(e); },
-            timezoneMinutes: () => Math.trunc(((Mem.readUint32(this.timezoneState!.timezone) ?? 0) | 0) / 60),
+            timezone: () => this.timezoneState!,
         });
 
         // /GZ stack-check stub — no-op in HLE (release builds omit calls).
@@ -1106,7 +1116,6 @@ export class Msvcrt implements IModule {
         // Zero addresses so ensureRuntimeStorage re-allocates after reset freed the memory
         // — including the CRT's static time scratch, which lives in other modules.
         resetCrtTimeStatics();
-        resetVc9TimeStatics();
         resetCrtConvStatics();
         this.timezoneState = null;
         this.errnoAddr = 0;

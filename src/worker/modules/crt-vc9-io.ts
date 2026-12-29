@@ -1,5 +1,5 @@
 /**
- * VC9 CRT file/time I/O — find64, stat64, file64, time64.
+ * VC9 CRT file I/O — find64, stat64, file64.
  */
 
 import { Mem } from "../core/memory/mem-accessor";
@@ -7,8 +7,6 @@ import { System } from "../core/system";
 import type { VfsEntry } from "../runtime/filesystem/vfs";
 import { VFS_FILE_TIME_UNIX_SECONDS, unixTimeOf } from "../runtime/filesystem/file-time";
 import type { ThunkImplementation } from "../core/thunking/thunk-dispatcher";
-import { getCPU } from "../core/thunking/thunk-utils";
-import { formatAsctime } from "./crt-time";
 import { int64Argument, returnInt64 } from "./crt-int64";
 import { readCrtWString, withCrtReadFault } from "./crt-checked-strings";
 
@@ -21,7 +19,6 @@ export interface Vc9IoHost {
     ftell(filePtr: number): number;
     tell(fd: number): number;
     filelength(fd: number): number;
-    malloc(size: number): number;
     writeCString(ptr: number, value: string): void;
     memset(ptr: number, val: number, size: number): number;
 }
@@ -265,37 +262,18 @@ function fillStat32(structPtr: number, size: number, isDir: boolean, host: Vc9Io
     fillStatStruct(structPtr, STAT32_OFFSETS, 36, size, isDir, host.memset.bind(host), time);
 }
 
-/**
- * asctime's string scratch and _localtime64's struct tm are SEPARATE statics, as
- * in the real CRT: asctime(localtime(t)) is a legal call, and one shared buffer
- * has the formatted text land on top of the tm being read.
- */
-// @participant(msvcrt)
-let asctimeBuf = 0;
-// @participant(msvcrt)
-let localtime64Buf = 0;
-
-export interface Vc9IoStatics { nextFindHandle: number; asctimeBuf: number; localtime64Buf: number }
-
+export interface Vc9IoStatics { nextFindHandle: number }
 export function openFindHandleCount(): number {
     return findHandles.size;
 }
 
 export function captureVc9IoStatics(): Vc9IoStatics {
-    return { nextFindHandle, asctimeBuf, localtime64Buf };
+    return { nextFindHandle };
 }
 
 export function restoreVc9IoStatics(s: Vc9IoStatics): void {
     findHandles.clear();
     nextFindHandle = s.nextFindHandle;
-    asctimeBuf = s.asctimeBuf;
-    localtime64Buf = s.localtime64Buf;
-}
-
-/** Both live in memory Process.reset() rewinds — forget them with it (see crt-time). */
-export function resetVc9TimeStatics(): void {
-    asctimeBuf = 0;
-    localtime64Buf = 0;
 }
 
 export function registerVc9IoExports(exports: Record<string, ThunkImplementation>, host: Vc9IoHost): void {
@@ -469,61 +447,6 @@ export function registerVc9IoExports(exports: Record<string, ThunkImplementation
     exports["_ftelli64"] = (_ctx, _mem, args) => int64(host.ftell(args[0] ?? 0));
     exports["_fseeki64"] = (_ctx, _mem, args) =>
         host.fseek(args[0] ?? 0, int64Argument(args[1] ?? 0, args[2] ?? 0), args[3] ?? 0);
-
-    exports["_time64"] = (_ctx, _mem, args) => {
-        const timerPtr = args[0] ?? 0;
-        const secs = Math.floor(Date.now() / 1000);
-        const lo = secs >>> 0;
-        const hi = Math.floor(secs / 0x100000000) | 0;
-        if (timerPtr) {
-            Mem.writeUint32(timerPtr, lo);
-            Mem.writeUint32(timerPtr + 4, hi);
-        }
-        const cpu = getCPU(host.process.v86);
-        if (cpu?.reg32) cpu.reg32[2] = hi;
-        return lo;
-    };
-
-    exports["_localtime64"] = (_ctx, _mem, args) => {
-        const timePtr = args[0] ?? 0;
-        if (!timePtr) return 0;
-        const lo = Mem.readUint32(timePtr) ?? 0;
-        const hi = Mem.readUint32(timePtr + 4) ?? 0;
-        const secs = lo + hi * 0x100000000;
-        const date = new Date(secs * 1000);
-        if (!localtime64Buf) {
-            localtime64Buf = host.malloc(36);
-        }
-        const buf = localtime64Buf;
-        Mem.writeUint32(buf + 0, date.getSeconds());
-        Mem.writeUint32(buf + 4, date.getMinutes());
-        Mem.writeUint32(buf + 8, date.getHours());
-        Mem.writeUint32(buf + 12, date.getDate());
-        Mem.writeUint32(buf + 16, date.getMonth());
-        Mem.writeUint32(buf + 20, date.getFullYear() - 1900);
-        Mem.writeUint32(buf + 24, date.getDay());
-        const start = new Date(date.getFullYear(), 0, 1);
-        const yday = Math.floor((date.getTime() - start.getTime()) / 86400000);
-        Mem.writeUint32(buf + 28, yday);
-        Mem.writeUint32(buf + 32, date.getTimezoneOffset() > 0 ? 1 : 0);
-        return buf >>> 0;
-    };
-
-    exports["asctime"] = (_ctx, _mem, args) => {
-        const tmPtr = args[0] ?? 0;
-        if (!tmPtr) return 0;
-        const mon = Mem.readUint32(tmPtr + 16) ?? 0;
-        const mday = Mem.readUint32(tmPtr + 12) ?? 0;
-        const hour = Mem.readUint32(tmPtr + 8) ?? 0;
-        const min = Mem.readUint32(tmPtr + 4) ?? 0;
-        const sec = Mem.readUint32(tmPtr + 0) ?? 0;
-        const year = (Mem.readUint32(tmPtr + 20) ?? 0) + 1900;
-        const wday = Mem.readUint32(tmPtr + 24) ?? 0;
-        const text = formatAsctime(wday, mon, mday, hour, min, sec, year);
-        if (!asctimeBuf) asctimeBuf = host.malloc(32);
-        host.writeCString(asctimeBuf, text);
-        return asctimeBuf >>> 0;
-    };
 
     // No fscanf here. msvcrt registers this table AFTER its own exports, so an entry here
     // REPLACES msvcrt's streaming fscanf (crt-scanf core over the FILE's VFS handle). A

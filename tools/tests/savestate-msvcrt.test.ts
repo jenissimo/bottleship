@@ -70,14 +70,14 @@ beforeEach(() => {
     Mem.bind(() => mem);
     resetCrtTimeStatics();
     resetCrtConvStatics();
-    restoreVc9IoStatics({ nextFindHandle: 0x4000, asctimeBuf: 0, localtime64Buf: 0 });
+    restoreVc9IoStatics({ nextFindHandle: 0x4000 });
 });
 afterEach(() => {
     System.getInstance().scheduler = oldScheduler as never;
     System.getInstance().fileSystem.reset();
     resetCrtTimeStatics();
     resetCrtConvStatics();
-    restoreVc9IoStatics({ nextFindHandle: 0x4000, asctimeBuf: 0, localtime64Buf: 0 });
+    restoreVc9IoStatics({ nextFindHandle: 0x4000 });
 });
 
 describe("msvcrt participant", () => {
@@ -112,8 +112,8 @@ describe("msvcrt participant", () => {
             fdNext: 12, crtAllocations: new Uint32Array([0x600000, 8]), localeAddr: 0x7300, currentLocale: "C", lconvAddr: 0x7400,
             nextFilePtr: 0x70000020, useRealFileStructs: true,
             environment: { entries: [["A", "1"]], narrow: { ptr: 0x7500, values: [["A", 0x7506]] }, wide: { ptr: 0x7600, values: [["A", 0x760c]] } },
-            strtok: 0x7700, umask: 0x80, time: { gmtimeBuf: 0x7800, localtimeBuf: 0x7900, ctimeBuf: 0x7a00 },
-            cvtBuffers: [[1, 0x7b00], [2, 0x7c00]], vc9Io: { nextFindHandle: 0x4005, asctimeBuf: 0x7d00, localtime64Buf: 0x7e00 },
+            strtok: 0x7700, umask: 0x80, time: { gmtimeBuf: 0x7800, localtimeBuf: 0x7900, textBuf: 0x7a00, wideTextBuf: 0x7d00 },
+            cvtBuffers: [[1, 0x7b00], [2, 0x7c00]], vc9Io: { nextFindHandle: 0x4005 },
             bootAddresses: base.bootAddresses,
             files: [[3, { path: "C:\\sound\\title.ogg", position: 4096, access: 0x80000000, source: "rom", sequential: false }]],
             streams: [[0x70000000, { fd: 3, ungetChar: -1, ungetWide: null, wideRead: false, text: false, eof: false, err: false, structPtr: 0x70000000, bufPtr: null }]],
@@ -191,16 +191,20 @@ describe("msvcrt participant", () => {
     test("a version 1 snapshot loads with no open files, a version 2 one with no lock table", () => {
         const undo = new Msvcrt().registerSavestate();
         try {
+            const buffers = { time: { gmtimeBuf: 1, localtimeBuf: 2, ctimeBuf: 3 }, vc9Io: { nextFindHandle: 4, asctimeBuf: 5, localtime64Buf: 6 } };
+            const shared = { time: { gmtimeBuf: 1, localtimeBuf: 2, textBuf: 3, wideTextBuf: 0 }, vc9Io: { nextFindHandle: 4 } };
             const second = savestateParticipants.migrationFor("msvcrt", { version: 2, schemaHash: "50c26570761fd01a" });
             const added = { sbhThreshold: 0, signals: { handlers: [], purecallHandler: 0 } };
-            expect(second!.migrate({ files: [1] })).toEqual({ files: [1], lockTable: 0, ...added });
+            expect(second!.migrate({ files: [1], ...buffers })).toEqual({ files: [1], lockTable: 0, ...added, ...shared });
             const third = savestateParticipants.migrationFor("msvcrt", { version: 3, schemaHash: "38e054dda3e267b5" });
-            expect(third!.migrate({ lockTable: 5 })).toEqual({ lockTable: 5, ...added });
+            expect(third!.migrate({ lockTable: 5, ...buffers })).toEqual({ lockTable: 5, ...added, ...shared });
             const fourth = savestateParticipants.migrationFor("msvcrt", { version: 4, schemaHash: "b1242f7b447a004f" });
-            expect(fourth!.migrate({ lockTable: 5 })).toEqual({ lockTable: 5 });
+            expect(fourth!.migrate({ lockTable: 5, ...buffers })).toEqual({ lockTable: 5, ...shared });
+            const fifth = savestateParticipants.migrationFor("msvcrt", { version: 5, schemaHash: "badf0eddc3dac6e5" });
+            expect(fifth!.migrate({ lockTable: 5, ...buffers })).toEqual({ lockTable: 5, ...shared });
             const migration = savestateParticipants.migrationFor("msvcrt", { version: 1, schemaHash: "1f2216ea6607ed22" });
             expect(migration).toBeDefined();
-            const migrated = migration!.migrate({ rand: 1 } as unknown as SaveValue) as unknown as MsvcrtState;
+            const migrated = migration!.migrate({ rand: 1, ...buffers } as unknown as SaveValue) as unknown as MsvcrtState;
             expect(migrated.files).toEqual([]);
             expect(migrated.streams).toEqual([]);
             expect(migrated.lockTable).toBe(0);
@@ -325,7 +329,7 @@ describe("msvcrt participant", () => {
         const undo = new Msvcrt().registerSavestate();
         const schema = savestateParticipants.schemas().msvcrt;
         undo();
-        expect(schema).toEqual({ version: 5, schemaHash: "badf0eddc3dac6e5" });
+        expect(schema).toEqual({ version: 6, schemaHash: "dd68b34ff8a9738f" });
     });
 
     test("coverage names every C runtime flavour as msvcrt; the loaded-module list keeps the import names", () => {
