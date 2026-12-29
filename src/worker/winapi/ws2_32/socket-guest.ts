@@ -1,7 +1,7 @@
 /** What WinSock behaviour that exists once for i386 and AMD64 programs sees of its caller, and how its calls end. */
 import { WSA, WsaFailure, type WsaSocketTable } from "../../modules/wsa-network";
 import { networkConsent, type NetworkConsentReason, type NetworkConsentVerdict } from "../../net/network-consent";
-import type { Guest, GuestMemory, SharedExport } from "../guest";
+import { dataAt, type Guest, type GuestMemory, type SharedExport } from "../guest";
 import type { WsaStartupCount } from "./startup";
 
 export interface Output { readonly address: number; readonly data: Uint8Array }
@@ -68,8 +68,7 @@ export function pointer({ pointerSize }: GuestMemory, address: number, value: nu
 /** What the program may write to, for this turn only. */
 export function writableBytes(memory: GuestMemory, address: number, size: number): Uint8Array {
     probe(memory, address, size, true);
-    const all = memory.data();
-    return new Uint8Array(all.buffer, all.byteOffset + address, size);
+    return dataAt(memory, address, size);
 }
 
 /** Writes up to the first place that the program cannot write to. Returns whether there was none. */

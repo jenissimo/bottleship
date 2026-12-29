@@ -1,8 +1,17 @@
-/** Structures that WinSock hands out together with everything they point to. */
-import { encodeText } from "../guest";
-import type { PointerSize } from "../struct";
+/** Structures that Windows hands out together with everything they point to. */
+import { encodeText } from "./guest";
+import type { PointerSize } from "./struct";
 
 export interface Structure { readonly address: number; readonly view: DataView }
+
+/** A structure that is written from its start to its end. */
+export interface Slots {
+    readonly address: number;
+    /** Members that take the space of a pointer each, whatever they are. */
+    put(...values: number[]): void;
+    /** A FILETIME. */
+    time(value: bigint): void;
+}
 
 /** The content of one block of guest memory. What comes first is at its start. */
 export class Block {
@@ -27,6 +36,25 @@ export class Block {
     point({ view }: Structure, offset: number, target: number): void {
         view.setUint32(offset, target >>> 0, true);
         if (this.pointerSize === 8) view.setUint32(offset + 4, Math.floor(target / 0x100000000), true);
+    }
+
+    /** Has `slots` members as long as a pointer, and `times` of 8 bytes. */
+    slots(slots: number, times = 0): Slots {
+        const structure = this.structure(slots * this.pointerSize + times * 8);
+        let at = 0;
+        return {
+            address: structure.address,
+            put: (...values) => {
+                for (const value of values) {
+                    this.point(structure, at, value);
+                    at += this.pointerSize;
+                }
+            },
+            time: value => {
+                structure.view.setBigUint64(at, value, true);
+                at += 8;
+            },
+        };
     }
 
     text(text: string, wide = false): number { return this.add(encodeText(text, wide)); }
