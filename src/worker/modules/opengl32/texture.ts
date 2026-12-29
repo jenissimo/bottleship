@@ -421,7 +421,7 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
      * GL 2.1 GetTexImage uses PACK state and performs no pixel transfer operations:
      * https://registry.khronos.org/OpenGL-Refpages/gl2.1/xhtml/glGetTexImage.xml
      */
-    exports['glGetTexImage'] = (cpu, memory, args): number | Promise<number> => {
+    exports['glGetTexImage'] = (_c, _m, args): number | Promise<number> => {
         const target = args[0] >>> 0, level = args[1] | 0;
         const format = args[2] >>> 0, type = args[3] >>> 0, dst = args[4] >>> 0;
         if (ctx.immediateMode) { ctx.error = GL_INVALID_OPERATION; return 0; }
@@ -438,8 +438,8 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
         // An undefined level has no texels, so the destination stays as it is.
         const id = boundId(), tex = ctx.textures.get(id), image = tex?.images[level];
         if (!tex || !image) return 0;
-        const { width, height, version, data: rgba } = image;
-        if (!rgba) {
+        const { width, height, version, internalFormat } = image;
+        if (!image.data) {
             if (!ctx.executor?.readTexture) return fail(ctx, GL_INVALID_OPERATION);
             ctx.presenter?.flushForReadback();
             return ctx.executor.readTexture(id, level).then((data: Uint8Array | null) => {
@@ -447,49 +447,53 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
                     return fail(ctx, GL_INVALID_OPERATION);
                 }
                 image.data = data;
-                return exports['glGetTexImage'](cpu, memory, args) as number;
+                return pack(data);
             });
         }
-        const rowLength = ctx.packRowLength || width;
-        const skipPixels = ctx.packSkipPixels || 0, skipRows = ctx.packSkipRows || 0;
-        const alignment = ctx.packAlignment || 4;
-        const stride = Math.ceil(rowLength * components / alignment) * alignment;
-        const start = skipRows * stride + skipPixels * components;
-        const extent = start + (height - 1) * stride + width * components;
-        const mem = ctx.process.getCurrentMemory();
-        if (!dst || !Number.isSafeInteger(extent) || extent < 0 || dst + extent > mem.length
-            || !isValidAddress(mem, dst, extent, "rw")) {
-            ctx.error = GL_INVALID_OPERATION;
-            return 0;
-        }
-        // One validated per-turn view; row padding and skipped bytes are not written.
-        const base = baseInternalFormat(image.internalFormat);
-        const swapRb = format === GL_BGR || format === GL_BGRA;
-        for (let y = 0; y < height; y++) {
-            const source = y * width * 4, output = dst + start + y * stride;
-            if (format === GL_RGBA && base === BaseFormat.RGBA) {
-                mem.set(rgba.subarray(source, source + width * 4), output);
-                continue;
+        return pack(image.data);
+
+        function pack(rgba: Uint8Array): number {
+            const rowLength = ctx.packRowLength || width;
+            const skipPixels = ctx.packSkipPixels || 0, skipRows = ctx.packSkipRows || 0;
+            const alignment = ctx.packAlignment || 4;
+            const stride = Math.ceil(rowLength * components / alignment) * alignment;
+            const start = skipRows * stride + skipPixels * components;
+            const extent = start + (height - 1) * stride + width * components;
+            const mem = ctx.process.getCurrentMemory();
+            if (!dst || !Number.isSafeInteger(extent) || extent < 0 || dst + extent > mem.length
+                || !isValidAddress(mem, dst, extent, "rw")) {
+                ctx.error = GL_INVALID_OPERATION;
+                return 0;
             }
-            for (let x = 0; x < width; x++) {
-                const s = source + x * 4, d = output + x * components;
-                const r = base === BaseFormat.ALPHA ? rgba[s + 3] : rgba[s];
-                const single = base === BaseFormat.ALPHA || base === BaseFormat.LUMINANCE || base === BaseFormat.INTENSITY;
-                const g = single || base === BaseFormat.LUMINANCE_ALPHA ? 0 : rgba[s + 1];
-                const b = single || base === BaseFormat.LUMINANCE_ALPHA ? 0 : rgba[s + 2];
-                const a = single || base === BaseFormat.RGB ? 255 : rgba[s + 3];
-                if (components >= 3) {
-                    mem[d] = swapRb ? b : r; mem[d + 1] = g; mem[d + 2] = swapRb ? r : b;
-                    if (components === 4) mem[d + 3] = a;
-                } else if (format === GL_LUMINANCE || format === GL_LUMINANCE_ALPHA) {
-                    mem[d] = Math.min(255, r + g + b);
-                    if (components === 2) mem[d + 1] = a;
-                } else {
-                    mem[d] = format === GL_GREEN ? g : format === GL_BLUE ? b : format === GL_ALPHA ? a : r;
+            // One validated per-turn view; row padding and skipped bytes are not written.
+            const base = baseInternalFormat(internalFormat);
+            const swapRb = format === GL_BGR || format === GL_BGRA;
+            for (let y = 0; y < height; y++) {
+                const source = y * width * 4, output = dst + start + y * stride;
+                if (format === GL_RGBA && base === BaseFormat.RGBA) {
+                    mem.set(rgba.subarray(source, source + width * 4), output);
+                    continue;
+                }
+                for (let x = 0; x < width; x++) {
+                    const s = source + x * 4, d = output + x * components;
+                    const r = base === BaseFormat.ALPHA ? rgba[s + 3] : rgba[s];
+                    const single = base === BaseFormat.ALPHA || base === BaseFormat.LUMINANCE || base === BaseFormat.INTENSITY;
+                    const g = single || base === BaseFormat.LUMINANCE_ALPHA ? 0 : rgba[s + 1];
+                    const b = single || base === BaseFormat.LUMINANCE_ALPHA ? 0 : rgba[s + 2];
+                    const a = single || base === BaseFormat.RGB ? 255 : rgba[s + 3];
+                    if (components >= 3) {
+                        mem[d] = swapRb ? b : r; mem[d + 1] = g; mem[d + 2] = swapRb ? r : b;
+                        if (components === 4) mem[d + 3] = a;
+                    } else if (format === GL_LUMINANCE || format === GL_LUMINANCE_ALPHA) {
+                        mem[d] = Math.min(255, r + g + b);
+                        if (components === 2) mem[d + 1] = a;
+                    } else {
+                        mem[d] = format === GL_GREEN ? g : format === GL_BLUE ? b : format === GL_ALPHA ? a : r;
+                    }
                 }
             }
+            return 0;
         }
-        return 0;
     };
 
     /** Every parameter we have is one value, whichever call brings it; null for memory that cannot be read. */
