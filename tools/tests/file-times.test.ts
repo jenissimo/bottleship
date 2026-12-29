@@ -12,7 +12,7 @@ import { FIND_LAYOUTS, STAT64_OFFSETS, registerVc9IoExports, type Vc9IoHost } fr
 import { fileTimesOf, unixTimesOf, VFS_FILETIME } from "../../src/worker/runtime/filesystem/file-time";
 import { VirtualFileSystem } from "../../src/worker/runtime/filesystem/vfs";
 import { TimeService } from "../../src/worker/runtime/time";
-import { installFakeOpfs } from "./fixtures/fake-opfs";
+import { type FakeDirHandle, findFakeByName, installFakeOpfs } from "./fixtures/fake-opfs";
 import { guestRigs, type GuestRig } from "./helpers/both-abis";
 
 const GENERIC_READ = 0x80000000, GENERIC_WRITE = 0x40000000, SHARE_ALL = 7;
@@ -38,14 +38,14 @@ async function mounted(gameId: string): Promise<VirtualFileSystem> {
 
 describe("times of files", () => {
     const clock = TimeService.getInstance(), { navigator } = globalThis;
-    let games = 0, game = "", files: VirtualFileSystem;
+    let games = 0, game = "", files: VirtualFileSystem, root: FakeDirHandle;
     const day = (index: 1 | 2 | 3 | 4) => { clock.setManualTime(1000, DAYS[index - 1]!); };
     const timesOf = (name: string, from = files) => {
         const { creation, access, write } = fileTimesOf(from.statEntry(name));
         return [creation, access, write];
     };
     beforeEach(async () => {
-        installFakeOpfs();
+        root = installFakeOpfs();
         files = await mounted(game = "test:file-times-" + ++games);
         day(1);
     });
@@ -103,6 +103,10 @@ describe("times of files", () => {
 
         test("SetFileTime counts to 100 ns, and later writes through its handle leave the time of writing alone", async () => {
             const handle = open("New.dat", CREATE_ALWAYS), other = open("New.dat");
+            expect(rig.call("SetFileTime", handle, fileTime(THIRD), 0, 0)).toBe(1);
+            day(2);
+            await write(handle);
+            expect(reported("New.dat")).toEqual([THIRD, FIRST, SECOND]);
             expect(rig.call("SetFileTime", handle, fileTime(SECOND + 1n), fileTime(SECOND + 2n), fileTime(SECOND + 3n))).toBe(1);
             await write(handle);
             expect(reported("New.dat")).toEqual([SECOND + 1n, SECOND + 2n, SECOND + 3n]);
@@ -148,7 +152,14 @@ describe("times of files", () => {
         files.createDirectorySync("Saves");
         files.setTimes("Shipped.dat", { creation: 0n, access: 0n, write: THIRD + 7n });
         await files.deleteFile("Gone.dat");
+        files.createDirectorySync("Empty");
+        await files.removeDirectory("Empty");
+        // Logs do not outlive the session, and neither do their times.
+        await files.replaceFile("Game.log", Uint8Array.of(1));
+        expect(timesOf("Game.log")).toEqual([FIRST, FIRST, FIRST]);
         await files.flushAll();
+        const kept = JSON.parse(new TextDecoder().decode(findFakeByName(root, "overlay-shadow.json")!.data)).times;
+        expect(Object.keys(kept).sort()).toEqual(["c:\\save.dat", "c:\\saves", "c:\\shipped.dat"]);
         await files.detachOverlay();
         expect(files.statEntry("Shipped.dat")!.times).toBeUndefined();
 

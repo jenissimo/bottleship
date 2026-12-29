@@ -9,7 +9,6 @@ import { FILE_ATTRIBUTE_EXPORTS } from "../../winapi/kernel32/attributes";
 import { DIRECTORY_EXPORTS } from "../../winapi/kernel32/directories";
 import { storageError, type FileGuest } from "../../winapi/kernel32/file-guest";
 import { FileSharing, SHARE_DELETE, SHARE_READ, SHARE_WRITE, type Opening } from "../../winapi/kernel32/file-sharing";
-
 import { FIND_EXPORTS } from "../../winapi/kernel32/find";
 import { FILE_MOVE_EXPORTS } from "../../winapi/kernel32/moves";
 import { FILE_NAME_EXPORTS, readName } from "../../winapi/kernel32/names";
@@ -27,7 +26,6 @@ const GENERIC_READ = 0x80000000, GENERIC_WRITE = 0x40000000, GENERIC_ALL = 0x100
 const READ_DATA = 1, WRITE_DATA = 2, APPEND_DATA = 4, WRITE_ATTRIBUTES = 0x100, DELETE = 0x10000;
 const CREATE_NEW = 1, CREATE_ALWAYS = 2, OPEN_ALWAYS = 4, TRUNCATE_EXISTING = 5;
 const OVERLAPPED = 0x40000000, SEQUENTIAL_SCAN = 0x08000000, DELETE_ON_CLOSE = 0x04000000;
-
 
 type Result = number | bigint;
 type Operation = () => Result | Promise<Result>;
@@ -171,7 +169,6 @@ export function installWin64Files(machine: Win64Machine, system: Pick<System, "f
         function done(size: number): Result {
             if (!mounted()) return failure(memory, teb, OPERATION_ABORTED);
             if (size < 0 || (write && size !== length)) return failure(memory, teb, write ? DISK_FULL : IO_ERROR);
-
             memory.set32(count, size);
             return 1;
         }
