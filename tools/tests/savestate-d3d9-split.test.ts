@@ -121,6 +121,37 @@ describe("a split device", () => {
         dispatcher.enqueuePayloadById = enqueue;
     });
 
+    test("contents larger than one queue payload reach the twin whole", async () => {
+        const { r } = await splitRig();
+        const edge = 4096;
+        const depth = new Float32Array(edge * edge);
+        const stencil = new Uint8Array(edge * edge);
+        for (let i = 0; i < depth.length; i += 4093) { depth[i] = i / depth.length; stencil[i] = i; }
+        const twin = priv(twinOf(r));
+        const got: SplitDepthImage[] = [];
+        twin.seedDepthContents = (i: SplitDepthImage) => { got.push(i); return true; };
+        twin.writeVertexBufferContents = (ptr: number, bytes: Uint8Array) => { got.push({ ptr, stencil: bytes } as SplitDepthImage); return false; };
+        const front = devices.get(r.devicePtr)!;
+        const image: SplitDepthImage = {
+            kind: "scratch", ptr: 0, width: edge, height: edge, format: "depth24plus-stencil8",
+            imageWidth: edge, imageHeight: edge, depth, stencil,
+        };
+        expect(front.seedDepthContents(image)).toBe(true);
+        // The same through the encoder's uncopied last argument, and a small record after both.
+        const bytes = new Uint8Array(64 * 1024 * 1024);
+        for (let i = 0; i < bytes.length; i += 4093) bytes[i] = i >> 3;
+        front.writeVertexBufferContents(0x1234, bytes);
+        front.writeVertexBufferContents(0x1238, new Uint8Array([1, 2, 3]));
+        d3d9SplitFlush();
+        expect(Object.values(d3d9SplitStats()!.encodeErrors)).toEqual([]);
+        expect(d3d9SplitStats()!.replayErrors).toEqual({});
+        expect(got.length).toBe(3);
+        expect(Buffer.compare(Buffer.from(got[0]!.depth.buffer, got[0]!.depth.byteOffset, got[0]!.depth.byteLength), Buffer.from(depth.buffer))).toBe(0);
+        expect(Buffer.compare(got[0]!.stencil!, stencil)).toBe(0);
+        expect(Buffer.compare(got[1]!.stencil!, bytes)).toBe(0);
+        expect(got[2]!.stencil).toEqual(new Uint8Array([1, 2, 3]));
+    });
+
     test("a readback the twin cannot answer refuses the save by name", async () => {
         const { r } = await splitRig();
         r.gpu.failMap = true;
