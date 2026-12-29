@@ -1,7 +1,7 @@
 /**
  * The helper exports of vcruntime140.dll that Microsoft's own static code and headers call:
  * the kernel32 forwarders of the start-up code, `type_info`'s functions and the notifications
- * around `main`.
+ * around `main`. msvcr110 and msvcr120 have forwarders of the same kind under names with `__crt`.
  */
 import type { ThunkImplementation, ThunkResult } from "../core/thunking/thunk-dispatcher";
 import { type GuestRoutine, runGuestRoutine } from "../core/thunking/guest-routine";
@@ -44,8 +44,16 @@ export function registerVcruntimeExports(exports: Record<string, ThunkImplementa
         if (!fn) return 0;
         return runGuestRoutine(ctx, mem, (function* (): GuestRoutine {
             return yield { fn, args: args.map((a) => a >>> 0), tag: target };
-        })(), 0, `__vcrt_${target}`);
+        })(), 0, target);
     };
+    exports["__crtSetUnhandledExceptionFilter"] = forward("SetUnhandledExceptionFilter");
+    // Without the program's own filter, so that the default one ends the process.
+    exports["__crtUnhandledException"] = (ctx, mem, args) => runGuestRoutine(ctx, mem, (function* (): GuestRoutine {
+        yield { fn: host.kernel32Export("SetUnhandledExceptionFilter"), args: [0], tag: "SetUnhandledExceptionFilter" };
+        return yield { fn: host.kernel32Export("UnhandledExceptionFilter"), args: [(args[0] ?? 0) >>> 0], tag: "UnhandledExceptionFilter" };
+    })(), 0, "__crtUnhandledException");
+    exports["__crtTerminateProcess"] = (_ctx, _mem, args) => host.terminateProcess(args[0] ?? 0, "msvcr110: __crtTerminateProcess");
+
     exports["__vcrt_InitializeCriticalSectionEx"] = forward("InitializeCriticalSectionEx");
     exports["__vcrt_GetModuleFileNameW"] = forward("GetModuleFileNameW");
     exports["__vcrt_GetModuleHandleW"] = forward("GetModuleHandleW");
