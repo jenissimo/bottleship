@@ -65,9 +65,9 @@ export const ASSEMBLY_CASES: readonly DifferentialCase[] = [
         a = vec4(log2(e[3].x), sin(q.x), cos(-q.y), 0); b = vec4(cos(p.x), sin(p.x), 1, 1); o = a * b + t;`, { tolerance: 1e-3 }),
     fragment("light, distance, cross product and extended swizzle", `
         MOV a, { 0, 0, 0, 3 }; MOV a.xy, q; LIT t, a; LIT b, { 0.5, 0, 0, 0 }; ADD t, t, b; DST b, p, q; ADD t, t, b;
-        XPD a.xyz, p, q.zxyw; SWZ a.w, p, 0, 0, 0, -y; ADD t, t, a; SWZ b, p, -w, 1, x, -0; MUL r, t, b.zyxw; SWZ_SAT b.xw, q, y, 0, 0, -1; ADD r.xw, r.wzyx, b; MOV o, r;`, `
+        XPD a.xyz, p, q.zxyw; SWZ a.w, p, 0, 0, 0, -y; ADD t, t, a; SWZ b, p, -w, 1, x, -0; MUL r, t, b.zyxw; SWZ_SAT b.xw, q, y, 0, 0, -1; ADD r.xw, r.wzyx, b; SWZ t, q, -x, y, -z, w; ADD o, r, t;`, `
         t = vec4(1, max(q.x, 0.0), q.x > 0.0 ? pow(max(q.y, 0.0), 3.0) : 0.0, 1) + vec4(1, 0.5, 1, 1); t += vec4(1, p.y * q.y, p.z, q.w);
-        a = vec4(cross(p.xyz, q.zxy), -p.y); t += a; b = vec4(-p.w, 1, p.x, 0); o = t * b.zyxw; b.xw = vec2(clamp(q.y, 0.0, 1.0), 0.0); o.xw = o.wx + b.xw;`, { tolerance: 1e-3 }),
+        a = vec4(cross(p.xyz, q.zxy), -p.y); t += a; b = vec4(-p.w, 1, p.x, 0); o = t * b.zyxw; b.xw = vec2(clamp(q.y, 0.0, 1.0), 0.0); o.xw = o.wx + b.xw; o += q * vec4(-1, 1, -1, 1);`, { tolerance: 1e-3 }),
     fragment("choices and saturation", `
         CMP a, q, p, e[0]; SGE b, p.x, q; SLT t.xz, p, q; MOV t.yw, 0; ADD a, a, b; MAD a, t, 2, a; LRP b, p, q, e[1]; ADD_SAT b.xyz, b, -0.2;
         MUL_SAT t, a, 0.5; ADD r, b, t; CMP r.y, -p.x, r.x, r.z; LRP_SAT r.zw, p.y, 2, r; MOV o, r;`, `
