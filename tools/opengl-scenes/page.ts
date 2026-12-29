@@ -1,6 +1,7 @@
 /** Draws every scene on WebGL2 and through opengl32 on WebGPU, in both executors, and compares the pixels. */
 
 import type { WebGPUBackend } from "../../src/worker/backends/webgpu/webgpu-backend";
+import { ASSEMBLY_PROGRAMS } from "./assembly-programs";
 import { guestGL, referenceGL, SIZE, type ExecutorKind } from "./guest-gl";
 import { SCENES, type Scene } from "./scenes";
 import { TEXTURE_CHANGES } from "./texture-changes";
@@ -75,7 +76,7 @@ async function run(): Promise<unknown> {
         getMaxTextureSize: () => device.limits.maxTextureDimension2D,
     }) as unknown as WebGPUBackend;
     const results: { name: string; problems: string[] }[] = [];
-    for (const scene of [...SCENES, ...TEXTURE_CHANGES, ...TEXTURE_LEVELS, ...TEXTURE_FORMATS]) {
+    for (const scene of [...SCENES, ...TEXTURE_CHANGES, ...TEXTURE_LEVELS, ...TEXTURE_FORMATS, ...ASSEMBLY_PROGRAMS]) {
         const problems: string[] = [];
         try {
             const want = reference(scene);

@@ -93,8 +93,17 @@ function makeRig(mem: Uint8Array = new Uint8Array(1 << 20)): Rig {
     };
 }
 
+/** Takes a saved context back to version 13, before assembly programs. */
+function withoutAssembly(context: Record<string, SaveValue>): void {
+    const objects = context.objects as unknown as { assembly?: SaveValue; reserved: number[][] };
+    delete context.programStacks;
+    delete objects.assembly;
+    objects.reserved.length = 4;
+}
+
 /** Takes a saved context back to version 12: two sets of texture coordinates, one texture matrix. */
 function withTwoCoordinateSets(context: Record<string, SaveValue>): void {
+    withoutAssembly(context);
     const [textureStack] = context.textureStacks as SaveValue[];
     delete context.textureStacks;
     delete context.currentSecondaryColor;
@@ -777,10 +786,60 @@ describe("opengl32 savestate participant", () => {
         expect(bytes(capture(restored).saved)).toBe(bytes(saved));
     });
 
-    test("the schema is version 13 with a pinned hash", () => {
+    test("assembly programs, their parameters and matrices survive", () => {
+        const VERTEX = 0x8620, FRAGMENT = 0x8804, flags = globalThis as { __gl32Contexts?: boolean };
+        cleanups.push(() => { delete flags.__gl32Contexts; });
+        flags.__gl32Contexts = true;
         const r = makeRig();
-        expect(r.participant.version).toBe(13);
-        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 13, schemaHash: "ee5c1c14b12b1fea" });
+        [0x2091, 3, 0x2092, 2, 0x9126, 2, 0].forEach((value, i) => new DataView(r.mem.buffer).setInt32(OUT + i * 4, value, true));
+        r.call("wglMakeCurrent", HDC, r.call("wglCreateContextAttribsARB", HDC, 0, OUT));
+        const load = (target: number, text: string): void => {
+            r.mem.set(new TextEncoder().encode(text), PIX);
+            r.call("glProgramStringARB", target, 0x8875, text.length, PIX);
+        };
+        r.call("glGenProgramsARB", 3, OUT);
+        r.call("glBindProgramARB", VERTEX, 1);
+        load(VERTEX, "!!ARBvp1.0 PARAM p[2] = { program.local[9], program.env[3] }; ADD result.position, p[0], p[1]; END");
+        r.call("glProgramLocalParameter4fARB", VERTEX, 9, ...[1, 2, 3, 4].map(bits));
+        r.call("glProgramEnvParameter4fARB", VERTEX, 3, ...[5, 6, 7, 8].map(bits));
+        load(FRAGMENT, "!!ARBfp1.0 MOV result.color, {1}; END");
+        r.call("glBindProgramARB", FRAGMENT, 2);
+        load(FRAGMENT, "!!ARBfp1.0 MOV result.color, {0}; END");
+        for (const target of [VERTEX, FRAGMENT]) r.call("glEnable", target);
+        r.call("glMatrixMode", 0x88C2);
+        r.call("glTranslatef", bits(1), bits(2), bits(3));
+        r.call("glDrawArrays", 4, 0, 3);
+        expect(r.call("glGetError")).toBe(0);
+        load(FRAGMENT, "!!ARBfp1.0 nonsense");
+        const { saved, graph } = capture(r), restored = makeRig();
+        restoreInto(restored, saved, graph);
+        const { assembly } = restored.ctx.objects;
+        expect([assembly.vertex.program.name, assembly.fragment.program.name, assembly.errorPosition]).toEqual([1, 2, 11]);
+        expect(assembly.fragment.standard).toMatchObject({ name: 0, source: "!!ARBfp1.0 MOV result.color, {1}; END" });
+        expect(assembly.programs.reserved()).toEqual([3]);
+        expect([...restored.ctx.currentMatrix().slice(12)]).toEqual([1, 2, 3, 1]);
+        expect(bytes(capture(restored).saved)).toBe(bytes(saved));
+        restored.call("glDrawArrays", 4, 0, 3);
+        const [executable] = [...assembly.links.values()].flatMap(pairs => [...pairs.values()]);
+        expect([...executable!.floats.slice(0, 8)]).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    });
+
+    test("a version 13 save has no assembly programs", () => {
+        const r = makeRig();
+        buildScene(r);
+        const { saved, graph } = capture(r);
+        const old = structuredClone(saved) as { context: Record<string, SaveValue> };
+        withoutAssembly(old.context);
+        const migration = savestateParticipants.migrationFor("opengl32", { version: 13, schemaHash: "ee5c1c14b12b1fea" })!;
+        const restored = makeRig();
+        restoreInto(restored, migration.migrate(old as unknown as SaveValue), graph);
+        expect(bytes(capture(restored).saved)).toBe(bytes(saved));
+    });
+
+    test("the schema is version 14 with a pinned hash", () => {
+        const r = makeRig();
+        expect(r.participant.version).toBe(14);
+        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 14, schemaHash: "5f77778cdb2ff150" });
     });
 });
 
