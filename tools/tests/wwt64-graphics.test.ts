@@ -3,7 +3,7 @@ import type { D3D1xDeviceSource, D3D1xDraw, D3D1xSink, D3D1xTarget } from "../..
 import type { DxbcTranslator } from "../../src/worker/backends/d3d1x/translator";
 import { D3D1xWebGpu } from "../../src/worker/backends/d3d1x/webgpu";
 import { Win64Call, Win64Imports } from "../../src/worker/wwt/win64/abi";
-import { E_INVALIDARG, E_NOINTERFACE, E_POINTER } from "../../src/worker/wwt/win64/com";
+import { E_INVALIDARG, E_NOINTERFACE, E_POINTER } from "../../src/worker/winapi/com";
 import { installD3D1x } from "../../src/worker/wwt/win64/d3d";
 import { Win64Memory } from "../../src/worker/wwt/win64/memory";
 
@@ -22,8 +22,8 @@ function setup(extra?: Partial<D3D1xSink>, sink?: D3D1xSink | D3D1xDeviceSource)
     });
     const out = m.allocate(65536), iid = out + 64n, desc = out + 128n, src = out + 512n;
     const draws: D3D1xDraw[] = [], frames: D3D1xTarget[] = [], refs: bigint[] = [];
-    const parked: Promise<number | bigint | void>[] = [];
-    const hwnd = 0x1_12345678n;
+    const parked: Promise<number>[] = [];
+    const hwnd = 0x12345678;
     const stats = installD3D1x(imports, m, sink ?? {
         clear() {}, draw(_, d) { draws.push(d); }, present(t) { frames.push(t); return 0; }, ...extra,
     }, p => p === hwnd ? { width: 8, height: 4 } : undefined, job => parked.push(job));
@@ -69,7 +69,7 @@ function setup(extra?: Partial<D3D1xSink>, sink?: D3D1xSink | D3D1xDeviceSource)
     const adapter = get(dxgi, 7);
     const factory = get(adapter, 6, guid("factory"));
     words(desc, 0, 0, 0, 0, 87, 0, 0, 1, 0, 32, 1);
-    m.set64(desc + 48n, hwnd);
+    m.set64(desc + 48n, BigInt(hwnd));
     m.set32(desc + 56n, 1);
     const swap = get(factory, 10, device, desc);
     const back = get(swap, 9, 0n, guid("texture"));
@@ -142,7 +142,7 @@ describe("Win64 DXGI and D3D11 context", () => {
         expect(method(replacement, 39)).toBe(0);
         expect(method(chain, 8, 1n, 0n)).toBe(0);
         expect(method(swap, 8, 1n, 0n)).toBe(0x887a0005);
-        expect(presented).toEqual([{ api: 110, hwnd: 0x1_12345678n, width: 8, height: 4, format: 87 }]);
+        expect(presented).toEqual([{ api: 110, hwnd: 0x12345678, width: 8, height: 4, format: 87 }]);
         expect(h.stats.presents).toBe(1);
         method(chain, 2);
         method(replacement, 2);
@@ -164,7 +164,7 @@ describe("Win64 DXGI and D3D11 context", () => {
         expect(method(swap, 12, desc)).toBe(0);
         expect([m.u32(desc), m.u32(desc + 4n)]).toEqual([8, 4]);
         expect(method(swap, 8, 1n, 0n)).toBe(0);
-        expect(h.frames).toEqual([{ api: 110, hwnd: 0x1_12345678n, width: 8, height: 4, format: 87 }]);
+        expect(h.frames).toEqual([{ api: 110, hwnd: 0x12345678, width: 8, height: 4, format: 87 }]);
         h.finish();
     });
 

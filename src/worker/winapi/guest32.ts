@@ -16,6 +16,14 @@ const NOTHING = new Uint8Array(0);
 // @transient(empty, and nobody writes to it)
 const NO_DATA: DataView = new DataView(NOTHING.buffer);
 
+// @transient(scratch for one conversion)
+const BITS: DataView = new DataView(new ArrayBuffer(4));
+
+function floatOf(bits: number): number {
+    BITS.setUint32(0, bits);
+    return BITS.getFloat32(0);
+}
+
 /** Without a region map (unit tests) all of memory but NULL belongs to the program. */
 const admitted = (address: number, size: number, perms: "r" | "rw"): boolean =>
     System.getInstance().process?.addressSpace ? isValidUserAddress(address, size, perms) : address !== 0 && address + size <= (Mem.getView()?.length ?? 0);
@@ -112,6 +120,7 @@ export function argumentsOf32(signature: string) {
     const at = (args: number[], i: number) => {
         switch (letters[i]) {
             case "i": return args[places[i]!]! | 0;
+            case "f": return floatOf(args[places[i]!]!);
             case "q": return (args[places[i]! + 1]! | 0) * 0x100000000 + (args[places[i]!]! >>> 0);
             case "M": return 0;
             default: return args[places[i]!]! >>> 0;

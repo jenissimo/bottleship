@@ -109,7 +109,7 @@ describe("Win64 graphics session", () => {
             const [first, same] = await Promise.all([presenter.acquireDevice(), presenter.acquireDevice()]);
             if (typeof first === "number" || typeof same === "number") throw new Error("CreateDevice failed");
             expect(first).toBe(same);
-            const target = { api: 110, width: 128, height: 64, format: 28, hwnd: 4n } as const;
+            const target = { api: 110, width: 128, height: 64, format: 28, hwnd: 4 } as const;
             expect(first.beginSwapChain!(target)).toBe(0);
             expect(first.present(target, 0, 0)).toBe(0);
             expect(presentingDeviceWindow()).toBe(4);

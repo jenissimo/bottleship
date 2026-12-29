@@ -1,6 +1,6 @@
 export interface D3D1xTarget {
     api: 100 | 101 | 110;
-    hwnd?: bigint;
+    hwnd?: number;
     width: number;
     height: number;
     format: number;

@@ -13,7 +13,7 @@ with QWORD GPRs, Win64 stack arguments, XMM slots and GS pointing at a private T
 The Memory64 check rebases an executable to `0x100400000` and places its host thunks,
 lookup tables and CPU above 4 GiB. A 64-bit calculation alone cannot pass that check.
 
-The [Direct3D handlers](../src/worker/wwt/win64/d3d.ts) implement COM dispatch against
+The [Direct3D handlers](../src/worker/winapi/d3d1x/d3d.ts) implement COM dispatch against
 the appropriate native vtables, including separate D3D11 device and immediate context.
 The [renderer](../src/worker/backends/d3d1x/webgpu.ts) links the two shader stages
 through [the DXBC translator](../tools/build-wwt-dxbc/README.md). The worker composites

@@ -1,6 +1,6 @@
 import type { D3D1xBlendState, D3D1xDepthState, D3D1xRasterState } from "../../backends/d3d1x/commands";
-import { E_INVALIDARG } from "./com";
-import { UNSUPPORTED } from "./d3d-resources";
+import { E_INVALIDARG } from "../com";
+import { UNSUPPORTED } from "./resources";
 
 const comparison: GPUCompareFunction[] = [
     "never", "less", "equal", "less-equal", "greater", "not-equal", "greater-equal", "always",
