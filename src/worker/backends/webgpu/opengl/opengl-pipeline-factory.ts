@@ -7,6 +7,9 @@ export interface OpenGLPipelineConfig {
     /** Null without a colour output. */
     colorFormat: GPUTextureFormat | null;
     hasDepthStencil: boolean;
+    /** Of a pixel, 0 for one, and coverageOf them. */
+    samples: number;
+    coverage: number;
     topology: "triangle-list" | "line-list" | "line-strip" | "point-list";
     blendEnabled: boolean;
     blendSrc: number;
@@ -39,5 +42,5 @@ export function polygonOffsetDepthBias(units: number): number {
 }
 
 export function pipelineConfigKey(cfg: OpenGLPipelineConfig): string {
-    return `${cfg.colorFormat}|${+cfg.hasDepthStencil}|${cfg.topology}|${+cfg.blendEnabled}|${cfg.blendSrc}|${cfg.blendDst}|${+cfg.depthTest}|${+cfg.depthWrite}|${cfg.depthFunc}|${cfg.depthBias ?? 0}|${cfg.depthBiasSlopeScale ?? 0}|${+cfg.cullEnabled}|${cfg.cullFace}|${cfg.frontFace}|${+cfg.colorMaskR}|${+cfg.colorMaskG}|${+cfg.colorMaskB}|${+cfg.colorMaskA}|${+cfg.stencilTest}|${cfg.stencilFunc}|${cfg.stencilMask}|${cfg.stencilWriteMask}|${cfg.stencilFail}|${cfg.stencilZFail}|${cfg.stencilZPass}`;
+    return `${cfg.colorFormat}|${+cfg.hasDepthStencil}|${cfg.samples}|${cfg.coverage}|${cfg.topology}|${+cfg.blendEnabled}|${cfg.blendSrc}|${cfg.blendDst}|${+cfg.depthTest}|${+cfg.depthWrite}|${cfg.depthFunc}|${cfg.depthBias ?? 0}|${cfg.depthBiasSlopeScale ?? 0}|${+cfg.cullEnabled}|${cfg.cullFace}|${cfg.frontFace}|${+cfg.colorMaskR}|${+cfg.colorMaskG}|${+cfg.colorMaskB}|${+cfg.colorMaskA}|${+cfg.stencilTest}|${cfg.stencilFunc}|${cfg.stencilMask}|${cfg.stencilWriteMask}|${cfg.stencilFail}|${cfg.stencilZFail}|${cfg.stencilZPass}`;
 }

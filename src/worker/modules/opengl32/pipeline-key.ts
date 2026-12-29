@@ -25,6 +25,8 @@ export const enum PipelineWord {
     OFFSET_FACTOR, OFFSET_UNITS,
     /** The target: ColorFormat and written components of every output (OUTPUT_BITS each), and DepthFormat. */
     COLOR_FORMATS, COLOR_MASKS, DEPTH_FORMAT,
+    /** Samples of its pixels, and coverageOf it. */
+    SAMPLES, COVERAGE,
     STREAMS,
     /** Strides of the streams, one word for each vertex input (packVertexInput), one of TEXTURE_FLAG for each texture. */
     LAYOUT,

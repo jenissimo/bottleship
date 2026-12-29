@@ -79,7 +79,7 @@ export function referenceGL(): SceneGL {
 
 /** Arguments that are not integers: `i` integer, `f` float, `d` double. */
 const SIGNATURES: Readonly<Record<string, string>> = {
-    clearColor: "ffff", blendColor: "ffff", clearDepth: "d", depthRange: "dd", polygonOffset: "ff", alphaFunc: "if", lineWidth: "f", texParameterf: "iif",
+    clearColor: "ffff", blendColor: "ffff", clearDepth: "d", depthRange: "dd", polygonOffset: "ff", alphaFunc: "if", lineWidth: "f", texParameterf: "iif", sampleCoverage: "fi",
     uniform1f: "if", uniform2f: "iff", uniform3f: "ifff", uniform4f: "iffff", vertexAttrib2f: "iff", vertexAttrib4f: "iffff",
     color4f: "ffff", vertex2f: "ff",
 };

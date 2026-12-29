@@ -8,7 +8,7 @@
  */
 
 import {
-    CI_COPY_TEX_FLAGS, CI_COPY_TEX_ID, CI_COPY_TEX_SOURCE_ID, CI_PROGRAM_TEXTURE_COUNT, CI_PROGRAM_TEXTURES, CI_TARGET_DEPTH_ID, CI_TARGET_OUTPUT_COUNT,
+    CI_BLIT_COLOR_ID, CI_BLIT_DEPTH_ID, CI_COPY_TEX_FLAGS, CI_COPY_TEX_ID, CI_COPY_TEX_SOURCE_ID, CI_PROGRAM_TEXTURE_COUNT, CI_PROGRAM_TEXTURES, CI_TARGET_DEPTH_ID, CI_TARGET_OUTPUT_COUNT,
     CI_TARGET_OUTPUTS, CI_TARGET_WIDTH, CI_TEX_ID0, CI_TEX_ID1, CI_TYPE, CMD_I32, COPY_FROM_IMAGE, GLDrawCommandType,
     type GLCommandStream,
 } from "./context";
@@ -54,17 +54,17 @@ export class GLTextureChanges {
     /** Replaces an image, or takes it away. `data` is RGBA8 without a layout; the entry may keep it. Null when the renderer makes the image. */
     setImage(
         texture: GLTextureObject, index: number,
-        image: Pick<GLTextureImage, "width" | "height" | "internalFormat" | "data"> & { layout?: TexelLayout } | null,
+        image: Pick<GLTextureImage, "width" | "height" | "internalFormat" | "data"> & { layout?: TexelLayout; samples?: number } | null,
     ): void {
-        const { images } = texture, old = images[index], layout = image?.layout ?? "rgba8unorm";
-        if (image?.data && old && old.width === image.width && old.height === image.height && old.internalFormat === image.internalFormat && old.layout === layout) {
+        const { images } = texture, old = images[index], layout = image?.layout ?? "rgba8unorm", samples = image?.samples ?? 0;
+        if (image?.data && old && old.width === image.width && old.height === image.height && old.internalFormat === image.internalFormat && old.layout === layout && old.samples === samples) {
             this.patch(texture, index, 0, 0, image.width, image.height, image.data);
             return;
         }
         const used = this.keepBase(texture);
         texture.version = nextTextureVersion();
         while (images.length <= index) images.push(null);
-        images[index] = image && { ...image, layout, dirty: image.data !== null, version: texture.version };
+        images[index] = image && { ...image, layout, samples, dirty: image.data !== null, version: texture.version };
         this.addDefinition(texture.id, texture, true, used);
     }
 
@@ -174,6 +174,9 @@ export class GLTextureChanges {
             } else if (type === GLDrawCommandType.TARGET) {
                 this.target = i32[i + CI_TARGET_WIDTH] ? i : -1;
                 continue;
+            } else if (type === GLDrawCommandType.BLIT) {
+                this.lastUse.set(i32[i + CI_BLIT_COLOR_ID], this.indexed);
+                this.lastUse.set(i32[i + CI_BLIT_DEPTH_ID], this.indexed);
             } else if (type !== GLDrawCommandType.CLEAR) continue;
             if (this.target < 0) continue;
             this.lastUse.set(i32[this.target + CI_TARGET_DEPTH_ID], this.indexed);

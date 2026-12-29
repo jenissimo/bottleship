@@ -62,6 +62,8 @@ export const enum GLDrawCommandType {
     PROGRAM_DRAW = 5,
     /** What the draws and clears from here on write to; a batch begins with the window. */
     TARGET = 6,
+    /** Pixels of one frame buffer into the target. */
+    BLIT = 7,
 }
 
 // ---- Flat (SoA) command stream ----
@@ -160,6 +162,26 @@ export const CI_TARGET_OUTPUT_COUNT = 6;
 /** Pairs: texture, image. */
 export const CI_TARGET_OUTPUTS = 7;
 
+// BLIT; the scissor box lies where DRAW has it
+/** GL_*_BUFFER_BIT of what both sides have. */
+export const CI_BLIT_MASK = 1;
+/** BLIT_* bits. */
+export const CI_BLIT_FLAGS = 2;
+/** Two corners of the source, then two of the target: x, y, x, y. */
+export const CI_BLIT_FROM = 3;
+export const CI_BLIT_TO = 7;
+/** Textures and images to read, 0 where the mask or the window needs none. */
+export const CI_BLIT_COLOR_ID = 11;
+export const CI_BLIT_COLOR_IMAGE = 12;
+export const CI_BLIT_DEPTH_ID = 13;
+export const CI_BLIT_DEPTH_IMAGE = 14;
+
+/** Colours are filtered. */
+export const BLIT_LINEAR = 1;
+export const BLIT_SCISSOR = 2;
+/** The pixels are those of the window and not of images. */
+export const BLIT_FROM_WINDOW = 4;
+
 // PROGRAM_DRAW; flags, stencil reference, scissor and viewport lie where DRAW has them
 /** Number of its description (pipeline-key.ts). */
 export const CI_PROGRAM_PIPELINE = 1;
@@ -224,6 +246,8 @@ export const DF_STENCIL_TEST = 1 << 10;
 export const DF_SCISSOR = 1 << 11;
 /** The rows of the pattern (polygon-stipple.ts) follow the vertices of the draw. */
 export const DF_POLYGON_STIPPLE = 1 << 12;
+/** From here on up: coverageOf the target. */
+export const DF_COVERAGE_SHIFT = 13;
 
 export class GLCommandStream {
     readonly textureChanges = new GLTextureChanges(this);

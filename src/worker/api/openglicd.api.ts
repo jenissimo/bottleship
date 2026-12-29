@@ -68,6 +68,8 @@ export const OPENGL_FUNCTIONS: Readonly<Record<number, Readonly<Record<string, s
         "up=": "glGetFragDataLocation",
         "uuu": "glBindBufferBase glVertexAttribI2ui",
         "uuii": "glRenderbufferStorage",
+        "uiuii": "glRenderbufferStorageMultisample",
+        "iiiiiiiiuu": "glBlitFramebuffer",
         "uuuui": "glFramebufferTexture1D glFramebufferTexture2D",
         "uuup": "glGetFramebufferAttachmentParameteriv",
         "uuuii": "glBindBufferRange",

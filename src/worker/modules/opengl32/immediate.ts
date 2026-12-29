@@ -10,7 +10,7 @@ import {
     CF_ALPHA_REF, CF_FOG_R, CF_FOG_G, CF_FOG_B, CF_FOG_A, CF_FOG_DENSITY, CF_FOG_START, CF_FOG_END,
     CF_DEPTH_RANGE_NEAR, CF_DEPTH_RANGE_FAR, CF_POLYGON_OFFSET_FACTOR, CF_POLYGON_OFFSET_UNITS,
     DF_DEPTH_TEST, DF_DEPTH_MASK, DF_BLEND, DF_ALPHA_TEST, DF_CULL, DF_FOG,
-    DF_COLOR_MASK_R, DF_STENCIL_TEST, DF_SCISSOR, DF_POLYGON_STIPPLE,
+    DF_COLOR_MASK_R, DF_STENCIL_TEST, DF_SCISSOR, DF_POLYGON_STIPPLE, DF_COVERAGE_SHIFT,
     writeTexEnvSlots, boundTextureStorageId, applyColorMaterial,
 } from "./context";
 import {
@@ -26,7 +26,7 @@ import { transformTextureCoordinates } from "./texture-coordinates";
 import { TextureTarget } from "./texture-object";
 import { Logger, LogCategory } from "../../core/logger";
 import { fillInherited, guestViews } from "./client-arrays";
-import { isCulled, isNowhere, writtenComponents } from "./draw-target";
+import { coverageOf, isCulled, isNowhere, writtenComponents } from "./draw-target";
 import { captureGLDrawEmissionIfArmed, type GLDrawEmissionCapture } from "./frame-capture";
 import { useDrawTarget } from "./framebuffers";
 import { afterImmediateMaterialChange, applyLightingFlat, beforeImmediateMaterialChange, immediateMaterialIndex, resetImmediateMaterials } from "./lighting";
@@ -347,7 +347,7 @@ function pushGLDrawCommand(ctx: OpenGLContext, mode: number, vertOffset: number,
     const fc = ctx.fogColor;
     const en = ctx.enableFlags;
 
-    let flags = (writtenComponents(ctx, target) & 15) * DF_COLOR_MASK_R;
+    let flags = (writtenComponents(ctx, target) & 15) * DF_COLOR_MASK_R | coverageOf(ctx, target) << DF_COVERAGE_SHIFT;
     if (target.hasDepth && en.has(0x0B71)) flags |= DF_DEPTH_TEST;
     if (ctx.depthMask) flags |= DF_DEPTH_MASK;
     if (en.has(0x0BE2)) flags |= DF_BLEND;

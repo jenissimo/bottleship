@@ -1148,10 +1148,29 @@ describe("opengl32 savestate participant", () => {
         expect(bytes(capture(restored).saved)).toBe(bytes(saved));
     });
 
-    test("the schema is version 23 with a pinned hash", () => {
+    test("images with samples survive, and every image of a version 23 save has one", () => {
+        const RENDERBUFFER = 0x8D41, r = programRig();
+        r.call("glGenRenderbuffers", 2, OUT);
+        for (const [name, samples] of [[1, 2], [2, 0]]) {
+            r.call("glBindRenderbuffer", RENDERBUFFER, name);
+            r.call("glRenderbufferStorageMultisample", RENDERBUFFER, samples, 0x8058, 4, 4);
+        }
+        const samplesOf = (rig: Rig): unknown[] => [-1, -2].map(id => rig.ctx.textures.get(id)?.images[0]?.samples);
+        const { saved, graph } = capture(r), restored = makeRig();
+        restoreInto(restored, saved, graph);
+        expect(samplesOf(restored)).toEqual([4, 0]);
+        expect(bytes(capture(restored).saved)).toBe(bytes(saved));
+
+        const old = structuredClone(saved) as unknown as { context: { textures: [number, { images: (Record<string, SaveValue> | null)[] }][] } };
+        for (const [, { images }] of old.context.textures) for (const image of images) if (image) delete image.samples;
+        restoreInto(restored, savestateParticipants.migrationFor("opengl32", { version: 23, schemaHash: "a8e679f3c083979d" })!.migrate(old as unknown as SaveValue), graph);
+        expect(samplesOf(restored)).toEqual([0, 0]);
+    });
+
+    test("the schema is version 24 with a pinned hash", () => {
         const r = makeRig();
-        expect(r.participant.version).toBe(23);
-        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 23, schemaHash: "a8e679f3c083979d" });
+        expect(r.participant.version).toBe(24);
+        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 24, schemaHash: "7bc07d053f00243f" });
     });
 });
 

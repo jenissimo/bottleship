@@ -18,7 +18,7 @@ import {
     type ComponentClass,
 } from "../../../modules/opengl32/glsl";
 import { RecentModules } from "../shared/shader-modules";
-import { mapBlendFactor, mapBlendOperation, mapCompareFunc, mapStencilOp } from "./gl-state-map";
+import { mapBlendFactor, mapBlendOperation, mapCompareFunc, mapStencilOp, multisampleState } from "./gl-state-map";
 import { polygonOffsetDepthBias } from "./opengl-pipeline-factory";
 
 /** What the executor knows about the window. Images are RGBA8, and as large as the program says. */
@@ -433,6 +433,7 @@ export class ProgramRenderer {
                 cullMode: flags & PipelineFlag.CULL_FRONT ? "front" : flags & PipelineFlag.CULL_BACK ? "back" : "none",
                 ...(stripIndex ? { stripIndexFormat: stripIndex === 2 ? "uint16" as const : "uint32" as const } : {}),
             },
+            multisample: multisampleState(key[PipelineWord.SAMPLES], key[PipelineWord.COVERAGE], packet.output === "float"),
             depthStencil: key[PipelineWord.DEPTH_FORMAT] === 0 ? undefined : {
                 format: this.target!.depthFormat,
                 depthWriteEnabled: (flags & PipelineFlag.DEPTH_WRITE) !== 0,

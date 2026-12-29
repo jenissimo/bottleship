@@ -3,7 +3,7 @@
  * from the numbers.
  */
 
-import { GL_CULL_FACE, GL_FRONT_AND_BACK, GL_TRIANGLES } from "./constants";
+import { GL_CULL_FACE, GL_FRONT_AND_BACK, GL_MULTISAMPLE, GL_SAMPLE_ALPHA_TO_COVERAGE, GL_SAMPLE_COVERAGE, GL_TRIANGLES } from "./constants";
 import type { OpenGLContext } from "./context";
 import type { GLTextureObject } from "./texture-object";
 
@@ -30,6 +30,8 @@ export interface GLDrawTarget {
     /** The components that the image of every output has, red in the lowest bit. */
     readonly components: number;
     readonly depthFormat: DepthFormat;
+    /** Samples of a pixel in every image, 0 for one. */
+    readonly samples: number;
     /** All images of the frame buffer, and the version that their texture had when it was found complete. */
     readonly attachments: readonly GLAttachment[];
     readonly versions: readonly number[];
@@ -37,7 +39,7 @@ export interface GLDrawTarget {
 
 export const WINDOW_TARGET: GLDrawTarget = {
     width: 0, height: 0, outputs: [], depthStencil: null, hasDepth: true, hasStencil: true,
-    colorFormats: ColorFormat.WINDOW, components: 15, depthFormat: DepthFormat.DEPTH24_STENCIL8, attachments: [], versions: [],
+    colorFormats: ColorFormat.WINDOW, components: 15, depthFormat: DepthFormat.DEPTH24_STENCIL8, samples: 0, attachments: [], versions: [],
 };
 
 /** Whether nothing that is drawn stays anywhere. */
@@ -46,6 +48,17 @@ export const isNowhere = ({ colorFormats, depthFormat }: GLDrawTarget): boolean 
 /** Whether culling leaves nothing of a primitive. Points and lines have no faces. */
 export const isCulled = ({ cullFace, enableFlags }: OpenGLContext, mode: number): boolean =>
     mode >= GL_TRIANGLES && cullFace === GL_FRONT_AND_BACK && enableFlags.has(GL_CULL_FACE);
+
+/** What becomes of the samples that a fragment covers: bit 0 takes some away by its alpha, and each bit above it a certain one. */
+export function coverageOf({ enableFlags, sampleCoverage, sampleCoverageInvert }: OpenGLContext, { samples, outputs }: GLDrawTarget): number {
+    if (!samples || !enableFlags.has(GL_MULTISAMPLE)) return 0;
+    let without = 0;
+    if (enableFlags.has(GL_SAMPLE_COVERAGE)) {
+        const kept = (1 << Math.round(sampleCoverage * samples)) - 1;
+        without = sampleCoverageInvert ? kept : (1 << samples) - 1 & ~kept;
+    }
+    return (outputs.length && enableFlags.has(GL_SAMPLE_ALPHA_TO_COVERAGE) ? 1 : 0) | without << 1;
+}
 
 /** What glColorMask lets through of the components, for every output. */
 export const writtenComponents = (

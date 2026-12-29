@@ -19,6 +19,8 @@ export interface PassTarget {
     readonly renderH: number;
     /** Images have their lowest row first, the window its highest. */
     readonly bottomUp: boolean;
+    /** Of a pixel, 0 for one. */
+    readonly samples: number;
     /** Pairs: texture and image. */
     readonly images: readonly number[];
     /** Whether there is something to keep; without it a pass begins with black and with the farthest depth. */
@@ -26,11 +28,14 @@ export interface PassTarget {
     hasDepthStencil: boolean;
 }
 
-/** Whether draws to `target` can read the texture: WebGPU refuses an image that a pass writes to, and GL leaves the result open. */
-export function canSample({ images }: PassTarget, id: number, { from, to }: DrawTexture): boolean {
-    for (let k = 0; k < images.length; k += 2) if (images[k] === id && images[k + 1] >= from && images[k + 1] < to) return false;
-    return true;
+/** Whether a pass writes to one of these images of a texture. */
+export function writesTo({ images }: PassTarget, id: number, from: number, to: number): boolean {
+    for (let k = 0; k < images.length; k += 2) if (images[k] === id && images[k + 1] >= from && images[k + 1] < to) return true;
+    return false;
 }
+
+/** Whether draws to `target` can read the texture: WebGPU refuses an image that a pass writes to, and GL leaves the result open. */
+export const canSample = (target: PassTarget, id: number, { from, to }: DrawTexture): boolean => !writesTo(target, id, from, to);
 
 const clamp = (value: number): number => Math.min(1, Math.max(0, value));
 
@@ -63,6 +68,13 @@ export class OpenGLPasses {
             this.onBegin();
         }
         return this.pass;
+    }
+
+    /** Gives a target that has nothing to keep what a pass begins with, for a command that reads it. */
+    fill(target: PassTarget): void {
+        if (target.hasColor && target.hasDepthStencil) return;
+        this.end();
+        this.encode(target, 0, 0, 0, 0, 1, 1, 0).end();
     }
 
     /** Clears the buffers of a GL mask, all of each. */

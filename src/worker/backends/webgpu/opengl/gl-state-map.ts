@@ -30,6 +30,10 @@ const STENCIL_OPERATIONS: Readonly<Record<number, GPUStencilOperation>> = {
     0x150A: "invert", 0x8507: "increment-wrap", 0x8508: "decrement-wrap",
 };
 
+/** For `samples` and what is left of them, see coverageOf. Without a colour with alpha nothing can be taken away by alpha. */
+export const multisampleState = (samples: number, coverage: number, hasAlpha: boolean): GPUMultisampleState =>
+    samples ? { count: samples, mask: ~(coverage >> 1) >>> 0, alphaToCoverageEnabled: (coverage & 1) !== 0 && hasAlpha } : {};
+
 export const mapBlendFactor = (factor: number): GPUBlendFactor => BLEND_FACTORS[factor] ?? "one";
 export const mapBlendOperation = (equation: number): GPUBlendOperation => BLEND_OPERATIONS[equation] ?? "add";
 export const mapCompareFunc = (func: number): GPUCompareFunction => COMPARE_FUNCTIONS[func] ?? "always";

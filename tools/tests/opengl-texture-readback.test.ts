@@ -283,7 +283,7 @@ test('GPU encoder clips the source before offsetting the destination and preserv
     });
     const window = { colors: [{}], guestW: 4, guestH: 4, scale: 1, hasColor: true };
     for (let i = 0; i < ctx.commands.count; i++) {
-        executor.encodeCopyTexImage({createBindGroup: () => ({})}, {}, {target: () => ({})}, () => encoder,
+        executor.encodeCopyTexImage({createBindGroup: () => ({})}, {}, {target: () => ({view: {}})}, () => encoder,
             ctx.commands.i32, i * CMD_I32, window);
     }
     expect(ops).toEqual(['clear', 'load']);

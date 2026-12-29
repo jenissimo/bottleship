@@ -14,7 +14,7 @@ import {
 } from "./context";
 import { WINDOW_TARGET } from "./draw-target";
 import { DEPTH_LAYOUT, type TexelLayout } from "./texel-layout";
-import { createTexture, nextTextureVersion, TextureTarget, textureTargetOf, type GLTextureImage, type GLTextureObject, type GLTextureParameters } from "./texture-object";
+import { createTexture, isRendererOnly, nextTextureVersion, TextureTarget, textureTargetOf, type GLTextureImage, type GLTextureObject, type GLTextureParameters } from "./texture-object";
 import type { GLCvaAttrib, GLCvaState } from "./client-arrays";
 import { floatsPerVertex, resumePrimitive } from "./immediate";
 import { prebakeDisplayList } from "./lists";
@@ -252,6 +252,7 @@ export const GL_TEXTURE_IMAGE_FIELDS = {
     height: "save",
     internalFormat: "save",
     layout: "save",
+    samples: "save",
     data: "save",
     dirty: "derive",
     version: "derive",
@@ -463,10 +464,18 @@ function withParameters(state: SaveValue, ...names: (keyof GLTextureParameters)[
     return { ...saved, context: { ...saved.context, textures } } as unknown as SaveValue;
 }
 
+/** Version 23 had one sample for every pixel. */
+export function migrateSingleSamples(state: SaveValue): SaveValue {
+    const saved = state as unknown as OpenGLSavedState;
+    const textures = (saved.context.textures as [number, Record<string, SaveValue>][]).map(([id, texture]) =>
+        [id, { ...texture, images: (texture.images as (Record<string, SaveValue> | null)[]).map(image => image && { ...image, samples: 0 }) }]);
+    return { ...saved, context: { ...saved.context, textures } } as unknown as SaveValue;
+}
+
 /** Version 22 drew to the window only. */
 export function migrateWithoutFramebuffers(state: SaveValue): SaveValue {
     const saved = state as unknown as OpenGLSavedState, { objects, drawBuffer, readBuffer } = saved.context;
-    return { ...saved, context: { ...saved.context, objects: withFramebuffers(objects, drawBuffer as number, readBuffer as number) } } as unknown as SaveValue;
+    return migrateSingleSamples({ ...saved, context: { ...saved.context, objects: withFramebuffers(objects, drawBuffer as number, readBuffer as number) } } as unknown as SaveValue);
 }
 
 /** Version 21 drew no quadrics, and gave new ones numbers that say something else in GLU: flat normals, and two that do not exist for their state. */
@@ -848,6 +857,7 @@ function restoreTexture(saved: SaveValue, blob: RestoreContext["blob"]): GLTextu
             height: image.height as number,
             internalFormat: image.internalFormat as number,
             layout: image.layout as TexelLayout,
+            samples: image.samples as number,
             data,
             dirty: data !== null,
             version: nextTextureVersion(),
@@ -1002,8 +1012,8 @@ export async function prepareOpenGL(ctx: OpenGLContext | null): Promise<void> {
         if (ctx.commands.textureChanges.list.length || ctx.frame.packet()) ctx.presenter?.flushForReadback();
         for (const texture of ctx.textures.values()) {
             for (const [index, image] of texture.images.entries()) {
-                // A depth image comes back with the depth of a new one, like the depth of the window.
-                if (!image || image.data || image.layout === DEPTH_LAYOUT) continue;
+                // It comes back as a new one, like the depth of the window.
+                if (!image || image.data || isRendererOnly(image)) continue;
                 ctx.presenter?.flushForReadback();
                 const data = await executor.readTexture(texture.id, index);
                 if (data?.length !== image.width * image.height * 4) throw new Error("OpenGL texture readback failed");
