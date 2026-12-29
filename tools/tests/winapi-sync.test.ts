@@ -2,6 +2,7 @@
 import { describe, expect, test } from "bun:test";
 import { setGuestProcessorCount } from "../../src/worker/core/guest-cpu-identity";
 import { SystemResourceProvider } from "../../src/worker/core/resources/system-resource-provider";
+import type { Scheduler } from "../../src/worker/core/scheduler/scheduler";
 import { System } from "../../src/worker/core/system";
 import { CRITICAL_SECTION } from "../../src/worker/winapi/kernel32/critical-section";
 import { SECURITY_ATTRIBUTES } from "../../src/worker/winapi/kernel32/security-attributes";
@@ -215,6 +216,32 @@ describe("i386 only", () => {
             setGuestProcessorCount(1);
         }
     });
+
+    for (const again of [true, false]) {
+        test(`a suspended waiter ${again ? "does not get a section that its former owner took again" : "gets a free section when it resumes"}`, async () => {
+            const rig = create(), section = rig.data(at.size), kernel = rig.kernel as Scheduler;
+            const owner = () => rig.memory.pointer(section + at.OwningThread);
+            rig.call("InitializeCriticalSection", section);
+            rig.call("EnterCriticalSection", section);
+            const waiter = await rig.peer("EnterCriticalSection", section);
+            const { handle } = (kernel as any).threads.get(waiter.id);
+            expect(kernel.suspendThread(handle)).toBe(0);
+            rig.call("LeaveCriticalSection", section);
+            expect(owner()).toBe(0);
+            if (again) {
+                rig.call("EnterCriticalSection", section);
+                expect(rig.memory.i32(section + at.RecursionCount)).toBe(1);
+            }
+            expect(kernel.resumeThread(handle)).toBe(1);
+            if (again) {
+                expect(owner()).toBe(rig.me);
+                expect(await waiter.result()).toBeUndefined();
+                rig.call("LeaveCriticalSection", section);
+            }
+            expect(owner()).toBe(waiter.id);
+            expect(await waiter.result()).toBe(0);
+        });
+    }
 });
 
 describe("AMD64 only", () => {
