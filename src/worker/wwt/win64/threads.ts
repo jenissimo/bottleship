@@ -89,7 +89,11 @@ export class Win64Threads implements GuestKernel {
             const handle = c.handle(0);
             return handle === CURRENT_THREAD ? this.current() : handles.get<Thread>(handle, "thread");
         };
-        api("CloseHandle", c => handles.close(c.handle(0)) ? 1 : error(c, INVALID_HANDLE));
+        api("CloseHandle", c => {
+            const closed = handles.close(c.handle(0));
+            if (typeof closed === "boolean") return closed ? 1 : error(c, INVALID_HANDLE);
+            machine.suspendAsync(closed.then(() => 1));
+        });
         api("CreateThread", c => {
             this.current();
             const out = c.arg(5);
@@ -146,6 +150,10 @@ export class Win64Threads implements GuestKernel {
     wakeMessageWaiters(): void {}
     get handsSectionsOver(): boolean { return true; }
     setLastError(code: number): void { this.machine.memory.set32(this.machine.call.teb + 0x68n, code); }
+    captureLastError(): (code: number) => void {
+        const { machine } = this, { teb } = machine.call;
+        return code => { machine.memory.set32(teb + 0x68n, code); };
+    }
     getCurrentThreadId(): number { return this.machine.activeContext.tid; }
     isThreadAlive(id: number): boolean { return this.threads.has(id); }
     /** Ids are never given out twice, so one below the next that is not running has ended. */

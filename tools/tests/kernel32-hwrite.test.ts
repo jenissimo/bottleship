@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { System } from "../../src/worker/core/system";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { exports as fileIo } from "../../src/worker/modules/kernel32/file-io";
+import { FileObject } from "../../src/worker/winapi/kernel32/file-object";
 
 const HANDLE = 0x50004, BUF = 0x100, HFILE_ERROR = -1;
 
@@ -27,9 +28,11 @@ describe("kernel32 _hwrite", () => {
         fs.truncateAt = async (path: string, at: number) => { truncated.push([path, at]); };
         restore.push(() => { fs.writeSync = writeSync; fs.truncateAt = truncateAt; });
         const rp = system.resourceProvider;
+        const file = new FileObject({ kind: "file", path: "C:\\save.dat", position: 3, access: 0x40000000, source: "overlay" });
         system.resourceProvider = {
             ...rp,
-            getFileHandle: (h: number) => h === HANDLE ? { vfsHandle: { path: "C:\\save.dat", position: 3 } } : null,
+            getFileHandle: (h: number) => h === HANDLE ? file : null,
+            getDirectoryHandle: () => null,
         };
         restore.push(() => { system.resourceProvider = rp; });
     });

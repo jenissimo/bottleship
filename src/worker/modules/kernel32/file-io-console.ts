@@ -71,18 +71,8 @@ export class ConsoleDeviceHandle {
 
     constructor(public readonly deviceType: 'CONOUT' | 'CONIN' | 'NUL') { }
 
-    // Methods for compatibility with FileHandleWrapper API
-    get vfsHandle(): never {
-        throw new Error('ConsoleDeviceHandle is not a VFS handle');
-    }
-
-    get position(): number {
-        return 0; // Console devices don't have position
-    }
-
-    get size(): number {
-        return 0; // Console devices don't have size
-    }
+    /** What an open file has, and a device has not. */
+    readonly vfsHandle = undefined;
 
     readSync(length: number): null {
         return null; // Always async for console devices

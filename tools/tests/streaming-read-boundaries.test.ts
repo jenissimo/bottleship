@@ -4,6 +4,7 @@ import { SabIoSource, type SabWorkerLike } from "../../src/worker/runtime/filesy
 import * as P from "../../src/worker/runtime/filesystem/sab-io-protocol";
 import { withIoReadPolicy } from "../../src/worker/runtime/filesystem/io-read-policy";
 import { exports as fileIo } from "../../src/worker/modules/kernel32/file-io";
+import { FileObject } from "../../src/worker/winapi/kernel32/file-object";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { System } from "../../src/worker/core/system";
 
@@ -150,10 +151,14 @@ test("_lread parks a cold read and writes into current memory after growth; EOF 
     let memory = new Uint8Array(0x8000);
     Mem.bind(() => memory);
     const stale = memory;
-    const provider = System.getInstance().resourceProvider, original = provider.getFileHandle;
+    const { resourceProvider: provider, fileSystem } = System.getInstance(), original = provider.getFileHandle;
+    const { readIntoSync, read } = fileSystem;
+    const file = new FileObject({ kind: "file", path: "C:\\cold.bin", position: 0, access: 0x80000000, source: "rom" });
     let resolve!: (bytes: Uint8Array) => void;
     const reading = new Promise<Uint8Array>(r => { resolve = r; });
-    provider.getFileHandle = (() => ({ readIntoSync: () => null, read: () => reading })) as typeof original;
+    provider.getFileHandle = () => file;
+    fileSystem.readIntoSync = () => null;
+    fileSystem.read = () => reading;
     try {
         const pending = fileIo._lread(null as any, memory, [42, 0x1000, 4]);
         expect(pending).toBeInstanceOf(Promise);
@@ -162,7 +167,10 @@ test("_lread parks a cold read and writes into current memory after growth; EOF 
         expect(await pending).toEqual({ value: 4 });
         expect(memory.slice(0x1000, 0x1004)).toEqual(new Uint8Array([9, 8, 7, 6]));
         expect(stale.slice(0x1000, 0x1004)).toEqual(new Uint8Array(4));
-        provider.getFileHandle = (() => ({ readIntoSync: () => null, read: async () => new Uint8Array(0) })) as typeof original;
+        fileSystem.read = async () => new Uint8Array(0);
         expect(await fileIo._lread(null as any, memory, [42, 0x1000, 4])).toEqual({ value: 0 });
-    } finally { provider.getFileHandle = original; }
+    } finally {
+        provider.getFileHandle = original;
+        Object.assign(fileSystem, { readIntoSync, read });
+    }
 });

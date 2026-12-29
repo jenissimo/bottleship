@@ -1686,6 +1686,7 @@ export class VirtualFileSystem {
         // windows on handles this call cannot see. Bump BEFORE the await so a read that
         // interleaves with the truncate cannot install bytes under the old epoch.
         this.bumpWindowEpoch(normalizePath(full));
+        await this.copyRomPrefix(this.overlay, normalizePath(full), size);
         await this.overlay.truncateFileAt(full, size);
         this.noteWritten(full, false);
         publishFsChange(full, FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE);

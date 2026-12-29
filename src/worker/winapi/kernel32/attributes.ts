@@ -3,8 +3,8 @@ import { FILE_NOTIFY_CHANGE_ATTRIBUTES, publishFsChange } from "../../runtime/fi
 import { fileTimesOf } from "../../runtime/filesystem/file-time";
 import type { VfsEntry } from "../../runtime/filesystem/vfs";
 import { ansiAndWide, fail, type SharedExports } from "../guest";
-import { ARCHIVE, DIRECTORY, INVALID_PARAMETER, NOACCESS, type FileGuest } from "./file-guest";
-import { entryAt, readName } from "./names";
+import { ACCESS_DENIED, ARCHIVE, DIRECTORY, INVALID_PARAMETER, NOACCESS, NOT_A_DIRECTORY, type FileGuest } from "./file-guest";
+import { entryAt, isFileAsDirectory, readName } from "./names";
 
 const INVALID_FILE_ATTRIBUTES = 0xffffffff;
 /** WIN32_FILE_ATTRIBUTE_DATA, which is also how WIN32_FIND_DATA begins. */
@@ -22,37 +22,36 @@ export function giveAttributeData(guest: FileGuest, address: number, entry: VfsE
     to.setUint32(address + 32, size, true);
 }
 
-/** The path that a name means. Undefined after an error. */
-function pathOf(guest: FileGuest, address: number, wide: boolean): string | undefined {
-    const name = readName(guest, address, wide);
-    return name === undefined ? undefined : guest.files.resolvePath(name);
+/** What a name means. Undefined after an error. */
+function named(guest: FileGuest, address: number, wide: boolean): VfsEntry | undefined {
+    const name = readName(guest, address, wide), { files, sharing } = guest;
+    if (name === undefined) return undefined;
+    const path = files.resolvePath(name), entry = entryAt(files, path) ?? files.statVirtualSystemFile(path);
+    const error = !entry ? files.missingError(path) : isFileAsDirectory(name, entry) ? NOT_A_DIRECTORY : sharing.isDoomed(path) ? ACCESS_DENIED : 0;
+    if (!error) return entry!;
+    fail(guest, error);
+    return undefined;
 }
 
 const getFileAttributes = (wide: boolean) => (guest: FileGuest, name: number): number => {
-    const { files } = guest, path = pathOf(guest, name, wide);
-    if (path === undefined) return INVALID_FILE_ATTRIBUTES;
-    Logger.log(LogCategory.KERNEL32, `GetFileAttributes("${path}")`);
-    if (files.directoryExists(path)) return DIRECTORY;
-    return files.fileExists(path) ? ARCHIVE : fail(guest, files.missingError(path), INVALID_FILE_ATTRIBUTES);
+    const entry = named(guest, name, wide);
+    return !entry ? INVALID_FILE_ATTRIBUTES : entry.kind === "dir" ? DIRECTORY : ARCHIVE;
 };
 
 const getFileAttributesEx = (wide: boolean) => (guest: FileGuest, name: number, level: number, out: number): number => {
     if (level !== 0) return fail(guest, INVALID_PARAMETER);
-    const { files } = guest, path = pathOf(guest, name, wide);
-    if (path === undefined) return 0;
+    const entry = named(guest, name, wide);
+    if (!entry) return 0;
     if (!guest.memory.usable(out, ATTRIBUTE_DATA_BYTES)) return fail(guest, NOACCESS);
-    const entry = entryAt(files, path) ?? files.statVirtualSystemFile(path);
-    if (!entry) return fail(guest, files.missingError(path));
     giveAttributeData(guest, out, entry);
     return 1;
 };
 
 /** The storage keeps no attributes. Whoever watches the directory hears of the change as on Windows. */
 const setFileAttributes = (wide: boolean) => (guest: FileGuest, name: number, _attributes: number): number => {
-    const { files } = guest, path = pathOf(guest, name, wide);
-    if (path === undefined) return 0;
-    if (!files.directoryExists(path) && !files.fileExists(path)) return fail(guest, files.missingError(path));
-    publishFsChange(path, FILE_NOTIFY_CHANGE_ATTRIBUTES);
+    const entry = named(guest, name, wide);
+    if (!entry) return 0;
+    publishFsChange(entry.path, FILE_NOTIFY_CHANGE_ATTRIBUTES);
     return 1;
 };
 

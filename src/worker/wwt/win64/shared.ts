@@ -12,6 +12,7 @@ function conventionOf(signature: string) {
             case "p": return call.ptr(place);
             case "h": return call.handle(place);
             case "i": return call.i32(place);
+            case "q": return (call.upper(place) | 0) * 0x100000000 + call.u32(place);
             case "M": return call.upper(place);
             default: return call.u32(place);
         }
@@ -36,7 +37,7 @@ function bind<G extends Guest>([signature, run]: SharedExport<G>, guest: G): Win
 }
 
 /** Exports shared functions to an AMD64 program. */
-export function defineShared<G extends Guest>(imports: Win64Imports, dll: string, guest: G, table: SharedExports<G>): void {
+export function defineShared<G extends Guest>(imports: Pick<Win64Imports, "define">, dll: string, guest: G, table: SharedExports<G>): void {
     for (const [name, shared] of Object.entries(table)) imports.define(dll, name, bind(shared, guest));
 }
 

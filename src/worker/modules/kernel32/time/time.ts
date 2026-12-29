@@ -3,10 +3,7 @@
 
 import { type HleDispatcher, ThunkImplementation, FastPathImplementation } from '../../../core/thunking/thunk-dispatcher';
 import { TimeService } from '../../../runtime/time';
-import { fileTimesOf } from '../../../runtime/filesystem/file-time';
-import type { VfsFileHandle } from '../../../runtime/filesystem/vfs';
 import { Logger, LogCategory } from '../../../core/logger';
-import { Mem } from '../../../core/memory/mem-accessor';
 import { System } from '../../../core/system';
 import { WAIT_BLOCKED_NO_SWITCH, WAIT_IO_COMPLETION } from '../../../core/scheduler/types';
 import { deliverPendingApcs } from '../sync';
@@ -334,28 +331,6 @@ function initTimeFunctions(): void {
         }
     };
 
-    // BOOL GetFileTime(HANDLE hFile, LPFILETIME lpCreationTime, LPFILETIME lpLastAccessTime, LPFILETIME lpLastWriteTime)
-    exports['GetFileTime'] = (ctx, mem, args) => {
-        const hFile = args[0];
-        const lpCreationTime  = args[1] >>> 0;
-        const lpLastAccessTime = args[2] >>> 0;
-        const lpLastWriteTime  = args[3] >>> 0;
-
-        Logger.verbose(LogCategory.KERNEL32,
-            `GetFileTime(hFile=0x${hFile.toString(16)})`);
-
-        const system = System.getInstance();
-        const path = system.resourceProvider.getFileHandle(hFile >>> 0)?.vfsHandle?.path;
-        const { creation, access, write } = fileTimesOf(path ? system.fileSystem.statEntry(path) : null);
-        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        const give = (ptr: number, time: bigint) => { if (ptr && ptr + 8 <= mem.length) view.setBigUint64(ptr, time, true); };
-        give(lpCreationTime, creation);
-        give(lpLastAccessTime, access);
-        give(lpLastWriteTime, write);
-
-        return 1; // TRUE
-    };
-
     // BOOL FileTimeToSystemTime(const FILETIME *lpFileTime, LPSYSTEMTIME lpSystemTime)
     exports['FileTimeToSystemTime'] = (ctx, mem, args) => {
         const lpFileTime   = args[0] >>> 0;
@@ -505,23 +480,6 @@ function initTimeFunctions(): void {
 
         Logger.verbose(LogCategory.KERNEL32,
             `DosDateTimeToFileTime(date=0x${wFatDate.toString(16)}, time=0x${wFatTime.toString(16)}) -> ${d.toISOString()}`);
-        return 1; // TRUE
-    };
-
-    // SetFileTime - sets the date and time that a file was created/accessed/modified
-    exports['SetFileTime'] = (ctx, mem, args) => {
-        const hFile = args[0];
-        const lpCreationTime = args[1];
-        const lpLastAccessTime = args[2];
-        const lpLastWriteTime = args[3];
-
-        Logger.verbose(LogCategory.KERNEL32,
-            `SetFileTime(hFile=0x${hFile.toString(16)}, create=${lpCreationTime ? '0x' + lpCreationTime.toString(16) : 'NULL'}, access=${lpLastAccessTime ? '0x' + lpLastAccessTime.toString(16) : 'NULL'}, write=${lpLastWriteTime ? '0x' + lpLastWriteTime.toString(16) : 'NULL'})`);
-
-        const { resourceProvider, fileSystem } = System.getInstance();
-        const file = (resourceProvider.getFileHandle(hFile) as { vfsHandle?: VfsFileHandle } | null)?.vfsHandle;
-        const given = (address: number) => address === 0 ? 0n : BigInt(Mem.readUint32(address) ?? 0) | BigInt(Mem.readUint32(address + 4) ?? 0) << 32n;
-        if (file) fileSystem.setTimesByHandle(file, { creation: given(lpCreationTime), access: given(lpLastAccessTime), write: given(lpLastWriteTime) });
         return 1; // TRUE
     };
 

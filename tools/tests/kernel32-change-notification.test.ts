@@ -73,7 +73,7 @@ beforeEach(async () => {
     vfs.mountRom(null as unknown as ZipArchive, "rom", new Map());
     await vfs.initOverlay("test:change-notify");
     system.fileSystem = vfs;
-    mem = new Uint8Array(0x10000);
+    mem = new Uint8Array(0x20000);
     new DataView(mem.buffer).setUint32(ESP, 0x00401000, true);
     Mem.bind(() => mem);
     sched = new Scheduler();
@@ -104,7 +104,7 @@ test("CreateFile opens a directory as a waitable disk handle with backup semanti
     expect(await poll(handle)).toBe(WAIT_OBJECT_0);
     expect(await call(fileIo, "GetFileType", handle)).toBe(1);
 
-    const info = 0x4000;
+    const info = 0x11000;
     const view = new DataView(mem.buffer);
     expect(await call(fileIo, "GetFileInformationByHandle", handle, info)).toBe(1);
     expect(view.getUint32(info, true)).toBe(0x10);

@@ -7,6 +7,7 @@ import { openFindHandleCount, restoreVc9IoStatics } from "../../src/worker/modul
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { System } from "../../src/worker/core/system";
 import { exports as fileIo } from "../../src/worker/modules/kernel32/file-io";
+import { FileObject } from "../../src/worker/winapi/kernel32/file-object";
 import { CaptureRefusal } from "../../src/worker/savestate/object-codecs";
 import { ParticipantRegistry, savestateParticipants, uncoveredModules } from "../../src/worker/savestate/participant";
 import { coverageModules, touchedModules } from "../../src/worker/savestate/core-participants";
@@ -262,13 +263,11 @@ describe("msvcrt participant", () => {
         const flushed: string[] = [];
         const oldFlush = system.fileSystem.holdFlush;
         system.fileSystem.holdFlush = (path: string) => { flushed.push(path); };
-        let closed = 0;
-        const h = system.resourceProvider.registerFileHandle({ vfsHandle: { path: "C:\\log.txt", source: "overlay", position: 0 }, close: () => { closed++; } });
+        const h = system.resourceProvider.registerFileHandle(new FileObject({ kind: "file", path: "C:\\log.txt", source: "overlay", position: 0, access: 0x40000000 }));
         try {
             const fd = crt.exports["_open_osfhandle"]!({}, mem, [h, 0]);
             expect(crt.exports["_close"]!({}, mem, [fd])).toBe(0);
             expect(system.resourceProvider.getFileHandle(h)).toBeFalsy();
-            expect(closed).toBe(1);
             expect(flushed).toEqual(["C:\\log.txt"]);
             expect(fileIo.CloseHandle!({} as never, mem, [h])).toBe(0);
         } finally {
@@ -281,15 +280,13 @@ describe("msvcrt participant", () => {
         const crt = played();
         const system = System.getInstance();
         mem.set([0x72, 0], 0x3000);
-        let closed = 0;
-        const h = system.resourceProvider.registerFileHandle({ vfsHandle: { path: "C:\\log.txt", source: "rom", position: 0 }, close: () => { closed++; } });
+        const h = system.resourceProvider.registerFileHandle(new FileObject({ kind: "file", path: "C:\\log.txt", source: "rom", position: 0, access: 0x80000000 }));
         try {
             const fd = crt.exports["_open_osfhandle"]!({}, mem, [h, 0]);
             const fp = crt.exports["_fdopen"]!({}, mem, [fd, 0x3000]);
             expect(fp).not.toBe(0);
             expect(crt.exports["fclose"]!({}, mem, [fp])).toBe(0);
             expect(system.resourceProvider.getFileHandle(h)).toBeFalsy();
-            expect(closed).toBe(1);
             expect(fileIo.CloseHandle!({} as never, mem, [h])).toBe(0);
         } finally {
             system.resourceProvider.unregisterFileHandle(h);

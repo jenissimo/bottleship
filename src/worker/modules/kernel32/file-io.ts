@@ -8,19 +8,17 @@ import { ERROR_NO_SYSTEM_RESOURCES } from '../../core/thunking/thunk-errors';
 import { type HleDispatcher, ThunkImplementation, ThunkResult, DeferredWrite } from '../../core/thunking/thunk-dispatcher';
 import { Logger, LogCategory, LogLevel } from '../../core/logger';
 import { registerFileIoCommExports } from './file-io-comm';
-import { registerFileIoConsoleExports, ConsoleDeviceHandle, isConsoleDeviceHandle, isWindowsDevice } from './file-io-console';
+import { registerFileIoConsoleExports, ConsoleDeviceHandle, isConsoleDeviceHandle } from './file-io-console';
 import { registerFileIoVolumeExports } from './file-io-volume';
 import { registerFileIoPathExports } from './file-io-path';
-import { readStringA, readStringW, encodeFileApiString, setFileApisAnsi } from './file-io-strings';
+import { readStringA, readStringW, setFileApisAnsi } from './file-io-strings';
 import { MemoryGuard } from '../../core/memory/mem-guard';
 import { Mem } from '../../core/memory/mem-accessor';
 import { objectCodecs } from '../../savestate/object-codecs';
 import type { CaptureContext, RestoreContext } from '../../savestate/participant';
 import { System } from '../../core/system';
 import { Process } from '../../core/process';
-import { VfsFileHandle, VirtualFileSystem, type VfsEntry } from '../../runtime/filesystem/vfs';
-import { fileTimesOf, type FileTimes } from '../../runtime/filesystem/file-time';
-import { noteBootFileActivity } from '../../runtime/boot-status';
+import { VfsFileHandle, type VfsEntry } from '../../runtime/filesystem/vfs';
 import { EmulatorConfig } from '../../core/emulator-config-manager';
 import { getCodePageDecoder } from '../codepage-utils';
 import { namedObjects } from './named-objects';
@@ -32,16 +30,19 @@ import { postFileIoCompletion, abandonIoCompletionWaiters, dissociateIoCompletio
 import { cancelWsaIo, hasWsaSocket, getWsaNativeSocketTable } from '../wsa-stub-shared';
 import { trySocketFileIo, cancelSocketFileIo } from './socket-file-io';
 import { installReadFileEx, cancelFileReadEx } from './file-io-ex';
-import { cancelDirectoryChanges, closeDirectoryHandle, openDirectoryHandle, registerFileIoChangeExports, resetChangeNotifications } from './file-io-change';
+import { cancelDirectoryChanges, closeDirectoryHandle, registerFileIoChangeExports, resetChangeNotifications } from './file-io-change';
 import { registerExternalWaitable } from '../../core/scheduler/sync-objects';
 import { SystemResourceProvider } from '../../core/resources/system-resource-provider';
 import { exports32 } from '../../winapi/guest32';
 import { FILE_ATTRIBUTE_EXPORTS } from '../../winapi/kernel32/attributes';
+import { CREATE_FILE_EXPORTS } from '../../winapi/kernel32/create-file';
 import { DIRECTORY_EXPORTS } from '../../winapi/kernel32/directories';
 import { fileGuest32, type FileGuest32 } from '../../winapi/kernel32/file-guest32';
+import { closeFile, FileObject } from '../../winapi/kernel32/file-object';
 import { FIND_EXPORTS, type FindHandle } from '../../winapi/kernel32/find';
 import { FILE_MOVE_EXPORTS } from '../../winapi/kernel32/moves';
 import { FILE_NAME_EXPORTS } from '../../winapi/kernel32/names';
+import { OPEN_FILE_EXPORTS, seekTo } from '../../winapi/kernel32/open-files';
 
 // @transient(diagnostics)
 const readFileFirstLogged = new Set<number>();
@@ -127,145 +128,51 @@ export function logGuestWriteContent(filename: string, mem: Uint8Array, lpBuffer
     } catch { /* ignore decode errors */ }
 }
 
-const FILE_FLAG_OVERLAPPED = 0x40000000;
 const STATUS_PENDING = 0x103;
 const STATUS_END_OF_FILE = 0xC0000011;
 const ERROR_HANDLE_EOF = 38;
-const FILE_FLAG_NO_BUFFERING = 0x20000000;
-const FILE_FLAG_SEQUENTIAL_SCAN = 0x08000000;
 
 /**
- * Wrapper class for VfsFileHandle that provides methods expected by file I/O functions
+ * A completed read/write as the I/O manager accounts it on the file object (WRK io/read.c,
+ * io/write.c, iosubs.c IopCompleteRequest). Fast I/O on a cached synchronous file object
+ * bypasses the IRP and leaves the event alone; an IRP clears it, and only a successful
+ * completion sets it again: for an overlapped handle with its own hEvent that event is set
+ * instead. An end-of-file read is an error status, so it leaves the event clear.
  */
-class FileHandleWrapper {
-    private handle: VfsFileHandle;
-    private vfs: VirtualFileSystem;
-
-    /** FILE_FLAG_OVERLAPPED: not FO_SYNCHRONOUS_IO, so every request goes to the driver as an IRP. */
-    readonly overlapped: boolean;
-    private readonly noBuffering: boolean;
-    /** The FS has initialized the cache map (PrivateCacheMap) on its first buffered IRP. */
-    private cacheMapped = false;
-    /** FILE_OBJECT.Event: IopParseDevice signals it once the create completes. */
-    ioSignaled = true;
-
-    constructor(handle: VfsFileHandle, vfs: VirtualFileSystem, dwFlagsAndAttributes = 0) {
-        this.handle = handle;
-        this.vfs = vfs;
-        this.overlapped = (dwFlagsAndAttributes & FILE_FLAG_OVERLAPPED) !== 0;
-        this.noBuffering = (dwFlagsAndAttributes & FILE_FLAG_NO_BUFFERING) !== 0;
-        // Surface "loading <asset>" to the host overlay during the boot window
-        // (no-op outside it). Single chokepoint for every guest file open.
-        noteBootFileActivity(handle.path, handle.source);
-    }
-
-    get vfsHandle(): VfsFileHandle {
-        return this.handle;
-    }
-
-    get position(): number {
-        return this.handle.position;
-    }
-
-    get size(): number {
-        return this.vfs.getFileSize(this.handle.path);
-    }
-
-    /**
-     * Synchronous read for fast-path (cached ROM files)
-     * Returns null if async read is needed
-     */
-    readSync(length: number): Uint8Array | null {
-        return this.vfs.readSync(this.handle, length, "park-preferred");
-    }
-
-    /**
-     * Read directly into target buffer (no intermediate allocation). Returns bytes read or null if async needed.
-     */
-    readIntoSync(target: Uint8Array, targetOffset: number, length: number): number | null {
-        return this.vfs.readIntoSync(this.handle, target, targetOffset, length, "park-preferred");
-    }
-
-    async read(length: number): Promise<Uint8Array> {
-        return await this.vfs.read(this.handle, length);
-    }
-
-    /**
-     * Read directly into target buffer (avoids double buffer + large temp alloc on big reads e.g. LOD).
-     */
-    async readInto(target: Uint8Array, targetOffset: number, length: number): Promise<number> {
-        return await this.vfs.readInto(this.handle, () => {
-            const view = Mem.getView();
-            if (!view) throw new Error("Guest memory unavailable");
-            return view;
-        }, targetOffset, length);
-    }
-
-    async write(data: Uint8Array): Promise<number> {
-        return await this.vfs.write(this.handle, data);
-    }
-
-    seek(position: number): void {
-        this.vfs.setPosition(this.handle, position, 0);
-    }
-
-    /**
-     * A completed read/write as the I/O manager accounts it on the file object (WRK io/read.c,
-     * io/write.c, iosubs.c IopCompleteRequest). Fast I/O on a cached synchronous file object
-     * bypasses the IRP and leaves the event alone; an IRP clears it, and only a successful
-     * completion sets it again: for an overlapped handle with its own hEvent that event is set
-     * instead. An end-of-file read is an error status, so it leaves the event clear.
-     */
-    /** NtReadFile/NtWriteFile take the fast I/O path (FO_SYNCHRONOUS_IO with a PrivateCacheMap). */
-    get fastIo(): boolean {
-        return !this.overlapped && this.cacheMapped;
-    }
-
-    noteIo(hFile: number, status: 'ok' | 'eof', hasUserEvent: boolean): void {
-        if (this.fastIo) return;
-        this.ioSignaled = false;
-        if (status !== 'ok') return;
-        if (!this.noBuffering) this.cacheMapped = true;
-        if (hasUserEvent && this.overlapped) return;
-        this.ioSignaled = true;
-        System.getInstance().scheduler.signalExternalWaitable(hFile);
-    }
-
-    close(): void {
-        // Flush pending writes for this file, if any
-        this.vfs.holdFlush(this.handle.path);
-    }
+function noteIo(file: FileObject, hFile: number, status: 'ok' | 'eof', hasUserEvent: boolean): void {
+    if (file.fastIo) return;
+    file.ioSignaled = false;
+    if (status !== 'ok') return;
+    if (!file.noBuffering) file.cacheMapped = true;
+    if (hasUserEvent && file.overlapped) return;
+    file.ioSignaled = true;
+    System.getInstance().scheduler.signalExternalWaitable(hFile);
+}
+/** Guest memory as it is after an await. */
+function currentView(): Uint8Array {
+    const view = Mem.getView();
+    if (!view) throw new Error("Guest memory unavailable");
+    return view;
 }
 
 // A wait on a file handle waits on FILE_OBJECT.Event (the File type's DefaultObject).
 registerExternalWaitable('file', (handle) => {
     const resources = SystemResourceProvider.getInstance();
     const fh = resources.getFileHandle(handle);
-    return fh instanceof FileHandleWrapper ? fh.ioSignaled : resources.getDirectoryHandle(handle)?.ioSignaled ?? null;
+    return fh instanceof FileObject ? fh.ioSignaled : resources.getDirectoryHandle(handle)?.ioSignaled ?? null;
 });
-
-const GENERIC_READ = 0x80000000;
-const GENERIC_WRITE = 0x40000000;
-const OPEN_EXISTING = 3;
-const CREATE_ALWAYS = 2;
-
-/** The times that the file behind a handle reports (see file-time.ts). */
-function handleFileTimes(fileHandle: { vfsHandle?: VfsFileHandle } | null | undefined): Readonly<FileTimes> {
-    const path = fileHandle?.vfsHandle?.path;
-    return fileTimesOf(path ? System.getInstance().fileSystem.statEntry(path) : null);
-}
 
 objectCodecs.add({
     tag: 'kernel32-file',
-    matches: (o: unknown): o is FileHandleWrapper => o instanceof FileHandleWrapper,
-    capture: (o: FileHandleWrapper) => {
+    matches: (o: unknown): o is FileObject => o instanceof FileObject,
+    capture: (o: FileObject) => {
         const h = o.vfsHandle;
         return { path: h.path, position: h.position, access: h.access, source: h.source, sequential: h.sequentialFlag ?? false };
     },
     restore: (d: { path: string; position: number; access: number; source: 'rom' | 'overlay'; sequential: boolean }) => {
         const handle: VfsFileHandle = { kind: 'file', path: d.path, position: d.position, access: d.access, source: d.source };
         if (d.sequential) handle.sequentialFlag = true;
-        return new FileHandleWrapper(handle, System.getInstance().fileSystem);
+        return new FileObject(handle);
     },
 });
 
@@ -295,13 +202,6 @@ objectCodecs.add<FindHandle>({
         }),
     }),
 });
-
-/** Record the caller's declared access pattern on the file object. NT takes this at
- *  face value and reads ahead on it; below us it is what tells the block cache that a
- *  read run is a scan through one file rather than two adjacent unrelated reads. */
-function applyOpenFlags(handle: VfsFileHandle, dwFlagsAndAttributes: number): void {
-    if ((dwFlagsAndAttributes & FILE_FLAG_SEQUENTIAL_SCAN) !== 0) handle.sequentialFlag = true;
-}
 
 interface FileMappingObject {
     kind: 'file_mapping';
@@ -339,16 +239,6 @@ objectCodecs.add<FileMappingObject>({
 
 const fileIoModule = (() => {
     const exports: Record<string, ThunkImplementation> = {};
-    const SET_FILE_POINTER_LOG_FIRST_N = 8;
-    const SET_FILE_POINTER_LOG_SAMPLE_EVERY = 512;
-    const setFilePointerCallCounts: Map<number, number> = new Map();
-
-    function shouldLogSetFilePointer(handle: number): boolean {
-        const count = (setFilePointerCallCounts.get(handle) ?? 0) + 1;
-        setFilePointerCallCounts.set(handle, count);
-        return count <= SET_FILE_POINTER_LOG_FIRST_N || (count % SET_FILE_POINTER_LOG_SAMPLE_EVERY) === 0;
-    }
-
     // Standard file handles
     const STD_INPUT_HANDLE = -10;
     const STD_OUTPUT_HANDLE = -11;
@@ -360,23 +250,13 @@ const fileIoModule = (() => {
     // Win32 Error Codes
     const ERROR_FILE_NOT_FOUND = 2;
     const ERROR_PATH_NOT_FOUND = 3;
-    const ERROR_ACCESS_DENIED = 5;
     const ERROR_INVALID_HANDLE = 6;
     const ERROR_INVALID_PARAMETER = 87;
-    const ERROR_INSUFFICIENT_BUFFER = 122;
-    const ERROR_INVALID_NAME = 123;
-    const ERROR_MORE_DATA = 234;
     const ERROR_ALREADY_EXISTS = 183;
-    const ERROR_NO_MORE_FILES = 18;
     const ERROR_SEEK = 25;
     const ERROR_NOACCESS = 998;
     const ERROR_IO_DEVICE = 1117;
     const ERROR_NOT_FOUND = 1168;
-    const INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF;
-
-    const FILE_ATTRIBUTE_DIRECTORY = 0x10;
-    const FILE_ATTRIBUTE_ARCHIVE = 0x20;
-    const FILE_ATTRIBUTE_NORMAL = 0x80;
 
     const namedFileMappings = new Map<string, { handle: number; mapping: FileMappingObject }>();
     const fileMappingViews = new Map<number, FileMappingView>();
@@ -564,271 +444,11 @@ const fileIoModule = (() => {
     registerFileIoCommExports(exports);
     registerFileIoConsoleExports(exports);
     Object.assign(exports, exports32<FileGuest32>({
-        ...FILE_NAME_EXPORTS, ...DIRECTORY_EXPORTS, ...FILE_ATTRIBUTE_EXPORTS, ...FIND_EXPORTS, ...FILE_MOVE_EXPORTS,
+        ...FILE_NAME_EXPORTS, ...DIRECTORY_EXPORTS, ...FILE_ATTRIBUTE_EXPORTS, ...FIND_EXPORTS, ...FILE_MOVE_EXPORTS, ...CREATE_FILE_EXPORTS, ...OPEN_FILE_EXPORTS,
     }, fileGuest32));
     registerFileIoVolumeExports(exports);
     registerFileIoPathExports(exports);
     registerFileIoChangeExports(exports);
-
-    exports['CreateFileA'] = (ctx, mem, args) => {
-        const perfStart = performance.now();
-        const lpFileName = args[0];
-        const dwDesiredAccess = args[1];
-        const dwShareMode = args[2];
-        const lpSecurityAttributes = args[3]; // unused
-        const dwCreationDisposition = args[4];
-        const dwFlagsAndAttributes = args[5];
-        const hTemplateFile = args[6]; // unused
-
-        const filename = lpFileName ? readStringA(mem, lpFileName) : '';
-        Logger.log(LogCategory.KERNEL32, `CreateFileA("${filename}", access=0x${dwDesiredAccess.toString(16)}, disposition=${dwCreationDisposition})`);
-
-        // Check for Windows special devices before VFS
-        const deviceType = isWindowsDevice(filename);
-        if (deviceType !== null) {
-            Logger.verbose(LogCategory.KERNEL32, `CreateFileA: opening Windows device "${filename}" as ${deviceType}`);
-            const consoleHandle = new ConsoleDeviceHandle(deviceType);
-            const resourceProvider = System.getInstance().resourceProvider;
-            const handleId = resourceProvider.registerFileHandle(consoleHandle);
-            Logger.verbose(LogCategory.KERNEL32, `CreateFileA: opened console device handle 0x${handleId.toString(16)}`);
-            return handleId;
-        }
-
-        const directory = openDirectoryHandle(filename, dwDesiredAccess, dwCreationDisposition, dwFlagsAndAttributes);
-        if (directory !== null) {
-            System.getInstance().scheduler.setLastError(0);
-            return directory;
-        }
-        const vfs = System.getInstance().fileSystem;
-
-        // Fast path: try synchronous open first (avoids Promise overhead)
-        const syncHandle = vfs.openSync(filename, dwDesiredAccess, dwCreationDisposition);
-        if (syncHandle !== null) {
-            applyOpenFlags(syncHandle, dwFlagsAndAttributes);
-            const handle = new FileHandleWrapper(syncHandle, vfs, dwFlagsAndAttributes);
-            const resourceProvider = System.getInstance().resourceProvider;
-            const handleId = resourceProvider.registerFileHandle(handle);
-            const totalTime = performance.now() - perfStart;
-            if (totalTime > 1) {
-                Logger.verbose(LogCategory.KERNEL32, `Slow CreateFileA sync: ${totalTime.toFixed(2)}ms, file="${filename}"`);
-            }
-            Logger.log(LogCategory.KERNEL32, `CreateFileA: OK "${filename}" handle=0x${handleId.toString(16)} (sync, source=${syncHandle.source}) size=${vfs.getFileSize(filename)}`);
-            if (isCapsDatPath(filename)) {
-                Logger.log(LogCategory.KERNEL32,
-                    `CAPS.DAT: opened from ${syncHandle.source} (${vfs.getFileSize(filename)} bytes) — ` +
-                    `GTA3 reconverts when live GPU probe DWORDs differ from this file`);
-            }
-            if (isTxdImgPath(filename)) {
-                const disp = dwCreationDisposition >>> 0;
-                const size = vfs.getFileSize(filename);
-                if (disp === CREATE_ALWAYS) {
-                    Logger.log(LogCategory.KERNEL32,
-                        `txd.img: CREATE_ALWAYS — texture conversion started (overlay masks ROM). ` +
-                        `Reset overlay before retest if you want the WGB bake instead.`);
-                } else if (syncHandle.source === "overlay") {
-                    Logger.log(LogCategory.KERNEL32,
-                        `txd.img: opened from overlay (${size} bytes) — stale/partial overlay blocks rom cache`);
-                } else {
-                    Logger.log(LogCategory.KERNEL32, `txd.img: opened from rom (${size} bytes)`);
-                }
-            }
-            System.getInstance().scheduler.setLastError(0);
-            return handleId;
-        }
-
-        const openFailure = vfs.classifyOpenFailure(filename, dwCreationDisposition);
-        const disp = dwCreationDisposition >>> 0;
-
-        if (
-            disp === 3 ||
-            openFailure === ERROR_PATH_NOT_FOUND ||
-            (disp === 1 && openFailure === ERROR_ALREADY_EXISTS)
-        ) {
-            let resolved = '';
-            try { resolved = vfs.resolvePath(filename); } catch { /* ignore */ }
-            Logger.log(LogCategory.KERNEL32,
-                `CreateFileA: FAILED "${filename}" resolved="${resolved}" disposition=${dwCreationDisposition} err=${openFailure}`);
-            System.getInstance().scheduler.setLastError(openFailure);
-            return INVALID_HANDLE_VALUE;
-        }
-
-        // Async path: overlay files or other dispositions
-        Logger.verbose(LogCategory.KERNEL32, `CreateFileA: entering async path for "${filename}"`);
-        return (async () => {
-            try {
-                Logger.verbose(LogCategory.KERNEL32, `CreateFileA async: calling vfs.open`);
-                const vfsStart = performance.now();
-                const vfsHandle = await vfs.open(filename, dwDesiredAccess, dwCreationDisposition);
-                const vfsTime = performance.now() - vfsStart;
-                Logger.verbose(LogCategory.KERNEL32, `CreateFileA async: vfs.open returned in ${vfsTime.toFixed(2)}ms`);
-
-                if (!vfsHandle) {
-                    let resolved = '';
-                    try { resolved = vfs.resolvePath(filename); } catch { /* ignore */ }
-                    const err = vfs.classifyOpenFailure(filename, dwCreationDisposition);
-                    Logger.log(LogCategory.KERNEL32,
-                        `CreateFileA: NOT FOUND "${filename}" resolved="${resolved}" currentDir="${vfs.currentDir}" err=${err}`);
-                    System.getInstance().scheduler.setLastError(err);
-                    return INVALID_HANDLE_VALUE;
-                }
-
-                applyOpenFlags(vfsHandle, dwFlagsAndAttributes);
-                const handle = new FileHandleWrapper(vfsHandle, vfs, dwFlagsAndAttributes);
-                const resourceProvider = System.getInstance().resourceProvider;
-                const handleId = resourceProvider.registerFileHandle(handle);
-                const totalTime = performance.now() - perfStart;
-                if (totalTime > 10 || vfsTime > 10) {
-                    Logger.verbose(LogCategory.KERNEL32, `Slow CreateFileA: total=${totalTime.toFixed(2)}ms, vfs.open=${vfsTime.toFixed(2)}ms, file="${filename}"`);
-                }
-                Logger.log(LogCategory.KERNEL32, `CreateFileA: OK "${filename}" handle=0x${handleId.toString(16)} source=${vfsHandle.source} size=${vfs.getFileSize(filename)}`);
-                return handleId;
-            } catch (error) {
-                Logger.error(LogCategory.KERNEL32, `CreateFileA async failed: ${error}`);
-                return INVALID_HANDLE_VALUE;
-            }
-        })();
-    };
-
-    // OpenFile - legacy Win16-compatible open API.
-    // Maps to CreateFileA semantics for old installers/games.
-    exports['OpenFile'] = (ctx, mem, args) => {
-        const lpFileName = args[0];
-        const lpReOpenBuff = args[1];
-        const uStyle = args[2] >>> 0;
-
-        const filename = lpFileName ? readStringA(mem, lpFileName) : '';
-
-        // OFSTRUCT writeback (minimal but ABI-correct enough for callers that inspect it).
-        if (lpReOpenBuff && lpReOpenBuff + 136 <= mem.length) {
-            const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-            view.setUint8(lpReOpenBuff + 0, 136); // cBytes
-            view.setUint8(lpReOpenBuff + 1, 1);   // fFixedDisk
-            view.setUint16(lpReOpenBuff + 2, 0, true); // nErrCode
-            view.setUint16(lpReOpenBuff + 4, 0, true);
-            view.setUint16(lpReOpenBuff + 6, 0, true);
-            const pathBytes = encodeFileApiString(filename + '\0');
-            const max = Math.min(pathBytes.length, 128);
-            mem.set(pathBytes.slice(0, max), lpReOpenBuff + 8);
-        }
-
-        // uStyle access mode (OF_READ/OF_WRITE/OF_READWRITE)
-        const accessMode = uStyle & 0x3;
-        const OF_WRITE = 0x00000001;
-        const OF_READWRITE = 0x00000002;
-        const OF_CREATE = 0x00001000;
-
-        let desiredAccess = 0x80000000; // GENERIC_READ
-        if (accessMode === OF_WRITE) desiredAccess = 0x40000000; // GENERIC_WRITE
-        else if (accessMode === OF_READWRITE) desiredAccess = 0xC0000000; // GENERIC_READ|GENERIC_WRITE
-
-        const creationDisposition = (uStyle & OF_CREATE) ? 2 : 3; // CREATE_ALWAYS : OPEN_EXISTING
-
-        // Reuse existing CreateFileA path.
-        return exports['CreateFileA']!(ctx, mem, [
-            lpFileName,
-            desiredAccess,
-            1, // FILE_SHARE_READ
-            0,
-            creationDisposition,
-            0,
-            0,
-        ]);
-    };
-
-    // _lopen - legacy wrapper around OpenFile.
-    exports['_lopen'] = (ctx, mem, args) => {
-        const lpPathName = args[0];
-        const iReadWrite = args[1] >>> 0;
-        return exports['OpenFile']!(ctx, mem, [lpPathName, 0, iReadWrite]);
-    };
-
-    // _lcreat - create or truncate for read/write; iAttribute's low bits are FILE_ATTRIBUTE_*.
-    // INVALID_HANDLE_VALUE and HFILE_ERROR are both -1.
-    exports['_lcreat'] = (ctx, mem, args) => exports['CreateFileA']!(ctx, mem, [
-        args[0],
-        0xC0000000, // GENERIC_READ|GENERIC_WRITE
-        3,          // FILE_SHARE_READ|FILE_SHARE_WRITE
-        0,
-        2,          // CREATE_ALWAYS
-        args[1] & 7,
-        0,
-    ]);
-
-    exports['CreateFileW'] = (ctx, mem, args) => {
-        const lpFileName = args[0];
-        const dwDesiredAccess = args[1];
-        const dwCreationDisposition = args[4];
-        const dwFlagsAndAttributes = args[5];
-
-        // For simplicity, convert wide string to ASCII
-        const filename = lpFileName ? readStringW(mem, lpFileName) : '';
-        if (filename.toLowerCase().endsWith('.bmp')) {
-            Logger.log(LogCategory.KERNEL32, `CreateFileW BMP: "${filename}", 0x${dwDesiredAccess.toString(16)}, 0x${dwCreationDisposition.toString(16)}`);
-        } else {
-            Logger.log(LogCategory.KERNEL32, `CreateFileW("${filename}", 0x${dwDesiredAccess.toString(16)}, 0x${dwCreationDisposition.toString(16)})`);
-        }
-
-        // Check for Windows special devices before VFS
-        const deviceType = isWindowsDevice(filename);
-        if (deviceType !== null) {
-            Logger.verbose(LogCategory.KERNEL32, `CreateFileW: opening Windows device "${filename}" as ${deviceType}`);
-            const consoleHandle = new ConsoleDeviceHandle(deviceType);
-            const resourceProvider = System.getInstance().resourceProvider;
-            const handleId = resourceProvider.registerFileHandle(consoleHandle);
-            Logger.verbose(LogCategory.KERNEL32, `CreateFileW: opened console device handle 0x${handleId.toString(16)}`);
-            return handleId;
-        }
-
-        const directory = openDirectoryHandle(filename, dwDesiredAccess, dwCreationDisposition, dwFlagsAndAttributes);
-        if (directory !== null) {
-            System.getInstance().scheduler.setLastError(0);
-            return directory;
-        }
-        const vfs = System.getInstance().fileSystem;
-
-        // Fast path: resolve synchronously (matches CreateFileA and the synchronous
-        // Win32 CreateFile contract). Returning a Promise here would make the thunk
-        // ASYNC and park the thread mid-open — which corrupts the CRT's in-flight fd
-        // allocation (VC2005 __sopen allocates an fd BEFORE CreateFileW), leaving a
-        // FILE* with _file=-1 that later _close(-1)s → _invalid_parameter throw.
-        const syncHandle = vfs.openSync(filename, dwDesiredAccess, dwCreationDisposition);
-        if (syncHandle !== null) {
-            applyOpenFlags(syncHandle, dwFlagsAndAttributes);
-            const handle = new FileHandleWrapper(syncHandle, vfs, dwFlagsAndAttributes);
-            const handleId = System.getInstance().resourceProvider.registerFileHandle(handle);
-            Logger.log(LogCategory.KERNEL32, `CreateFileW: OK "${filename}" handle=0x${handleId.toString(16)} (sync, source=${syncHandle.source})`);
-            System.getInstance().scheduler.setLastError(0);
-            return handleId;
-        }
-
-        const openFailure = vfs.classifyOpenFailure(filename, dwCreationDisposition);
-        const disp = dwCreationDisposition >>> 0;
-        // OPEN_EXISTING miss / path-not-found: fail synchronously, exactly like CreateFileA.
-        if (disp === 3 || openFailure === ERROR_PATH_NOT_FOUND || (disp === 1 && openFailure === 0xB7 /* ERROR_ALREADY_EXISTS */)) {
-            Logger.verbose(LogCategory.KERNEL32, `CreateFileW: FAILED "${filename}" disposition=${disp} err=${openFailure}`);
-            System.getInstance().scheduler.setLastError(openFailure);
-            return INVALID_HANDLE_VALUE;
-        }
-
-        // Async path: overlay files / create dispositions that must write.
-        return (async () => {
-            try {
-                const vfsHandle = await vfs.open(filename, dwDesiredAccess, dwCreationDisposition);
-                if (!vfsHandle) {
-                    System.getInstance().scheduler.setLastError(openFailure || ERROR_FILE_NOT_FOUND);
-                    return INVALID_HANDLE_VALUE;
-                }
-                applyOpenFlags(vfsHandle, dwFlagsAndAttributes);
-                const handle = new FileHandleWrapper(vfsHandle, vfs, dwFlagsAndAttributes);
-                const handleId = System.getInstance().resourceProvider.registerFileHandle(handle);
-                Logger.verbose(LogCategory.KERNEL32, `CreateFileW: opened file handle 0x${handleId.toString(16)} source=${vfsHandle.source}`);
-                return handleId;
-            } catch (error) {
-                Logger.error(LogCategory.KERNEL32, `CreateFileW failed: ${error}`);
-                return INVALID_HANDLE_VALUE;
-            }
-        })();
-    };
 
     function createFileMapping(name: string, args: ArrayLike<number>): number {
         const system = System.getInstance();
@@ -854,7 +474,7 @@ const fileIoModule = (() => {
                 scheduler.setLastError(ERROR_INVALID_HANDLE);
                 return 0;
             }
-            file = fileSystem.duplicateHandle((fileObj as FileHandleWrapper).vfsHandle, 0);
+            file = fileSystem.duplicateHandle((fileObj as FileObject).vfsHandle, 0);
             if (size === 0) size = fileSystem.getFileSize(file.path);
         }
 
@@ -1060,8 +680,8 @@ const fileIoModule = (() => {
         /** Returns true when the read failed at end of file (overlapped form only). */
         const signalOverlapped = (bytesRead: number): boolean => {
             const atEof = bytesRead === 0 && nNumberOfBytesToRead > 0;
-            const fast = fileHandle instanceof FileHandleWrapper && fileHandle.fastIo;
-            if (fileHandle instanceof FileHandleWrapper) fileHandle.noteIo(hFile, atEof ? 'eof' : 'ok', overlappedHEvent !== 0);
+            const fast = fileHandle instanceof FileObject && fileHandle.fastIo;
+            if (fileHandle instanceof FileObject) noteIo(fileHandle, hFile, atEof ? 'eof' : 'ok', overlappedHEvent !== 0);
             if (!lpOverlapped || lpOverlapped + 20 > mem.length) return false;
             const freshMem = Mem.getView() || mem;
             const ovView = new DataView(freshMem.buffer, freshMem.byteOffset, freshMem.byteLength);
@@ -1115,20 +735,21 @@ const fileIoModule = (() => {
             return 0;
         }
 
+        const vfs = System.getInstance().fileSystem;
         // Seek to overlapped offset if specified
         if (overlappedOffset >= 0 && !isConsoleDeviceHandle(fileHandle)) {
-            (fileHandle as FileHandleWrapper).seek(overlappedOffset);
+            vfs.setPosition((fileHandle as FileObject).vfsHandle, overlappedOffset, 0);
         }
 
         // Fast path: try sync read first
         if (!isConsoleDeviceHandle(fileHandle) && lpBuffer + nNumberOfBytesToRead <= mem.length) {
-            const bytesReadSync = (fileHandle as FileHandleWrapper).readIntoSync(mem, lpBuffer, nNumberOfBytesToRead);
+            const bytesReadSync = vfs.readIntoSync((fileHandle as FileObject).vfsHandle, mem, lpBuffer, nNumberOfBytesToRead, "park-preferred");
             if (bytesReadSync !== null) {
                 if (lpNumberOfBytesRead) {
                     const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
                     view.setUint32(lpNumberOfBytesRead, bytesReadSync, true);
                 }
-                const vfsHandle = (fileHandle as FileHandleWrapper).vfsHandle;
+                const vfsHandle = (fileHandle as FileObject).vfsHandle;
                 noteReadFileThread(hFile, vfsHandle?.path ?? "?");
                 if (vfsHandle?.path.toLowerCase().endsWith("casa.mmp")) {
                     Logger.log(LogCategory.KERNEL32, 
@@ -1170,7 +791,7 @@ const fileIoModule = (() => {
                     shortReadLogCount++;
                     Logger.warn(LogCategory.KERNEL32,
                         `[SHORTREAD] ${vfsHandle.path}: wanted=${nNumberOfBytesToRead} got=${bytesReadSync} ` +
-                        `pos=${vfsHandle.position - bytesReadSync} size=${fileHandle.size}`);
+                        `pos=${vfsHandle.position - bytesReadSync} size=${vfs.getFileSize(vfsHandle.path)}`);
                 }
                 if (vfsHandle) {
                     if (LARGE_IO_TRACE_ENABLED) traceLargeRead(
@@ -1189,7 +810,7 @@ const fileIoModule = (() => {
             }
         }
 
-        const syncData = fileHandle.readSync(nNumberOfBytesToRead);
+        const syncData = isConsoleDeviceHandle(fileHandle) ? fileHandle.readSync(nNumberOfBytesToRead) : vfs.readSync((fileHandle as FileObject).vfsHandle, nNumberOfBytesToRead, "park-preferred");
         if (syncData !== null) {
             if (lpBuffer > mem.length || lpBuffer < 0) {
                 const sched = System.getInstance().scheduler;
@@ -1207,7 +828,7 @@ const fileIoModule = (() => {
                 view.setUint32(lpNumberOfBytesRead, writeLen, true);
             }
             {
-                const vfsHandle = (fileHandle as FileHandleWrapper).vfsHandle;
+                const vfsHandle = (fileHandle as FileObject).vfsHandle;
                 if (LARGE_IO_TRACE_ENABLED) traceLargeRead(
                     'ReadFile',
                     vfsHandle.path,
@@ -1225,7 +846,7 @@ const fileIoModule = (() => {
             return failedSync ? 0 : 1;
         }
 
-        const fh = fileHandle as FileHandleWrapper;
+        const { vfsHandle } = fileHandle as FileObject;
         const capturedLpNumberOfBytesRead = lpNumberOfBytesRead;
 
         return (async (): Promise<ThunkResult> => {
@@ -1239,9 +860,8 @@ const fileIoModule = (() => {
                     Mem.popWriteWatchRange(asyncWatchHandle);
                     return { value: 0, stackCleanup: 20 };
                 }
-                const bytesRead = await fh.readInto(freshMem, lpBuffer, nNumberOfBytesToRead);
+                const bytesRead = await vfs.readInto(vfsHandle, currentView, lpBuffer, nNumberOfBytesToRead);
 
-                const vfsHandle = (fileHandle as FileHandleWrapper).vfsHandle;
                 if (LARGE_IO_TRACE_ENABLED) traceLargeRead(
                     'ReadFile',
                     vfsHandle.path,
@@ -1301,9 +921,9 @@ const fileIoModule = (() => {
          * whole thread pool parked on a packet that never comes.
          */
         const completeOverlappedWrite = (bytesWritten: number): void => {
-            if (fileHandle instanceof FileHandleWrapper) {
+            if (fileHandle instanceof FileObject) {
                 const userEvent = lpOverlapped ? (Mem.readUint32(lpOverlapped + 16) ?? 0) !== 0 : false;
-                fileHandle.noteIo(hFile, 'ok', userEvent);
+                noteIo(fileHandle, hFile, 'ok', userEvent);
             }
             if (!lpOverlapped) return;
             const freshMem = Mem.getView();
@@ -1365,7 +985,7 @@ const fileIoModule = (() => {
         }
 
         // Regular file handle - get filename for logging
-        const vfsHandle = (fileHandle as FileHandleWrapper).vfsHandle;
+        const vfsHandle = (fileHandle as FileObject).vfsHandle;
         const filename = vfsHandle.path || "";
 
         if (filename.toLowerCase().endsWith('.bmp')) {
@@ -1409,7 +1029,7 @@ const fileIoModule = (() => {
         return (async (): Promise<ThunkResult> => {
             try {
                 const writeStart = performance.now();
-                const bytesWritten = await fileHandle.write(data);
+                const bytesWritten = await vfs.write(vfsHandle, data);
                 const writeTime = performance.now() - writeStart;
                 const totalTime = performance.now() - perfStart;
 
@@ -1445,151 +1065,6 @@ const fileIoModule = (() => {
         })();
     };
 
-    exports['SetFilePointer'] = (ctx, mem, args) => {
-        // Entire body in try/catch to prevent EAX=0xdead000d on detached buffer or other exceptions
-        try {
-            const hFile = args[0];
-            const lDistanceToMoveLow = args[1] | 0;  // Signed 32-bit
-            const lpDistanceToMoveHigh = args[2] >>> 0;  // IN/OUT pointer to high 32 bits (unsigned)
-            const dwMoveMethod = args[3];
-
-            const resourceProvider = System.getInstance().resourceProvider;
-            const fileHandle = resourceProvider.getFileHandle(hFile);
-
-            if (!fileHandle) {
-                System.getInstance().scheduler.setLastError(ERROR_INVALID_HANDLE);
-                return INVALID_HANDLE_VALUE;
-            }
-
-            // Safe memory access – DataView creation throws if buffer is detached
-            if (!mem.buffer || mem.buffer.byteLength === 0) {
-                throw new Error('Memory detached - cannot access buffer');
-            }
-            const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-
-            // Read high 32 bits if pointer is provided (for 64-bit seeking)
-            let distanceToMoveHigh = 0;
-            if (lpDistanceToMoveHigh !== 0) {
-                if (lpDistanceToMoveHigh + 4 > mem.length) {
-                    System.getInstance().scheduler.setLastError(ERROR_NOACCESS);
-                    return INVALID_HANDLE_VALUE;
-                }
-                distanceToMoveHigh = view.getInt32(lpDistanceToMoveHigh, true);
-            }
-
-            // WinAPI: when lpDistanceToMoveHigh == NULL, lDistanceToMoveLow is SIGNED 32-bit (e.g. seek back).
-            // Otherwise 64-bit: high signed, low as uint32 bits.
-            let distance: number;
-            if (lpDistanceToMoveHigh === 0) {
-                distance = lDistanceToMoveLow; // already int32 via |0 at args[1]
-            } else {
-                distance = (distanceToMoveHigh * 0x100000000) + (lDistanceToMoveLow >>> 0);
-            }
-
-            const vfsHandle = (fileHandle as FileHandleWrapper).vfsHandle;
-
-            if (shouldLogSetFilePointer(hFile)) {
-                // Resolve caller only for sampled logs to avoid hot-path overhead on seek-heavy titles (e.g. HoMM3).
-                const retAddr = ctx.esp > 0 && ctx.esp + 4 <= mem.length
-                    ? new DataView(mem.buffer, mem.byteOffset, mem.byteLength).getUint32(ctx.esp, true)
-                    : 0;
-                let callerInfo = "";
-                const moduleRegistry = System.getInstance().process?.moduleRegistry;
-                if (moduleRegistry && retAddr !== 0) {
-                    const callerMod = moduleRegistry.getModuleContainingAddress(retAddr);
-                    if (callerMod) {
-                        callerInfo = ` (caller: ${callerMod.name} @ 0x${retAddr.toString(16)})`;
-                    }
-                }
-
-                Logger.verbose(
-                    LogCategory.KERNEL32,
-                    `SetFilePointer(0x${hFile.toString(16)}, distLow=${lDistanceToMoveLow}, distHigh=${distanceToMoveHigh}, method=${dwMoveMethod}) ` +
-                    `lpDistanceToMoveHigh=0x${lpDistanceToMoveHigh.toString(16)} ESP=0x${ctx.esp.toString(16)}${callerInfo}`
-                );
-            }
-
-            const vfs = System.getInstance().fileSystem;
-            const newPosition = vfs.setPosition(vfsHandle, distance, dwMoveMethod);
-
-            // Write high 32 bits of new position if pointer provided.
-            // Writing to caller's stack variables (addresses >= ESP) is perfectly legal.
-            // This is standard C/C++ pattern: caller passes pointer to local variable.
-            if (lpDistanceToMoveHigh !== 0 && lpDistanceToMoveHigh + 4 <= mem.length) {
-                const newPosHigh = Math.floor(newPosition / 0x100000000) | 0;
-                view.setInt32(lpDistanceToMoveHigh, newPosHigh, true);
-                Logger.verbose(LogCategory.KERNEL32,
-                    `SetFilePointer: wrote high=0x${newPosHigh.toString(16)} to 0x${lpDistanceToMoveHigh.toString(16)}`);
-            }
-
-            // Success: 0xFFFFFFFF is a valid position in WinAPI; error is determined by GetLastError().
-            System.getInstance().scheduler.setLastError(0);
-            const result = (newPosition >>> 0) & 0xFFFFFFFF;
-
-            // NOTE: File position can be any 32-bit value - no need to check for "stack-like" or "code-like"
-            // SetFilePointer returns a numeric file offset, not a pointer that guest code would dereference
-            Logger.verbose(LogCategory.KERNEL32,
-                `SetFilePointer → 0x${result.toString(16)} (position=${newPosition})`);
-            return result;
-        } catch (error) {
-            Logger.error(LogCategory.KERNEL32, `🚨 SetFilePointer EXCEPTION: ${error} (stack: ${(error as Error).stack})`);
-            System.getInstance().scheduler.setLastError(ERROR_SEEK);
-            return INVALID_HANDLE_VALUE;
-        }
-    };
-
-    // BOOL SetEndOfFile(HANDLE hFile)
-    exports['SetEndOfFile'] = (ctx, mem, args) => {
-        const hFile = args[0] >>> 0;
-        const resourceProvider = System.getInstance().resourceProvider;
-        const fileHandle = resourceProvider.getFileHandle(hFile);
-        if (!fileHandle) {
-            System.getInstance().scheduler.setLastError(ERROR_INVALID_HANDLE);
-            return 0;
-        }
-        const vfsHandle = (fileHandle as FileHandleWrapper).vfsHandle;
-        if (!vfsHandle) {
-            System.getInstance().scheduler.setLastError(ERROR_INVALID_HANDLE);
-            return 0;
-        }
-        const position = vfsHandle.position ?? 0;
-        const vfs = System.getInstance().fileSystem;
-        Logger.log(LogCategory.KERNEL32, `SetEndOfFile(0x${hFile.toString(16)}, "${vfsHandle.path}") at position ${position}`);
-        return (async (): Promise<ThunkResult> => {
-            try {
-                await vfs.truncateAt(vfsHandle.path, position);
-                return { value: 1, stackCleanup: 4 };
-            } catch (error) {
-                Logger.warn(LogCategory.KERNEL32, `SetEndOfFile(0x${hFile.toString(16)}) failed: ${error}`);
-                System.getInstance().scheduler.setLastError(ERROR_ACCESS_DENIED);
-                return { value: 0, stackCleanup: 4 };
-            }
-        })();
-    };
-
-    // _llseek - old 16-bit style file seek wrapper.
-    exports['_llseek'] = (ctx, mem, args) => {
-        const hFile = args[0];
-        const lOffset = args[1] | 0;
-        const iOrigin = args[2] >>> 0;
-
-        const resourceProvider = System.getInstance().resourceProvider;
-        const fileHandle = resourceProvider.getFileHandle(hFile);
-        if (!fileHandle) {
-            System.getInstance().scheduler.setLastError(ERROR_INVALID_HANDLE);
-            return HFILE_ERROR;
-        }
-
-        try {
-            const vfs = System.getInstance().fileSystem;
-            const newPos = vfs.setPosition((fileHandle as FileHandleWrapper).vfsHandle, lOffset, iOrigin);
-            return newPos | 0;
-        } catch {
-            System.getInstance().scheduler.setLastError(ERROR_SEEK);
-            return HFILE_ERROR;
-        }
-    };
-
     // _lread - old file read wrapper.
     exports['_lread'] = (ctx, mem, args) => {
         const hFile = args[0];
@@ -1608,10 +1083,10 @@ const fileIoModule = (() => {
         }
 
         try {
-            const wrapper = fileHandle as FileHandleWrapper;
-            const bytesRead = wrapper.readIntoSync(mem, lpBuffer, uBytes);
+            const { vfsHandle } = fileHandle as FileObject, vfs = System.getInstance().fileSystem;
+            const bytesRead = vfs.readIntoSync(vfsHandle, mem, lpBuffer, uBytes, "park-preferred");
             if (bytesRead === null) {
-                return wrapper.read(uBytes).then(data => {
+                return vfs.read(vfsHandle, uBytes).then(data => {
                     if (data.length > 0 && Mem.writeBytes(lpBuffer, data) !== data.length) {
                         System.getInstance().scheduler.setLastError(ERROR_NOACCESS);
                         return { value: HFILE_ERROR };
@@ -1653,68 +1128,6 @@ const fileIoModule = (() => {
     // _lwrite - the UINT-count form of _hwrite.
     exports['_lwrite'] = (ctx, mem, args) => exports['_hwrite']!(ctx, mem, args);
 
-    exports['GetFileSize'] = (ctx, mem, args) => {
-        const hFile = args[0];
-        const lpFileSizeHigh = args[1];
-
-        const resourceProvider = System.getInstance().resourceProvider;
-        const fileHandle = resourceProvider.getFileHandle(hFile);
-        let filename = "";
-        if (fileHandle) {
-            const vfsHandle = (fileHandle as FileHandleWrapper).vfsHandle;
-            filename = vfsHandle.path || "";
-        }
-
-        Logger.verbose(LogCategory.KERNEL32, `GetFileSize(0x${hFile.toString(16)}, "${filename}")`);
-
-        if (!fileHandle) {
-            return INVALID_HANDLE_VALUE;
-        }
-
-        try {
-            const size = fileHandle.size;
-            Logger.verbose(LogCategory.KERNEL32, `GetFileSize: "${filename}" size=${size} bytes`);
-
-            if (lpFileSizeHigh) {
-                const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-                view.setUint32(lpFileSizeHigh, Math.floor(size / 0x100000000), true);
-            }
-
-            return size & 0xFFFFFFFF;
-        } catch (error) {
-            Logger.error(LogCategory.KERNEL32, `GetFileSize failed: ${error}`);
-            return INVALID_HANDLE_VALUE;
-        }
-    };
-
-    // BOOL GetFileSizeEx(HANDLE hFile, PLARGE_INTEGER lpFileSize)
-    // Unlike GetFileSize there is no in-band error value: the size goes entirely through the
-    // out-param and the BOOL is the only status, so a caller has no reason to sanity-check
-    // what it reads back — it sizes a buffer with it directly.
-    exports['GetFileSizeEx'] = (ctx, mem, args) => {
-        const hFile = args[0];
-        const lpFileSize = args[1] >>> 0;
-
-        const fileHandle = System.getInstance().resourceProvider.getFileHandle(hFile);
-        if (!fileHandle) {
-            System.getInstance().scheduler.setLastError(ERROR_INVALID_HANDLE);
-            return 0; // FALSE
-        }
-        const size = fileHandle.size;
-        if (!lpFileSize
-            || !Mem.writeUint32(lpFileSize, size >>> 0)
-            || !Mem.writeUint32(lpFileSize + 4, Math.floor(size / 0x100000000) >>> 0)) {
-            System.getInstance().scheduler.setLastError(ERROR_INVALID_PARAMETER);
-            return 0; // FALSE
-        }
-
-        const vfsHandle = (fileHandle as FileHandleWrapper).vfsHandle;
-        Logger.verbose(LogCategory.KERNEL32,
-            `GetFileSizeEx(0x${hFile.toString(16)}, "${vfsHandle?.path ?? ''}") -> ${size}`);
-        return 1; // TRUE
-    };
-
-    // CloseHandle is now synchronous - overlay flush is fire-and-forget
     exports['CloseHandle'] = (ctx, mem, args) => {
         const hObject = args[0] >>> 0;
 
@@ -1745,44 +1158,18 @@ const fileIoModule = (() => {
 
         try {
             switch (resource.type) {
-                case 'file_handle':
+                case 'file_handle': {
                     const process = System.getInstance().process;
                     if (process) cancelFileReadEx(process, hObject);
-                    const fileHandle = resource.resource;
-                    const directory = resourceProvider.getDirectoryHandle(hObject);
-                    if (directory) {
-                        closeDirectoryHandle(directory);
-                        resourceProvider.unregisterFileHandle(hObject);
-                        break;
-                    }
-
-                    // Check if this is a console device handle
-                    if (isConsoleDeviceHandle(fileHandle)) {
-                        fileHandle.close(); // Flush buffer and cleanup
-                        resourceProvider.unregisterFileHandle(hObject);
-                        Logger.verbose(LogCategory.KERNEL32, `CloseHandle: closed console device handle 0x${hObject.toString(16)}`);
-                        break;
-                    }
-
-                    // Regular file handle
-                    const vfsHandle = (fileHandle as FileHandleWrapper).vfsHandle;
-                    const filename = vfsHandle.path || "";
-                    if (filename.toLowerCase().endsWith('.bmp')) {
-                        Logger.log(LogCategory.KERNEL32, `CloseHandle BMP: "${filename}" (0x${hObject.toString(16)})`);
-                    } else if (filename.toLowerCase().endsWith('.ini')) {
-                        Logger.log(LogCategory.KERNEL32, `CloseHandle INI: "${filename}" (0x${hObject.toString(16)})`);
-                    } else {
-                        Logger.verbose(LogCategory.KERNEL32, `CloseHandle(0x${hObject.toString(16)})`);
-                    }
-                    // For overlay files, fire-and-forget flush (don't block on async)
-                    // ROM files don't need flush
-                    if (vfsHandle.source === 'overlay') {
-                        const vfs = System.getInstance().fileSystem;
-                        vfs.holdFlush(vfsHandle.path);
-                    }
-                    fileHandle.close();
-                    resourceProvider.unregisterFileHandle(hObject);
+                    const file = resourceProvider.unregisterFileHandle(hObject)!;
+                    if (resourceProvider.hasKernelObjectReference(file)) break; // DuplicateHandle made another handle of it
+                    if (file instanceof FileObject) {
+                        const deletion = closeFile(fileGuest32, file);
+                        if (deletion) return deletion.then<number>(() => 1);
+                    } else if (isConsoleDeviceHandle(file)) file.close();
+                    else closeDirectoryHandle(file);
                     break;
+                }
                 case 'kernel_object': {
                     // Named sync objects (mutex/event/semaphore) persist while >=1 open
                     // handle references them. Decrement the named-object refcount; only
@@ -1828,91 +1215,9 @@ const fileIoModule = (() => {
 
     // _lclose - old file close wrapper.
     exports['_lclose'] = (ctx, mem, args) => {
-        const result = exports['CloseHandle']!(ctx, mem, args);
-        if (typeof result === 'number') {
-            return result ? 0 : HFILE_ERROR;
-        }
-        if (result && typeof result === 'object' && 'value' in result) {
-            const ok = (result as any).value ? 1 : 0;
-            return ok ? 0 : HFILE_ERROR;
-        }
-        return 0;
-    };
-
-    exports['SetFilePointerEx'] = (ctx, mem, args) => {
-        try {
-            const hFile = args[0];
-            const liDistanceToMoveLow = args[1] >>> 0;
-            const liDistanceToMoveHigh = args[2] >>> 0;
-            const lpNewFilePointer = args[3];
-            const dwMoveMethod = args[4];
-
-            const resourceProvider = System.getInstance().resourceProvider;
-            const fileHandle = resourceProvider.getFileHandle(hFile);
-            if (!fileHandle) {
-                System.getInstance().scheduler.setLastError(ERROR_INVALID_HANDLE);
-                return 0; // FALSE
-            }
-
-            if (!mem.buffer || mem.buffer.byteLength === 0) {
-                throw new Error('Memory detached - cannot access buffer');
-            }
-
-            if (shouldLogSetFilePointer(hFile)) {
-                Logger.verbose(
-                    LogCategory.KERNEL32,
-                    `SetFilePointerEx(handle=0x${hFile.toString(16)}, distLow=0x${liDistanceToMoveLow.toString(16)}, distHigh=0x${liDistanceToMoveHigh.toString(16)}, method=${dwMoveMethod}) ` +
-                    `lpNewFilePointer=0x${lpNewFilePointer.toString(16)} ESP=0x${ctx.esp.toString(16)}`
-                );
-            }
-
-            let distance = (BigInt(liDistanceToMoveHigh) << 32n) | BigInt(liDistanceToMoveLow);
-            if (distance & (1n << 63n)) {
-                distance -= 1n << 64n;
-            }
-
-            const vfs = System.getInstance().fileSystem;
-            const vfsHandle = (fileHandle as FileHandleWrapper).vfsHandle;
-            const distNum = Number(distance);
-            if (!Number.isFinite(distNum)) {
-                System.getInstance().scheduler.setLastError(ERROR_INVALID_PARAMETER);
-                return 0;
-            }
-            const newPos = vfs.setPosition(vfsHandle, distNum, dwMoveMethod);
-
-            // Write new position to caller's output variable if provided.
-            // Writing to caller's stack variables (addresses >= ESP) is perfectly legal.
-            if (lpNewFilePointer && lpNewFilePointer + 8 <= mem.length) {
-                const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-                view.setBigInt64(lpNewFilePointer, BigInt(newPos), true);
-            }
-
-            return 1; // TRUE
-        } catch (error) {
-            Logger.error(LogCategory.KERNEL32, `SetFilePointerEx exception: ${error}`);
-            System.getInstance().scheduler.setLastError(ERROR_SEEK);
-            return 0; // FALSE
-        }
-    };
-
-    exports['FlushFileBuffers'] = async (ctx, mem, args) => {
-        const hFile = args[0];
-        const resourceProvider = System.getInstance().resourceProvider;
-        const fileHandle = resourceProvider.getFileHandle(hFile);
-
-        if (!fileHandle) {
-            System.getInstance().scheduler.setLastError(ERROR_INVALID_HANDLE);
-            return 0; // FALSE
-        }
-
-        const vfsHandle = (fileHandle as FileHandleWrapper).vfsHandle;
-        try {
-            await System.getInstance().fileSystem.flushFile(vfsHandle.path);
-            return 1; // TRUE
-        } catch (error) {
-            Logger.error(LogCategory.KERNEL32, `FlushFileBuffers failed: ${error}`);
-            return 0; // FALSE
-        }
+        const closed = exports['CloseHandle']!(ctx, mem, args) as number | Promise<number>;
+        const answer = (done: number) => done ? 0 : HFILE_ERROR;
+        return typeof closed === 'number' ? answer(closed) : closed.then<number>(answer);
     };
 
     // BOOL LockFile(HANDLE hFile, DWORD dwFileOffsetLow, DWORD dwFileOffsetHigh,
@@ -2000,56 +1305,6 @@ const fileIoModule = (() => {
         return 1; // TRUE - success, but no data
     };
 
-    // GetFileInformationByHandle - retrieves file information for a handle
-    exports['GetFileInformationByHandle'] = (ctx, mem, args) => {
-        const hFile = args[0];
-        const lpFileInformation = args[1]; // BY_HANDLE_FILE_INFORMATION (52 bytes)
-
-        Logger.verbose(LogCategory.KERNEL32,
-            `GetFileInformationByHandle(handle=0x${hFile.toString(16)}, lpInfo=0x${lpFileInformation.toString(16)})`);
-
-        if (!lpFileInformation || lpFileInformation + 52 > mem.length) {
-            System.getInstance().scheduler.setLastError(ERROR_INVALID_PARAMETER);
-            return 0; // FALSE
-        }
-
-        const resourceProvider = System.getInstance().resourceProvider;
-        const fileHandle = resourceProvider.getFileHandle(hFile);
-        const directory = resourceProvider.getDirectoryHandle(hFile);
-        if (!fileHandle && !directory) {
-            System.getInstance().scheduler.setLastError(ERROR_INVALID_HANDLE);
-            return 0; // FALSE
-        }
-
-        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        const fileSize = fileHandle?.size ?? 0;
-
-        // BY_HANDLE_FILE_INFORMATION layout:
-        // +0:  dwFileAttributes (DWORD)
-        // +4:  ftCreationTime (FILETIME, 8 bytes)
-        // +12: ftLastAccessTime (FILETIME, 8 bytes)
-        // +20: ftLastWriteTime (FILETIME, 8 bytes)
-        // +28: dwVolumeSerialNumber (DWORD)
-        // +32: nFileSizeHigh (DWORD)
-        // +36: nFileSizeLow (DWORD)
-        // +40: nNumberOfLinks (DWORD)
-        // +44: nFileIndexHigh (DWORD)
-        // +48: nFileIndexLow (DWORD)
-        view.setUint32(lpFileInformation + 0, directory ? FILE_ATTRIBUTE_DIRECTORY : 0x80, true);
-        const { creation, access, write } = handleFileTimes(fileHandle);
-        view.setBigUint64(lpFileInformation + 4, creation, true);
-        view.setBigUint64(lpFileInformation + 12, access, true);
-        view.setBigUint64(lpFileInformation + 20, write, true);
-        view.setUint32(lpFileInformation + 28, 0x12345678, true); // Volume serial
-        view.setUint32(lpFileInformation + 32, (fileSize >>> 0) > 0xFFFFFFFF ? 1 : 0, true); // SizeHigh
-        view.setUint32(lpFileInformation + 36, fileSize >>> 0, true); // SizeLow
-        view.setUint32(lpFileInformation + 40, 1, true);  // nNumberOfLinks
-        view.setUint32(lpFileInformation + 44, 0, true);  // nFileIndexHigh
-        view.setUint32(lpFileInformation + 48, hFile, true); // nFileIndexLow (use handle as unique ID)
-
-        return 1; // TRUE
-    };
-
     // BOOLEAN CreateSymbolicLink{A,W}(LPCTSTR lpSymlinkFileName, LPCTSTR lpTargetFileName, DWORD dwFlags)
     // The VFS has no reparse points, so the process holds no SeCreateSymbolicLinkPrivilege —
     // the position of an unelevated process without Developer Mode, where
@@ -2076,59 +1331,6 @@ const fileIoModule = (() => {
     exports['CreateSymbolicLinkA'] = (_ctx, mem, args) => createSymbolicLink(
         args[0] ? readStringA(mem, args[0]) : null, args[1] ? readStringA(mem, args[1]) : null, args[2]! >>> 0);
 
-    exports['GetFileInformationByHandleEx'] = (ctx, mem, args) => {
-        const hFile = args[0] >>> 0;
-        const infoClass = args[1] >>> 0;
-        const lpBuffer = args[2] >>> 0;
-        const dwBufferSize = args[3] >>> 0;
-
-        const resourceProvider = System.getInstance().resourceProvider;
-        const fileHandle = resourceProvider.getFileHandle(hFile);
-        const directory = resourceProvider.getDirectoryHandle(hFile);
-        if (!fileHandle && !directory) {
-            System.getInstance().scheduler.setLastError(ERROR_INVALID_HANDLE);
-            return 0;
-        }
-
-        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        const fileSize = (fileHandle?.size ?? 0) >>> 0;
-        const { creation, access, write } = handleFileTimes(fileHandle);
-
-        // FileBasicInfo = 0 (40 bytes)
-        if (infoClass === 0) {
-            if (!lpBuffer || dwBufferSize < 40 || lpBuffer + 40 > mem.length) {
-                System.getInstance().scheduler.setLastError(ERROR_INVALID_PARAMETER);
-                return 0;
-            }
-            // FILE_BASIC_INFO: CreationTime(0) LastAccessTime(8) LastWriteTime(16)
-            // ChangeTime(24) FileAttributes(32) — 4 bytes trailing pad to 40.
-            view.setBigUint64(lpBuffer + 0, creation, true);
-            view.setBigUint64(lpBuffer + 8, access, true);
-            view.setBigUint64(lpBuffer + 16, write, true);
-            view.setBigUint64(lpBuffer + 24, write, true); // ChangeTime
-            view.setUint32(lpBuffer + 32, directory ? FILE_ATTRIBUTE_DIRECTORY : 0x80, true);
-            view.setUint32(lpBuffer + 36, 0, true);           // pad
-            return 1;
-        }
-
-        // FileStandardInfo = 1 (24 bytes)
-        if (infoClass === 1) {
-            if (!lpBuffer || dwBufferSize < 24 || lpBuffer + 24 > mem.length) {
-                System.getInstance().scheduler.setLastError(ERROR_INVALID_PARAMETER);
-                return 0;
-            }
-            view.setBigUint64(lpBuffer + 0, BigInt(fileSize), true);
-            view.setBigUint64(lpBuffer + 8, BigInt(fileSize), true);
-            view.setUint32(lpBuffer + 16, 1, true);
-            view.setUint8(lpBuffer + 20, 0);
-            view.setUint8(lpBuffer + 21, directory ? 1 : 0);
-            return 1;
-        }
-
-        System.getInstance().scheduler.setLastError(ERROR_INVALID_PARAMETER);
-        return 0;
-    };
-
     exports['SetFileInformationByHandle'] = () => {
         System.getInstance().scheduler.setLastError(ERROR_INVALID_PARAMETER);
         return 0;
@@ -2141,7 +1343,6 @@ const fileIoModule = (() => {
         readFileLastThread.clear();
         shortReadLogCount = 0;
         sharedHandleLogCount = 0;
-        setFilePointerCallCounts.clear();
     };
 
     return { exports, reset, captureFileMappings, restoreFileMappings };
@@ -2154,6 +1355,7 @@ export function resetFileIoState(): void {
     fileIoModule.reset();
     setFileApisAnsi(true);
     resetChangeNotifications();
+    fileGuest32.sharing.clear();
 }
 
 /**
@@ -2199,8 +1401,10 @@ export function registerFastPathFileIOFunctions(dispatcher: HleDispatcher): void
             distance = (distHigh * 0x100000000) + (lDistanceToMoveLow >>> 0);
         }
 
-        const vfs = System.getInstance().fileSystem;
-        const newPosition = vfs.setPosition(fileHandle.vfsHandle, distance, dwMoveMethod);
+        const newPosition = seekTo(System.getInstance().fileSystem, fileHandle.vfsHandle, distance, dwMoveMethod,
+            lpDistanceToMoveHigh ? Number.MAX_SAFE_INTEGER : 0xffffffff);
+        // The errors, and the position that only the last error tells from one, are the slow path's.
+        if (newPosition < 0 || newPosition >>> 0 === 0xffffffff) return null;
         // Write high 32 bits back if pointer provided
         if (lpDistanceToMoveHigh !== 0 && lpDistanceToMoveHigh + 4 <= mem8.length) {
             const newPosHigh = Math.floor(newPosition / 0x100000000) | 0;
@@ -2209,8 +1413,7 @@ export function registerFastPathFileIOFunctions(dispatcher: HleDispatcher): void
 
         if (ioTraceRing.isEnabled()) ioTraceRing.record('seek', hFile, fileHandle.vfsHandle.path, newPosition, 0, 0);
 
-        System.getInstance().scheduler.setLastError(0);
-        return (newPosition >>> 0) & 0xFFFFFFFF;
+        return newPosition >>> 0;
     });
 
     // =========================================================================
@@ -2246,7 +1449,7 @@ export function registerFastPathFileIOFunctions(dispatcher: HleDispatcher): void
         // Only fast-path for sync reads with valid buffer
         if (lpBuffer + nBytesToRead > mem8.length) return null;
 
-        const bytesRead = fileHandle.readIntoSync(mem8, lpBuffer, nBytesToRead);
+        const bytesRead = System.getInstance().fileSystem.readIntoSync(fileHandle.vfsHandle, mem8, lpBuffer, nBytesToRead, "park-preferred");
         if (bytesRead === null) return null; // needs async, fallthrough to slow path
         if (ioTraceRing.isEnabled()) ioTraceRing.record('read', hFile, fileHandle.vfsHandle.path, fileHandle.vfsHandle.position - bytesRead, nBytesToRead, bytesRead);
         if (LARGE_IO_TRACE_ENABLED) traceLargeRead(

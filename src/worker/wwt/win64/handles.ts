@@ -1,7 +1,8 @@
 import { SystemResourceProvider } from "../../core/resources/system-resource-provider";
 import { namedObjects } from "../../modules/kernel32/named-objects";
 
-interface Win64Object { kind: string; data?: unknown; close?(): void }
+/** `close` runs with the last handle. CloseHandle waits for the work that it returns. */
+interface Win64Object { kind: string; data?: unknown; close?(): Promise<unknown> | void }
 
 /** Handles of the running AMD64 process, in the kernel handle table that i386 programs use too. */
 export class Win64Handles {
@@ -18,7 +19,7 @@ export class Win64Handles {
         return handle;
     }
 
-    create(kind: string, data: unknown, close?: () => void): number {
+    create(kind: string, data: unknown, close?: Win64Object["close"]): number {
         return this.add({ kind, data, close });
     }
 
@@ -30,19 +31,18 @@ export class Win64Handles {
         return object?.kind === kind ? object.data as T : undefined;
     }
 
-    close(handle: number | bigint): boolean {
+    close(handle: number | bigint): boolean | Promise<unknown> {
         const object = this.at(handle), value = Number(handle);
         if (!object) return false;
         // Every open of a named object returned this one handle.
         if (namedObjects.releaseByHandle(value) === "still-open") return true;
         this.own.delete(value);
         this.table.unregisterKernelObject(value);
-        object.close?.();
-        return true;
+        return object.close?.() ?? true;
     }
 
     dispose(): void {
-        for (const handle of this.own) this.close(handle);
+        for (const handle of this.own) void this.close(handle);
     }
 
     get count() { return this.own.size; }
