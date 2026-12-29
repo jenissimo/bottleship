@@ -529,6 +529,13 @@ async function createActivationContext(
     const assemblies = manifestXml ? parseManifestDependencies(manifestXml) : [];
     const assemblyKeys = assemblies.map(buildAssemblyKey);
     const dllRedirects = assembliesToRedirects(assemblies);
+    for (const asm of assemblies) {
+        for (const { name, path } of await System.getInstance().process?.loader?.sideBySideFiles(asm) ?? []) {
+            const known = dllRedirects.find(entry => entry.dllBaseName === name);
+            if (known) known.redirectPath = path;
+            else dllRedirects.push({ dllBaseName: name, redirectPath: path, guestBlob: 0, guestBlobSize: 0 });
+        }
+    }
 
     const guestHeader = allocGuest(8);
     if (!guestHeader) {

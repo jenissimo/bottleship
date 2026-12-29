@@ -45,7 +45,7 @@ import { applyBaseRelocations } from './pe-relocations';
 import { nameOrdinalImports, readExportNameDirectory, shippedExportNames } from './pe-export-names';
 import { normalizeDllBaseName, resolveThunkedDllAlias } from './dll-aliases';
 import { dllSearchDirectories } from './dll-search-order';
-import { SideBySideAssemblies, readManifestBeside, readManifestFromModule } from './side-by-side';
+import { SideBySideAssemblies, readManifestBeside, readManifestFromModule, type AssemblyIdentity } from './side-by-side';
 
 export interface LoadedModule {
     baseAddress: number;
@@ -1485,6 +1485,11 @@ export class PELoader {
     private bindManifest(manifestXml: string | null | undefined, imagePath: string): void {
         if (!manifestXml || !this.vfs) return;
         this.sideBySide.add(manifestXml, imagePath.slice(0, imagePath.lastIndexOf('\\') + 1), this.vfs);
+    }
+
+    /** Every DLL of the installed assembly a bound manifest names. */
+    async sideBySideFiles(asm: AssemblyIdentity): Promise<Array<{ name: string; path: string }>> {
+        return this.vfs ? this.sideBySide.installedFiles(asm, this.vfs) : [];
     }
 
     /** The shipped file a manifest redirects this DLL name to, or null. */
