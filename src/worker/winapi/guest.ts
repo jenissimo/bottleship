@@ -5,6 +5,7 @@
  */
 import { decodeAnsi } from "../core/memory/ansi-text";
 import type { Scheduler } from "../core/scheduler/scheduler";
+import { encodeAnsi } from "../modules/codepage-utils";
 import type { PointerSize } from "./struct";
 
 /**
@@ -50,6 +51,8 @@ export interface Guest {
     readonly kernel: GuestKernel;
     /** Logical processors of the machine that the program sees. */
     readonly processors: number;
+    /** The upper half of a result with the letter m. Nobody reads it on i386. */
+    upper: number;
     /** Waits for the objects as WaitForMultipleObjectsEx does: the answer, or PARKED. */
     wait(handles: number[], all: boolean, timeoutMs: number, alertable: boolean): number;
     /** Parks the calling thread until `event` hands it the critical section, or lets it try again (see handsSectionsOver). */
@@ -64,7 +67,8 @@ export const PARKED = Number.MIN_SAFE_INTEGER;
  * a colon and the letter of the result:
  *   p pointer or SIZE_T, h handle, u unsigned 32 bits (also BOOL), i signed 32 bits,
  *   m WPARAM or LPARAM, which can be any 64 bits: the function gets the lower half and the upper
- *     half as two parameters. The upper one is 0 on i386.
+ *     half as two parameters. The upper one is 0 on i386. As the result it returns the lower half and
+ *     leaves the upper one in guest.upper.
  * Win64 needs it. The upper half of a register is undefined for a 32-bit argument, and a handle is
  * returned sign-extended.
  */
@@ -72,7 +76,9 @@ export type SharedExport<G extends Guest = Guest> = readonly [signature: string,
 export type SharedExports<G extends Guest = Guest> = Readonly<Record<string, SharedExport<G>>>;
 
 /** The A and W variants of a function that differ only in how they read text. */
-export function ansiAndWide(name: string, signature: string, run: (wide: boolean) => SharedExport[1]): SharedExports {
+export function ansiAndWide<G extends Guest = Guest, Result = number>(
+    name: string, signature: string, run: (wide: boolean) => (guest: G, ...args: number[]) => Result,
+): Record<string, readonly [signature: string, run: (guest: G, ...args: number[]) => Result]> {
     return { [name + "A"]: [signature, run(false)], [name + "W"]: [signature, run(true)] };
 }
 
@@ -140,4 +146,16 @@ export function readText(memory: GuestMemory, address: number, wide: boolean, li
     let text = "";
     for (let i = 0; i < bytes.length; i += 2) text += String.fromCharCode(bytes[i]! | bytes[i + 1]! << 8);
     return text;
+}
+
+/** Zero-terminated text, cut where the buffer of `capacity` characters ends. Returns how many there are before the zero. */
+export function writeText(memory: GuestMemory, address: number, capacity: number, text: string, wide: boolean): number {
+    const ansi = wide ? undefined : encodeAnsi(text), length = Math.min((ansi ?? text).length, capacity - 1);
+    if (length < 0 || !memory.usable(address, (length + 1) * (wide ? 2 : 1))) return 0;
+    const to = memory.data();
+    for (let i = 0; i <= length; ++i) {
+        if (ansi) to.setUint8(address + i, i < length ? ansi[i]! : 0);
+        else to.setUint16(address + i * 2, i < length ? text.charCodeAt(i) : 0, true);
+    }
+    return length;
 }

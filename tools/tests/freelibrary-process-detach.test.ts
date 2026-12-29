@@ -5,6 +5,8 @@ import { exports as api, freeLibraryWithoutDetach } from "../../src/worker/modul
 
 const BASE = 0x24000000;
 const ENTRY_RVA = 0x13a4;
+// The loader calls DllMain through a routine of its own; its first argument is the entry point.
+const GUARD = 0x21000000;
 
 async function cycle(initialized: boolean, viaCallbackReturn = false) {
     const system = System.getInstance();
@@ -26,7 +28,7 @@ async function cycle(initialized: boolean, viaCallbackReturn = false) {
         abandonSuspendedFrame: () => true,
     };
     const loader = { peekLoadDll: () => ({ kind: "io" }), loadDll: async () => { registry.register(mod); return mod; }, getPendingDllInits: () => [] };
-    system.process = { moduleRegistry: registry, loader, resetGeneration: 0, dispatcher: { callbackManager } } as never;
+    system.process = { moduleRegistry: registry, loader, resetGeneration: 0, dispatcher: { callbackManager }, thunkGenerator: { getDataExportAddress: () => GUARD } } as never;
     const mem = new Uint8Array(0x1000);
     const name = "unzdll.dll";
     for (let i = 0; i < name.length; i++) mem[0x100 + i] = name.charCodeAt(i);
@@ -51,7 +53,7 @@ test("the last FreeLibrary of an attached DLL runs DllMain(DLL_PROCESS_DETACH)",
     expect(registered).toBeUndefined();
     expect(result.value).toBe(1);
     expect(result.suspendedForCallback).toBe(true);
-    expect(calls).toEqual([{ fn: BASE + ENTRY_RVA, args: [BASE, 0, 0], frame: 77 }]);
+    expect(calls).toEqual([{ fn: GUARD, args: [BASE + ENTRY_RVA, BASE, 0, 0], frame: 77 }]);
 });
 
 test("a DLL whose DllMain never ran is unloaded without a detach call", async () => {

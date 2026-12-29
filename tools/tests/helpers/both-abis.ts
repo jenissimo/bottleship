@@ -12,7 +12,7 @@ import type { ThunkImplementation } from "../../../src/worker/core/thunking/thun
 import { exports as heap32 } from "../../../src/worker/modules/kernel32/memory";
 import { exports as sync } from "../../../src/worker/modules/kernel32/sync";
 import { resetDpiAwareness } from "../../../src/worker/modules/user32/dpi-awareness";
-import { createClassExports } from "../../../src/worker/modules/user32/class";
+import { resetUser32Classes } from "../../../src/worker/modules/user32/class";
 import { createMessageExports } from "../../../src/worker/modules/user32/message";
 import { resetUser32SharedState } from "../../../src/worker/modules/user32/shared-state";
 import { createWindowExports } from "../../../src/worker/modules/user32/window";
@@ -48,6 +48,8 @@ export type Procedure = (heard: Heard) => number | void;
 export interface WindowOptions {
     /** Without one the window is a control of the system. */
     readonly procedure?: Procedure;
+    /** With a procedure of a class that RegisterClassW has made, so all of its text is UTF-16. */
+    readonly wide?: boolean;
     readonly style?: number; readonly exStyle?: number; readonly parent?: number; readonly id?: number;
     readonly x?: number; readonly y?: number; readonly width?: number; readonly height?: number;
 }
@@ -59,6 +61,8 @@ export interface GuestRig {
     readonly windows: WindowManager;
     /** A kernel32 or user32 call of the first thread. Negative arguments are sign-extended. */
     call(name: string, ...args: number[]): number;
+    /** `call` for a function that returns a pointer: `call` tells only the lower half. */
+    pointer(name: string, ...args: number[]): number;
     lastError(): number;
     /** Zeroed memory, or a copy of `bytes`. */
     data(bytes: number | ArrayLike<number>): number;
@@ -83,34 +87,39 @@ function desktop(threadId: () => number) {
 
 const WS_POPUP = 0x80000000;
 
+/** Extra bytes of every window with a procedure. */
+export const EXTRA_BYTES = 18;
+
 /** The procedures of the windows of one guest, all behind one guest address. */
 class Procedures {
-    private readonly ofWindow = new Map<number, Procedure>();
-    private creating: Procedure | undefined;
-    private registered = false;
+    private readonly ofWindow = new Map<number, Pick<WindowOptions, "procedure" | "wide">>();
+    private creating: Pick<WindowOptions, "procedure" | "wide"> = {};
+    private readonly registered = new Set<string>();
 
     constructor(private readonly address: number, private readonly pointerSize: 4 | 8) {}
 
     answer(rig: GuestRig, heard: Heard): number {
-        const answer = (this.ofWindow.get(heard.hwnd) ?? this.creating)?.(heard);
-        return typeof answer === "number" ? answer : rig.call("DefWindowProcA", heard.hwnd, heard.message, heard.wParam, heard.lParam);
+        const { procedure, wide } = this.ofWindow.get(heard.hwnd) ?? this.creating, answer = procedure?.(heard);
+        return typeof answer === "number" ? answer : rig.call(wide ? "DefWindowProcW" : "DefWindowProcA", heard.hwnd, heard.message, heard.wParam, heard.lParam);
     }
 
     /** `Static` needs no procedure and no registration on either ABI. */
-    create(rig: GuestRig, { procedure, style = WS_POPUP, exStyle = 0, parent = 0, id = 0, x = 0, y = 0, width = 10, height = 10 }: WindowOptions = {}): number {
-        const name = rig.data([...new TextEncoder().encode(procedure ? "Listening" : "Static"), 0]);
-        if (procedure && !this.registered) {
+    create(rig: GuestRig, { procedure, wide = false, style = WS_POPUP, exStyle = 0, parent = 0, id = 0, x = 0, y = 0, width = 10, height = 10 }: WindowOptions = {}): number {
+        const kind = wide ? "W" : "A", className = !procedure ? "Static" : wide ? "ListeningW" : "Listening";
+        const name = rig.data([...className, "\0"].flatMap(char => wide ? [char.charCodeAt(0), 0] : char.charCodeAt(0)));
+        if (procedure && !this.registered.has(className)) {
             const { memory } = rig, windowClass = rig.data(72);
             memory.setPointer(windowClass + this.pointerSize, this.address);
+            memory.setU32(windowClass + (this.pointerSize === 4 ? 12 : 20), EXTRA_BYTES);
             memory.setPointer(windowClass + (this.pointerSize === 4 ? 36 : 64), name);
-            rig.call("RegisterClassA", windowClass);
-            this.registered = true;
+            rig.call("RegisterClass" + kind, windowClass);
+            this.registered.add(className);
         }
-        this.creating = procedure;
-        const hwnd = rig.call("CreateWindowExA", exStyle, name, 0, style, x, y, width, height, parent, id, 0, 0);
-        this.creating = undefined;
+        this.creating = { procedure, wide };
+        const hwnd = rig.call("CreateWindowEx" + kind, exStyle, name, 0, style, x, y, width, height, parent, id, 0, 0);
+        this.creating = {};
         if (hwnd === 0) throw new Error("CreateWindowEx");
-        if (procedure) this.ofWindow.set(hwnd, procedure);
+        if (procedure) this.ofWindow.set(hwnd, { procedure, wide });
         return hwnd;
     }
 }
@@ -133,6 +142,8 @@ function i386(): GuestRig {
     const alloc = (bytes: number) => {
         const at = heapTop;
         heapTop += (bytes + 15) & ~15;
+        // Nobody has cleared it.
+        mem.fill(0xcd, at, heapTop);
         blocks.set(at, bytes);
         return at;
     };
@@ -157,7 +168,7 @@ function i386(): GuestRig {
     const { windowManager: windows } = Object.assign(system, desktop(() => (sched as any).currentThreadId));
     installUser32WindowObservers(windows);
     sched.onThreadTerminated = tid => windows.threadEnded(tid);
-    const handlers = { ...HANDLERS32, ...createMessageExports(), ...createClassExports(), ...createWindowExports() };
+    const handlers = { ...HANDLERS32, ...createMessageExports(), ...createWindowExports() };
     const procedures = new Procedures(0x00405000, 4);
     const espOf = (id: number) => 0x1000 + id * 0x100 - depth * 0x10;
     const add = (id: number, state: ThreadState) => {
@@ -200,6 +211,7 @@ function i386(): GuestRig {
             if (result === undefined) throw new Error(`${name} parked the first thread`);
             return result;
         },
+        pointer(name, ...args) { return this.call(name, ...args); },
         lastError: () => threads.get(1)!.lastError,
         data(bytes) {
             const at = next, length = typeof bytes === "number" ? bytes : bytes.length;
@@ -225,7 +237,7 @@ function i386(): GuestRig {
 }
 
 const compiler = await WwtCompiler.fromBytes(await Bun.file("public/wwt-provider/wwt_abi11.wasm").arrayBuffer(), "fast");
-const BASE = 0x400000n, PEER = 0x40, JUMP = 0x50, PROCEDURE = BASE + 0x1060n;
+const BASE = 0x400000n, PEER = 0x40, JUMP = 0x50, PROCEDURE = BASE + 0x1060n, RETURN = BASE + 0x1010n;
 
 function amd64(): GuestRig {
     const machine = new Win64Machine(compiler, { memory64: false, guestMiB: 16, nativeMiB: 8 });
@@ -276,10 +288,14 @@ function amd64(): GuestRig {
     const procedures = new Procedures(Number(PROCEDURE), 8);
     const invoke = (rig: GuestRig, name: string, args: bigint[]) => {
         const saved = Array.from({ length: 16 }, (_, i) => call.reg(i));
-        call.enter(BASE + 0x1010n, call.rsp - 0x400n, args);
+        call.enter(RETURN, call.rsp - 0x400n, args);
         try {
             let next = imports.dispatch(call, find(name));
-            while (next === PROCEDURE) {
+            while (next !== RETURN) {
+                if (next !== PROCEDURE) {
+                    next = imports.dispatch(call, next);
+                    continue;
+                }
                 const back = memory.u64(call.rsp);
                 const answer = procedures.answer(rig, { hwnd: call.u32(0), message: call.u32(1), wParam: call.ptr(2), lParam: call.ptr(3) });
                 call.setReg(0, word(answer));
@@ -295,6 +311,7 @@ function amd64(): GuestRig {
     return {
         memory, kernel: threads, me: main.tid, windows,
         call(name, ...args) { return Number(BigInt.asUintN(32, invoke(this, name, args.map(word)))); },
+        pointer(name, ...args) { return Number(invoke(this, name, args.map(word))); },
         lastError: () => memory.u32(call.teb + 0x68n),
         data(bytes) {
             const at = memory.allocate(typeof bytes === "number" ? bytes : bytes.length);
@@ -331,6 +348,7 @@ export function guestRigs(): readonly (readonly [string, () => GuestRig])[] {
         // One worker runs one program, so these are the state of the module.
         resetUser32SharedState();
         resetUserAtoms();
+        resetUser32Classes();
         resetDpiAwareness();
         const rig = create();
         live.push(rig);

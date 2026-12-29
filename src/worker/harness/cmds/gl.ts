@@ -30,8 +30,11 @@ import {
     CI_STENCIL_ZFAIL, CI_STENCIL_ZPASS, CI_STENCIL_WRITE_MASK, CF_ALPHA_REF,
     DF_BLEND, DF_ALPHA_TEST, DF_STENCIL_TEST, DF_DEPTH_TEST, DF_DEPTH_MASK, DF_FOG,
     DF_COLOR_MASK_R, DF_COLOR_MASK_G, DF_COLOR_MASK_B, DF_COLOR_MASK_A,
+    CI_PROGRAM_PIPELINE, CI_PROGRAM_FIRST, CI_PROGRAM_COUNT, CI_PROGRAM_BASE, CI_PROGRAM_INSTANCES, CI_PROGRAM_INDEX_BUFFER,
+    CI_PROGRAM_INDEX_SIZE, CI_PROGRAM_LINKS, CI_PROGRAM_TEXTURE_COUNT, CI_PROGRAM_TEXTURES,
 } from "../../modules/opengl32/context";
-import { armGLFrameCapture, cancelGLFrameCapture, takeGLFrameCapture, summarizeGLComponents, type GLFrameCaptureOptions } from "../../modules/opengl32/frame-capture";
+import { PipelineWord, TOPOLOGIES } from "../../modules/opengl32/pipeline-key";
+import { armGLFrameCapture, cancelGLFrameCapture, takeGLFrameCapture, summarizeGLComponents, type GLFrameCapture, type GLFrameCaptureOptions } from "../../modules/opengl32/frame-capture";
 import type { OpenGLContext, GLTextureObject } from "../../modules/opengl32/context";
 import { armGLWorkDigest, readGLWorkDigest, offGLWorkDigest, type GLWorkOptions } from "../../modules/opengl32/work-digest";
 
@@ -107,6 +110,21 @@ export function describeGLDrawPacket(I: Int32Array, F: Float32Array, i: number, 
     };
 }
 
+/** Render passes of a captured frame, and how many of them exist only because a rectangle of a texture changed. */
+export function countGLPasses({ count, i32, textureChanges }: Pick<GLFrameCapture, "count" | "i32" | "textureChanges">): { all: number; afterRectangles: number } {
+    const rectangles = new Set(textureChanges.filter(({ rectangle }) => rectangle).map(({ at }) => at));
+    let all = 0, afterRectangles = 0, open = false;
+    for (let k = 0; k < count; k++) {
+        const type = i32[k * CMD_I32 + CI_TYPE];
+        if (type === GLDrawCommandType.CLEAR || type === GLDrawCommandType.COPY_TEX_IMAGE) { all++; open = false; continue; }
+        if (type !== GLDrawCommandType.DRAW && type !== GLDrawCommandType.PROGRAM_DRAW) continue;
+        if (open && rectangles.has(k)) { afterRectangles++; open = false; }
+        if (!open) all++;
+        open = true;
+    }
+    return { all, afterRectangles };
+}
+
 export function registerGlCommands(svc: HarnessService): void {
     /** Absolute GL guest-present window; engine demo frames are an independent oracle. */
     svc.register("glWorkDigest", (args) => {
@@ -139,6 +157,19 @@ export function registerGlCommands(svc: HarnessService): void {
             if (type === GLDrawCommandType.VIEWPORT) { commands.push({ k, cmd: "VIEWPORT", vp }); continue; }
             if (type === GLDrawCommandType.SCISSOR) {
                 commands.push({ k, cmd: "SCISSOR", scissor: [I[i + CI_SCISSOR_X], I[i + CI_SCISSOR_Y], I[i + CI_SCISSOR_W], I[i + CI_SCISSOR_H]] });
+                continue;
+            }
+            if (type === GLDrawCommandType.PROGRAM_DRAW) {
+                const pipeline = cap.pipelines.get(I[i + CI_PROGRAM_PIPELINE]);
+                commands.push({
+                    k, cmd: "PROGRAM_DRAW", program: pipeline?.[PipelineWord.PROGRAM], topology: TOPOLOGIES[pipeline?.[PipelineWord.TOPOLOGY] ?? -1],
+                    first: I[i + CI_PROGRAM_FIRST], count: I[i + CI_PROGRAM_COUNT], baseVertex: I[i + CI_PROGRAM_BASE], instances: I[i + CI_PROGRAM_INSTANCES],
+                    indexBuffer: I[i + CI_PROGRAM_INDEX_BUFFER], indexSize: I[i + CI_PROGRAM_INDEX_SIZE], flags: "0x" + (I[i + CI_FLAGS] >>> 0).toString(16),
+                    pipeline: pipeline && [...pipeline],
+                    // Buffer and offset of every vertex stream and uniform block, then the textures.
+                    links: [...cap.links.subarray(I[i + CI_PROGRAM_LINKS], I[i + CI_PROGRAM_TEXTURES] + I[i + CI_PROGRAM_TEXTURE_COUNT])],
+                    vp, scissor: [I[i + CI_SCISSOR_X], I[i + CI_SCISSOR_Y], I[i + CI_SCISSOR_W], I[i + CI_SCISSOR_H]],
+                });
                 continue;
             }
             if (type === GLDrawCommandType.COPY_TEX_IMAGE) { commands.push({ k, cmd: "COPY_TEX_IMAGE", texId: I[i + CI_COPY_TEX_ID] }); continue; }
@@ -193,6 +224,7 @@ export function registerGlCommands(svc: HarnessService): void {
             render: space ? [space.renderW, space.renderH] : null,
             internalScale: space ? Math.round(space.scale * 1000) / 1000 : null,
             count: cap.count, commands,
+            passes: countGLPasses(cap), textureChanges: cap.textureChanges,
             drawEmissions: cap.drawEmissions,
             emissionCoverage: cap.emissionCoverage,
         };

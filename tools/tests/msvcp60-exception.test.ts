@@ -3,7 +3,7 @@ import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { ThunkGenerator } from "../../src/worker/core/thunking/thunk-generator";
 import { Msvcp60 } from "../../src/worker/modules/msvcp60";
 import { Msvcrt } from "../../src/worker/modules/msvcrt";
-import { vc6ExceptionCtor, vc6ExceptionCopy, vc6ExceptionDtor, vc6ExceptionDelete, vc6ExceptionWhat } from "../../src/worker/modules/crt-cpp-exception-vc6";
+import { exceptionConstruct, exceptionCopy, exceptionDelete, exceptionDestroy, exceptionWhat } from "../../src/worker/modules/crt-cpp-exception";
 import type { CppStringHeap } from "../../src/worker/modules/crt-cppstring-vc6";
 
 let mem: Uint8Array;
@@ -27,45 +27,48 @@ describe("VC6 bad_cast storage, virtual methods and caller ABI", () => {
     test("ctor writes 12 bytes, copies the borrowed message and dtor frees only that copy", () => {
         mem.fill(0xaa, 0x1fc, 0x210);
         str(0x100, "bad cast message");
-        expect(vc6ExceptionCtor(0x200, 0x100, 0x800, heap)).toBe(0x200);
+        expect(exceptionConstruct(0x200, 0x100, 0x800, heap)).toBe(0x200);
         const name = Mem.readUint32(0x204)!;
         expect(name).not.toBe(0x100);
         expect(read(name)).toBe("bad cast message");
         expect(Mem.readUint32(0x208)).toBe(1);
         expect(Mem.readUint32(0x1fc)).toBe(0xaaaaaaaa);
         expect(Mem.readUint32(0x20c)).toBe(0xaaaaaaaa);
-        vc6ExceptionDtor(0x200, 0x900, heap);
+        exceptionDestroy(0x200, 0x900, heap);
         expect(freed).toEqual([name]);
         expect(Mem.readUint32(0x200)).toBe(0x900);
     });
 
     test("copying owned names deep-copies while borrowed names retain ownership", () => {
         str(0x100, "bad cast");
-        vc6ExceptionCtor(0x200, 0x100, 0x800, heap);
-        vc6ExceptionCopy(0x220, 0x200, 0x800, heap);
+        exceptionConstruct(0x200, 0x100, 0x800, heap);
+        exceptionCopy(0x220, 0x200, 0x800, heap);
         expect(Mem.readUint32(0x224)).not.toBe(Mem.readUint32(0x204));
         expect(read(Mem.readUint32(0x224)!)).toBe("bad cast");
         Mem.writeUint32(0x208, 0);
-        vc6ExceptionCopy(0x240, 0x200, 0x800, heap);
+        exceptionCopy(0x240, 0x200, 0x800, heap);
         expect(Mem.readUint32(0x244)).toBe(Mem.readUint32(0x204));
         expect(Mem.readUint32(0x248)).toBe(0);
-        vc6ExceptionDtor(0x240, 0x900, heap);
+        exceptionDestroy(0x240, 0x900, heap);
         expect(freed).toEqual([]);
     });
 
     test("deleting destructor handles scalar flags and reverse-order array cookies", () => {
         str(0x100, "x");
-        vc6ExceptionCtor(0x200, 0x100, 0x800, heap);
+        exceptionConstruct(0x200, 0x100, 0x800, heap);
         const scalarName = Mem.readUint32(0x204)!;
-        vc6ExceptionDelete(0x200, 1, 0x900, heap);
+        exceptionDelete(0x200, 1, 0x900, heap);
         expect(freed).toEqual([scalarName, 0x200]);
         freed = [];
         Mem.writeUint32(0x2fc, 2);
-        vc6ExceptionCtor(0x300, 0x100, 0x800, heap);
-        vc6ExceptionCtor(0x30c, 0x100, 0x800, heap);
+        exceptionConstruct(0x300, 0x100, 0x800, heap);
+        exceptionConstruct(0x30c, 0x100, 0x800, heap);
         const n1 = Mem.readUint32(0x304)!, n2 = Mem.readUint32(0x310)!;
-        vc6ExceptionDelete(0x300, 2, 0x900, heap);
+        exceptionDelete(0x300, 3, 0x900, heap);
         expect(freed).toEqual([n2, n1, 0x2fc]);
+        freed = [];
+        exceptionDelete(0x300, 2, 0x900, heap);
+        expect(freed).toEqual([]);
     });
 
     test("module publishes data vtable with real thiscall stubs, including after rebind", () => {
@@ -114,9 +117,7 @@ describe("VC6 bad_cast storage, virtual methods and caller ABI", () => {
         expect(run("??4bad_cast@std@@QAEAAV01@ABV01@@Z", 0x240)).toBe(0x200);
         expect(read(Mem.readUint32(0x204)!)).toBe("assigned");
         expect(Mem.readUint32(0x204)).not.toBe(sourceName);
-        // As in Wine's msvcp60, assignment runs the base dtor and copy and leaves the base
-        // vtable in place (Wine's observed behavior; not checked against a native DLL).
-        expect(Mem.readUint32(0x200)).not.toBe(vtable);
+        expect(Mem.readUint32(0x200)).toBe(vtable);
         const beforeSelf = Mem.readUint32(0x204), freesBeforeSelf = freed.length;
         run("??4bad_cast@std@@QAEAAV01@ABV01@@Z", 0x200);
         expect(Mem.readUint32(0x204)).toBe(beforeSelf);
@@ -138,45 +139,45 @@ describe("VC6 bad_cast storage, virtual methods and caller ABI", () => {
     test("inaccessible exception source and message throw without publishing a fake empty object", () => {
         mem.fill(0xa5, 0x200, 0x20c);
         Mem.bind(() => mem, (p,n) => p >= 0x100 && p+n <= mem.length && (p+n <= 0x500 || p >= 0x600));
-        expect(() => vc6ExceptionCopy(0x200, 0x500, 0x800, heap)).toThrow("invalid guest read");
-        expect(() => vc6ExceptionCtor(0x200, 0x500, 0x800, heap)).toThrow("invalid guest read");
-        expect(() => vc6ExceptionWhat(0x500, 0x700)).toThrow("invalid guest read");
+        expect(() => exceptionCopy(0x200, 0x500, 0x800, heap)).toThrow("invalid guest read");
+        expect(() => exceptionConstruct(0x200, 0x500, 0x800, heap)).toThrow("invalid guest read");
+        expect(() => exceptionWhat(0x500, 0x700)).toThrow("invalid guest read");
         expect(mem.slice(0x200, 0x20c)).toEqual(new Uint8Array(12).fill(0xa5));
         expect(next).toBe(0x4000);
         Mem.bind(() => mem);
         mem[mem.length-1] = 0x41;
-        expect(() => vc6ExceptionCopy(0x200, mem.length-4, 0x800, heap)).toThrow("invalid guest range");
-        expect(() => vc6ExceptionCtor(0x200, mem.length-1, 0x800, heap)).toThrow("invalid guest range");
+        expect(() => exceptionCopy(0x200, mem.length-4, 0x800, heap)).toThrow("invalid guest range");
+        expect(() => exceptionConstruct(0x200, mem.length-1, 0x800, heap)).toThrow("invalid guest range");
     });
 
     test("rejected exception object writes throw and free unpublished message allocations", () => {
         str(0x100, "x");
         mem.fill(0xa5, 0x200, 0x20c);
         Mem.bind(() => mem, (p,n,perms) => !perms.includes("w") || p+n <= 0x200 || p >= 0x300);
-        expect(() => vc6ExceptionCtor(0x200, 0x100, 0x800, heap)).toThrow("invalid guest write");
+        expect(() => exceptionConstruct(0x200, 0x100, 0x800, heap)).toThrow("invalid guest write");
         expect(freed).toEqual([0x4000]);
         expect(mem.slice(0x200, 0x20c)).toEqual(new Uint8Array(12).fill(0xa5));
         // Borrowed names do not allocate, but their destination still must be writable.
         Mem.writeUint32(0x304, 0x100);
-        expect(() => vc6ExceptionCopy(0x200, 0x300, 0x800, heap)).toThrow("invalid guest write");
+        expect(() => exceptionCopy(0x200, 0x300, 0x800, heap)).toThrow("invalid guest write");
         expect(freed).toEqual([0x4000]);
     });
 
     test("rejected message storage and destructor writes cannot free or publish the wrong object", () => {
         str(0x100, "x");
         Mem.bind(() => mem, (p,n,perms) => !perms.includes("w") || p+n <= 0x4000);
-        expect(() => vc6ExceptionCtor(0x200, 0x100, 0x800, heap)).toThrow("invalid guest write");
+        expect(() => exceptionConstruct(0x200, 0x100, 0x800, heap)).toThrow("invalid guest write");
         expect(freed).toEqual([0x4000]);
         expect(Mem.readUint32(0x200)).toBe(0);
         Mem.bind(() => mem);
-        vc6ExceptionCtor(0x200, 0x100, 0x800, heap);
+        exceptionConstruct(0x200, 0x100, 0x800, heap);
         freed = [];
         Mem.bind(() => mem, (p,n,perms) => !perms.includes("w") || p+n <= 0x200 || p >= 0x300);
-        expect(() => vc6ExceptionDtor(0x200, 0x900, heap)).toThrow("invalid guest write");
+        expect(() => exceptionDestroy(0x200, 0x900, heap)).toThrow("invalid guest write");
         expect(freed).toEqual([]);
         expect(Mem.readUint32(0x200)).toBe(0x800);
         Mem.writeUint32(mem.length - 4, 1);
-        expect(() => vc6ExceptionDelete(mem.length, 2, 0x900, heap)).toThrow("invalid guest range");
+        expect(() => exceptionDelete(mem.length, 2, 0x900, heap)).toThrow("invalid guest range");
     });
 });
 

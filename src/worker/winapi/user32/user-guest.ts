@@ -7,6 +7,8 @@ import type { Guest } from "../guest";
 export interface UserGuest extends Guest {
     readonly windows: WindowManager;
     readonly input: InputManager;
+    /** The module of the program itself. */
+    mainModule(): number;
     /** GlobalFree of the program's own heap. */
     freeGlobal(handle: number): void;
 }
@@ -21,6 +23,8 @@ export interface WindowScreen {
     placed(window: WindowInfo, change: WindowChange): void;
     /** The program has heard of the change. The update region is owed a WM_PAINT. */
     paint(window: WindowInfo, appears: boolean): void;
+    /** DefWindowProc keeps a new text for the window. */
+    rename(window: WindowInfo, text: string): void;
     /** What the host shows of the desktop may have changed. */
     refresh(): void;
 }
@@ -30,6 +34,10 @@ export interface WindowGuest extends UserGuest {
     readonly screen: WindowScreen;
     /** Whether a procedure of the program gets the messages of the window. */
     receives(hwnd: number): boolean;
+    /** The procedure of the window as a caller of the A or the W function sees it. It can be one of ours. */
+    procedureOf(window: WindowInfo, wide: boolean): number;
+    /** Gives the window another procedure, or back what `procedureOf` has told. */
+    subclass(window: WindowInfo, procedure: number): void;
     /** Memory that the program can read, or 0. */
     allocate(size: number): number;
     release(address: number): void;

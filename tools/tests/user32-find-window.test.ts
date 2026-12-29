@@ -3,7 +3,7 @@ import { System } from "../../src/worker/core/system";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { WindowManager } from "../../src/worker/runtime/windowing/window-manager";
 import { windows, type WindowInfo } from "../../src/worker/modules/user32/shared-state";
-import { createClassExports, captureUser32Classes, restoreUser32Classes } from "../../src/worker/modules/user32/class";
+import { captureUser32Classes, restoreUser32Classes } from "../../src/worker/modules/user32/class";
 import { createWindowExports } from "../../src/worker/modules/user32/window";
 import { registerWindowQueryExports } from "../../src/worker/modules/user32/window-query";
 
@@ -25,7 +25,7 @@ beforeEach(() => {
     mem = new Uint8Array(0x20000); Mem.bind(() => mem); windows.clear();
     system.windowManager = new WindowManager();
     system.process = { getModule: () => undefined, getCurrentMemory: () => mem } as never;
-    api = { ...createClassExports(), ...createWindowExports() };
+    api = createWindowExports();
     registerWindowQueryExports(api);
     ansi(CLASS, "LookupContractClass");
     new DataView(mem.buffer).setUint32(WC + 36, CLASS, true);

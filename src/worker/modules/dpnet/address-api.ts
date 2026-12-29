@@ -13,6 +13,7 @@ import { DirectPlayGuestMemory } from "./guest-memory";
 import { DPN, DP8_ADDRESS, DP8_ADDRESS_IP, DP8_TCPIP, guidString, utf16 } from "./constants";
 
 interface AddressState { address: DirectPlayAddress; interfaces: Map<string, number>; }
+export interface DirectPlayAddressState { handle: number; components: AddressComponent[]; userData: Uint8Array; interfaces: Array<[string, number]> }
 export class DirectPlayAddressApi {
     private states = new Map<number, AddressState>();
     private guest: DirectPlayGuestMemory;
@@ -21,6 +22,23 @@ export class DirectPlayAddressApi {
         this.guest = new DirectPlayGuestMemory(process);
     }
     reset(): void { ++this.generation; this.states.clear(); }
+    captureSavestate(): DirectPlayAddressState[] {
+        return [...this.states].map(([handle, s]) => ({
+            handle, components: s.address.components.map(c => ({ name: c.name, type: c.type, data: c.data.slice() })),
+            userData: s.address.userData.slice(), interfaces: [...s.interfaces],
+        }));
+    }
+    restoreSavestate(saved: DirectPlayAddressState[]): void {
+        if (this.states.size) throw new Error('dpnet: the fresh session already holds DirectPlay8 addresses');
+        for (const a of saved) {
+            const object = SystemResourceProvider.getInstance().getComObject(a.handle);
+            if (object?.iid !== DP8_ADDRESS && object?.iid !== DP8_ADDRESS_IP) throw new Error(`dpnet: COM object 0x${(a.handle >>> 0).toString(16)} is not a DirectPlay8 address`);
+            const address = new DirectPlayAddress();
+            address.components = a.components.map(c => ({ name: c.name, type: c.type, data: c.data.slice() }));
+            address.userData = a.userData.slice();
+            this.states.set(a.handle, { address, interfaces: new Map(a.interfaces) });
+        }
+    }
     release(handle: number): void { this.states.delete(handle); }
     address(ptr: number): DirectPlayAddress | null { return this.state(ptr)?.address ?? null; }
     create(address: DirectPlayAddress, iface = "IDirectPlay8Address"): number {

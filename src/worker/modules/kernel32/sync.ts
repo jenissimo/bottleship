@@ -928,6 +928,19 @@ const syncModule = (() => {
         return 1;
     };
 
+    // Stops the timer and leaves the state of its object: a waiter that nobody signals goes on waiting.
+    exports['CancelWaitableTimer'] = (_ctx, _mem, args) => {
+        const scheduler = System.getInstance().scheduler, timer = waitableTimers.get(args[0]! >>> 0);
+        if (!timer) {
+            scheduler.setLastError(6); // ERROR_INVALID_HANDLE
+            return 0;
+        }
+        if (timer.wheelId !== null) scheduler.timerWheel.cancel(timer.wheelId);
+        timer.wheelId = null;
+        timer.periodMs = 0;
+        return 1;
+    };
+
     exports['CreateTimerQueue'] = () => {
         const handle = nextTimerQueueHandle++;
         timerQueueHandles.add(handle);

@@ -57,7 +57,7 @@ import { registerCrtBoundedFormatExports } from "./crt-bounded-format";
 import { registerCrtIntegerTextExports } from "./crt-integer-text";
 import { captureCrtConvStatics, registerCrtConvExports, resetCrtConvStatics, restoreCrtConvStatics } from "./crt-conv";
 import { registerCrtCheckedPathExports } from "./crt-checked-path";
-import { registerCrtPathExports } from "./crt-path";
+import { commitClosedFile, registerCrtPathExports } from "./crt-path";
 import { registerCrtSeh3Exports } from "./crt-seh3";
 import { registerCrtCheckedCopyExports } from "./crt-checked-copy";
 import { registerCrtNumberTextExports } from "./crt-number-text";
@@ -65,7 +65,9 @@ import { registerCrtVc8Exports } from "./crt-vc8";
 import { CTYPE_MASK } from "./crt-char-stubs";
 import { readAnsi } from "../core/memory/ansi-text";
 import { ensureNativeEHProlog } from "./crt-eh-prolog";
-import { registerRttiExports, demangleTypeInfoName } from "./crt-rtti";
+import { TYPE_INFO_EXPORTS } from "../api/crt-cpp-exports";
+import { registerRttiExports } from "./crt-rtti";
+import { CrtExceptions } from "./crt-exceptions";
 import { registerUcrtExports } from "./crt-ucrt";
 import { GUEST_LOCK_SIZE, initGuestLock } from "./crt-guest-lock";
 import { registerVcruntimeExports } from "./crt-vcruntime";
@@ -111,7 +113,7 @@ export const MSVCRT_BOOT_ADDRESSES = [
     'errnoAddr', 'pctypeVarAddr', 'pctypeTableAddr', 'caseLowerTableAddr', 'caseUpperTableAddr', 'mbCurMaxAddr', 'fmodeAddr',
     'commodeAddr', 'acmdlnAddr', 'arg0Addr', 'argvVectorAddr', 'argcAddr', 'argvPtrVarAddr', 'dosErrnoAddr', 'mbctypeAddr',
     'ehPrologAddr', 'environVarAddr', 'iobAddr', 'pioinfoAddr', 'badioinfoAddr', 'lcCodepageAddr', 'osVerVarsAddr',
-    'acmdlnVarAddr', 'adjustFdivAddr', 'hugeValAddr', 'qsortCodeAddr', 'bsearchCodeAddr',
+    'acmdlnVarAddr', 'adjustFdivAddr', 'hugeValAddr', 'qsortCodeAddr', 'bsearchCodeAddr', 'exceptionClassesAddr',
 ] as const;
 
 export const MSVCRT_FIELDS = {
@@ -124,7 +126,7 @@ export const MSVCRT_FIELDS = {
     newHandlerPtr: 'save', newMode: 'save', strerrorBuf: 'save', lockTable: 'save', timezoneState: 'derive', temporaryFiles: 'transient', crtDbgFlag: 'save',
     controlFpDnBits: 'save', tempnamCounter: 'save', exitHandlers: 'save', exitChainRunning: 'transient', fdNext: 'save', fds: 'save',
     fdHandles: 'transient', handleFds: 'transient', dbgStrCap: 'transient', acmdlnVarAddr: 'derive', adjustFdivAddr: 'derive',
-    hugeValAddr: 'derive', qsortCodeAddr: 'derive', bsearchCodeAddr: 'derive', crtAllocations: 'save',
+    hugeValAddr: 'derive', qsortCodeAddr: 'derive', bsearchCodeAddr: 'derive', exceptionClassesAddr: 'derive', exceptionClasses: 'host', crtAllocations: 'save',
     localeAddr: 'save', currentLocale: 'save', lconvAddr: 'save', fileStreams: 'save', nextFilePtr: 'save', useRealFileStructs: 'save',
     sbhThreshold: 'save', stringState: 'host', vc9AbiState: 'host', signalState: 'host',
 } as const satisfies Record<string, FieldPolicy>;
@@ -337,6 +339,8 @@ export class Msvcrt implements IModule {
     private hugeValAddr = 0;     // _HUGE DATA export (8-byte double, DBL_MAX)
     private qsortCodeAddr = 0;
     private bsearchCodeAddr = 0;
+    private exceptionClassesAddr = 0;
+    private readonly exceptionClasses = new CrtExceptions({ alloc: bytes => this.malloc(bytes), free: at => this.free(at) });
     private readonly crtAllocations = new Map<number, number>();
     private stringState: CrtStringState | null = null;
     private signalState: CrtSignalState | null = null;
@@ -466,11 +470,12 @@ export class Msvcrt implements IModule {
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'msvcrt', version: 4, order: 7, covers: ['msvcrt'], schema: MSVCRT_SCHEMA as unknown as SaveValue,
+            id: 'msvcrt', version: 5, order: 7, covers: ['msvcrt'], schema: MSVCRT_SCHEMA as unknown as SaveValue,
             migrations: {
                 1: { schemaHash: '1f2216ea6607ed22', migrate: saved => ({ ...(saved as Record<string, SaveValue>), files: [], streams: [], lockTable: 0, ...ADDED_IN_4 }) },
                 2: { schemaHash: '50c26570761fd01a', migrate: saved => ({ ...(saved as Record<string, SaveValue>), lockTable: 0, ...ADDED_IN_4 }) },
                 3: { schemaHash: '38e054dda3e267b5', migrate: saved => ({ ...(saved as Record<string, SaveValue>), ...ADDED_IN_4 }) },
+                4: { schemaHash: 'b1242f7b447a004f', migrate: saved => saved },
             },
             capture: () => {
                 try {
@@ -984,45 +989,11 @@ export class Msvcrt implements IModule {
             terminateProcess: (c, r) => this.terminateProcess(c, r),
         });
         registerRttiExports(exports, {
-            throwBadCast: () => this.terminateProcess(3, "msvcrt: bad_cast from __RTDynamicCast"),
-            throwBadTypeid: () => this.terminateProcess(3, "msvcrt: bad_typeid from __RTtypeid"),
+            raise: (ctx, mem, name, text) => this.exceptionClasses.raise(this.process, ctx, mem, name, text, () =>
+                this.terminateProcess(3, `msvcrt: ${name} could not be thrown`)),
+            allocateName: (bytes) => this.process.memory.alloc(bytes, "THUNK_DATA", "rw"),
         });
-        exports["??1bad_cast@@UAE@XZ"] = () => 0;
-        exports["??1type_info@@UAE@XZ"] = () => 0;
-        exports["?name@type_info@@QBEPBDXZ"] = (ctx, mem, args) => {
-            const self = ctx.ecx >>> 0;
-            if (!self || self + 12 > mem.length) return 0;
-            const dv = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-            const cached = dv.getUint32(self + 4, true) >>> 0;
-            if (cached) return cached; // real type_info::name() caches into _M_data too
-            const decorated = this.readCString(self + 8, 512);
-            const undecorated = demangleTypeInfoName(decorated);
-            const ptr = this.process.memory.alloc(undecorated.length + 1, "THUNK_DATA", "rw");
-            this.writeCString(ptr, undecorated);
-            dv.setUint32(self + 4, ptr, true);
-            return ptr;
-        };
-        // raw_name() is the DECORATED name at +8, returned as-is — name()'s
-        // undecorated cache at +4 is a different string and must not be reused.
-        exports["?raw_name@type_info@@QBEPBDXZ"] = (ctx, mem, _args) => {
-            const self = ctx.ecx >>> 0;
-            if (!self || self + 12 > mem.length) return 0;
-            return (self + 8) >>> 0;
-        };
-        exports["??8type_info@@QBEHABV0@@Z"] = (ctx, _mem, args) => {
-            const lhs = ctx.ecx >>> 0;
-            const rhs = args[0] ?? 0;
-            if (!lhs || !rhs) return 0;
-            if (lhs === rhs) return 1; // identical type_info → equal (fast path)
-            // MSVC type_info layout: +0 vfptr, +4 _M_data (undecorated-name cache,
-            // 0 until name() runs), +8 decorated name (".?AV<class>@@"). Equality is
-            // by NAME — comparing +4 returned "equal" for ALL distinct types (both
-            // 0), so the guest's RTTI dispatch (typeid(x)==typeid(T)) matched the
-            // wrong type → a wrong-layout object → null-vtable crash.
-            const nameA = this.readCString(lhs + 8, 512);
-            const nameB = this.readCString(rhs + 8, 512);
-            return nameA.length > 0 && nameA === nameB ? 1 : 0;
-        };
+        this.exceptionClasses.registerExports(exports);
         exports["?terminate@@YAXXZ"]   = () => this.terminateProcess(3, "msvcrt: terminate() called");
 
         this.vc9AbiState = registerVc9AbiExports(exports, {
@@ -1167,6 +1138,7 @@ export class Msvcrt implements IModule {
         this.hugeValAddr = 0;
         this.qsortCodeAddr = 0;
         this.bsearchCodeAddr = 0;
+        this.exceptionClassesAddr = 0;
         this.localeAddr = 0;
         this.lconvAddr = 0;
 
@@ -1458,6 +1430,9 @@ export class Msvcrt implements IModule {
             tg.registerDataExport("msvcrt", "bsearch", this.bsearchCodeAddr);
             tg.registerDataExport("msvcr90", "bsearch", this.bsearchCodeAddr);
         }
+
+        if (this.exceptionClassesAddr === 0) this.exceptionClassesAddr = this.exceptionClasses.publish(this.process);
+        this.exceptionClasses.registerDataExports(this.process);
 
         Logger.log(LogCategory.SYSTEM,
             `MSVCRT data exports: _acmdln var=0x${this.acmdlnVarAddr.toString(16)} -> str=0x${this.acmdlnAddr.toString(16)}, ` +
@@ -2252,9 +2227,13 @@ export class Msvcrt implements IModule {
      * (GetStdHandle's 0/1/2) have no resource behind them, so they count as closed.
      */
     private dropFd(fd: number): boolean {
+        const file = this.fds.get(fd);
         this.fds.delete(fd);
         const h = this.fdHandles.get(fd);
-        if (h === undefined) return true;
+        if (h === undefined) {
+            if (file && !this.temporaryFiles.has(file.path)) commitClosedFile(file);
+            return true;
+        }
         this.fdHandles.delete(fd);
         if (this.handleFds.get(h) === fd) this.handleFds.delete(h);
         const closed = fileIo.CloseHandle!(null as never, null as never, [h]) !== 0;
@@ -4257,9 +4236,10 @@ export function registerFastPathMsvcrtFunctions(dispatcher: HleDispatcher): void
         const cached = view.getUint32(self + 4, true) >>> 0;
         return cached !== 0 ? cached : null; // hit → return cached ptr; miss → slow thunk
     };
-    dispatcher.registerFastPath('msvcrt', '?name@type_info@@QBEPBDXZ', fastPathTypeInfoName, { trivial: true });
-    dispatcher.registerFastPath('crtdll', '?name@type_info@@QBEPBDXZ', fastPathTypeInfoName, { trivial: true });
-    dispatcher.registerFastPath('msvcr90', '?name@type_info@@QBEPBDXZ', fastPathTypeInfoName, { trivial: true });
+    for (const { name, handler } of TYPE_INFO_EXPORTS) {
+        if (handler !== 'type_info.name') continue;
+        for (const dll of ['msvcrt', 'crtdll', 'msvcr90']) dispatcher.registerFastPath(dll, name, fastPathTypeInfoName, { trivial: true });
+    }
 
     // =========================================================================
     // _ftol fast path — JS fallback for when WASM hypercall falls through.

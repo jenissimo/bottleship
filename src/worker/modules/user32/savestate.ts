@@ -57,7 +57,10 @@ export interface User32State {
 }
 
 const keys = <T>(k: Record<keyof T, true>) => stateKeys<T>(k);
-const {guestValidatedPaint: _guestValidatedPaint, ...savedWindowFieldSchema} = WINDOW_INFO_FIELDS;
+const {
+    guestValidatedPaint: _guestValidatedPaint, userDataUpper: _userDataUpper, hInstance: _hInstance, unicode: _unicode,
+    ...savedWindowFieldSchema
+} = WINDOW_INFO_FIELDS;
 
 const SCROLL_BAR_FIELDS = {
     min: 'save', max: 'save', page: 'save', pos: 'save', enabled: 'save', visible: 'save', upEnabled: 'save', downEnabled: 'save',

@@ -4,6 +4,7 @@ import { isValidAddress } from "../../core/memory/address-guard";
 import { ARRAY_BUFFER_SLOT, fail } from "./objects";
 import { freeIfUnused } from "./buffers";
 import { immediateMaterialIndex } from "./lighting";
+import { drawWithProgram } from "./program-draw";
 import {
     emitDrawCommandFlat, arenaReserve, emitArenaDraw, immediateReserveVertex,
 } from "./immediate";
@@ -108,15 +109,15 @@ export function elementIndices(ctx: OpenGLContext, count: number, type: number, 
 /** What every draw from arrays comes down to. A display list keeps the draw instead of making it. */
 export interface ArrayDraws {
     vertices(ctx: OpenGLContext, mode: number, first: number, count: number): void;
-    elements(ctx: OpenGLContext, mode: number, count: number, type: number, pointer: number, baseVertex: number): void;
+    /** With `low` and `high` when the program tells the range of its indices. */
+    elements(ctx: OpenGLContext, mode: number, count: number, type: number, pointer: number, baseVertex: number, low?: number, high?: number): void;
 }
 
 /** The calls that draw from arrays, without those for instances. */
 export function arrayDrawCalls({ vertices, elements }: ArrayDraws): Record<string, (ctx: OpenGLContext, args: number[]) => void> {
-    /** The declared range is only checked: decoding the indices gives the exact one. */
     const rangeElements = (ctx: OpenGLContext, args: number[], baseVertex: number): void => {
         if (args[2] >>> 0 < args[1] >>> 0) ctx.error = GL_INVALID_VALUE;
-        else elements(ctx, args[0] >>> 0, args[3] | 0, args[4] >>> 0, args[5] >>> 0, baseVertex);
+        else elements(ctx, args[0] >>> 0, args[3] | 0, args[4] >>> 0, args[5] >>> 0, baseVertex, args[1] >>> 0, args[2] >>> 0);
     };
     /** Whether `draws` values can be read at each of the addresses. */
     const readable = (ctx: OpenGLContext, draws: number, ...addresses: number[]): boolean => {
@@ -155,14 +156,32 @@ export function arrayDrawCalls({ vertices, elements }: ArrayDraws): Record<strin
     };
 }
 
-const DRAWS: ArrayDraws = {
-    vertices(ctx, mode, first, count) {
-        if (count > 0) drawClientArrays(ctx, mode, sequentialIndices(first, count), count);
-    },
-    elements(ctx, mode, count, type, pointer, baseVertex) {
+/** Every instance of the fixed functions is the same; a program can tell them apart. */
+function drawVertices(ctx: OpenGLContext, mode: number, first: number, count: number, instances: number): void {
+    const executable = ctx.objects.program?.executable;
+    if (executable) drawWithProgram(ctx, executable, mode, first, count, 0, 0, instances);
+    else if (count > 0) while (instances-- > 0) drawClientArrays(ctx, mode, sequentialIndices(first, count), count);
+}
+
+function drawElements(
+    ctx: OpenGLContext, mode: number, count: number, type: number, pointer: number, baseVertex: number, instances: number, low?: number, high?: number,
+): void {
+    const executable = ctx.objects.program?.executable;
+    if (executable) {
+        if (type) drawWithProgram(ctx, executable, mode, pointer, count, type, baseVertex, instances, low, high);
+        else fail(ctx, GL_INVALID_ENUM);
+        return;
+    }
+    while (instances-- > 0) {
         const indices = elementIndices(ctx, count, type, pointer, baseVertex);
-        if (indices) drawClientArrays(ctx, mode, indices, count);
-    },
+        if (!indices) return;
+        drawClientArrays(ctx, mode, indices, count);
+    }
+}
+
+const DRAWS: ArrayDraws = {
+    vertices: (ctx, mode, first, count) => drawVertices(ctx, mode, first, count, 1),
+    elements: (ctx, mode, count, type, pointer, baseVertex, low, high) => drawElements(ctx, mode, count, type, pointer, baseVertex, 1, low, high),
 };
 
 export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImplementation> {
@@ -256,21 +275,21 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
         exports[name] = (_c, _m, args): number => { draw(ctx, args); return 0; };
     }
 
-    /** Draws to repeat; the fixed functions make every instance the same. A display list takes none of them. */
+    /** How many to draw. A display list takes none of these calls. */
     const instances = (count: number): number => {
         if (ctx.compilingList !== null && !ctx.replayingList) return fail(ctx, GL_INVALID_OPERATION);
         return count < 0 ? fail(ctx, GL_INVALID_VALUE) : count;
     };
     exports['glDrawArraysInstanced'] = (_c, _m, args): number => {
-        for (let left = instances(args[3] | 0); left > 0; left--) DRAWS.vertices(ctx, args[0] >>> 0, args[1] | 0, args[2] | 0);
+        drawVertices(ctx, args[0] >>> 0, args[1] | 0, args[2] | 0, instances(args[3] | 0));
         return 0;
     };
     exports['glDrawElementsInstanced'] = (_c, _m, args): number => {
-        for (let left = instances(args[4] | 0); left > 0; left--) DRAWS.elements(ctx, args[0] >>> 0, args[1] | 0, args[2] >>> 0, args[3] >>> 0, 0);
+        drawElements(ctx, args[0] >>> 0, args[1] | 0, args[2] >>> 0, args[3] >>> 0, 0, instances(args[4] | 0));
         return 0;
     };
     exports['glDrawElementsInstancedBaseVertex'] = (_c, _m, args): number => {
-        for (let left = instances(args[4] | 0); left > 0; left--) DRAWS.elements(ctx, args[0] >>> 0, args[1] | 0, args[2] >>> 0, args[3] >>> 0, args[5] | 0);
+        drawElements(ctx, args[0] >>> 0, args[1] | 0, args[2] >>> 0, args[3] >>> 0, args[5] | 0, instances(args[4] | 0));
         return 0;
     };
 

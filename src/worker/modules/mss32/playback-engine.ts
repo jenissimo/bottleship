@@ -50,6 +50,7 @@ import {
 } from "../../../audio/audio-ring-buffer";
 import { ensureAudioStatsSab } from "../audio-stats-sab";
 import { playHostEncoded, registerHostRing, reportSoundFailure, type SoundOrigin } from "../../core/audio/host-audio";
+import { panGain } from "./volume-levels";
 
 // Side table for ring buffers — keyed by sample/stream id.
 // `writeBytes` is the PRODUCER's cursor and exists only for streaming rings
@@ -397,11 +398,22 @@ function loopCountToMode(loopCount: number | undefined): number {
     return Math.max(1, loopCount ?? 1); // default to play once
 }
 
-/** Convert Miles 0-127 pan (64=center) to DirectSound pan (-10000..10000) */
+/** The share of the far speaker for a Miles pan (0-127, 64 is the centre); the near one stays at full volume. */
+function farSideGain(pan127: number): number {
+    return panGain(pan127 < 64 ? pan127 : 127 - pan127);
+}
+
+/** Miles pan as DirectSound pan: the attenuation of the far speaker in hundredths of a decibel. */
 function panToCentibels(pan127: number): number {
-    // 0=full left, 64=center, 127=full right
-    const normalized = (pan127 - 64) / 63; // -1.0..1.0
-    return Math.max(-10000, Math.min(10000, Math.round(normalized * 10000)));
+    const gain = farSideGain(pan127);
+    const attenuation = gain > 0 ? Math.min(10000, Math.round(-2000 * Math.log10(gain))) : 10000;
+    return pan127 < 64 ? -attenuation : attenuation;
+}
+
+/** The same for sounds the host decodes, which take a linear pan from -1 to 1. */
+function panToHostPan(pan127: number): number {
+    const amount = 1 - farSideGain(pan127);
+    return pan127 < 64 ? -amount : amount;
 }
 
 /**
@@ -444,7 +456,7 @@ export function playSample(ctx: MSSContext, sample: MSSSample): void {
     if (!sample.decodedData || sample.decodedData.length === 0) {
         if (sample.fileData && isEncodedFormat(sample.fileFormat)) {
             const volume = mixedVolume127(ctx, sample.volume) / 127.0;
-            const pan = (sample.pan - 64) / 63;
+            const pan = panToHostPan(sample.pan);
             const payloadData = sample.fileData.slice();
 
             playHostEncoded({
@@ -544,7 +556,7 @@ export function updateSamplePlayback(ctx: MSSContext, sample: MSSSample): void {
 
     // Fallback: legacy postMessage path (encoded or no ring buffer)
     const volume = mixedVolume127(ctx, sample.volume) / 127.0;
-    const pan = (sample.pan - 64) / 63;
+    const pan = panToHostPan(sample.pan);
     const payload: {
         id: number;
         volume: number;
@@ -776,7 +788,7 @@ export function playStream(ctx: MSSContext, stream: MSSStream): void {
     if (!stream.decodedData || stream.decodedData.length === 0) {
         if (stream.fileData && isEncodedFormat(stream.fileFormat)) {
             const volume = mixedVolume127(ctx, stream.volume) / 127.0;
-            const pan = (stream.pan - 64) / 63;
+            const pan = panToHostPan(stream.pan);
             const payloadData = stream.fileData.slice();
             stream.playbackGeneration = ++ctx.playbackGeneration;
 
@@ -875,7 +887,7 @@ export function updateStreamPlayback(ctx: MSSContext, stream: MSSStream, resetLo
 
     // Fallback: legacy postMessage path (encoded or no ring buffer)
     const volume = mixedVolume127(ctx, stream.volume) / 127.0;
-    const pan = (stream.pan - 64) / 63;
+    const pan = panToHostPan(stream.pan);
 
     const payload: {
         id: number;

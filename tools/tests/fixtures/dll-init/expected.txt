@@ -1,0 +1,145 @@
+a: access violation in attach
+    b attach
+    a attach
+    a unwinds
+    b detach
+  LoadLibrary fails, error 1114, a is not loaded, b is not loaded
+    b attach
+    a attach
+    a unwinds
+    b detach
+  LoadLibrary fails, error 1114, a is not loaded, b is not loaded
+a: illegal instruction in attach
+    b attach
+    a attach
+    a unwinds
+    b detach
+  LoadLibrary fails, error 1114, a is not loaded, b is not loaded
+    b attach
+    a attach
+    a unwinds
+    b detach
+  LoadLibrary fails, error 1114, a is not loaded, b is not loaded
+a: C++ exception in attach
+    b attach
+    a attach
+    a unwinds
+    b detach
+  LoadLibrary fails, error 1114, a is not loaded, b is not loaded
+    b attach
+    a attach
+    a unwinds
+    b detach
+  LoadLibrary fails, error 1114, a is not loaded, b is not loaded
+a: breakpoint in attach
+    b attach
+    a attach
+    a unwinds
+    b detach
+  LoadLibrary fails, error 1114, a is not loaded, b is not loaded
+    b attach
+    a attach
+    a unwinds
+    b detach
+  LoadLibrary fails, error 1114, a is not loaded, b is not loaded
+a: FALSE from attach
+    b attach
+    a attach
+    a detach
+    b detach
+  LoadLibrary fails, error 1114, a is not loaded, b is not loaded
+    b attach
+    a attach
+    a detach
+    b detach
+  LoadLibrary fails, error 1114, a is not loaded, b is not loaded
+a: only the low byte of the result counts
+    b attach
+    a attach
+    a detach
+    b detach
+  LoadLibrary fails, error 1114, a is not loaded, b is not loaded
+    b attach
+    a attach
+    a detach
+    b detach
+  LoadLibrary fails, error 1114, a is not loaded, b is not loaded
+a: exception in attach and in detach
+    b attach
+    a attach
+    a unwinds
+    b detach
+  LoadLibrary fails, error 1114, a is not loaded, b is not loaded
+    b attach
+    a attach
+    a unwinds
+    b detach
+  LoadLibrary fails, error 1114, a is not loaded, b is not loaded
+a: FALSE from attach, exception in detach
+    b attach
+    a attach
+    a detach
+    a unwinds
+    b detach
+  LoadLibrary fails, error 1114, a is not loaded, b is not loaded
+    b attach
+    a attach
+    a detach
+    a unwinds
+    b detach
+  LoadLibrary fails, error 1114, a is not loaded, b is not loaded
+b: access violation in attach
+    b attach
+    b unwinds
+  LoadLibrary fails, error 1114, a is not loaded, b is not loaded
+    b attach
+    b unwinds
+  LoadLibrary fails, error 1114, a is not loaded, b is not loaded
+b: FALSE from attach
+    b attach
+    b detach
+  LoadLibrary fails, error 1114, a is not loaded, b is not loaded
+    b attach
+    b detach
+  LoadLibrary fails, error 1114, a is not loaded, b is not loaded
+nothing special
+    b attach
+    a attach
+  LoadLibrary succeeds, a is loaded
+    a detach
+    b detach
+  FreeLibrary succeeds, a is not loaded
+    b attach
+    a attach
+  LoadLibrary succeeds, a is loaded
+    a detach
+    b detach
+  FreeLibrary succeeds, a is not loaded
+a: handles its exception itself
+    b attach
+    a attach
+  LoadLibrary succeeds, a is loaded
+    a detach
+    b detach
+  FreeLibrary succeeds, a is not loaded
+    b attach
+    a attach
+  LoadLibrary succeeds, a is loaded
+    a detach
+    b detach
+  FreeLibrary succeeds, a is not loaded
+a: exception in detach
+    b attach
+    a attach
+  LoadLibrary succeeds, a is loaded
+    a detach
+    a unwinds
+    b detach
+  FreeLibrary succeeds, a is not loaded
+    b attach
+    a attach
+  LoadLibrary succeeds, a is loaded
+    a detach
+    a unwinds
+    b detach
+  FreeLibrary succeeds, a is not loaded

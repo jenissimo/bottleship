@@ -1,6 +1,7 @@
 import { System } from "../../core/system";
 import type { X86Context } from "../../core/thunking/thunk-dispatcher";
 import { exports as heap } from "../../modules/kernel32/memory";
+import { getMainExeHandle } from "../../modules/kernel32/module/module";
 import { Guest32 } from "../guest32";
 import type { UserGuest } from "./user-guest";
 
@@ -11,6 +12,8 @@ const NO_REGISTERS = {} as X86Context;
 export class UserGuest32 extends Guest32 implements UserGuest {
     get windows() { return System.getInstance().windowManager; }
     get input() { return System.getInstance().inputManager; }
+
+    mainModule(): number { return getMainExeHandle(); }
 
     freeGlobal(handle: number): void {
         const process = System.getInstance().process;

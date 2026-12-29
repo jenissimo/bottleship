@@ -2,6 +2,7 @@ import { expect, test, afterEach } from 'bun:test';
 import { GLCommandStream, GLVertexArena, GLDrawCommandType, VERT_FLOATS,
     CI_MODE, CI_VERT_OFFSET, CI_VERT_COUNT, CI_FLAGS, CI_VP_W, CI_VP_H, CI_SCISSOR_X, DF_FOG,
     type OpenGLContext } from '../../src/worker/modules/opengl32/context';
+import { GLFrameData } from '../../src/worker/modules/opengl32/frame-data';
 import { GLWorkWindow, armGLWorkDigest, readGLWorkDigest, offGLWorkDigest,
     beginGLWorkPresent, finishGLWorkPresent, compareGLWorkDigests } from '../../src/worker/modules/opengl32/work-digest';
 import { OpenGLBackendExecutor } from '../../src/worker/backends/webgpu/opengl/opengl-backend-executor';
@@ -12,7 +13,7 @@ import type { GLWorkExecutorAudit } from '../../src/worker/modules/opengl32/work
 
 afterEach(() => { offGLWorkDigest(); });
 function context(offsetVertices = 0): OpenGLContext {
-    const ctx = { frameId: 10, commands: new GLCommandStream(), vertArena: new GLVertexArena(16) } as OpenGLContext;
+    const ctx = { frameId: 10, commands: new GLCommandStream(), vertArena: new GLVertexArena(16), frame: new GLFrameData() } as OpenGLContext;
     const c = ctx.commands.alloc(GLDrawCommandType.DRAW), i = c * 37;
     ctx.commands.i32[i + CI_MODE] = GL_TRIANGLES;
     ctx.commands.i32[i + CI_VERT_OFFSET] = offsetVertices * VERT_FLOATS;
@@ -126,7 +127,7 @@ test('counter OFF/reset stops all memory reads and detached views stay unavailab
 });
 test('count-only mode exposes observer mode and leaves digest absent', () => {
     const ctx = context(), w = new GLWorkWindow(9, { hash: false }), row = w.begin(ctx, 20)!;
-    expect(row.digest).toBeNull(); expect(row.vertices).toBe(3); expect(row.types).toEqual([0, 1, 0, 0]);
+    expect(row.digest).toBeNull(); expect(row.vertices).toBe(3); expect(row.types).toEqual([0, 1, 0, 0, 0, 0]);
     submitted(row); w.finish(row, 21); expect(w.read().hashing).toBe(false);
 });
 
@@ -140,7 +141,7 @@ function executorProbe(dropDraw = false) {
     const queue = { submit() { submits++; } };
     const backend = { getDevice: () => device, getQueue: () => queue, getContext: () => ({ canvas: { width: 640, height: 480 }, getCurrentTexture: () => ({ createView: () => ({}) }) }), getFormat: () => 'bgra8unorm' };
     const e = Object.assign(Object.create(OpenGLBackendExecutor.prototype), {
-        backend, offscreenView: {}, depthView: {}, uniformBuffer: {}, vertexBuffer: {},
+        backend, replacedTextures: [], offscreenView: {}, depthView: {}, uniformBuffer: {}, vertexBuffer: {},
         depthRangeMin: 0, depthRangeMax: 1, getDrawableSize: () => [640, 480], resolveRenderScale: () => 1,
         ensureStaticResources() {}, ensureTargets() {}, pruneTextureCache() {}, ensureUniformCapacity() {}, ensureVertexBufferCapacity() {},
         applyColorSeed() {}, prepareDrawData: () => dropDraw ? null : ({ data: new Float32Array(48), byteLength: 192, vertexCount: 3, topology: 'triangle-list' }),

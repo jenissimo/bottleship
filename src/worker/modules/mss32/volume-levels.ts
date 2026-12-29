@@ -8,10 +8,19 @@
  * built against, so both must land on the same state or a game that sets volume
  * one way and reads it back the other sees its own write vanish.
  *
- * The pair⇄volume/pan conversion is the exact inverse of the mix real MSS32
- * performs (see computeSampleVolumes): left = 2·V·(127−pan)/127 and
- * right = 2·V·pan/127, so left+right = 2·V and right/(left+right) = pan/127.
+ * The pair⇄volume/pan conversion is the inverse of the mix real MSS32 performs
+ * (see panGain): the near speaker plays at the volume, the far one at a share of it.
  */
+
+/**
+ * The share of the volume that a speaker gets: the right one for the pan, the left one
+ * for 127 - pan. mss32.dll 6.0i keeps it as a table of 128 bytes with 128 for 1: twice the
+ * pan up to 62, then 128. The near speaker therefore never gets louder than the volume.
+ */
+export function panGain(pan127: number): number {
+    const pan = Math.max(0, Math.min(127, pan127));
+    return pan >= 63 ? 1 : pan / 64;
+}
 
 /**
  * Reinterpret a stdcall stack slot as the F32 it carries. __stdcall passes a float
@@ -34,24 +43,19 @@ export function clampLevel(level: number): number {
 export function levelsToVolumePan(left: number, right: number): { volume: number; pan: number } {
     const l = clampLevel(left);
     const r = clampLevel(right);
-    const sum = l + r;
+    const near = Math.max(l, r);
     // A silent pair carries no direction; leaving pan centred is what re-raising
     // the volume afterwards has to find, since Miles keeps the two fields apart.
-    if (sum <= 0) return { volume: 0, pan: 64 };
-    return {
-        volume: Math.max(0, Math.min(127, Math.round((sum / 2) * 127))),
-        pan: Math.max(0, Math.min(127, Math.round((r / sum) * 127))),
-    };
+    if (near <= 0) return { volume: 0, pan: 64 };
+    const step = Math.round((Math.min(l, r) / near) * 64);
+    return { volume: Math.round(near * 127), pan: step >= 63 ? 64 : r > l ? 127 - step : step };
 }
 
 /** The F32 left/right pair an S32 volume and pan produce. */
 export function volumePanToLevels(volume127: number, pan127: number): { left: number; right: number } {
     const v = Math.max(0, Math.min(127, volume127)) / 127;
     const pan = Math.max(0, Math.min(127, pan127));
-    return {
-        left: clampLevel((2 * v * (127 - pan)) / 127),
-        right: clampLevel((2 * v * pan) / 127),
-    };
+    return { left: v * panGain(127 - pan), right: v * panGain(pan) };
 }
 
 /** Miles' F32 pan runs 0.0 left … 1.0 right; the S32 field runs 0 … 127. */

@@ -1,18 +1,22 @@
 import type { System } from "../../core/system";
+import { ERROR_CANNOT_FIND_WND_CLASS } from "../../core/thunking/thunk-errors";
 import { CONTROL_NONE, controlChar, keyDownChar, vkToChar } from "../../modules/user32/translate-message";
 import { recordLastActive } from "../../modules/user32/activation-messages";
+import { addBuiltinSystemClasses, findWindowClass, presentWindowClass, resetUser32Classes, takesWideText, windowClassOf } from "../../modules/user32/class";
 import { defWindowProcSetCursor, type WindowCursorSource } from "../../modules/user32/window";
 import { clearWindowUpdate, hasPendingUpdate } from "../../modules/user32/paint-region";
-import { windows as views } from "../../modules/user32/shared-state";
+import { windows as views, type WindowInfo } from "../../modules/user32/shared-state";
 import { resetDpiAwareness } from "../../modules/user32/dpi-awareness";
 import type { QuitSource } from "../../runtime/windowing/message-queue";
 import type { WindowObject } from "../../runtime/windowing/window-manager";
 import type { Guest } from "../../winapi/guest";
 import { ACTIVATION_EXPORTS } from "../../winapi/user32/activation";
+import { CLASS_EXPORTS, classNameAt } from "../../winapi/user32/classes";
 import { CLIPBOARD_EXPORTS, resetClipboard } from "../../winapi/user32/clipboard";
 import { CURSOR_EXPORTS } from "../../winapi/user32/cursor";
 import { defaultProcedure } from "../../winapi/user32/default-procedure";
 import { DESTROY_EXPORTS, endThreadWindows } from "../../winapi/user32/destroy";
+import { FAMILY_EXPORTS } from "../../winapi/user32/family";
 import { MSG, POST_EXPORTS, writeMessage } from "../../winapi/user32/messages";
 import { DPI_AWARENESS_EXPORTS, METRIC_EXPORTS } from "../../winapi/user32/metrics";
 import type { Sending } from "../../winapi/user32/sending";
@@ -20,10 +24,12 @@ import { positionOf, showWindow, SHOW_WINDOW_EXPORTS, sizeOf } from "../../winap
 import { USER_ATOM_EXPORTS, resetUserAtoms } from "../../winapi/user32/user-atoms";
 import type { WindowGuest, WindowScreen } from "../../winapi/user32/user-guest";
 import { restoreDeferredPositions, WINDOW_POS_EXPORTS } from "../../winapi/user32/window-pos";
+import { WINDOW_LONG_EXPORTS } from "../../winapi/user32/window-longs";
+import { defaultText, WINDOW_TEXT_EXPORTS } from "../../winapi/user32/window-text";
 import { WINDOW_EXPORTS } from "../../winapi/user32/windows";
 import type { Win64Call, Win64Handler, Win64Result } from "./abi";
 import type { Win64Machine } from "./machine";
-import { EXECUTE, WRITE } from "./memory";
+import { WRITE } from "./memory";
 import { installWindowInput } from "./window-input";
 import { installWindowState } from "./window-state";
 import type { WindowView } from "./window-view";
@@ -36,7 +42,6 @@ import { defineSending, defineShared } from "./shared";
 const WM_CREATE = 1, WM_MOVE = 3, WM_SIZE = 5, WM_PAINT = 15;
 const WM_SETCURSOR = 0x20;
 const WM_NCCREATE = 0x81, WM_KEYDOWN = 0x100, WM_CHAR = 0x102;
-const ERROR_CANNOT_FIND_WND_CLASS = 1407;
 const CW_USEDEFAULT = -2147483648;
 const WS_POPUP = 0x80000000, WS_CHILD = 0x40000000, WS_MINIMIZE = 0x20000000, WS_VISIBLE = 0x10000000, WS_MAXIMIZE = 0x01000000;
 const SW_SHOWMINIMIZED = 2, SW_SHOWMAXIMIZED = 3, SW_SHOW = 5;
@@ -48,24 +53,21 @@ type Procedure = (result: bigint) => Win64Result;
 export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, program: Guest, heap: { freeGlobal(handle: bigint): boolean }) {
     const { imports, memory } = machine;
     const { windowManager: windows, inputManager: input } = desktop;
-    const classes = new Map<string, { proc: bigint; wide: boolean; cursor: number; atom: number }>();
-    const atoms = new Map<number, string>();
-    const procedures = new Map<number, bigint>();
     const handles = new Set<number>();
     const creating: bigint[] = [];
     const readText = (ptr: bigint, wide: boolean) => readString(memory, ptr, wide) ?? "";
-    const windowClass = (hwnd: number) => classes.get(windows.getWindow(hwnd)?.wndClass.name.toLowerCase() ?? "");
+    const receives = (hwnd: number) => !!views.get(hwnd)?.wndProc;
     const cursorSource: WindowCursorSource<WindowObject> = {
         getWindow: hwnd => windows.getWindow(hwnd),
-        classCursor: win => classes.get(win.wndClass.name.toLowerCase())?.cursor ?? 0,
-        needsGuestSend: win => procedures.has(win.hwnd),
+        classCursor: win => windowClassOf(views.get(win.hwnd) ?? {})?.hCursor ?? 0,
+        needsGuestSend: win => receives(win.hwnd),
     };
     const forwardingCursor = new Set<number>();
     const raw = installWindowInput(machine, desktop);
     const gdi = installWindowGdi(machine, desktop);
     const dialogs = installWindowDialogs(machine, desktop, readText);
     const resources = installWindowResources(machine, desktop);
-    const state = installWindowState(machine, desktop, send, readText, hwnd => windowClass(hwnd)?.wide);
+    const state = installWindowState(machine, desktop);
     const stats = { messages: 0, keyDowns: 0, keyUps: 0, mouseDowns: 0, mouseUps: 0,
         callbacks: 0, sleeps: 0, windowsCreated: 0,
         rawInput: raw.stats, messageBoxes: dialogs.messageBoxes };
@@ -88,24 +90,23 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, pro
 
     function drop(hwnd: number): void {
         handles.delete(hwnd);
-        procedures.delete(hwnd);
         state.drop(hwnd);
         gdi.drop(hwnd);
         windows.destroyWindow(hwnd);
         desktop.refreshHostView?.();
     }
     function send(hwnd: number, message: number, wp: bigint, lp: bigint, complete: Procedure): Win64Result {
-        const address = procedures.get(hwnd);
+        const address = views.get(hwnd)?.wndProc;
         if (!address) return complete(0n);
         ++stats.callbacks;
-        return { address, args: [BigInt(hwnd), BigInt(message), wp, lp], complete };
+        return { address: BigInt(address), args: [BigInt(hwnd), BigInt(message), wp, lp], complete };
     }
     function converse<Result>(conversation: Sending<Result>, finish: (result: Result) => Win64Result): Win64Result {
         const advance = (answer: bigint): Win64Result => {
             let step = conversation.next(Number(BigInt.asUintN(32, answer)));
             while (!step.done) {
                 const { hwnd, message, wParam, lParam, notify } = step.value;
-                if (procedures.has(hwnd)) {
+                if (receives(hwnd)) {
                     if (!notify || windows.getWindowOwnerThread(hwnd) === machine.activeContext.tid) {
                         return send(hwnd, message, BigInt(wParam), BigInt(lParam), advance);
                     }
@@ -169,12 +170,24 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, pro
             clearWindowUpdate(window.handle);
             windows.postMessage(window.handle, WM_PAINT, 0, 0);
         },
+        rename(window, text) {
+            window.title = text;
+            if (!(window.style & WS_CHILD)) desktop.notifyWindowTitle?.(text, "WM_SETTEXT", window.visible);
+        },
         refresh: () => desktop.refreshHostView?.(),
     };
+    const defaultProcedureAt = (wide: boolean) => Number(imports.resolve("user32.dll", wide ? "DefWindowProcW" : "DefWindowProcA"));
     const guest: WindowGuest = Object.assign(Object.create(program) as Guest, {
         windows, input, screen,
         freeGlobal: (handle: number) => { heap.freeGlobal(BigInt(handle)); },
-        receives: (hwnd: number) => procedures.has(hwnd),
+        receives,
+        procedureOf: (window: WindowInfo, wide: boolean) => window.wndProc || defaultProcedureAt(wide),
+        subclass(window: WindowInfo, procedure: number) {
+            // A control of ours has no code that could be called.
+            const ours = !windowClassOf(window)?.appRegistered && (procedure === defaultProcedureAt(false) || procedure === defaultProcedureAt(true));
+            window.wndProc = ours ? 0 : procedure;
+        },
+        mainModule: () => Number(memory.u64(memory.u64(machine.activeContext.call.teb + 0x60n) + 0x10n)),
         allocate: (size: number) => {
             try { return Number(memory.allocate(size)); }
             catch { return 0; }
@@ -187,9 +200,11 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, pro
     });
     defineShared(imports, "user32.dll", guest, {
         ...CLIPBOARD_EXPORTS, ...METRIC_EXPORTS, ...DPI_AWARENESS_EXPORTS, ...USER_ATOM_EXPORTS, ...POST_EXPORTS,
-        ...WINDOW_EXPORTS, ...CURSOR_EXPORTS,
+        ...WINDOW_EXPORTS, ...CURSOR_EXPORTS, ...CLASS_EXPORTS, ...FAMILY_EXPORTS, ...WINDOW_LONG_EXPORTS,
     });
-    defineSending(imports, "user32.dll", guest, { ...ACTIVATION_EXPORTS, ...WINDOW_POS_EXPORTS, ...SHOW_WINDOW_EXPORTS, ...DESTROY_EXPORTS }, converse);
+    defineSending(imports, "user32.dll", guest, {
+        ...ACTIVATION_EXPORTS, ...WINDOW_POS_EXPORTS, ...SHOW_WINDOW_EXPORTS, ...DESTROY_EXPORTS, ...WINDOW_TEXT_EXPORTS,
+    }, converse);
     windows.registerActivationObserver(recordLastActive);
     user("GetKeyState", c => input.getKeyState(c.u32(0)));
     user("TranslateMessage", c => {
@@ -200,7 +215,7 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, pro
             const shift = !!(input.getKeyState(16) & 0x8000), caps = !!(input.getKeyState(20) & 1);
             const ctrl = !!(input.getKeyState(17) & 0x8000) && !(input.getKeyState(18) & 0x8000);
             const unit = input.getKeyDownText(vk);
-            const ch = ctrl ? controlChar(vk, shift) : windowClass(hwnd)?.wide === false
+            const ch = ctrl ? controlChar(vk, shift) : takesWideText(views.get(hwnd) ?? {}) === false
                 ? keyDownChar(unit, vk, shift, caps) : unit || vkToChar(vk, shift, caps);
             if (ch !== CONTROL_NONE && ch !== 0xffff && (ch || ctrl)) {
                 windows.postMessage(hwnd, id === WM_KEYDOWN ? WM_CHAR : 0x106, ch, m.getUint32(24, true));
@@ -218,7 +233,7 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, pro
                 windows.setHitTest(message, Number(BigInt.asIntN(32, hit)));
                 return retrieve(ptr, remove, min, max, tid);
             };
-            return procedures.has(message.hwnd) ? send(message.hwnd, 0x84, 0n, BigInt(point), retry) : retry(1n);
+            return receives(message.hwnd) ? send(message.hwnd, 0x84, 0n, BigInt(point), retry) : retry(1n);
         }
         if (remove) {
             ++stats.messages;
@@ -239,7 +254,7 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, pro
                 writeMessage(memory, ptr, message);
                 return 1;
             };
-            return procedures.has(message.hwnd) ? send(message.hwnd, WM_SETCURSOR, wp, lp, finish)
+            return receives(message.hwnd) ? send(message.hwnd, WM_SETCURSOR, wp, lp, finish)
                 : setCursorMessage(message.hwnd, wp, lp, finish);
         }
         writeMessage(memory, ptr, message);
@@ -248,23 +263,11 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, pro
 
     for (const suffix of ["W", "A"]) {
         const wide = suffix === "W";
-        for (const ex of ["", "Ex"]) user("RegisterClass" + ex + suffix, c => {
-            const v = memory.view(c.arg(0), ex ? 80 : 72);
-            const proc = v.getBigUint64(8, true);
-            if ((ex && v.getUint32(0, true) !== 80) || !memory.valid(proc, 1, EXECUTE)) return fail(c, 87);
-            const name = readText(v.getBigUint64(64, true), wide);
-            if (!name || windows.getClass(name)) return fail(c, 1410);
-            const atom = windows.registerClass({ name, style: v.getUint32(ex ? 4 : 0, true), wndProc: 0,
-                hInstance: Number(v.getBigUint64(24, true)), hbrBackground: v.getUint32(48, true) });
-            classes.set(name.toLowerCase(), { proc, wide, cursor: v.getUint32(40, true), atom });
-            atoms.set(atom, name);
-            return atom;
-        });
         user("CreateWindowEx" + suffix, c => {
-            const classPtr = c.arg(1);
-            const name = classPtr <= 0xffffn ? atoms.get(Number(classPtr)) : readText(classPtr, wide);
-            const proc = name && classes.get(name.toLowerCase())?.proc;
-            if (!name || (!proc && name.toLowerCase() !== "static")) return fail(c, ERROR_CANNOT_FIND_WND_CLASS);
+            const windowClass = findWindowClass(classNameAt(guest, c.ptr(1), wide), c.ptr(10));
+            // The other controls of USER32 do not work yet.
+            if (!windowClass || !(windowClass.appRegistered || windowClass.className === "Static")) return fail(c, ERROR_CANNOT_FIND_WND_CLASS);
+            presentWindowClass(windows, windowClass);
             const title = readText(c.arg(2), wide);
             const x = c.i32(4) === CW_USEDEFAULT ? 0 : c.i32(4);
             const y = c.i32(4) === CW_USEDEFAULT ? 0 : c.i32(5);
@@ -273,15 +276,14 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, pro
             const asked = c.u32(3), appears = (asked & WS_VISIBLE) !== 0;
             // The program creates the window before anybody sees it.
             const style = appears ? asked & ~(WS_VISIBLE | WS_MINIMIZE | WS_MAXIMIZE) : asked;
-            const hwnd = windows.createWindow(name, title, style >>> 0, c.u32(0), x, y, width, height,
+            const hwnd = windows.createWindow(windowClass.className, title, style >>> 0, c.u32(0), x, y, width, height,
                 c.u32(8), c.u32(9), Number(c.arg(10)), 0, memory.u32(c.teb + 0x48n));
             if (!hwnd) return 0;
-            const view = state.create(hwnd, x, y, width, height, classes.get(name.toLowerCase())?.atom ?? 0, c.u32(9));
+            const view = state.create(hwnd, x, y, width, height, windowClass, c.u32(9), c.ptr(10), wide);
             const command = !appears ? undefined : asked & WS_MINIMIZE ? SW_SHOWMINIMIZED : asked & WS_MAXIMIZE ? SW_SHOWMAXIMIZED : SW_SHOW;
             handles.add(hwnd);
             ++stats.windowsCreated;
-            if (!proc) return converse(appear(view, command), () => hwnd);
-            procedures.set(hwnd, proc);
+            if (!view.wndProc) return converse(appear(view, command), () => hwnd);
             view.createInProgress = true;
             const address = creating.pop() ?? memory.allocate(80);
             const v = memory.view(address, 80, WRITE);
@@ -300,8 +302,8 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, pro
                 });
             });
         });
-        user("DefWindowProc" + suffix, c => c.u32(1) === 12 ? state.setText(c.u32(0), c.arg(3), wide)
-            : defaultProc(c.u32(0), c.u32(1), c.arg(2), c.arg(3)));
+        user("DefWindowProc" + suffix, c => defaultText(guest, c.u32(0), c.u32(1), c.u32(2), c.ptr(3), wide)
+            ?? defaultProc(c.u32(0), c.u32(1), c.arg(2), c.arg(3)));
         user("PeekMessage" + suffix, c => {
             const ptr = c.ptr(0);
             if (!memory.valid(ptr, MSG[8].size, WRITE)) return fail(c, 998);
@@ -314,10 +316,11 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, pro
             const hwnd = v.getUint32(0, true), msg = v.getUint32(8, true);
             if (!hwnd || !windows.getWindow(hwnd)) return 0;
             const lp = v.getBigUint64(24, true);
-            if (!procedures.has(hwnd)) return defaultProc(hwnd, msg, v.getBigUint64(16, true), lp);
+            if (!receives(hwnd)) return defaultProc(hwnd, msg, v.getBigUint64(16, true), lp);
             return send(hwnd, msg, v.getBigUint64(16, true), lp, value => { raw.finish(msg, lp); return value; });
         });
     }
+    addBuiltinSystemClasses(windows, Number(imports.resolve("user32.dll", "DefWindowProcA")));
     return {
         stats,
         quit,
@@ -328,6 +331,7 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, pro
             resetClipboard();
             resetUserAtoms();
             resetDpiAwareness();
+            resetUser32Classes();
             restoreDeferredPositions();
             for (const hwnd of handles) drop(hwnd);
             for (const address of creating) memory.free(address);

@@ -55,6 +55,7 @@ const NAMED: Readonly<Record<string, string>> = {
     GL_ARB_uniform_buffer_object: "glGetUniformIndices glGetActiveUniformsiv glGetActiveUniformName glGetUniformBlockIndex glGetActiveUniformBlockiv"
         + " glGetActiveUniformBlockName glBindBufferRange glBindBufferBase glGetIntegeri_v glUniformBlockBinding",
     GL_ARB_copy_buffer: "glCopyBufferSubData",
+    GL_ARB_draw_instanced: "glDrawArraysInstancedARB glDrawElementsInstancedARB",
     GL_ARB_sync: "glFenceSync glIsSync glDeleteSync glClientWaitSync glWaitSync glGetInteger64v glGetSynciv",
     GL_EXT_multi_draw_arrays: "glMultiDrawArraysEXT glMultiDrawElementsEXT",
     GL_ARB_half_float_vertex: "",
@@ -70,7 +71,6 @@ const LEFT_OUT: readonly [name: string, probe: string, missing: string][] = [
     ["GL_ARB_framebuffer_sRGB", "", "a frame buffer that converts to sRGB"],
     ["GL_ARB_framebuffer_object", "glBindRenderbufferEXT", "frame buffer objects"],
     ["GL_ARB_pixel_buffer_object", "", "uploads and readbacks through a buffer"],
-    ["GL_ARB_draw_instanced", "glDrawArraysInstancedARB", "gl_InstanceID, which needs draws with programs"],
     ["GL_ARB_shader_objects", "glCreateShaderObjectARB", "the older names and handles of shaders and programs"],
     ["GL_ARB_vertex_shader", "glBindAttribLocationARB", "comes with GL_ARB_shader_objects"],
     ["GL_ARB_fragment_shader", "", "comes with GL_ARB_shader_objects"],
@@ -125,15 +125,16 @@ describe("the extensions of a 3.2 context", () => {
 
     test("are known to a shader, too", () => {
         const r = newer();
-        const compile = (extension: string) => {
+        const compile = (extension: string, position = "vec4(0.0)", version = 140) => {
             const shader = r.call("glCreateShader", 0x8B31);
-            r.writeText(`#version 140\n#extension ${extension} : require\nvoid main() { gl_Position = vec4(0.0); }`, 0x7000);
+            r.writeText(`#version ${version}\n#extension ${extension} : require\nvoid main() { gl_Position = ${position}; }`, 0x7000);
             r.call("glShaderSource", shader, 1, r.ints([0x7000]), 0);
             r.call("glCompileShader", shader);
             r.call("glGetShaderiv", shader, 0x8B81, OUT);
             return r.view.getUint32(OUT, true);
         };
         expect([compile("GL_ARB_uniform_buffer_object"), compile("GL_ARB_shader_objects")]).toEqual([1, 0]);
+        expect(compile("GL_ARB_draw_instanced", "vec4(float(gl_InstanceIDARB))", 120)).toBe(1);
     });
 });
 

@@ -41,6 +41,7 @@ export const GL_BUFFER_FIELDS = {
     mapOffset: "save",
     mapLength: "save",
     deleted: "save",
+    copy: "derive",
 } as const satisfies Record<keyof GLBuffer, FieldPolicy>;
 
 export const GL_VERTEX_ARRAY_FIELDS = {
@@ -162,7 +163,7 @@ export function saveObjects(objects: GLObjects): SaveValue {
     const place = (buffer: GLBuffer | null): number => buffer ? buffers.indexOf(buffer) : -1;
     const saved: SavedObjects = {
         reserved: namesOf(objects).map(names => names.reserved()),
-        buffers: buffers.map(({ version: _, ...buffer }) => buffer),
+        buffers: buffers.map(({ version: _version, copy: _copy, ...buffer }) => buffer),
         boundBuffers: objects.boundBuffers.map(place),
         uniformBuffers: objects.uniformBuffers.map(({ buffer, offset, size }) => [place(buffer), offset, size]),
         vertexArrays: vertexArrays.map(array => ({
@@ -211,7 +212,7 @@ function restoreExecutable(ctx: OpenGLContext, { name }: GLProgram, saved: NonNu
 export function restoreObjects(ctx: OpenGLContext, value: SaveValue): void {
     const saved = value as unknown as SavedObjects;
     const { objects } = ctx;
-    const buffers = saved.buffers.map((buffer): GLBuffer => ({ ...buffer, version: 1 }));
+    const buffers = saved.buffers.map((buffer): GLBuffer => ({ ...buffer, version: 1, copy: null }));
     const bufferAt = (place: number): GLBuffer | null => place < 0 ? null : buffers[place];
     for (const buffer of buffers) if (!buffer.deleted) objects.buffers.set(buffer.name, buffer);
     saved.boundBuffers.forEach((place, slot) => { objects.boundBuffers[slot] = bufferAt(place); });

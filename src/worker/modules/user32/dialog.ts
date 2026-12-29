@@ -49,6 +49,8 @@ import { getSystemColorRef, COLOR_BTNFACE_INDEX } from './system';
 // Active-dialog registry + modal-pump lifetime binding.
 import { activeDialogs, createPumpScheduler } from './modal-dialog-state';
 import { converseInside, dialogDefault } from './window-guest';
+import { windowGuest32 } from './window-screen';
+import { defaultText } from '../../winapi/user32/window-text';
 
 const SS_TYPEMASK = 0x001F;
 const SS_BITMAP = 0x000E;
@@ -515,6 +517,8 @@ export function createDialogChildren(
             visible: (childStyle & WS_VISIBLE) !== 0,
             wndProc: getDefWindowProcAddress(),
             userData: 0,
+            hInstance,
+            unicode: dialogInfo.unicode,
             controlId: ctrl.id,
             isSystemControl: true,
             systemControlClass: ctrl.className,
@@ -705,6 +709,7 @@ function runModalDialog(
     lpTemplate: number = 0,
     /** stdcall bytes the CALLING thunk pops; DialogBoxParam's five args by default. */
     callerStackCleanup: number = 5 * 4,
+    unicode?: boolean,
 ): any {
     if (!lpDialogFunc) {
         Logger.warn(LogCategory.USER32, `${label}: No dlgProc, returning IDOK`);
@@ -817,6 +822,8 @@ function runModalDialog(
         visible: false,
         wndProc: lpDialogFunc,
         userData: 0,
+        hInstance: hInstance || 0x400000,
+        unicode,
         cbWndExtra: 40,
         extraBytes: new Uint32Array(10),
         nativeClassName: '#32770',
@@ -1422,6 +1429,7 @@ function createModelessDialog(
     lpTemplate: number = 0,
     /** stdcall bytes the CALLING thunk pops; CreateDialogParam*'s five args by default. */
     callerStackCleanup: number = 5 * 4,
+    unicode?: boolean,
 ): any {
     const system = System.getInstance();
     const mem = system.process?.v86?.mem8 ?? system.process?.v86?.v86?.cpu?.mem8;
@@ -1492,6 +1500,8 @@ function createModelessDialog(
         visible: false,
         wndProc: lpDialogFunc,
         userData: 0,
+        hInstance,
+        unicode,
         cbWndExtra: 40,
         extraBytes: new Uint32Array(10),
         nativeClassName: '#32770',
@@ -1782,7 +1792,7 @@ export function createDialogExports(): Record<string, ThunkImplementation> {
             `parent=0x${hWndParent.toString(16)}, dlgProc=0x${lpDialogFunc.toString(16)}, initParam=0x${dwInitParam.toString(16)})`);
 
         const templatePtr = resolveDialogTemplate(mem, hInstance, lpTemplateName, false);
-        return runModalDialog(ctx, mem, hInstance, hWndParent, lpDialogFunc, dwInitParam, 'DialogBoxParamA', templatePtr);
+        return runModalDialog(ctx, mem, hInstance, hWndParent, lpDialogFunc, dwInitParam, 'DialogBoxParamA', templatePtr, 5 * 4, false);
     };
 
     exports['DialogBoxParamW'] = (ctx, mem, args) => {
@@ -1801,7 +1811,7 @@ export function createDialogExports(): Record<string, ThunkImplementation> {
             `dlgProc=0x${lpDialogFunc.toString(16)}, initParam=0x${dwInitParam.toString(16)})`);
 
         const templatePtr = resolveDialogTemplate(mem, hInstance, lpTemplateName, true);
-        return runModalDialog(ctx, mem, hInstance, hWndParent, lpDialogFunc, dwInitParam, 'DialogBoxParamW', templatePtr);
+        return runModalDialog(ctx, mem, hInstance, hWndParent, lpDialogFunc, dwInitParam, 'DialogBoxParamW', templatePtr, 5 * 4, true);
     };
 
     /** DialogBoxIndirectParamA - same as DialogBoxParamA but with in-memory DLGTEMPLATE */
@@ -1816,7 +1826,7 @@ export function createDialogExports(): Record<string, ThunkImplementation> {
             `DialogBoxIndirectParamA(hInst=0x${hInstance.toString(16)}, tmpl=0x${lpTemplate.toString(16)}, ` +
             `dlgProc=0x${lpDialogFunc.toString(16)}, initParam=0x${dwInitParam.toString(16)})`);
 
-        return runModalDialog(ctx, mem, hInstance, hWndParent, lpDialogFunc, dwInitParam, 'DialogBoxIndirectParamA', lpTemplate);
+        return runModalDialog(ctx, mem, hInstance, hWndParent, lpDialogFunc, dwInitParam, 'DialogBoxIndirectParamA', lpTemplate, 5 * 4, false);
     };
 
     /** DialogBoxIndirectParamW */
@@ -1831,7 +1841,7 @@ export function createDialogExports(): Record<string, ThunkImplementation> {
             `DialogBoxIndirectParamW(hInst=0x${hInstance.toString(16)}, tmpl=0x${lpTemplate.toString(16)}, ` +
             `dlgProc=0x${lpDialogFunc.toString(16)}, initParam=0x${dwInitParam.toString(16)})`);
 
-        return runModalDialog(ctx, mem, hInstance, hWndParent, lpDialogFunc, dwInitParam, 'DialogBoxIndirectParamW', lpTemplate);
+        return runModalDialog(ctx, mem, hInstance, hWndParent, lpDialogFunc, dwInitParam, 'DialogBoxIndirectParamW', lpTemplate, 5 * 4, true);
     };
 
     /**
@@ -1858,7 +1868,7 @@ export function createDialogExports(): Record<string, ThunkImplementation> {
         // Resolve resource template to a guest memory pointer
         const templatePtr = resolveDialogTemplate(mem, hInstance, lpTemplateName, false);
 
-        return createModelessDialog(ctx, hInstance, templateId ?? '', hWndParent, lpDialogFunc, dwInitParam, 'CreateDialogParamA', templatePtr);
+        return createModelessDialog(ctx, hInstance, templateId ?? '', hWndParent, lpDialogFunc, dwInitParam, 'CreateDialogParamA', templatePtr, 5 * 4, false);
     };
 
     exports['CreateDialogParamW'] = (ctx, mem, args) => {
@@ -1874,7 +1884,7 @@ export function createDialogExports(): Record<string, ThunkImplementation> {
 
         const templatePtr = resolveDialogTemplate(mem, hInstance, lpTemplateName, true);
 
-        return createModelessDialog(ctx, hInstance, templateId ?? '', hWndParent, lpDialogFunc, dwInitParam, 'CreateDialogParamW', templatePtr);
+        return createModelessDialog(ctx, hInstance, templateId ?? '', hWndParent, lpDialogFunc, dwInitParam, 'CreateDialogParamW', templatePtr, 5 * 4, true);
     };
 
     exports['CreateDialogIndirectParamA'] = (ctx, mem, args) => {
@@ -1884,7 +1894,7 @@ export function createDialogExports(): Record<string, ThunkImplementation> {
         const lpDialogFunc = args[3];
         const dwInitParam = args[4];
         Logger.log(LogCategory.USER32, `CreateDialogIndirectParamA(hInst=0x${hInstance.toString(16)}, tmpl=0x${lpTemplate.toString(16)}, parent=0x${hWndParent.toString(16)}, dlgProc=0x${lpDialogFunc.toString(16)})`);
-        return createModelessDialog(ctx, hInstance, '#dialog', hWndParent, lpDialogFunc, dwInitParam, 'CreateDialogIndirectParamA', lpTemplate);
+        return createModelessDialog(ctx, hInstance, '#dialog', hWndParent, lpDialogFunc, dwInitParam, 'CreateDialogIndirectParamA', lpTemplate, 5 * 4, false);
     };
 
     exports['CreateDialogIndirectParamW'] = (ctx, mem, args) => {
@@ -1895,7 +1905,7 @@ export function createDialogExports(): Record<string, ThunkImplementation> {
         const dwInitParam = args[4];
         Logger.log(LogCategory.USER32, `CreateDialogIndirectParamW(hInst=0x${hInstance.toString(16)}, tmpl=0x${lpTemplate.toString(16)}, parent=0x${hWndParent.toString(16)}, dlgProc=0x${lpDialogFunc.toString(16)})`);
         // DLGTEMPLATE is always UTF-16 in-memory; A/W differ only in the API entry.
-        return createModelessDialog(ctx, hInstance, '#dialog', hWndParent, lpDialogFunc, dwInitParam, 'CreateDialogIndirectParamW', lpTemplate);
+        return createModelessDialog(ctx, hInstance, '#dialog', hWndParent, lpDialogFunc, dwInitParam, 'CreateDialogIndirectParamW', lpTemplate, 5 * 4, true);
     };
 
     exports['IsDialogMessageA'] = exports['IsDialogMessageW'] = (ctx, mem, args) => {
@@ -2014,6 +2024,9 @@ export function createDialogExports(): Record<string, ThunkImplementation> {
             Logger.verbose(LogCategory.USER32,
                 `DefDlgProc(0x${hDlg.toString(16)}, 0x${Msg.toString(16)}, 0x${wParam.toString(16)}, 0x${lParam.toString(16)})`);
         }
+
+        const text = defaultText(windowGuest32, hDlg, Msg, wParam, lParam, windows.get(hDlg)?.unicode === true);
+        if (text !== undefined) return text;
 
         const WM_ERASEBKGND = 0x0014;
         const WM_SETFONT = 0x0030;

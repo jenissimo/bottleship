@@ -7,11 +7,13 @@ import { argumentsOf32 } from '../../winapi/guest32';
 import { defaultProcedure } from '../../winapi/user32/default-procedure';
 import type { Sending, SendingExport, SendingExports } from '../../winapi/user32/sending';
 import type { UserGuest } from '../../winapi/user32/user-guest';
+import { defaultText } from '../../winapi/user32/window-text';
 import { isWindowInitInProgress, postActivation, WM_ACTIVATE } from './activation-messages';
 import { cancelDialog, isSentinelWndProc } from './dialog';
 import { paintDeclinedDialog } from './dialog-paint';
 import type { DirectThunkReturn } from './owner-draw';
 import { windows, type WindowInfo } from './shared-state';
+import { getDefDlgProcAddress, getDefWindowProcAddress, getDefWindowProcWAddress } from './system-classes';
 import { windowGuest32 } from './window-screen';
 
 const WM_PAINT = 0x000F, WM_CLOSE = 0x0010, WM_SYSCOMMAND = 0x0112;
@@ -126,8 +128,29 @@ function isPlainDialog(window: WindowInfo): boolean {
     return window.nativeClassName === '#32770' && window.wndProc !== 0 && window.wndProc >>> 0 === (window.extraBytes?.[DWLP_DLGPROC] ?? 0) >>> 0;
 }
 
+/**
+ * What GWLP_WNDPROC tells. A program that subclasses a dialog calls it for what it does not handle, and
+ * the dialog procedure would do no default processing there.
+ */
+export function procedureOf(window: WindowInfo, wide: boolean): number {
+    const own = window.wndProc >>> 0;
+    if (isPlainDialog(window)) return getDefDlgProcAddress() || own;
+    if (wide && window.isSystemControl && own !== 0 && own === getDefWindowProcAddress()) return getDefWindowProcWAddress() || own;
+    return own;
+}
+
+export function subclass(window: WindowInfo, procedure: number): void {
+    if (window.isSystemControl && procedure !== 0) {
+        // Everything here knows the class procedure of a control by its A address.
+        if (procedure === getDefWindowProcWAddress()) procedure = getDefWindowProcAddress();
+        // With a procedure of the program the control paints itself, and gets WM_PAINT.
+        window.wndProcSubclassed = procedure !== getDefWindowProcAddress();
+    }
+    window.wndProc = procedure;
+}
+
 /** The default of DefDlgProc for the messages that the shared code handles. */
-export function dialogDefault(hwnd: number, message: number, wParam: number, lParam: number): number | Sending {
+export function dialogDefault(hwnd: number, message: number, wParam: number, lParam: number, wide = false): number | Sending {
     if (message === WM_CLOSE) {
         cancelDialog(hwnd);
         return 0;
@@ -136,7 +159,7 @@ export function dialogDefault(hwnd: number, message: number, wParam: number, lPa
         paintDeclinedDialog(hwnd);
         return 0;
     }
-    return defaultProcedure(windowGuest32, hwnd, message, wParam, lParam) ?? 0;
+    return defaultText(windowGuest32, hwnd, message, wParam, lParam, wide) ?? defaultProcedure(windowGuest32, hwnd, message, wParam, lParam) ?? 0;
 }
 
 /** A WM_ACTIVATE that is still in the queue when the next one comes is taken back. */
@@ -161,7 +184,7 @@ function start(ctx: X86Context, conversation: Sending, label: string, stackClean
                 continue;
             }
             answer = 0;
-            const { hwnd, message, wParam, lParam, notify } = step.value, window = windows.get(hwnd);
+            const { hwnd, message, wParam, lParam, notify, wide } = step.value, window = windows.get(hwnd);
             if (window === undefined) continue;
             if (notify && !runsHere(hwnd)) {
                 post(hwnd, message, wParam, lParam);
@@ -170,7 +193,7 @@ function start(ctx: X86Context, conversation: Sending, label: string, stackClean
             const words = isPlainDialog(window) ? window.extraBytes! : undefined;
             if (words) words[DWLP_MSGRESULT] = 0;
             const sent = trySuspendForSyncWindowMessage(ctx, hwnd, message, wParam, lParam, label, stackCleanup, words === undefined ? advance : handled => {
-                const answered = handled !== 0 ? words[DWLP_MSGRESULT]! : dialogDefault(hwnd, message, wParam, lParam);
+                const answered = handled !== 0 ? words[DWLP_MSGRESULT]! : dialogDefault(hwnd, message, wParam, lParam, wide);
                 if (typeof answered === 'number') return advance(answered);
                 running.push(answered);
                 return advance(0);

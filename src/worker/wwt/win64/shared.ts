@@ -16,7 +16,14 @@ function conventionOf(signature: string) {
             default: return call.u32(place);
         }
     };
-    const answer = (value: number) => result === "h" ? BigInt(value | 0) : result === "p" ? BigInt(value) : value;
+    const answer = (guest: Guest, value: number) => {
+        switch (result) {
+            case "h": return BigInt(value | 0);
+            case "p": return BigInt(value);
+            case "m": return BigInt(guest.upper) << 32n | BigInt(value);
+            default: return value;
+        }
+    };
     return { count: letters.length, at, answer };
 }
 
@@ -24,7 +31,7 @@ function bind<G extends Guest>([signature, run]: SharedExport<G>, guest: G): Win
     const { count, at, answer } = conventionOf(signature);
     return call => {
         const value = invokeShared(run, guest, count, at, call);
-        return value === PARKED ? undefined : answer(value);
+        return value === PARKED ? undefined : answer(guest, value);
     };
 }
 
@@ -42,7 +49,7 @@ export function defineSending<G extends UserGuest>(imports: Win64Imports, dll: s
         const { count, at, answer } = conventionOf(signature);
         imports.define(dll, name, call => {
             const value = invokeShared(run, guest, count, at, call);
-            return typeof value === "number" ? answer(value) : converse(value, answer);
+            return typeof value === "number" ? answer(guest, value) : converse(value, result => answer(guest, result));
         });
     }
 }

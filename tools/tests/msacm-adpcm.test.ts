@@ -139,8 +139,36 @@ describe("msacm32 ADPCM decode", () => {
                 if (pcm[i] !== expected[i]) { firstBad = i; break; }
             }
             expect({ index: firstBad }).toEqual({ index: -1 });
-            // cbSrcLengthUsed is always a whole number of blocks.
-            expect(srcUsed % readWav(wav).blockAlign).toBe(0);
+            expect(srcUsed).toBe(readWav(wav).data.length);
+        });
+    }
+
+    // Lengths and samples as msadp32.acm and imaadp32.acm of Windows 11 give them.
+    for (const [name, ref, header, decoded] of [["ms_mono.wav", "ms_mono.ref", 7, true], ["ms_st.wav", "ms_st.ref", 14, true], ["ima_mono.wav", "ima_mono.ref", 4, false], ["ima_st.wav", "ima_st.ref", 8, false]] as const) {
+        test(`the short last block of ${name}`, () => {
+            const { fmt, data, channels, rate, blockAlign } = readWav(name), all = reference(ref), perBlock = new DataView(fmt.buffer, fmt.byteOffset).getUint16(18, true);
+            mem.set(fmt, SRC_FMT);
+            writePcmFormat(DST_FMT, channels, rate);
+            mem.set(data, SRC_DATA);
+            expect(call("acmStreamOpen", HAS_PTR, 0, SRC_FMT, DST_FMT, 0, 0, 0, 0)).toBe(MMSYSERR_NOERROR);
+            const has = view.getUint32(HAS_PTR, true);
+            const convert = (bytes: number, flags = 0): { hr: number; used: number; frames: number } => {
+                mem.fill(0, HDR, HDR + ACMSTREAMHEADER_SIZE);
+                for (const [at, value] of [[0, ACMSTREAMHEADER_SIZE], [12, SRC_DATA], [16, bytes], [28, DST_DATA], [32, 0x10000]] as const) view.setUint32(HDR + at, value, true);
+                call("acmStreamPrepareHeader", has, HDR, 0);
+                const hr = call("acmStreamConvert", has, HDR, flags), size = view.getUint32(HDR + 36, true);
+                for (let i = 0; i < size / 2; i++) if (view.getInt16(DST_DATA + i * 2, true) !== all[i]) throw new Error(`sample ${i} of ${bytes} bytes`);
+                return { hr, used: view.getUint32(HDR + 20, true), frames: size / 2 / channels };
+            };
+            for (const whole of [0, 1]) for (const part of [1, header - 1, header, header + channels, 100]) {
+                const bytes = whole * blockAlign + part, short = decoded && part >= header ? 2 + (part - header) * 2 / channels : 0;
+                expect(convert(bytes)).toEqual({ hr: 0, used: bytes, frames: whole * perBlock + short });
+                expect(convert(bytes, 4)).toEqual({ hr: 0, used: whole * blockAlign, frames: whole * perBlock }); // ACM_STREAMCONVERTF_BLOCKALIGN
+                expect(call("acmStreamSize", has, bytes, SIZE_OUT, ACM_STREAMSIZEF_SOURCE)).toBe(whole ? MMSYSERR_NOERROR : 512); // ACMERR_NOTPOSSIBLE
+                if (whole) expect(view.getUint32(SIZE_OUT, true)).toBe(2 * perBlock * channels * 2);
+            }
+            mem[SRC_DATA + blockAlign + (decoded ? 0 : 2)] = 200; // no such coefficients, no such step
+            expect(convert(blockAlign * 2)).toEqual({ hr: 0, used: blockAlign * 2, frames: 0 });
         });
     }
 
@@ -188,7 +216,7 @@ describe("msacm32 ADPCM decode does not pay per-nibble costs", () => {
         return { has, wav, dstBytes };
     }
 
-    test("unaligned PCM16 stops at a whole frame and consumes the entire last ADPCM block", () => {
+    test("unaligned PCM16 stops at a whole frame and consumes the entire source", () => {
         const frames = 1013; // One frame into the second 1012-frame block.
         const dst = DST_DATA + 1, bytes = frames * 4;
         function convert(rateDelta: number) {
@@ -208,7 +236,7 @@ describe("msacm32 ADPCM decode does not pay per-nibble costs", () => {
         }
         const identity = convert(0);
         expect(identity).toEqual(convert(-1));
-        expect(identity).toEqual({ srcUsed: 2048, dstUsed: bytes, pcm: reference("ms_st.ref").slice(0, frames * 2) });
+        expect(identity).toEqual({ srcUsed: 3072, dstUsed: bytes, pcm: reference("ms_st.ref").slice(0, frames * 2) });
     });
 
     test("the decode loop does not index the guest-memory Proxy", () => {

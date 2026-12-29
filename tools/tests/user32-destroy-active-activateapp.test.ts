@@ -13,7 +13,6 @@ import { System } from '../../src/worker/core/system';
 import { Mem } from '../../src/worker/core/memory/mem-accessor';
 import { windows } from '../../src/worker/modules/user32/shared-state';
 import { createWindowExports } from '../../src/worker/modules/user32/window';
-import { createClassExports } from '../../src/worker/modules/user32/class';
 import { activateTopLevelWindow, resetPostedActivations } from '../../src/worker/modules/user32/activation-messages';
 
 const WM_DESTROY = 0x0002;
@@ -97,7 +96,7 @@ beforeEach(() => {
     dv.setUint32(WNDCLASS + 4, WNDPROC, true);
     dv.setUint32(WNDCLASS + 16, 0x400000, true);
     dv.setUint32(WNDCLASS + 36, CLASS_NAME, true);
-    createClassExports()['RegisterClassA']!({ esp: ESP } as never, mem, [WNDCLASS] as never);
+    createWindowExports()['RegisterClassA']!({ esp: ESP } as never, mem, [WNDCLASS] as never);
 });
 
 afterEach(() => {

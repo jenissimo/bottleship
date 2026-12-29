@@ -37,5 +37,6 @@ export const setupapiModule: ModuleDescriptor = {
         makeFunc("CM_Get_Parent", 3),
         makeFunc("CM_Locate_DevNodeA", 3),
         makeFunc("CM_Locate_DevNodeW", 3),
+        makeFunc("CMP_WaitNoPendingInstallEvents", 1),
     ],
 };

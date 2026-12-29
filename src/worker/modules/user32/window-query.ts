@@ -1,45 +1,34 @@
 /**
  * User32 window lookup / hierarchy handlers: FindWindow/Enum* family,
- * parent/child navigation (GetWindow, GetParent, SetParent, IsChild) and
- * IsWindow-style state queries. These only read/reparent the shared window map —
+ * parent/child navigation (GetWindow, GetParent, IsChild) and
+ * IsWindow-style state queries. These only read the shared window map —
  * Z-order / focus / capture core stays in window.ts.
  */
 import { ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
 import { Logger, LogCategory } from '../../core/logger';
 import { Marshaler } from '../../core/memory/marshaler';
 import { WindowInfo, windows, getChildZOrderSibling, getZOrderWindow, getTopChild, isChildOf } from './shared-state';
-import { getWindowClass } from './class';
+import { windowClassName } from './class';
+import { classNameAt } from '../../winapi/user32/classes';
+import { FAMILY_EXPORTS } from '../../winapi/user32/family';
+import { userGuest32 } from '../../winapi/user32/user-guest32';
+import { exports32 } from '../../winapi/guest32';
 import { System } from '../../core/system';
 import { DESKTOP_HWND } from '../../runtime/windowing/window-manager';
 import { VIRTUAL_CURRENT_PROCESS_ID } from '../kernel32/process/virtual-process-manager';
 
 export function registerWindowQueryExports(exports: Record<string, ThunkImplementation>): void {
-    const getClassFilter = (memory: Uint8Array, ptr: number, isWide: boolean): string | number | null => {
-        if (!ptr) return null;
-        if (ptr > 0 && ptr <= 0xFFFF) return ptr >>> 0;
-        return isWide ? Marshaler.readWideString(memory, ptr) : Marshaler.readString(memory, ptr);
-    };
+    Object.assign(exports, exports32(FAMILY_EXPORTS, userGuest32));
+
+    const getClassFilter = (ptr: number, isWide: boolean): string | null => ptr ? classNameAt(userGuest32, ptr, isWide) : null;
 
     const matchesFindWindowFilters = (
         window: WindowInfo,
-        classFilter: string | number | null,
+        classFilter: string | null,
         titleFilter: string | null
     ): boolean => {
-        if (classFilter !== null) {
-            if (typeof classFilter === "number") {
-                if ((window.classId ?? 0) !== classFilter) {
-                    return false;
-                }
-            } else {
-                const windowClass = window.classId !== undefined ? getWindowClass(window.classId) : undefined;
-                const className = (typeof windowClass?.className === "string" ? windowClass.className : "")
-                    || window.nativeClassName || window.systemControlClass || "";
-                if (className.toLowerCase() !== classFilter.toLowerCase()) {
-                    return false;
-                }
-            }
-        }
         // FindWindow compares both names without regard to case.
+        if (classFilter !== null && windowClassName(window).toLowerCase() !== classFilter.toLowerCase()) return false;
         if (titleFilter !== null && (window.title ?? '').toLowerCase() !== titleFilter.toLowerCase()) {
             return false;
         }
@@ -49,7 +38,7 @@ export function registerWindowQueryExports(exports: Record<string, ThunkImplemen
     const findWindowCore = (
         hWndParent: number,
         hWndChildAfter: number,
-        classFilter: string | number | null,
+        classFilter: string | null,
         titleFilter: string | null
     ): number => {
         const desktop = !hWndParent || hWndParent === DESKTOP_HWND;
@@ -71,7 +60,7 @@ export function registerWindowQueryExports(exports: Record<string, ThunkImplemen
 
     // FindWindowA/W - find top-level window by class name or window name
     exports['FindWindowA'] = (ctx, mem, args) => {
-        const classFilter = getClassFilter(mem, args[0], false);
+        const classFilter = getClassFilter(args[0], false);
         const titleFilter = args[1] ? Marshaler.readString(mem, args[1]) : null;
         const hwnd = findWindowCore(0, 0, classFilter, titleFilter);
         Logger.verbose(LogCategory.USER32, `FindWindowA -> 0x${hwnd.toString(16)}`);
@@ -79,7 +68,7 @@ export function registerWindowQueryExports(exports: Record<string, ThunkImplemen
     };
 
     exports['FindWindowW'] = (ctx, mem, args) => {
-        const classFilter = getClassFilter(mem, args[0], true);
+        const classFilter = getClassFilter(args[0], true);
         const titleFilter = args[1] ? Marshaler.readWideString(mem, args[1]) : null;
         const hwnd = findWindowCore(0, 0, classFilter, titleFilter);
         Logger.verbose(LogCategory.USER32, `FindWindowW -> 0x${hwnd.toString(16)}`);
@@ -90,7 +79,7 @@ export function registerWindowQueryExports(exports: Record<string, ThunkImplemen
     exports['FindWindowExA'] = (ctx, mem, args) => {
         const hWndParent = args[0] >>> 0;
         const hWndChildAfter = args[1] >>> 0;
-        const classFilter = getClassFilter(mem, args[2], false);
+        const classFilter = getClassFilter(args[2], false);
         const titleFilter = args[3] ? Marshaler.readString(mem, args[3]) : null;
         const hwnd = findWindowCore(hWndParent, hWndChildAfter, classFilter, titleFilter);
         Logger.verbose(LogCategory.USER32, `FindWindowExA(parent=0x${hWndParent.toString(16)}, after=0x${hWndChildAfter.toString(16)}) -> 0x${hwnd.toString(16)}`);
@@ -100,7 +89,7 @@ export function registerWindowQueryExports(exports: Record<string, ThunkImplemen
     exports['FindWindowExW'] = (ctx, mem, args) => {
         const hWndParent = args[0] >>> 0;
         const hWndChildAfter = args[1] >>> 0;
-        const classFilter = getClassFilter(mem, args[2], true);
+        const classFilter = getClassFilter(args[2], true);
         const titleFilter = args[3] ? Marshaler.readWideString(mem, args[3]) : null;
         const hwnd = findWindowCore(hWndParent, hWndChildAfter, classFilter, titleFilter);
         Logger.verbose(LogCategory.USER32, `FindWindowExW(parent=0x${hWndParent.toString(16)}, after=0x${hWndChildAfter.toString(16)}) -> 0x${hwnd.toString(16)}`);
@@ -273,31 +262,6 @@ export function registerWindowQueryExports(exports: Record<string, ThunkImplemen
         return tid;
     };
 
-    // SetParent - changes the parent of a child window
-    exports['SetParent'] = (ctx, mem, args) => {
-        const hWndChild = args[0];
-        const hWndNewParent = args[1];
-        Logger.log(LogCategory.USER32, `SetParent(0x${hWndChild.toString(16)}, 0x${hWndNewParent.toString(16)})`);
-        const childWin = windows.get(hWndChild);
-        if (!childWin) return 0;
-        const oldParent = childWin.parent || 0;
-        // Remove from old parent's children list
-        if (childWin.parent) {
-            const parent = windows.get(childWin.parent);
-            if (parent) {
-                const idx = parent.children.indexOf(hWndChild);
-                if (idx >= 0) parent.children.splice(idx, 1);
-            }
-        }
-        // Add to new parent's children list
-        childWin.parent = hWndNewParent || undefined;
-        if (hWndNewParent) {
-            const newParent = windows.get(hWndNewParent);
-            if (newParent) newParent.children.push(hWndChild);
-        }
-        return oldParent;
-    };
-
     // GetParent - returns the parent window handle
     exports['GetParent'] = (ctx, mem, args) => {
         const hWnd = args[0];
@@ -333,11 +297,5 @@ export function registerWindowQueryExports(exports: Record<string, ThunkImplemen
         Logger.verbose(LogCategory.USER32,
             `IsWindowEnabled(0x${hWnd.toString(16)}) -> ${enabled ? 1 : 0}`);
         return enabled ? 1 : 0;
-    };
-
-    exports['IsWindowUnicode'] = (ctx, mem, args) => {
-        const hWnd = args[0];
-        Logger.verbose(LogCategory.USER32, `IsWindowUnicode(0x${hWnd.toString(16)})`);
-        return 0; // FALSE - we use ANSI
     };
 }

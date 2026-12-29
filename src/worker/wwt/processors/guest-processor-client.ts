@@ -300,7 +300,9 @@ export class GuestProcessorClient implements SecondProcessor {
                 this.slot = slot;
                 return a;
             }
-            default: throw new Error(`Second guest processor: ${this.message()}`);
+            default:
+                this.host.publish(cpu, ints[(cpu + machine.abi.cpu.EIP) >>> 2] >>> 0);
+                throw new Error(`Second guest processor: ${this.message()}`);
         }
     }
 

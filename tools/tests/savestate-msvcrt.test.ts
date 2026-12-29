@@ -196,6 +196,8 @@ describe("msvcrt participant", () => {
             expect(second!.migrate({ files: [1] })).toEqual({ files: [1], lockTable: 0, ...added });
             const third = savestateParticipants.migrationFor("msvcrt", { version: 3, schemaHash: "38e054dda3e267b5" });
             expect(third!.migrate({ lockTable: 5 })).toEqual({ lockTable: 5, ...added });
+            const fourth = savestateParticipants.migrationFor("msvcrt", { version: 4, schemaHash: "b1242f7b447a004f" });
+            expect(fourth!.migrate({ lockTable: 5 })).toEqual({ lockTable: 5 });
             const migration = savestateParticipants.migrationFor("msvcrt", { version: 1, schemaHash: "1f2216ea6607ed22" });
             expect(migration).toBeDefined();
             const migrated = migration!.migrate({ rand: 1 } as unknown as SaveValue) as unknown as MsvcrtState;
@@ -323,7 +325,7 @@ describe("msvcrt participant", () => {
         const undo = new Msvcrt().registerSavestate();
         const schema = savestateParticipants.schemas().msvcrt;
         undo();
-        expect(schema).toEqual({ version: 4, schemaHash: "b1242f7b447a004f" });
+        expect(schema).toEqual({ version: 5, schemaHash: "badf0eddc3dac6e5" });
     });
 
     test("coverage names every C runtime flavour as msvcrt; the loaded-module list keeps the import names", () => {

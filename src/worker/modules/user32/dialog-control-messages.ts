@@ -43,6 +43,8 @@ import { getBitmapObjectDimensions, getIconObjectDimensions } from '../gdi32/bit
 import { encodeAnsi, readAnsiOrWideFromGuest } from '../codepage-utils';
 import { clientSizeFromWindowSize } from './window-geometry';
 import { isValidAddress } from '../../core/memory/address-guard';
+import { writeText } from '../../winapi/guest';
+import { memory32 } from '../../winapi/guest32';
 
 const SS_TYPEMASK = 0x001F;
 const SS_BITMAP = 0x000E;
@@ -633,19 +635,15 @@ export function handleSystemControlMessage(
             const idx = wParam | 0;
             if (idx < 0 || idx >= state.items.length) return CB_ERR;
             const text = state.items[idx].text;
-            if (lParam) {
-                const encoded = encodeAnsi(text);
-                mem.set(encoded, lParam);
-                mem[lParam + encoded.length] = 0;
-            }
-            return text.length;
+            return lParam ? writeText(memory32, lParam, 2 * text.length + 1, text, textWidth === 'wide') : 0;
         }
         case CB_GETLBTEXTLEN:
         case LB_GETTEXTLEN: {
             const state = getOrCreateListState(child.handle);
             const idx = wParam | 0;
             if (idx < 0 || idx >= state.items.length) return CB_ERR;
-            return state.items[idx].text.length;
+            const { text } = state.items[idx];
+            return (textWidth === 'wide' ? text : encodeAnsi(text)).length;
         }
         case CB_GETITEMDATA:
         case LB_GETITEMDATA: {

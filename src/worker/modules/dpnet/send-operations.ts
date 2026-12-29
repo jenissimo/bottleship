@@ -1,4 +1,5 @@
 import type { Process } from "../../core/process";
+/** @refuse(capture refuses while a send operation is leased) */
 const pools = new WeakMap<Process, DirectPlaySendOperationPool>();
 
 export interface DirectPlaySendMetadata { firstFrameRtt: number; firstFrameRetries: number; flags: number; }

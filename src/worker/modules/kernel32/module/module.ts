@@ -21,8 +21,8 @@ import { isSuspectSilentStub } from '../../../core/diagnostics/api-census';
 import { resolveHleExportAddress } from '../../../core/thunking/export-resolver';
 import { shippedExportNames } from '../../../core/pe-export-names';
 import { processCrtBinding } from '../../../core/crt-binding';
-
-const DLL_PROCESS_DETACH = 0;
+import { detachDll } from '../../../core/dll-init';
+import type { ModuleRegistry } from '../../../core/module-registry';
 
 // @transient(installed once when the kernel32 exports are built; holds no session data)
 export let freeLibraryWithoutDetach: (hModule: number) => void = () => undefined;
@@ -31,7 +31,7 @@ export const exports: Record<string, ThunkImplementation> = {};
 
 const DEFAULT_EXE_BASE = 0x00400000;
 
-function getMainExeHandle(): number {
+export function getMainExeHandle(): number {
     return System.getInstance().process?.moduleRegistry?.getMainExecutableBase() ?? DEFAULT_EXE_BASE;
 }
 
@@ -133,6 +133,29 @@ function pinUntrackedModules(): void {
     for (const m of registry?.getAllModules?.() ?? []) {
         const base = m.baseAddress >>> 0;
         if (!dynamicLoadRefs.has(base)) pinnedModuleBases.add(base);
+    }
+}
+
+/** Whether LoadLibrary handed out this module and FreeLibrary has not taken it back. */
+export const hasLoadLibraryReference = (base: number): boolean => dynamicLoadRefs.has(base >>> 0);
+
+/**
+ * Drops a module from the registry and all handle caches, so that the NEXT LoadLibrary maps a
+ * FRESH image (clean .data/.bss, DllMain re-run) — games rely on statics resetting across an
+ * unload/reload cycle (e.g. a UI DLL whose static object lists must not survive into the next
+ * menu session). The old image bytes stay mapped: safer than a real unmap, and any straggler
+ * pointer into the old code keeps working instead of faulting.
+ */
+export function dropModule(registry: ModuleRegistry, base: number): void {
+    const mod = registry.getByBase(base);
+    if (mod) registry.unregister(mod.name);
+    System.getInstance().scheduler.dllNotify.noteDllUnloaded(base);
+    dynamicLoadRefs.delete(base);
+    pinnedModuleBases.delete(base);
+    for (const [k, v] of loadLibraryHandleCache) if (v === base) loadLibraryHandleCache.delete(k);
+    handleToPathCache.delete(base);
+    for (const cache of [getProcAddressCache, getProcAddressPointerCache]) {
+        for (const k of cache.keys()) if (k.startsWith(`${base}:`) || k.startsWith(`${base}#`)) cache.delete(k);
     }
 }
 
@@ -1265,27 +1288,9 @@ function initModuleFunctions(): void {
         }
         dynamicLoadRefs.delete(hModule);
 
-        // Refcount hit zero: drop the module from the registry and all handle caches so
-        // the NEXT LoadLibrary maps a FRESH image (clean .data/.bss, DllMain re-run) —
-        // games rely on statics resetting across an unload/reload cycle (e.g. a UI DLL
-        // whose static object lists must not survive into the next menu session). The
-        // old image bytes stay mapped: safer than a real unmap, and any straggler
-        // pointer into the old code keeps working instead of faulting.
+        // Refcount hit zero.
         const unload = (): void => {
-            registry!.unregister(mod.name);
-            System.getInstance().scheduler.dllNotify.noteDllUnloaded(hModule);
-            for (const [k, v] of loadLibraryHandleCache) {
-                if (v === hModule) loadLibraryHandleCache.delete(k);
-            }
-            handleToPathCache.delete(hModule);
-            const prefix = `${hModule}:`;
-            const ordPrefix = `${hModule}#`;
-            for (const k of getProcAddressCache.keys()) {
-                if (k.startsWith(prefix) || k.startsWith(ordPrefix)) getProcAddressCache.delete(k);
-            }
-            for (const k of getProcAddressPointerCache.keys()) {
-                if (k.startsWith(prefix) || k.startsWith(ordPrefix)) getProcAddressPointerCache.delete(k);
-            }
+            dropModule(registry!, hModule);
             Logger.log(LogCategory.KERNEL32,
                 `FreeLibrary(0x${hModule.toString(16)}): unloaded "${mod.name}" (image left mapped; next LoadLibrary maps fresh)`);
         };
@@ -1301,12 +1306,12 @@ function initModuleFunctions(): void {
             return { value: 0, stackCleanup: 4 };
         }
         mod.initialized = false;
-        let callbackId: number;
+        let callbackId = 0;
         try {
-            ({ callbackId } = callbackManager.invokeCallback(
-                (hModule + mod.entryPoint) >>> 0, [hModule, DLL_PROCESS_DETACH, 0], 0, () => { unload(); return 1; },
-                false, 'FreeLibrary DllMain', frameId,
-            ));
+            detachDll(system.process!, hModule, (hModule + mod.entryPoint) >>> 0, (fn, args, complete) => {
+                ({ callbackId } = callbackManager.invokeCallback(fn, args, 0, complete, false, 'FreeLibrary DllMain', frameId));
+                return callbackId !== 0;
+            }, () => { unload(); return 1; });
         } catch (error) {
             mod.initialized = true;
             dynamicLoadRefs.set(hModule, 1);

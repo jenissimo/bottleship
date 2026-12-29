@@ -1,7 +1,9 @@
 /** Bounded, opt-in completed-present work evidence; no game logic or GPU completion claim. */
 import {
     CMD_I32, CMD_F32, VERT_FLOATS, GLDrawCommandType, CI_TYPE, CI_VERT_OFFSET,
-    CI_VERT_COUNT, CI_FLAGS, CI_SCISSOR_X, CI_VP_X, DF_FOG, type OpenGLContext,
+    CI_VERT_COUNT, CI_FLAGS, CI_SCISSOR_X, CI_VP_X, DF_FOG, CI_PROGRAM_PIPELINE, CI_PROGRAM_FIRST, CI_PROGRAM_COUNT,
+    CI_PROGRAM_BASE, CI_PROGRAM_INSTANCES, CI_PROGRAM_INDEX_SIZE, CI_STENCIL_REF, CF_ALPHA_REF, CF_PROGRAM_BLEND_COLOR, CF_DEPTH_RANGE_NEAR,
+    CF_DEPTH_RANGE_FAR, type OpenGLContext,
 } from './context';
 
 export interface GLWorkExecutorAudit {
@@ -38,18 +40,24 @@ class WordHash {
     }
     hex(): string { return this.a.toString(16).padStart(8, '0') + this.b.toString(16).padStart(8, '0'); }
 }
+/** What a PROGRAM_DRAW record holds but for numbers of objects. */
+const PROGRAM_INTS = [CI_PROGRAM_FIRST, CI_PROGRAM_COUNT, CI_FLAGS, CI_PROGRAM_BASE, CI_PROGRAM_INSTANCES, CI_PROGRAM_INDEX_SIZE, CI_STENCIL_REF,
+    ...[0, 1, 2, 3].flatMap(k => [CI_SCISSOR_X + k, CI_VP_X + k])];
+const PROGRAM_FLOATS = [CF_ALPHA_REF, ...[0, 1, 2, 3].map(k => CF_PROGRAM_BLEND_COLOR + k), CF_DEPTH_RANGE_NEAR, CF_DEPTH_RANGE_FAR];
+
 function canonical(ctx: OpenGLContext, hash: boolean) {
     const s = ctx.commands, I = s.i32, F = s.f32, arena = ctx.vertArena;
     if (!Number.isSafeInteger(s.count) || s.count < 0 || s.count * CMD_I32 > I.length || s.count * CMD_F32 > F.length) throw new Error('invalid command extent');
-    const types = [0, 0, 0, 0], h = hash ? new WordHash() : null;
+    const types: number[] = new Array(GLDrawCommandType.PROGRAM_DRAW + 1).fill(0), h = hash ? new WordHash() : null;
     // Typed views preserve exact F32 bits (including signed zero), not rounded min/max.
     const fb = hash ? new Uint32Array(F.buffer, F.byteOffset, F.length) : null;
     const vb = hash ? new Uint32Array(arena.data.buffer, arena.data.byteOffset, arena.data.length) : null;
+    const pipelines = h && ctx.frame.pipelineKeys();
     let draws = 0, vertices = 0, words = 0;
     for (let c = 0; c < s.count; c++) {
         const i = c * CMD_I32, f = c * CMD_F32, type = I[i + CI_TYPE]!;
-        if (type < 0 || type > GLDrawCommandType.COPY_TEX_IMAGE) throw new Error('unknown command type');
-        if (type < types.length) types[type]++;
+        if (type < 0 || type > GLDrawCommandType.PROGRAM_DRAW) throw new Error('unknown command type');
+        types[type]++;
         h?.add(type);
         words += CMD_I32 + CMD_F32;
         if (words > MAX_WORDS) throw new Error('per-frame word limit exceeded');
@@ -69,6 +77,13 @@ function canonical(ctx: OpenGLContext, hash: boolean) {
                     h.add(k === 8 && !(I[i + CI_FLAGS]! & DF_FOG) ? 0 : vb![b + k]!);
                 }
             }
+        } else if (type === GLDrawCommandType.PROGRAM_DRAW) {
+            draws++; vertices += I[i + CI_PROGRAM_COUNT]! * I[i + CI_PROGRAM_INSTANCES]!;
+            if (!h) continue;
+            for (const k of PROGRAM_INTS) h.add(I[i + k]!);
+            for (const k of PROGRAM_FLOATS) h.add(fb![f + k]!);
+            // The program's number depends on what was linked before, the rest of the description does not.
+            for (const word of pipelines!.get(I[i + CI_PROGRAM_PIPELINE]!)!.subarray(1)) h.add(word);
         } else if (h && type === GLDrawCommandType.CLEAR) {
             h.add(I[i + 1]!); h.add(I[i + 2]!);
             for (let k = 0; k < 5; k++) h.add(fb![f + k]!);
@@ -78,6 +93,12 @@ function canonical(ctx: OpenGLContext, hash: boolean) {
             const first = type === GLDrawCommandType.SCISSOR ? CI_SCISSOR_X : CI_VP_X;
             for (let k = first; k < first + 4; k++) h.add(I[i + k]!);
         }
+    }
+    if (h && pipelines?.size) {
+        // Vertices, indices and uniforms of the program draws, and what changed in their buffers.
+        const { words: brought, used } = ctx.frame, end = used + 3 >>> 2;
+        if (words + end > MAX_WORDS) throw new Error('per-frame word limit exceeded');
+        for (let k = 0; k < end; k++) h.add(brought[k]!);
     }
     return { commands: s.count, types, draws, vertices, digest: h?.hex() ?? null };
 }

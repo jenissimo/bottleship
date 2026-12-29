@@ -53,6 +53,7 @@ const WAVE_FORMAT_GSM610 = 0x31;
 const WAVE_FORMAT_MPEGLAYER3 = 0x55;
 const MPEGLAYER3_EXTRA_SIZE = 12;
 const MP3_RATES = [8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000];
+const ACM_STREAMCONVERTF_BLOCKALIGN = 0x00000004;
 const ACM_STREAMCONVERTF_START = 0x00000010;
 const GSM610_SAMPLE_RATE = 8000;
 
@@ -536,6 +537,16 @@ export class Msacm32 implements IModule {
     /** True when the source side is a compressed block stream rather than PCM frames. */
     private isBlockSource(s: AcmStream): boolean {
         return s.src.formatTag !== WAVE_FORMAT_PCM;
+    }
+
+    private isAdpcm(s: AcmStream): boolean {
+        return s.src.formatTag === WAVE_FORMAT_ADPCM || s.src.formatTag === WAVE_FORMAT_IMA_ADPCM;
+    }
+
+    /** Frames in the short last block of `bytes` bytes. msadp32 decodes it, imaadp32 drops it. */
+    private shortBlockFrames(s: AcmStream, bytes: number): number {
+        const { formatTag, channels, blockAlign } = s.src;
+        return formatTag === WAVE_FORMAT_ADPCM ? Math.min(adpcmFramesIn(formatTag, bytes % blockAlign, channels), samplesPerBlock(s.src)) : 0;
     }
 
     /** Source bytes → source FRAMES (samples per channel), for either source kind. */
@@ -1055,7 +1066,9 @@ export class Msacm32 implements IModule {
                 return MMSYSERR_NOERROR;
             }
             if (direction === ACM_STREAMSIZEF_SOURCE) {
-                out = this.dstFramesForSrc(stream, this.srcFramesInBytes(stream, cbInput)) * frameBytes(stream.dst);
+                // The ADPCM drivers count a short last block as a whole one, behind at least one that is whole.
+                const { blockAlign } = stream.src, input = this.isAdpcm(stream) && cbInput > blockAlign ? Math.ceil(cbInput / blockAlign) * blockAlign : cbInput;
+                out = this.dstFramesForSrc(stream, this.srcFramesInBytes(stream, input)) * frameBytes(stream.dst);
             } else if (direction === ACM_STREAMSIZEF_DESTINATION) {
                 out = this.srcBytesForFrames(
                     stream, this.srcFramesForDst(stream, Math.floor(cbInput / frameBytes(stream.dst))));
@@ -1125,7 +1138,8 @@ export class Msacm32 implements IModule {
             }
 
             const dstFrameBytes = frameBytes(stream.dst);
-            const srcFramesAvailable = this.srcFramesInBytes(stream, cbSrcLength);
+            const cbSrc = (args[2]! & ACM_STREAMCONVERTF_BLOCKALIGN) !== 0 && this.isAdpcm(stream) ? cbSrcLength - cbSrcLength % stream.src.blockAlign : cbSrcLength;
+            const srcFramesAvailable = this.srcFramesInBytes(stream, cbSrc) + this.shortBlockFrames(stream, cbSrc);
             const dstFramesRoom = Math.floor(cbDstLength / dstFrameBytes);
             const dstFrames = Math.min(this.dstFramesForSrc(stream, srcFramesAvailable), dstFramesRoom);
 
@@ -1135,10 +1149,11 @@ export class Msacm32 implements IModule {
             // Proxy get/set trap per nibble and output sample.
             const convertMem = borrowGuestMemory(mem);
             const done = this.isBlockSource(stream)
-                ? this.convertFromBlocks(convertMem, v, stream, pbSrc, cbSrcLength, pbDst, dstFrames)
+                ? this.convertFromBlocks(convertMem, v, stream, pbSrc, cbSrc, pbDst, dstFrames)
                 : this.convertPcm(convertMem, stream, pbSrc, srcFramesAvailable, pbDst, dstFrames);
 
-            v.setUint32(pash + ASH.cbSrcLengthUsed, this.srcBytesForFrames(stream, done.srcFrames), true);
+            // The ADPCM drivers take all of the source, also what they do not decode.
+            v.setUint32(pash + ASH.cbSrcLengthUsed, this.isAdpcm(stream) ? cbSrc : this.srcBytesForFrames(stream, done.srcFrames), true);
             v.setUint32(pash + ASH.cbDstLengthUsed, done.dstFrames * dstFrameBytes, true);
             v.setUint32(pash + ASH.fdwStatus, status | ACMSTREAMHEADER_STATUSF_DONE, true);
             return MMSYSERR_NOERROR;
@@ -1213,8 +1228,7 @@ export class Msacm32 implements IModule {
 
     /**
      * ADPCM source: decode the blocks the requested output needs, then run the very same
-     * rate/channel/depth conversion over the decoded samples. cbSrcLengthUsed is always a
-     * whole number of blocks, because a block is the smallest thing that can be decoded.
+     * rate/channel/depth conversion over the decoded samples.
      */
     private convertFromBlocks(
         mem: Uint8Array, output: DataView, stream: AcmStream,
@@ -1223,7 +1237,7 @@ export class Msacm32 implements IModule {
     ): { srcFrames: number; dstFrames: number } {
         const { src, gsm } = stream;
         const perBlock = samplesPerBlock(src);
-        const blocksAvailable = Math.floor(cbSrcLength / src.blockAlign);
+        const blocksAvailable = Math.floor(cbSrcLength / src.blockAlign) + (this.shortBlockFrames(stream, cbSrcLength) > 0 ? 1 : 0);
         if (perBlock <= 0 || blocksAvailable <= 0 || dstFrames <= 0) {
             return { srcFrames: 0, dstFrames: 0 };
         }
@@ -1245,16 +1259,15 @@ export class Msacm32 implements IModule {
                 continue;
             }
             const written = src.formatTag === WAVE_FORMAT_ADPCM
-                ? decodeMsAdpcmBlock(mem, at, src.blockAlign, src.channels,
+                ? decodeMsAdpcmBlock(mem, at, Math.min(src.blockAlign, cbSrcLength - b * src.blockAlign), src.channels,
                     src.coefs ?? MS_ADPCM_COEFFICIENTS, perBlock, pcm, frames * src.channels)
                 : decodeImaAdpcmBlock(mem, at, src.blockAlign, src.channels,
                     perBlock, pcm, frames * src.channels);
             if (written === 0) {
-                // A block we cannot decode ends the conversion here: reporting it as
-                // consumed would hand the caller silence it has no way to notice.
+                // The drivers report no output at all then, and no error.
                 Logger.warn(LogCategory.SYSTEM,
                     `msacm32:acmStreamConvert malformed ADPCM block ${b} (tag=0x${src.formatTag.toString(16)})`);
-                break;
+                return { srcFrames: 0, dstFrames: 0 };
             }
             frames += written;
         }

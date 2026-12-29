@@ -5,7 +5,7 @@ import { createSampleExports } from "../../src/worker/modules/mss32/sample";
 import { levelsToVolumePan, volumePanToLevels } from "../../src/worker/modules/mss32/volume-levels";
 import type { MSSContext } from "../../src/worker/modules/mss32/context";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
-import { setStreamStatus } from "../../src/worker/modules/mss32/helpers";
+import { computeSampleVolumes, setStreamStatus } from "../../src/worker/modules/mss32/helpers";
 import { SMP_DONE, SMP_PLAYING } from "../../src/worker/modules/mss32/context";
 
 const DRIVER = 0x800;
@@ -75,6 +75,31 @@ describe("MSS32 volume ABI", () => {
         }
     });
 
+    test("levels keep the louder speaker at the volume and put the ratio into the pan", () => {
+        expect(levelsToVolumePan(1, 0.5)).toEqual({ volume: 127, pan: 32 });
+        expect(levelsToVolumePan(0.5, 1)).toEqual({ volume: 127, pan: 95 });
+        expect(levelsToVolumePan(1, 1)).toEqual({ volume: 127, pan: 64 });
+        expect(volumePanToLevels(127, 32)).toEqual({ left: 1, right: 0.5 });
+        expect(volumePanToLevels(64, 48)).toEqual({ left: 64 / 127, right: 0.75 * 64 / 127 });
+    });
+
+    test("the SAMPLE struct holds the speaker volumes of mss32.dll 6.0i", () => {
+        // Its table at 0x2114C370, one byte for each pan: 0, 2 .. 124, then 128.
+        const table = Array.from({ length: 128 }, (_, pan) => pan < 63 ? pan * 2 : 128);
+        const memory = new Uint8Array(0x2000), view = new DataView(memory.buffer);
+        const full = (level: number) => level >= 0x7f0 ? 0x7ff : level;
+        for (const master of [127, 80]) for (const volume of [127, 64, 9, 0]) for (const pan of [0, 1, 48, 62, 63, 64, 65, 100, 127]) {
+            view.setInt32(DRIVER + 0x10, master, true);
+            view.setInt32(SAMPLE + 0x5c, volume, true);
+            view.setInt32(SAMPLE + 0x60, pan, true);
+            computeSampleVolumes(view, SAMPLE, DRIVER);
+            const mixed = Math.trunc(master * volume / 127);
+            const expected = [table[127 - pan]!, table[pan]!].map(gain => full(Math.trunc(gain * mixed / 8)));
+            expect([master, volume, pan, view.getInt32(SAMPLE + 0x64, true), view.getInt32(SAMPLE + 0x68, true), view.getInt32(SAMPLE + 0x280, true)])
+                .toEqual([master, volume, pan, ...expected, full(mixed * 16)]);
+        }
+    });
+
     test("_AIL_set_sample_volume_levels drives the same fields as the S32 pair", () => {
         const memory = new Uint8Array(0x2000);
         Mem.bind(() => memory);
@@ -82,7 +107,7 @@ describe("MSS32 volume ABI", () => {
         ctx.samples.set(SAMPLE, { id: 1, handle: SAMPLE, volume: 127, pan: 64 } as never);
         const exports = createSampleExports(ctx);
 
-        // Hard right: half the summed level, pan fully over.
+        // Hard right: the louder level is the volume, pan fully over.
         exports["_AIL_set_sample_volume_levels@12"]!({} as never, memory, [SAMPLE, f32Bits(0), f32Bits(1)]);
         expect(ctx.samples.get(SAMPLE)!.pan).toBe(127);
         expect(exports["_AIL_sample_pan@4"]!({} as never, memory, [SAMPLE])).toBe(127);

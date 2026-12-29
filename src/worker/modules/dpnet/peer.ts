@@ -355,6 +355,20 @@ export class DirectPlay8Session {
         for (const finish of [...this.playerReturns]) finish(DPN.USERCANCEL);
         this.engine.close(); this.sync(); this.localId = 0; this.contexts.clear(); this.groupContexts.clear(); return DPN.OK;
     }
+    openForSavestate(): string[] {
+        const out: string[] = [];
+        if (this.connecting) out.push('a connect in progress');
+        if (this.engine !== this.virtualProvider) out.push('a native session');
+        if (this.engine.desc) out.push(this.engine.isHost ? 'a hosted session' : 'a joined session');
+        if (this.localId || this.contexts.size || this.groupContexts.size || this.known.size || this.retiredPlayers.size || this.retiredGroups.size) out.push('players or groups');
+        if (this.events.length || this.pendingLocalProcessing || this.eventRetry) out.push('undelivered events');
+        const held = this.creatingGroups.length + this.groupReturns.size + this.groupDestructions.size + this.memberReturns.size + this.playerReturns.size +
+            this.serverCreations.size + this.peerCreations.size + this.peerNotifications.size + this.peerGroupNotifications.size + this.playerDestroyReasons.size;
+        if (held) out.push(`${held} player or group notification(s)`);
+        if (this.termination || this.infoNotification || this.infoReturned || this.localClosing) out.push('a session termination');
+        if (this.overflow) out.push('an overflowed event queue');
+        return out;
+    }
     dispose(): void {
         this.close(); this.engine.dispose(); if (this.engine !== this.virtualProvider) this.virtualProvider.dispose(); this.initialized = false; this.disposed = true;
         if (this.eventRetry) clearTimeout(this.eventRetry); this.eventRetry = undefined;

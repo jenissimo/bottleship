@@ -158,14 +158,16 @@ test("an x87 loop rechecks the exact-integer mask after preemption", async () =>
     const { machine, cpu, abi, view } = await fixture(top, false, code);
     try {
         machine.loadModuleSync(wasm, "guarded loop");
-        view.setUint32(cpu + abi.GPR + 4, 2, true);
+        // A short loop looks at the deadline every 64 rounds.
+        view.setUint32(cpu + abi.GPR + 4, 200, true);
         view.setUint32(cpu + abi.PREEMPT_AT, 1, true);
         view.setUint32(machine.tickAddr, 100, true);
         let resume = 0;
         machine.onPreempt = (_state, eip) => { resume = eip; return true; };
         expect(machine.run(cpu, entry)).toBe(machine.yieldAddress);
         expect(resume).toBe(entry);
-        expect(view.getUint32(cpu + abi.GPR + 4, true)).toBe(1);
+        expect(view.getUint32(cpu + abi.GPR + 4, true)).toBeGreaterThan(0);
+        expect(view.getUint32(cpu + abi.GPR + 4, true)).toBeLessThan(200);
         expect(view.getUint8(cpu + abi.FPU_TOP)).toBe(top);
         expect(view.getUint8(cpu + abi.FPU_I64_VALID)).toBe(0);
         view.setUint8(cpu + abi.FPU_I64_VALID, 1 << top);

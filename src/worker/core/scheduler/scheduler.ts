@@ -831,6 +831,8 @@ export class Scheduler {
 
     initialize(process: Process): void {
         this.process = process;
+        // The one of the CPU before runs over that CPU's memory.
+        this.attachSecondProcessor(null);
         this.writeThreadExitStub();
 
         // Parked-stack write guard (stack-write-guard.ts): expose every non-running
@@ -2384,6 +2386,7 @@ export class Scheduler {
     // ═══════════════════════════════════════════════════════════════════════
 
     private second: SecondProcessor | null = null;
+    private onSecondFailure: ((error: unknown) => void) | null = null;
     /** Where a thread that was blocked on a critical section tries again, 0 if the section is handed over to it. */
     private sectionRetry = 0;
     /** The same for an SRW lock. */
@@ -2410,8 +2413,18 @@ export class Scheduler {
 
     private newThreadChoice(): ThreadChoice { return processorChaos() ? new ChaoticChoice() : new SecondProcessorChoice(); }
 
-    attachSecondProcessor(second: SecondProcessor): void {
+    /**
+     * The second processor of a new CPU, null for a CPU without one. `onFailure` hears why the thread there
+     * cannot go on, while that thread is current with its registers in the main CPU, and ends it or the process.
+     */
+    attachSecondProcessor(second: SecondProcessor | null, onFailure: ((error: unknown) => void) | null = null): void {
         this.second = second;
+        this.onSecondFailure = onFailure;
+        this.assigned = [];
+        this.away = null;
+        this.awayOffered = false;
+        this.sectionRetry = 0;
+        this.srwRetry = { exclusive: 0, shared: 0 };
         this.shareRanges();
     }
 
@@ -2583,9 +2596,15 @@ export class Scheduler {
         this.enterThread(cpu, thread, previousId ?? 0);
 
         this.serving = true;
-        let eip: number;
+        let eip = 0, failed = false;
         try {
             eip = second.serve();
+        } catch (error) {
+            // Up the stack nobody knows which thread it was, and a tick hook would serve the same call again.
+            failed = true;
+            second.release();
+            if (!this.onSecondFailure) throw error;
+            this.onSecondFailure(error);
         } finally {
             this.serving = false;
             this.displaced = null;
@@ -2598,7 +2617,7 @@ export class Scheduler {
         }
         this.yieldToHostMs = yieldToHostMs;
 
-        if (this.currentThreadId !== thread.id || thread.state !== ThreadState.RUNNING) {
+        if (failed || this.currentThreadId !== thread.id || thread.state !== ThreadState.RUNNING) {
             second.release();
             this.offerWaitingThread();
             if (this.awayOffered) this.startOffered(cpu, second, this.away!);

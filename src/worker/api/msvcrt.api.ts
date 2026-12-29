@@ -1,4 +1,5 @@
 import { ModuleDescriptor, FunctionDescriptor, ParameterDescriptor } from "./types";
+import { CRT_EXCEPTION_EXPORTS, TYPE_INFO_EXPORTS } from "./crt-cpp-exports";
 
 const buildParams = (count: number): ParameterDescriptor[] => {
     const params: ParameterDescriptor[] = [];
@@ -406,11 +407,6 @@ export const msvcrtModule: ModuleDescriptor = {
         makeFunc("_execv", 2),
         makeFunc("abort", 0),
         makeFunc("?terminate@@YAXXZ", 0),
-        makeThiscall("??1bad_cast@@UAE@XZ", 0),
-        makeThiscall("??1type_info@@UAE@XZ", 0),
-        makeThiscall("??8type_info@@QBEHABV0@@Z", 4),
-        makeThiscall("?name@type_info@@QBEPBDXZ", 0),
-        makeThiscall("?raw_name@type_info@@QBEPBDXZ", 0),
         makeFunc("_open", 2),
         makeFunc("_wopen", 2),
         makeFunc("_sopen", 4),
@@ -750,14 +746,7 @@ export const msvcrtModule: ModuleDescriptor = {
         makeFunc("longjmp", 2),
         makeFunc("__CxxLongjmpUnwind", 1, { returnType: "void" }),
         makeFunc("??_V@YAXPAX@Z", 1),
-        makeThiscall("??0exception@std@@QAE@XZ", 0),
-        makeThiscall("??0exception@std@@QAE@ABQBD@Z", 4),
-        makeThiscall("??0exception@std@@QAE@ABV01@@Z", 4),
-        makeThiscall("??1exception@std@@UAE@XZ", 0),
-        makeThiscall("??0exception@@QAE@ABQBD@Z", 4),
-        makeThiscall("??0exception@@QAE@ABV0@@Z", 4),
-        makeThiscall("??1exception@@UAE@XZ", 0),
-        makeThiscall("?what@exception@std@@UBEPBDXZ", 0),
-        makeThiscall("?_type_info_dtor_internal_method@type_info@@QAEXXZ", 0),
+        ...[...CRT_EXCEPTION_EXPORTS, ...TYPE_INFO_EXPORTS].map(({ name, bytes, cdecl }) =>
+            cdecl ? makeFunc(name, bytes / 4) : makeThiscall(name, bytes)),
     ]
 };
