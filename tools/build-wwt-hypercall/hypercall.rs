@@ -7,7 +7,7 @@ use hypercall_layout::*;
 
 use core::panic::PanicInfo;
 use core::ptr::{copy, read_unaligned, write_bytes, write_unaligned};
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 #[panic_handler]
 fn panic(_: &PanicInfo<'_>) -> ! {
@@ -53,6 +53,10 @@ extern "C" {
 
 unsafe fn u32_at(address: u32) -> u32 {
     read_unaligned(address as *const u32)
+}
+
+unsafe fn u64_at(address: u32) -> u64 {
+    read_unaligned(address as *const u64)
 }
 
 unsafe fn put_u32(address: u32, value: u32) {
@@ -944,16 +948,37 @@ unsafe fn performance_counter(guest: Guest, page: u32, frequency: bool) -> Optio
     if !guest.span(ptr, 8, true) {
         return None;
     }
-    let off = if frequency { OFF_HC_PERF_FREQ_LO } else { OFF_HC_PERF_COUNTER_LO };
-    let base = (u32_at(page + off) as u64) | ((u32_at(page + off + 4) as u64) << 32);
     let value = if frequency {
-        base
+        u64_at(page + OFF_HC_PERF_FREQ_LO)
     } else {
-        base.wrapping_add(delta_us(guest.retired, page) as u64)
+        shown_us(guest.retired, page)
     };
     put_u32(ptr, value as u32);
     put_u32(ptr + 4, (value >> 32) as u32);
     Some(1)
+}
+
+/// The time in microseconds that a guest may see: never before what it has seen on any processor.
+/// Each has a page of its own, and the page of the main CPU keeps the latest time of all. The
+/// number of the setting is above the time there: once the clock was set, all before it is past.
+unsafe fn shown_us(retired: u32, page: u32) -> u64 {
+    const TIME_BITS: u32 = 48;
+    const TIME: u64 = (1 << TIME_BITS) - 1;
+    let now = u64_at(page + OFF_HC_PERF_COUNTER_LO).wrapping_add(delta_us(retired, page) as u64);
+    let now = (u32_at(page + OFF_HC_CLOCK_SETTING) as u64) << TIME_BITS | now & TIME;
+    let shared = match u32_at(page + OFF_HC_OBJECTS_PAGE) {
+        0 => page,
+        main => main,
+    };
+    let latest = &*((shared + OFF_HC_LATEST_TIME) as *const AtomicU64);
+    let mut seen = latest.load(Ordering::SeqCst);
+    while now > seen {
+        match latest.compare_exchange_weak(seen, now, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return now & TIME,
+            Err(other) => seen = other,
+        }
+    }
+    seen & TIME
 }
 
 unsafe fn delta_us(retired: u32, page: u32) -> u32 {
@@ -1387,7 +1412,10 @@ unsafe fn lookup_handler(page: u32, function_id: u32) -> u8 {
 
 #[inline]
 unsafe fn tick_count(page: u32, retired: u32) -> u32 {
-    u32_at(page + OFF_HC_TICK_COUNT).wrapping_add(delta_us(retired, page) / 1000)
+    let published = u64_at(page + OFF_HC_PERF_COUNTER_LO);
+    let now = shown_us(retired, page);
+    let passed = if now == published { 0 } else { (now / 1000).wrapping_sub(published / 1000) };
+    u32_at(page + OFF_HC_TICK_COUNT).wrapping_add(passed as u32)
 }
 
 #[inline]
