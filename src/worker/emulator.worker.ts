@@ -207,7 +207,7 @@ import {
   EMU_AUDIO_SAMPLE_UPDATE_INTERVAL_MS,
   EMU_NATIVE_VIDEO_DLLS
 } from "./core/cpu/emulator-config";
-import { applyLayers } from "./runtime/filesystem/bundle-layers";
+import { applyLayers, LayerRefusal } from "./runtime/filesystem/bundle-layers";
 import { copySavesOnce } from "./runtime/filesystem/layer-saves";
 import { layerSavesId, nameList } from "@bottleship/formats/wgb/content-layers";
 import { MAX_WGB_ENTRYPOINT_BYTES } from "@bottleship/formats/wgb/limits";
@@ -2033,10 +2033,11 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
 
     // Apply a UI-authored manifest override (manifest editor) for cached bundles — a
     // non-destructive layer merged onto the bundle's manifest, so the .wgb is never rewritten.
-    // A bundle that comes back from a change of the runtime has it already, below its layers.
-    if (overridePromise && !bundle.layers) {
-      const override = await overridePromise;
-      if (override) {
+    // The layers chosen on the game's card are stored with it, and they go on top. A bundle that
+    // comes back from a change of the runtime has both already.
+    if (!bundle.layers) {
+      const { layers: chosen, ...override } = await overridePromise ?? {};
+      if (Object.keys(override).length) {
         const prevEntrypoint = bundle.manifest.entrypoint;
         deepMergeInto(bundle.manifest as unknown as Record<string, unknown>, override);
         Logger.log(LogCategory.SYSTEM, `WGB: applied manifest override for "${overrideKey}"`);
@@ -2050,9 +2051,8 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
             `WGB: entrypoint override "${prevEntrypoint}" -> "${bundle.manifest.entrypoint}" (${bundle.entrypointBytes.length} bytes)`);
         }
       }
+      await applyLayers(bundle, payload.layers ?? (Array.isArray(chosen) ? chosen.map(String) : undefined));
     }
-
-    if (!bundle.layers) await applyLayers(bundle, payload.layers);
 
     if (await switchWwtRuntime(bundle.manifest, bundle.entrypointBytes, () => {
       bootsInThisWorker--;
@@ -2568,7 +2568,10 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     (globalThis as { __wgbBlockCache?: { close(): void } }).__wgbBlockCache?.close();
     (globalThis as { __wgbBlockCache?: unknown }).__wgbBlockCache = undefined;
     WgbCache.releaseMountedSource();
-    self.postMessage({ type: "error", message: "bundle load failed: " + error.message });
+    self.postMessage({
+      type: "error", message: "bundle load failed: " + error.message,
+      withoutLayers: err instanceof LayerRefusal && err.without && overrideKey !== null ? { key: overrideKey, ...err.without } : null,
+    });
   }
 };
 

@@ -84,10 +84,12 @@ interface LaunchOverlayProps {
   title: string;
   cover?: string | null;
   progress: LaunchProgress;
+  /** What the player should know about this start: it can explain why the game never shows a picture. */
+  notes: string[];
   onSkipAot: () => void;
 }
 
-export function LaunchOverlay({ title, cover, progress, onSkipAot }: LaunchOverlayProps) {
+export function LaunchOverlay({ title, cover, progress, notes, onSkipAot }: LaunchOverlayProps) {
   const [failedCover, setFailedCover] = useState<string>();
   const art = cover && cover !== failedCover ? cover : undefined;
   const phase = launchPhase(progress.phase);
@@ -136,6 +138,7 @@ export function LaunchOverlay({ title, cover, progress, onSkipAot }: LaunchOverl
               </div>
             )}
             {aot && <Results results={aot.results} />}
+            {notes.map(note => <p key={note} className={s.note} role="status">{note}</p>)}
           </div>
         </div>
       </div>

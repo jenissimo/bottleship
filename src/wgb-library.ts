@@ -1,4 +1,6 @@
-import { ZipArchive, BlobSource } from "@bottleship/formats/zip";
+import { ZipArchive, BlobSource, type ZipEntry } from "@bottleship/formats/zip";
+import { readContentLayers, wantedLayers, type LoadedLayer } from "@bottleship/formats/wgb/content-layers";
+import { guestFiles } from "@bottleship/formats/wgb/layers";
 import { MAX_WGB_MANIFEST_BYTES, WGB_ZIP_OPTIONS } from "@bottleship/formats/wgb/limits";
 import { bundleProcessorAdvice } from "@bottleship/repack/processor-advice";
 import { asBlobPart } from "./dom-buffer";
@@ -16,6 +18,8 @@ export interface AddedGame {
   year?: number;
   /** Object URL for the in-bundle cover image (manifest.meta.cover), if present. */
   coverUrl?: string;
+  /** Titles of the active patches, mods and languages, if the bundle has any to choose from. */
+  layers?: string[];
 }
 
 /** Partial manifest override authored in the editor (deep-merged onto the bundle at load). */
@@ -24,6 +28,8 @@ export interface ManifestOverride {
   entrypoint?: string;
   args?: string;
   emulator?: Record<string, unknown>;
+  /** Ids of the chosen content layers (docs/wgb-layers.md). The editor of the manifest does not touch them. */
+  layers?: string[];
 }
 
 const MAX_COVER_BYTES = 16 * 1024 * 1024;
@@ -53,29 +59,30 @@ const coverUrlCache = new Map<string, { stamp: string; url: string }>();
 async function readCardMeta(
   key: string,
   file: File,
-): Promise<{ manifest: Record<string, any> | null; coverUrl?: string }> {
+): Promise<{ manifest: Record<string, any> | null; coverUrl?: string; layers?: LoadedLayer[] }> {
   try {
     const archive = new ZipArchive(new BlobSource(file), WGB_ZIP_OPTIONS);
     await archive.init();
     const entry = archive.getEntry("manifest.json");
     if (!entry) return { manifest: null };
     const manifest = JSON.parse(new TextDecoder().decode(await archive.readEntry(entry, MAX_WGB_MANIFEST_BYTES)));
+    const layers = await readContentLayers(archive).catch(() => []);
 
     const cover = typeof manifest?.meta?.cover === "string" ? manifest.meta.cover : undefined;
-    if (!cover) return { manifest };
+    if (!cover) return { manifest, layers };
 
     const stamp = `${file.size}:${file.lastModified}`;
     const cached = coverUrlCache.get(key);
-    if (cached?.stamp === stamp) return { manifest, coverUrl: cached.url };
+    if (cached?.stamp === stamp) return { manifest, layers, coverUrl: cached.url };
     if (cached) URL.revokeObjectURL(cached.url);
 
     const rom = typeof manifest?.rom === "string" ? manifest.rom : "rom";
     const coverEntry =
       archive.getEntry(cover) ?? archive.getEntry(`${rom}/${cover}`.replace(/\/+/g, "/"));
-    if (!coverEntry || coverEntry.uncompressedSize > MAX_COVER_BYTES) return { manifest };
+    if (!coverEntry || coverEntry.uncompressedSize > MAX_COVER_BYTES) return { manifest, layers };
     const url = URL.createObjectURL(new Blob([asBlobPart(await archive.readEntry(coverEntry, MAX_COVER_BYTES))]));
     coverUrlCache.set(key, { stamp, url });
-    return { manifest, coverUrl: url };
+    return { manifest, layers, coverUrl: url };
   } catch {
     return { manifest: null };
   }
@@ -106,16 +113,43 @@ export async function loadOverrides(): Promise<Record<string, ManifestOverride>>
   }
 }
 
-/** Write (or clear, when `patch` is null) the override for one bundle. */
-export async function saveOverride(key: string, patch: ManifestOverride | null): Promise<void> {
+async function changeOverride(key: string, change: (old: ManifestOverride) => ManifestOverride): Promise<void> {
   const db = await loadOverrides();
-  if (patch && Object.keys(patch).length) db[key] = patch;
-  else delete db[key];
+  db[key] = change(db[key] ?? {});
+  if (!Object.keys(db[key]).length) delete db[key];
   const dir = await bottleshipDir(true);
   const fh = await dir.getFileHandle(OVERRIDES_FILE, { create: true });
   const w = await fh.createWritable();
   await w.write(new TextEncoder().encode(JSON.stringify(db, null, 2)));
   await w.close();
+}
+
+/** Write (or clear, when `patch` is null) the manifest edits for one bundle. The choice of layers stays. */
+export const saveOverride = (key: string, patch: ManifestOverride | null): Promise<void> =>
+  changeOverride(key, ({ layers }) => ({ ...patch, ...(layers && { layers }) }));
+
+/** Write the choice of layers for one bundle, or go back to its default ones when `layers` is null. */
+export const saveLayerChoice = (key: string, layers: string[] | null): Promise<void> =>
+  changeOverride(key, ({ layers: _, ...edits }) => ({ ...edits, ...(layers && { layers }) }));
+
+/** The layers of a bundle, the files they lie on, and the player's choice if there is one. */
+export interface LayerSettings {
+  layers: LoadedLayer[];
+  files: Map<string, ZipEntry>;
+  chosen?: string[];
+}
+
+export async function readLayerSettings(key: string): Promise<LayerSettings> {
+  const file = await cachedFile(key);
+  if (!file) throw new Error("the game is not in this library, or it is running");
+  const archive = new ZipArchive(new BlobSource(file), WGB_ZIP_OPTIONS);
+  await archive.init();
+  const { rom } = await getEffectiveManifest(key);
+  return {
+    layers: await readContentLayers(archive),
+    files: guestFiles(archive, typeof rom === "string" ? rom : "assets"),
+    chosen: (await loadOverrides())[key]?.layers,
+  };
 }
 
 /** Bundle manifest deep-merged with its override — what the editor shows and the loader applies. */
@@ -175,7 +209,8 @@ export async function listAddedGames(excludeKeys: Set<string> = new Set()): Prom
       if (excludeKeys.has(name.toLowerCase())) continue;
       const file = await (handle as FileSystemFileHandle).getFile();
       const overrideName = overrides[name]?.name?.trim();
-      const { manifest, coverUrl } = await readCardMeta(name, file);
+      const { manifest, coverUrl, layers } = await readCardMeta(name, file);
+      const active = wantedLayers(layers?.map(({ layer }) => layer) ?? [], overrides[name]?.layers);
       const manifestName = manifest?.name;
       const display = overrideName || (typeof manifestName === "string" && manifestName.trim()) || prettifyKey(name);
       const meta = manifest?.meta ?? {};
@@ -186,6 +221,7 @@ export async function listAddedGames(excludeKeys: Set<string> = new Set()): Prom
         ...(typeof meta.developer === "string" ? { developer: meta.developer } : {}),
         ...(typeof meta.year === "number" ? { year: meta.year } : {}),
         ...(coverUrl ? { coverUrl } : {}),
+        ...(layers?.length ? { layers: layers.filter(({ layer }) => active.includes(layer.id)).map(({ layer }) => layer.title) } : {}),
       });
     }
     out.sort((a, b) => a.name.localeCompare(b.name));

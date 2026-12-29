@@ -64,13 +64,19 @@ Layers are applied in the order of the index: patches, then mods, then languages
 - A mod or a language in the same situation is used, with a warning.
 - A missing requirement, two layers of one group, or a game that the anchor does not find stop the start.
 
-The page shows warnings when the game has started, and the log has them with the active layers in a line that begins with `WGB: layers`.
+When a layer stops the start, the message has the button **Start without "…"**. It leaves out that layer and those that need it, and keeps the choice. There is no such button when the game does not work without the layer.
+
+The page shows warnings while the game loads, for half a minute after that, and again if the game crashes. The log has them with the active layers in a line that begins with `WGB: layers`.
 
 AOT code belongs to the files of the bundle itself. A program that a layer brings is translated on the player's machine.
 
 ### Which layers are active
 
-The layers with `default`, unless the start names others. A required layer is always active.
+The layers with `default`, until the player chooses others. A required layer is always active.
+
+In the library, a game with layers has the button **Mods and languages** on its card. It lists the layers, says which of them do not fit, and stores the choice in this browser; the bundle stays as it is. Switching on a layer also switches on those it needs and replaces the active one of its group. The card names the active layers.
+
+The address and the harness can name layers for one start, whatever is chosen on the card:
 
 - `?game=dev&load=<url>&layers=ru,coop` starts a bundle with these layers, and `&layers=` with none.
 - `harness().openWgb(url, { layers: ["ru", "coop"] })` does the same in the [harness](harness.md).

@@ -217,6 +217,12 @@
 
 .results span, .results summary { color: var(--fg-2); }
 .results summary { cursor: pointer; width: fit-content; }
+.note {
+  margin: 0;
+  color: var(--amber-soft);
+  font: var(--fs-base)/1.45 var(--font-body);
+  text-wrap: pretty;
+}
 .results summary:focus-visible { outline: 2px solid var(--cyan-soft); outline-offset: 3px; }
 .results ul { padding-inline-start: 1.25em; margin: .4rem 0 0; }
 
