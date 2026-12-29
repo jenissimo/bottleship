@@ -2,4 +2,4 @@
 import { libRegistry } from '../../lib-registry';
 import { eaglDescriptor } from './descriptor';
 
-libRegistry.register(eaglDescriptor);
+libRegistry.register(() => eaglDescriptor);

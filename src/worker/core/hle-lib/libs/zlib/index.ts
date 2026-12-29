@@ -2,4 +2,4 @@
 import { libRegistry } from '../../lib-registry';
 import { zlibDescriptor } from './descriptor';
 
-libRegistry.register(zlibDescriptor);
+libRegistry.register(() => zlibDescriptor);
