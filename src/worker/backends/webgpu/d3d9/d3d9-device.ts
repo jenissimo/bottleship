@@ -12051,8 +12051,8 @@ export class D3D9Device {
             const hasLodBias = spec.mipLodBias !== undefined
                 && (spec.mipLodBias !== 0 || !Number.isFinite(spec.mipLodBias));
             // BORDER/MIRRORONCE, ordinary LOD bias, and comparison-sampler bias are lowered
-            // by the shader emitters. Comparison paths reconstruct the implicit footprint and
-            // use textureSampleCompareLevel because WGSL has no compare-bias/compare-grad form.
+            // by the shader emitters. A comparison with a bias samples mip zero: WGSL has no
+            // compare form with a bias, gradients or a level.
             return null;
         };
         // Callers that sample only part of the stage bank pass their own limit: a stage the
