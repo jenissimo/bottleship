@@ -210,6 +210,17 @@ describe.each(guestRigs())("%s WinSock", (_abi, create) => {
         expect(answer("setsockopt", socket, SOL_SOCKET, SO_RCVTIMEO, 0, 4)).toEqual([FAILED, WSA.EFAULT]);
     });
 
+    test("the longest timeout of a socket is not over at once", async () => {
+        start();
+        const { client, server } = connected(), room = rig.data(4);
+        expect(rig.call("setsockopt", server, SOL_SOCKET, SO_RCVTIMEO, number(0xffffffff), 4)).toBe(0);
+        const receiving = await rig.peer("recv", server, room, 4, 0);
+        await new Promise(resolve => setTimeout(resolve, 10));
+        expect(await receiving.result()).toBeUndefined();
+        rig.call("send", client, text("x"), 1, 0);
+        expect(await receiving.result()).toBe(1);
+    });
+
     describe("select", () => {
         beforeEach(start);
 
@@ -240,6 +251,14 @@ describe.each(guestRigs())("%s WinSock", (_abi, create) => {
             expect(answer("select", 0, fdSet(server), 0, 0, time(0, 0))).toEqual([0, 0]);
             expect(answer("select", 0, fdSet(server), 0, 0, time(-1, 0))).toEqual([0, 0]);
             expect(answer("select", 0, 0, fdSet(client), 0, time(0, 1_000_000))).toEqual([1, 0]);
+        });
+
+        test("waits for ever if it is told so", async () => {
+            const { client, server } = connected(), selecting = await rig.peer("select", 0, fdSet(server), 0, 0, time(0x7fffffff, 0));
+            await new Promise(resolve => setTimeout(resolve, 10));
+            expect(await selecting.result()).toBeUndefined();
+            rig.call("send", client, text("x"), 1, 0);
+            expect(await selecting.result()).toBe(1);
         });
 
         test("without any socket is an error, and so is a wrong one, whatever the time", () => {

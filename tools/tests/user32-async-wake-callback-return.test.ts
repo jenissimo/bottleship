@@ -53,6 +53,7 @@ beforeEach(() => {
     view.setUint32(ESP, CALLER, true);
     system.scheduler = {
         getCurrentThreadId: () => THREAD,
+        getCurrentThread: () => null,
         getThreadStackBounds: () => STACK,
         wakeThreadForAsyncCompletion: () => true,
         requestSwitchToThread: () => {},

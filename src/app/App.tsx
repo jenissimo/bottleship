@@ -67,7 +67,8 @@ import { canPresentWithWebGL2 } from "../webgl2-support";
 import WebGPUErrorOverlay from "./WebGPUErrorOverlay";
 import WgbWizardModal from "../wizard/WgbWizardModal";
 import ManifestEditorModal from "../wizard/ManifestEditorModal";
-import { listAddedGames, removeAddedGame, type AddedGame } from "../wgb-library";
+import LayersModal from "../library/LayersModal";
+import { listAddedGames, removeAddedGame, saveLayerChoice, type AddedGame } from "../wgb-library";
 import { ensurePersistentStorageRequested } from "../storage-manager";
 import { forgetDownload } from "../worker/runtime/filesystem/wgb-cache-identity";
 import { loadGamesCatalog } from "../games-catalog";
@@ -228,6 +229,20 @@ const POINTER_LOCK_RELEASE_SUSTAIN_MS = 500;
 let reExecBundle: { url: string; layers?: string[] } | null = null;
 /** `&layers=ru,coop`: the content layers to use instead of the default ones, none when it is empty. */
 const layersFromLocation = () => new URLSearchParams(window.location.search).get("layers")?.split(",").filter(Boolean);
+
+/** The layers of a bundle that keep it from starting, and the choice without them. */
+interface RefusedLayers { key: string; titles: string[]; rest: string[] }
+
+/** Starts the game again without them. The choice is stored as on the game's card, unless the address has it or the game has no card. */
+async function startWithout({ key, rest }: RefusedLayers): Promise<void> {
+  const url = new URL(window.location.href), { searchParams } = url;
+  if (searchParams.has("load") && !searchParams.has("layers")) await saveLayerChoice(key, rest);
+  else searchParams.set("layers", rest.join(","));
+  // Going to an address with a `#` part (a network invitation) would only scroll the page.
+  window.history.replaceState(null, "", url);
+  window.location.reload();
+}
+
 let globalWorker: Worker | null = null;
 let globalSab: SharedArrayBuffer | null = null;
 let globalInputView: Int32Array | null = null;
@@ -353,6 +368,7 @@ export default function App() {
   const loadingFadeTimerRef = useRef<number | null>(null);
   const [addGameOpen, setAddGameOpen] = useState(false);
   const [addedGames, setAddedGames] = useState<AddedGame[]>([]);
+  const [layersOf, setLayersOf] = useState<AddedGame | null>(null);
   const [editingKey, setEditingKey] = useState<string | null>(null);
   const [opfsToolOpen, setOpfsToolOpen] = useState(false);
   const [wgbBrowserOpen, setWgbBrowserOpen] = useState(false);
@@ -395,7 +411,9 @@ export default function App() {
   const [perfHint, setPerfHint] = useState<PerfHint | null>(null);
   const dismissPerfHint = useCallback(() => setPerfHint(null), []);
   const [layerNotes, setLayerNotes] = useState<string[]>([]);
-  const dismissLayerNotes = useCallback(() => setLayerNotes([]), []);
+  const [layerHint, setLayerHint] = useState(false);
+  const dismissLayerHint = useCallback(() => setLayerHint(false), []);
+  const [refusedLayers, setRefusedLayers] = useState<RefusedLayers | null>(null);
   const [fpuStrictEnabled, setFpuStrictEnabled] = useState(false);
   const [messageBox, setMessageBox] = useState<MessageBoxRequest | null>(null);
   const fileDialogSerial = useRef(0);
@@ -1706,6 +1724,7 @@ export default function App() {
         userImportPendingRef.current = false;
         setWorkerStatus("error");
         setErrorMessage(event.data.message ?? "Worker error");
+        setRefusedLayers((event.data.withoutLayers as RefusedLayers | null | undefined) ?? null);
         // Tear down the launch overlay so the error surfaces instead of a stuck "booting".
         setLoadingProgress(null);
         setIsLoadingApp(false);
@@ -1768,8 +1787,12 @@ export default function App() {
         setGameId(typeof event.data.gameId === "string" ? event.data.gameId : null);
         setManifestTouch((event.data.touch as ManifestTouch | null) ?? null);
         setLayerNotes([]);
+        setLayerHint(false);
       }
-      if (event.data?.type === "layer_notes") setLayerNotes(event.data.notes as string[]);
+      if (event.data?.type === "layer_notes") {
+        setLayerNotes(event.data.notes as string[]);
+        setLayerHint(true);
+      }
       if (event.data?.type === "pe_aot_progress") {
         if (exitInfoRef.current) return;
         const progress = event.data as PeAotProgress;
@@ -3408,6 +3431,7 @@ export default function App() {
             );
           }}
           onEditAdded={(g) => setEditingKey(g.key)}
+          onChooseLayers={setLayersOf}
           onAddGame={() => {
             if (!launchBlocked) setAddGameOpen(true);
           }}
@@ -3457,6 +3481,7 @@ export default function App() {
           onClose={() => setEditingKey(null)}
           onSaved={refreshAddedGames}
         />
+        {layersOf && <LayersModal game={layersOf} onClose={() => setLayersOf(null)} onSaved={refreshAddedGames} />}
         {webgpuBlocked && (
           <WebGPUErrorOverlay probe={webgpuProbe!} detectedBrowser={browserSupport.detectedBrowser} variant="modal" />
         )}
@@ -3728,10 +3753,10 @@ export default function App() {
             onDismiss={dismissPerfHint}
           />
         )}
-        {workerStatus === "ready" && layerNotes.length > 0 && !perfHint && !loadingProgress && !exitInfo && (
-          <LayerNotes notes={layerNotes} onDismiss={dismissLayerNotes} />
+        {workerStatus === "ready" && layerHint && !perfHint && !loadingProgress && !exitInfo && (
+          <LayerNotes notes={layerNotes} onDismiss={dismissLayerHint} />
         )}
-        {workerStatus === "ready" && networkHint && !perfHint && !layerNotes.length && !loadingProgress && !networkDialogOpen && !exitInfo && (
+        {workerStatus === "ready" && networkHint && !perfHint && !layerHint && !loadingProgress && !networkDialogOpen && !exitInfo && (
           <NetworkHint
             canSilence={!!consentGameKey}
             onChooseRoom={() => { dismissNetworkHint(); setNetworkPanelOpen(true); }}
@@ -3753,6 +3778,7 @@ export default function App() {
             title={gameDisplayName}
             cover={displayGame?.coverUrl}
             progress={loadingProgress}
+            notes={layerNotes}
             onSkipAot={() => globalWorker?.postMessage({ type: "skip_pe_aot" })}
           />
         )}
@@ -3769,7 +3795,12 @@ export default function App() {
           exitInfo={exitInfo}
           errorMessage={errorMessage}
           gameName={gameDisplayName}
-          onDismissError={() => setErrorMessage(null)}
+          notes={layerNotes}
+          onDismissError={() => { setErrorMessage(null); setRefusedLayers(null); }}
+          retry={refusedLayers ? {
+            label: `Start without ${refusedLayers.titles.length === 1 ? `"${refusedLayers.titles[0]}"` : "these layers"}`,
+            run: () => { startWithout(refusedLayers).catch((err) => setErrorMessage(`The choice could not be saved: ${err?.message ?? err}`)); },
+          } : undefined}
         />
         {SmokePanel && (
           <Suspense fallback={null}>

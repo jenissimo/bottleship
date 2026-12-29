@@ -8,11 +8,11 @@ import { GL_CONTEXT_CORE_PROFILE_BIT } from "./capabilities";
 import { elemSize, guestViews, normScale } from "./client-arrays";
 import {
     GL_BYTE, GL_DOUBLE, GL_FLOAT, GL_HALF_FLOAT, GL_INT, GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE, GL_SHORT, GL_UNSIGNED_BYTE,
-    GL_UNSIGNED_INT, GL_UNSIGNED_SHORT,
+    GL_UNSIGNED_INT, GL_UNSIGNED_SHORT, MAX_VERTEX_ATTRIBS,
 } from "./constants";
 import type { OpenGLContext } from "./context";
 import {
-    ARRAY_BUFFER_SLOT, AttributeClass, createVertexArray, fail, MAX_VERTEX_ATTRIBS, useVertexArray, writeInts, type GLVertexArray,
+    ARRAY_BUFFER_SLOT, AttributeClass, createVertexArray, fail, useVertexArray, writeInts, type GLVertexArray,
 } from "./objects";
 
 export const GL_BGRA = 0x80E1;

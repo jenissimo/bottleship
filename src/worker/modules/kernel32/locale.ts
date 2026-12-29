@@ -6,7 +6,8 @@ import { Logger, LogCategory } from '../../core/logger';
 import { Marshaler } from '../../core/memory/marshaler';
 import { Mem } from '../../core/memory/mem-accessor';
 import { System } from '../../core/system';
-import { EmulatorConfig, getCodePageDecoder, encodeAnsiString, isSingleByteCodePage } from '../../core/emulator-config-manager';
+import { EmulatorConfig, getCodePageDecoder, encodeAnsiString, isKnownCodePage, isSingleByteCodePage } from '../../core/emulator-config-manager';
+import { doubleBytePage, type DoubleBytePage } from '../../core/double-byte-page';
 import { encodeAnsi } from '../codepage-utils';
 import { asBufferSource } from '../../../dom-buffer';
 import { borrowGuestMemory } from '../../core/memory/guest-memory';
@@ -176,21 +177,11 @@ export const exports: Record<string, ThunkImplementation> = {
         return EmulatorConfig.getInstance().oemCodePage;
     },
 
-    'IsDBCSLeadByte': (ctx, mem, args) => {
-        // For CP1252 (our default), there are no lead bytes — always return 0 (FALSE)
-        return 0;
-    },
+    'IsDBCSLeadByte': (_ctx, _mem, args) => isLeadByte(0, args[0]!),
 
-    'IsDBCSLeadByteEx': (ctx, mem, args) => {
-        // For all single-byte code pages we emulate, no lead bytes exist
-        return 0;
-    },
+    'IsDBCSLeadByteEx': (_ctx, _mem, args) => isLeadByte(args[0]!, args[1]!),
 
-    'IsValidCodePage': (ctx, mem, args) => {
-        const cp = args[0];
-        // 1252, 437, 65001 (UTF-8) are valid
-        return (cp === 1252 || cp === 437 || cp === 65001) ? 1 : 0;
-    },
+    'IsValidCodePage': (_ctx, _mem, args) => isKnownCodePage(args[0]! >>> 0) ? 1 : 0,
 
     // The default pseudo-LCIDs are not locales; anything else is valid when it names one,
     // neutral LCIDs included.
@@ -302,12 +293,21 @@ export const exports: Record<string, ThunkImplementation> = {
                 return s;
             })();
 
-        // Use requested code page (CP_ACP=0 → system ANSI, CP_OEMCP=1 → system OEM)
-        const config = EmulatorConfig.getInstance();
-        const effectiveCp = CodePage === 0 ? config.ansiCodePage : CodePage === 1 ? config.oemCodePage : CodePage;
+        const effectiveCp = resolveCodePage(CodePage);
+        if (dwFlags & ~(effectiveCp === 65001 ? WC_FLAGS | WC_ERR_INVALID_CHARS : WC_FLAGS)) {
+            setLastError(ERROR_INVALID_FLAGS);
+            return 0;
+        }
         const strToEncode = wideStr + (cchWideChar === -1 ? "\0" : "");
-        const encoded = encodeAnsiString(strToEncode, effectiveCp);
-        
+        if ((dwFlags & WC_ERR_INVALID_CHARS) && /\p{Surrogate}/u.test(strToEncode)) {
+            setLastError(ERROR_NO_UNICODE_TRANSLATION);
+            return 0;
+        }
+        const doubleByte = doubleBytePage(effectiveCp);
+        const encoded = doubleByte
+            ? doubleByte.encode(strToEncode, defaultCharacter(mem, lpDefaultChar, doubleByte))
+            : encodeAnsiString(strToEncode, effectiveCp);
+
         // lpDefaultChar / lpUsedDefaultChar are OUT-of-band contract, not decoration:
         // encodeAnsiString silently substitutes '?', and a caller that passes an LPBOOL and
         // reads it back was, until this wrote it, reading its own uninitialised stack.
@@ -329,6 +329,8 @@ export const exports: Record<string, ThunkImplementation> = {
                         encoded[i] = defaultByte;
                     }
                 }
+            } else if (doubleByte) {
+                usedDefault = !doubleByte.canEncode(strToEncode);
             } else {
                 // A multi-byte page has no reverse LUT to test a code point against, and
                 // writing FALSE from a path that cannot know is a positive claim we have no
@@ -350,7 +352,7 @@ export const exports: Record<string, ThunkImplementation> = {
         // ERROR_INSUFFICIENT_BUFFER (wcstombs_sbcs). Returning the truncated length instead
         // reports success for a string the caller never got — and it is the case both the
         // inline stub and the fast path decline INTO this tier.
-        const toWrite = Math.min(encoded.length, cbMultiByte);
+        const toWrite = doubleByte ? doubleByte.wholeCharacters(encoded, cbMultiByte) : Math.min(encoded.length, cbMultiByte);
         mem.set(encoded.subarray(0, toWrite), lpMultiByteStr);
 
         Logger.verbose(LogCategory.KERNEL32,
@@ -377,16 +379,19 @@ export const exports: Record<string, ThunkImplementation> = {
             return 0;
         }
 
-        // Use requested code page (CP_ACP=0 → system ANSI, CP_OEMCP=1 → system OEM)
-        const config = EmulatorConfig.getInstance();
-        const effectiveCp = CodePage === 0 ? config.ansiCodePage : CodePage === 1 ? config.oemCodePage : CodePage;
-        const decoder = getCodePageDecoder(effectiveCp);
-
-        const decoded = (cbMultiByte === -1) ?
-            Marshaler.readString(mem, lpMultiByteStr) :
-            decoder.decode(asBufferSource(mem.subarray(lpMultiByteStr, lpMultiByteStr + cbMultiByte)));
-
-        const wideStr = decoded + (cbMultiByte === -1 ? "\0" : "");
+        const effectiveCp = resolveCodePage(CodePage);
+        if ((dwFlags & ~MB_FLAGS) || (dwFlags & MB_FORMS) === MB_FORMS) {
+            setLastError(ERROR_INVALID_FLAGS);
+            return 0;
+        }
+        const terminator = cbMultiByte === -1 ? mem.indexOf(0, lpMultiByteStr) : -1;
+        const end = cbMultiByte !== -1 ? lpMultiByteStr + cbMultiByte : terminator < 0 ? mem.length : terminator + 1;
+        const bytes = mem.subarray(lpMultiByteStr, end);
+        const wideStr = doubleBytePage(effectiveCp)?.decode(bytes) ?? getCodePageDecoder(effectiveCp).decode(asBufferSource(bytes));
+        if ((dwFlags & MB_ERR_INVALID_CHARS) && !isValidText(bytes, wideStr, effectiveCp)) {
+            setLastError(ERROR_NO_UNICODE_TRANSLATION);
+            return 0;
+        }
 
         if (cchWideChar === 0) {
             return wideStr.length;
@@ -1162,6 +1167,7 @@ function stringTypeW(mem: Uint8Array, infoType: number, src: number, cch: number
 const ERROR_INVALID_PARAMETER = 87;
 const ERROR_INSUFFICIENT_BUFFER = 122;
 const ERROR_INVALID_FLAGS = 1004;
+const ERROR_NO_UNICODE_TRANSLATION = 1113;
 
 /** The three tiers of these functions (thunk, JS fast path, inline x86 stub) must agree on
  *  the FAILURE contract as well as the answer: the stub declines a too-small buffer because
@@ -1355,6 +1361,40 @@ function resolveCodePage(codePage: number): number {
     }
 }
 
+const isLeadByte = (codePage: number, byte: number): number =>
+    doubleBytePage(resolveCodePage(codePage >>> 0))?.isLead(byte & 0xFF) ? 1 : 0;
+
+const WC_ERR_INVALID_CHARS = 0x80;
+/** WC_DISCARDNS, WC_SEPCHARS, WC_DEFAULTCHAR, WC_COMPOSITECHECK, WC_NO_BEST_FIT_CHARS. */
+const WC_FLAGS = 0x10 | 0x20 | 0x40 | 0x200 | 0x400;
+const MB_ERR_INVALID_CHARS = 8;
+/** MB_PRECOMPOSED and MB_COMPOSITE, which exclude each other. */
+const MB_FORMS = 1 | 2;
+/** The two forms, MB_USEGLYPHCHARS, MB_ERR_INVALID_CHARS. */
+const MB_FLAGS = MB_FORMS | 4 | MB_ERR_INVALID_CHARS;
+
+/** The character at lpDefaultChar: one byte, or two when the first one is a lead byte. */
+function defaultCharacter(mem: Uint8Array, lpDefaultChar: number, page: DoubleBytePage): number {
+    if (lpDefaultChar <= 0 || lpDefaultChar >= mem.length) return 0x3F;
+    const first = mem[lpDefaultChar]!, second = mem[lpDefaultChar + 1] ?? 0;
+    return page.isLead(first) && second ? first << 8 | second : first;
+}
+
+/** Did `text` come out of `bytes` without a replacement? */
+function isValidText(bytes: Uint8Array, text: string, codePage: number): boolean {
+    const page = doubleBytePage(codePage);
+    if (page) return page.isValid(bytes);
+    if (!text.includes('\uFFFD')) return true;
+    // UTF-8 can also carry the replacement character itself.
+    if (codePage !== 65001) return false;
+    try {
+        new TextDecoder('utf-8', { fatal: true }).decode(asBufferSource(bytes));
+        return true;
+    } catch {
+        return false;
+    }
+}
+
 function maxCharSizeFor(codePage: number): number {
     if (DBCS_CODE_PAGES.has(codePage)) return 2;
     if (codePage === 65001) return 4; // CP_UTF8
@@ -1365,12 +1405,11 @@ function maxCharSizeFor(codePage: number): number {
 
 /** Writes the whole 18-byte CPINFO. The caller owns the bounds check. */
 function writeCPInfo(view: DataView, mem: Uint8Array, lpCPInfo: number, codePage: number): void {
-    view.setUint32(lpCPInfo, maxCharSizeFor(resolveCodePage(codePage)), true);
-    // DefaultChar '?', no lead-byte ranges: we convert DBCS through a whole-string decoder
-    // rather than a lead-byte table, so advertising ranges we do not honour would be a lie.
+    const page = resolveCodePage(codePage);
+    view.setUint32(lpCPInfo, maxCharSizeFor(page), true);
     view.setUint8(lpCPInfo + 4, 0x3F);
-    view.setUint8(lpCPInfo + 5, 0);
-    mem.fill(0, lpCPInfo + 6, lpCPInfo + CPINFO_SIZE);
+    mem.fill(0, lpCPInfo + 5, lpCPInfo + CPINFO_SIZE);
+    doubleBytePage(page)?.leadRanges.forEach((range, i) => mem.set(range, lpCPInfo + 6 + i * 2));
 }
 
 // ============================================================================
@@ -1608,7 +1647,7 @@ export function registerFastPathLocaleFunctions(dispatcher: HleDispatcher): void
         const view = dv ?? new DataView(mem8.buffer, mem8.byteOffset, mem8.byteLength);
 
         const codePage  = view.getUint32(esp + 4, true);
-        // dwFlags at esp+8 — we don't act on them in fast path
+        const dwFlags   = view.getUint32(esp + 8, true);
         const lpMB      = view.getUint32(esp + 12, true);
         const cbMB      = view.getInt32(esp + 16, true);
         const lpWC      = view.getUint32(esp + 20, true);
@@ -1622,10 +1661,7 @@ export function registerFastPathLocaleFunctions(dispatcher: HleDispatcher): void
         // Any single-byte code page is a 256-entry table (built once from that page's own
         // decoder); UTF-8 keeps its ASCII-subset path below. Naming individual pages here
         // is what left every non-Western title on the allocating slow path.
-        const config = EmulatorConfig.getInstance();
-        const effectiveCp = codePage === 0 ? config.ansiCodePage
-                          : codePage === 1 ? config.oemCodePage
-                          : codePage;
+        const effectiveCp = resolveCodePage(codePage);
         localeFastPathStats.lastCodePage = effectiveCp;
         const cpLut = effectiveCp === 65001 ? null : codePageToUnicodeLut(effectiveCp);
         if (!cpLut && effectiveCp !== 65001) {
@@ -1646,6 +1682,16 @@ export function registerFastPathLocaleFunctions(dispatcher: HleDispatcher): void
             byteLen = Math.min(cbMB, mem8.length - lpMB);
         }
 
+        // The thunk answers for text whose length or validity depends on the bytes.
+        const strict = (dwFlags & MB_ERR_INVALID_CHARS) !== 0;
+        if ((dwFlags & ~MB_FLAGS) || (dwFlags & MB_FORMS) === MB_FORMS) { localeFastPathStats.mbtwcSlow++; return null; }
+        if (!cpLut || strict) {
+            for (let i = 0; i < byteLen; i++) {
+                const b = mem8[lpMB + i]!;
+                if (cpLut ? cpLut[b] === 0xFFFD : b >= 0x80) { localeFastPathStats.mbtwcSlow++; return null; }
+            }
+        }
+
         const outLen = byteLen; // for single-byte CPs, 1 byte → 1 wchar
         if (cchWC === 0) { localeFastPathStats.mbtwcFast++; return outLen; }
 
@@ -1660,12 +1706,8 @@ export function registerFastPathLocaleFunctions(dispatcher: HleDispatcher): void
                 view.setUint16(lpWC + i * 2, cpLut[mem8[lpMB + i]!]!, true);
             }
         } else {
-            // UTF-8: only fast-path pure ASCII subset
-            for (let i = 0; i < toWrite; i++) {
-                const b = mem8[lpMB + i]!;
-                if (b >= 0x80) { localeFastPathStats.mbtwcSlow++; return null; } // non-ASCII, fall to slow path
-                view.setUint16(lpWC + i * 2, b, true);
-            }
+            // UTF-8, and all of it is ASCII.
+            for (let i = 0; i < toWrite; i++) view.setUint16(lpWC + i * 2, mem8[lpMB + i]!, true);
         }
         // Win32 fills what fits and then FAILS (mbstowcs_sbcs) — the count is not a
         // success. The stub declines this case to here; answering it with a truncated
@@ -1724,10 +1766,7 @@ export function registerFastPathLocaleFunctions(dispatcher: HleDispatcher): void
         }
         if (cchWC < 0 && cchWC !== -1) { localeFastPathStats.wctmbBail.badLength++; return null; }
 
-        const config = EmulatorConfig.getInstance();
-        const effectiveCp = codePage === 0 ? config.ansiCodePage
-                          : codePage === 1 ? config.oemCodePage
-                          : codePage;
+        const effectiveCp = resolveCodePage(codePage);
         const rev = codePageToByteLut(effectiveCp);
         if (!rev) { localeFastPathStats.wctmbBail.noCodePageLut++; return null; }
 

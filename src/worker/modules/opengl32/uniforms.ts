@@ -59,6 +59,8 @@ export interface GLExecutable {
     readonly blockBindings: Int32Array;
     /** What the default block takes from the context before every draw. */
     readonly derived: readonly DerivedRun[];
+    /** Whether a back face gets colours of its own; null where glEnable decides it. */
+    readonly twoSided: boolean | null;
     /** Changes with `words`. */
     version: number;
     /** Changes with `units` and `blockBindings`. */
@@ -112,7 +114,7 @@ export function createExecutable(
         words, floats: new Float32Array(words.buffer),
         units: new Int32Array(program.textures.length),
         blockBindings: Int32Array.from(program.blocks, ({ initialBinding }) => initialBinding),
-        derived: matrixUniformRuns(uniforms),
+        derived: matrixUniformRuns(uniforms), twoSided: null,
         version: 1, bindingVersion: 1,
     };
     for (const { name, values } of program.initialValues) {

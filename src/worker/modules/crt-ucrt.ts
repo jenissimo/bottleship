@@ -16,7 +16,8 @@
 
 import { Logger, LogCategory } from "../core/logger";
 import { Mem } from "../core/memory/mem-accessor";
-import { VaListReader, encodeAnsi, formatCLazy } from "./crt-format";
+import { decodeAnsi, readByteText, textToBytes } from "../core/memory/ansi-text";
+import { VaListReader, formatCLazy } from "./crt-format";
 import type { PrintfDialect } from "./crt-format-number";
 import { countScanfSlots, scanfCore, scanfText } from "./crt-scanf";
 import { invokeGuestVoidChain } from "./crt-callback-chain";
@@ -123,11 +124,11 @@ function dialectOf(options: number): PrintfDialect {
 }
 
 export function registerUcrtExports(exports: Record<string, ThunkImplementation>, host: UcrtHost): void {
-    const readFormat = (ptr: number) => host.readCString(ptr, MAX_FORMAT_CHARS);
+    const readFormat = (ptr: number) => readByteText(ptr, MAX_FORMAT_CHARS);
     const readCString = (addr: number, maxLen: number) => host.readCString(addr, maxLen);
     const readWString = (addr: number, maxChars: number) => host.readWString(addr, maxChars);
     const print = (format: string, argList: number, options: number, wide: boolean): string =>
-        formatCLazy(format, new VaListReader(argList), readCString, { wide, readWString, dialect: dialectOf(options) });
+        formatCLazy(format, new VaListReader(argList), wide ? readCString : readByteText, { wide, readWString, dialect: dialectOf(options) });
 
     // ==================== stdio: the __stdio_common_v* family ====================
 
@@ -163,7 +164,7 @@ export function registerUcrtExports(exports: Record<string, ThunkImplementation>
         const formatPtr = (args[4] ?? 0) >>> 0;
         const argList = (args[6] ?? 0) >>> 0;
         if (!formatPtr) { host.setErrno(EINVAL); return -1; }
-        const bytes = encodeAnsi(print(readFormat(formatPtr), argList, options, false));
+        const bytes = textToBytes(print(readFormat(formatPtr), argList, options, false));
         return finishBufferedPrintf(
             buffer, len, options, bytes.length,
             (count, terminate) => {
@@ -201,8 +202,8 @@ export function registerUcrtExports(exports: Record<string, ThunkImplementation>
         const std = host.stdStreamIndex(stream);
         if (std >= 0) {
             const text = print(readFormat(formatPtr), argList, options, false);
-            Logger.log(LogCategory.SYSTEM, `crt:${std === 2 ? "stderr" : "stdout"}: ${text.replace(/\r?\n$/, "")}`);
-            return encodeAnsi(text).length;
+            Logger.log(LogCategory.SYSTEM, `crt:${std === 2 ? "stderr" : "stdout"}: ${decodeAnsi(textToBytes(text)).replace(/\r?\n$/, "")}`);
+            return text.length;
         }
         return host.vfprintf(stream, formatPtr, argList, dialectOf(options));
     };
@@ -218,7 +219,7 @@ export function registerUcrtExports(exports: Record<string, ThunkImplementation>
         const maxSlots = countScanfSlots(format, secure);
         for (let i = 0; i < maxSlots; i++) slots.push(reader.nextUint32() >>> 0);
         const { assigned, eof } = scanfCore(input.text, format, slots, 0, secure, input.more,
-            wide && (options & SCANF_LEGACY_WIDE_SPECIFIERS) !== 0);
+            wide && (options & SCANF_LEGACY_WIDE_SPECIFIERS) !== 0, wide);
         return eof && assigned === 0 ? -1 : assigned;
     };
 

@@ -85,10 +85,10 @@ class FakeWritable {
         next.set(this.staged.subarray(0, Math.min(size, this.staged.length)), 0);
         this.staged = next;
     }
-    async write(chunk: ArrayBuffer | Uint8Array | string): Promise<void> {
+    async write(chunk: ArrayBuffer | Uint8Array | string | Pick<Blob, "arrayBuffer">): Promise<void> {
         const bytes = typeof chunk === "string"
             ? new TextEncoder().encode(chunk)
-            : (chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk));
+            : (chunk instanceof Uint8Array ? chunk : new Uint8Array("arrayBuffer" in chunk ? await chunk.arrayBuffer() : chunk));
         const end = this.cursor + bytes.length;
         if (this.staged.length < end) {
             const grown = new Uint8Array(end);

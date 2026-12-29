@@ -43,6 +43,7 @@ export function prebakeDisplayList(commands: readonly GLListCommand[]): GLPrebak
     let known = 0;
     let mode = -1;
     let vertices: number[] = [];
+    let saved = 0;
     /** Attributes whose current value the list has changed, but not yet told the context. */
     const pending = new Map<string, GLListCommand>();
     const settle = (): void => {
@@ -69,7 +70,11 @@ export function prebakeDisplayList(commands: readonly GLListCommand[]): GLPrebak
             }
             settle();
             items.push({ kind: "cmd", ...command });
-            if (fn === "glPopAttrib") known = 0;
+            if (fn === "glPushAttrib") saved++;
+            if (fn !== "glPopAttrib") continue;
+            // What was saved outside of the list can have the lighting on.
+            if (saved-- === 0) return null;
+            known = 0;
             continue;
         }
         if (!attribute) return null;
@@ -101,7 +106,9 @@ export function prebakeDisplayList(commands: readonly GLListCommand[]): GLPrebak
 }
 
 /** The unpack state that the images of a list are kept in. */
-const PACKED = { unpackSwapBytes: false, unpackLsbFirst: false, unpackAlignment: 1, unpackRowLength: 0, unpackSkipPixels: 0, unpackSkipRows: 0 };
+const PACKED = {
+    unpackSwapBytes: false, unpackLsbFirst: false, unpackAlignment: 1, unpackRowLength: 0, unpackSkipPixels: 0, unpackSkipRows: 0, unpackImageHeight: 0, unpackSkipImages: 0,
+};
 
 export function createListExports(ctx: OpenGLContext): Record<string, ThunkImplementation> {
     const exports: Record<string, ThunkImplementation> = {};
@@ -146,12 +153,12 @@ export function createListExports(ctx: OpenGLContext): Record<string, ThunkImple
         const fn = table[command.fn];
         if (!fn || (data && pointers && !lend(args, data, pointers))) return;
         if (!command.packed) { fn(sysCtx, mem, args); return; }
-        const { unpackSwapBytes, unpackLsbFirst, unpackAlignment, unpackRowLength, unpackSkipPixels, unpackSkipRows } = ctx;
+        const { unpackSwapBytes, unpackLsbFirst, unpackAlignment, unpackRowLength, unpackSkipPixels, unpackSkipRows, unpackImageHeight, unpackSkipImages } = ctx;
         Object.assign(ctx, PACKED);
         try {
             fn(sysCtx, mem, args);
         } finally {
-            Object.assign(ctx, { unpackSwapBytes, unpackLsbFirst, unpackAlignment, unpackRowLength, unpackSkipPixels, unpackSkipRows });
+            Object.assign(ctx, { unpackSwapBytes, unpackLsbFirst, unpackAlignment, unpackRowLength, unpackSkipPixels, unpackSkipRows, unpackImageHeight, unpackSkipImages });
         }
     };
 

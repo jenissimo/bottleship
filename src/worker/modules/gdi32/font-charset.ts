@@ -13,6 +13,7 @@
  */
 
 import { EmulatorConfig, getCodePageDecoder, isSingleByteCodePage } from "../../core/emulator-config-manager";
+import { doubleBytePage } from "../../core/double-byte-page";
 
 export const ANSI_CHARSET = 0;
 export const DEFAULT_CHARSET = 1;
@@ -126,28 +127,11 @@ export function charsetCodePage(charset: number): number | undefined {
     return CHARSET_TO_CODEPAGE.get(charset);
 }
 
-/** The multi-byte ANSI pages a host decoder exists for. */
-const DBCS_DECODER_LABELS: Readonly<Record<number, string>> = { 932: 'shift_jis', 936: 'gbk', 949: 'euc-kr', 950: 'big5' };
-// @transient(pure host decoders, one per multi-byte code page)
-const dbcsDecoders = new Map<number, TextDecoder>();
-
-/** Decode host-owned bytes for display; the guest's ANSI round-trip policy is separate. */
-export function decodeDbcsText(bytes: Uint8Array<ArrayBuffer>, codePage: number): string | null {
-    const label = DBCS_DECODER_LABELS[codePage];
-    if (!label) return null;
-    let decoder = dbcsDecoders.get(codePage);
-    if (!decoder) {
-        decoder = new TextDecoder(label);
-        dbcsDecoders.set(codePage, decoder);
-    }
-    return decoder.decode(bytes);
-}
-
 /**
  * The character an ANSI entry point's character CODE names on `codePage`: one byte on a
  * single-byte page, or a packed two-byte character on a multi-byte one (lead byte in the
  * high byte: CP932 0x82A0 is the bytes 0x82,0xA0, 'あ'). Null when the code cannot be a
- * character of that page, or the page is a multi-byte one no decoder exists for — never
+ * character of that page, or the page is a multi-byte one without tables — never
  * a guess through another page.
  */
 export function decodeAnsiCharCode(code: number, codePage: number): string | null {
@@ -155,7 +139,8 @@ export function decodeAnsiCharCode(code: number, codePage: number): string | nul
         return code > 0xFF ? null : getCodePageDecoder(codePage).decode(new Uint8Array([code]));
     }
     if (code > 0xFFFF) return null;
-    return decodeDbcsText(code > 0xFF ? Uint8Array.of(code >> 8, code & 0xFF) : Uint8Array.of(code), codePage);
+    const page = doubleBytePage(codePage);
+    return page && page.decode(code > 0xFF ? Uint8Array.of(code >> 8, code & 0xFF) : Uint8Array.of(code));
 }
 
 /**

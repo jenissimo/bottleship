@@ -2,15 +2,13 @@
 
 import { Mem } from "../../core/memory/mem-accessor";
 import { createGLAssembly, type GLAssembly } from "./assembly-programs";
+import type { GLClientAttributeStack } from "./attribute-stack";
 import type { GLArrayPointer, OpenGLContext } from "./context";
 import { guestViews } from "./client-arrays";
-import { GL_FLOAT, GL_NO_ERROR, MAX_UNIFORM_BUFFER_BINDINGS } from "./constants";
+import { GL_FLOAT, GL_NO_ERROR, GL_UNSIGNED_BYTE, MAX_TEXTURE_COORDS, MAX_UNIFORM_BUFFER_BINDINGS, MAX_VERTEX_ATTRIBS } from "./constants";
 import type { GLExecutable } from "./uniforms";
-import { DEFAULT_LIMITS, type ShaderUnit } from "./glsl";
+import type { ShaderUnit } from "./glsl";
 import type { GLBufferCopy } from "./frame-data";
-
-export const MAX_VERTEX_ATTRIBS = DEFAULT_LIMITS.MaxVertexAttribs;
-export const MAX_TEXTURE_COORDS = DEFAULT_LIMITS.MaxTextureCoords;
 
 export interface GLBuffer {
     readonly name: number;
@@ -40,10 +38,13 @@ export interface GLFixedArrays {
     texCoords: GLArrayPointer[];
     secondaryColor: GLArrayPointer;
     fogCoord: GLArrayPointer;
+    // No draw reads these two.
+    index: GLArrayPointer;
+    edgeFlag: GLArrayPointer;
 }
 
-export const fixedArraysOf = ({ vertex, normal, color, texCoords, secondaryColor, fogCoord }: GLFixedArrays): GLArrayPointer[] =>
-    [vertex, normal, color, ...texCoords, secondaryColor, fogCoord];
+export const fixedArraysOf = ({ vertex, normal, color, texCoords, secondaryColor, fogCoord, index, edgeFlag }: GLFixedArrays): GLArrayPointer[] =>
+    [vertex, normal, color, ...texCoords, secondaryColor, fogCoord, index, edgeFlag];
 
 /** Generic attributes as parallel arrays, flags as one bit per attribute. */
 export interface GLVertexArray {
@@ -137,6 +138,8 @@ export interface GLObjects {
     readonly vertexArrays: GLNames<GLVertexArray>;
     readonly defaultVertexArray: GLVertexArray;
     vertexArray: GLVertexArray;
+    /** It holds buffers. */
+    readonly clientAttributes: GLClientAttributeStack;
     /** Attribute values without an array, as bits, and the AttributeClass of each. */
     readonly attributeBits: Uint32Array;
     readonly attributeFloats: Float32Array;
@@ -145,6 +148,9 @@ export interface GLObjects {
     readonly shaders: GLNames<GLShader | GLProgram>;
     program: GLProgram | null;
     readonly assembly: GLAssembly;
+    /** A program here takes its positions from the matrices of the fixed functions. What it draws has to meet
+     *  their draws at the same depth, so from then on both compute it on the GPU. */
+    sharesTransform: boolean;
     /** Nothing but names: a fence is signalled from the start. */
     readonly fences: GLNames<never>;
 }
@@ -161,7 +167,7 @@ export function createVertexArray(name: number): GLVertexArray {
         buffers: Array.from({ length: MAX_VERTEX_ATTRIBS }, () => null),
         fixed: {
             vertex: fixedArray(), normal: fixedArray(), color: fixedArray(), texCoords: Array.from({ length: MAX_TEXTURE_COORDS }, () => fixedArray()),
-            secondaryColor: fixedArray(3), fogCoord: fixedArray(1),
+            secondaryColor: fixedArray(3), fogCoord: fixedArray(1), index: fixedArray(1), edgeFlag: { ...fixedArray(1), type: GL_UNSIGNED_BYTE },
         },
     };
 }
@@ -178,12 +184,14 @@ export function createGLObjects(): GLObjects {
         vertexArrays: new GLNames(),
         defaultVertexArray,
         vertexArray: defaultVertexArray,
+        clientAttributes: { depth: 0, records: [] },
         attributeBits,
         attributeFloats,
         attributeClasses: new Uint8Array(MAX_VERTEX_ATTRIBS),
         shaders: new GLNames(),
         program: null,
         assembly: createGLAssembly(),
+        sharesTransform: false,
         fences: new GLNames(),
     };
 }
@@ -198,24 +206,28 @@ export const BUFFER_TARGETS: readonly number[] = [
     GL_ARRAY_BUFFER, GL_PIXEL_PACK_BUFFER, GL_PIXEL_UNPACK_BUFFER, GL_UNIFORM_BUFFER, GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER,
 ];
 export const ARRAY_BUFFER_SLOT = 0;
+export const PIXEL_PACK_BUFFER_SLOT = BUFFER_TARGETS.indexOf(GL_PIXEL_PACK_BUFFER);
+export const PIXEL_UNPACK_BUFFER_SLOT = BUFFER_TARGETS.indexOf(GL_PIXEL_UNPACK_BUFFER);
 export const UNIFORM_BUFFER_SLOT = BUFFER_TARGETS.indexOf(GL_UNIFORM_BUFFER);
 
 /** glGetIntegerv for what is bound; null for a name this file does not know. */
 export function boundObject({ objects, clientActiveTextureUnit }: OpenGLContext, pname: number): number | null {
     const { boundBuffers, vertexArray, program } = objects;
-    const { vertex, normal, color, texCoords, secondaryColor, fogCoord } = vertexArray.fixed;
+    const { vertex, normal, color, texCoords, secondaryColor, fogCoord, index, edgeFlag } = vertexArray.fixed;
     switch (pname) {
         case 0x8894: return boundBuffers[ARRAY_BUFFER_SLOT]?.name ?? 0;
         case 0x8895: return vertexArray.elementBuffer?.name ?? 0;
         case 0x8896: return vertex.buffer?.name ?? 0;
         case 0x8897: return normal.buffer?.name ?? 0;
         case 0x8898: return color.buffer?.name ?? 0;
+        case 0x8899: return index.buffer?.name ?? 0;
+        case 0x889B: return edgeFlag.buffer?.name ?? 0;
         case 0x889A: return texCoords[clientActiveTextureUnit]?.buffer?.name ?? 0;
         case 0x889C: return secondaryColor.buffer?.name ?? 0;
         case 0x889D: return fogCoord.buffer?.name ?? 0;
         case 0x8A28: return boundBuffers[UNIFORM_BUFFER_SLOT]?.name ?? 0;
-        case 0x88ED: return boundBuffers[BUFFER_TARGETS.indexOf(GL_PIXEL_PACK_BUFFER)]?.name ?? 0;
-        case 0x88EF: return boundBuffers[BUFFER_TARGETS.indexOf(GL_PIXEL_UNPACK_BUFFER)]?.name ?? 0;
+        case 0x88ED: return boundBuffers[PIXEL_PACK_BUFFER_SLOT]?.name ?? 0;
+        case 0x88EF: return boundBuffers[PIXEL_UNPACK_BUFFER_SLOT]?.name ?? 0;
         // GL_VERTEX_ARRAY_BINDING, GL_CURRENT_PROGRAM
         case 0x85B5: return vertexArray.name;
         case 0x8B8D: return program?.name ?? 0;

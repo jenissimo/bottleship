@@ -9,6 +9,7 @@ import { allocateComObject } from "../../core/com/com-memory";
 import { dpnetModule } from "../../api/dpnet.api";
 import { lanNetwork, type LanNetwork, nodeToIpv4 } from "../../net/lan-network";
 import { networkConsent } from "../../net/network-consent";
+import { startTimer } from "../../runtime/long-timer";
 import { DirectPlaySendQueue } from "../dplayx/send-queue";
 import type { SessionDesc, Discovery, Address } from "../dplayx/session";
 import { DirectPlay8Session, dp8Result, type DirectPlay8Role } from "./peer";
@@ -924,7 +925,7 @@ export class DirectPlay8NetworkApi {
             if (a[2] && !host) return DPN.INVALIDHOSTADDRESS; if (a[3] && !device) return DPN.INVALIDDEVICEADDRESS;
             if (a[5] > 1024 || (a[5] && !this.guest.valid(a[4], a[5]))) return DPN.INVALIDPARAM;
             const query = a[5] ? Mem.readBytes(a[4], a[5])!.slice() : new Uint8Array(), address = host?.clone() ?? null;
-            let cancelled = false, active = true, native: NativeDiscoveryOperation | undefined;
+            let cancelled = false, active = true, native: NativeDiscoveryOperation | undefined, endPause = () => {};
             const generation = s.generation, application = desc.application === "0".repeat(32) ? null : desc.application;
             const old = s.session.virtualProvider.onDiscovery;
             const receive = (item: Discovery, latency = 0, localPort = s.session.engine.localAddress.port): boolean => {
@@ -967,12 +968,15 @@ export class DirectPlay8NetworkApi {
                 try {
                     for (let i = 0; i < count && !cancelled; i++) {
                         hr = await this.findHosts(s, desc, address, query); if (hr) break;
-                        await new Promise(resolve => setTimeout(resolve, i + 1 === count ? timeout : interval));
+                        await new Promise<void>(resolve => {
+                            const stopTimer = startTimer(i + 1 === count ? timeout : interval, resolve);
+                            endPause = () => { stopTimer(); resolve(); };
+                        });
                     }
                     return cancelled ? DPN.USERCANCEL : hr;
                 } finally { active = false; if (s.session.virtualProvider.onDiscovery === forward) s.session.virtualProvider.onDiscovery = old; }
             };
-            return this.operation(s, a[9], a[10], a[11], "enum", action, () => { cancelled = true; active = false; native?.cancel(); });
+            return this.operation(s, a[9], a[10], a[11], "enum", action, () => { cancelled = true; active = false; native?.cancel(); endPause(); });
         };
         const bind = (iface: string, method: string): ThunkImplementation => (ctx, _mem, args) => {
             const role = roleNames[iface], s = this.state(args[0], role); if (!s) return DPN.INVALIDOBJECT;

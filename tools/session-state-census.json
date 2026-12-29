@@ -775,7 +775,6 @@
     "sharedBsearchGeneration"
   ],
   "src/worker/modules/crt-file-codec.ts": [
-    "fileDecoders",
     "reversePages"
   ],
   "src/worker/modules/crt-qsort.ts": [
@@ -987,9 +986,6 @@
   ],
   "src/worker/modules/wsa-actor-worker.ts": [
     "started"
-  ],
-  "src/worker/modules/wsa-stub-shared.ts": [
-    "LOOPBACK_ADDR_BYTES"
   ],
   "src/worker/net/configure-netplay.ts": [
     "currentState"

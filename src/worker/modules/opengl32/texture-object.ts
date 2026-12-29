@@ -66,6 +66,8 @@ export interface GLTextureParameters {
     borderColor: readonly number[];
     /** GL_TEXTURE_SWIZZLE_R to _A as selectors of 3 bits: 0 to 3 a component of the texel, 4 zero, 5 one. */
     swizzle: number;
+    /** GL_TEXTURE_PRIORITY. Every texture stays resident, so it is only kept. */
+    priority: number;
 }
 
 /** Every component where it is. */
@@ -91,14 +93,35 @@ export function createTexture(id: number, target: TextureTarget | null): GLTextu
     return {
         id, target, images: [], version: nextTextureVersion(),
         wrapS: GL_REPEAT, wrapT: GL_REPEAT, wrapR: GL_REPEAT, minFilter: GL_NEAREST_MIPMAP_LINEAR, magFilter: GL_LINEAR, maxAnisotropy: 1,
-        baseLevel: 0, maxLevel: 1000, minLod: -1000, maxLod: 1000, lodBias: 0, borderColor: [0, 0, 0, 0], swizzle: RGBA_ORDER,
+        baseLevel: 0, maxLevel: 1000, minLod: -1000, maxLod: 1000, lodBias: 0, borderColor: [0, 0, 0, 0], swizzle: RGBA_ORDER, priority: 1,
     };
 }
 
-export function parametersOf(texture: GLTextureParameters): GLTextureParameters {
-    const { wrapS, wrapT, wrapR, minFilter, magFilter, maxAnisotropy, baseLevel, maxLevel, minLod, maxLod, lodBias, borderColor, swizzle } = texture;
-    return { wrapS, wrapT, wrapR, minFilter, magFilter, maxAnisotropy, baseLevel, maxLevel, minLod, maxLod, lodBias, borderColor, swizzle };
+export function copyParameters(to: GLTextureParameters, from: GLTextureParameters): GLTextureParameters {
+    to.wrapS = from.wrapS;
+    to.wrapT = from.wrapT;
+    to.wrapR = from.wrapR;
+    to.minFilter = from.minFilter;
+    to.magFilter = from.magFilter;
+    to.maxAnisotropy = from.maxAnisotropy;
+    to.baseLevel = from.baseLevel;
+    to.maxLevel = from.maxLevel;
+    to.minLod = from.minLod;
+    to.maxLod = from.maxLod;
+    to.lodBias = from.lodBias;
+    to.borderColor = from.borderColor;
+    to.swizzle = from.swizzle;
+    to.priority = from.priority;
+    return to;
 }
+
+export const parametersOf = (texture: GLTextureParameters): GLTextureParameters => copyParameters({} as GLTextureParameters, texture);
+
+export const sameParameters = (a: GLTextureParameters, b: GLTextureParameters): boolean =>
+    a.wrapS === b.wrapS && a.wrapT === b.wrapT && a.wrapR === b.wrapR && a.minFilter === b.minFilter && a.magFilter === b.magFilter
+    && a.maxAnisotropy === b.maxAnisotropy && a.baseLevel === b.baseLevel && a.maxLevel === b.maxLevel && a.minLod === b.minLod && a.maxLod === b.maxLod
+    && a.lodBias === b.lodBias && a.swizzle === b.swizzle && a.priority === b.priority
+    && (a.borderColor === b.borderColor || a.borderColor.every((value, k) => value === b.borderColor[k]));
 
 /** What the shader does with a sample, because the texture and the sampler of the GPU do not: bits of TEXTURE_FLAG. */
 export function samplingFlags(texture: GLTextureObject | undefined): number {

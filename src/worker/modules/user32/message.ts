@@ -1252,6 +1252,7 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
         Logger.verbose(LogCategory.USER32, `GetMessageW(0x${lpMsg.toString(16)}, 0x${hWnd.toString(16)}, ${wMsgFilterMin}, ${wMsgFilterMax}) - waiting...`);
 
         let holdsMessage = false;
+        const caller = system.scheduler.getCurrentThread();
         const asyncBody = async () => {
             // Loop until we get a REAL message. waitForMessage returns WM_NULL as
             // an idle timeout signal (4ms), but real Windows GetMessage blocks until
@@ -1271,6 +1272,8 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
                         },
                     };
                 }
+                // Nobody is left for this message, and the next one may belong to a thread with the same number.
+                if (caller && !system.scheduler.isAlive(caller)) return { value: 0, stackCleanup: 16 };
                 waitMsg = await system.windowManager.waitForMessage(currentThreadId, wMsgFilterMin, wMsgFilterMax);
                 holdsMessage = !(waitMsg.message === WM_NULL && waitMsg.hwnd === 0);
 

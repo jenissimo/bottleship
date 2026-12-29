@@ -13,9 +13,10 @@ import { CF_POLYGON_OFFSET_FACTOR, CF_POLYGON_OFFSET_UNITS, CMD_F32, LEGACY_CMD_
 import { createCvaState } from "../../src/worker/modules/opengl32/client-arrays";
 import { levelsInUse, mipChainOf } from "../../src/worker/modules/opengl32/texture-object";
 import { createWglState } from "../../src/worker/modules/opengl32/wgl";
+import { PIXEL_STORE_NAMES } from "../../src/worker/modules/opengl32/attribute-stack";
 import {
-    GL_CVA_ATTRIB_FIELDS, GL_CVA_FIELDS, GL_DISPLAY_LIST_FIELDS, GL_LIGHT_FIELDS,
-    GL_MATRIX_STACK_FIELDS, GL_TEXGEN_FIELDS, GL_TEXTURE_GENERATION_FIELDS, GL_TEXTURE_FIELDS, GL_TEXTURE_IMAGE_FIELDS, GL_TEXTURE_UNIT_FIELDS, OPENGL_CONTEXT_FIELDS,
+    GL_ATTRIBUTE_RECORD_FIELDS, GL_CVA_ATTRIB_FIELDS, GL_CVA_FIELDS, GL_DISPLAY_LIST_FIELDS, GL_LIGHT_FIELDS,
+    GL_MATRIX_STACK_FIELDS, GL_TEXGEN_FIELDS, GL_TEXTURE_GENERATION_FIELDS, GL_TEXTURE_FIELDS, GL_TEXTURE_IMAGE_FIELDS, GL_TEXTURE_UNIT_FIELDS, OPENGL32_SCHEMA, OPENGL_CONTEXT_FIELDS,
     WGL_BINDING_FIELDS, WGL_CONTEXT_FIELDS, WGL_STATE_FIELDS,
 } from "../../src/worker/modules/opengl32/savestate";
 import { GL_ARRAY_POINTER_FIELDS } from "../../src/worker/modules/opengl32/savestate-objects";
@@ -94,8 +95,34 @@ function makeRig(mem: Uint8Array = new Uint8Array(1 << 20)): Rig {
     };
 }
 
+/** State that version 20 added, with the values of a new context. */
+const LATE_STATE = {
+    unpackImageHeight: 0, unpackSkipImages: 0, packImageHeight: 0, packSkipImages: 0, currentIndex: 1, edgeFlag: true, rasterIndex: 1, rasterDistance: 0,
+    attributeStack: { depth: 0, records: [] }, clearIndex: 0, indexMask: 0xFFFFFFFF, drawBuffer: 0x0405, readBuffer: 0x0405, sampleCoverage: 1, sampleCoverageInvert: false,
+};
+const LATE_ARRAYS = [
+    "materialFrontIndexes", "materialBackIndexes", "rasterColor", "rasterSecondaryColor", "rasterTexCoord", "polygonStipple", "clearAccum", "pixelTransfer", "pixelMaps", "mapGrid",
+];
+
+/** Takes a saved context back to version 19. */
+function withoutStacks(context: Record<string, SaveValue>): void {
+    for (const name of [...Object.keys(LATE_STATE), ...LATE_ARRAYS]) delete context[name];
+    for (const [, texture] of context.textures as unknown as [number, Record<string, SaveValue>][]) delete texture.priority;
+    const objects = context.objects as unknown as { clientAttributes?: SaveValue; vertexArrays: { fixed: SaveValue[] }[] };
+    delete objects.clientAttributes;
+    for (const { fixed } of objects.vertexArrays) fixed.length -= 2;
+}
+
+/** Takes a saved context back to version 18. */
+function withDepthFog(context: Record<string, SaveValue>): void {
+    withoutStacks(context);
+    delete context.fogCoordSource;
+    for (const unit of context.textureUnits as Record<string, SaveValue>[]) delete unit.lodBias;
+}
+
 /** Takes a saved context back to version 17. */
 function withOneByteOrder(context: Record<string, SaveValue>): void {
+    withDepthFog(context);
     for (const name of ["unpackSwapBytes", "unpackLsbFirst", "packSwapBytes", "packLsbFirst"]) delete context[name];
 }
 
@@ -343,6 +370,12 @@ describe("opengl32 savestate participant", () => {
         expect(Object.keys(ctx.textureGeneration[0]!).sort()).toEqual(Object.keys(GL_TEXTURE_GENERATION_FIELDS).sort());
         expect(Object.keys(ctx.textureGeneration[0]!.coordinates[0]!).sort()).toEqual(Object.keys(GL_TEXGEN_FIELDS).sort());
         expect(Object.keys(ctx.cva).sort()).toEqual(Object.keys(GL_CVA_FIELDS).sort());
+        const stacks = makeRig();
+        stacks.call("glPushAttrib", -1);
+        stacks.call("glPushClientAttrib", -1);
+        expect(Object.keys(stacks.ctx.attributeStack.records[0]!).sort()).toEqual(Object.keys(GL_ATTRIBUTE_RECORD_FIELDS).sort());
+        expect(Object.keys(stacks.ctx.objects.clientAttributes.records[0]!).sort())
+            .toEqual([...OPENGL32_SCHEMA.clientAttributes as string[], ...PIXEL_STORE_NAMES].sort());
         expect(Object.keys(createCvaState().attribs[0]!).sort()).toEqual(Object.keys(GL_CVA_ATTRIB_FIELDS).sort());
         expect(Object.keys(createWglState()).sort()).toEqual(Object.keys(WGL_STATE_FIELDS).sort());
 
@@ -858,6 +891,21 @@ describe("opengl32 savestate participant", () => {
         expect([...executable!.floats.slice(0, 8)]).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
     });
 
+    test("draws of the fixed functions go on as programs after a restore", () => {
+        const flags = globalThis as { __gl32Contexts?: boolean }, text = "!!ARBvp1.0 OPTION ARB_position_invariant; END";
+        cleanups.push(() => { delete flags.__gl32Contexts; });
+        flags.__gl32Contexts = true;
+        const r = makeRig();
+        [0x2091, 3, 0x2092, 2, 0x9126, 2, 0].forEach((value, i) => new DataView(r.mem.buffer).setInt32(OUT + i * 4, value, true));
+        r.call("wglMakeCurrent", HDC, r.call("wglCreateContextAttribsARB", HDC, 0, OUT));
+        r.mem.set(new TextEncoder().encode(text), PIX);
+        r.call("glProgramStringARB", 0x8620, 0x8875, text.length, PIX);
+        const { saved, graph } = capture(r), restored = makeRig();
+        expect([r.ctx.objects.sharesTransform, restored.ctx.objects.sharesTransform]).toEqual([true, false]);
+        restoreInto(restored, saved, graph);
+        expect(restored.ctx.objects.sharesTransform).toBe(true);
+    });
+
     test("a version 13 save has no assembly programs", () => {
         const r = makeRig();
         buildScene(r);
@@ -921,10 +969,77 @@ describe("opengl32 savestate participant", () => {
         expect(order(restored)).toEqual([false, false, false, false]);
     });
 
-    test("the schema is version 18 with a pinned hash", () => {
+    test("a version 19 save has empty stacks, and new values of what nothing draws with", () => {
         const r = makeRig();
-        expect(r.participant.version).toBe(18);
-        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 18, schemaHash: "be8d38a26fc5dd1c" });
+        buildScene(r);
+        r.call("glEnd");
+        const { saved, graph } = capture(r), old = structuredClone(saved) as { context: Record<string, SaveValue> };
+        withoutStacks(old.context);
+        const restored = makeRig();
+        restored.call("glPushAttrib", -1);
+        restored.call("glPushClientAttrib", -1);
+        restoreInto(restored, savestateParticipants.migrationFor("opengl32", { version: 19, schemaHash: "e4f6a3cb08afa775" })!.migrate(old as unknown as SaveValue), graph);
+        expect(restored.ctx).toMatchObject(LATE_STATE);
+        expect(restored.ctx.objects.clientAttributes).toEqual({ depth: 0, records: [] });
+        expect(bytes(capture(restored).saved)).toBe(bytes(saved));
+    });
+
+    test("both attribute stacks survive, with the buffers that only a saved array still has", () => {
+        const r = makeRig(), HINT = 0x0C50, state = (rig: Rig) => [
+            [...rig.ctx.currentColor], rig.ctx.enableFlags.has(GL_DEPTH_TEST), rig.ctx.hints.get(HINT), rig.ctx.textures.get(7)!.minFilter, rig.ctx.unpackAlignment,
+            rig.ctx.vertexArray.pointer, rig.ctx.vertexArray.buffer?.name, rig.ctx.attributeStack.depth, rig.ctx.objects.clientAttributes.depth,
+        ];
+        (r.ctx.process as unknown as { memory: unknown }).memory = { alloc: () => 0x8000, free: () => {} };
+        r.call("glBindBuffer", 0x8892, 5);
+        r.call("glBufferData", 0x8892, 64, 0, 0x88E4);
+        r.call("glVertexPointer", 3, 0x1406, 0, 16);
+        r.call("glPixelStorei", 0x0CF5, 1);
+        r.call("glColor4f", ...[0.25, 0.5, 0.75, 1].map(bits));
+        r.call("glEnable", GL_DEPTH_TEST);
+        r.call("glHint", HINT, 0x1102);
+        r.call("glBindTexture", GL_TEXTURE_2D, 7);
+        r.call("glTexParameteri", GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        const before = state(r);
+        r.call("glPushAttrib", -1);
+        r.call("glPushClientAttrib", -1);
+        r.call("glPushAttrib", 1);
+        r.call("glPopAttrib");
+        r.call("glColor4f", 0, 0, 0, 0);
+        r.call("glDisable", GL_DEPTH_TEST);
+        r.call("glHint", HINT, 0x1101);
+        r.call("glTexParameteri", GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, 0x2600);
+        r.call("glPixelStorei", 0x0CF5, 8);
+        r.call("glBindBuffer", 0x8892, 0);
+        r.call("glVertexPointer", 2, 0x1406, 0, 0x4000);
+        new DataView(r.mem.buffer).setUint32(OUT, 5, true);
+        r.call("glDeleteBuffers", 1, OUT);
+        const { saved, graph } = capture(r), restored = makeRig();
+        restoreInto(restored, saved, graph);
+        expect(state(restored)).toEqual(state(r));
+        expect(restored.ctx.attributeStack.records.length).toBe(1);
+        expect(bytes(capture(restored).saved)).toBe(bytes(saved));
+        restored.call("glPopClientAttrib");
+        restored.call("glPopAttrib");
+        expect(state(restored)).toEqual(before);
+    });
+
+    test("a version 18 save has fog by depth, and no bias of a texture unit", () => {
+        const r = makeRig();
+        r.ctx.fogCoordSource = 0x8451;
+        r.ctx.textureUnits[1].lodBias = -2;
+        const { saved, graph } = capture(r), restored = makeRig();
+        restoreInto(restored, saved, graph);
+        expect([restored.ctx.fogCoordSource, restored.ctx.textureUnits[1].lodBias]).toEqual([0x8451, -2]);
+        const old = structuredClone(saved) as { context: Record<string, SaveValue> };
+        withDepthFog(old.context);
+        restoreInto(restored, savestateParticipants.migrationFor("opengl32", { version: 18, schemaHash: "be8d38a26fc5dd1c" })!.migrate(old as unknown as SaveValue), graph);
+        expect([restored.ctx.fogCoordSource, restored.ctx.textureUnits[1].lodBias]).toEqual([0x8452, 0]);
+    });
+
+    test("the schema is version 20 with a pinned hash", () => {
+        const r = makeRig();
+        expect(r.participant.version).toBe(20);
+        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 20, schemaHash: "40b764712609abe7" });
     });
 });
 

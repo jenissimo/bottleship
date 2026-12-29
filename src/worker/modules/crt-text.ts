@@ -2,7 +2,7 @@
  * What differs between the narrow and the wide form of a checked CRT function: how a unit is
  * read and written, and how text is stored. Each function is written once over a CrtText.
  */
-import { decodeAnsi } from "../core/memory/ansi-text";
+import { bytesToText, decodeAnsi } from "../core/memory/ansi-text";
 import { Mem } from "../core/memory/mem-accessor";
 import { raiseGuestAccessViolation } from "../core/thunking/guest-fault";
 import type { ThunkResult } from "../core/thunking/thunk-dispatcher";
@@ -21,8 +21,8 @@ export interface CrtText {
     units(text: string): Uint8Array | Uint16Array;
 }
 
-export function readCrtCString(ptr: number, maxBytes: number): string {
-    if (!ptr) return "";
+function readCrtBytes(ptr: number, maxBytes: number): Uint8Array | null {
+    if (!ptr) return null;
     const stop = ptr + Math.max(1, maxBytes >>> 0);
     let end = ptr;
     while (end < stop) {
@@ -33,7 +33,17 @@ export function readCrtCString(ptr: number, maxBytes: number): string {
             break;
         }
     }
-    return end > ptr ? decodeAnsi(Mem.readBytes(ptr, end - ptr)!) : "";
+    return end > ptr ? Mem.readBytes(ptr, end - ptr) : null;
+}
+
+export function readCrtCString(ptr: number, maxBytes: number): string {
+    const bytes = readCrtBytes(ptr, maxBytes);
+    return bytes ? decodeAnsi(bytes) : "";
+}
+
+export function readCrtByteText(ptr: number, maxBytes: number): string {
+    const bytes = readCrtBytes(ptr, maxBytes);
+    return bytes ? bytesToText(bytes) : "";
 }
 
 export const NARROW: CrtText = {
