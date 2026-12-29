@@ -333,6 +333,9 @@ export const GL_TEXTURE_WRAP_S = 0x2802;
 export const GL_TEXTURE_WRAP_T = 0x2803;
 export const GL_TEXTURE_MAG_FILTER = 0x2800;
 export const GL_TEXTURE_MIN_FILTER = 0x2801;
+export const GL_TEXTURE_WRAP_R = 0x8072;
+export const GL_TEXTURE_LOD_BIAS = 0x8501;
+export const GL_MAX_TEXTURE_LOD_BIAS = 0x84FD;
 export const GL_TEXTURE_MIN_LOD = 0x813A;
 export const GL_TEXTURE_MAX_LOD = 0x813B;
 export const GL_TEXTURE_SWIZZLE_R = 0x8E42;
@@ -557,6 +560,7 @@ export const GL_NORMAL_MAP = 0x8511;
 export const GL_REFLECTION_MAP = 0x8512;
 
 export const GL_CLAMP_TO_BORDER = 0x812D;
+export const GL_MIRRORED_REPEAT = 0x8370;
 
 // Buffer objects
 export const GL_HALF_FLOAT = 0x140B;

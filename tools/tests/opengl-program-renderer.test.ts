@@ -58,7 +58,7 @@ function makeRenderer() {
     /** Sends the batch and returns the calls on the pass, with those of `names` only. */
     const frame = (names?: readonly string[], given: Partial<typeof target> | { scale: number } = {}): typeof calls => {
         calls.length = 0;
-        renderer.begin(ctx.frame.packet()!, ctx.commands, { ...target, ...given });
+        renderer.begin(ctx.frame.packet()!, { ...target, ...given });
         for (let c = 0; c < ctx.commands.count; c++) {
             if (ctx.commands.i32[c * CMD_I32 + CI_TYPE] === GLDrawCommandType.PROGRAM_DRAW) renderer.draw(pass, ctx.commands, c, id => textures.get(id) ?? null);
         }
@@ -97,8 +97,18 @@ test("new uniforms are another offset, not another bind group", () => {
     const shade = g.call("glGetUniformLocation", g.ctx.objects.program!.name, g.writeText("shade")) | 0;
     for (const value of [1, 2, 3]) { g.call("glUniform4f", shade, bits(value), 0, 0, 0); g.draw(); }
     const offsets = g.frame(["setBindGroup"]).filter(([, group]) => group === 0).map(call => (call[3] as number[])[1]);
-    expect(offsets.map(offset => offset - offsets[0])).toEqual([0, 256, 512]);
+    expect(offsets.map(offset => offset - offsets[0])).toEqual([0, 512, 768]);
     expect(g.made.groups).toBe(2);
+});
+
+test("the renderer completes the driver blocks for its target", () => {
+    const g = makeRenderer();
+    g.call("glEnable", 0x0BC0);
+    for (const reference of [0.25, 0.25, 0.75]) { g.call("glAlphaFunc", 0x0204, bits(reference)); g.draw(); }
+    const { driverBlocks, bytes } = g.ctx.frame.packet()!;
+    const offsets = g.frame(["setBindGroup"], { scale: 2 }).filter(([, group]) => group === 0).map(call => (call[3] as number[])[0]);
+    expect([driverBlocks.length, offsets]).toEqual([2, [...driverBlocks]]);
+    expect(driverBlocks.map(at => [...new Float32Array(bytes.buffer, bytes.byteOffset + at, 6)])).toEqual([[0.5, -0.5, 0, 480, 0.25, 480], [0.5, -0.5, 0, 480, 0.75, 480]]);
 });
 
 test("textures have a group for every combination, until one gets another view", () => {

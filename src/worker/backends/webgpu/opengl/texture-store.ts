@@ -5,9 +5,9 @@
 
 import { EmulatorConfig } from "../../../core/emulator-config-manager";
 import {
-    GL_CLAMP, GL_CLAMP_TO_EDGE, GL_LINEAR, GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR_MIPMAP_NEAREST, GL_NEAREST_MIPMAP_LINEAR,
+    GL_LINEAR, GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR_MIPMAP_NEAREST, GL_MIRRORED_REPEAT, GL_NEAREST_MIPMAP_LINEAR, GL_REPEAT,
 } from "../../../modules/opengl32/constants";
-import { baseInternalFormat, type BaseFormat } from "../../../modules/opengl32/texture";
+import { baseInternalFormat, writeBorder, type BaseFormat } from "../../../modules/opengl32/texture";
 import { isPatch, type GLTextureChanges, type GLTextureDefinition, type GLTexturePatch } from "../../../modules/opengl32/texture-changes";
 import {
     keepTexels, levelsInUse, mipChainOf, parametersOf, placeInChain, sameChain, samplingFlags, TextureTarget,
@@ -24,6 +24,9 @@ export interface DrawTexture {
     readonly format: BaseFormat;
     /** samplingFlags of the object. */
     readonly flags: number;
+    /** The colour behind its edges, if the flags ask for one. */
+    readonly border: Float32Array;
+    readonly lodBias: number;
 }
 
 interface StoredTexture {
@@ -199,9 +202,12 @@ export class TextureStore {
         }
         const levels = levelsInUse(object, chain);
         stored.seen = object.version;
+        const border = new Float32Array(4);
+        if (levels) writeBorder(object, border, 0);
         stored.bound = levels && {
             view: this.view(stored, levels.base, levels.count), sampler: this.sampler(object),
             format: baseInternalFormat(object.images[object.baseLevel * chain.sides]!.internalFormat), flags: samplingFlags(object),
+            border, lodBias: object.lodBias,
         };
         return stored;
     }
@@ -362,4 +368,5 @@ export class TextureStore {
 
 const filterOf = (name: number): GPUFilterMode =>
     name === GL_LINEAR || name === GL_LINEAR_MIPMAP_NEAREST || name === GL_LINEAR_MIPMAP_LINEAR ? "linear" : "nearest";
-const addressOf = (name: number): GPUAddressMode => name === GL_CLAMP || name === GL_CLAMP_TO_EDGE ? "clamp-to-edge" : "repeat";
+/** The shader mixes the border in. */
+const addressOf = (name: number): GPUAddressMode => name === GL_REPEAT ? "repeat" : name === GL_MIRRORED_REPEAT ? "mirror-repeat" : "clamp-to-edge";

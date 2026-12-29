@@ -41,7 +41,7 @@ describe("GL texture base format reaches the fragment shader", () => {
         const wgsl = (OpenGLBackendExecutor.prototype as unknown as { buildShaderCode(): string })
             .buildShaderCode.call(null);
         expect(wgsl).toContain("texFormat0: u32,        // 100..104");
-        for (const unit of [0, 1]) expect(wgsl).toContain(`orderedTexel(textureSample(tex${unit}, samp${unit}, input.uv${unit}), uniforms.texFormat${unit})`);
+        for (const unit of [0, 1]) expect(wgsl).toContain(`sampleUnit(tex${unit}, samp${unit}, input.uv${unit}, uniforms.lodBias${unit}, uniforms.border${unit}, uniforms.texFormat${unit})`);
         expect(wgsl).toContain("uniforms.envColor0, uniforms.texFormat0)");
         expect(wgsl).toContain("uniforms.envColor1, uniforms.texFormat1)");
         const validator = probeOfflineWgslValidator();

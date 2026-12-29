@@ -30,6 +30,8 @@ interface SceneExtras {
     clientPointer(location: number, size: number, type: number, normalized: boolean, stride: number, data: Data, offset?: number): void;
     /** Ends a batch: what follows is a later submit. */
     submit(): void;
+    /** Only our side has it. */
+    texParameterfv(target: number, name: number, values: Float32Array): void;
 }
 export type SceneGL = WebGL2RenderingContext & SceneExtras;
 
@@ -64,6 +66,7 @@ export function referenceGL(): SceneGL {
             gl.bindBuffer(gl.ARRAY_BUFFER, bound);
         },
         submit: () => gl.flush(),
+        texParameterfv() { throw new Error("WebGL2 has no texParameterfv"); },
     };
     return Object.assign(gl, extras);
 }
@@ -196,6 +199,7 @@ export function guestGL(backend: WebGPUBackend, kind: ExecutorKind): Guest {
             call("glTexImage2D", target, level, internal, width, height, border, format, type, data ? store(data) : 0),
         texSubImage2D: (target: number, level: number, x: number, y: number, width: number, height: number, format: number, type: number, data: Data) =>
             call("glTexSubImage2D", target, level, x, y, width, height, format, type, put(data)),
+        texParameterfv: (target: number, name: number, values: Float32Array) => call("glTexParameterfv", target, name, put(values)),
         compressedTexImage2D: (target: number, level: number, format: number, width: number, height: number, border: number, data: Data) =>
             call("glCompressedTexImage2D", target, level, format, width, height, border, data.byteLength, put(data)),
         compressedTexSubImage2D: (target: number, level: number, x: number, y: number, width: number, height: number, format: number, data: Data) =>

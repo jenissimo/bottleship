@@ -13,7 +13,7 @@ import type { GLWorkExecutorAudit } from "../../../modules/opengl32/work-digest"
 import { mapBlendFactor, mapCompareFunc, mapStencilOp } from "./gl-state-map";
 import { OpenGLPipelineConfig, pipelineConfigKey, polygonOffsetDepthBias } from "./opengl-pipeline-factory";
 import { ProgramRenderer, type TextureSource } from "./program-renderer";
-import { TextureStore } from "./texture-store";
+import { TextureStore, type DrawTexture } from "./texture-store";
 import { EmulatorConfig } from "../../../core/emulator-config-manager";
 import { registerBackendQualitySupport } from "../shared/quality-capabilities";
 import { resolveInternalScaleFactor } from "../shared/internal-resolution";
@@ -75,9 +75,9 @@ import {
     GL_REPLACE,
     GL_STENCIL_BUFFER_BIT,
 } from "../../../modules/opengl32/constants";
-import { SWIZZLE_FUNCTION, TEXTURE_FLAG } from "../../../modules/opengl32/glsl/helpers";
+import { borderFunction, SWIZZLE_FUNCTION, TEXTURE_FLAG } from "../../../modules/opengl32/glsl/helpers";
 import { baseInternalFormat, BaseFormat, internalFormatHasAlpha } from "../../../modules/opengl32/texture";
-import { TextureTarget, type GLTextureObject } from "../../../modules/opengl32/texture-object";
+import { BORDER_FLAGS, TextureTarget, type GLTextureObject } from "../../../modules/opengl32/texture-object";
 import { Logger, LogCategory } from "../../../core/logger";
 import { WebGPUBackend } from "../webgpu-backend";
 import { statsOverlay } from "../../../core/stats-overlay";
@@ -101,7 +101,9 @@ interface SelectedVertices {
 
 const VERTEX_FLOAT_STRIDE = 16; // clip.xyzw + color.rgba + uv0.xy + uv1.xy + fog distance + secondary.rgb
 const VERTEX_BYTE_STRIDE = VERTEX_FLOAT_STRIDE * 4;
-const UNIFORM_BLOCK_SIZE = 144;
+const UNIFORM_BLOCK_SIZE = 176;
+/** The BaseFormat of a texture lies above its TEXTURE_FLAG bits. */
+const FORMAT_SHIFT = 24;
 const DEPTH_FORMAT: GPUTextureFormat = "depth24plus-stencil8";
 
 export class OpenGLBackendExecutor {
@@ -347,7 +349,7 @@ export class OpenGLBackendExecutor {
         this.applyColorSeed(queue, renderW, renderH);
         if (input.programs) {
             if (this.programs?.device !== device) this.programs = new ProgramRenderer(device);
-            this.programs.begin(input.programs, input.commands, { format, depthFormat: DEPTH_FORMAT, scale, guestHeight: guestH });
+            this.programs.begin(input.programs, { format, depthFormat: DEPTH_FORMAT, scale, guestHeight: guestH });
         }
 
         const encoder = device.createCommandEncoder();
@@ -442,9 +444,6 @@ export class OpenGLBackendExecutor {
                     const id0 = I[i + CI_TEX_ID0], id1 = I[i + CI_TEX_ID1];
                     const tex0 = id0 ? textures.texture(id0) : null;
                     const tex1 = id1 ? textures.texture(id1) : null;
-                    const useTex0 = !!tex0;
-                    const useTex1 = !!tex1;
-
                     const sampler0 = tex0?.sampler ?? this.getDefaultSampler(device);
                     const sampler1 = tex1?.sampler ?? this.getDefaultSampler(device);
 
@@ -455,9 +454,7 @@ export class OpenGLBackendExecutor {
                     const uniformOffset = this.allocateUniformSlot();
                     if (uniformOffset < 0) break;
 
-                    const format0 = tex0 ? tex0.format | tex0.flags : BaseFormat.RGBA;
-                    const format1 = tex1 ? tex1.format | tex1.flags : BaseFormat.RGBA;
-                    this.writeUniforms(queue, uniformOffset, guestW, guestH, I, F, i, f, useTex0, useTex1, format0, format1);
+                    this.writeUniforms(queue, uniformOffset, guestW, guestH, I, F, i, f, tex0, tex1);
 
                     const stencilTest = (flags & DF_STENCIL_TEST) !== 0;
                     const offsetFill = prepared.topology === "triangle-list" && (flags & DF_DEPTH_TEST) !== 0;
@@ -1420,10 +1417,8 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         F: Float32Array,
         i: number,
         f: number,
-        useTex0: boolean,
-        useTex1: boolean,
-        format0: number,
-        format1: number,
+        tex0: DrawTexture | null,
+        tex1: DrawTexture | null,
     ): void {
         this.uniformScratchF32.fill(0);
         const flags = I[i + CI_FLAGS];
@@ -1444,8 +1439,8 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         this.uniformScratchU32[5] = I[i + CI_TEXENV0] >>> 0;
         this.uniformScratchU32[6] = I[i + CI_TEXENV1] >>> 0;
         this.uniformScratchU32[7] = (flags & DF_ALPHA_TEST) !== 0 ? 1 : 0;
-        this.uniformScratchU32[8] = useTex0 ? 1 : 0;
-        this.uniformScratchU32[9] = useTex1 ? 1 : 0;
+        this.uniformScratchU32[8] = tex0 ? 1 : 0;
+        this.uniformScratchU32[9] = tex1 ? 1 : 0;
         this.uniformScratchU32[10] = (flags & DF_FOG) !== 0 ? 1 : 0;
         this.uniformScratchU32[11] = I[i + CI_FOG_MODE] >>> 0;
 
@@ -1473,9 +1468,14 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         this.uniformScratchU32[23] = I[i + CI_COMBINE1_RGB] >>> 0;
         this.uniformScratchU32[24] = I[i + CI_COMBINE1_ALPHA] >>> 0;
 
-        // 100..108 — BaseFormat of each unit's texture with its TEXTURE_FLAG bits (see orderedTexel, applyTexEnv)
-        this.uniformScratchU32[25] = format0;
-        this.uniformScratchU32[26] = format1;
+        // 100..108 — BaseFormat of each unit's texture with its TEXTURE_FLAG bits (see sampleUnit, applyTexEnv);
+        // 12..16 and 60..64 its LOD bias, 144..176 its border
+        this.uniformScratchU32[25] = tex0 ? tex0.format << FORMAT_SHIFT | tex0.flags : 0;
+        this.uniformScratchU32[26] = tex1 ? tex1.format << FORMAT_SHIFT | tex1.flags : 0;
+        this.uniformScratchF32[3] = tex0?.lodBias ?? 0;
+        this.uniformScratchF32[15] = tex1?.lodBias ?? 0;
+        if (tex0) this.uniformScratchF32.set(tex0.border, 36);
+        if (tex1) this.uniformScratchF32.set(tex1.border, 40);
 
         // 112..144 — GL_TEXTURE_ENV_COLOR per unit (vec4 alignment leaves 100..112 pad)
         for (let k = 0; k < 4; k++) {
@@ -1616,7 +1616,7 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
 struct Uniforms {
     screen: vec2f,          // 0..8
     alphaRef: f32,          // 8..12
-    _pad0: f32,             // 12..16
+    lodBias0: f32,          // 12..16
     alphaFunc: u32,         // 16..20
     texEnv0: u32,           // 20..24
     texEnv1: u32,           // 24..28
@@ -1628,7 +1628,7 @@ struct Uniforms {
     fogDensity: f32,        // 48..52
     fogStart: f32,          // 52..56
     fogEnd: f32,            // 56..60
-    _pad1: f32,             // 60..64
+    lodBias1: f32,          // 60..64
     fogColor: vec4f,        // 64..80
     depthFlip: u32,         // 80..84
     comb0Rgb: u32,          // 84..88
@@ -1640,6 +1640,8 @@ struct Uniforms {
     _pad4: u32,             // 108..112
     envColor0: vec4f,       // 112..128
     envColor1: vec4f,       // 128..144
+    border0: vec4f,         // 144..160
+    border1: vec4f,         // 160..176
 };
 
 struct VertexIn {
@@ -1743,8 +1745,14 @@ fn combineAlpha(word: u32, rgbWord: u32, texel: vec4f, primary: vec4f, previous:
 }
 
 ${SWIZZLE_FUNCTION}
+${borderFunction(2)}
 
-fn orderedTexel(c: vec4f, sampling: u32) -> vec4f {
+fn sampleUnit(t: texture_2d<f32>, s: sampler, uv: vec2f, lodBias: f32, border: vec4f, sampling: u32) -> vec4f {
+    var c = textureSampleBias(t, s, uv, lodBias);
+    if ((sampling & ${BORDER_FLAGS}u) != 0u) {
+        let size = vec2f(textureDimensions(t));
+        c = mix(border, c, bsInside2(uv, size, fwidth(uv) * size, sampling));
+    }
     if ((sampling & ${TEXTURE_FLAG.swizzle}u) == 0u) { return c; }
     return bsSwizzle(c, sampling);
 }
@@ -1763,7 +1771,7 @@ fn applyTexEnv(
             combineAlpha(combAlpha, combRgb, texel, primary, incoming, konst),
         );
     }
-    let format = sampling & 7u;
+    let format = sampling >> ${FORMAT_SHIFT}u;
     let hasRgb = format != ${BaseFormat.ALPHA}u;
     let hasAlpha = format == ${BaseFormat.RGBA}u || format == ${BaseFormat.ALPHA}u
         || format == ${BaseFormat.LUMINANCE_ALPHA}u || format == ${BaseFormat.INTENSITY}u;
@@ -1835,12 +1843,12 @@ fn fs_main(input: VertexOut) -> @location(0) vec4f {
     // is the running result, which at unit 0 is the same thing.
     let primary = input.color;
     if (uniforms.useTex0 != 0u) {
-        let t0 = orderedTexel(textureSample(tex0, samp0, input.uv0), uniforms.texFormat0);
+        let t0 = sampleUnit(tex0, samp0, input.uv0, uniforms.lodBias0, uniforms.border0, uniforms.texFormat0);
         color = applyTexEnv(uniforms.texEnv0, color, t0, primary,
                             uniforms.comb0Rgb, uniforms.comb0Alpha, uniforms.envColor0, uniforms.texFormat0);
     }
     if (uniforms.useTex1 != 0u) {
-        let t1 = orderedTexel(textureSample(tex1, samp1, input.uv1), uniforms.texFormat1);
+        let t1 = sampleUnit(tex1, samp1, input.uv1, uniforms.lodBias1, uniforms.border1, uniforms.texFormat1);
         color = applyTexEnv(uniforms.texEnv1, color, t1, primary,
                             uniforms.comb1Rgb, uniforms.comb1Alpha, uniforms.envColor1, uniforms.texFormat1);
     }

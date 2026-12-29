@@ -4,7 +4,7 @@ import { Logger } from "../../src/worker/core/logger";
 import { System } from "../../src/worker/core/system";
 import {
     CF_ALPHA_REF, CF_DEPTH_RANGE_FAR, CF_DEPTH_RANGE_NEAR, CI_FLAGS, CI_SCISSOR_H, CI_SCISSOR_W, CI_SCISSOR_X, CI_SCISSOR_Y, CI_VP_H, CI_VP_W, CI_VP_X, CI_VP_Y,
-    CMD_F32, CMD_I32, DF_ALPHA_TEST, DF_SCISSOR,
+    CI_PROGRAM_DRIVER, CI_TYPE, CMD_F32, CMD_I32, DF_ALPHA_TEST, DF_SCISSOR, GLDrawCommandType,
 } from "../../src/worker/modules/opengl32/context";
 import { IndexRanges } from "../../src/worker/modules/opengl32/primitive-indices";
 import { PipelineFlag, PipelineWord } from "../../src/worker/modules/opengl32/pipeline-key";
@@ -225,7 +225,8 @@ describe("what a shader gets of an array", () => {
             return [[...numbers], used];
         };
         const [, used] = draw("in vec2 position; void main() { gl_Position = vec4(position, 0.0, 1.0); }");
-        expect(used).toBeLessThan(200);
+        // Three vertices and the driver block.
+        expect(used).toBeLessThan(400);
         const [numbers] = draw("in vec2 position; void main() { gl_Position = vec4(position, float(gl_VertexID), 1.0); }");
         expect(numbers).toEqual([1000, 1001, 1002]);
     });
@@ -726,7 +727,8 @@ describe("the state of a draw", () => {
         expect(flags).toEqual([[0, 0, 0, 0], textures.map((_, at) => at === slot("2d") ? OPAQUE : 0)]);
     });
 
-    test("each draw has the swizzle of its moment", () => {
+    /** Draws that sample a texture at unit 0, in a 3.2 context. */
+    const sampling = () => {
         const r = numbered(3);
         (globalThis as { __gl32Contexts?: boolean }).__gl32Contexts = true;
         try {
@@ -737,11 +739,39 @@ describe("the state of a draw", () => {
             "uniform sampler2D letters; out vec4 result; void main() { result = texture(letters, vec2(0.0)); }");
         r.call("glBindTexture", 0xDE1, 11);
         r.call("glTexImage2D", 0xDE1, 0, 0x1908, 2, 2, 0, 0x1908, 0x1401, 0);
+        return { ...r, draw: () => { r.call("glDrawArrays", TRIANGLES, 0, 3); } };
+    };
+
+    test("each draw has the swizzle of its moment", () => {
+        const r = sampling();
         for (const alpha of [0x1906, 0x1904, 1]) {
             r.call("glTexParameteri", 0xDE1, 0x8E45, alpha);
-            r.call("glDrawArrays", TRIANGLES, 0, 3);
+            r.draw();
         }
         expect(r.take().map(({ key }) => key[key.length - 1])).toEqual([0, 1, 5].map(alpha => alpha && (32 | (0 | 1 << 3 | 2 << 6 | alpha << 9) << 8)));
+    });
+
+    test("each draw has the border, the bias and the alpha reference of its moment", () => {
+        const r = sampling(), [BORDER_COLOR, WRAP_S, LOD_BIAS, CLAMP_TO_BORDER] = [0x1004, 0x2802, 0x8501, 0x812D];
+        r.draw(); r.draw();
+        r.call("glTexParameterfv", 0xDE1, BORDER_COLOR, r.put(Float32Array.of(0.25, 2, -1, 0.5)));
+        r.draw();
+        r.call("glTexParameteri", 0xDE1, WRAP_S, CLAMP_TO_BORDER);
+        r.draw(); r.draw();
+        r.call("glTexParameterf", 0xDE1, LOD_BIAS, bits(40));
+        r.draw();
+        r.call("glEnable", 0x0BC0);
+        r.call("glAlphaFunc", 0x0204, bits(0.5));
+        r.draw();
+        const { commands: { i32, count }, frame } = r.context();
+        const blocks = Array.from({ length: count }, (_, c) => i32[c * CMD_I32 + CI_PROGRAM_DRIVER]).filter((_, c) => i32[c * CMD_I32 + CI_TYPE] === GLDrawCommandType.PROGRAM_DRAW);
+        const own = [...new Set(blocks)];
+        expect(blocks.map(at => own.indexOf(at))).toEqual([0, 0, 0, 1, 1, 2, 3]);
+        expect(frame.packet()!.driverBlocks).toEqual(own);
+        // Alpha reference, border, bias.
+        expect(own.map(at => [4, 8, 9, 10, 11, 12].map(k => frame.floats[at / 4 + k]))).toEqual([
+            [0, 0, 0, 0, 0, 0], [0, 0.25, 1, 0, 0.5, 0], [0, 0.25, 1, 0, 0.5, 15], [0.5, 0.25, 1, 0, 0.5, 15],
+        ]);
     });
 });
 

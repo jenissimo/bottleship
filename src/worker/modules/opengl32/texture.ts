@@ -11,7 +11,9 @@ import {
     GL_RGBA, GL_RGBA4, GL_RGB5_A1, GL_RGBA8,
     GL_PROXY_TEXTURE_2D, GL_PROXY_TEXTURE_CUBE_MAP,
     GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_TEXTURE_MAG_FILTER, GL_TEXTURE_MIN_FILTER,
-    GL_TEXTURE_BASE_LEVEL, GL_TEXTURE_MAX_LEVEL, GL_TEXTURE_MIN_LOD, GL_TEXTURE_MAX_LOD,
+    GL_TEXTURE_BASE_LEVEL, GL_TEXTURE_MAX_LEVEL, GL_TEXTURE_MIN_LOD, GL_TEXTURE_MAX_LOD, GL_TEXTURE_LOD_BIAS, GL_TEXTURE_WRAP_R, GL_TEXTURE_BORDER_COLOR,
+    GL_CLAMP, GL_REPEAT, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_BORDER, GL_MIRRORED_REPEAT, GL_NEAREST, GL_LINEAR,
+    GL_NEAREST_MIPMAP_NEAREST, GL_LINEAR_MIPMAP_NEAREST, GL_NEAREST_MIPMAP_LINEAR, GL_LINEAR_MIPMAP_LINEAR,
     GL_TEXTURE_SWIZZLE_R, GL_TEXTURE_SWIZZLE_A, GL_TEXTURE_SWIZZLE_RGBA, GL_ZERO, GL_ONE,
     GL_RG, GL_R8, GL_R16, GL_R16F, GL_R32F, GL_RG8, GL_RG16, GL_RG16F, GL_RG32F,
     GL_INVALID_ENUM, GL_INVALID_VALUE, GL_INVALID_OPERATION,
@@ -192,6 +194,21 @@ export function applyInternalFormatComponents(data: Uint8Array, internalFormat: 
 
 /** The values of GL_TEXTURE_SWIZZLE_*, each at the place of its selector. */
 export const SWIZZLE_VALUES: readonly number[] = [GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA, GL_ZERO, GL_ONE];
+
+/** By BaseFormat, what each component of a sample is: 0 to 3 a component of the colour, 4 zero, 5 one. */
+const SAMPLE_ORDERS: readonly (readonly number[])[] = [
+    [0, 1, 2, 3], [0, 1, 2, 5], [4, 4, 4, 3], [0, 0, 0, 5], [0, 0, 0, 3], [0, 0, 0, 0], [0, 4, 4, 5], [0, 1, 4, 5],
+];
+
+/** The border as a sample has it: it lacks the same components as the texels. */
+export function writeBorder({ borderColor, images, baseLevel, target }: GLTextureObject, to: Float32Array, at: number): void {
+    const order = SAMPLE_ORDERS[baseInternalFormat(images[baseLevel * sidesOf(target)]!.internalFormat)];
+    for (let k = 0; k < 4; k++) to[at + k] = order[k] < 4 ? Math.min(1, Math.max(0, borderColor[order[k]])) : order[k] - 4;
+}
+
+const WRAPS: readonly number[] = [GL_CLAMP, GL_REPEAT, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_BORDER, GL_MIRRORED_REPEAT];
+const MAG_FILTERS: readonly number[] = [GL_NEAREST, GL_LINEAR];
+const MIN_FILTERS: readonly number[] = [...MAG_FILTERS, GL_NEAREST_MIPMAP_NEAREST, GL_LINEAR_MIPMAP_NEAREST, GL_NEAREST_MIPMAP_LINEAR, GL_LINEAR_MIPMAP_LINEAR];
 
 /** The object behind a storage id, made with the first use of the name. */
 export function textureObject(ctx: OpenGLContext, id: number, target: TextureTarget | null): GLTextureObject {
@@ -487,11 +504,18 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
 
     /** Null for memory that cannot be read. */
     type ReadValue = (address: number) => number | null;
-    function setTextureParameters(name: number, pname: number, address: number, read: ReadValue): 0 {
-        if (pname !== GL_TEXTURE_SWIZZLE_RGBA || !canSwizzle()) return setTextureParameter(name, pname, read(address));
+    /** `one` is what a full component of a colour is in the numbers of the call. */
+    function setTextureParameters(name: number, pname: number, address: number, read: ReadValue, one: number): 0 {
+        if (pname !== GL_TEXTURE_BORDER_COLOR && (pname !== GL_TEXTURE_SWIZZLE_RGBA || !canSwizzle())) return setTextureParameter(name, pname, read(address));
         const target = textureTargetOf(name), values = [0, 4, 8, 12].map(offset => read(address + offset));
         if (target === null) return fail(ctx, GL_INVALID_ENUM);
-        return values.includes(null) ? 0 : setSwizzle(bound(target), 0, values as number[]);
+        if (values.includes(null)) return 0;
+        const texture = bound(target);
+        if (pname === GL_TEXTURE_SWIZZLE_RGBA) return setSwizzle(texture, 0, values as number[]);
+        const limited = capabilitiesOf(ctx.offer).version < 30;
+        const color = (values as number[]).map(value => limited ? Math.min(1, Math.max(0, value / one)) : value / one);
+        if (color.some((value, k) => value !== texture.borderColor[k])) ctx.commands.textureChanges.define(texture, () => { texture.borderColor = color; });
+        return 0;
     }
 
     /** Every other parameter is one value, whichever call brings it. */
@@ -500,22 +524,29 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
         if (target === null) return fail(ctx, GL_INVALID_ENUM);
         if (value === null) return 0;
         const texture = bound(target);
-        const set = (key: keyof GLTextureParameters, value: number): void => {
+        const set = (key: Exclude<keyof GLTextureParameters, "borderColor">, value: number): void => {
             if (texture[key] !== value) ctx.commands.textureChanges.define(texture, () => { texture[key] = value; });
+        };
+        const choose = (key: "wrapS" | "wrapT" | "wrapR" | "minFilter" | "magFilter", names: readonly number[]): void => {
+            if (names.includes(value)) set(key, value);
+            else fail(ctx, GL_INVALID_ENUM);
         };
         const setLevel = (key: "baseLevel" | "maxLevel", value: number): void => {
             if (value < 0) fail(ctx, GL_INVALID_VALUE);
             else set(key, value);
         };
         switch (pname) {
-            case GL_TEXTURE_WRAP_S: set("wrapS", value | 0); break;
-            case GL_TEXTURE_WRAP_T: set("wrapT", value | 0); break;
-            case GL_TEXTURE_MAG_FILTER: set("magFilter", value | 0); break;
-            case GL_TEXTURE_MIN_FILTER: set("minFilter", value | 0); break;
+            case GL_TEXTURE_WRAP_S: choose("wrapS", WRAPS); break;
+            case GL_TEXTURE_WRAP_T: choose("wrapT", WRAPS); break;
+            case GL_TEXTURE_WRAP_R: choose("wrapR", WRAPS); break;
+            case GL_TEXTURE_MAG_FILTER: choose("magFilter", MAG_FILTERS); break;
+            case GL_TEXTURE_MIN_FILTER: choose("minFilter", MIN_FILTERS); break;
             case GL_TEXTURE_BASE_LEVEL: setLevel("baseLevel", value | 0); break;
             case GL_TEXTURE_MAX_LEVEL: setLevel("maxLevel", value | 0); break;
             case GL_TEXTURE_MIN_LOD: set("minLod", value); break;
             case GL_TEXTURE_MAX_LOD: set("maxLod", value); break;
+            case GL_TEXTURE_LOD_BIAS: if (capabilitiesOf(ctx.offer).version >= 14) set("lodBias", value); break;
+            case GL_TEXTURE_BORDER_COLOR: return fail(ctx, GL_INVALID_ENUM);
             case GL_TEXTURE_MAX_ANISOTROPY:
                 if (!(GL_MAX_TEXTURE_MAX_ANISOTROPY in capabilitiesOf(ctx.offer).limits)) break;
                 if (!(value >= 1)) return fail(ctx, GL_INVALID_VALUE);
@@ -532,9 +563,9 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
     exports['glTexParameteri'] = (_c, _m, args): number => setTextureParameter(args[0] >>> 0, args[1] >>> 0, args[2] | 0);
     exports['glTexParameterf'] = (_c, _m, args): number => setTextureParameter(args[0] >>> 0, args[1] >>> 0, bitsToF32(args[2]));
     exports['glTexParameteriv'] = (_c, _m, args): number =>
-        setTextureParameters(args[0] >>> 0, args[1] >>> 0, args[2] >>> 0, address => Mem.readInt32(address));
+        setTextureParameters(args[0] >>> 0, args[1] >>> 0, args[2] >>> 0, address => Mem.readInt32(address), 0x7FFFFFFF);
     exports['glTexParameterfv'] = (_c, _m, args): number =>
-        setTextureParameters(args[0] >>> 0, args[1] >>> 0, args[2] >>> 0, address => Mem.readFloat32(address));
+        setTextureParameters(args[0] >>> 0, args[1] >>> 0, args[2] >>> 0, address => Mem.readFloat32(address), 1);
 
     exports['glTexImage1D'] = (): number => 0;
     exports['glTexSubImage1D'] = (): number => 0;

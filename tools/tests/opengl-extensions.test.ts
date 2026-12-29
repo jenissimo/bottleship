@@ -64,6 +64,8 @@ const NAMED: Readonly<Record<string, string>> = {
     GL_ARB_sync: "glFenceSync glIsSync glDeleteSync glClientWaitSync glWaitSync glGetInteger64v glGetSynciv",
     GL_EXT_multi_draw_arrays: "glMultiDrawArraysEXT glMultiDrawElementsEXT",
     GL_ARB_half_float_vertex: "",
+    GL_ARB_texture_border_clamp: "",
+    GL_ARB_texture_mirrored_repeat: "",
     GL_ARB_texture_non_power_of_two: "",
     GL_ARB_texture_swizzle: "",
     GL_EXT_texture_swizzle: "",
@@ -91,7 +93,7 @@ const LEFT_OUT: readonly [name: string, probe: string, missing: string][] = [
     ["GL_ARB_depth_texture", "", "depth textures"],
     ["GL_ARB_shadow", "", "depth textures"],
     ["GL_ARB_texture_float", "", "textures with more than eight bits"],
-    ["GL_ARB_texture_mirrored_repeat", "", "GL_MIRRORED_REPEAT"],
+    ["GL_EXT_texture_lod_bias", "", "the bias of a texture unit"],
     ["GL_ARB_vertex_array_bgra", "", "colours of the fixed functions in this order"],
     ["GL_EXT_depth_bounds_test", "glDepthBoundsEXT", "WebGPU has no such test"],
 ];
@@ -132,7 +134,7 @@ describe("the extensions of a 3.2 context", () => {
     test("depend on the version and on the limits of a context", () => {
         expect(extensionsOfVersion(13, {})).toEqual([]);
         const names = extensionsOfVersion(15, {});
-        expect(names).toEqual(["GL_EXT_multi_draw_arrays", "GL_ARB_vertex_buffer_object"]);
+        expect(names).toEqual(["GL_EXT_multi_draw_arrays", "GL_ARB_vertex_buffer_object", "GL_ARB_texture_border_clamp", "GL_ARB_texture_mirrored_repeat"]);
         expect(extensionsOfVersion(15, { [MAX_ANISOTROPY]: [2] })).toEqual(["GL_EXT_texture_filter_anisotropic", ...names]);
         expect(driverFunctionOf(15, names, "glBindBufferARB")).toBe("glBindBuffer");
         expect(driverFunctionOf(15, names.slice(0, 1), "glBindBufferARB")).toBeNull();
@@ -452,6 +454,66 @@ describe("texture parameters", () => {
             expect(flags(4, order(5, 5, 5, 1))).toBe(SWIZZLED | order(5, 5, 5, 1) << 8);
             expect(flags(DXT1_RGB, RGBA_ORDER)).toBe(SWIZZLED | order(0, 1, 2, 5) << 8);
             expect(flags(DXT1_RGB, order(3, 2, 4, 1))).toBe(SWIZZLED | order(5, 2, 4, 1) << 8);
+        });
+    });
+
+    describe("of the edges and the level", () => {
+        const [BORDER_COLOR, WRAP_S, WRAP_R, LOD_BIAS, CLAMP_TO_BORDER, MIRRORED_REPEAT, INVALID_ENUM] = [0x1004, 0x2802, 0x8072, 0x8501, 0x812D, 0x8370, 0x0500];
+        const border = (r: Rig) => {
+            r.call("glGetTexParameterfv", TEXTURE_2D, BORDER_COLOR, OUT);
+            const floats = [0, 4, 8, 12].map(at => r.view.getFloat32(OUT + at, true));
+            r.call("glGetTexParameteriv", TEXTURE_2D, BORDER_COLOR, OUT);
+            expect([0, 4, 8, 12].map(at => r.view.getInt32(OUT + at, true) / 0x7FFFFFFF).every((value, i) => Math.abs(value - floats[i]) < 1e-6)).toBe(true);
+            return floats;
+        };
+
+        test("a border has a colour, limited before version 3.0", () => {
+            for (const [make, expected] of [[plain, [0.25, 1, 0, 0.5]], [newer, [0.25, 1, -1, 0.5]]] as const) {
+                const r = make(), current = texture(r), { version } = current();
+                r.call("glTexParameterfv", TEXTURE_2D, BORDER_COLOR, r.floats([0.25, 1, -1, 0.5]));
+                expect([border(r), current().version > version]).toEqual([[...expected], true]);
+                r.call("glTexParameteriv", TEXTURE_2D, BORDER_COLOR, r.ints([0, 0x7FFFFFFF, 0, 0x7FFFFFFF]));
+                expect([border(r), r.error()]).toEqual([[0, 1, 0, 1], 0]);
+                r.call("glTexParameterf", TEXTURE_2D, BORDER_COLOR, bits(1));
+                expect(r.error()).toBe(INVALID_ENUM);
+            }
+        });
+
+        test("ways to go on and filters are names, and another value changes nothing", () => {
+            const r = plain();
+            texture(r);
+            r.call("glTexParameterf", TEXTURE_2D, WRAP_S, bits(CLAMP_TO_BORDER));
+            r.call("glTexParameteri", TEXTURE_2D, WRAP_R, MIRRORED_REPEAT);
+            expect([read(r, WRAP_S), read(r, WRAP_R), r.error()]).toEqual([CLAMP_TO_BORDER, MIRRORED_REPEAT, 0]);
+            for (const [name, value] of [[WRAP_S, 0], [WRAP_R, 0x2600], [0x2800, 0x2703], [0x2801, 0x2901]]) {
+                const before = read(r, name);
+                r.call("glTexParameteri", TEXTURE_2D, name, value);
+                expect([r.error(), read(r, name)]).toEqual([INVALID_ENUM, before]);
+            }
+        });
+
+        test("a bias of the level came with version 1.4", () => {
+            const old = plain(), current = texture(old);
+            old.call("glTexParameterf", TEXTURE_2D, LOD_BIAS, bits(-0.5));
+            expect([current().lodBias, old.error()]).toEqual([0, 0]);
+            const r = newer();
+            texture(r);
+            r.call("glTexParameterf", TEXTURE_2D, LOD_BIAS, bits(-0.5));
+            expect([read(r, LOD_BIAS), r.error()]).toEqual([-0.5, 0]);
+            r.call("glGetIntegerv", 0x84FD, OUT);
+            expect(r.view.getInt32(OUT, true)).toBe(15);
+        });
+
+        test("are bits below those of the base format", () => {
+            const object = createTexture(7, TextureTarget.D2);
+            object.images = [{ width: 4, height: 4, internalFormat: 4, layout: "rgba8unorm", data: null, dirty: false, version: 1 }];
+            object.wrapT = CLAMP_TO_BORDER;
+            expect(samplingFlags(object)).toBe(2);
+            Object.assign(object, { wrapS: CLAMP_TO_BORDER, wrapR: CLAMP_TO_BORDER, magFilter: 0x2600, lodBias: 1, swizzle: 5 | 5 << 3 | 5 << 6 | 5 << 9 });
+            expect(samplingFlags(object)).toBe(1 | 2 | 8 | 16 | 32 | 0xB6D << 8);
+            expect(samplingFlags(object)).toBeLessThan(1 << 24);
+            object.target = TextureTarget.CUBE;
+            expect(samplingFlags(object)).toBe(8 | 32 | 0xB6D << 8);
         });
     });
 

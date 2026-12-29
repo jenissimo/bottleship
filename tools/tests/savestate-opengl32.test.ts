@@ -2,7 +2,7 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { decodeValue, encodeValue, type SaveValue } from "../../src/worker/savestate/value-codec";
 import { CaptureRefusal, newObjectGraph, restoreObjectGraph, type ObjectGraph } from "../../src/worker/savestate/object-codecs";
 import { savestateParticipants, type Participant } from "../../src/worker/savestate/participant";
-import { RGBA_ORDER } from "../../src/worker/modules/opengl32/texture-object";
+import { createTexture } from "../../src/worker/modules/opengl32/texture-object";
 import { OpenGL32 } from "../../src/worker/modules/opengl32";
 import { Glu32 } from "../../src/worker/modules/glu32";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
@@ -94,8 +94,16 @@ function makeRig(mem: Uint8Array = new Uint8Array(1 << 20)): Rig {
     };
 }
 
+/** Takes a saved context back to version 16. */
+function withoutBorders(context: Record<string, SaveValue>): void {
+    for (const [, texture] of context.textures as unknown as [number, Record<string, SaveValue>][]) {
+        for (const name of ["wrapR", "lodBias", "borderColor"]) delete texture[name];
+    }
+}
+
 /** Takes a saved context back to version 15. */
 function withoutSwizzles(context: Record<string, SaveValue>): void {
+    withoutBorders(context);
     for (const [, texture] of context.textures as unknown as [number, Record<string, SaveValue>][]) delete texture.swizzle;
 }
 
@@ -874,25 +882,31 @@ describe("opengl32 savestate participant", () => {
         expect(bytes(capture(restored).saved)).toBe(bytes(saved));
     });
 
-    test("a version 15 save samples its textures as they are", () => {
-        const r = makeRig(), GREEN_ALPHA = 5 | 5 << 3 | 5 << 6 | 1 << 9;
+    test("textures of versions 15 and 16 do without what came later", () => {
+        const later = { swizzle: 5 | 5 << 3 | 5 << 6 | 1 << 9, wrapR: 0x812D, lodBias: -0.5, borderColor: [1, 0, 0.5, 1] };
+        const { swizzle, wrapR, lodBias, borderColor } = createTexture(0, null);
+        const r = makeRig();
         r.call("glBindTexture", GL_TEXTURE_2D, 7);
         const [texture] = r.ctx.textures.values();
-        texture.swizzle = GREEN_ALPHA;
+        Object.assign(texture, later);
         const { saved, graph } = capture(r), restored = makeRig();
         restoreInto(restored, saved, graph);
-        expect(restored.ctx.textures.get(texture.id)!.swizzle).toBe(GREEN_ALPHA);
-        const old = structuredClone(saved) as { context: Record<string, SaveValue> };
-        withoutSwizzles(old.context);
-        const migration = savestateParticipants.migrationFor("opengl32", { version: 15, schemaHash: "3f8b2421dbe4aca5" })!;
-        restoreInto(restored, migration.migrate(old as unknown as SaveValue), graph);
-        expect([...restored.ctx.textures.values()].map(({ swizzle }) => swizzle)).toEqual([...r.ctx.textures.keys()].map(() => RGBA_ORDER));
+        expect(restored.ctx.textures.get(texture.id)).toMatchObject(later);
+        for (const [version, schemaHash, takeBack, expected] of [
+            [16, "64f86a7aa1ca84a6", withoutBorders, { ...later, wrapR, lodBias, borderColor }],
+            [15, "3f8b2421dbe4aca5", withoutSwizzles, { swizzle, wrapR, lodBias, borderColor }],
+        ] as const) {
+            const old = structuredClone(saved) as { context: Record<string, SaveValue> };
+            takeBack(old.context);
+            restoreInto(restored, savestateParticipants.migrationFor("opengl32", { version, schemaHash })!.migrate(old as unknown as SaveValue), graph);
+            expect(restored.ctx.textures.get(texture.id)).toMatchObject(expected);
+        }
     });
 
-    test("the schema is version 16 with a pinned hash", () => {
+    test("the schema is version 17 with a pinned hash", () => {
         const r = makeRig();
-        expect(r.participant.version).toBe(16);
-        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 16, schemaHash: "64f86a7aa1ca84a6" });
+        expect(r.participant.version).toBe(17);
+        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 17, schemaHash: "ca3b8ca069c43ce8" });
     });
 });
 

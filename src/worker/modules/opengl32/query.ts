@@ -43,7 +43,8 @@ import {
     GL_OPERAND0_RGB, GL_OPERAND1_RGB, GL_OPERAND2_RGB,
     GL_OPERAND0_ALPHA, GL_OPERAND1_ALPHA, GL_OPERAND2_ALPHA,
     GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER,
-    GL_TEXTURE_BASE_LEVEL, GL_TEXTURE_MAX_LEVEL, GL_TEXTURE_MIN_LOD, GL_TEXTURE_MAX_LOD, GL_TEXTURE_SWIZZLE_R, GL_TEXTURE_SWIZZLE_A, GL_TEXTURE_SWIZZLE_RGBA,
+    GL_TEXTURE_BASE_LEVEL, GL_TEXTURE_MAX_LEVEL, GL_TEXTURE_MIN_LOD, GL_TEXTURE_MAX_LOD, GL_TEXTURE_LOD_BIAS, GL_TEXTURE_WRAP_R, GL_TEXTURE_BORDER_COLOR,
+    GL_TEXTURE_SWIZZLE_R, GL_TEXTURE_SWIZZLE_A, GL_TEXTURE_SWIZZLE_RGBA,
     GL_TEXTURE_WIDTH, GL_TEXTURE_HEIGHT, GL_TEXTURE_DEPTH, GL_TEXTURE_INTERNAL_FORMAT,
     GL_TEXTURE_BORDER, GL_TEXTURE_RED_SIZE, GL_TEXTURE_GREEN_SIZE, GL_TEXTURE_BLUE_SIZE,
     GL_TEXTURE_ALPHA_SIZE, GL_TEXTURE_LUMINANCE_SIZE, GL_TEXTURE_INTENSITY_SIZE,
@@ -468,6 +469,9 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
         switch (pname) {
             case GL_TEXTURE_WRAP_S: return tex.wrapS;
             case GL_TEXTURE_WRAP_T: return tex.wrapT;
+            case GL_TEXTURE_WRAP_R: return tex.wrapR;
+            case GL_TEXTURE_BORDER_COLOR: return tex.borderColor;
+            case GL_TEXTURE_LOD_BIAS: return capabilitiesOf(ctx.offer).version >= 14 ? tex.lodBias : null;
             case GL_TEXTURE_MIN_FILTER: return tex.minFilter;
             case GL_TEXTURE_MAG_FILTER: return tex.magFilter;
             case GL_TEXTURE_BASE_LEVEL: return tex.baseLevel;
@@ -488,8 +492,9 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
     };
 
     exports['glGetTexParameteriv'] = (_ctx, _mem, args): number => {
-        const ptr = args[2] >>> 0, value = texParameterValue(args[0] >>> 0, args[1] >>> 0);
-        if (ptr && value !== null) [value].flat().forEach((one, i) => Mem.writeUint32(ptr + i * 4, one | 0));
+        const ptr = args[2] >>> 0, pname = args[1] >>> 0, value = texParameterValue(args[0] >>> 0, pname);
+        const whole = pname === GL_TEXTURE_BORDER_COLOR ? 0x7FFFFFFF : 1;
+        if (ptr && value !== null) [value].flat().forEach((one, i) => Mem.writeUint32(ptr + i * 4, Math.round(one * whole) | 0));
         return 0;
     };
     /**

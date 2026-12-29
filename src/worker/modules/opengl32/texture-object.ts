@@ -4,7 +4,7 @@
  */
 
 import {
-    GL_COMPRESSED_RGB_S3TC_DXT1_EXT, GL_LINEAR, GL_NEAREST, GL_NEAREST_MIPMAP_LINEAR, GL_REPEAT, GL_TEXTURE_1D, GL_TEXTURE_2D, GL_TEXTURE_3D, GL_TEXTURE_CUBE_MAP,
+    GL_CLAMP_TO_BORDER, GL_COMPRESSED_RGB_S3TC_DXT1_EXT, GL_LINEAR, GL_NEAREST, GL_NEAREST_MIPMAP_LINEAR, GL_REPEAT, GL_TEXTURE_1D, GL_TEXTURE_2D, GL_TEXTURE_3D, GL_TEXTURE_CUBE_MAP,
     GL_TEXTURE_CUBE_MAP_POSITIVE_X,
 } from "./constants";
 import { TEXTURE_FLAG } from "./glsl/helpers";
@@ -54,6 +54,7 @@ export interface GLTextureImage {
 export interface GLTextureParameters {
     wrapS: number;
     wrapT: number;
+    wrapR: number;
     minFilter: number;
     magFilter: number;
     maxAnisotropy: number;
@@ -61,6 +62,8 @@ export interface GLTextureParameters {
     maxLevel: number;
     minLod: number;
     maxLod: number;
+    lodBias: number;
+    borderColor: readonly number[];
     /** GL_TEXTURE_SWIZZLE_R to _A as selectors of 3 bits: 0 to 3 a component of the texel, 4 zero, 5 one. */
     swizzle: number;
 }
@@ -87,21 +90,28 @@ export const nextTextureVersion = (): number => ++lastVersion;
 export function createTexture(id: number, target: TextureTarget | null): GLTextureObject {
     return {
         id, target, images: [], version: nextTextureVersion(),
-        wrapS: GL_REPEAT, wrapT: GL_REPEAT, minFilter: GL_NEAREST_MIPMAP_LINEAR, magFilter: GL_LINEAR, maxAnisotropy: 1,
-        baseLevel: 0, maxLevel: 1000, minLod: -1000, maxLod: 1000, swizzle: RGBA_ORDER,
+        wrapS: GL_REPEAT, wrapT: GL_REPEAT, wrapR: GL_REPEAT, minFilter: GL_NEAREST_MIPMAP_LINEAR, magFilter: GL_LINEAR, maxAnisotropy: 1,
+        baseLevel: 0, maxLevel: 1000, minLod: -1000, maxLod: 1000, lodBias: 0, borderColor: [0, 0, 0, 0], swizzle: RGBA_ORDER,
     };
 }
 
 export function parametersOf(texture: GLTextureParameters): GLTextureParameters {
-    const { wrapS, wrapT, minFilter, magFilter, maxAnisotropy, baseLevel, maxLevel, minLod, maxLod, swizzle } = texture;
-    return { wrapS, wrapT, minFilter, magFilter, maxAnisotropy, baseLevel, maxLevel, minLod, maxLod, swizzle };
+    const { wrapS, wrapT, wrapR, minFilter, magFilter, maxAnisotropy, baseLevel, maxLevel, minLod, maxLod, lodBias, borderColor, swizzle } = texture;
+    return { wrapS, wrapT, wrapR, minFilter, magFilter, maxAnisotropy, baseLevel, maxLevel, minLod, maxLod, lodBias, borderColor, swizzle };
 }
 
 /** What the shader does with a sample, because the texture and the sampler of the GPU do not: bits of TEXTURE_FLAG. */
 export function samplingFlags(texture: GLTextureObject | undefined): number {
     const image = texture?.images[texture.baseLevel * sidesOf(texture.target)];
     if (!image) return 0;
-    const { swizzle } = texture!;
+    const { swizzle, target, wrapS, wrapT, wrapR, magFilter, lodBias } = texture!;
+    let flags = lodBias ? TEXTURE_FLAG.lodBias as number : 0;
+    // Filtering goes across the edges of a cube.
+    if (target !== TextureTarget.CUBE) {
+        const borders = (wrapS === GL_CLAMP_TO_BORDER ? TEXTURE_FLAG.borderS : 0) | (wrapT === GL_CLAMP_TO_BORDER ? TEXTURE_FLAG.borderT : 0)
+            | (target === TextureTarget.D3 && wrapR === GL_CLAMP_TO_BORDER ? TEXTURE_FLAG.borderR : 0);
+        if (borders) flags |= borders | (magFilter === GL_NEAREST ? TEXTURE_FLAG.nearest : 0);
+    }
     // The blocks of this format can give alpha 0 where RGB has none.
     let order = image.internalFormat === GL_COMPRESSED_RGB_S3TC_DXT1_EXT ? RGB_ONE_ORDER : RGBA_ORDER;
     if (swizzle !== RGBA_ORDER) {
@@ -112,8 +122,10 @@ export function samplingFlags(texture: GLTextureObject | undefined): number {
             order |= (selector < 4 ? of >> selector * 3 & 7 : selector) << shift;
         }
     }
-    return order === RGBA_ORDER ? 0 : TEXTURE_FLAG.swizzle | order << TEXTURE_FLAG.swizzleShift;
+    return order === RGBA_ORDER ? flags : flags | TEXTURE_FLAG.swizzle | order << TEXTURE_FLAG.swizzleShift;
 }
+
+export const BORDER_FLAGS = TEXTURE_FLAG.borderS | TEXTURE_FLAG.borderT | TEXTURE_FLAG.borderR;
 
 /** The object as it is now, for whoever gets the texels only where they are new. */
 export function snapshotTexture(texture: GLTextureObject): GLTextureObject {
