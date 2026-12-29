@@ -2852,7 +2852,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
         const { cpu } = v86;
         if (guestProcessorCount() > 1) cpu.processorNumber = second => system.scheduler.processorNumberOn(second);
         if (cpu.second) {
-          system.scheduler.attachSecondProcessor(cpu.second);
+          system.scheduler.attachSecondProcessor(cpu.second, error => v86.fail(error));
           cpu.attendSecondProcessor = () => system.scheduler.attendSecondProcessor();
         }
         v86.cpu.setCodePermissionReader(address => {

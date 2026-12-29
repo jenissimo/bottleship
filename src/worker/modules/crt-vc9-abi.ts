@@ -7,7 +7,6 @@ import { Mem } from "../core/memory/mem-accessor";
 import { System } from "../core/system";
 import { ensureSrwWaitEvent, releaseSrwLock, tryAcquireSrwLock } from "./kernel32/srw-lock";
 import { fpuGetST, fpuPop, fpuSetST0 } from "../core/fpu-helper";
-import { getCPU } from "../core/thunking/thunk-utils";
 import type { Process } from "../core/process";
 
 export interface Vc9CrtHost {
@@ -235,39 +234,6 @@ export function registerVc9AbiExports(exports: Record<string, ThunkImplementatio
         // reach the caller-supplied-buffer form).
         return host.getcwd(buffer, maxLen);
     };
-
-    // C++ exception / type_info — minimal no-op stubs (Stage A)
-    const exceptionCtorFromCStr = (_ctx: unknown, _mem: unknown, args: number[]) => {
-        const cpu = getCPU(host.process.v86);
-        const thisPtr = cpu?.reg32?.[1] ?? 0; // ECX = this
-        const msgRef = args[0] ?? 0;
-        const msgPtr = msgRef ? (Mem.readUint32(msgRef) ?? 0) : 0;
-        if (thisPtr) Mem.writeUint32(thisPtr + 4, msgPtr >>> 0);
-        return thisPtr >>> 0;
-    };
-    const exceptionCopyCtor = (_ctx: unknown, _mem: unknown, args: number[]) => {
-        const cpu = getCPU(host.process.v86);
-        const thisPtr = cpu?.reg32?.[1] ?? 0;
-        const src = args[0] ?? 0;
-        if (thisPtr && src) {
-            Mem.writeUint32(thisPtr + 4, Mem.readUint32(src + 4) ?? 0);
-        }
-        return thisPtr >>> 0;
-    };
-
-    exports["??0exception@std@@QAE@XZ"] = () => 0;
-    exports["??0exception@std@@QAE@ABQBD@Z"] = exceptionCtorFromCStr;
-    exports["??0exception@std@@QAE@ABV01@@Z"] = exceptionCopyCtor;
-    exports["??1exception@std@@UAE@XZ"] = () => 0;
-    exports["??0exception@@QAE@ABQBD@Z"] = exceptionCtorFromCStr;
-    exports["??0exception@@QAE@ABV0@@Z"] = exceptionCopyCtor;
-    exports["??1exception@@UAE@XZ"] = () => 0;
-    exports["?what@exception@std@@UBEPBDXZ"] = () => {
-        const cpu = getCPU(host.process.v86);
-        const thisPtr = cpu?.reg32?.[1] ?? 0;
-        return thisPtr ? (Mem.readUint32(thisPtr + 4) ?? 0) : 0;
-    };
-    exports["?_type_info_dtor_internal_method@type_info@@QAEXXZ"] = () => 0;
 
     return { umask: () => umaskVal, restoreUmask: (mask) => { umaskVal = mask | 0; } };
 }

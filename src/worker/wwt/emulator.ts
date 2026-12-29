@@ -51,6 +51,12 @@ export class WwtEmulator {
         this.cpu.reset();
     }
 
+    /** Ends the run with a crash report of the current thread. */
+    fail(error: unknown): void {
+        void this.stop();
+        this.onFault(error);
+    }
+
     private tick(tick: number): void {
         if (!this.running || tick !== this.tick_counter) return;
         this.idle = false;
@@ -64,8 +70,7 @@ export class WwtEmulator {
                 this.tick_hooks_after?.(delayMs);
             }
         } catch (error) {
-            void this.stop();
-            this.onFault(error);
+            this.fail(error);
         }
         if (this.running && tick === this.tick_counter) this.queueTick(delayMs, ++this.tick_counter);
     }

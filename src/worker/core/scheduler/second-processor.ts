@@ -17,7 +17,7 @@ export interface SecondProcessor {
     readonly signalled: boolean;
     /** Runs the thread whose registers are in the main CPU. */
     start(eip: number, threadId: number): void;
-    /** Does what the thread asked for. Returns where it goes on. */
+    /** Does what the thread asked for. Returns where it goes on. Throws if it cannot, with its registers in the main CPU. */
     serve(): number;
     /** Lets the served thread go on there. */
     resume(eip: number): void;

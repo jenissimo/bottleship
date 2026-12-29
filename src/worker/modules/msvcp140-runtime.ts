@@ -17,7 +17,8 @@ import type { ThunkImplementation, ThunkResult } from "../core/thunking/thunk-di
 import { getCPU } from "../core/thunking/thunk-utils";
 import { GUEST_LOCK_SIZE, initGuestLock } from "./crt-guest-lock";
 import { returnInt64 } from "./crt-int64";
-import { COPY_KEYS, ERROR_MESSAGES, ExceptionTables, type ExceptionKind } from "./msvcp140-exceptions";
+import { ExceptionTables } from "./crt-cpp-exception";
+import { COPY_KEYS, constructException, ERROR_MESSAGES, EXCEPTION_TYPES, type ExceptionKind } from "./msvcp140-exceptions";
 import {
     CHAR_KINDS, INTERNAL_BYTES, IOSTREAM_IOS, IOSTREAM_OUT, ISTREAM_IOS, LOCALE, OSTREAM_IOS, STRING, VTABLES,
     set32, set64, set8, u32, u8, type CharKind,
@@ -67,7 +68,7 @@ export class Frame {
     /** Throws a C++ exception in the calling program. Nothing after it runs. */
     *raise(kind: ExceptionKind, text: string | number, code = 0): Routine<never> {
         const { exceptions } = this.rt.statics, object = this.local(20);
-        exceptions.construct(this.rt, object, kind, text, code);
+        constructException(this.rt, object, kind, text, code);
         return yield* this.throwObject(object, exceptions.throwInfo(kind));
     }
 
@@ -161,7 +162,7 @@ function layOutStatics(base: number) {
         ids: fromKeys(Object.keys(FACET_IDS), () => take(4)),
         texts: fromKeys(Object.keys(TEXTS) as Array<keyof typeof TEXTS>, name => take(TEXTS[name].length + 1)),
         messages: new Map([...ERROR_MESSAGES].map(([code, text]) => [code, take(text.length + 1)])),
-        exceptions: new ExceptionTables(take),
+        exceptions: new ExceptionTables(EXCEPTION_TYPES, take),
     };
 }
 export type Statics = ReturnType<typeof layOutStatics>;

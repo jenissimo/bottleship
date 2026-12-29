@@ -10,8 +10,8 @@ import { Logger, LogCategory } from "../core/logger";
 import { System } from "../core/system";
 import { Msvcrt } from "./msvcrt";
 import { registerVc6LocaleExports } from "./crt-cpp-locale-vc6";
-import { vc6ExceptionCtor, vc6ExceptionCopy, vc6ExceptionDtor, vc6ExceptionDelete, vc6ExceptionWhat } from "./crt-cpp-exception-vc6";
-import { vc6WriteBytes, vc6WriteU32 } from "./crt-cpp-memory-vc6";
+import { exceptionAssign, exceptionConstruct, exceptionCopy, exceptionDelete, exceptionDestroy, exceptionWhat } from "./crt-cpp-exception";
+import { writeGuestBytes, writeGuestU32 } from "./crt-cpp-memory";
 import { writeGuestCode } from "../core/memory/guest-code";
 import { getCPU } from "../core/thunking/thunk-utils";
 import { cpuViews } from "../core/cpu/cpu-views";
@@ -127,15 +127,15 @@ export class Msvcp60 implements IModule {
         const unknown = new TextEncoder().encode("Unknown exception\0");
         this.unknownExceptionAddr = process.memory.alloc(unknown.length, "THUNK_DATA", "rw");
         if (!this.unknownExceptionAddr) throw new Error("msvcp60: exception data allocation failed");
-        vc6WriteBytes(this.unknownExceptionAddr, unknown);
+        writeGuestBytes(this.unknownExceptionAddr, unknown);
         // VC6 vtable order: deleting destructor, what(), _Doraise. No RTTI locator is
         // published, so a dynamic_cast/typeid on these objects fails visibly.
         for (const kind of ["exception", "bad_cast"] as const) {
             const allocation = process.memory.alloc(16, "THUNK_DATA", "rw");
             if (!allocation) throw new Error("msvcp60: exception vtable allocation failed");
-            vc6WriteU32(allocation, 0);
+            writeGuestU32(allocation, 0);
             const vtable = allocation + 4;
-            methods.forEach((method, i) => vc6WriteU32(vtable + i * 4, stubs.exportTable.get(method.name.toLowerCase())!));
+            methods.forEach((method, i) => writeGuestU32(vtable + i * 4, stubs.exportTable.get(method.name.toLowerCase())!));
             if (kind === "exception") this.exceptionVtableAddr = vtable;
             else this.badCastVtableAddr = vtable;
         }
@@ -194,7 +194,7 @@ export class Msvcp60 implements IModule {
             },
             setErrno: value => {
                 const address = this.msvcrt.exports["_errno"]!(null as never, null as never, []) as number;
-                vc6WriteU32(address, value);
+                writeGuestU32(address, value);
             },
         });
 
@@ -344,28 +344,20 @@ export class Msvcp60 implements IModule {
         };
 
         this.exports["??0bad_cast@std@@QAE@PBD@Z"] = (ctx, _mem, args) =>
-            vc6ExceptionCtor(ctx.ecx >>> 0, args[0] ?? 0, this.badCastVtableAddr, this.heap);
+            exceptionConstruct(ctx.ecx >>> 0, args[0] ?? 0, this.badCastVtableAddr, this.heap);
         this.exports["??0bad_cast@std@@QAE@ABV01@@Z"] = (ctx, _mem, args) =>
-            vc6ExceptionCopy(ctx.ecx >>> 0, args[0]!, this.badCastVtableAddr, this.heap);
+            exceptionCopy(ctx.ecx >>> 0, args[0]!, this.badCastVtableAddr, this.heap);
         this.exports["??1bad_cast@std@@UAE@XZ"] = (ctx, _mem, _args) => {
-            vc6ExceptionDtor(ctx.ecx >>> 0, this.exceptionVtableAddr, this.heap);
+            exceptionDestroy(ctx.ecx >>> 0, this.exceptionVtableAddr, this.heap);
             return 0;
         };
-        this.exports["??4bad_cast@std@@QAEAAV01@ABV01@@Z"] = (ctx, _mem, args) => {
-            const object = ctx.ecx >>> 0;
-            if (object !== args[0]) {
-                vc6ExceptionDtor(object, this.exceptionVtableAddr, this.heap);
-                // operator= keeps the base exception vptr, matching the VC6 library's
-                // exception::operator= that bad_cast inherits.
-                vc6ExceptionCopy(object, args[0]!, this.exceptionVtableAddr, this.heap);
-            }
-            return object;
-        };
+        this.exports["??4bad_cast@std@@QAEAAV01@ABV01@@Z"] = (ctx, _mem, args) =>
+            exceptionAssign(ctx.ecx >>> 0, args[0]!, this.heap);
         // The exception vtable's methods (deleting destructor, what(), _Doraise).
         this.exports["IVc6Exception_DeletingDestructor"] = (ctx, _mem, args) =>
-            vc6ExceptionDelete(ctx.ecx >>> 0, args[0]!, this.exceptionVtableAddr, this.heap);
+            exceptionDelete(ctx.ecx >>> 0, args[0]!, this.exceptionVtableAddr, this.heap);
         this.exports["IVc6Exception_What"] = (ctx, _mem, _args) =>
-            vc6ExceptionWhat(ctx.ecx >>> 0, this.unknownExceptionAddr);
+            exceptionWhat(ctx.ecx >>> 0, this.unknownExceptionAddr);
         this.exports["IVc6Exception_Doraise"] = (ctx, _mem, _args) => {
             System.getInstance().reportGuestCrash({
                 reason: "msvcp60!exception::_Doraise is not implemented",
