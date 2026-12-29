@@ -6,6 +6,9 @@
  * asks what is bound, never what kind of context it runs in.
  */
 
+import { opengl32Module } from "../../api/opengl32.api";
+import { openglIcdModule } from "../../api/openglicd.api";
+import type { ModuleDescriptor } from "../../api/types";
 import { driverFunctionOf, extensionsOfVersion, GL_MAX_TEXTURE_MAX_ANISOTROPY } from "./extensions";
 import type { OpenGLContext } from "./context";
 import { DEFAULT_LIMITS } from "./glsl/builtins";
@@ -220,6 +223,19 @@ export function driverFunction(offer: GLContextOffer, name: string): string | nu
     if (NEWER_CONTEXT_FUNCTIONS.includes(name)) return newerContextsEnabled() ? name : null;
     const { version, extensions } = capabilitiesOf(offer);
     return driverFunctionOf(version, extensions, name);
+}
+
+const namesOf = (module: ModuleDescriptor): string[] => module.functions.map(({ name }) => name);
+const DRIVER_ONLY_FUNCTIONS: ReadonlySet<string> = (() => {
+    const names = new Set(namesOf(openglIcdModule));
+    for (const name of namesOf(opengl32Module)) names.delete(name);
+    return names;
+})();
+
+/** Whether only the driver declares a function. The module registers its handlers under both names, so
+ *  a lookup in opengl32 would find a function that the context has just refused. */
+export function isDriverOnlyFunction(name: string): boolean {
+    return DRIVER_ONLY_FUNCTIONS.has(name);
 }
 
 export function wglExtensionsString(): string {
