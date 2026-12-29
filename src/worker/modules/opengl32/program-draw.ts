@@ -9,7 +9,7 @@ import { isValidAddress } from "../../core/memory/address-guard";
 import { namesInUse } from "./assembly-programs";
 import { elemSize, guestViews, InheritedAttribute, type GuestViews } from "./client-arrays";
 import {
-    GL_ALPHA_TEST, GL_BLEND, GL_CULL_FACE, GL_CW, GL_DEPTH_TEST, GL_FRONT, GL_INVALID_ENUM, GL_INVALID_OPERATION,
+    GL_ALPHA_TEST, GL_CULL_FACE, GL_CW, GL_DEPTH_TEST, GL_FRONT, GL_INVALID_ENUM, GL_INVALID_OPERATION,
     GL_LINE, GL_LINE_LOOP, GL_NEVER, GL_POLYGON, GL_POLYGON_OFFSET_FILL, GL_RENDER, GL_SCISSOR_TEST, GL_STENCIL_TEST, GL_TRIANGLE_FAN,
     GL_TRIANGLES, GL_UNSIGNED_BYTE, GL_UNSIGNED_INT, GL_UNSIGNED_SHORT, MAX_VERTEX_ATTRIBS,
 } from "./constants";
@@ -126,8 +126,9 @@ function describeState(ctx: OpenGLContext, executable: GLExecutable, topology: T
             keyFloats[PipelineWord.OFFSET_UNITS] = ctx.polygonOffsetUnits;
         }
     }
-    if (enableFlags.has(GL_BLEND)) {
-        flags |= PipelineFlag.BLEND;
+    const blended = ctx.blendedOutputs & target.outputSet;
+    if (blended) {
+        flags |= blended * PipelineFlag.BLEND;
         key[PipelineWord.BLEND_SRC_RGB] = ctx.blendSrc;
         key[PipelineWord.BLEND_DST_RGB] = ctx.blendDst;
         key[PipelineWord.BLEND_EQUATION_RGB] = ctx.blendEquationRgb;

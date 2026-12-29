@@ -8,7 +8,7 @@ import type { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { freeIfUnused, heldBuffers } from "./buffers";
 import { textureUnitsOf } from "./capabilities";
 import {
-    GL_ALPHA_TEST, GL_BLEND, GL_CLIP_PLANE0, GL_COLOR_LOGIC_OP, GL_COLOR_MATERIAL, GL_COLOR_SUM, GL_CULL_FACE, GL_DEPTH_TEST, GL_DITHER, GL_FOG, GL_FOG_HINT, GL_FRAGMENT_PROGRAM,
+    GL_ALPHA_TEST, GL_CLIP_PLANE0, GL_COLOR_LOGIC_OP, GL_COLOR_MATERIAL, GL_COLOR_SUM, GL_CULL_FACE, GL_DEPTH_TEST, GL_DITHER, GL_FOG, GL_FOG_HINT, GL_FRAGMENT_PROGRAM,
     GL_INVALID_OPERATION, GL_LIGHT0, GL_LIGHTING, GL_LIGHT_MODEL_COLOR_CONTROL, GL_LIGHT_MODEL_LOCAL_VIEWER, GL_LIGHT_MODEL_TWO_SIDE, GL_LINE_SMOOTH, GL_LINE_SMOOTH_HINT,
     GL_LINE_STIPPLE, GL_MULTISAMPLE, GL_NORMALIZE, GL_PERSPECTIVE_CORRECTION_HINT, GL_POINT_SMOOTH, GL_POINT_SMOOTH_HINT, GL_POLYGON_OFFSET_FILL, GL_POLYGON_OFFSET_LINE,
     GL_POLYGON_OFFSET_POINT, GL_POLYGON_SMOOTH, GL_POLYGON_SMOOTH_HINT, GL_POLYGON_STIPPLE, GL_RESCALE_NORMAL, GL_SAMPLE_ALPHA_TO_COVERAGE, GL_SAMPLE_COVERAGE, GL_SCISSOR_TEST,
@@ -48,7 +48,7 @@ export const ATTRIBUTE_NAMES = [
     "viewportX", "viewportY", "viewportW", "viewportH", "viewportFromGuest", "depthRangeNear", "depthRangeFar",
     "matrixMode", "clipPlanes",
     "alphaFunc", "alphaRef", "blendSrc", "blendDst", "blendSrcAlpha", "blendDstAlpha", "blendEquationRgb", "blendEquationAlpha", "blendColor", "logicOp",
-    "colorMaskR", "colorMaskG", "colorMaskB", "colorMaskA", "clearR", "clearG", "clearB", "clearA", "clearIndex", "indexMask", "drawBuffer",
+    "colorMasks", "blendedOutputs", "clearR", "clearG", "clearB", "clearA", "clearIndex", "indexMask", "drawBuffers",
     "mapGrid", "listBase", "textureUnits", "textureGeneration", "activeTextureUnit",
     "scissorX", "scissorY", "scissorW", "scissorH", "scissorFromGuest", "sampleCoverage", "sampleCoverageInvert",
 ] as const satisfies readonly (keyof OpenGLContext)[];
@@ -76,10 +76,10 @@ export interface GLAttributeStack {
 
 const several = (first: number, count: number, group: Group) => Array.from({ length: count }, (_, i): [number, Group] => [first + i, group]);
 
-/** What glEnable switches for all texture units together, with the group that has it next to GL_ENABLE_BIT.
+/** What glEnable switches for all texture units and all outputs together, with the group that has it next to GL_ENABLE_BIT.
  *  Saved states count on the places, so a new one goes to the end. */
 const CAPABILITIES: readonly (readonly [capability: number, group: number])[] = [
-    [GL_ALPHA_TEST, Group.COLOR_BUFFER], [GL_BLEND, Group.COLOR_BUFFER], [GL_COLOR_LOGIC_OP, Group.COLOR_BUFFER], [GL_DITHER, Group.COLOR_BUFFER],
+    [GL_ALPHA_TEST, Group.COLOR_BUFFER], [GL_COLOR_LOGIC_OP, Group.COLOR_BUFFER], [GL_DITHER, Group.COLOR_BUFFER],
     [0x0BF1, Group.COLOR_BUFFER], // GL_INDEX_LOGIC_OP
     ...several(GL_CLIP_PLANE0, 6, Group.TRANSFORM), [GL_NORMALIZE, Group.TRANSFORM], [GL_RESCALE_NORMAL, Group.TRANSFORM],
     [GL_COLOR_MATERIAL, Group.LIGHTING], [GL_LIGHTING, Group.LIGHTING], ...several(GL_LIGHT0, 8, Group.LIGHTING),
@@ -260,17 +260,14 @@ function copyColorBuffer(to: SharedState, from: SharedState): void {
     to.blendEquationAlpha = from.blendEquationAlpha;
     copyFloats(to.blendColor, from.blendColor);
     to.logicOp = from.logicOp;
-    to.colorMaskR = from.colorMaskR;
-    to.colorMaskG = from.colorMaskG;
-    to.colorMaskB = from.colorMaskB;
-    to.colorMaskA = from.colorMaskA;
+    to.colorMasks = from.colorMasks;
     to.clearR = from.clearR;
     to.clearG = from.clearG;
     to.clearB = from.clearB;
     to.clearA = from.clearA;
     to.clearIndex = from.clearIndex;
     to.indexMask = from.indexMask;
-    to.drawBuffer = from.drawBuffer;
+    copyIntegers(to.drawBuffers, from.drawBuffers);
 }
 
 /** Everything that lies under the same name on both sides. Which texture units take part is up to the caller. */
@@ -305,6 +302,7 @@ function copyGroups(to: SharedState, from: SharedState, mask: number, units: num
         to.clipPlanes.set(from.clipPlanes);
     }
     if (mask & Group.COLOR_BUFFER) copyColorBuffer(to, from);
+    if (mask & (Group.COLOR_BUFFER | Group.ENABLE)) to.blendedOutputs = from.blendedOutputs;
     if (mask & Group.EVAL) to.mapGrid.set(from.mapGrid);
     if (mask & Group.LIST) to.listBase = from.listBase;
     if (mask & Group.SCISSOR) {

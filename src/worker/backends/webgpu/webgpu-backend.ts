@@ -26,6 +26,9 @@ const NOTHING: readonly [number, number, number, number] = [0, 0, 0, 0];
  *  that only keeps the guest polling a device that will never arrive. */
 const RECREATE_BACKOFF_MS = [0, 100, 250, 500, 1000, 2000];
 
+/** What a colour of four bytes counts in maxColorAttachmentBytesPerSample. */
+const COLOR_BYTES_PER_SAMPLE = 8;
+
 /** Reused scratch for the positioned overlay quad (6 verts x [x,y,u,v]). */
 const OVERLAY_DEST_SCRATCH = new Float32Array(24);
 
@@ -61,6 +64,9 @@ export class WebGPUBackend implements RenderBackend {
         this.queue = device.queue;
         this.bcSupported = !this.webgl2 && device.features.has("texture-compression-bc");
         this.maxTextureSize = device.limits.maxTextureDimension2D;
+        // The WebGL2 device does not tell, and has at least what every WebGPU device has.
+        const { maxColorAttachments = 8, maxColorAttachmentBytesPerSample = 32 } = device.limits as Partial<GPUSupportedLimits>;
+        this.maxDrawBuffers = Math.min(maxColorAttachments, Math.floor(maxColorAttachmentBytesPerSample / COLOR_BYTES_PER_SAMPLE));
         this.configureContext();
         this.createDeviceResources();
     }
@@ -73,6 +79,8 @@ export class WebGPUBackend implements RenderBackend {
     private bcSupported = false;
     /** Edge of the largest texture. Every WebGPU device has the first value; a lost device keeps its own. */
     private maxTextureSize = 8192;
+    /** Images that one pass of OpenGL can draw into. */
+    private maxDrawBuffers = 4;
     /** Readable copy of the last presented canvas image (see mirrorPresentedFrame). */
     private screenMirror: GPUTexture | null = null;
 
@@ -182,7 +190,9 @@ export class WebGPUBackend implements RenderBackend {
         if (adapter.features.has("float32-blendable" as GPUFeatureName)) {
             requiredFeatures.push("float32-blendable" as GPUFeatureName);
         }
-        return await withGpuTimeout("requestDevice()", adapter.requestDevice({ requiredFeatures }));
+        // A program can draw into eight images at once. The limit that comes by default is enough for four of RGBA8.
+        const bytes = Math.min(adapter.limits.maxColorAttachmentBytesPerSample, 8 * COLOR_BYTES_PER_SAMPLE);
+        return await withGpuTimeout("requestDevice()", adapter.requestDevice({ requiredFeatures, requiredLimits: { maxColorAttachmentBytesPerSample: bytes } }));
     }
 
     /** Take ownership of a device: capabilities and the two error channels. */
@@ -515,6 +525,10 @@ export class WebGPUBackend implements RenderBackend {
 
     getMaxTextureSize(): number {
         return this.maxTextureSize;
+    }
+
+    getMaxDrawBuffers(): number {
+        return this.maxDrawBuffers;
     }
 
     /**

@@ -141,7 +141,7 @@ export function programInUse(ctx: OpenGLContext): GLExecutable | null | undefine
         return undefined;
     }
     // Depth and stencil alone need no fragment stage, as long as it throws nothing away.
-    const showsFragments = ctx.colorMaskR || ctx.colorMaskG || ctx.colorMaskB || ctx.colorMaskA || enableFlags.has(GL_ALPHA_TEST);
+    const showsFragments = ctx.colorMasks !== 0 || enableFlags.has(GL_ALPHA_TEST);
     const second = wantsFragment ? fragment.assembled : showsFragments ? fixedFragmentProgram(ctx, !wantsVertex) : null;
     const first = wantsVertex ? vertex.assembled! : fixedVertexProgram(ctx, second);
     let pairs = assembly.links.get(first);

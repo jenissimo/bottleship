@@ -41,7 +41,7 @@ import {
     CI_BLIT_FLAGS, CI_BLIT_COLOR_ID, CI_BLIT_COLOR_IMAGE, CI_BLIT_DEPTH_ID, CI_BLIT_DEPTH_IMAGE, BLIT_FROM_WINDOW,
     CF_ALPHA_REF, CF_FOG_R, CF_FOG_G, CF_FOG_B, CF_FOG_A, CF_FOG_DENSITY, CF_FOG_START, CF_FOG_END,
     CF_DEPTH_RANGE_NEAR, CF_DEPTH_RANGE_FAR, CF_POLYGON_OFFSET_FACTOR, CF_POLYGON_OFFSET_UNITS,
-    CI_COMBINE0_RGB, CI_COMBINE0_ALPHA, CI_COMBINE1_RGB, CI_COMBINE1_ALPHA,
+    CI_COMBINE0_RGB, CI_COMBINE0_ALPHA, CI_COMBINE1_RGB, CI_COMBINE1_ALPHA, CI_OTHER_COLOR_MASKS,
     CF_ENV_COLOR0, CF_ENV_COLOR1,
     COMBINER_FN_REPLACE, COMBINER_FN_MODULATE, COMBINER_FN_ADD, COMBINER_FN_ADD_SIGNED,
     COMBINER_FN_INTERPOLATE, COMBINER_FN_SUBTRACT, COMBINER_FN_DOT3_RGB, COMBINER_FN_DOT3_RGBA,
@@ -49,8 +49,9 @@ import {
     COMBINER_OP_ONE_MINUS_SRC_COLOR, COMBINER_OP_SRC_ALPHA, COMBINER_OP_ONE_MINUS_SRC_ALPHA,
     CF_CLEAR_R, CF_CLEAR_G, CF_CLEAR_B, CF_CLEAR_A, CF_CLEAR_DEPTH,
     DF_DEPTH_TEST, DF_DEPTH_MASK, DF_BLEND, DF_ALPHA_TEST, DF_CULL, DF_FOG, DF_POLYGON_STIPPLE,
-    DF_COLOR_MASK_R, DF_COLOR_MASK_G, DF_COLOR_MASK_B, DF_COLOR_MASK_A, DF_STENCIL_TEST, DF_SCISSOR, DF_COVERAGE_SHIFT,
+    DF_COLOR_MASK_R, DF_STENCIL_TEST, DF_SCISSOR, DF_COVERAGE_SHIFT, DF_OTHER_BLENDS_SHIFT,
 } from "../../../modules/opengl32/context";
+import { OUTPUT_BITS } from "../../../modules/opengl32/draw-target";
 import {
     GL_ADD,
     GL_ALWAYS,
@@ -82,6 +83,7 @@ import {
     GL_POINTS,
     GL_REPLACE,
     GL_STENCIL_BUFFER_BIT,
+    MAX_DRAW_BUFFERS,
 } from "../../../modules/opengl32/constants";
 import { borderFunction, SWIZZLE_FUNCTION, TEXTURE_FLAG } from "../../../modules/opengl32/glsl/helpers";
 import { baseInternalFormat, BaseFormat, internalFormatHasAlpha } from "../../../modules/opengl32/texture";
@@ -163,7 +165,8 @@ export class OpenGLBackendExecutor {
     private readonly pipelineCache = new Map<string, GPURenderPipeline>();
     /** Pipelines with a stipple pattern, of which a program can have a new one for every draw. */
     private readonly stippledPipelines = new Map<string, GPURenderPipeline>();
-    private readonly stippledModules = new RecentModules<GPUShaderModule>();
+    /** Stippled ones, and those that write to every output. */
+    private readonly otherModules = new RecentModules<GPUShaderModule>();
 
     private copyTexBindGroupLayout: GPUBindGroupLayout | null = null;
     private copyTexPipeline: GPURenderPipeline | null = null;
@@ -371,7 +374,7 @@ export class OpenGLBackendExecutor {
 
         const encoder = device.createCommandEncoder();
         const windowTarget: PassTarget = {
-            colors: [this.offscreenView], depthStencil: this.depthView, format, components: 15, guestW, guestH, scale, renderW, renderH, bottomUp: false,
+            colors: [this.offscreenView], outputSet: 1, depthStencil: this.depthView, format, components: 15, guestW, guestH, scale, renderW, renderH, bottomUp: false,
             samples: 0, images: [], hasColor: this.offscreenInitialized, hasDepthStencil: this.depthStencilInitialized,
         };
         const passes = new OpenGLPasses(encoder, windowTarget, () => this.programs?.newPass());
@@ -450,12 +453,14 @@ export class OpenGLBackendExecutor {
                     const depthBiasSlopeScale = offsetFill && Number.isFinite(slope) ? slope : 0;
                     const isClockwise = (I[i + CI_FRONT_FACE] >>> 0) !== GL_CCW;
                     const pipelineCfg: OpenGLPipelineConfig = {
-                        colorFormat: target.colors.length ? target.format : null,
+                        colorFormat: target.format,
+                        outputSet: target.outputSet,
+                        blended: (flags & DF_BLEND ? 1 : 0) | (flags >>> DF_OTHER_BLENDS_SHIFT) << 1,
+                        colorMasks: (flags / DF_COLOR_MASK_R & 15) | I[i + CI_OTHER_COLOR_MASKS] << OUTPUT_BITS,
                         hasDepthStencil: target.depthStencil !== null,
                         samples: target.samples,
-                        coverage: flags >>> DF_COVERAGE_SHIFT,
+                        coverage: flags >>> DF_COVERAGE_SHIFT & 31,
                         topology: prepared.topology,
-                        blendEnabled: (flags & DF_BLEND) !== 0,
                         blendSrc: I[i + CI_BLEND_SRC] >>> 0,
                         blendDst: I[i + CI_BLEND_DST] >>> 0,
                         depthTest: (flags & DF_DEPTH_TEST) !== 0,
@@ -467,10 +472,6 @@ export class OpenGLBackendExecutor {
                         cullFace,
                         // The other row order turns every triangle around.
                         frontFace: isClockwise !== target.bottomUp ? GL_CW : GL_CCW,
-                        colorMaskR: (flags & DF_COLOR_MASK_R) !== 0,
-                        colorMaskG: (flags & DF_COLOR_MASK_G) !== 0,
-                        colorMaskB: (flags & DF_COLOR_MASK_B) !== 0,
-                        colorMaskA: (flags & DF_COLOR_MASK_A) !== 0,
                         stencilTest,
                         stencilFunc: I[i + CI_STENCIL_FUNC] >>> 0,
                         stencilMask: I[i + CI_STENCIL_MASK] >>> 0,
@@ -1186,7 +1187,7 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         if (!view) return;
         const fromImage = (flags & COPY_FROM_IMAGE) !== 0;
         const source = fromImage ? textures.source(I[i + CI_COPY_TEX_SOURCE_ID], I[i + CI_COPY_TEX_SOURCE_IMAGE], open)
-            : window.hasColor ? { view: window.colors[0], width: window.guestW, height: window.guestH } : null;
+            : window.hasColor ? { view: window.colors[0]!, width: window.guestW, height: window.guestH } : null;
         const left = Math.max(x, 0);
         const bottom = Math.max(y, 0);
         const clippedW = Math.min(x + width, source?.width ?? 0) - left;
@@ -1252,16 +1253,21 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
 
     /** The images of a TARGET record. Null when one of them is not there: then nothing can be drawn. */
     private imageTarget(textures: TextureStore, open: () => GPUCommandEncoder, I: Int32Array, i: number): PassTarget | null {
-        const images: number[] = [], colors: GPUTextureView[] = [], depthId = I[i + CI_TARGET_DEPTH_ID];
+        const images: number[] = [], colors: (GPUTextureView | null)[] = [], depthId = I[i + CI_TARGET_DEPTH_ID];
         const imageOf = (id: number, index: number): StoredImage | null => {
             images.push(id, index);
             return textures.target(id, index, false, open);
         };
-        let samples = 0;
+        let samples = 0, outputSet = 0;
         for (let k = 0, at = i + CI_TARGET_OUTPUTS; k < I[i + CI_TARGET_OUTPUT_COUNT]; k++, at += 2) {
+            if (!I[at]) {
+                colors.push(null);
+                continue;
+            }
             const image = imageOf(I[at], I[at + 1]);
             if (!image) return null;
             colors.push(image.view);
+            outputSet |= 1 << k;
             samples = image.samples;
         }
         const depthStencil = depthId ? imageOf(depthId, I[i + CI_TARGET_DEPTH_IMAGE]) : null;
@@ -1269,7 +1275,7 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         if (depthStencil) samples = depthStencil.samples;
         const guestW = I[i + CI_TARGET_WIDTH], guestH = I[i + CI_TARGET_HEIGHT];
         return {
-            colors, depthStencil: depthStencil?.view ?? null, format: "rgba8unorm", components: I[i + CI_TARGET_COMPONENTS], guestW, guestH, scale: 1, renderW: guestW, renderH: guestH,
+            colors, outputSet, depthStencil: depthStencil?.view ?? null, format: "rgba8unorm", components: I[i + CI_TARGET_COMPONENTS], guestW, guestH, scale: 1, renderW: guestW, renderH: guestH,
             bottomUp: true, samples, images, hasColor: true, hasDepthStencil: true,
         };
     }
@@ -1367,7 +1373,7 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
     private dropPipelines(): void {
         this.pipelineCache.clear();
         this.stippledPipelines.clear();
-        this.stippledModules.clear();
+        this.otherModules.clear();
     }
 
     private getOrCreatePipeline(device: GPUDevice, cfg: OpenGLPipelineConfig, stipple: Int32Array | null, scale: number, height: number | null): GPURenderPipeline {
@@ -1376,15 +1382,9 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         const cached = cache.get(key);
         if (cached) return cached;
         if (stipple && cache.size >= MAX_STIPPLED_PIPELINES) cache.clear();
-        const module = stipple
-            ? this.stippledModules.get(pattern, () => device.createShaderModule({ code: stippledShader(this.buildShaderCode(), stipple, scale, height) }))
-            : this.shaderModule!;
-
-        const colorWriteMask =
-            (cfg.colorMaskR ? GPUColorWrite.RED : 0) |
-            (cfg.colorMaskG ? GPUColorWrite.GREEN : 0) |
-            (cfg.colorMaskB ? GPUColorWrite.BLUE : 0) |
-            (cfg.colorMaskA ? GPUColorWrite.ALPHA : 0);
+        const everyOutput = cfg.outputSet > 1, name = everyOutput ? `every output ${pattern}` : pattern;
+        const code = (): string => stipple ? stippledShader(this.buildShaderCode(everyOutput), stipple, scale, height) : this.buildShaderCode(everyOutput);
+        const module = name ? this.otherModules.get(name, () => device.createShaderModule({ code: code() })) : this.shaderModule!;
 
         const cullMode: GPUCullMode =
             !cfg.cullEnabled ? "none"
@@ -1393,7 +1393,7 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
                         : "none";
 
         const frontFace: GPUFrontFace = cfg.frontFace === GL_CCW ? "ccw" : "cw";
-        const blend: GPUBlendState | undefined = cfg.blendEnabled
+        const blend: GPUBlendState | undefined = cfg.blended
             ? {
                 color: {
                     srcFactor: mapBlendFactor(cfg.blendSrc),
@@ -1437,14 +1437,16 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
             fragment: {
                 module,
                 entryPoint: "fs_main",
-                targets: cfg.colorFormat ? [{ format: cfg.colorFormat, blend, writeMask: colorWriteMask }] : [],
+                targets: Array.from({ length: 32 - Math.clz32(cfg.outputSet) }, (_, output) => cfg.outputSet >>> output & 1 ? {
+                    format: cfg.colorFormat, blend: cfg.blended >>> output & 1 ? blend : undefined, writeMask: cfg.colorMasks >>> output * OUTPUT_BITS & 15,
+                } : null),
             },
             primitive: {
                 topology: cfg.topology,
                 frontFace,
                 cullMode,
             },
-            multisample: multisampleState(cfg.samples, cfg.coverage, cfg.colorFormat !== null),
+            multisample: multisampleState(cfg.samples, cfg.coverage, (cfg.outputSet & 1) !== 0),
             depthStencil: !cfg.hasDepthStencil ? undefined : {
                 format: DEPTH_FORMAT,
                 // In OpenGL depth writes happen only when depth test is enabled.
@@ -1621,7 +1623,9 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         return v;
     }
 
-    private buildShaderCode(): string {
+    /** The fixed functions make one colour, for the first output or for every one. */
+    private buildShaderCode(everyOutput = false): string {
+        const outputs = Array.from({ length: MAX_DRAW_BUFFERS }, (_, output) => output);
         return `
 struct Uniforms {
     screen: vec2f,          // 0..8
@@ -1850,8 +1854,9 @@ fn vs_main(input: VertexIn) -> VertexOut {
     return out;
 }
 
+${everyOutput ? `struct Colors { ${outputs.map(output => `@location(${output}) color${output}: vec4f`).join(", ")} }` : ""}
 @fragment
-fn fs_main(input: VertexOut) -> @location(0) vec4f {
+fn fs_main(input: VertexOut) -> ${everyOutput ? "Colors" : "@location(0) vec4f"} {
     var color = input.color;
 
     // GL_PRIMARY_COLOR is the fragment's interpolated colour for EVERY unit; GL_PREVIOUS
@@ -1881,7 +1886,7 @@ fn fs_main(input: VertexOut) -> @location(0) vec4f {
         color = vec4f(mix(uniforms.fogColor.rgb, color.rgb, fogF), color.a);
     }
 
-    return color;
+    return ${everyOutput ? `Colors(${outputs.map(() => "color").join(", ")})` : "color"};
 }
 `;
     }

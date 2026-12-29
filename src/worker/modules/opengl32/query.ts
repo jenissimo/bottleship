@@ -56,6 +56,7 @@ import { arrayState } from "./arrays";
 import { assemblyState } from "./assembly-programs";
 import { GL_CONTEXT_CORE_PROFILE_BIT, capabilitiesOf, extensionsOf, hasAssemblyPrograms, limitOf } from "./capabilities";
 import { blendStencilState } from "./blend-stencil";
+import { colorMaskOf } from "./draw-buffers";
 import { GL_MAX_TEXTURE_MAX_ANISOTROPY, GL_TEXTURE_MAX_ANISOTROPY } from "./extensions";
 import { framebufferState } from "./framebuffers";
 import { keptColors, keptFloats, keptIntegers } from "./kept-state";
@@ -186,6 +187,7 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
         const ofUnit = unitCapability(ctx, cap);
         if (ofUnit !== null) return ofUnit;
         switch (cap) {
+            case GL_BLEND: return (ctx.blendedOutputs & 1) !== 0;
             case GL_VERTEX_ARRAY: return ctx.vertexArray.enabled;
             case GL_INDEX_ARRAY: return ctx.objects.vertexArray.fixed.index.enabled;
             case GL_EDGE_FLAG_ARRAY: return ctx.objects.vertexArray.fixed.edgeFlag.enabled;
@@ -196,7 +198,7 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
             case GL_FOG_COORD_ARRAY: return ctx.objects.vertexArray.fixed.fogCoord.enabled;
             case GL_FOG: case GL_LIGHTING: case GL_COLOR_MATERIAL: case GL_NORMALIZE: case GL_RESCALE_NORMAL:
             case GL_CULL_FACE: case GL_DEPTH_TEST: case GL_STENCIL_TEST: case GL_ALPHA_TEST: case GL_SCISSOR_TEST:
-            case GL_BLEND: case GL_DITHER: case GL_INDEX_LOGIC_OP: case GL_COLOR_LOGIC_OP: case GL_AUTO_NORMAL:
+            case GL_DITHER: case GL_INDEX_LOGIC_OP: case GL_COLOR_LOGIC_OP: case GL_AUTO_NORMAL:
             case GL_POINT_SMOOTH: case GL_LINE_SMOOTH: case GL_POLYGON_SMOOTH: case GL_LINE_STIPPLE: case GL_POLYGON_STIPPLE:
             case GL_POLYGON_OFFSET_POINT: case GL_POLYGON_OFFSET_LINE: case GL_POLYGON_OFFSET_FILL:
             case GL_MULTISAMPLE: case GL_SAMPLE_ALPHA_TO_COVERAGE: case GL_SAMPLE_ALPHA_TO_ONE: case GL_SAMPLE_COVERAGE:
@@ -261,7 +263,7 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
             case GL_MODELVIEW_STACK_DEPTH: return ctx.modelviewStack.top + 1;
             case GL_PROJECTION_STACK_DEPTH: return ctx.projectionStack.top + 1;
             case GL_TEXTURE_STACK_DEPTH: return ctx.textureStacks[ctx.activeTextureUnit].top + 1;
-            case GL_COLOR_WRITEMASK: return [ctx.colorMaskR ? 1 : 0, ctx.colorMaskG ? 1 : 0, ctx.colorMaskB ? 1 : 0, ctx.colorMaskA ? 1 : 0];
+            case GL_COLOR_WRITEMASK: return colorMaskOf(ctx, 0);
             case GL_UNPACK_SWAP_BYTES: return ctx.unpackSwapBytes ? 1 : 0;
             case GL_UNPACK_LSB_FIRST: return ctx.unpackLsbFirst ? 1 : 0;
             case GL_UNPACK_ALIGNMENT: return ctx.unpackAlignment;

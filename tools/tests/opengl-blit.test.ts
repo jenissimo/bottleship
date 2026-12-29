@@ -43,7 +43,7 @@ function recorder() {
     return { log, device, passes, destroyed, places, texture, values, blitter: new OpenGLBlitter(device as never) };
 }
 const target = (given: Partial<PassTarget> = {}): PassTarget => ({
-    colors: [{} as GPUTextureView], depthStencil: {} as GPUTextureView, format: "rgba8unorm", components: 15, guestW: 16, guestH: 16, scale: 1, renderW: 16, renderH: 16,
+    colors: [{} as GPUTextureView], outputSet: 1, depthStencil: {} as GPUTextureView, format: "rgba8unorm", components: 15, guestW: 16, guestH: 16, scale: 1, renderW: 16, renderH: 16,
     bottomUp: true, samples: 0, images: [], hasColor: true, hasDepthStencil: true, ...given,
 });
 const source = (texture: object, given: Partial<BlitSource> = {}): BlitSource =>

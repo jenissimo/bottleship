@@ -112,7 +112,8 @@ export function releaseObjects(ctx: OpenGLContext): void {
         ctx.textures.delete(texture.id);
     }
     ctx.objects = createGLObjects();
-    ctx.drawBuffer = ctx.readBuffer = GL_BACK;
+    ctx.drawBuffers.set(ctx.objects.defaultFramebuffer.drawBuffers);
+    ctx.readBuffer = GL_BACK;
     ctx.attributeStack.depth = 0;
     ctx.frame.forget();
     useVertexArray(ctx, ctx.objects.defaultVertexArray);
@@ -298,15 +299,6 @@ export function createBufferExports(ctx: OpenGLContext): Record<string, ThunkImp
             const buffer = atTarget(args[0] >>> 0);
             if (args[1] >>> 0 !== GL_BUFFER_MAP_POINTER) return fail(ctx, GL_INVALID_ENUM);
             if (buffer) writeInts(args[2], [buffer.mapAccess ? buffer.address + buffer.mapOffset : 0]);
-            return 0;
-        },
-        glGetIntegeri_v: (_c, _m, args) => {
-            const binding = ctx.objects.uniformBuffers[args[1] >>> 0];
-            // GL_UNIFORM_BUFFER_BINDING, _START, _SIZE
-            const field = (args[0] >>> 0) - 0x8A28;
-            if (field < 0 || field > 2) return fail(ctx, GL_INVALID_ENUM);
-            if (!binding) return fail(ctx, GL_INVALID_VALUE);
-            writeInts(args[2], [[binding.buffer?.name ?? 0, binding.offset, binding.size][field]]);
             return 0;
         },
     };

@@ -7,63 +7,19 @@ import {
 } from "../../src/worker/modules/opengl32/context";
 import type { GLPipelinePacket } from "../../src/worker/modules/opengl32/frame-data";
 import { PipelineWord } from "../../src/worker/modules/opengl32/pipeline-key";
+import { bits, COLOR, FRAMEBUFFER, newerContext, OUT, RENDERBUFFER, resetNewerContexts, RGBA, TEXTURE_2D, UNSIGNED_BYTE } from "./helpers/opengl-objects-rig";
 import { openGLRig } from "./helpers/opengl-rig";
 import { preserveMemBinding } from "./helpers/scoped-process-state";
 
 preserveMemBinding();
 
-const flags = globalThis as { __gl32Contexts?: boolean };
-afterEach(() => { delete flags.__gl32Contexts; });
+afterEach(resetNewerContexts);
 
-const FRAMEBUFFER = 0x8D40, READ = 0x8CA8, DRAW = 0x8CA9, RENDERBUFFER = 0x8D41, COLOR = 0x8CE0, DEPTH = 0x8D00, STENCIL = 0x8D20, DEPTH_STENCIL = 0x821A;
-const TEXTURE_2D = 0x0DE1, CUBE_SIDE = 0x8515, RGBA = 0x1908, UNSIGNED_BYTE = 0x1401;
+const READ = 0x8CA8, DRAW = 0x8CA9, DEPTH = 0x8D00, STENCIL = 0x8D20, DEPTH_STENCIL = 0x821A, CUBE_SIDE = 0x8515;
 const COMPLETE = 0x8CD5, INCOMPLETE = 0x8CD6, MISSING = 0x8CD7, NO_DRAW_BUFFER = 0x8CDB, NO_READ_BUFFER = 0x8CDC, UNSUPPORTED = 0x8CDD;
 const INVALID_ENUM = 0x0500, INVALID_VALUE = 0x0501, INVALID_OPERATION = 0x0502, INVALID_FRAMEBUFFER = 0x0506;
 const DEPTH24_STENCIL8 = 0x88F0, DEPTH16 = 0x81A5, STENCIL8 = 0x8D48, RGBA8 = 0x8058, RGB8 = 0x8051;
-const OUT = 0x1000, PIXELS = 0x4000;
-const bits = (value: number): number => new Uint32Array(Float32Array.of(value).buffer)[0];
-
-function newerContext() {
-    const r = openGLRig(openglIcdModule.functions.map(({ name }) => name));
-    flags.__gl32Contexts = true;
-    [0x2091, 3, 0x2092, 2, 0x9126, 2, 0].forEach((value, i) => r.view.setInt32(OUT + i * 4, value, true));
-    r.makeCurrent(r.call("wglCreateContextAttribsARB", 0xdc, 0, OUT));
-    const { call, view } = r, ctx = r.context();
-    ctx.commands.reset();
-    const name = (kind: string): number => { call(`glGen${kind}`, 1, OUT); return view.getUint32(OUT, true); };
-    const remove = (kind: string, ...names: number[]): void => { names.forEach((value, i) => view.setUint32(OUT + i * 4, value, true)); call(`glDelete${kind}`, names.length, OUT); };
-    const texture = (width: number, height: number, format = RGBA, level = 0): number => {
-        const id = name("Textures");
-        call("glBindTexture", TEXTURE_2D, id);
-        call("glTexImage2D", TEXTURE_2D, level, format, width, height, 0, RGBA, UNSIGNED_BYTE, 0);
-        return id;
-    };
-    const storage = (format: number, width: number, height: number): number => {
-        const id = name("Renderbuffers");
-        call("glBindRenderbuffer", RENDERBUFFER, id);
-        call("glRenderbufferStorage", RENDERBUFFER, format, width, height);
-        return id;
-    };
-    const object = (): number => { const id = name("Framebuffers"); call("glBindFramebuffer", FRAMEBUFFER, id); return id; };
-    const attach = (point: number, id: number, level = 0): number => call("glFramebufferTexture2D", FRAMEBUFFER, point, TEXTURE_2D, id, level);
-    const attachStorage = (point: number, id: number): number => call("glFramebufferRenderbuffer", FRAMEBUFFER, point, RENDERBUFFER, id);
-    const integer = (pname: number): number => { call("glGetIntegerv", pname, OUT); return view.getInt32(OUT, true); };
-    const attachment = (target: number, point: number, pname: number): number => {
-        view.setInt32(OUT, -7, true);
-        call("glGetFramebufferAttachmentParameteriv", target, point, pname, OUT);
-        return view.getInt32(OUT, true);
-    };
-    const renderbuffer = (pname: number): number => { call("glGetRenderbufferParameteriv", RENDERBUFFER, pname, OUT); return view.getInt32(OUT, true); };
-    const records = (): { type: GLDrawCommandType; I: Int32Array; F: Float32Array }[] => Array.from({ length: ctx.commands.count }, (_, c) => {
-        const I = ctx.commands.i32.slice(c * CMD_I32, (c + 1) * CMD_I32);
-        return { type: I[CI_TYPE], I, F: ctx.commands.f32.slice(c * CMD_F32, (c + 1) * CMD_F32) };
-    });
-    const types = (): GLDrawCommandType[] => records().map(({ type }) => type);
-    const error = (): number => call("glGetError");
-    const status = (target = FRAMEBUFFER): number => call("glCheckFramebufferStatus", target);
-    const triangle = (): void => { call("glBegin", 4); for (let i = 0; i < 3; i++) call("glVertex2f", bits(i), bits(i & 1)); call("glEnd"); };
-    return { ...r, ctx, name, remove, texture, storage, object, attach, attachStorage, integer, attachment, renderbuffer, records, types, error, status, triangle };
-}
+const PIXELS = 0x4000;
 
 describe("names of frame buffer objects and renderbuffers", () => {
     test("name an object from their first bind on, and are of the program's choice only in old contexts", () => {

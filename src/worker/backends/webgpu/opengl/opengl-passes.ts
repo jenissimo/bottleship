@@ -6,7 +6,9 @@ import type { DrawTexture } from "./texture-store";
 
 /** What passes write to: the window, or images of textures. */
 export interface PassTarget {
-    readonly colors: readonly GPUTextureView[];
+    /** By output, null for one that goes nowhere; and a bit for every other one. */
+    readonly colors: readonly (GPUTextureView | null)[];
+    readonly outputSet: number;
     readonly depthStencil: GPUTextureView | null;
     readonly format: GPUTextureFormat;
     /** The components that each output has, see GLDrawTarget. */
@@ -90,7 +92,8 @@ export class OpenGLPasses {
         const clearsColor = (mask & GL_COLOR_BUFFER_BIT) !== 0, clearsDepth = (mask & GL_DEPTH_BUFFER_BIT) !== 0, clearsStencil = (mask & GL_STENCIL_BUFFER_BIT) !== 0;
         target.hasColor = target.hasDepthStencil = true;
         return this.encoder.beginRenderPass({
-            colorAttachments: colors.map((view, output): GPURenderPassColorAttachment => {
+            colorAttachments: colors.map((view, output): GPURenderPassColorAttachment | null => {
+                if (!view) return null;
                 const has = (component: number): boolean => clearsColor && (components >>> output * OUTPUT_BITS & component) !== 0;
                 return {
                     view, loadOp: clearsColor || !hasColor ? "clear" : "load", storeOp: "store",
