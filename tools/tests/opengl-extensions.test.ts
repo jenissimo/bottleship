@@ -81,7 +81,7 @@ const LEFT_OUT: readonly [name: string, probe: string, missing: string][] = [
     ["GL_ARB_fragment_shader", "", "comes with GL_ARB_shader_objects"],
     ["GL_ARB_shading_language_100", "", "comes with GL_ARB_shader_objects"],
     ["GL_ARB_fragment_program", "glProgramStringARB", "programs in assembly language"],
-    ["GL_ARB_vertex_program", "glVertexAttribPointerARB", "programs in assembly language"],
+    ["GL_ARB_vertex_program", "glBindProgramARB", "programs in assembly language"],
     ["GL_EXT_blend_func_separate", "glBlendFuncSeparateEXT", "the fixed functions blend colour and alpha alike"],
     ["GL_EXT_blend_color", "glBlendColorEXT", "the fixed functions have no constant colour"],
     ["GL_EXT_blend_minmax", "glBlendEquationEXT", "the fixed functions only add"],
@@ -115,6 +115,16 @@ describe("the extensions of a 3.2 context", () => {
     test("leave out the functions of what is not named", () => {
         const r = newer();
         for (const [, probe] of LEFT_OUT) if (probe) expect([probe, r.procAddress(probe)]).toEqual([probe, 0]);
+    });
+
+    test("have generic attributes under their ARB names, too", () => {
+        const names = [...["1s", "2s", "3s", "4s", "1f", "2f", "3f", "4f", "1d", "2d", "3d", "4d"].flatMap(form => [form, `${form}v`]),
+            "4bv", "4ubv", "4usv", "4iv", "4uiv", "4Nbv", "4Nubv", "4Nsv", "4Nusv", "4Niv", "4Nuiv", "4Nub", "Pointer"].map(form => `glVertexAttrib${form}`)
+            .concat("glEnableVertexAttribArray", "glDisableVertexAttribArray", ...["dv", "fv", "iv", "Pointerv"].map(form => `glGetVertexAttrib${form}`));
+        const r = newer(), old = plain();
+        expect(names.map(name => r.functionOf(`${name}ARB`))).toEqual(names);
+        expect(names.map(name => old.procAddress(`${name}ARB`))).toEqual(names.map(() => 0));
+        expect(["glVertexAttribI4iARB", "glVertexAttribIPointerARB", "glVertexAttribDivisorARB"].map(name => r.procAddress(name))).toEqual([0, 0, 0]);
     });
 
     test("depend on the version and on the limits of a context", () => {
