@@ -16,8 +16,11 @@ import { createWsaActorTable } from "./wsa-actor-table";
 import { getSocketActorClient } from "../core/process-network";
 import { makeNamespaceExports } from "./wsa-namespace";
 import { getWsaOverlapped } from "./wsa-overlapped";
-import { makeNetworkSocketExports, makeNetworkSelect, type WsaErrorSetter } from "./wsa-network-api";
+import { makeNetworkSocketExports } from "./wsa-network-api";
+import type { WsaErrorSetter } from "../winapi/ws2_32/socket-guest32";
+import { WsaStartupCount } from "../winapi/ws2_32/startup";
 export { WsaSocketTable } from "./wsa-network";
+export { WsaStartupCount } from "../winapi/ws2_32/startup";
 
 /**
  * Faithful `inet_addr` (winsock 1.1 / 2). Parses a dotted-address string into an in_addr.s_addr
@@ -72,23 +75,6 @@ export const inetAddr: ThunkImplementation = (_ctx, mem, args) => {
     return parseInetAddr(Marshaler.readString(mem as Uint8Array, ptr));
 };
 
-export const WSADATA_SIZE = 0x190;
-const WSADATA_DESC_OFF = 4;
-const WSADATA_STATUS_OFF = 261;
-const WSADATA_IMAXSOCKETS_OFF = 390;
-const WSADATA_IMAXUDPDG_OFF = 392;
-const WSADATA_LPVENDORINFO_OFF = 396;
-
-/** wVersion must not exceed the requested version; wHighVersion advertises our ceiling. */
-export function negotiateWsaVersion(wVersionRequested: number): { wVersion: number; wHighVersion: number } {
-    const major = wVersionRequested & 0xff;
-    const minor = (wVersionRequested >>> 8) & 0xff;
-    const wVersion = major >= 2
-        ? ((major > 2 ? 2 : Math.min(minor, 2)) << 8) | 2
-        : (Math.min(minor, 1) << 8) | 1;
-    return { wVersion, wHighVersion: 0x0202 };
-}
-
 function writeU16(mem: Uint8Array | null, addr: number, value: number): boolean {
     if (mem) {
         if (addr < 0 || addr + 2 > mem.length) return false;
@@ -118,28 +104,6 @@ function writeU32(mem: Uint8Array | null, addr: number, value: number): boolean 
         return true;
     }
     return Mem.writeUint32(addr, value);
-}
-
-/** Fill WSADATA — required by MFC/HL after WSAStartup returns 0. */
-export function writeWsaData(lpWSAData: number, wVersionRequested: number, mem: Uint8Array | null = null): boolean {
-    if (!lpWSAData) return false;
-
-    const { wVersion, wHighVersion } = negotiateWsaVersion(wVersionRequested);
-    if (!writeU16(mem, lpWSAData, wVersion) || !writeU16(mem, lpWSAData + 2, wHighVersion)) {
-        return false;
-    }
-
-    const desc = new Uint8Array(257);
-    desc.set(new TextEncoder().encode("BottleShip virtual LAN\0").subarray(0, 256));
-    const status = new Uint8Array(129);
-    status.set(new TextEncoder().encode("Running\0").subarray(0, 128));
-
-    if (!writeBytes(mem, lpWSAData + WSADATA_DESC_OFF, desc)) return false;
-    if (!writeBytes(mem, lpWSAData + WSADATA_STATUS_OFF, status)) return false;
-    if (!writeU16(mem, lpWSAData + WSADATA_IMAXSOCKETS_OFF, 32)) return false;
-    if (!writeU16(mem, lpWSAData + WSADATA_IMAXUDPDG_OFF, 32)) return false;
-    if (!writeU32(mem, lpWSAData + WSADATA_LPVENDORINFO_OFF, 0)) return false;
-    return true;
 }
 
 /** Minimum sockaddr_in size on Win32. */
@@ -642,47 +606,6 @@ export function createAddrInfoStubs(process: Process, setLastError: WsaErrorSett
     return { getaddrinfo, freeaddrinfo, getnameinfo, reset: () => chains.clear() };
 }
 
-/** fd_set: +0 fd_count(u_int) +4 fd_array[fd_count] (SOCKET, 4 bytes each on 32-bit). */
-function parseFdSet(mem: Uint8Array, ptr: number): number[] {
-    if (!ptr) return [];
-    const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-    const count = view.getUint32(ptr, true);
-    const out: number[] = [];
-    for (let i = 0; i < count; i++) {
-        out.push(view.getUint32(ptr + 4 + i * 4, true) >>> 0);
-    }
-    return out;
-}
-
-function writeFdSetSockets(mem: Uint8Array, ptr: number, sockets: number[]): boolean {
-    if (!ptr) return true;
-    if (!writeU32(mem, ptr, sockets.length)) return false;
-    for (let i = 0; i < sockets.length; i++) {
-        if (!writeU32(mem, ptr + 4 + i * 4, sockets[i])) return false;
-    }
-    return true;
-}
-
-/**
- * select(nfds, readfds, writefds, exceptfds, timeout) — nfds is ignored (BSD source
- * compatibility only, per Winsock docs). This offline stub never has inbound data or OOB
- * data pending (mirrors recv/recvfrom always failing — see WsaSocketTable), but a connected
- * socket is always ready to write (mirrors connect() completing synchronously). A socket
- * that isn't valid in any supplied set is a WSAENOTSOCK error for the whole call, per spec.
- */
-export function makeSelect(table: WsaSocketTable, setLastError: WsaErrorSetter, counter?: WsaStartupCount): ThunkImplementation {
-    return makeNetworkSelect(table, setLastError, counter);
-}
-
-/** __WSAFDIsSet(s, fd_set*) — BOOL membership test used by the FD_ISSET() macro. */
-export function makeFdIsSet(): ThunkImplementation {
-    return (_ctx, mem, args) => {
-        const s = args[0] >>> 0;
-        const setPtr = args[1] >>> 0;
-        return parseFdSet(mem, setPtr).includes(s) ? 1 : 0;
-    };
-}
-
 /** Pack a hostent + its referenced name/alias/address data entirely inside a caller buffer.
  *  Unlike the sync gethostbyname (shared static buffer), WSAAsyncGetHostByXxx must fit
  *  everything into the single `buf`/`buflen` the caller supplies. Returns bytes used, or -1
@@ -930,100 +853,10 @@ export const WSAEAFNOSUPPORT = 10047;
 export const WSAVERNOTSUPPORTED = 10092;
 export const WSANOTINITIALISED = 10093;
 
-/**
- * The process's WSAStartup count. wsock32 forwards to ws2_32 on Windows, so a startup made
- * through either DLL is one count, and the last WSACleanup through either ends it.
- */
-export class WsaStartupCount {
-    private count = 0;
-    private negotiatedVersion = 0x0202;
-    constructor(private readonly onFinalCleanup?: () => void) {}
-    get version(): number { return this.negotiatedVersion; }
-
-    get started(): boolean {
-        return this.count > 0;
-    }
-
-    startup(version = 0x0202): void {
-        const current = this.negotiatedVersion;
-        if (!this.count || (version & 255) < (current & 255) || ((version & 255) === (current & 255) && (version >>> 8) < (current >>> 8))) this.negotiatedVersion = version;
-        this.count++;
-    }
-
-    /** WSACleanup: false (WSANOTINITIALISED) when there is no startup left to undo. */
-    cleanup(): boolean {
-        if (this.count === 0) return false;
-        this.count--;
-        if (this.count === 0) { this.negotiatedVersion = 0x0202; this.onFinalCleanup?.(); }
-        return true;
-    }
-
-    reset(): void {
-        this.count = 0; this.negotiatedVersion = 0x0202;
-    }
-
-    captureState(): { startups: number; version: number } {
-        return { startups: this.count, version: this.negotiatedVersion };
-    }
-
-    restoreState(startups: number, version: number): void {
-        this.count = startups; this.negotiatedVersion = version;
-    }
-}
-
 // @transient(fallback counter for exports built without a process; both modules pass the counter of their process state)
 export const wsaStartupCount = new WsaStartupCount();
 
-/** WSACleanup against a startup count, with Winsock's error reporting. */
-export function makeWsaCleanup(
-    counter: WsaStartupCount,
-    setLastError: (code: number) => void,
-): ThunkImplementation {
-    return () => {
-        if (!counter.cleanup()) {
-            setLastError(WSANOTINITIALISED);
-            return SOCKET_ERROR;
-        }
-        setLastError(0);
-        return 0;
-    };
-}
-
-const AF_IPX = 6;
-const AF_INET6 = 23;
-const AF_BTH = 32;
 const SOCK_RAW = 3;
-const SOCK_SEQPACKET = 5;
-
-/** The provider catalog (Wine ws2_32 supported_protocols): family, type, protocol range. */
-const PROTOCOL_CATALOG: ReadonlyArray<{ af: number; type: number; protocol: number; maxOffset: number }> = [
-    { af: AF_INET, type: SOCK_STREAM, protocol: IPPROTO_TCP, maxOffset: 0 },
-    { af: AF_INET, type: SOCK_DGRAM, protocol: IPPROTO_UDP, maxOffset: 0 },
-    { af: AF_INET, type: SOCK_RAW, protocol: 0, maxOffset: 255 },
-    { af: AF_INET6, type: SOCK_STREAM, protocol: IPPROTO_TCP, maxOffset: 0 },
-    { af: AF_INET6, type: SOCK_DGRAM, protocol: IPPROTO_UDP, maxOffset: 0 },
-    { af: AF_INET6, type: SOCK_RAW, protocol: 0, maxOffset: 255 },
-    { af: AF_IPX, type: SOCK_DGRAM, protocol: 1000, maxOffset: 255 },
-    { af: AF_IPX, type: SOCK_SEQPACKET, protocol: 1256, maxOffset: 0 },
-    { af: AF_IPX, type: SOCK_SEQPACKET, protocol: 1257, maxOffset: 0 },
-    { af: AF_BTH, type: SOCK_STREAM, protocol: 3, maxOffset: 0 },
-];
-
-/**
- * socket()/WSASocket() argument check against the catalog: 0 when some provider serves
- * (af, type, protocol) — a zero type or protocol matches any — else the WSA error naming
- * the first coordinate no provider accepts.
- */
-export function validateSocketTriple(af: number, type: number, protocol: number): number {
-    if (af === AF_UNSPEC && protocol === 0) return WSAEINVAL;
-    const byFamily = PROTOCOL_CATALOG.filter((e) => af === AF_UNSPEC || e.af === af);
-    if (byFamily.length === 0) return WSAEAFNOSUPPORT;
-    const byType = byFamily.filter((e) => type === 0 || e.type === type);
-    if (byType.length === 0) return WSAESOCKTNOSUPPORT;
-    const served = byType.some((e) => protocol === 0 ||
-        (protocol >= e.protocol && protocol <= e.protocol + e.maxOffset));
-    return served ? 0 : WSAEPROTONOSUPPORT;
-}
 
 /** Socket exports use the virtual LAN; unavailable providers fail explicitly. */
 export function makeSocketExports(
@@ -1033,7 +866,7 @@ export function makeSocketExports(
     process?: Process,
     legacyIpOptions = false,
 ): Record<string, ThunkImplementation> {
-    const sockets = makeNetworkSocketExports(table, setLastError, counter, validateSocketTriple, process);
+    const sockets = makeNetworkSocketExports(table, setLastError, counter, process);
     if (legacyIpOptions) {
         // wsock32's pre-Winsock2 IP option namespace: the Winsock 1.1 winsock.h values
         // (IP_MULTICAST_IF=2 ... IP_DONTFRAGMENT=9) differ from ws2ipdef.h; wsock32 maps them.
@@ -1130,24 +963,3 @@ export function getWsaProcessState(process: Process): WsaProcessState {
     return state;
 }
 
-/**
- * WSAStartup(WORD wVersionRequested, LPWSADATA lpWSAData). The error is the RETURN value —
- * there is no Winsock yet to hold a last error — and only a successful call is counted.
- */
-export function makeWsaStartup(
-    setLastError: (code: number) => void,
-    wsaeFault: number,
-    _socketError: number,
-    counter: WsaStartupCount = wsaStartupCount,
-): ThunkImplementation {
-    return (_ctx, mem, args) => {
-        const wVersionRequested = args[0] ?? 0;
-        const lpWSAData = args[1] >>> 0;
-        if (lpWSAData && !writeWsaData(lpWSAData, wVersionRequested, mem)) return wsaeFault;
-        if ((wVersionRequested & 0xff) === 0) return WSAVERNOTSUPPORTED;
-        if (!lpWSAData) return wsaeFault;
-        counter.startup(negotiateWsaVersion(wVersionRequested).wVersion);
-        setLastError(0);
-        return 0;
-    };
-}
