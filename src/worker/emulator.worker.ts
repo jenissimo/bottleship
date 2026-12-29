@@ -223,7 +223,6 @@ import { InnoFormatError } from "@bottleship/formats/inno";
 import { SabIoSource } from "./runtime/filesystem/sab-io-source";
 import type { CachedSource } from "./runtime/filesystem/cached-source";
 import { RegistryPersistence } from "./runtime/filesystem/registry-persistence";
-import { storedTextReader } from "./runtime/filesystem/stored-text";
 import { resolveGameId, gameIdToContainerDir } from "@bottleship/formats/wgb/container-id";
 import { aotCache } from "./core/cpu/aot-cache";
 import { pipelineLibrary } from "./backends/webgpu/shared/pipeline-library";
@@ -2088,9 +2087,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     if (streamed?.etag && blocks) await keepReadOrder(gameId, `${streamed.etag}|${streamed.size}`, blocks);
     bootMark("overlay-opened");
     await system.fileSystem.ensureOverlayIndex();
-    // The page that the game runs with, which a layer can change: it asks for its files in this one.
-    const readStoredText = storedTextReader(bundle.manifest.emulator?.codepage ?? 0);
-    if (readStoredText) await system.fileSystem.restoreStoredNames(readStoredText);
+    if (bundle.readStoredText) await system.fileSystem.restoreStoredNames(bundle.readStoredText);
     // Filled after manifest config is applied; AOT versioning depends on CPU flags.
     let aotPrepared: Promise<{ loaded: number; key: string } | { error: string; key?: string }> | null = null;
     // Install the per-game persist/ephemeral policy (#12): ephemeral writes stay in memory, never OPFS.
@@ -2308,7 +2305,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     }
 
     // Restore persisted (game-written) registry LAST so it overrides the bundle defaults.
-    const persistedState = await RegistryPersistence.load(savesId, readStoredText);
+    const persistedState = await RegistryPersistence.load(savesId, bundle.readStoredText);
     system.registry.restoreWithLayers(persistedState, layers?.active.flatMap(({ registry = [] }) => registry) ?? []);
     if (persistedState) Logger.log(LogCategory.SYSTEM, `Restored persisted registry for game "${savesId}"`);
 

@@ -53,7 +53,7 @@ export class RegistryPersistence {
     /**
      * Load persisted registry state for a game
      */
-    static async load(gameId: string, readText?: StoredTextReader | null): Promise<PersistedRegistryState | null> {
+    static async load(gameId: string, readText?: StoredTextReader): Promise<PersistedRegistryState | null> {
         try {
             const gameDir = await this.getGameRegistryDir(gameId, false);
             if (!gameDir) {

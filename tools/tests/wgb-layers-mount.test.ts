@@ -14,7 +14,6 @@ import { copySavesOnce } from "../../src/worker/runtime/filesystem/layer-saves";
 import { MemoryFolder } from "../../src/worker/runtime/filesystem/memory-opfs";
 import { RegistryStore, type RegistrySeed } from "../../src/worker/runtime/filesystem/registry";
 import { exportContainer, importContainer } from "../../src/worker/runtime/filesystem/save-export";
-import { storedTextReader } from "../../src/worker/runtime/filesystem/stored-text";
 import { VirtualFileSystem } from "../../src/worker/runtime/filesystem/vfs";
 import { buildRomIndex, WgbLoader } from "../../src/worker/runtime/filesystem/wgb-loader";
 
@@ -69,8 +68,7 @@ async function start(bytes: Uint8Array, chosen?: string[]) {
     if (savesId !== GAME) await copySavesOnce(GAME, savesId, () => { copied = true; });
     await vfs.initOverlay(savesId);
     await vfs.ensureOverlayIndex();
-    const readStoredText = storedTextReader(bundle.manifest.emulator?.codepage ?? 0);
-    if (readStoredText) await vfs.restoreStoredNames(readStoredText);
+    if (bundle.readStoredText) await vfs.restoreStoredNames(bundle.readStoredText);
     vfs.mountRom(bundle.archive, "rom", bundle.layers?.files ?? buildRomIndex(bundle.archive, "rom"));
     const setAside = await vfs.settleWrittenFiles(bundle.layers?.covered);
     return {
@@ -218,6 +216,16 @@ describe("a Japanese bundle whose names were stored as Western letters", () => {
         const game = await start(bundled(), ["en"]);
         expect(await game.read("C:\\" + western(SAVE))).toBe("level 3");
         expect(await game.read("C:\\ゲーム\\データ\\本文.txt")).toBe(japanese);
+        await game.end();
+        expect(await (await start(bundled())).read("C:\\" + SAVE)).toBe("level 3");
+    });
+
+    test("a layer with a Japanese code page leaves the saves of a Western bundle alone", async () => {
+        const bytes = bundleWith({ ja: { kind: "language", locale: { codepage: 932 } } }), save = "C:\\Game\\Légende.sav";
+        const western = await start(bytes);
+        western.write(save, "level 3");
+        await western.end();
+        expect((await start(bytes, ["ja"])).vfs.listDirectory("C:\\Game").map(({ name }) => name)).toContain("Légende.sav");
     });
 });
 

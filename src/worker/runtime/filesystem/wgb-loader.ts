@@ -11,6 +11,7 @@ import {
 } from "@bottleship/formats/wgb/limits";
 import type { ExeRegistryRedirect } from "@bottleship/formats/sdb";
 import type { BundleLayers } from "./bundle-layers";
+import type { StoredTextReader } from "./stored-text";
 import { CachedSource, computeAdaptiveMaxBytes } from "./cached-source";
 import { SabIoSource } from "./sab-io-source";
 import { Logger, LogCategory } from "../../core/logger";
@@ -331,6 +332,8 @@ export interface WgbBundle {
     registry?: RegistrySeed | RegistrySeed[];
     /** When the bundle has content layers, and applyLayers has chosen among them. */
     layers?: BundleLayers;
+    /** How file names and registry text that earlier versions stored for this bundle are read. applyLayers sets it. */
+    readStoredText?: StoredTextReader;
 }
 
 export class WgbLoader {

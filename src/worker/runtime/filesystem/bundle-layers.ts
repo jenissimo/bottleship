@@ -4,7 +4,7 @@ import { joinGuestPath, readContentLayers, readPathFields, resolveLayers, type C
 import { normalizeWgbZipPath } from "@bottleship/formats/wgb/layers";
 import { MAX_WGB_ENTRYPOINT_BYTES } from "@bottleship/formats/wgb/limits";
 import type { ZipEntry } from "@bottleship/formats/zip";
-import { storedPathReader, type StoredTextReader } from "./stored-text";
+import { storedPathReader, storedTextReader, type StoredTextReader } from "./stored-text";
 import { buildRomIndex, type WgbBundle } from "./wgb-loader";
 
 export interface BundleLayers {
@@ -37,8 +37,9 @@ function restoreBundleNames({ archive, manifest }: WgbBundle): StoredTextReader 
  * Without a choice the default layers are active. Without layers only the names can change.
  */
 export async function applyLayers(bundle: WgbBundle, chosen?: readonly string[]): Promise<void> {
-    const { archive, manifest } = bundle;
+    const { archive, manifest } = bundle, ownPage = manifest.emulator?.codepage;
     const readPath = restoreBundleNames(bundle);
+    bundle.readStoredText = storedTextReader(ownPage ?? 0) ?? undefined;
     const layers = await readContentLayers(archive, readPath);
     if (!layers.length && !chosen?.length) return;
     const romRoot = manifest.rom ?? "assets";
@@ -77,6 +78,8 @@ export async function applyLayers(bundle: WgbBundle, chosen?: readonly string[])
         emulator.createDirs = append(emulator.createDirs, layer.createDirs?.map(path => guestPath(dir, path)));
         emulator.appDirDlls = append(emulator.appDirDlls, layer.appDirDlls);
     }
+    // With another page the game asks for its files by the names that they were stored under.
+    if (emulator.codepage !== ownPage) bundle.readStoredText = undefined;
     if (program === undefined) return;
     const image = plan.files.get(program.toLowerCase());
     if (!image) throw new Error(`The active layers remove ${program}, the program that the bundle starts.`);
