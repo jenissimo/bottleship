@@ -200,6 +200,12 @@ export interface WgbManifest {
          * (NatalieBrooksSTH music jumps). Mirrors real per-process x87 precision policy.
          */
         fpuStrict?: boolean;
+        /**
+         * Let a 32-bit program find Direct3D 10, 10.1 (Windows 6.0 and later) and 11 (6.1 and later).
+         * Without it the DLLs are missing, so that a game which prefers them keeps its Direct3D 9 renderer.
+         * A 64-bit program always has them.
+         */
+        direct3d10?: boolean;
         /** Ignored (logged once): implicit primary presents draw the pixels committed at Unlock/Blt/BltFast. Kept readable for one release. */
         ddrawHoldPresentsUntilFlip?: boolean;
         /**

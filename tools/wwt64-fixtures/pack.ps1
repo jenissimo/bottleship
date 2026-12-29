@@ -3,7 +3,8 @@
 param(
     [ValidateSet("all", "game", "indexed", "triangle", "callbacks", "i386")][string]$Variant = "all",
     [ValidateSet("all", "d3d10", "d3d10_1", "d3d11")][string]$Api = "all",
-    [string]$Root = "G:\playable\astra64"
+    [string]$Root = "G:\playable\astra64",
+    [switch]$X86
 )
 
 $ErrorActionPreference = "Stop"
@@ -46,13 +47,15 @@ function New-FixtureBundle([string]$Name, [string]$Exe, [string]$Title) {
     }
     Copy-Item -LiteralPath $source -Destination (Join-Path $stage $Exe)
     $gameId = "app:astra64-" + $Name.Replace("_", "-")
-    & bun $packer $stage $bundle --name $Title --game-id $gameId --exe $Exe --os winxp --width 512 --height 512 --bpp 32
+    $windows = if ($X86) { @("--os", "win7", "--direct3d10") } else { @("--os", "winxp") }
+    & bun $packer $stage $bundle --name $Title --game-id $gameId --exe $Exe @windows --width 512 --height 512 --bpp 32
     if ($LASTEXITCODE -ne 0) { throw "make-wgb failed for $Name (exit $LASTEXITCODE)." }
     Get-FileHash -LiteralPath $bundle -Algorithm SHA256
 }
 
 if ($Variant -in @("callbacks", "i386")) {
     if ($Api -ne "all") { throw "The standalone probes do not select a graphics API." }
+    if ($X86) { throw "The standalone probes have one architecture each." }
     if ($Variant -eq "i386") {
         New-FixtureBundle "i386" "standalone-i386.exe" "Win32 i386 image probe"
     } else {
@@ -68,7 +71,8 @@ foreach ($kind in $titles.Keys) {
     foreach ($renderer in $versions.Keys) {
         if ($Api -ne "all" -and $Api -ne $renderer) { continue }
         $name = "$kind-$renderer"
-        $exe = if ($kind -eq "triangle") { "standalone-$renderer.exe" } else { "standalone-$name.exe" }
-        New-FixtureBundle $name $exe "$($titles[$kind]) (Direct3D $($versions[$renderer]))"
+        $exe = if ($kind -eq "triangle") { "standalone-$renderer" } else { "standalone-$name" }
+        if ($X86) { $name += "-x86"; $exe += "-x86" }
+        New-FixtureBundle $name "$exe.exe" "$($titles[$kind]) (Direct3D $($versions[$renderer]))"
     }
 }

@@ -1,7 +1,7 @@
 import type { System } from "../../core/system";
 import { GuestTick } from "../../core/host-task";
 import { TimeService } from "../../runtime/time";
-import { Win64Presenter } from "./presenter";
+import { D3D1xPresenter } from "../../backends/d3d1x/presenter";
 import { Win64AccessViolation } from "./memory";
 import { WWT_ABI11_SHA256 } from "../cpu-provider";
 import { WwtCompiler } from "../translator";
@@ -34,7 +34,7 @@ export class Win64Process {
         const compiler = await WwtCompiler.load("/wwt-provider/wwt_abi11.wasm", "fast");
         if (compiler.cacheId !== WWT_ABI11_SHA256) throw new Error("Unexpected Win64 WWT provider");
         const machine = new Win64Machine(compiler, { guestMiB });
-        const screen = new Win64Presenter(system);
+        const screen = new D3D1xPresenter(system);
         let process: Win64Process | undefined;
         try {
             await machine.initClock();
@@ -54,7 +54,7 @@ export class Win64Process {
     }
 
     private constructor(private readonly system: System, private readonly machine: Win64Machine,
-        private readonly screen: Win64Presenter, file: Uint8Array) {
+        private readonly screen: D3D1xPresenter, file: Uint8Array) {
         this.runtime = installWin64Runtime(machine, system, screen, file, system.executablePath, this.wake);
         screen.onFailure = error => this.fail(error);
     }

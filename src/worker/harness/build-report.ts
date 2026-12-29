@@ -28,6 +28,7 @@ import { collectShaderCensus, censusComplete } from "./shader-census";
 import { EmulatorConfig } from "../core/emulator-config-manager";
 import { activeQualityBackend, computeQualityGaps } from "../backends/webgpu/shared/quality-capabilities";
 import type { CallbackForensicState } from "../core/thunking/callback-manager";
+import type { Direct3D10, Direct3DStatus } from "../modules/direct3d10";
 import type { Win64Process } from "../wwt/win64/process";
 
 type Win64Status = ReturnType<Win64Process["status"]>;
@@ -137,6 +138,8 @@ function buildD3D9Report(): HarnessD3D9Report {
 
 export interface HarnessReport {
     win64?: Win64Status;
+    /** Direct3D 10-11 of a 32-bit program. That of a 64-bit one is in `win64`. */
+    direct3d?: Direct3DStatus;
     cpu: SerializedCpuSnapshot | null;
     lastThunk: string | null;
     backtrace: Array<{ i: number; ret: string; sym: string | null; isThunk: boolean }>;
@@ -355,9 +358,11 @@ export function buildHarnessReport(esp?: number): HarnessReport {
         lastHypercalls = d?.getLastHypercalls?.(48) ?? [];
     } catch { /* best-effort */ }
     const threads = win64 ? [] : serializeThreads();
+    const direct3d = win64 ? undefined : (proc()?.getModule?.("d3d10") as Direct3D10 | undefined)?.status();
 
     return {
         ...(win64 && { win64 }),
+        ...(direct3d && { direct3d }),
         cpu: cpuSnap,
         lastThunk: win64?.lastThunks.at(-1) ?? bt?.lastThunk ?? null,
         backtrace: (bt?.frames ?? []).map((f) => ({

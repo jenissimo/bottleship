@@ -262,10 +262,10 @@ function copyPublicDirExceptApps(): Plugin {
   };
 }
 
-// Keep the i386 path self-contained for Safari workers. Only the AMD64 PE
-// branch in emulator.worker.ts may need to load a chunk at runtime.
+// Keep the i386 path self-contained for Safari workers. Only an AMD64 program and a
+// 32-bit one with Direct3D 10-11 may need to load a chunk at runtime. One chunk serves both.
 function splitWin64Worker(): Plugin {
-  const win64 = /[/\\]worker[/\\](?:wwt[/\\]win64|backends[/\\]d3d1x)[/\\]/;
+  const win64 = /[/\\]worker[/\\](?:(?:wwt[/\\]win64|(?:backends|winapi)[/\\]d3d1x)[/\\]|winapi[/\\]com(?:-guest32)?\.ts$)/;
   let emulator = false;
   return {
     name: "split-win64-worker",
@@ -291,11 +291,11 @@ function splitWin64Worker(): Plugin {
       const entry = Object.values(bundle).find(chunk => chunk.type === "chunk" && chunk.isEntry);
       if (entry?.type !== "chunk") this.error("Missing emulator worker entry");
       // Rolldown also lists imports inlined into the entry as self-references.
-      const external = entry.dynamicImports.filter(file => file !== entry.fileName);
-      if (entry.imports.length || external.length !== 1 || entry.moduleIds.some(id => win64.test(id))) {
-        this.error("Expected a self-contained i386 worker with a single lazy Win64 import");
+      const external = new Set(entry.dynamicImports.filter(file => file !== entry.fileName));
+      if (entry.imports.length || external.size !== 1 || entry.moduleIds.some(id => win64.test(id))) {
+        this.error("Expected a self-contained i386 worker with a single lazy Win64 chunk");
       }
-      const lazy = bundle[external[0]];
+      const lazy = bundle[[...external][0]];
       if (lazy?.type !== "chunk" || !lazy.moduleIds.some(id => win64.test(id))) {
         this.error("Missing Win64 worker chunk");
       }

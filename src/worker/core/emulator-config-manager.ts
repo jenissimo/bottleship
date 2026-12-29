@@ -364,6 +364,9 @@ export class EmulatorConfig {
     // capability (any bundle may declare it); mirrors real per-process x87 precision policy.
     public fpuStrict = false;
 
+    /** The program finds d3d10.dll, d3d10_1.dll and d3d11.dll, as far as the reported Windows had them. */
+    public direct3d10 = false;
+
     // ANSI code page (GetACP) — default 1252 (Western European)
     public ansiCodePage = 1252;
 
@@ -645,6 +648,11 @@ export class EmulatorConfig {
             Logger.log(LogCategory.SYSTEM, "EmulatorConfig: strict x87 FPU (relaxed-FPU disabled at boot, fpuStrict=true)");
         }
 
+        if (config.direct3d10) {
+            this.direct3d10 = true;
+            Logger.log(LogCategory.SYSTEM, "EmulatorConfig: Direct3D 10-11 for this program (direct3d10=true)");
+        }
+
         if (config.ddrawHoldPresentsUntilFlip !== undefined) {
             Logger.log(LogCategory.SYSTEM, "EmulatorConfig: ddrawHoldPresentsUntilFlip is ignored and can be removed from the manifest: implicit primary presents draw the pixels committed at Unlock/Blt/BltFast");
         }
@@ -781,6 +789,7 @@ export class EmulatorConfig {
         this.screenBackgroundColor = { ...DEFAULT_SCREEN_BACKGROUND };
         this.skipVideo = false;
         this.fpuStrict = false;
+        this.direct3d10 = false;
         this.disabledDlls = [];
         this.appDirDlls = [];
         this.crtBinding = "auto";

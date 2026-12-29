@@ -12,7 +12,7 @@ import { Win64Call, Win64Imports } from "../../src/worker/wwt/win64/abi";
 import { installWindowGdi } from "../../src/worker/wwt/win64/gdi";
 import type { Win64Machine } from "../../src/worker/wwt/win64/machine";
 import { Win64Memory } from "../../src/worker/wwt/win64/memory";
-import { Win64Presenter } from "../../src/worker/wwt/win64/presenter";
+import { D3D1xPresenter } from "../../src/worker/backends/d3d1x/presenter";
 import { WindowView } from "../../src/worker/wwt/win64/window-view";
 
 function setup() {
@@ -24,7 +24,7 @@ function setup() {
     for (const window of [root, child]) windows.set(window.hwnd, new WindowView(window, 0));
     const services = new RuntimeServices();
     let loads = 0, failures = 0;
-    const presenter = new Win64Presenter({ services, windowManager }, async () => {
+    const presenter = new D3D1xPresenter({ services, windowManager }, async () => {
         loads++;
         return {} as DxbcTranslator;
     });

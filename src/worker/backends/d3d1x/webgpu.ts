@@ -122,7 +122,7 @@ export class D3D1xWebGpu implements D3D1xSink {
         // The worker can reuse its device for many titles. A lost promise can outlive every sink.
         const weak = new WeakRef(this);
         void device.lost?.then(info => {
-            weak.deref()?.fail(new Error(`Win64 WebGPU device removed: ${info.message || info.reason}`));
+            weak.deref()?.fail(new Error(`WebGPU device removed: ${info.message || info.reason}`));
         });
     }
 
@@ -161,7 +161,7 @@ export class D3D1xWebGpu implements D3D1xSink {
     private validationFailed(present: number, message: string): void {
         if (this.disposed) return;
         recordGpuError("scope", "d3d1x.validation", message);
-        this.fail(new Error(`Win64 WebGPU validation failed at present ${present}: ${message}`));
+        this.fail(new Error(`WebGPU validation failed at present ${present}: ${message}`));
     }
 
     private fail(error: Error): void {
