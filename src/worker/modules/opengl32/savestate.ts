@@ -7,19 +7,20 @@ import { gammaService } from "../../core/gamma-service";
 import { pushF64 } from "./by-value";
 import { createOpenGLExecutor } from "./remote-executor";
 import {
-    CMD_F32, CMD_I32, DEFAULT_TEXTURE_STORAGE_ID, LEGACY_CMD_F32, TEXTURE_UNITS, VERT_FLOATS, createMatrixStack, createTexCoord, createTextureUnit, resetOpenGLContext,
+    CMD_F32, CMD_I32, DEFAULT_TEXTURE_STORAGE_ID, LEGACY_CMD_F32, TEXTURE_UNITS, VERT_FLOATS, createMatrixStack, createTexCoord, createTextureGeneration,
+    createTextureUnit, resetOpenGLContext,
     type GLDisplayList, type GLLightState, type GLListCommand, type GLMatrixStack,
-    type GLTexGenState, type GLTextureUnit, type OpenGLContext,
+    type GLTexGenState, type GLTextureGeneration, type GLTextureUnit, type OpenGLContext,
 } from "./context";
 import type { TexelLayout } from "./texel-layout";
-import { createTexture, nextTextureVersion, TextureTarget, type GLTextureImage, type GLTextureObject } from "./texture-object";
+import { createTexture, nextTextureVersion, TextureTarget, textureTargetOf, type GLTextureImage, type GLTextureObject } from "./texture-object";
 import type { GLCvaAttrib, GLCvaState } from "./client-arrays";
 import { prebakeDisplayList } from "./lists";
 import { captureImmediateMaterials, restoreImmediateMaterials, resetImmediateMaterials, type ImmediateMaterialSnapshot } from "./lighting";
 import { resetWglState, type WGLContextBinding, type WglContextEntry, type WglState } from "./wgl";
 import { captureGluState, restoreGluState, type GluQuadric, type GluState } from "../glu32";
 import { plainContextOffer } from "./capabilities";
-import { GL_FUNC_ADD } from "./constants";
+import { GL_FUNC_ADD, GL_TEXTURE_GEN_Q, GL_TEXTURE_GEN_R, GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T } from "./constants";
 import { PROGRAM_MATRICES } from "./assembly-programs";
 import { createGLObjects, MAX_TEXTURE_COORDS, type GLObjects } from "./objects";
 import {
@@ -186,10 +187,7 @@ export const OPENGL_CONTEXT_FIELDS = {
     lineStipplePattern: "save",
     polygonOffsetFactor: "save",
     polygonOffsetUnits: "save",
-    texGenS: "save",
-    texGenT: "save",
-    texGenR: "save",
-    texGenQ: "save",
+    textureGeneration: "save",
 } as const satisfies Record<keyof OpenGLContext, FieldPolicy>;
 
 export const GL_TEXTURE_FIELDS = {
@@ -219,7 +217,7 @@ export const GL_TEXTURE_IMAGE_FIELDS = {
 } as const satisfies Record<keyof GLTextureImage, FieldPolicy>;
 
 export const GL_TEXTURE_UNIT_FIELDS = {
-    enabled2d: "save",
+    enabled: "save",
     bound: "save",
     texEnvMode: "save",
     envColor: "save",
@@ -263,6 +261,11 @@ export const GL_TEXGEN_FIELDS = {
     objectPlane: "save",
     eyePlane: "save",
 } as const satisfies Record<keyof GLTexGenState, FieldPolicy>;
+
+export const GL_TEXTURE_GENERATION_FIELDS = {
+    enabled: "save",
+    coordinates: "save",
+} as const satisfies Record<keyof GLTextureGeneration, FieldPolicy>;
 
 export const GL_CVA_FIELDS = {
     active: "save",
@@ -345,6 +348,7 @@ export const OPENGL32_SCHEMA = {
     assemblyTarget: GL_ASSEMBLY_TARGET_FIELDS,
     assemblyProgram: GL_ASSEMBLY_PROGRAM_FIELDS,
     texGen: GL_TEXGEN_FIELDS,
+    textureGeneration: GL_TEXTURE_GENERATION_FIELDS,
     cva: GL_CVA_FIELDS,
     cvaAttrib: GL_CVA_ATTRIB_FIELDS,
     wgl: WGL_STATE_FIELDS,
@@ -390,11 +394,29 @@ function withDoublesAsDwords(commands: SaveValue): SaveValue {
     }) as unknown as SaveValue;
 }
 
+/** Version 14 enabled only 2D textures by unit, and had one texture generation, which the first unit used. */
+export function migrateSharedGeneration(state: SaveValue): SaveValue {
+    const saved = state as unknown as OpenGLSavedState;
+    const { texGenS, texGenT, texGenR, texGenQ, ...context } = saved.context;
+    const flags = context.enableFlags as number[];
+    const generated = [GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T, GL_TEXTURE_GEN_R, GL_TEXTURE_GEN_Q].map(name => flags.includes(name));
+    const first = { enabled: generated.reduce((bits, on, i) => bits | +on << i, 0), coordinates: [texGenS, texGenT, texGenR, texGenQ] };
+    return {
+        ...saved,
+        context: {
+            ...context,
+            enableFlags: flags.filter(name => textureTargetOf(name) === null && !(name >= GL_TEXTURE_GEN_S && name <= GL_TEXTURE_GEN_Q)),
+            textureUnits: (context.textureUnits as Record<string, SaveValue>[]).map(({ enabled2d, ...unit }) => ({ enabled: enabled2d ? 1 << TextureTarget.D2 : 0, ...unit })),
+            textureGeneration: [first, ...Array.from({ length: MAX_TEXTURE_COORDS - 1 }, createTextureGeneration)],
+        },
+    } as unknown as SaveValue;
+}
+
 /** Version 13 knew no assembly programs. */
 export function migrateWithoutAssembly(state: SaveValue): SaveValue {
     const saved = state as unknown as OpenGLSavedState;
     const programStacks = Array.from({ length: PROGRAM_MATRICES }, () => createMatrixStack(1));
-    return { ...saved, context: { ...saved.context, objects: withAssembly(saved.context.objects), programStacks } } as unknown as SaveValue;
+    return migrateSharedGeneration({ ...saved, context: { ...saved.context, objects: withAssembly(saved.context.objects), programStacks } } as unknown as SaveValue);
 }
 
 /** Version 12 had two sets of texture coordinates and one texture matrix, and neither secondary colours nor fog coordinates. */
@@ -596,10 +618,7 @@ const CONTEXT_ENCODERS: Readonly<Record<string, Encoder>> = {
     lights: listOf(record(GL_LIGHT_FIELDS)),
     textureUnits: listOf(record(GL_TEXTURE_UNIT_FIELDS)),
     objects: value => saveObjects(value as GLObjects),
-    texGenS: record(GL_TEXGEN_FIELDS),
-    texGenT: record(GL_TEXGEN_FIELDS),
-    texGenR: record(GL_TEXGEN_FIELDS),
-    texGenQ: record(GL_TEXGEN_FIELDS),
+    textureGeneration: listOf(record(GL_TEXTURE_GENERATION_FIELDS, { coordinates: listOf(record(GL_TEXGEN_FIELDS)) })),
     cva: record(GL_CVA_FIELDS, { attribs: listOf(record(GL_CVA_ATTRIB_FIELDS)) }),
     textures: mapOf(record(GL_TEXTURE_FIELDS, { images: listOf((image, where, io, owner) => image ? encodeImage(image, where, io, owner) : null) })),
     displayLists: mapOf(record(GL_DISPLAY_LIST_FIELDS)),

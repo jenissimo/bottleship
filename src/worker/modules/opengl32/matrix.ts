@@ -142,6 +142,11 @@ function multiplyCurrentByTemp(ctx: OpenGLContext, temp: Float32Array): void {
 /** @transient(matrix scratch, written before every read) */
 const _tempMat = new Float32Array(16);
 
+export function isIdentity(m: Float32Array): boolean {
+    for (let i = 0; i < 16; i++) if (m[i] !== (i % 5 ? 0 : 1)) return false;
+    return true;
+}
+
 /** @transient(the equations of one plane, written before every read) */
 const equations = new Float64Array(20);
 
