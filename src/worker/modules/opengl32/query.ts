@@ -57,6 +57,7 @@ import { assemblyState } from "./assembly-programs";
 import { GL_CONTEXT_CORE_PROFILE_BIT, capabilitiesOf, extensionsOf, hasAssemblyPrograms, limitOf } from "./capabilities";
 import { blendStencilState } from "./blend-stencil";
 import { GL_MAX_TEXTURE_MAX_ANISOTROPY, GL_TEXTURE_MAX_ANISOTROPY } from "./extensions";
+import { framebufferState } from "./framebuffers";
 import { keptColors, keptFloats, keptIntegers } from "./kept-state";
 import { boundObject, fail } from "./objects";
 import { isBlocks, texelBytes, type TexelLayout } from "./texel-layout";
@@ -212,7 +213,8 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
     function integerState(pname: number): number | readonly number[] | null {
         const { version } = capabilitiesOf(ctx.offer), limit = limitOf(ctx, pname);
         if (limit) return limit;
-        const known = boundObject(ctx, pname) ?? blendStencilState(ctx, pname) ?? assemblyState(ctx, pname) ?? arrayState(ctx, pname) ?? keptIntegers(ctx, pname);
+        const known = boundObject(ctx, pname) ?? blendStencilState(ctx, pname) ?? assemblyState(ctx, pname) ?? arrayState(ctx, pname)
+            ?? framebufferState(ctx, pname) ?? keptIntegers(ctx, pname);
         if (known !== null) return known;
         const on = enabled(pname);
         if (on !== null) return on ? 1 : 0;

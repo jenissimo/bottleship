@@ -13,10 +13,10 @@ import { ASSEMBLY_EXTENSIONS, driverFunctionOf, extensionsOfVersion, GL_MAX_TEXT
 import type { OpenGLContext } from "./context";
 import { DEFAULT_LIMITS } from "./glsl/builtins";
 import {
-    GL_MAX_ATTRIB_STACK_DEPTH, GL_MAX_CLIENT_ATTRIB_STACK_DEPTH, GL_MAX_CLIP_PLANES, GL_MAX_CUBE_MAP_TEXTURE_SIZE, GL_MAX_TEXTURE_LOD_BIAS,
+    GL_MAX_ATTRIB_STACK_DEPTH, GL_MAX_CLIENT_ATTRIB_STACK_DEPTH, GL_MAX_CLIP_PLANES, GL_MAX_COLOR_ATTACHMENTS, GL_MAX_CUBE_MAP_TEXTURE_SIZE, GL_MAX_TEXTURE_LOD_BIAS,
     GL_MAX_ELEMENTS_INDICES, GL_MAX_ELEMENTS_VERTICES, GL_MAX_LIGHTS, GL_MAX_MODELVIEW_STACK_DEPTH,
-    GL_MAX_PROJECTION_STACK_DEPTH, GL_MAX_TEXTURE_SIZE, GL_MAX_TEXTURE_STACK_DEPTH, GL_MAX_TEXTURE_UNITS,
-    GL_MAX_VIEWPORT_DIMS, MAX_ATTRIBUTE_STACK_DEPTH, MAX_PIXEL_MAP_TABLE, MAX_UNIFORM_BUFFER_BINDINGS, NAME_STACK_MAX_DEPTH, UNIFORM_OFFSET_ALIGNMENT,
+    GL_MAX_PROJECTION_STACK_DEPTH, GL_MAX_RENDERBUFFER_SIZE, GL_MAX_TEXTURE_SIZE, GL_MAX_TEXTURE_STACK_DEPTH, GL_MAX_TEXTURE_UNITS,
+    GL_MAX_VIEWPORT_DIMS, MAX_ATTRIBUTE_STACK_DEPTH, MAX_COLOR_ATTACHMENTS, MAX_PIXEL_MAP_TABLE, MAX_UNIFORM_BUFFER_BINDINGS, NAME_STACK_MAX_DEPTH, UNIFORM_OFFSET_ALIGNMENT,
 } from "./constants";
 
 const GL_MAX_LIST_NESTING = 0x0B31;
@@ -103,6 +103,8 @@ const NEWER_LIMITS: GLCapabilities["limits"] = {
     [GL_MAX_TEXTURE_MAX_ANISOTROPY]: [16],
     [GL_MAX_TEXTURE_LOD_BIAS]: [15],
     [GL_MAX_CUBE_MAP_TEXTURE_SIZE]: [MAX_TEXTURE_SIZE],
+    [GL_MAX_COLOR_ATTACHMENTS]: [MAX_COLOR_ATTACHMENTS],
+    [GL_MAX_RENDERBUFFER_SIZE]: [MAX_TEXTURE_SIZE],
     0x9111: [0x7FFFFFFF], // GL_MAX_SERVER_WAIT_TIMEOUT, in nanoseconds
 };
 
@@ -148,7 +150,7 @@ export function capabilitiesOf(offer: GLContextOffer): GLCapabilities {
 /** What a query of a limit answers. WebGL2 promises textures of 2048 only, and what we draw into is a texture. */
 export function limitOf({ offer, backend }: Pick<OpenGLContext, "offer" | "backend">, name: number): readonly number[] | undefined {
     const values = capabilitiesOf(offer).limits[name];
-    const isSize = name === GL_MAX_TEXTURE_SIZE || name === GL_MAX_VIEWPORT_DIMS || name === GL_MAX_CUBE_MAP_TEXTURE_SIZE;
+    const isSize = name === GL_MAX_TEXTURE_SIZE || name === GL_MAX_VIEWPORT_DIMS || name === GL_MAX_CUBE_MAP_TEXTURE_SIZE || name === GL_MAX_RENDERBUFFER_SIZE;
     if (!backend || !values || !isSize) return values;
     return values.map(value => Math.min(value, backend.getMaxTextureSize()));
 }

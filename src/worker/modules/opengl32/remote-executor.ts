@@ -1,5 +1,6 @@
 import type { WebGPUBackend } from "../../backends/webgpu/webgpu-backend";
 import type { OpenGLFrameInput } from "../../backends/webgpu/opengl/opengl-types";
+import type { ReadbackRect } from "../../backends/webgpu/opengl/opengl-readback";
 import type { GLWorkExecutorAudit } from "./work-digest";
 import { CMD_I32, CMD_F32, type OpenGLContext } from "./context";
 import type { GLFramePacket } from "./frame-data";
@@ -173,8 +174,8 @@ export class OpenGLRemoteExecutor {
         });
     }
 
-    readTexture(id: number, index: number): Promise<Uint8Array | null> {
-        return this.enqueue({ type: "texture-read", id, index }) as Promise<Uint8Array | null>;
+    readTexture(id: number, index: number, part?: ReadbackRect): Promise<Uint8Array | null> {
+        return this.enqueue({ type: "texture-read", id, index, part }) as Promise<Uint8Array | null>;
     }
 
     readPixels(x: number, y: number, width: number, height: number): Promise<Uint8Array | null> {

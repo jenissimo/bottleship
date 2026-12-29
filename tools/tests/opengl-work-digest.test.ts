@@ -127,7 +127,7 @@ test('counter OFF/reset stops all memory reads and detached views stay unavailab
 });
 test('count-only mode exposes observer mode and leaves digest absent', () => {
     const ctx = context(), w = new GLWorkWindow(9, { hash: false }), row = w.begin(ctx, 20)!;
-    expect(row.digest).toBeNull(); expect(row.vertices).toBe(3); expect(row.types).toEqual([0, 1, 0, 0, 0, 0]);
+    expect(row.digest).toBeNull(); expect(row.vertices).toBe(3); expect(row.types).toEqual([0, 1, 0, 0, 0, 0, 0]);
     submitted(row); w.finish(row, 21); expect(w.read().hashing).toBe(false);
 });
 

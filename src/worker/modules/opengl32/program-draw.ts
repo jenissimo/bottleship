@@ -9,7 +9,7 @@ import { isValidAddress } from "../../core/memory/address-guard";
 import { namesInUse } from "./assembly-programs";
 import { elemSize, guestViews, InheritedAttribute, type GuestViews } from "./client-arrays";
 import {
-    GL_ALPHA_TEST, GL_BLEND, GL_CULL_FACE, GL_CW, GL_DEPTH_TEST, GL_FRONT, GL_FRONT_AND_BACK, GL_INVALID_ENUM, GL_INVALID_OPERATION,
+    GL_ALPHA_TEST, GL_BLEND, GL_CULL_FACE, GL_CW, GL_DEPTH_TEST, GL_FRONT, GL_INVALID_ENUM, GL_INVALID_OPERATION,
     GL_LINE, GL_LINE_LOOP, GL_NEVER, GL_POLYGON, GL_POLYGON_OFFSET_FILL, GL_RENDER, GL_SCISSOR_TEST, GL_STENCIL_TEST, GL_TRIANGLE_FAN,
     GL_TRIANGLES, GL_UNSIGNED_BYTE, GL_UNSIGNED_INT, GL_UNSIGNED_SHORT, MAX_VERTEX_ATTRIBS,
 } from "./constants";
@@ -21,7 +21,9 @@ import {
     CI_VP_X, CI_VP_Y, CMD_F32, CMD_I32, DF_ALPHA_TEST, DF_SCISSOR, DF_STENCIL_TEST, GLDrawCommandType, VERT_FLOATS, type OpenGLContext,
 } from "./context";
 import { updateDerived } from "./derived-values";
+import { isCulled, isNowhere, writtenComponents, type GLDrawTarget } from "./draw-target";
 import { BUFFER_PADDING, FRAME_BYTES, UNIFORM_ALIGNMENT, type GLFrameData } from "./frame-data";
+import { useDrawTarget } from "./framebuffers";
 import { fail, type GLBuffer } from "./objects";
 import { packVertexInput, PipelineFlag, PipelineWord, Topology } from "./pipeline-key";
 import { isStippled, STIPPLE_ROWS, writeStippleRows } from "./polygon-stipple";
@@ -80,6 +82,7 @@ const draw = {
     firstVertex: 0, lastVertex: 0,
     /** Vertex that is number 0 of every stream. */
     start: 0,
+    target: null as GLDrawTarget | null,
 };
 
 /** @transient(limits the messages) */
@@ -103,14 +106,17 @@ const CULLING = PipelineFlag.CULL_FRONT | PipelineFlag.CULL_BACK;
 
 /** Everything of the key but the layout; what a disabled test or blending leaves open is zero. */
 function describeState(ctx: OpenGLContext, executable: GLExecutable, topology: Topology): void {
-    const { enableFlags } = ctx;
+    const { enableFlags } = ctx, target = draw.target!;
     const triangles = topology >= Topology.TRIANGLES;
-    let flags = (ctx.colorMaskR ? 1 : 0) | (ctx.colorMaskG ? 2 : 0) | (ctx.colorMaskB ? 4 : 0) | (ctx.colorMaskA ? 8 : 0);
+    let flags = target.width ? PipelineFlag.BOTTOM_UP : 0;
     key.fill(0, 0, PipelineWord.LAYOUT);
+    key[PipelineWord.COLOR_FORMATS] = target.colorFormats;
+    key[PipelineWord.COLOR_MASKS] = writtenComponents(ctx, target);
+    key[PipelineWord.DEPTH_FORMAT] = target.depthFormat;
     key[PipelineWord.PROGRAM] = executable.id;
     key[PipelineWord.TOPOLOGY] = topology;
     key[PipelineWord.ALPHA_FUNC] = enableFlags.has(GL_ALPHA_TEST) ? ctx.alphaFunc - GL_NEVER : 7;
-    if (enableFlags.has(GL_DEPTH_TEST)) {
+    if (target.hasDepth && enableFlags.has(GL_DEPTH_TEST)) {
         flags |= PipelineFlag.DEPTH_TEST | (ctx.depthMask ? PipelineFlag.DEPTH_WRITE : 0);
         key[PipelineWord.DEPTH_FUNC] = ctx.depthFunc;
         if (triangles && enableFlags.has(GL_POLYGON_OFFSET_FILL)) {
@@ -127,7 +133,7 @@ function describeState(ctx: OpenGLContext, executable: GLExecutable, topology: T
         key[PipelineWord.BLEND_DST_ALPHA] = ctx.blendDstAlpha;
         key[PipelineWord.BLEND_EQUATION_ALPHA] = ctx.blendEquationAlpha;
     }
-    if (enableFlags.has(GL_STENCIL_TEST)) {
+    if (target.hasStencil && enableFlags.has(GL_STENCIL_TEST)) {
         flags |= PipelineFlag.STENCIL_TEST;
         const { stencilBack } = ctx;
         key[PipelineWord.STENCIL_FUNC_FRONT] = ctx.stencilFunc;
@@ -151,12 +157,17 @@ function describeState(ctx: OpenGLContext, executable: GLExecutable, topology: T
 
 /** The driver block of the draw: two vectors of its own, then two for every texture. @transient(filled and read inside one draw) */
 const driverValues = new Float32Array(8 + 32 * 8);
-const ALPHA_REFERENCE = 4;
+const ALPHA_REFERENCE = 4, TARGET_HEIGHT = 5;
 
 /** What a shader has to do with the samples of each texture: the last part of the key, and its numbers in the driver block. */
 function describeTextures(ctx: OpenGLContext, { program, units }: GLExecutable, feed: ProgramFeed, length: number): number {
-    const { frame } = ctx, { links } = frame, size = program.driverBlockSize >>> 2;
+    const { frame } = ctx, { links } = frame, { height } = draw.target!, size = program.driverBlockSize >>> 2;
     driverValues.fill(0, 0, size);
+    if (height) {
+        // gl_FragCoord is the position of the GPU.
+        driverValues[0] = driverValues[1] = 1;
+        driverValues[TARGET_HEIGHT] = height;
+    }
     if (ctx.enableFlags.has(GL_ALPHA_TEST)) driverValues[ALPHA_REFERENCE] = Math.min(1, Math.max(0, ctx.alphaRef));
     for (let slot = 0, at = 8; slot < units.length; slot++, at += 8) {
         const texture = ctx.textures.get(links[draw.textures + slot]), unitBias = ctx.textureUnits[units[slot]]?.lodBias ?? 0;
@@ -165,7 +176,7 @@ function describeTextures(ctx: OpenGLContext, { program, units }: GLExecutable, 
         if (flags & BORDER_FLAGS) writeBorder(texture!, driverValues, at);
         if (flags & TEXTURE_FLAG.lodBias) driverValues[at + 4] = Math.min(15, Math.max(-15, (texture?.lodBias ?? 0) + unitBias));
     }
-    draw.driver = feed.driver = frame.driverBlock(driverValues, size, feed.driverBatch === frame.batch ? feed.driver : -1);
+    draw.driver = feed.driver = frame.driverBlock(driverValues, size, feed.driverBatch === frame.batch ? feed.driver : -1, !height);
     feed.driverBatch = frame.batch;
     return length;
 }
@@ -356,8 +367,10 @@ const drawsOutlines = (ctx: OpenGLContext, mode: number): boolean => mode >= GL_
 
 /** Whether a draw can leave something in the frame buffer. */
 function isVisible(ctx: OpenGLContext, { writesColor }: ProgramFeed, mode: number, count: number): boolean {
-    if (count <= 0 || (mode >= GL_TRIANGLES && ctx.cullFace === GL_FRONT_AND_BACK && ctx.enableFlags.has(GL_CULL_FACE))) return false;
-    return writesColor || leaveOut(ctx, "it writes integers");
+    if (count <= 0) return false;
+    if (!writesColor) return leaveOut(ctx, "it writes integers");
+    const target = draw.target = useDrawTarget(ctx);
+    return target !== null && !isNowhere(target) && !isCulled(ctx, mode);
 }
 
 /** Draws the vertices at `place` of the batch, which hold every input as four words. */

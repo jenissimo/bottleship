@@ -10,7 +10,8 @@
  *   names the two spaces apart: `drawable` is guest pixels (what every vp/scissor
  *   below is in), `render` is what that frame was rasterized at.
  * - glTextures()/glDumpTexture(id): the texture gallery + a PNG of one texture,
- *   so "is the quad wrong or is its texture wrong" is one call, not a theory.
+ *   so "is the quad wrong or is its texture wrong" is one call, not a theory. A
+ *   renderbuffer is listed as well, with its name as an id below zero.
  */
 
 import type { HarnessService } from "../service";
@@ -22,7 +23,8 @@ import {
     CMD_I32, CMD_F32, VERT_FLOATS, GLDrawCommandType,
     CI_TYPE, CI_MODE, CI_VERT_OFFSET, CI_VERT_COUNT, CI_FLAGS, CI_TEX_ID0, CI_TEX_ID1,
     CI_SCISSOR_X, CI_SCISSOR_Y, CI_SCISSOR_W, CI_SCISSOR_H,
-    CI_VP_X, CI_VP_Y, CI_VP_W, CI_VP_H, CI_CLEAR_MASK, CI_COPY_TEX_ID,
+    CI_VP_X, CI_VP_Y, CI_VP_W, CI_VP_H, CI_CLEAR_MASK, CI_COPY_TEX_ID, CI_COPY_TEX_IMAGE, CI_COPY_TEX_FLAGS, CI_COPY_TEX_SOURCE_ID, CI_COPY_TEX_SOURCE_IMAGE, COPY_FROM_IMAGE,
+    CI_TARGET_WIDTH, CI_TARGET_HEIGHT, CI_TARGET_DEPTH_ID, CI_TARGET_DEPTH_IMAGE, CI_TARGET_OUTPUT_COUNT, CI_TARGET_OUTPUTS,
     CI_TEXENV0, CI_TEXENV1, CI_COMBINE0_RGB, CI_COMBINE0_ALPHA, CI_COMBINE1_RGB, CI_COMBINE1_ALPHA,
     CF_ENV_COLOR0, CF_ENV_COLOR1,
     CI_BLEND_SRC, CI_BLEND_DST, CI_ALPHA_FUNC, CI_DEPTH_FUNC,
@@ -84,13 +86,9 @@ function decodeTexEnv(
     mode: number, rgbWord: number, alphaWord: number, F: Float32Array, colorBase: number,
 ): unknown {
     const name = TEX_ENV_MODE_NAMES[mode] ?? "0x" + (mode >>> 0).toString(16);
-    if (mode !== 0x8570) return name;
-    return {
-        mode: name,
-        rgb: decodeCombinerWord(rgbWord),
-        alpha: decodeCombinerWord(alphaWord),
-        constant: [F[colorBase], F[colorBase + 1], F[colorBase + 2], F[colorBase + 3]].map(round),
-    };
+    const constant = [F[colorBase], F[colorBase + 1], F[colorBase + 2], F[colorBase + 3]].map(round);
+    if (mode === 0x0BE2) return { mode: name, constant };
+    return mode === 0x8570 ? { mode: name, rgb: decodeCombinerWord(rgbWord), alpha: decodeCombinerWord(alphaWord), constant } : name;
 }
 
 /** Decode completed per-draw packet state; never consult the current UI context. */
@@ -119,6 +117,7 @@ export function countGLPasses({ count, i32, textureChanges }: Pick<GLFrameCaptur
     for (let k = 0; k < count; k++) {
         const type = i32[k * CMD_I32 + CI_TYPE];
         if (type === GLDrawCommandType.CLEAR || type === GLDrawCommandType.COPY_TEX_IMAGE) { all++; open = false; continue; }
+        if (type === GLDrawCommandType.TARGET) open = false;
         if (type !== GLDrawCommandType.DRAW && type !== GLDrawCommandType.PROGRAM_DRAW) continue;
         if (open && rectangles.has(k)) { afterRectangles++; open = false; }
         if (!open) all++;
@@ -174,7 +173,20 @@ export function registerGlCommands(svc: HarnessService): void {
                 });
                 continue;
             }
-            if (type === GLDrawCommandType.COPY_TEX_IMAGE) { commands.push({ k, cmd: "COPY_TEX_IMAGE", texId: I[i + CI_COPY_TEX_ID] }); continue; }
+            if (type === GLDrawCommandType.COPY_TEX_IMAGE) {
+                const source = I[i + CI_COPY_TEX_FLAGS] & COPY_FROM_IMAGE ? [I[i + CI_COPY_TEX_SOURCE_ID], I[i + CI_COPY_TEX_SOURCE_IMAGE]] : "window";
+                commands.push({ k, cmd: "COPY_TEX_IMAGE", texId: I[i + CI_COPY_TEX_ID], image: I[i + CI_COPY_TEX_IMAGE], source });
+                continue;
+            }
+            if (type === GLDrawCommandType.TARGET) {
+                const at = i + CI_TARGET_OUTPUTS;
+                commands.push(I[i + CI_TARGET_WIDTH] ? {
+                    k, cmd: "TARGET", size: [I[i + CI_TARGET_WIDTH], I[i + CI_TARGET_HEIGHT]],
+                    // Pairs of texture and image.
+                    outputs: [...I.subarray(at, at + 2 * I[i + CI_TARGET_OUTPUT_COUNT])], depthStencil: [I[i + CI_TARGET_DEPTH_ID], I[i + CI_TARGET_DEPTH_IMAGE]],
+                } : { k, cmd: "TARGET", window: true });
+                continue;
+            }
             if (type === GLDrawCommandType.CLEAR) {
                 commands.push({ k, cmd: "CLEAR", mask: "0x" + (I[i + CI_CLEAR_MASK] >>> 0).toString(16), color: [F[f], F[f + 1], F[f + 2], F[f + 3]].map(round) });
                 continue;

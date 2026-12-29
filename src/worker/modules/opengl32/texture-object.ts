@@ -8,7 +8,7 @@ import {
     GL_TEXTURE_CUBE_MAP_POSITIVE_X,
 } from "./constants";
 import { TEXTURE_FLAG } from "./glsl/helpers";
-import { isBlocks, texelBytes, type TexelLayout } from "./texel-layout";
+import { DEPTH_LAYOUT, isBlocks, texelBytes, type TexelLayout } from "./texel-layout";
 
 /** What a texture object is, and the place of its binding in a texture unit. */
 export const enum TextureTarget { D2 = 0, CUBE, D1, D3 }
@@ -164,13 +164,13 @@ export function keepTexels(snapshot: GLTextureObject, known: GLTextureObject | n
     return snapshot;
 }
 
-/** The renderer lost its copies. What only it had is gone and becomes black. */
+/** The renderer lost its copies. What only it had is gone: colours become black, and depth begins anew. */
 export function forgetTextures(textures: Iterable<GLTextureObject>): void {
     for (const texture of textures) {
         for (const image of texture.images) {
             if (!image) continue;
-            image.data ??= new Uint8Array(texelBytes(image.layout, image.width, image.height));
-            image.dirty = true;
+            if (image.layout !== DEPTH_LAYOUT) image.data ??= new Uint8Array(texelBytes(image.layout, image.width, image.height));
+            image.dirty = image.data !== null;
             image.version = nextTextureVersion();
         }
         texture.version = nextTextureVersion();

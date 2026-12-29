@@ -49,7 +49,7 @@ export interface GLFramePacket {
     readonly buffers: readonly number[];
     readonly programs: readonly GLProgramPacket[];
     readonly pipelines: readonly GLPipelinePacket[];
-    /** Where driver blocks are in `bytes`: the renderer puts in what depends on its target. */
+    /** Where the driver blocks of draws to the window are in `bytes`: the renderer puts in what depends on its size. */
     readonly driverBlocks: readonly number[];
     /** Gone after this batch, whose draws may still use them. */
     readonly removedBuffers: readonly number[];
@@ -197,14 +197,14 @@ export class GLFrameData {
         return at;
     }
 
-    /** Where a driver block with these values is: at `last` if they are the same there, -1 for no such place. */
-    driverBlock(values: Float32Array, length: number, last: number): number {
+    /** Where a driver block with these values is: at `last` if they are the same there, -1 for no such place. `incomplete`: the renderer adds to it. */
+    driverBlock(values: Float32Array, length: number, last: number, incomplete: boolean): number {
         let same = last >= 0;
         for (let i = 0; same && i < length; i++) same = this.floats[(last >>> 2) + i] === values[i];
         if (same) return last;
         const at = this.reserve(length * 4, UNIFORM_ALIGNMENT);
         this.floats.set(values.subarray(0, length), at >>> 2);
-        this.driverBlocks.push(at);
+        if (incomplete) this.driverBlocks.push(at);
         return at;
     }
 

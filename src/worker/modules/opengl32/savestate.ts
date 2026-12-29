@@ -8,11 +8,12 @@ import { pushF64 } from "./by-value";
 import { createOpenGLExecutor } from "./remote-executor";
 import {
     CMD_F32, CMD_I32, DEFAULT_TEXTURE_STORAGE_ID, LEGACY_CMD_F32, TEXTURE_UNITS, VERT_FLOATS, createMatrixStack, createTexCoord, createTextureGeneration,
-    createOpenGLContext, createTextureUnit, resetOpenGLContext,
+    createOpenGLContext, createTextureUnit, GLDrawCommandType, resetOpenGLContext,
     type GLDisplayList, type GLLightState, type GLListCommand, type GLMatrixStack,
     type GLTexGenState, type GLTextureGeneration, type GLTextureUnit, type OpenGLContext,
 } from "./context";
-import type { TexelLayout } from "./texel-layout";
+import { WINDOW_TARGET } from "./draw-target";
+import { DEPTH_LAYOUT, type TexelLayout } from "./texel-layout";
 import { createTexture, nextTextureVersion, TextureTarget, textureTargetOf, type GLTextureImage, type GLTextureObject, type GLTextureParameters } from "./texture-object";
 import type { GLCvaAttrib, GLCvaState } from "./client-arrays";
 import { floatsPerVertex, resumePrimitive } from "./immediate";
@@ -27,8 +28,8 @@ import { PROGRAM_MATRICES } from "./assembly-programs";
 import { ATTRIBUTE_NAMES, PIXEL_STORE_NAMES, type GLAttributeRecord, type GLAttributeStack, type GLClientAttributeRecord } from "./attribute-stack";
 import { createGLObjects, type GLObjects } from "./objects";
 import {
-    GL_ARRAY_POINTER_FIELDS, GL_ASSEMBLY_FIELDS, GL_ASSEMBLY_PROGRAM_FIELDS, GL_ASSEMBLY_TARGET_FIELDS, GL_BUFFER_FIELDS, GL_EXECUTABLE_FIELDS, GL_OBJECTS_FIELDS, GL_PROGRAM_FIELDS, GL_SHADER_FIELDS,
-    GL_VERTEX_ARRAY_FIELDS, objectsOfOldState, restoreObjects, saveObjects, withAssembly, withClientAttributes, withEveryFixedArray,
+    GL_ARRAY_POINTER_FIELDS, GL_ASSEMBLY_FIELDS, GL_ASSEMBLY_PROGRAM_FIELDS, GL_ASSEMBLY_TARGET_FIELDS, GL_ATTACHMENT_FIELDS, GL_BUFFER_FIELDS, GL_EXECUTABLE_FIELDS, GL_FRAMEBUFFER_FIELDS, GL_OBJECTS_FIELDS, GL_PROGRAM_FIELDS, GL_SHADER_FIELDS,
+    GL_VERTEX_ARRAY_FIELDS, objectsOfOldState, restoreObjects, saveObjects, withAssembly, withClientAttributes, withEveryFixedArray, withFramebuffers,
 } from "./savestate-objects";
 
 export const OPENGL_CONTEXT_FIELDS = {
@@ -38,7 +39,6 @@ export const OPENGL_CONTEXT_FIELDS = {
     presenter: "host",
     drawableDC: "save",
     offer: "save",
-    objects: "save",
     error: "save",
     matrixMode: "save",
     modelviewStack: "save",
@@ -128,6 +128,8 @@ export const OPENGL_CONTEXT_FIELDS = {
     clientActiveTextureUnit: "save",
     textureUnits: "save",
     textures: "save",
+    // Frame buffer objects refer to the textures.
+    objects: "save",
     nextTextureId: "save",
     clipPlanes: "save",
     renderMode: "save",
@@ -390,6 +392,8 @@ export const OPENGL32_SCHEMA = {
     light: GL_LIGHT_FIELDS,
     matrixStack: GL_MATRIX_STACK_FIELDS,
     objects: GL_OBJECTS_FIELDS,
+    framebuffer: GL_FRAMEBUFFER_FIELDS,
+    attachment: GL_ATTACHMENT_FIELDS,
     buffer: GL_BUFFER_FIELDS,
     vertexArray: GL_VERTEX_ARRAY_FIELDS,
     arrayPointer: GL_ARRAY_POINTER_FIELDS,
@@ -459,6 +463,12 @@ function withParameters(state: SaveValue, ...names: (keyof GLTextureParameters)[
     return { ...saved, context: { ...saved.context, textures } } as unknown as SaveValue;
 }
 
+/** Version 22 drew to the window only. */
+export function migrateWithoutFramebuffers(state: SaveValue): SaveValue {
+    const saved = state as unknown as OpenGLSavedState, { objects, drawBuffer, readBuffer } = saved.context;
+    return { ...saved, context: { ...saved.context, objects: withFramebuffers(objects, drawBuffer as number, readBuffer as number) } } as unknown as SaveValue;
+}
+
 /** Version 21 drew no quadrics, and gave new ones numbers that say something else in GLU: flat normals, and two that do not exist for their state. */
 export function migrateUndrawnQuadrics(state: SaveValue): SaveValue {
     const saved = state as unknown as OpenGLSavedState;
@@ -466,7 +476,7 @@ export function migrateUndrawnQuadrics(state: SaveValue): SaveValue {
         normals: normals === GLU_FLAT ? NEW_QUADRIC.normals : normals, texture, orientation: orientation === GLU_INSIDE ? orientation : NEW_QUADRIC.orientation,
         drawStyle: [GLU_POINT, GLU_LINE, GLU_SILHOUETTE].includes(drawStyle) ? drawStyle : NEW_QUADRIC.drawStyle,
     }]);
-    return { ...saved, glu: { ...saved.glu, quadrics } } as unknown as SaveValue;
+    return migrateWithoutFramebuffers({ ...saved, glu: { ...saved.glu, quadrics } } as unknown as SaveValue);
 }
 
 /** Version 19 had no attribute stacks, and none of the state that no draw reads. */
@@ -722,7 +732,7 @@ const CONTEXT_ENCODERS: Readonly<Record<string, Encoder>> = {
     programStacks: listOf(record(GL_MATRIX_STACK_FIELDS)),
     lights: listOf(record(GL_LIGHT_FIELDS)),
     textureUnits: listOf(record(GL_TEXTURE_UNIT_FIELDS)),
-    objects: value => saveObjects(value as GLObjects),
+    objects: (value, _where, _io, owner) => saveObjects(value as GLObjects, (owner as OpenGLContext).textures),
     textureGeneration: listOf(record(GL_TEXTURE_GENERATION_FIELDS, { coordinates: listOf(record(GL_TEXGEN_FIELDS)) })),
     cva: record(GL_CVA_FIELDS, { attribs: listOf(record(GL_CVA_ATTRIB_FIELDS)) }),
     textures: mapOf(record(GL_TEXTURE_FIELDS, { images: listOf((image, where, io, owner) => image ? encodeImage(image, where, io, owner) : null) })),
@@ -830,14 +840,18 @@ function restoreMap(saved: SaveValue, value: (v: SaveValue) => unknown): Map<unk
 
 function restoreTexture(saved: SaveValue, blob: RestoreContext["blob"]): GLTextureObject {
     const s = saved as Record<string, SaveValue>;
-    const images = (s.images as (Record<string, SaveValue> | null)[]).map((image): GLTextureImage | null => image && {
-        width: image.width as number,
-        height: image.height as number,
-        internalFormat: image.internalFormat as number,
-        layout: image.layout as TexelLayout,
-        data: decodePixels(image.data!, blob),
-        dirty: true,
-        version: nextTextureVersion(),
+    const images = (s.images as (Record<string, SaveValue> | null)[]).map((image): GLTextureImage | null => {
+        if (!image) return null;
+        const data = decodePixels(image.data!, blob);
+        return {
+            width: image.width as number,
+            height: image.height as number,
+            internalFormat: image.internalFormat as number,
+            layout: image.layout as TexelLayout,
+            data,
+            dirty: data !== null,
+            version: nextTextureVersion(),
+        };
     });
     return { ...createTexture(s.id as number, null), ...decodePlain({ ...s, images: null }) as object, images };
 }
@@ -903,6 +917,8 @@ export function restoreOpenGL(
                         floats = new Float32Array(bytes.buffer);
                     }
                     ctx.commands.restore(count, new Int32Array(i32.buffer), floats);
+                    const types = Array.from({ length: count }, (_, c) => ctx.commands.typeAt(c));
+                    if (!types.includes(GLDrawCommandType.TARGET)) ctx.commands.target = WINDOW_TARGET;
                 }
                 break;
             }
@@ -986,7 +1002,8 @@ export async function prepareOpenGL(ctx: OpenGLContext | null): Promise<void> {
         if (ctx.commands.textureChanges.list.length || ctx.frame.packet()) ctx.presenter?.flushForReadback();
         for (const texture of ctx.textures.values()) {
             for (const [index, image] of texture.images.entries()) {
-                if (!image || image.data) continue;
+                // A depth image comes back with the depth of a new one, like the depth of the window.
+                if (!image || image.data || image.layout === DEPTH_LAYOUT) continue;
                 ctx.presenter?.flushForReadback();
                 const data = await executor.readTexture(texture.id, index);
                 if (data?.length !== image.width * image.height * 4) throw new Error("OpenGL texture readback failed");

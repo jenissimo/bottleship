@@ -5,6 +5,7 @@
 
 import { GL_CONSTANT_ALPHA, GL_CONSTANT_COLOR } from "../../../modules/opengl32/constants";
 import { TOPOLOGIES, PipelineFlag, PipelineWord, unpackVertexInput } from "../../../modules/opengl32/pipeline-key";
+import { ColorFormat, OUTPUT_BITS } from "../../../modules/opengl32/draw-target";
 import { STIPPLE_ROWS, stippledShader, stippleName } from "../../../modules/opengl32/polygon-stipple";
 import { BUFFER_PADDING, FRAME_BYTES, KEPT_BYTES, UNIFORM_ALIGNMENT, type GLFramePacket, type GLProgramPacket } from "../../../modules/opengl32/frame-data";
 import {
@@ -20,9 +21,10 @@ import { RecentModules } from "../shared/shader-modules";
 import { mapBlendFactor, mapBlendOperation, mapCompareFunc, mapStencilOp } from "./gl-state-map";
 import { polygonOffsetDepthBias } from "./opengl-pipeline-factory";
 
-/** What the executor knows about the target of a batch. */
+/** What the executor knows about the window. Images are RGBA8, and as large as the program says. */
 export interface ProgramTarget {
     readonly format: GPUTextureFormat;
+    /** Of images as well. */
     readonly depthFormat: GPUTextureFormat;
     /** Guest pixels to rendered ones. */
     readonly scale: number;
@@ -47,7 +49,8 @@ interface RenderPipeline {
     pipeline: GPURenderPipeline | null;
     /** What `pipeline` was built for: the slope of a polygon offset grows with the picture, and a stipple pattern lies on the window. */
     scale: number;
-    height: number;
+    /** Null for an image, which has its lowest row first. */
+    height: number | null;
     format: GPUTextureFormat | null;
     /** What its blend factors read of glBlendColor. */
     readonly constant: BlendConstant;
@@ -323,7 +326,7 @@ export class ProgramRenderer {
         return picture;
     }
 
-    /** Where a pixel of the target is for the program. */
+    /** Where a pixel of the window is for the program. */
     private completeDriverBlocks({ bytes, driverBlocks }: GLFramePacket): void {
         const { scale, guestHeight } = this.target!, floats = new Float32Array(bytes.buffer, bytes.byteOffset, bytes.length >>> 2);
         for (const block of driverBlocks) {
@@ -362,17 +365,18 @@ export class ProgramRenderer {
     }
 
     private pipelineFor(known: RenderPipeline): GPURenderPipeline {
-        const { scale, format, guestHeight } = this.target!, { key } = known, stippled = (key[PipelineWord.FLAGS] & PipelineFlag.STIPPLED) !== 0;
+        const { scale: windowScale, format, guestHeight } = this.target!, { key } = known, stippled = (key[PipelineWord.FLAGS] & PipelineFlag.STIPPLED) !== 0;
+        const ofImage = (key[PipelineWord.FLAGS] & PipelineFlag.BOTTOM_UP) !== 0, scale = ofImage ? 1 : windowScale, height = ofImage ? null : guestHeight;
         if (known.pipeline && known.format === format && (known.scale === scale || !(key[PipelineWord.OFFSET_FACTOR] || stippled))
-            && (known.height === guestHeight || !stippled)) return known.pipeline;
+            && (known.height === height || !stippled)) return known.pipeline;
         known.scale = scale;
-        known.height = guestHeight;
+        known.height = height;
         known.format = format;
         return known.pipeline = this.device.createRenderPipeline(this.describe(known));
     }
 
-    private describe({ key, program: { packet, layout } }: RenderPipeline): GPURenderPipelineDescriptor {
-        const flags = key[PipelineWord.FLAGS];
+    private describe({ key, scale, height, program: { packet, layout } }: RenderPipeline): GPURenderPipelineDescriptor {
+        const flags = key[PipelineWord.FLAGS], bottomUp = (flags & PipelineFlag.BOTTOM_UP) !== 0;
         const floats = new Float32Array(key.buffer, key.byteOffset, key.length);
         let at = PipelineWord.LAYOUT as number;
         const buffers = Array.from({ length: key[PipelineWord.STREAMS] }, () => ({ arrayStride: key[at++], attributes: [] as GPUVertexAttribute[] }));
@@ -382,7 +386,7 @@ export class ProgramRenderer {
             return CLASS_NAMES[format.kind];
         });
         const values: Record<string, number> = {
-            bsYFlip: 1, bsZSign: flags & PipelineFlag.DEPTH_REVERSED ? -1 : 1, bsAlphaFunc: key[PipelineWord.ALPHA_FUNC],
+            bsYFlip: bottomUp ? -1 : 1, bsZSign: flags & PipelineFlag.DEPTH_REVERSED ? -1 : 1, bsAlphaFunc: key[PipelineWord.ALPHA_FUNC],
             bsTwoSided: flags & PipelineFlag.TWO_SIDED ? 1 : 0,
         };
         packet.textures.forEach((_, slot) => { values[`bsTex${slot}`] = key[at++]; });
@@ -400,7 +404,16 @@ export class ProgramRenderer {
             const plain = operation === "min" || operation === "max";
             return { operation, srcFactor: plain ? "one" : mapBlendFactor(key[word]), dstFactor: plain ? "one" : mapBlendFactor(key[word + 1]) };
         };
-        const { scale, guestHeight } = this.target!, stipple = flags & PipelineFlag.STIPPLED ? key.subarray(-STIPPLE_ROWS) : null;
+        const targets: (GPUColorTargetState | null)[] = [], last = (1 << OUTPUT_BITS) - 1;
+        for (let formats = key[PipelineWord.COLOR_FORMATS], masks = key[PipelineWord.COLOR_MASKS]; formats; formats >>>= OUTPUT_BITS, masks >>>= OUTPUT_BITS) {
+            targets.push((formats & last) === ColorFormat.NONE ? null : {
+                format: (formats & last) === ColorFormat.WINDOW ? this.target!.format : "rgba8unorm",
+                // Without an output of the shader the colour is undefined: it stays.
+                writeMask: packet.output === "float" ? masks & last : 0,
+                ...(flags & PipelineFlag.BLEND ? { blend: { color: blend(PipelineWord.BLEND_SRC_RGB), alpha: blend(PipelineWord.BLEND_SRC_ALPHA) } } : {}),
+            });
+        }
+        const stipple = flags & PipelineFlag.STIPPLED ? key.subarray(-STIPPLE_ROWS) : null;
         const topology = TOPOLOGIES[key[PipelineWord.TOPOLOGY]];
         const stripIndex = key[PipelineWord.STRIP_INDEX];
         const triangles = topology.startsWith("triangle");
@@ -409,27 +422,23 @@ export class ProgramRenderer {
             vertex: { module: shader(`vertex ${classes.join()}`, () => vertexModuleText(packet, classes)), entryPoint: "vertexMain", constants: constants(packet.vertex.overrides), buffers },
             fragment: {
                 module: stipple
-                    ? shader("stippled fragment", () => stippledShader(packet.fragment.text, stipple, scale, guestHeight), stippleName(stipple, scale, guestHeight))
+                    ? shader("stippled fragment", () => stippledShader(packet.fragment.text, stipple, scale, height), stippleName(stipple, scale, height))
                     : shader("fragment", () => packet.fragment.text),
                 entryPoint: "fragmentMain", constants: constants(packet.fragment.overrides),
-                targets: [{
-                    format: this.target!.format,
-                    // Without an output of the shader the colour is undefined: it stays.
-                    writeMask: packet.output === "float" ? flags & PipelineFlag.COLOR_MASK : 0,
-                    ...(flags & PipelineFlag.BLEND ? { blend: { color: blend(PipelineWord.BLEND_SRC_RGB), alpha: blend(PipelineWord.BLEND_SRC_ALPHA) } } : {}),
-                }],
+                targets,
             },
             primitive: {
-                topology, frontFace: flags & PipelineFlag.FRONT_CW ? "cw" : "ccw",
+                // The other row order turns every triangle around.
+                topology, frontFace: ((flags & PipelineFlag.FRONT_CW) !== 0) !== bottomUp ? "cw" : "ccw",
                 cullMode: flags & PipelineFlag.CULL_FRONT ? "front" : flags & PipelineFlag.CULL_BACK ? "back" : "none",
                 ...(stripIndex ? { stripIndexFormat: stripIndex === 2 ? "uint16" as const : "uint32" as const } : {}),
             },
-            depthStencil: {
+            depthStencil: key[PipelineWord.DEPTH_FORMAT] === 0 ? undefined : {
                 format: this.target!.depthFormat,
                 depthWriteEnabled: (flags & PipelineFlag.DEPTH_WRITE) !== 0,
                 depthCompare: flags & PipelineFlag.DEPTH_TEST ? mapCompareFunc(key[PipelineWord.DEPTH_FUNC]) : "always",
                 depthBias: triangles ? polygonOffsetDepthBias(floats[PipelineWord.OFFSET_UNITS]) : 0,
-                depthBiasSlopeScale: triangles ? floats[PipelineWord.OFFSET_FACTOR] * this.target!.scale : 0,
+                depthBiasSlopeScale: triangles ? floats[PipelineWord.OFFSET_FACTOR] * scale : 0,
                 stencilFront: stencil(PipelineWord.STENCIL_FUNC_FRONT), stencilBack: stencil(PipelineWord.STENCIL_FUNC_BACK),
                 stencilReadMask: key[PipelineWord.STENCIL_READ_MASK], stencilWriteMask: key[PipelineWord.STENCIL_WRITE_MASK],
             },

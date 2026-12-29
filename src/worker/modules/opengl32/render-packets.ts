@@ -1,5 +1,6 @@
 import type { WebGPUBackend } from "../../backends/webgpu/webgpu-backend";
 import { OpenGLBackendExecutor } from "../../backends/webgpu/opengl/opengl-backend-executor";
+import type { ReadbackRect } from "../../backends/webgpu/opengl/opengl-readback";
 import { GLCommandStream } from "./context";
 import type { GLTextureChange } from "./texture-changes";
 import { keepTexels, type GLTextureObject } from "./texture-object";
@@ -15,7 +16,7 @@ export type OpenGLPacket =
         changed: GLTextureObject[]; removed: number[]; resetTextures?: boolean;
         textureChanges?: { list: GLTextureChange[]; bases: Map<number, GLTextureObject> };
         programs?: GLFramePacket | null }
-    | { type: "texture-read"; id: number; index: number }
+    | { type: "texture-read"; id: number; index: number; part?: ReadbackRect }
     | { type: "read"; x: number; y: number; width: number; height: number }
     | { type: "seed"; rgba: Uint8Array; width: number; height: number }
     | { type: "drop" };
@@ -59,7 +60,7 @@ export async function replayOpenGLPacket(
         return { value: true, transfer: [] };
     }
     if (packet.type === "read" || packet.type === "texture-read") {
-        const rgba = packet.type === "texture-read" ? await executor.readTexture(packet.id, packet.index) : await executor.readPixels(packet.x, packet.y, packet.width, packet.height);
+        const rgba = packet.type === "texture-read" ? await executor.readTexture(packet.id, packet.index, packet.part) : await executor.readPixels(packet.x, packet.y, packet.width, packet.height);
         return { value: rgba, transfer: rgba?.buffer instanceof ArrayBuffer ? [rgba.buffer] : [] };
     }
 
