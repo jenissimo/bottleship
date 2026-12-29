@@ -51,7 +51,7 @@ import { registerCrtStringExports } from "./crt-string";
 import { registerCrtTextSearchExports, type CrtTextSearchState } from "./crt-text-search";
 import { registerCrtMbExports } from "./crt-mb";
 import { registerCrtSignalExports, NO_SIGNALS, type CrtSignalState, type CrtSignalStatics } from "./crt-signal";
-import { NARROW, readUnits, WIDE } from "./crt-text";
+import { readUnits, WIDE } from "./crt-text";
 import { registerLegacyCrtStringExports } from "./crt-legacy-strings";
 import { registerMsvcrtTimeLocaleExports } from "./msvcrt-time-locale";
 import { MsvcrtTimezoneState } from "./msvcrt-timezone";

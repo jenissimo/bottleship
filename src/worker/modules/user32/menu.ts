@@ -9,7 +9,7 @@ import { Logger, LogCategory } from '../../core/logger';
 import { Marshaler } from '../../core/memory/marshaler';
 import { windows } from './shared-state';
 import { findResourceInPE } from '../kernel32/resource';
-import { encodeAnsi, getAnsiCodePage, readAnsiFromGuest } from '../codepage-utils';
+import { encodeAnsi, readAnsiFromGuest } from '../codepage-utils';
 import { isValidUserAddress } from '../../core/memory/address-guard';
 import { System } from '../../core/system';
 
