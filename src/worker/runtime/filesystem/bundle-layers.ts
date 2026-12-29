@@ -1,10 +1,11 @@
 /** The content layers of a bundle at the start of the game (docs/wgb-layers.md). */
 import { resolveGameId } from "@bottleship/formats/wgb/container-id";
-import { joinGuestPath, readContentLayers, readPathFields, resolveLayers, type ContentLayer } from "@bottleship/formats/wgb/content-layers";
+import { joinGuestPath, resolveLayers, type ContentLayer } from "@bottleship/formats/wgb/content-layers";
 import { normalizeWgbZipPath } from "@bottleship/formats/wgb/layers";
 import { MAX_WGB_ENTRYPOINT_BYTES } from "@bottleship/formats/wgb/limits";
 import type { ZipEntry } from "@bottleship/formats/zip";
-import { storedPathReader, storedTextReader, type StoredTextReader } from "./stored-text";
+import { readBundleLayers } from "./bundle-names";
+import { storedTextReader } from "./stored-text";
 import { buildRomIndex, type WgbBundle } from "./wgb-loader";
 
 export interface BundleLayers {
@@ -21,26 +22,14 @@ const append = <T>(list: T[] | undefined, more: readonly T[] | undefined) => mor
 /** "C:\Game\game.cfg" of a manifest as a path in the bundle. */
 const bundlePath = (path: unknown) => typeof path === "string" ? path.replace(/^c:/i, "").replace(/[\\/]+/g, "/").replace(/^\//, "").toLowerCase() : "";
 
-/** Names in the bundle that were stored as Western letters become the ones of its code page (stored-text.ts). */
-function restoreBundleNames({ archive, manifest }: WgbBundle): StoredTextReader | undefined {
-    const read = storedPathReader(manifest.emulator?.codepage ?? 0);
-    if (!read) return;
-    archive.renameEntries(read);
-    readPathFields(manifest, ["entrypoint"], read);
-    readPathFields(manifest.emulator, ["workingDir", "createDirs", "cdPath", "deleteOnBoot", "ephemeral", "persist", "prefetch"], read);
-    for (const file of manifest.emulator?.writeFiles ?? []) file.path = read(file.path);
-    return read;
-}
-
 /**
  * Changes the bundle to what the chosen layers make of it, and refuses a choice that does not fit.
  * Without a choice the default layers are active. Without layers only the names can change.
  */
 export async function applyLayers(bundle: WgbBundle, chosen?: readonly string[]): Promise<void> {
     const { archive, manifest } = bundle, ownPage = manifest.emulator?.codepage;
-    const readPath = restoreBundleNames(bundle);
+    const layers = await readBundleLayers(archive, manifest);
     bundle.readStoredText = storedTextReader(ownPage ?? 0) ?? undefined;
-    const layers = await readContentLayers(archive, readPath);
     if (!layers.length && !chosen?.length) return;
     const romRoot = manifest.rom ?? "assets";
     const base = buildRomIndex(archive, romRoot);

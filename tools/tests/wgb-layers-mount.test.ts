@@ -174,8 +174,8 @@ describe("a Japanese bundle whose names were stored as Western letters", () => {
     const SAVE = "ゲーム\\データ\\セーブ.sav", japanese = "日本語";
     const layer = (more: object) => ({ title: "x", kind: "language", dir: inZip("ゲーム"), ...more });
     /** One layer was made from the names in the bundle, one with the right names. */
-    const bundled = () => buildZip(new Map([
-        ["manifest.json", json({ ...MANIFEST, entrypoint: inZip("rom/ゲーム/表示.exe"), emulator: { codepage: 932, createDirs: [western("C:/ゲーム/能力")], writeFiles: [{ path: western("C:/ゲーム/設定.ini"), text: "" }] } })],
+    const bundled = (more: object = {}) => buildZip(new Map([
+        ["manifest.json", json({ ...MANIFEST, entrypoint: inZip("rom/ゲーム/表示.exe"), emulator: { codepage: 932, createDirs: [western("C:/ゲーム/能力")], writeFiles: [{ path: western("C:/ゲーム/設定.ini"), text: "" }] }, ...more })],
         ["registry.json", json([])], [WGB_LAYERS_INDEX, encodeLayerIndex(undefined, ["old", "new", "en"])],
         [inZip("rom/ゲーム/表示.exe"), encode("MZ")], [inZip("rom/ゲーム/データ/本文.txt"), encode(japanese)],
         [layerMember("old"), json(layer({ id: "old", kind: "patch", replaces: { [inZip("データ/本文.txt")]: layerStamp({ uncompressedSize: 9, crc32: crc32(encode(japanese)) }) } }))],
@@ -209,6 +209,13 @@ describe("a Japanese bundle whose names were stored as Western letters", () => {
         await applyLayers({ ...game.bundle, layers: undefined }, []);
         expect(archive.listEntries().map(({ name }) => name)).toEqual(names);
         expect(manifest.emulator).toEqual(before.emulator);
+    });
+
+    test("the save folder keeps the name it has from the stored name of the program", async () => {
+        const nameless = { gameId: undefined, name: "" };
+        const { bundle } = await start(bundled(nameless));
+        expect(bundle.manifest.entrypoint).toBe("rom/ゲーム/表示.exe");
+        expect(resolveGameId(bundle.manifest)).toBe(resolveGameId({ ...nameless, entrypoint: inZip("rom/ゲーム/表示.exe") }));
     });
 
     test("a layer with a Western code page asks for the saves by their old names", async () => {
