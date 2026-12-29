@@ -16,6 +16,7 @@
 import { SplitEncoder, type SplitRefTable } from "./codec";
 import { SplitReplayer, canonicalAnswer, comparableAnswer, emptyReplayStats, type SplitReplayStats } from "./replay";
 import { Logger } from "../../core/logger";
+import { WBUF_PAYLOAD_MAX_BYTES } from "../../core/thunking/wbuf-format";
 import type { SplitQueryChannel } from "./remote-state";
 import type {
     SplitArgs, SplitDevice, SplitDispatcher, SplitEmit, SplitPostRecord, SplitProfile, SplitRemote, SplitTransform,
@@ -45,6 +46,9 @@ export interface SplitRecordStats {
 }
 
 export type SplitStats = SplitRecordStats & SplitReplayStats;
+
+/** Part size of a record that exceeds WBUF_PAYLOAD_MAX_BYTES. */
+const RECORD_PART_BYTES = 16 * 1024 * 1024;
 
 /** Queued bytes that are worth a message of their own. */
 const EARLY_SHIP_BYTES = 64 * 1024;
@@ -308,7 +312,7 @@ class SplitStream {
             return;
         }
         const bytes = enc.length + (tail === null ? 0 : tail.length);
-        if (!this.dispatcher.enqueuePayloadById(this.queueId, this.methodId(name), slot, 0, 0, enc.bytes, 0, enc.length, tail)) {
+        if (!this.enqueue(this.methodId(name), slot, enc.bytes, enc.length, tail)) {
             this.stats.encodeErrors[name] = (this.stats.encodeErrors[name] ?? 0) + 1;
             Logger.error(this.slotProfiles[slot]!.logCategory, `[split] queue rejected ${name} (${bytes} bytes)`);
             return;
@@ -324,6 +328,25 @@ class SplitStream {
         if (remote.presentBacklogWithin(depth)) return result;
         this.stats.frameGateParks++;
         return remote.waitForPresentBacklog(depth).then(() => result);
+    }
+
+    /** Queue one record. One larger than a queue payload (a 4096x4096 surface with depth and
+     *  stencil is 80 MiB) goes in parts, which the replayer joins before it decodes them. */
+    private enqueue(method: number, slot: number, head: Uint8Array, headBytes: number, tail: Uint8Array | null): boolean {
+        const total = headBytes + (tail === null ? 0 : tail.length);
+        if (total <= WBUF_PAYLOAD_MAX_BYTES) {
+            return this.dispatcher.enqueuePayloadById(this.queueId, method, slot, 0, 0, head, 0, headBytes, tail);
+        }
+        let at = 0;
+        for (const [src, length] of [[head, headBytes], [tail, total - headBytes]] as const) {
+            for (let offset = 0; src !== null && offset < length;) {
+                const bytes = Math.min(RECORD_PART_BYTES, length - offset);
+                if (!this.dispatcher.enqueuePayloadById(this.queueId, method, slot, total, at, src, offset, bytes)) return false;
+                offset += bytes;
+                at += bytes;
+            }
+        }
+        return true;
     }
 
     /** A nested call of a `nestedRecorded` method: it reaches the twin after the call it ran
