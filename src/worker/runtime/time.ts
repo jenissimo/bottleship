@@ -34,15 +34,7 @@ export class TimeService {
     }
 
     setMode(mode: TimeMode, nowMs?: number, unixMs?: number): void {
-        if (this.mode === "manual" && mode === "realtime") {
-            // The guest never sees time go back, so a wall clock behind the manual one would
-            // stand still until it had caught up.
-            const behind = Math.max(this.manualNowMs, this.lastReturnedMs) - this.wallMs();
-            if (behind > 0) {
-                this.settings++;
-                this.wallOffsetMs += behind;
-            }
-        }
+        if (this.mode === "manual" && mode === "realtime") this.goOnFrom(Math.max(this.manualNowMs, this.lastReturnedMs));
         this.mode = mode;
         if (mode === "manual") {
             if (nowMs !== undefined) {
@@ -56,6 +48,15 @@ export class TimeService {
             }
         }
         for (const wake of this.clockListeners) wake();
+    }
+
+    /** The guest never sees time go back, so a wall clock behind what it has seen would stand still until it had caught up. */
+    private goOnFrom(seenMs: number): void {
+        const behind = seenMs - this.wallMs();
+        // Less comes from rounding.
+        if (behind < 1) return;
+        this.settings++;
+        this.wallOffsetMs += behind;
     }
 
     setManualTime(nowMs: number, unixMs?: number): void {
@@ -272,6 +273,7 @@ export class TimeService {
         if (this.mode !== "manual" && currentMs < this.lastReturnedMs) {
             currentMs = this.lastReturnedMs;
             if (this.virtualTimeActive) this.virtualTimeMs = currentMs;
+            else this.goOnFrom(currentMs);
         }
 
         this.lastReturnedMs = currentMs;
