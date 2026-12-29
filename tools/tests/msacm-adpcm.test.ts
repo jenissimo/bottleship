@@ -392,7 +392,7 @@ describe("msacm32 GSM 6.10 decode", () => {
         view.setUint32(HDR + 12, SRC_DATA, true);
         view.setUint32(HDR + 16, GSM_BLOCK_BYTES - 1, true);
         expect(call("acmStreamConvert", has, HDR, 0)).toBe(MMSYSERR_NOERROR);
-        expect(view.getUint32(HDR + 20, true)).toBe(0);
+        expect(view.getUint32(HDR + 20, true)).toBe(GSM_BLOCK_BYTES - 1);
         expect(view.getUint32(HDR + 36, true)).toBe(0);
 
         const convert = (offset: number, length: number, block: number): void => {
@@ -405,6 +405,20 @@ describe("msacm32 GSM 6.10 decode", () => {
             const start = block * GSM_BLOCK_SAMPLES;
             expect(pcm).toEqual(Int16Array.from(expected.subarray(start, start + GSM_BLOCK_SAMPLES), x => x * 32768));
         };
+        // All whole blocks or none, as msgsm32.acm of Windows 11 has it. The decoder stays where it was.
+        const DONE = 0x10000;
+        for (const room of [PCM_BLOCK_BYTES * 2 - 2, PCM_BLOCK_BYTES, 2]) {
+            view.setUint32(HDR + 4, view.getUint32(HDR + 4, true) & ~DONE, true);
+            view.setUint32(HDR + 12, SRC_DATA, true);
+            view.setUint32(HDR + 16, data.length, true);
+            view.setUint32(HDR + 32, room, true);
+            mem.fill(0xee, DST_DATA, DST_DATA + PCM_BLOCK_BYTES * 2);
+            expect(call("acmStreamConvert", has, HDR, 0)).toBe(ACMERR_NOTPOSSIBLE);
+            expect([view.getUint32(HDR + 20, true), view.getUint32(HDR + 36, true), view.getUint32(HDR + 4, true) & DONE]).toEqual([0, 0, 0]);
+            expect(mem.subarray(DST_DATA, DST_DATA + PCM_BLOCK_BYTES * 2).every(b => b === 0xee)).toBe(true);
+        }
+        view.setUint32(HDR + 32, PCM_BLOCK_BYTES * 2, true);
+
         convert(0, data.length - 1, 0);
         expect(mem.slice(SRC_DATA, SRC_DATA + data.length)).toEqual(data);
         const saved = encodeValue(acm.captureSavestate() as unknown as SaveValue);

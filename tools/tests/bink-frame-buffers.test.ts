@@ -2,7 +2,8 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { videoEngine } from "../../src/video/video-engine";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import {
-    BFB, BINKFRAMEBUFFERS_SIZE, BinkPlane, bgraToBinkPlanes, binkPlaneGeometry, planeOffset,
+    BFB, BINKFRAMEBUFFERS_SIZE, BinkPlane, bgraToBinkPlanes, binkFrameBuffersNeed, binkOwnFrameBuffersBytes, binkPlaneGeometry,
+    planeOffset, writeBinkOwnFrameBuffers,
 } from "../../src/worker/modules/bink-frame-buffers";
 import {
     BINK_GET_KEY_CLOSEST, BINK_GET_KEY_NEXT, BINK_GET_KEY_NOT_EQUAL, BINK_GET_KEY_PREVIOUS, BINK_OPEN_ALPHA,
@@ -158,6 +159,41 @@ test("BGRA becomes limited-range BT.601 planes whose block padding repeats the e
         expect(row(2, y)).toEqual([128, 90, 90, 90, 90, 90, 90, 90, 1]);
         expect(row(3, y)).toEqual([200, 200, 40, 40, 40, 40, 40, 40, 1]);
     }
+});
+
+describe("Bink's own frame buffers", () => {
+    const u32 = (mem: Uint8Array, at: number) => new DataView(mem.buffer).getUint32(at, true);
+
+    test("are one block: the struct, then the planes of both sets, all black", () => {
+        // 20x12 needs a luma plane of 24x16 and chroma planes of 16x8.
+        const need = binkFrameBuffersNeed(20, 12, 12, false), at = 0x40, bytes = binkOwnFrameBuffersBytes(need);
+        expect(need).toEqual({ yWidth: 24, yHeight: 16, cWidth: 16, cHeight: 8, sets: 2, alpha: false });
+        const y = 32 * 16, c = 16 * 8;
+        expect(bytes).toBe(0x80 + 2 * (y + 2 * c));
+        const mem = new Uint8Array(at + bytes + 1).fill(0xee);
+        writeBinkOwnFrameBuffers(mem, at, need);
+        expect([mem[at - 1], mem[at + bytes]]).toEqual([0xee, 0xee]);
+        expect([0, 4, 8, 12, 16, 20].map(o => u32(mem, at + o))).toEqual([2, 24, 16, 16, 8, 0]);
+        let next = at + 0x80;
+        for (let set = 0; set < 2; set++) {
+            for (const [plane, size, pitch, black] of [[BinkPlane.Y, y, 32, 16], [BinkPlane.cR, c, 16, 128], [BinkPlane.cB, c, 16, 128]] as const) {
+                expect([0, 4, 8].map(o => u32(mem, at + planeOffset(set, plane) + o))).toEqual([1, next, pitch]);
+                expect(mem.subarray(next, next + size).every(b => b === black)).toBe(true);
+                next += size;
+            }
+            expect([0, 4, 8].map(o => u32(mem, at + planeOffset(set, BinkPlane.A) + o))).toEqual([0, 0, 0]);
+        }
+        expect(next).toBe(at + bytes);
+    });
+
+    test("have an alpha plane when the movie has one, and one set for a clip of one frame", () => {
+        const need = binkFrameBuffersNeed(16, 16, 1, true), mem = new Uint8Array(binkOwnFrameBuffersBytes(need)).fill(0xee);
+        expect(mem.length).toBe(0x80 + 2 * 16 * 16 + 2 * 16 * 8);
+        writeBinkOwnFrameBuffers(mem, 0, need);
+        const alpha = u32(mem, planeOffset(0, BinkPlane.A) + 4);
+        expect([u32(mem, 0), mem[alpha], alpha + 256]).toEqual([1, 255, mem.length]);
+        expect(mem.subarray(planeOffset(1, BinkPlane.Y), 0x78).every(b => b === 0)).toBe(true);
+    });
 });
 
 describe("Bink stream header", () => {

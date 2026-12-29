@@ -1,6 +1,5 @@
 import { beforeAll, expect, test } from "bun:test";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { fileURLToPath } from "node:url";
 import { createServer, type Socket as NativeSocket } from "node:net";
 import { createPublicLanServer as createLanServer } from "../../packages/lan/test/public-server";
 import { LanNetwork } from "../../src/worker/net/lan-network";
@@ -9,12 +8,10 @@ import { relayClientAgent } from "../../packages/lan/test/relay-client-agent";
 import { waitOn } from "./helpers/progress-wait";
 import { lanTraffic } from "./helpers/lan-progress";
 const relayAgent = relayClientAgent();
-import { buildNativeForTests } from "../../packages/lan/native/testing";
+import { buildNativeForTests, nativeTestHelper as executable, nativeTestProgram } from "../../packages/lan/native/testing";
 import { WsaSocketTable, WsaFailure, WSA, ipv4Address } from "../../src/worker/modules/wsa-network";
 
-const nativePath = fileURLToPath(new URL("../../packages/lan/native/", import.meta.url));
-const executable = nativePath + "build/socket-helper" + (process.platform === "win32" ? ".exe" : "");
-const peerExecutable = nativePath + "build/test-peer" + (process.platform === "win32" ? ".exe" : "");
+const peerExecutable = nativeTestProgram("test-peer");
 const until = waitOn(lanTraffic, { idleMs: 8000 });
 function code(fn: () => unknown): number {
     try { fn(); return 0; } catch (error) { if (error instanceof WsaFailure) return error.code; throw error; }

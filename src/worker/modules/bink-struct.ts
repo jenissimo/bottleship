@@ -9,7 +9,8 @@
  *   0.5a  W,H,Frames,FrameNum,           Rate,RateDiv,...  rects@0x30 num@0xB0
  *   0.8i  W,H,W,H,   Frames,FrameNum,Last,Rate,RateDiv,... rects@0x3C num@0xBC
  *   1.0f  W,H,Frames,FrameNum,Last,      Rate,RateDiv,...  rects@0x34 num@0xB4
- *   1.5a  as 1.0f, and so are 1.6g and 1.8i
+ *   1.5a  as 1.0f, and so is 1.6g
+ *   1.8i  as 1.0f, but FrameBuffers@0xB8 where those have the number of the current planes
  *   1.9i  FrameChangePercent after SndSize: rects@0x38 num@0xB8, FrameBuffers@0xBC
  *   1.99r NumRects moved in front of them:  num@0x3C rects@0x40, FrameBuffers@0xD0
  *
@@ -44,22 +45,25 @@ export interface BinkStructLayout {
     /** BINKRECT FrameRects[8] — {Left, Top, Width, Height}, 16 bytes each. */
     frameRects: number;
     numRects: number;
-    /** BINKFRAMEBUFFERS* BinkRegisterFrameBuffers stores. The export exists from 1.8 on; null
-     *  where no release that has it was read. */
+    /** BINKFRAMEBUFFERS* the frames are decoded into: Bink's own set, or the one that
+     *  BinkRegisterFrameBuffers stored. Null before 1.8, which has neither. */
     frameBuffers: number | null;
+    /** The set that BinkOpen allocated, once more: it stays when the program registers another
+     *  one, and programs read their planes from it. */
+    ownFrameBuffers: number | null;
 }
 
 /** Header fields, in declaration order — every release is the same set, shifted. */
-type BinkField = Exclude<keyof BinkStructLayout, 'id' | 'frameRects' | 'numRects' | 'frameBuffers'>;
+type BinkField = Exclude<keyof BinkStructLayout, 'id' | 'frameRects' | 'numRects' | 'frameBuffers' | 'ownFrameBuffers'>;
 
 /** Build a layout from the ordered field list; FrameRects and NumRects follow the last header
  *  field unless the release put them elsewhere. */
 function layout(
     id: string, fields: readonly BinkField[],
-    placed: Partial<Pick<BinkStructLayout, 'frameRects' | 'numRects' | 'frameBuffers'>> = {},
+    placed: Partial<Pick<BinkStructLayout, 'frameRects' | 'numRects' | 'frameBuffers' | 'ownFrameBuffers'>> = {},
 ): BinkStructLayout {
     const out = {
-        id, widthAlt: null, heightAlt: null, lastFrameNum: null, frameChangePercent: null, frameBuffers: null,
+        id, widthAlt: null, heightAlt: null, lastFrameNum: null, frameChangePercent: null, frameBuffers: null, ownFrameBuffers: null,
     } as unknown as BinkStructLayout;
     fields.forEach((name, i) => { (out as Record<BinkField, number | null>)[name] = i * 4; });
     out.frameRects = fields.length * 4;
@@ -84,15 +88,18 @@ const V1_FIELDS = [
     'width', 'height', 'frames', 'frameNum', 'lastFrameNum', 'frameRate', 'frameRateDiv', ...COMMON_TAIL,
 ] as const;
 
-/** Bink 1.0–1.8. */
-export const BINK_LAYOUT_V1 = layout('1.x', V1_FIELDS, { frameBuffers: 0xb8 });
+/** Bink 1.0–1.7. */
+export const BINK_LAYOUT_V1 = layout('1.x', V1_FIELDS);
+
+/** Bink 1.8. */
+export const BINK_LAYOUT_V18 = layout('1.8', V1_FIELDS, { frameBuffers: 0xb8, ownFrameBuffers: 0x384 });
 
 /** Bink 1.9. */
-export const BINK_LAYOUT_V19 = layout('1.9', [...V1_FIELDS, 'frameChangePercent'], { frameBuffers: 0xbc });
+export const BINK_LAYOUT_V19 = layout('1.9', [...V1_FIELDS, 'frameChangePercent'], { frameBuffers: 0xbc, ownFrameBuffers: 0x398 });
 
 /** Bink 1.99 — the dirty rects follow their count. */
 export const BINK_LAYOUT_V199 = layout('1.99', [...V1_FIELDS, 'frameChangePercent'],
-    { numRects: 0x3c, frameRects: 0x40, frameBuffers: 0xd0 });
+    { numRects: 0x3c, frameRects: 0x40, frameBuffers: 0xd0, ownFrameBuffers: 0x4e4 });
 
 /** Last resort when the shipped DLL carries no readable version at all (1.x is the long
  *  tail of releases). Picking it is a GUESS — callers must say so out loud. */
@@ -104,6 +111,7 @@ const BINK_VERSION_RE = /^\s*(\d+)\s*[.,]\s*(\d+)/;
 
 /** Layout for a major/minor pair, whatever it was read from. */
 export function binkLayoutFor(major: number, minor: number): BinkStructLayout {
+    if (major === 1 && minor === 8) return BINK_LAYOUT_V18;
     if (major === 1 && minor === 9) return BINK_LAYOUT_V19;
     // Two-digit minors are the later releases; 1.99r is the only one read.
     if (major === 1 && minor > 9) return BINK_LAYOUT_V199;
