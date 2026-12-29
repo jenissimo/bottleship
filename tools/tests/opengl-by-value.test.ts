@@ -145,8 +145,8 @@ test("the mode of texture coordinate generation is a number of the type of the f
     for (const [name, rest] of forms) {
         const r = openGLRig();
         r.call(name, S, MODE, ...rest(r, SPHERE_MAP));
-        expect([name, r.context().texGenS.mode, r.call("glGetError")]).toEqual([name, SPHERE_MAP, 0]);
+        expect([name, r.context().textureGeneration[0].coordinates[0].mode, r.call("glGetError")]).toEqual([name, SPHERE_MAP, 0]);
         r.call(name, S, MODE, ...rest(r, 0x1234));
-        expect([name, r.context().texGenS.mode, r.call("glGetError")]).toEqual([name, SPHERE_MAP, 0x500]);
+        expect([name, r.context().textureGeneration[0].coordinates[0].mode, r.call("glGetError")]).toEqual([name, SPHERE_MAP, 0x500]);
     }
 });

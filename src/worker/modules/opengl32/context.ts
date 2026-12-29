@@ -290,7 +290,8 @@ export class GLVertexArena {
 export const DEFAULT_TEXTURE_STORAGE_ID = 0x7FFFFF01;
 
 export interface GLTextureUnit {
-    enabled2d: boolean;
+    /** By TextureTarget, one bit for each that the fixed functions may read. */
+    enabled: number;
     /** Texture name by TextureTarget, 0 for the default texture object. */
     bound: number[];
     texEnvMode: number;
@@ -320,7 +321,7 @@ export const TEXTURE_UNITS = DEFAULT_LIMITS.MaxCombinedTextureImageUnits;
 
 export function createTextureUnit(): GLTextureUnit {
     return {
-        enabled2d: false,
+        enabled: 0,
         bound: new Array<number>(TEXTURE_TARGETS).fill(0),
         texEnvMode: GL_MODULATE,
         envColor: new Float32Array([0, 0, 0, 0]),
@@ -490,6 +491,12 @@ export interface GLTexGenState {
     mode: number;              // GL_OBJECT_LINEAR, GL_EYE_LINEAR, GL_SPHERE_MAP, etc.
     objectPlane: Float32Array; // 4 floats
     eyePlane: Float32Array;    // 4 floats, in eye space
+}
+
+export interface GLTextureGeneration {
+    /** One bit for each of s, t, r and q that is generated. */
+    enabled: number;
+    readonly coordinates: readonly GLTexGenState[];
 }
 
 // ---- Display list ----
@@ -772,11 +779,8 @@ export interface OpenGLContext {
     polygonOffsetFactor: number;
     polygonOffsetUnits: number;
 
-    // TexGen
-    texGenS: GLTexGenState;
-    texGenT: GLTexGenState;
-    texGenR: GLTexGenState;
-    texGenQ: GLTexGenState;
+    /** By texture unit, for those that have coordinates. */
+    textureGeneration: GLTextureGeneration[];
 }
 
 function copyMaterialColor(target: Float32Array, color: ArrayLike<number>): void {
@@ -848,11 +852,11 @@ function createLightDefault(index: number): GLLightState {
     };
 }
 
-function createTexGenState(objectPlane: [number, number, number, number]): GLTexGenState {
+export function createTextureGeneration(): GLTextureGeneration {
     return {
-        mode: GL_EYE_LINEAR,
-        objectPlane: new Float32Array(objectPlane),
-        eyePlane: new Float32Array(objectPlane),
+        enabled: 0,
+        coordinates: [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]].map(plane =>
+            ({ mode: GL_EYE_LINEAR, objectPlane: new Float32Array(plane), eyePlane: new Float32Array(plane) })),
     };
 }
 
@@ -1069,10 +1073,7 @@ export function createOpenGLContext(process: Process): OpenGLContext {
         polygonOffsetFactor: 0,
         polygonOffsetUnits: 0,
 
-        texGenS: createTexGenState([1, 0, 0, 0]),
-        texGenT: createTexGenState([0, 1, 0, 0]),
-        texGenR: createTexGenState([0, 0, 0, 0]),
-        texGenQ: createTexGenState([0, 0, 0, 0]),
+        textureGeneration: Array.from({ length: MAX_TEXTURE_COORDS }, createTextureGeneration),
     };
 
     return ctx;

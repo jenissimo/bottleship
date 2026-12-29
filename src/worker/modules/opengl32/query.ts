@@ -8,7 +8,6 @@ import {
     GL_DEPTH_RANGE, GL_DEPTH_TEST, GL_BLEND, GL_ALPHA_TEST, GL_CULL_FACE, GL_STENCIL_TEST, GL_DITHER, GL_COLOR_LOGIC_OP,
     GL_COLOR_MATERIAL, GL_NORMALIZE, GL_RESCALE_NORMAL, GL_POINT_SMOOTH, GL_LINE_SMOOTH, GL_POLYGON_SMOOTH, GL_LINE_STIPPLE, GL_POLYGON_STIPPLE,
     GL_POLYGON_OFFSET_POINT, GL_POLYGON_OFFSET_LINE, GL_POLYGON_OFFSET_FILL, GL_POLYGON_OFFSET_FACTOR, GL_POLYGON_OFFSET_UNITS,
-    GL_TEXTURE_1D, GL_TEXTURE_2D, GL_TEXTURE_3D, GL_TEXTURE_CUBE_MAP, GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T, GL_TEXTURE_GEN_R, GL_TEXTURE_GEN_Q,
     GL_MULTISAMPLE, GL_SAMPLE_ALPHA_TO_COVERAGE, GL_SAMPLE_COVERAGE, GL_CLIP_PLANE0, GL_CLIP_PLANE5, GL_LIGHT0,
     GL_VERTEX_ARRAY, GL_NORMAL_ARRAY, GL_COLOR_ARRAY, GL_TEXTURE_COORD_ARRAY, GL_SECONDARY_COLOR_ARRAY, GL_FOG_COORD_ARRAY,
     GL_CURRENT_COLOR, GL_CURRENT_NORMAL, GL_CURRENT_TEXTURE_COORDS, GL_CURRENT_SECONDARY_COLOR, GL_CURRENT_FOG_COORD, GL_DEPTH_CLEAR_VALUE, GL_STENCIL_CLEAR_VALUE,
@@ -58,6 +57,7 @@ import { blendStencilState } from "./blend-stencil";
 import { GL_MAX_TEXTURE_MAX_ANISOTROPY, GL_TEXTURE_MAX_ANISOTROPY } from "./extensions";
 import { boundObject, fail } from "./objects";
 import { isBlocks, texelBytes, type TexelLayout } from "./texel-layout";
+import { unitCapability } from "./texture-coordinates";
 import { imageTargetOf, sidesOf, TextureTarget, textureTargetOf, type GLTextureObject } from "./texture-object";
 import { Logger, LogCategory } from "../../core/logger";
 import { GL_PACK_ROW_LENGTH, GL_PACK_SKIP_PIXELS, GL_PACK_SKIP_ROWS } from "./constants";
@@ -178,8 +178,9 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
 
     /** What glEnable or glEnableClientState switches; null for any other name. */
     function enabled(cap: number): boolean | null {
+        const ofUnit = unitCapability(ctx, cap);
+        if (ofUnit !== null) return ofUnit;
         switch (cap) {
-            case GL_TEXTURE_2D: return ctx.textureUnits[ctx.activeTextureUnit].enabled2d;
             case GL_VERTEX_ARRAY: return ctx.vertexArray.enabled;
             case GL_NORMAL_ARRAY: return ctx.normalArray.enabled;
             case GL_COLOR_ARRAY: return ctx.colorArray.enabled;
@@ -191,8 +192,6 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
             case GL_BLEND: case GL_DITHER: case GL_INDEX_LOGIC_OP: case GL_COLOR_LOGIC_OP: case GL_AUTO_NORMAL:
             case GL_POINT_SMOOTH: case GL_LINE_SMOOTH: case GL_POLYGON_SMOOTH: case GL_LINE_STIPPLE: case GL_POLYGON_STIPPLE:
             case GL_POLYGON_OFFSET_POINT: case GL_POLYGON_OFFSET_LINE: case GL_POLYGON_OFFSET_FILL:
-            case GL_TEXTURE_1D: case GL_TEXTURE_3D: case GL_TEXTURE_CUBE_MAP:
-            case GL_TEXTURE_GEN_S: case GL_TEXTURE_GEN_T: case GL_TEXTURE_GEN_R: case GL_TEXTURE_GEN_Q:
             case GL_MULTISAMPLE: case GL_SAMPLE_ALPHA_TO_COVERAGE: case GL_SAMPLE_ALPHA_TO_ONE: case GL_SAMPLE_COVERAGE:
                 return ctx.enableFlags.has(cap);
             case GL_VERTEX_PROGRAM: case GL_FRAGMENT_PROGRAM: return hasAssemblyPrograms(ctx.offer) ? ctx.enableFlags.has(cap) : null;

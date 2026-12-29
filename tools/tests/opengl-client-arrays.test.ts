@@ -10,7 +10,7 @@ import {
     gatherVertices, decodeIndices, sequentialIndices, guestViews,
     cvaLock, cvaUnlock, createCvaState, VertexSpace, validateClientArrayRange,
 } from "../../src/worker/modules/opengl32/client-arrays";
-import { VERT_FLOATS, mat4Identity, type OpenGLContext } from "../../src/worker/modules/opengl32/context";
+import { createTextureGeneration, VERT_FLOATS, mat4Identity, type OpenGLContext } from "../../src/worker/modules/opengl32/context";
 import { createArrayExports } from "../../src/worker/modules/opengl32/arrays";
 import { createGLObjects } from "../../src/worker/modules/opengl32/objects";
 
@@ -51,6 +51,7 @@ function makeCtx(memBytes = 1 << 16) {
         currentTexCoord: [new Float32Array([0, 0, 0, 1]), new Float32Array([0, 0, 0, 1])],
         clientActiveTextureUnit: 0,
         enableFlags: new Set<number>(),
+        textureGeneration: [createTextureGeneration(), createTextureGeneration()],
         cva: createCvaState(),
         modelviewStack: stack(ident),
         projectionStack: stack(ident2),
@@ -546,7 +547,7 @@ describe("EXT_compiled_vertex_array cache", () => {
         const { ctx, mem } = makeCtx();
         setupPositions(ctx, mem, [1, 2]);
         ctx.projectionStack.stack[0].set([2, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
-        ctx.enableFlags.add(0x0C60); // GL_TEXTURE_GEN_S
+        ctx.textureGeneration[1].enabled = 1;
         cvaLock(ctx, 0, 2);
         const dst = new Float32Array(2 * VERT_FLOATS);
         expect(gatherVertices(ctx, sequentialIndices(0, 2), 2, dst, 0, true)).toBe(VertexSpace.OBJECT);

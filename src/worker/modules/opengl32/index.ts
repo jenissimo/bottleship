@@ -12,7 +12,7 @@ import { createMatrixExports } from "./matrix";
 import { createQueryExports } from "./query";
 import { createImmediateExports, registerWriteBufferGLFunctions } from "./immediate";
 import { createTextureExports } from "./texture";
-import { createTextureGenerationExports } from "./texture-generation";
+import { createTextureGenerationExports } from "./texture-coordinates";
 import { createWglExports, createWglState, resetWglState, wglSwapInterval, type WglState } from "./wgl";
 import { createListExports } from "./lists";
 import { isProxyImage, listRecorder } from "./list-recorder";
@@ -31,7 +31,7 @@ import { DRIVER_MODULE } from "./capabilities";
 import { savestateParticipants, savestatesEnabled } from "../../savestate/participant";
 import type { SaveValue } from "../../savestate/value-codec";
 import {
-    OPENGL32_SCHEMA, captureOpenGL, createRestoreDebt, migrateBakedLists, migrateSharedSides, migrateSingleImages, migrateSingleTarget, migrateTwoCoordinateSets,
+    OPENGL32_SCHEMA, captureOpenGL, createRestoreDebt, migrateBakedLists, migrateSharedGeneration, migrateSharedSides, migrateSingleImages, migrateSingleTarget, migrateTwoCoordinateSets,
     migrateWithoutAssembly, migrateWithoutObjects, migrateWithoutOffers, prepareOpenGL, restoreOpenGL, settleRestoreDebt,
     type OpenGLSavedState,
 } from "./savestate";
@@ -46,7 +46,7 @@ export class OpenGL32 implements IModule {
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'opengl32', version: 14, order: 59, covers: ['opengl32', 'glu32'], schema: OPENGL32_SCHEMA as unknown as SaveValue,
+            id: 'opengl32', version: 15, order: 59, covers: ['opengl32', 'glu32'], schema: OPENGL32_SCHEMA as unknown as SaveValue,
             migrations: {
                 4: { schemaHash: 'd6f14fb250731270', migrate: migrateWithoutOffers },
                 5: { schemaHash: '2ca1f5508ce65350', migrate: migrateWithoutOffers },
@@ -59,6 +59,7 @@ export class OpenGL32 implements IModule {
                 11: { schemaHash: 'f314dee905f5052d', migrate: migrateSingleTarget },
                 12: { schemaHash: 'dcdaf96f8bb64f75', migrate: migrateTwoCoordinateSets },
                 13: { schemaHash: 'ee5c1c14b12b1fea', migrate: migrateWithoutAssembly },
+                14: { schemaHash: '5f77778cdb2ff150', migrate: migrateSharedGeneration },
             },
             prepare: () => prepareOpenGL(this.context),
             capture: (io) => {

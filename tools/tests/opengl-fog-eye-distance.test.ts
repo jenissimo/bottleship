@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { transformFlatVerts } from "../../src/worker/modules/opengl32/immediate";
 import { gatherVertices, sequentialIndices, cvaLock, createCvaState, VertexSpace } from "../../src/worker/modules/opengl32/client-arrays";
-import { VERT_FLOATS, VERT_FOG_DIST, mat4Identity, type OpenGLContext } from "../../src/worker/modules/opengl32/context";
+import { createTextureGeneration, VERT_FLOATS, VERT_FOG_DIST, mat4Identity, type OpenGLContext } from "../../src/worker/modules/opengl32/context";
 import { OpenGLBackendExecutor } from "../../src/worker/backends/webgpu/opengl/opengl-backend-executor";
 import { probeOfflineWgslValidator, validateWgslOffline } from "../d3d9-parity/wgsl-validator";
 import { useProcessTestTimeout } from "./helpers/process-test-timeout";
@@ -27,7 +27,7 @@ function makeCtx(mv: number[], proj: number[]) {
         currentNormal: new Float32Array([0, 0, 1]),
         currentTexCoord: [new Float32Array(4), new Float32Array(4)],
         clientActiveTextureUnit: 0,
-        enableFlags: new Set<number>(),
+        enableFlags: new Set<number>(), textureGeneration: [createTextureGeneration(), createTextureGeneration()],
         cva: createCvaState(),
         modelviewStack: { stack: [m], top: 0, maxDepth: 32 },
         projectionStack: { stack: [p], top: 0, maxDepth: 32 },
