@@ -50,7 +50,7 @@ function setRasterPosition(ctx: OpenGLContext, x: number, y: number, z: number, 
     ctx.rasterPosY = ctx.viewportY + (cy / cw + 1) * 0.5 * ctx.viewportH;
     ctx.rasterPosZ = ctx.depthRangeNear + (cz / cw + 1) * 0.5 * (ctx.depthRangeFar - ctx.depthRangeNear);
     ctx.rasterPosW = cw;
-    ctx.rasterDistance = -eye[2];
+    ctx.rasterDistance = Math.abs(eye[2]);
     ctx.rasterIndex = ctx.currentIndex;
     takeColors(ctx, x, y, z, w);
     for (let i = 0; i < ctx.rasterTexCoord.length; i++) ctx.rasterTexCoord[i].set(ctx.currentTexCoord[i]);
