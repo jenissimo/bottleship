@@ -61,7 +61,9 @@ import { isBlocks, texelBytes, type TexelLayout } from "./texel-layout";
 import { unitCapability } from "./texture-coordinates";
 import { imageTargetOf, sidesOf, TextureTarget, textureTargetOf, type GLTextureObject } from "./texture-object";
 import { Logger, LogCategory } from "../../core/logger";
-import { GL_PACK_ROW_LENGTH, GL_PACK_SKIP_PIXELS, GL_PACK_SKIP_ROWS } from "./constants";
+import {
+    GL_PACK_LSB_FIRST, GL_PACK_ROW_LENGTH, GL_PACK_SKIP_PIXELS, GL_PACK_SKIP_ROWS, GL_PACK_SWAP_BYTES, GL_UNPACK_LSB_FIRST, GL_UNPACK_SWAP_BYTES,
+} from "./constants";
 
 const GL_RED_BITS = 0x0D52;
 const GL_GREEN_BITS = 0x0D53;
@@ -254,10 +256,14 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
             case GL_PROJECTION_STACK_DEPTH: return ctx.projectionStack.top + 1;
             case GL_TEXTURE_STACK_DEPTH: return ctx.textureStacks[ctx.activeTextureUnit].top + 1;
             case GL_COLOR_WRITEMASK: return [ctx.colorMaskR ? 1 : 0, ctx.colorMaskG ? 1 : 0, ctx.colorMaskB ? 1 : 0, ctx.colorMaskA ? 1 : 0];
+            case GL_UNPACK_SWAP_BYTES: return ctx.unpackSwapBytes ? 1 : 0;
+            case GL_UNPACK_LSB_FIRST: return ctx.unpackLsbFirst ? 1 : 0;
             case GL_UNPACK_ALIGNMENT: return ctx.unpackAlignment;
             case GL_UNPACK_ROW_LENGTH: return ctx.unpackRowLength;
             case GL_UNPACK_SKIP_PIXELS: return ctx.unpackSkipPixels;
             case GL_UNPACK_SKIP_ROWS: return ctx.unpackSkipRows;
+            case GL_PACK_SWAP_BYTES: return ctx.packSwapBytes ? 1 : 0;
+            case GL_PACK_LSB_FIRST: return ctx.packLsbFirst ? 1 : 0;
             case GL_PACK_ALIGNMENT: return ctx.packAlignment;
             case GL_PACK_ROW_LENGTH: return ctx.packRowLength;
             case GL_PACK_SKIP_PIXELS: return ctx.packSkipPixels;

@@ -651,10 +651,14 @@ export interface OpenGLContext {
     scissorW: number; scissorH: number;
 
     // Pixel store
+    unpackSwapBytes: boolean;
+    unpackLsbFirst: boolean;
     unpackAlignment: number;
     unpackRowLength: number;
     unpackSkipPixels: number;
     unpackSkipRows: number;
+    packSwapBytes: boolean;
+    packLsbFirst: boolean;
     packAlignment: number;
     packRowLength: number;
     packSkipPixels: number;
@@ -975,10 +979,14 @@ export function createOpenGLContext(process: Process): OpenGLContext {
 
         scissorX: 0, scissorY: 0, scissorW: 640, scissorH: 480,
 
+        unpackSwapBytes: false,
+        unpackLsbFirst: false,
         unpackAlignment: 4,
         unpackRowLength: 0,
         unpackSkipPixels: 0,
         unpackSkipRows: 0,
+        packSwapBytes: false,
+        packLsbFirst: false,
         packAlignment: 4,
         packRowLength: 0,
         packSkipPixels: 0,
