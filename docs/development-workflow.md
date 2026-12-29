@@ -182,7 +182,7 @@ you add or change.
      packages/lan/test/relay-client-agent.ts. Pinned census, shrink-only)
  28. bun tools/validate-test-isolation.ts         (a test owns its OS resources, so suites from several worktrees
      can run at once: no fixed listen/serve/bind port or spawned *_PORT, no fixed tmpdir path —
-     listen on port 0 and read the bound port back, mkdtemp; no port reused across sockets and no
+     listen on port 0 and read the bound port back, mkdtemp and delete it at the end; no port reused across sockets and no
      unprobed host interface — tools/tests/helpers/host-interfaces.ts. Pinned census, shrink-only)
  29. bun run gate:d3d9-capture                   (differential native-D3D9 capture. `report:d3d9-capture`
      is reporting-only and exits 0 for everything; this wrapper fails on an unreadable/invalid
