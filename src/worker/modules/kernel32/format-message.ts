@@ -4,6 +4,7 @@
  * FORMAT_MESSAGE_MAX_WIDTH_MASK line-break rule. Shared by the A and W entry points;
  * they differ only in how a %s insert reads its string.
  */
+import { decodeAnsi, textToBytes } from "../../core/memory/ansi-text";
 import { ArrayVaListReader, formatCLazy } from "../crt-format";
 
 export const FORMAT_MESSAGE_MAX_WIDTH_MASK = 0x000000ff;
@@ -11,6 +12,7 @@ export const FORMAT_MESSAGE_MAX_WIDTH_MASK = 0x000000ff;
 export interface MessageInsertSource {
     /** Insert slot `index` (0-based): one DWORD_PTR, whether from an array or a va_list. */
     readSlot(index: number): number;
+    /** For the narrow form it gives byte text (see ansi-text.ts). */
     readCString(addr: number, maxLen: number): string;
     readWString?: (addr: number, maxChars: number) => string;
     wide: boolean;
@@ -35,11 +37,13 @@ export function expandMessage(
     flags: { ignoreInserts: boolean; maxWidth: number },
     source: MessageInsertSource | null,
 ): string | null {
-    return expandMessageTemplate(template, flags, source && ((index, spec) =>
-        formatCLazy(`%${spec}`, new SlotReader(source, index), source.readCString, {
+    return expandMessageTemplate(template, flags, source && ((index, spec) => {
+        const text = formatCLazy(`%${spec}`, new SlotReader(source, index), source.readCString, {
             wide: source.wide,
             readWString: source.readWString,
-        })));
+        });
+        return source.wide ? text : decodeAnsi(textToBytes(text));
+    }));
 }
 
 /** The template language is common to both ABIs. Only the insert reader knows the slot size. */

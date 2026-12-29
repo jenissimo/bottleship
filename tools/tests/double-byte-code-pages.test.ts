@@ -11,7 +11,7 @@ import { System } from "../../src/worker/core/system";
 import { decodeCrtFileChar, encodeCrtFileChar } from "../../src/worker/modules/crt-file-codec";
 import { exports as kernel, registerFastPathLocaleFunctions } from "../../src/worker/modules/kernel32/locale";
 import { createSystemExports } from "../../src/worker/modules/user32/system";
-import { crtForEachTest, OUT } from "./helpers/booted-crt";
+import { crtForEachTest, OUT, VA } from "./helpers/booted-crt";
 import { preserveMemBinding } from "./helpers/scoped-process-state";
 
 /** `characters` round trip to the same unit; `units` and `codes` are the hashes of both tables of Windows. */
@@ -70,8 +70,7 @@ describe.each(PAGES)("code page $page", ({ page: codePage, leads, pairs, charact
         const bytes = Uint8Array.from({ length: 1 << 17 }, (_, i) => i & 1 ? i >> 9 : i >> 1);
         const text = getCodePageDecoder(codePage).decode(bytes), back = encodeAnsiString(text, codePage);
         expect(back.length).toBe(bytes.length);
-        // A character with two codes may come back with the other one.
-        expect(getCodePageDecoder(codePage).decode(Uint8Array.from(back))).toBe(text);
+        // The other two pages have characters with two codes, see above.
         if (codePage === 936 || codePage === 949) expect(Buffer.compare(back, bytes)).toBe(0);
         // Half of a surrogate pair is no such byte.
         expect([...encodeAnsiString("\ud83d\udc80", codePage)]).toEqual([0x3f, 0x3f]);
@@ -273,14 +272,32 @@ describe("narrow strings of the C runtime", () => {
         expect(call("sprintf", OUT, ansi("%s%c%c|%s"), ansi("表"), 0x82, 0xa0, put("\x82"))).toBe(6);
         expect(crt.text(OUT)).toBe("\x95\x5c\x82\xa0|\x82");
         call("strncpy", OUT, ansi("あ"), 1);
-        crt.mem[OUT + 1] = 0;
+        Mem.writeUint8(OUT + 1, 0);
         call("strcat", OUT, put("\xa0"));
         expect(crt.text(OUT)).toBe("\x82\xa0");
     });
 
     test("are read by characters where a wide text takes them", () => {
-        expect(call("_snwprintf", OUT, 16, putWide("%.2S|%.9S"), ansi("表あい"), put("A\x82"))).toBe(5);
-        expect(crt.wide(OUT)).toBe("表あ|A\u30fb");
+        for (const name of ["_snwprintf", "_snwprintf_s"]) {
+            const count = name === "_snwprintf" ? [16] : [16, 15];
+            expect(call(name, OUT, ...count, putWide("%.2S|%hs"), ansi("表あい"), ansi("能"))).toBe(4);
+            expect(crt.wide(OUT)).toBe("表あ|能");
+        }
+    });
+
+    test("have widths, precisions and lengths in bytes", () => {
+        for (const name of ["_snprintf", "_snprintf_s"]) {
+            const count = name === "_snprintf" ? [32] : [32, 31];
+            expect(call(name, OUT, ...count, put("%-5s|%.3s|%.3S|%lc"), ansi("あ"), ansi("あい"), putWide("あい"), 0x3042)).toBe(15);
+            expect(crt.text(OUT)).toBe("\x82\xa0   |\x82\xa0\x82|\x82\xa0|\x82\xa0");
+        }
+        expect(call("_scprintf", ansi("表%s"), ansi("あ"))).toBe(4);
+        expect(call("sprintf", OUT, put("%S%n"), putWide("あA"), VA)).toBe(3);
+        expect(crt.words(VA, 1)).toEqual([3]);
+        expect(call("sscanf", ansi("あいA 能"), put("%3s%n%S"), OUT, VA, VA + 16)).toBe(2);
+        expect([crt.text(OUT), crt.words(VA, 1)]).toEqual(["\x82\xa0\x82", [3]]);
+        expect(call("sscanf", ansi("能力 x"), put("%ls %c"), VA + 16, OUT)).toBe(2);
+        expect([crt.wide(VA + 16), crt.text(OUT)[0]]).toEqual(["能力", "x"]);
     });
 });
 

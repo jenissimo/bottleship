@@ -18,13 +18,13 @@ import { CI_X87_LEAVES, x87LeafThunk } from "./crt-math";
  *  @transient(constant table) */
 const CRTDLL_CI_EXPORTS: ReadonlySet<string> = new Set(["_CItan", "_CIatan2", "_CIpow"]);
 
-import { VaListReader, ArrayVaListReader, encodeAnsi, formatCLazy as formatCLazyShared, variadicArgs } from "./crt-format";
+import { VaListReader, ArrayVaListReader, encodeAnsi, formatCLazy, variadicArgs } from "./crt-format";
 import { countScanfConversions, scanfCore, scanfText } from "./crt-scanf";
 import { decimalFromText, integerFromText } from "./crt-number-text";
 import { getCodePageDecoder, getAnsiCodePage } from "./codepage-utils";
 import { EmulatorConfig } from "../core/emulator-config-manager";
 import { asBufferSource } from "../../dom-buffer";
-import { readAnsi } from "../core/memory/ansi-text";
+import { decodeAnsi, readAnsi, readAnsiBytes, readByteText, textToBytes } from "../core/memory/ansi-text";
 import { hypercallDataManager } from "../core/cpu/hypercall-data";
 import { LARGE_IO_TRACE_ENABLED, traceLargeRead } from "../core/diagnostics/large-io-trace";
 import { ensureNativeQsort } from "./crt-qsort";
@@ -454,37 +454,35 @@ export class Crtdll implements IModule {
             Mem.memmove(dest, src, scan.length + 1);
             return dest >>> 0;
         }
-        const value = this.readCString(src, scan ? scan.length : 0);
-        this.writeCString(dest, value);
+        this.appendBytes(dest, src, scan ? scan.length : 0);
         return dest >>> 0;
     }
 
     private strncpy(dest: number, src: number, count: number): number {
         const max = count >>> 0;
         if (!dest || max === 0) return dest >>> 0;
-        const value = this.readCString(src, max);
-        const bytes = encodeAnsi(value);
         const padded = new Uint8Array(max);
-        padded.set(bytes.subarray(0, Math.min(bytes.length, max)));
+        if (src) padded.set(readAnsiBytes(src, max) ?? []);
         Mem.writeBytes(dest, padded);
         return dest >>> 0;
     }
 
     private strcat(dest: number, src: number): number {
-        const destLen = this.strlen(dest);
-        const value = this.readCString(src, 0x100000);
-        this.writeCString(dest + destLen, value);
+        this.appendBytes(dest + this.strlen(dest), src, 0x100000);
         return dest >>> 0;
     }
 
     private strncat(dest: number, src: number, count: number): number {
-        const destLen = this.strlen(dest);
-        const max = count >>> 0;
-        const value = this.readCString(src, max);
-        const bytes = encodeAnsi(value);
-        Mem.writeBytes(dest + destLen, bytes);
-        Mem.writeBytes(dest + destLen + bytes.length, new Uint8Array([0]));
+        this.appendBytes(dest + this.strlen(dest), src, count >>> 0);
         return dest >>> 0;
+    }
+
+    /** At most `max` bytes of the string at `src`, and a terminator. */
+    private appendBytes(at: number, src: number, max: number): void {
+        if (!at) return;
+        const bytes = src && max ? readAnsiBytes(src, max) : null, terminated = new Uint8Array((bytes?.length ?? 0) + 1);
+        if (bytes) terminated.set(bytes);
+        Mem.writeBytes(at, terminated);
     }
 
     private strcmp(aPtr: number, bPtr: number): number {
@@ -557,11 +555,8 @@ export class Crtdll implements IModule {
     }
 
     private strdup(ptr: number): number {
-        const value = this.readCString(ptr, 0x100000);
-        const bytes = encodeAnsi(value + "\0");
-        const outPtr = this.malloc(bytes.length);
-        if (!outPtr) return 0;
-        Mem.writeBytes(outPtr, bytes);
+        const outPtr = this.malloc(this.strlen(ptr) + 1);
+        if (outPtr) this.appendBytes(outPtr, ptr, 0x100000);
         return outPtr >>> 0;
     }
 
@@ -611,19 +606,15 @@ export class Crtdll implements IModule {
 
     private printf(fmtPtr: number, reader: VaListReader | ArrayVaListReader): number {
         if (!fmtPtr) return -1;
-        const format = this.readCString(fmtPtr, 0x100000);
-        const text = this.formatCLazy(format, reader);
-        Logger.info(LogCategory.SYSTEM, `[CRT] ${text}`);
+        const text = this.formatNarrow(fmtPtr, reader);
+        Logger.info(LogCategory.SYSTEM, `[CRT] ${decodeAnsi(textToBytes(text))}`);
         return text.length;
     }
 
     private vsprintf(dest: number, fmtPtr: number, reader: VaListReader | ArrayVaListReader): number {
         if (!dest || !fmtPtr) return -1;
-        const format = this.readCString(fmtPtr, 0x100000);
-        const text = this.formatCLazy(format, reader);
-        const bytes = encodeAnsi(text);
-        Mem.writeBytes(dest, bytes);
-        Mem.writeBytes(dest + bytes.length, new Uint8Array([0]));
+        const text = this.formatNarrow(fmtPtr, reader);
+        Mem.writeBytes(dest, textToBytes(text + "\0"));
         return text.length;
     }
 
@@ -632,7 +623,7 @@ export class Crtdll implements IModule {
         // Delegate to the shared faithful scanf core (crt-scanf.ts) so crtdll and msvcrt behave
         // identically — width/'*'/length-modifiers/scansets/literal matching all handled there.
         const input = scanfText(inputPtr, 0x100000);
-        const format = this.readCString(fmtPtr, 0x100000);
+        const format = readByteText(fmtPtr, 0x100000);
         const targets = Array.from({ length: countScanfConversions(format) }, () => reader.nextUint32() >>> 0);
         const { assigned, eof } = scanfCore(input.text, format, targets, 0, false, input.more);
         return eof && assigned === 0 ? -1 : assigned;
@@ -643,10 +634,8 @@ export class Crtdll implements IModule {
         const max = count >>> 0;
         if (max === 0) return -1;
 
-        const format = this.readCString(fmtPtr, 0x100000);
         const reader = vaList ? new VaListReader(vaList) : new VaListReader(0);
-        const text = this.formatCLazy(format, reader);
-        const bytes = encodeAnsi(text);
+        const bytes = textToBytes(this.formatNarrow(fmtPtr, reader));
 
         if (bytes.length < max) {
             Mem.writeBytes(dest, bytes);
@@ -1185,9 +1174,9 @@ export class Crtdll implements IModule {
         return found >>> 0;
     }
 
-    /** Delegate to shared formatCLazy from crt-format.ts */
-    private formatCLazy(format: string, reader: VaListReader | ArrayVaListReader): string {
-        return formatCLazyShared(format, reader, (addr, max) => this.readCString(addr, max));
+    /** The byte text that the format at `fmtPtr` gives. */
+    private formatNarrow(fmtPtr: number, reader: VaListReader | ArrayVaListReader): string {
+        return formatCLazy(readByteText(fmtPtr, 0x100000), reader, readByteText);
     }
 
 

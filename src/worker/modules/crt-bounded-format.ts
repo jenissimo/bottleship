@@ -9,7 +9,8 @@ import { doubleBytePage } from "../core/double-byte-page";
 import { type ArrayVaListReader, formatCLazy, variadicArgs, VaListReader } from "./crt-format";
 import { CrtAccessFault, readCrtWString, withCrtAccessFault } from "./crt-checked-strings";
 import { readCrtUint8 } from "./crt-guest-access";
-import { clearCrtText, NARROW, readCrtCString, WIDE, writeCrtText, type CrtText } from "./crt-text";
+import { textToBytes } from "../core/memory/ansi-text";
+import { clearCrtText, NARROW, readCrtByteText, readCrtCString, WIDE, writeCrtText, type CrtText } from "./crt-text";
 
 interface BoundedFormatHost {
     setErrno(code: number): void;
@@ -33,9 +34,12 @@ function validSecureFormat(format: string): boolean {
     return true;
 }
 
+/** Text of the form as the formatter takes and gives it. */
+const readFormat = (form: CrtText, ptr: number): string => form === WIDE ? readCrtWString(ptr, MAX_FORMAT) : readCrtByteText(ptr, MAX_FORMAT);
+
 function formatUnits(form: CrtText, format: string, args: VaListReader | ArrayVaListReader): Uint8Array | Uint16Array {
-    return form.units(formatCLazy(format, args, readCrtCString,
-        { wide: form === WIDE, readWString: readCrtWString, readString: readCrtFormatString }));
+    if (form === WIDE) return WIDE.units(formatCLazy(format, args, readCrtCString, { wide: true, readString: readCrtFormatString }));
+    return textToBytes(formatCLazy(format, args, readCrtByteText, { readString: readNarrowFormatString }));
 }
 
 export function registerCrtBoundedFormatExports(exports: Record<string, ThunkImplementation>, host: BoundedFormatHost): void {
@@ -51,7 +55,7 @@ export function registerCrtBoundedFormatExports(exports: Record<string, ThunkImp
         const fmt = (a[counted ? 3 : 2] ?? 0) >>> 0;
         if (counted && !dst && !size && !count) return 0;
         if (!dst || !size || !fmt) { host.setErrno(EINVAL); return -1; }
-        const format = form.read(fmt, MAX_FORMAT);
+        const format = readFormat(form, fmt);
         if (!validSecureFormat(format)) {
             const fault = clearCrtText(ctx, mem, form, dst);
             if (fault) return fault;
@@ -75,7 +79,7 @@ export function registerCrtBoundedFormatExports(exports: Record<string, ThunkImp
     const conforming = (vaIndex: number) => withCrtAccessFault((ctx, mem, a) => {
         const dst = (a[0] ?? 0) >>> 0, count = (a[1] ?? 0) >>> 0, fmt = (a[2] ?? 0) >>> 0;
         if (!fmt || (!dst && count)) { host.setErrno(EINVAL); return -1; }
-        const units = formatUnits(WIDE, WIDE.read(fmt, MAX_FORMAT), argsFrom(ctx, a, vaIndex, true));
+        const units = formatUnits(WIDE, readFormat(WIDE, fmt), argsFrom(ctx, a, vaIndex, true));
         if (!dst) return units.length;
         if (!count) return -1;
         const fault = writeCrtText(ctx, mem, WIDE, dst, units.subarray(0, count - 1));
@@ -87,7 +91,7 @@ export function registerCrtBoundedFormatExports(exports: Record<string, ThunkImp
     const measure = (form: CrtText, vaList: boolean) => withCrtAccessFault((ctx, _mem, a) => {
         const fmt = (a[0] ?? 0) >>> 0;
         if (!fmt) { host.setErrno(EINVAL); return -1; }
-        return formatUnits(form, form.read(fmt, MAX_FORMAT), argsFrom(ctx, a, 1, vaList)).length;
+        return formatUnits(form, readFormat(form, fmt), argsFrom(ctx, a, 1, vaList)).length;
     });
 
     exports["sprintf_s"] = secure(NARROW, false, false);
@@ -107,6 +111,12 @@ export function registerCrtBoundedFormatExports(exports: Record<string, ThunkImp
 }
 
 /** A precision-limited string need not have a readable terminator past its output. */
+function readNarrowFormatString(ptr: number, wide: boolean, precision: number | null): string {
+    if (precision === 0) return "";
+    return wide ? readCrtWString(ptr, precision ?? 0x10000) : readCrtByteText(ptr, precision ?? 0x100000);
+}
+
+/** The same for a wide output. */
 function readCrtFormatString(ptr: number, wide: boolean, precision: number | null): string {
     if (precision === 0) return "";
     if (wide) return readCrtWString(ptr, precision === null ? 0x10000 : precision);

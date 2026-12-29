@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { EmulatorConfig } from "../../src/worker/core/emulator-config-manager";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import type { ThunkImplementation } from "../../src/worker/core/thunking/thunk-dispatcher";
-import { ArrayVaListReader, encodeAnsi, formatCLazy, type FormatCLazyOptions } from "../../src/worker/modules/crt-format";
+import { ArrayVaListReader, formatCLazy, type FormatCLazyOptions } from "../../src/worker/modules/crt-format";
 import type { PrintfDialect } from "../../src/worker/modules/crt-format-number";
 import { registerCrtBoundedFormatExports } from "../../src/worker/modules/crt-bounded-format";
 import { scanfCore, countScanfSlots } from "../../src/worker/modules/crt-scanf";
@@ -164,7 +164,8 @@ describe("the arguments of a printf call", () => {
         const before = config.ansiCodePage;
         try {
             config.ansiCodePage = 1251;
-            expect([...encodeAnsi(format("%c%c", [0xcf, 0xe8]))]).toEqual([0xcf, 0xe8]);
+            expect(format("%c%c", [0xcf, 0xe8])).toBe("\xcf\xe8");
+            expect(format("%C%c", [0xcf, 0x418], { wide: true })).toBe("\u041f\u0418");
         } finally { config.ansiCodePage = before; }
     });
 

@@ -28,6 +28,7 @@ export function decodeCrtFileChar(bytes: Uint8Array, codePage: number): number |
     if (s.length !== 1 || (s.charCodeAt(0) === 0xfffd && !(codePage === 65001 && bytes.length === 3 && bytes[0] === 0xef && bytes[1] === 0xbf && bytes[2] === 0xbd))) return null;
     return s.charCodeAt(0);
 }
+// @transient(a decoder without a stream state)
 const strictUtf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const reversePages = new Map<number, Map<number, Uint8Array>>();
 export function encodeCrtFileChar(ch: number, codePage: number): Uint8Array | null {

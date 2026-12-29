@@ -26,7 +26,7 @@ import {
 import { getCPU, getMemory } from "../core/thunking/thunk-utils";
 import { int64Argument, returnInt64 } from "./crt-int64";
 import { Marshaler } from "../core/memory/marshaler";
-import { VaListReader, ArrayVaListReader, ansiChar, encodeAnsi, formatCLazy, variadicArgs, variadicSlots } from "./crt-format";
+import { VaListReader, ArrayVaListReader, encodeAnsi, formatCLazy, variadicArgs, variadicSlots } from "./crt-format";
 import { withCrtAccessFault } from "./crt-checked-strings";
 import type { PrintfDialect } from "./crt-format-number";
 import { countScanfSlots, scanfCore, scanfText } from "./crt-scanf";
@@ -70,7 +70,7 @@ import { allocateCrtGuestData, crtGuestDataAddress, type CrtGuestDataField, CRT_
 import { registerCrtNumberTextExports } from "./crt-number-text";
 import { registerCrtVc8Exports } from "./crt-vc8";
 import { CTYPE_MASK } from "./crt-char-stubs";
-import { readAnsi } from "../core/memory/ansi-text";
+import { decodeAnsi, readAnsi, readAnsiBytes, readByteText, textToBytes } from "../core/memory/ansi-text";
 import { ensureNativeEHProlog } from "./crt-eh-prolog";
 import { TYPE_INFO_EXPORTS } from "../api/crt-cpp-exports";
 import { registerRttiExports } from "./crt-rtti";
@@ -2054,37 +2054,35 @@ export class Msvcrt implements IModule {
             Mem.memmove(dest, src, scan.length + 1);
             return dest >>> 0;
         }
-        const value = this.readCString(src, scan ? scan.length : 0);
-        this.writeCString(dest, value);
+        this.appendBytes(dest, src, scan ? scan.length : 0);
         return dest >>> 0;
     }
 
     private strncpy(dest: number, src: number, count: number): number {
         const max = count >>> 0;
         if (!dest || max === 0) return dest >>> 0;
-        const value = this.readCString(src, max);
-        const bytes = encodeAnsi(value);
         const padded = new Uint8Array(max);
-        padded.set(bytes.subarray(0, Math.min(bytes.length, max)));
+        if (src) padded.set(readAnsiBytes(src, max) ?? []);
         Mem.writeBytes(dest, padded);
         return dest >>> 0;
     }
 
     private strcat(dest: number, src: number): number {
-        const destLen = this.strlen(dest);
-        const value = this.readCString(src, 0x100000);
-        this.writeCString(dest + destLen, value);
+        this.appendBytes(dest + this.strlen(dest), src, 0x100000);
         return dest >>> 0;
     }
 
     private strncat(dest: number, src: number, count: number): number {
-        const destLen = this.strlen(dest);
-        const max = count >>> 0;
-        const value = this.readCString(src, max);
-        const bytes = encodeAnsi(value);
-        Mem.writeBytes(dest + destLen, bytes);
-        Mem.writeBytes(dest + destLen + bytes.length, new Uint8Array([0]));
+        this.appendBytes(dest + this.strlen(dest), src, count >>> 0);
         return dest >>> 0;
+    }
+
+    /** At most `max` bytes of the string at `src`, and a terminator. */
+    private appendBytes(at: number, src: number, max: number): void {
+        if (!at) return;
+        const bytes = src && max ? readAnsiBytes(src, max) : null, terminated = new Uint8Array((bytes?.length ?? 0) + 1);
+        if (bytes) terminated.set(bytes);
+        Mem.writeBytes(at, terminated);
     }
 
     private strcmp(aPtr: number, bPtr: number): number {
@@ -2123,11 +2121,8 @@ export class Msvcrt implements IModule {
     }
 
     private strdup(ptr: number): number {
-        const value = this.readCString(ptr, 0x100000);
-        const bytes = encodeAnsi(value + "\0");
-        const outPtr = this.malloc(bytes.length);
-        if (!outPtr) return 0;
-        Mem.writeBytes(outPtr, bytes);
+        const outPtr = this.malloc(this.strlen(ptr) + 1);
+        if (outPtr) this.appendBytes(outPtr, ptr, 0x100000);
         return outPtr >>> 0;
     }
 
@@ -2147,8 +2142,8 @@ export class Msvcrt implements IModule {
     private printf(fmtPtr: number, reader: VaListReader | ArrayVaListReader, wide = false): number {
         if (!fmtPtr) return -1;
         const text = wide ? this.formatWide(this.readWString(fmtPtr, Msvcrt.MAX_WIDE_SCAN_CHARS), reader)
-            : this.formatNarrow(this.readCString(fmtPtr, 0x100000), reader);
-        Logger.info(LogCategory.SYSTEM, `[CRT] ${text}`);
+            : this.formatNarrow(readByteText(fmtPtr, 0x100000), reader);
+        Logger.info(LogCategory.SYSTEM, `[CRT] ${wide ? text : decodeAnsi(textToBytes(text))}`);
         return text.length;
     }
 
@@ -2161,7 +2156,7 @@ export class Msvcrt implements IModule {
         const length = counted ? (args[1] ?? 0) >>> 0 : 0x100000;
         const input: { text: string; more?: () => string } = wide
             ? { text: this.readWString(inputPtr, Msvcrt.MAX_WIDE_SCAN_CHARS) } : scanfText(inputPtr, length);
-        const format = wide ? this.readWString(fmtPtr, Msvcrt.MAX_WIDE_SCAN_CHARS) : this.readCString(fmtPtr, 0x100000);
+        const format = wide ? this.readWString(fmtPtr, Msvcrt.MAX_WIDE_SCAN_CHARS) : readByteText(fmtPtr, 0x100000);
         const targets = variadicSlots(ctx, args, formatIndex + 1, countScanfSlots(format, secure));
         const { assigned, eof } = scanfCore(input.text, format, targets, formatIndex + 1, secure, input.more, wide);
         // C: EOF (-1) when input runs out before the first conversion; otherwise the assigned count.
@@ -2172,7 +2167,7 @@ export class Msvcrt implements IModule {
         const fmtPtr = args[formatIndex] ?? 0;
         const stream = this.fileStreams.get(filePtr);
         if (!stream || !fmtPtr) return -1; // EOF
-        const format = this.readCString(fmtPtr, 0x10000);
+        const format = readByteText(fmtPtr, 0x10000);
         const targets = variadicSlots(ctx, args, formatIndex + 1, countScanfSlots(format));
         this.flushGetcBuffer(filePtr, stream);
         const vfs = System.getInstance().fileSystem;
@@ -2181,11 +2176,11 @@ export class Msvcrt implements IModule {
         const CHUNK = 8192;
         const pushed = stream.ungetChar;
         const apply = (bytes: Uint8Array): number => {
-            let input = pushed >= 0 ? ansiChar(pushed) : "";
+            let input = pushed >= 0 ? String.fromCharCode(pushed) : "";
             // Text mode drops the CR of a CRLF and ends at Ctrl-Z.
             const dropped = (i: number): boolean => stream.text && bytes[i] === 0x0d && bytes[i + 1] === 0x0a;
             const end = stream.text ? bytes.indexOf(0x1a) : -1, length = end < 0 ? bytes.length : end;
-            for (let i = 0; i < length; i++) if (!dropped(i)) input += ansiChar(bytes[i]!);
+            for (let i = 0; i < length; i++) if (!dropped(i)) input += String.fromCharCode(bytes[i]!);
             const { assigned, consumed, eof, ended } = scanfCore(input, format, targets, formatIndex + 1);
             if (consumed > 0) stream.ungetChar = -1;
             let read = 0;
@@ -2765,11 +2760,12 @@ export class Msvcrt implements IModule {
         return 0;
     }
 
+    /** Takes and gives byte text. */
     private formatNarrow(format: string, reader: VaListReader | ArrayVaListReader, dialect?: PrintfDialect): string {
         return formatCLazy(
             format,
             reader,
-            (addr, maxLen) => this.readCString(addr, maxLen),
+            readByteText,
             { readWString: (addr, maxChars) => this.readWString(addr, maxChars), dialect }
         );
     }
@@ -3128,10 +3124,8 @@ export class Msvcrt implements IModule {
 
     private vsprintf(dest: number, fmtPtr: number, reader: VaListReader | ArrayVaListReader): number {
         if (!dest || !fmtPtr) return -1;
-        const text = this.formatNarrow(this.readCString(fmtPtr, 0x100000), reader);
-        const bytes = encodeAnsi(text);
-        Mem.writeBytes(dest, bytes);
-        Mem.writeBytes(dest + bytes.length, new Uint8Array([0]));
+        const text = this.formatNarrow(readByteText(fmtPtr, 0x100000), reader);
+        Mem.writeBytes(dest, textToBytes(text + "\0"));
         return text.length;
     }
 
@@ -3146,9 +3140,9 @@ export class Msvcrt implements IModule {
         if (!fmtPtr || (!dest && count)) { this.setErrno(22); return -1; } // EINVAL
         const text = wide
             ? this.formatWide(this.readWString(fmtPtr, Msvcrt.MAX_WIDE_SCAN_CHARS), reader)
-            : this.formatNarrow(this.readCString(fmtPtr, 0x100000), reader);
+            : this.formatNarrow(readByteText(fmtPtr, 0x100000), reader);
         if (wide) Logger.log(LogCategory.THUNK, `_vsnwprintf: len=${text.length} cap=${count} text=${JSON.stringify(text.slice(0, 512))}`);
-        const units = (wide ? WIDE : NARROW).units(text);
+        const units = wide ? WIDE.units(text) : textToBytes(text);
         if (!dest) return units.length;
         const kept = units.length < count ? units.length + 1 : count;
         const out = wide ? new Uint16Array(kept) : new Uint8Array(kept);
@@ -4224,9 +4218,9 @@ export class Msvcrt implements IModule {
     private fprintfCore(filePtr: number, fmtPtr: number, reader: VaListReader | ArrayVaListReader, dialect?: PrintfDialect): number | Promise<ThunkResult> {
         const stream = this.fileStreams.get(filePtr);
         if (!stream || !fmtPtr) return -1;
-        const text = this.formatNarrow(this.readCString(fmtPtr, 0x100000), reader, dialect);
+        const text = this.formatNarrow(readByteText(fmtPtr, 0x100000), reader, dialect);
         this.flushGetcBuffer(filePtr, stream);
-        return this.writeStream(stream, encodeAnsi(text), taken => taken < 0 ? -1 : text.length);
+        return this.writeStream(stream, textToBytes(text), taken => taken < 0 ? -1 : text.length);
     }
 
     // ==================== Character classification ====================
