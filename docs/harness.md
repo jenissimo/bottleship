@@ -134,6 +134,10 @@ end, and how many of its threads ran on the second processor; `<game>.sound.json
 same. Repeat a game that stopped or stood still with `--processors 1`: only what works there
 is a fault of the second processor.
 
+A game that ends before its time leaves `<game>.end.json` (report, faults, call stack, threads,
+log since the start) and `<game>-end.png`. Look at the picture before `end` first: the run presses
+Enter and Escape, and some main menus take that for "quit".
+
 A race between two threads may show once in a hundred runs. `--processors 2 --chaos` makes it
 common: both processors wait for a random moment wherever one tells the other something, and
 the threads change places every few milliseconds. The game runs slower then, so do not measure
