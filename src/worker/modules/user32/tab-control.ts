@@ -12,7 +12,7 @@
 import { Logger, LogCategory } from '../../core/logger';
 import { Marshaler } from '../../core/memory/marshaler';
 import { System } from '../../core/system';
-import { encodeAnsi } from '../codepage-utils';
+import { writeAnsiToGuest } from '../codepage-utils';
 import { gdiTextMetrics } from '../win32-text';
 import { WindowInfo, registerControlStatePurger, windows } from './shared-state';
 import { postNotify } from './control-notify';
@@ -530,10 +530,7 @@ function writeGuestText(
         v.setUint16(ptr + chars * 2, 0, true);
         return;
     }
-    const bytes = encodeAnsi(text);
-    const n = Math.min(bytes.length, cchMax - 1);
-    for (let i = 0; i < n; i++) mem[ptr + i] = bytes[i];
-    mem[ptr + n] = 0;
+    writeAnsiToGuest(mem, ptr, text, cchMax);
 }
 
 function readTabItem(

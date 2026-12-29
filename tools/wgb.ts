@@ -15,7 +15,7 @@
  *   bun tools/wgb.ts bake-aot <archive.wgb> <layer.zip> <out.wgb>  — attach a signed AOT layer
  *   bun tools/wgb.ts add-layer <archive.wgb> <folder> --id <id> --kind patch|mod|language — add a patch, mod or language
  *   bun tools/wgb.ts remove-layer <archive.wgb> <id>
- *   bun tools/wgb.ts layers   <archive.wgb>                        — list the layers and check them against the game
+ *   bun tools/wgb.ts layers   <archive.wgb> [<file.wgbl>...]       — list the layers and check them against the game
  *   bun tools/wgb.ts patch-manifest <archive.wgb> <json-path> <value> — set a single JSON path
  *   bun tools/wgb.ts processors <archive.wgb>                      — was the game made for several processors?
  *   bun tools/wgb.ts shaders  <archive.wgb> [[--replace] list.bin...] — what shaders it brings; add lists from `harness.ts shaders`
@@ -553,7 +553,7 @@ Usage:
   bun tools/wgb.ts bake-aot      <archive.wgb> <layer.zip> <out.wgb>
   bun tools/wgb.ts add-layer     <archive.wgb> <folder> --id <id> --kind patch|mod|language  — add a patch, mod or language (more options: call it without arguments)
   bun tools/wgb.ts remove-layer  <archive.wgb> <id>
-  bun tools/wgb.ts layers        <archive.wgb>                    — list the layers and check them against the game
+  bun tools/wgb.ts layers        <archive.wgb> [<file.wgbl>...]   — list the layers and check them against the game
   bun tools/wgb.ts manifest      <archive.wgb>
   bun tools/wgb.ts set-manifest  <archive.wgb> <manifest.json>
   bun tools/wgb.ts patch-manifest <archive.wgb> <json.path> <value>

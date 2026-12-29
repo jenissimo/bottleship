@@ -6,6 +6,7 @@ import { ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
 import { Logger, LogCategory } from '../../core/logger';
 import { System } from '../../core/system';
 import { Marshaler } from '../../core/memory/marshaler';
+import { decodeAnsi, withoutHalf } from '../../core/memory/ansi-text';
 import { loadBitmapFromPeResource } from '../kernel32/bitmap-extractor';
 import { loadIconFromPeResource } from '../kernel32/icon-extractor';
 import { resolveBitmapRgba, resolveIconRgba, resolveDib32RawAlphaRgba } from '../gdi32/bitmap-resolve';
@@ -269,21 +270,25 @@ export function registerWindowDrawingExports(exports: Record<string, ThunkImplem
         return 1; // TRUE
     };
 
-    exports['DrawTextExA'] = (ctx, mem, args) => {
-        const hdc = args[0];
-        const lpchText = args[1];
-        const cchText = args[2] | 0;
-        const lprc = args[3];
-        const format = args[4];
-        const lpdtp = args[5] >>> 0;
-
-        let text = Marshaler.readString(mem, lpchText);
-        if (cchText >= 0) text = text.substring(0, cchText);
-
-        Logger.verbose(LogCategory.USER32,
-            `DrawTextExA(0x${hdc.toString(16)}, fmt=0x${(format >>> 0).toString(16)}, "${text}")`);
-        return drawTextCommon(hdc, text, mem, lprc, format, lpdtp);
+    /** The text of DrawText: `count` bytes or units, or up to its zero. Half a character at the end is not drawn. */
+    const readDrawText = (mem: Uint8Array, ptr: number, count: number, wide: boolean): string => {
+        if (wide) {
+            const text = Marshaler.readWideString(mem, ptr);
+            return count >= 0 ? text.substring(0, count) : text;
+        }
+        if (count < 0 || !ptr) return Marshaler.readString(mem, ptr);
+        const zero = mem.subarray(ptr, ptr + count).indexOf(0);
+        return decodeAnsi(withoutHalf(mem.subarray(ptr, ptr + (zero < 0 ? count : zero))));
     };
+
+    const drawTextEx = (wide: boolean): ThunkImplementation => (_ctx, mem, args) => {
+        const hdc = args[0]!, format = args[4]!, text = readDrawText(mem, args[1]!, args[2]! | 0, wide);
+        Logger.verbose(LogCategory.USER32,
+            `DrawTextEx${wide ? 'W' : 'A'}(0x${hdc.toString(16)}, fmt=0x${(format >>> 0).toString(16)}, "${text}")`);
+        return drawTextCommon(hdc, text, mem, args[3]!, format, args[5]! >>> 0);
+    };
+    exports['DrawTextExA'] = drawTextEx(false);
+    exports['DrawTextExW'] = drawTextEx(true);
 
     exports['TabbedTextOutA'] = (ctx, mem, args) => {
         Logger.verbose(LogCategory.USER32, `TabbedTextOutA(...)`);
@@ -348,7 +353,6 @@ export function registerWindowDrawingExports(exports: Record<string, ThunkImplem
         return ok ? 1 : 0;
     };
 
-    exports['DrawTextExW'] = exports['DrawTextExA'];
     exports['TabbedTextOutW'] = (ctx, mem, args) => {
         Logger.verbose(LogCategory.USER32, `TabbedTextOutW(...)`);
         return args[1] | 0;
@@ -531,8 +535,7 @@ export function registerWindowDrawingExports(exports: Record<string, ThunkImplem
         const lpRect = args[3];
         const uFormat = args[4];
 
-        let text = Marshaler.readWideString(mem, lpString);
-        if (cchText >= 0) text = text.substring(0, cchText);
+        const text = readDrawText(mem, lpString, cchText, true);
 
         Logger.verbose(LogCategory.USER32,
             `DrawTextW(0x${hdc.toString(16)}, fmt=0x${(uFormat >>> 0).toString(16)}, "${text}")`);
@@ -546,8 +549,7 @@ export function registerWindowDrawingExports(exports: Record<string, ThunkImplem
         const lpRect = args[3];
         const uFormat = args[4];
 
-        let text = Marshaler.readString(mem, lpString);
-        if (cchText >= 0) text = text.substring(0, cchText);
+        const text = readDrawText(mem, lpString, cchText, false);
 
         Logger.verbose(LogCategory.USER32,
             `DrawTextA(0x${hdc.toString(16)}, fmt=0x${(uFormat >>> 0).toString(16)}, "${text}")`);

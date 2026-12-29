@@ -11,6 +11,8 @@
  * The container layout is owned by container-store.ts (worker), imported here for one source of truth.
  */
 import { BOTTLESHIP_ROOT, GAMES_DIR, PERSISTENT_DIRS } from "./worker/runtime/filesystem/container-store";
+import { removeAddedLayers } from "./wgb-library";
+import { layerFilesSize } from "./worker/runtime/filesystem/layer-files";
 import {
     SAVE_LIMITS, buildSaveArchive, collectPersistentFiles, readSaveArchive, restorePersistentFiles,
     type SaveLimits,
@@ -57,6 +59,8 @@ export interface GameStorageInfo {
 export interface CachedBundleInfo {
     key: string;
     bytes: number;
+    /** The part of `bytes` that the player has added: mods, patches and languages in files of their own. */
+    layerBytes: number;
 }
 
 async function opfsBottleship(create = false): Promise<FileSystemDirectoryHandle | null> {
@@ -136,7 +140,7 @@ export async function listGameStorage(): Promise<GameStorageInfo[]> {
     return out.sort((a, b) => b.totalBytes - a.totalBytes);
 }
 
-/** Sizes of cached ROM bundles (the shared wgb-cache), sorted largest first. */
+/** Sizes of cached ROM bundles (the shared wgb-cache) with the layer files beside them, sorted largest first. */
 export async function listCachedBundles(): Promise<CachedBundleInfo[]> {
     const bs = await opfsBottleship(false);
     if (!bs) return [];
@@ -145,7 +149,10 @@ export async function listCachedBundles(): Promise<CachedBundleInfo[]> {
     const out: CachedBundleInfo[] = [];
     for await (const [name, handle] of (cache as any).entries()) {
         if (handle.kind !== "file" || name === "_cache-lru.json") continue;
-        try { out.push({ key: name, bytes: (await (handle as FileSystemFileHandle).getFile()).size }); } catch { /* locked */ }
+        try {
+            const { size } = await (handle as FileSystemFileHandle).getFile(), layerBytes = await layerFilesSize(name);
+            out.push({ key: name, bytes: size + layerBytes, layerBytes });
+        } catch { /* locked */ }
     }
     return out.sort((a, b) => b.bytes - a.bytes);
 }
@@ -160,7 +167,7 @@ export async function evictGameContainer(containerDir: string): Promise<void> {
     } catch (e: any) { if (e?.name !== "NotFoundError") throw e; }
 }
 
-/** Delete a cached ROM bundle copy from wgb-cache. */
+/** Delete a cached ROM bundle copy from wgb-cache, and the layer files that lie on it. */
 export async function evictCachedBundle(key: string): Promise<void> {
     const bs = await opfsBottleship(false);
     if (!bs) return;
@@ -168,6 +175,7 @@ export async function evictCachedBundle(key: string): Promise<void> {
         const cache = await bs.getDirectoryHandle(WGB_CACHE_DIR);
         await cache.removeEntry(key);
     } catch (e: any) { if (e?.name !== "NotFoundError") throw e; }
+    await removeAddedLayers(key);
 }
 
 /**

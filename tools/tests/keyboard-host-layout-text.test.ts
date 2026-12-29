@@ -9,7 +9,7 @@ import { hardwareKeyText, hardwareKeyVk } from "../../src/app/hardware-key-vk";
 import { INPUT_BUFFER_SIZE, KEY_TEXT_NONE, KEY_TEXT_UNKNOWN } from "../../src/input/sab-layout";
 import { VirtualInputDevice } from "../../src/input/virtual-device";
 import { InputManager, vkToScanCode } from "../../src/worker/runtime/input/input-manager";
-import { keyDownChar, translateKeyMessage } from "../../src/worker/modules/user32/translate-message";
+import { keyDownChars, translateKeyMessage } from "../../src/worker/modules/user32/translate-message";
 import { createSystemExports } from "../../src/worker/modules/user32/system";
 import { System } from "../../src/worker/core/system";
 
@@ -42,7 +42,7 @@ function rig(physical = false) {
         device.commitNow();
         im.poll();
     };
-    const typed = (vk: number, shift = false): number => keyDownChar(im.getKeyDownText(vk), vk, shift, false);
+    const typed = (vk: number, shift = false): number => keyDownChars(im.getKeyDownText(vk), vk, shift, false, false)[0] ?? 0;
     return { device, im, press, release, typed };
 }
 

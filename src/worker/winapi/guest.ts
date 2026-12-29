@@ -3,9 +3,9 @@
  * works on plain numbers and knows neither register blocks nor stack frames: guest32.ts and
  * wwt/win64/shared.ts read the arguments, hand them over and return the result.
  */
-import { decodeAnsi } from "../core/memory/ansi-text";
+import { decodeAnsi, encodeAnsiWithin } from "../core/memory/ansi-text";
 import type { Scheduler } from "../core/scheduler/scheduler";
-import { decodeAnsiString, encodeAnsiString } from "../core/emulator-config-manager";
+import { decodeAnsiString } from "../core/emulator-config-manager";
 import { encodeAnsi } from "../modules/codepage-utils";
 import type { PointerSize } from "./struct";
 
@@ -174,10 +174,10 @@ export function encodeText(text: string, wide: boolean): Uint8Array {
     return bytes;
 }
 
-/** Zero-terminated text, cut where the buffer of `capacity` characters ends. Returns how many there are before the zero. */
+/** Zero-terminated text, cut where the buffer of `capacity` bytes or units ends, but not inside of a character. Returns how many there are before the zero. */
 export function writeText(memory: GuestMemory, address: number, capacity: number, text: string, wide: boolean, codePage?: number): number {
-    const ansi = wide ? undefined : codePage === undefined ? encodeAnsi(text) : encodeAnsiString(text, codePage);
-    const length = Math.min((ansi ?? text).length, capacity - 1);
+    const ansi = wide ? undefined : encodeAnsiWithin(text, capacity - 1, codePage);
+    const length = ansi && capacity > 0 ? ansi.length : Math.min(text.length, capacity - 1);
     if (length < 0 || !memory.usable(address, (length + 1) * (wide ? 2 : 1))) return 0;
     const to = memory.data();
     for (let i = 0; i <= length; ++i) {

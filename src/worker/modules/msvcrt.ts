@@ -31,7 +31,7 @@ import { withCrtAccessFault } from "./crt-checked-strings";
 import type { PrintfDialect } from "./crt-format-number";
 import { countScanfSlots, scanfCore, scanfText } from "./crt-scanf";
 import { getCodePageDecoder } from "./codepage-utils";
-import { characterType } from "./kernel32/locale";
+import { characterType } from "../core/character-tables";
 import { invalidateLocaleCache, retireLocaleStubTable } from "./kernel32/locale-data";
 import { retireMbwcStubTable } from "./kernel32/codepage-lut";
 import { EmulatorConfig, isSingleByteCodePage } from "../core/emulator-config-manager";
@@ -88,6 +88,9 @@ import type { SaveValue } from "../savestate/value-codec";
 /** Priming value for fgetsLoop — a generator's first next() discards its argument. */
 // @transient(empty constant)
 const EMPTY_BYTES = new Uint8Array(0);
+
+/** Where the table of the runtime has another CT_CTYPE1 than GetStringTypeW of today. */
+const WIDE_TYPES: Readonly<Record<number, number>> = { 0x85: 0x20, 0xaa: 0x10, 0xad: 0x10, 0xb5: 0x10, 0xba: 0x10 };
 
 /** State behind one FILE* token (see fileStreams). */
 interface MsvcrtFileStream {
@@ -986,7 +989,7 @@ export class Msvcrt implements IModule {
         exports["iscntrl"] = (ctx, mem, args) => this.ischartype(args[0] ?? 0, CTYPE_MASK.iscntrl);
         exports["isxdigit"] = (ctx, mem, args) => this.ischartype(args[0] ?? 0, CTYPE_MASK.isxdigit);
         exports["isleadbyte"] = () => 0;
-        const wideType = (unit: number, mask: number): number => ((unit & 0xffff) === 0xffff ? 0 : characterType(unit) & mask);
+        const wideType = (unit: number, mask: number): number => ((unit & 0xffff) === 0xffff ? 0 : (WIDE_TYPES[unit & 0xffff] ?? characterType(unit)) & mask);
         for (const [name, mask] of Object.entries(CTYPE_MASK)) exports[`isw${name.slice(2)}`] = (ctx, mem, args) => wideType(args[0] ?? 0, mask);
         exports["iswctype"] = (ctx, mem, args) => wideType(args[0] ?? 0, args[1] ?? 0);
         exports["__isascii"] = (ctx, mem, args) => ((args[0] ?? 0) >>> 0 < 0x80 ? 1 : 0);

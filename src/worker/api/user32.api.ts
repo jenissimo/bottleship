@@ -353,6 +353,7 @@ export const user32Module: ModuleDescriptor = {
         makeFunc("CharPrevA", 2),
         makeFunc("CharPrevW", 2),
         makeFunc("CharUpperBuffA", 2),
+    makeFunc("CharUpperBuffW", 2),
         // Additional user32 imports from newer runtimes/launchers
         makeFunc("PaintDesktop", 1),
         makeFunc("TabbedTextOutW", 8),
@@ -472,9 +473,15 @@ export const user32Module: ModuleDescriptor = {
         makeFunc("SetParent", 2),
         // String functions
         makeFunc("CharLowerBuffA", 2),
+    makeFunc("CharLowerBuffW", 2),
         makeFunc("CharToOemBuffA", 3),
+    makeFunc("CharToOemBuffW", 3),
+    makeFunc("OemToCharBuffA", 3),
+    makeFunc("OemToCharBuffW", 3),
         makeFunc("CharToOemA", 2),
+    makeFunc("CharToOemW", 2),
         makeFunc("OemToCharA", 2),
+    makeFunc("OemToCharW", 2),
         makeFunc("SwapMouseButton", 1),
         // Mouse tracking
         makeFunc("TrackMouseEvent", 1),

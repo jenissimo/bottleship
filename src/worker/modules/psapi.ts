@@ -5,7 +5,7 @@ import { Mem } from "../core/memory/mem-accessor";
 import { System } from "../core/system";
 import { LoadedPEModule } from "../core/module-registry";
 import { Logger, LogCategory } from "../core/logger";
-import { encodeAnsi } from "./codepage-utils";
+import { encodeAnsiWithin } from "../core/memory/ansi-text";
 import { getVirtualProcessManager, VIRTUAL_CURRENT_PROCESS_ID } from "./kernel32/process/virtual-process-manager";
 
 /**
@@ -50,9 +50,8 @@ function baseNameOf(mod: LoadedPEModule): string {
 /** Shared A/W tail of GetModuleBaseName / GetModuleFileNameEx: copy, truncate, count. */
 function writeAnsi(text: string, ptr: number, nSize: number): number {
     if (!ptr || nSize === 0) return 0;
-    const bytes = encodeAnsi(text);
-    const copied = Math.min(bytes.length, nSize - 1);
-    if (Mem.writeBytes(ptr, bytes.subarray(0, copied)) !== copied) return 0;
+    const bytes = encodeAnsiWithin(text, nSize - 1), copied = bytes.length;
+    if (Mem.writeBytes(ptr, bytes) !== copied) return 0;
     if (!Mem.writeUint8(ptr + copied, 0)) return 0;
     return copied;
 }

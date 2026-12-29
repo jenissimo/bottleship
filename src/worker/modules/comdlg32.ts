@@ -10,6 +10,7 @@ import { Process } from "../core/process";
 import { ThunkImplementation } from "../core/thunking/thunk-dispatcher";
 import { Logger, LogCategory } from "../core/logger";
 import { Marshaler } from "../core/memory/marshaler";
+import { encodeAnsi } from "./codepage-utils";
 import { savestateParticipants, savestatesEnabled, stateKeys, type FieldPolicy } from "../savestate/participant";
 import { CaptureRefusal } from "../savestate/object-codecs";
 import type { SaveValue } from "../savestate/value-codec";
@@ -77,11 +78,10 @@ export class Comdlg32 implements IModule {
             const fullPath = Marshaler.readString(mem, lpszFile);
             const filename = fullPath.split(/[/\\]/).pop() || "";
 
-            // Copy filename to buffer (without extension if cbBuf is small)
-            const toCopy = filename.substring(0, Math.min(filename.length, cbBuf - 1));
-            Marshaler.writeString(mem, lpszTitle, toCopy);
-
-            Logger.verbose(LogCategory.SYSTEM, `GetFileTitleA: "${fullPath}" -> "${toCopy}"`);
+            const required = encodeAnsi(filename).length + 1;
+            Logger.verbose(LogCategory.SYSTEM, `GetFileTitleA: "${fullPath}" -> "${filename}" (${required} of ${cbBuf} bytes)`);
+            if (cbBuf < required) return required;
+            Marshaler.writeString(mem, lpszTitle, filename);
             return 0; // Success
         };
 
@@ -98,10 +98,9 @@ export class Comdlg32 implements IModule {
             const fullPath = Marshaler.readWideString(mem, lpszFile);
             const filename = fullPath.split(/[/\\]/).pop() || "";
 
-            const toCopy = filename.substring(0, Math.min(filename.length, cbBuf - 1));
-            Marshaler.writeWideString(mem, lpszTitle, toCopy);
-
-            Logger.verbose(LogCategory.SYSTEM, `GetFileTitleW: "${fullPath}" -> "${toCopy}"`);
+            Logger.verbose(LogCategory.SYSTEM, `GetFileTitleW: "${fullPath}" -> "${filename}" (of ${cbBuf})`);
+            if (cbBuf <= filename.length) return filename.length + 1;
+            Marshaler.writeWideString(mem, lpszTitle, filename);
             return 0; // Success
         };
 

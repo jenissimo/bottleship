@@ -5,6 +5,7 @@
 import type { ThunkImplementation, ThunkResult, X86Context } from '../../core/thunking/thunk-dispatcher';
 import { System } from '../../core/system';
 import { Marshaler } from '../../core/memory/marshaler';
+import { wholeAnsi } from '../../core/memory/ansi-text';
 import { Mem } from '../../core/memory/mem-accessor';
 import { Logger, LogCategory } from '../../core/logger';
 import { EmulatorConfig, decodeAnsiString, encodeAnsiString } from '../../core/emulator-config-manager';
@@ -139,7 +140,7 @@ function formatByLcidA(fn: Formatter, mem: Uint8Array, args: number[]): number {
     const encoded = encodeAnsiString(result.text + '\0', cp);
     if (len === 0) return encoded.length;
     if (encoded.length > len) {
-        Mem.writeBytes(buf, encoded.subarray(0, len));
+        Mem.writeBytes(buf, encoded.subarray(0, wholeAnsi(encoded, len, cp)));
         setLastError(ERROR_INSUFFICIENT_BUFFER);
         return 0;
     }

@@ -195,6 +195,12 @@ export async function attachAotLayer(base: ZipArchive, romRoot: string, sidecar:
     return aotLayerSources(sidecar, layer, await contentLayerIds(base));
 }
 
+/** A file of the archive as a path on the guest's drive C:, undefined when it is no file of the game. */
+export function guestPathOf(name: string, romRoot: string): string | undefined {
+    const root = normalizeWgbZipPath(romRoot).replace(/\/*$/, "/"), path = normalizeWgbZipPath(name);
+    return path.toLowerCase().startsWith(root.toLowerCase()) ? path.slice(root.length) : undefined;
+}
+
 /** The files of the bundle itself, by guest path as spelled in the archive. */
 export function guestFiles(archive: ZipArchive, romRoot: string): Map<string, ZipEntry> {
     const root = normalizeWgbZipPath(romRoot);

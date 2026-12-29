@@ -11,12 +11,13 @@ import {
     insertLayer, layerMember, markRequired, parseContentLayer, readContentLayers, resolveLayers, switchLayer, wantedLayers,
     type ContentLayer, type FileStamp, type LayerFile, type LoadedLayer,
 } from "@bottleship/formats/wgb/content-layers";
+import { guessPlace, layerIdFor, ownWindowsDlls } from "@bottleship/formats/wgb/layer-build";
 import {
-    aotEntryName, aotSigningBytes, encodeLayerIndex, guestFiles, readAotLayer, wgbAotCatalogId, wgbLayerBaseId, wgbLayerHash, WGB_LAYERS_INDEX,
+    aotEntryName, aotSigningBytes, encodeLayerIndex, guestFiles, readAotLayer, wgbAotCatalogId, wgbLayerBaseId, wgbLayerHash, WGB_LAYER_ID, WGB_LAYERS_INDEX,
     type WgbAotLayer,
 } from "@bottleship/formats/wgb/layers";
 import { buildZip } from "@bottleship/formats/wgb/zip-build";
-import { BufferSource, ZipArchive } from "@bottleship/formats/zip";
+import { BlobSource, BufferSource, ZipArchive } from "@bottleship/formats/zip";
 import { MemoryFolder } from "../../src/worker/runtime/filesystem/memory-opfs";
 import { RegistryStore } from "../../src/worker/runtime/filesystem/registry";
 import { finalizeBundle } from "../../src/worker/runtime/filesystem/wgb-build";
@@ -142,6 +143,39 @@ test("layers are applied as patches, mods, languages, and after what they need",
     order = order.filter(({ layer }) => layer.id !== "p1");
     add(layer("p1", "patch", {}));
     expect(order.map(({ layer }) => layer.id)).toEqual(["p1", "p2", "mod", "fix", "ru"]);
+});
+
+describe("the place that a mod is given", () => {
+    const game = (...paths: string[]) => new Map(paths.map(path => [path.toLowerCase(), { path, file: file(1) }]));
+    const HL = game("Half-Life/hl.exe", "Half-Life/valve/liblist.gam", "Half-Life/valve/maps/c1a0.bsp", "Half-Life/valve/sound/x.wav");
+    const UT = game("UT/System/UT.exe", "UT/System/Core.u", "UT/Maps/a.ut2", "UT/Textures/a.utx", "UT/Help/readme.txt");
+
+    test.each([
+        ["files with namesakes in the game", UT, "UT/System/UT.exe", ["system/core.u", "maps/new.ut2"], { from: "", dir: "UT" }],
+        ["new files in folders of the game", UT, "UT/System/UT.exe", ["Maps/new.ut2", "Textures/new.utx", "readme.txt"], { from: "", dir: "UT" }],
+        ["the content of one folder of the game", UT, "UT/System/UT.exe", ["a.ut2", "b.ut2"], { from: "", dir: "UT/Maps" }],
+        ["the folder of the game itself", UT, "UT/System/UT.exe", ["UT/Maps/a.ut2"], { from: "", dir: "" }],
+        ["a folder named after the mod", UT, "UT/System/UT.exe", ["My Mod 1.2/Files/Maps/new.ut2", "My Mod 1.2/Files/System/new.u"], { from: "My Mod 1.2/Files", dir: "UT" }],
+        ["a new folder beside those of the game", HL, "Half-Life/hl.exe", ["cstrike/liblist.gam", "cstrike/maps/de_x.bsp", "cstrike/sound/y.wav"], { from: "", dir: "Half-Life" }],
+        ["nothing that the game knows", UT, "UT/System/UT.exe", ["new.dll"], { from: "", dir: "UT/System" }],
+        ["only a readme with a namesake", UT, "UT/System/UT.exe", ["readme.txt", "a.dll", "b.dll"], { from: "", dir: "UT/System" }],
+    ])("%s", (_what, game, program, paths, place) => expect(guessPlace(paths, game, program)).toEqual(place));
+});
+
+test("a DLL of Windows counts only beside the program", () => {
+    const paths = ["DInput8.dll", "d3d9.dll", "d3dx9_43.dll", "binkw32.dll", "scripts/winmm.dll"];
+    expect(ownWindowsDlls(paths, "Game", "game/Game.exe")).toEqual(["dinput8.dll", "d3d9.dll"]);
+    expect(ownWindowsDlls(paths, "", "Game.exe")).toEqual(["dinput8.dll", "d3d9.dll"]);
+    expect(ownWindowsDlls(paths, "Game", "Game/scripts/Game.exe")).toEqual(["winmm.dll"]);
+    expect(ownWindowsDlls(paths, "Game", "Game/System/Game.exe")).toEqual([]);
+});
+
+test("the id of a new layer comes from its title", () => {
+    expect(layerIdFor("Better HUD 1.2!", "mod")).toBe("better-hud-1-2");
+    expect(layerIdFor("Hochauflösend", "mod")).toBe("hochauflosend");
+    const others = ["Мод 2", "Карта 2", "Русский", "a".repeat(60), "a".repeat(61), "!!!", "…"].map(title => layerIdFor(title, "language"));
+    expect(new Set(others).size).toBe(others.length);
+    for (const id of others) expect(id).toMatch(WGB_LAYER_ID);
 });
 
 test("a description that is not understood completely is refused by name", () => {
@@ -283,6 +317,28 @@ describe("wgb.ts", () => {
             expect(status).toBe(1);
         }
         expect(new Uint8Array(await readFile(bundle))).toEqual(BUNDLE);
+    });
+
+    test("writes a layer to a file of its own that does the same as one in the bundle", async () => {
+        await bundleNamed("beside.wgb");
+        const mod = await folder("beside", { "Data/Text.pak": "modded", "intro.bik": "intro", "Data/New.pak": "new", "dinput8.dll": "MZ" }), out = join(root, "mod.wgbl");
+        const adding = (...more: string[]) => ["add-layer", bundle, mod, "--id", "mod", "--kind", "mod", ...more];
+        expect((await run(...adding("--out", out, "--required"))).error).toContain("cannot be required");
+        expect(await ok(...adding("--out", out))).toMatch(/Wrote .*mod\.wgbl[^]*2 new files, 1 changed[^]*add --app-dir-dlls dinput8\.dll\n[^]*mod: mod "mod", 3 files, .* fits/);
+        expect(new Uint8Array(await readFile(bundle))).toEqual(BUNDLE);
+        expect((await run(...adding("--out", out))).error).toContain("EEXIST");
+        const text = join(root, "text.wgbl");
+        await writeFile(text, "no archive");
+        expect(await ok("layers", bundle, out, text)).toMatch(/text\.wgbl: EOCD not found/);
+
+        const beside = new ZipArchive(new BlobSource(Bun.file(out))), base = await archive();
+        const [layer] = await readContentLayers(base, undefined, [["mod", beside]]);
+        // Nothing of the game is in the file.
+        expect(beside.listEntries().map(({ name }) => name).sort()).toEqual([WGB_LAYERS_INDEX, ...[undefined, "Data/New.pak", "Data/Text.pak", "dinput8.dll"].map(path => layerMember("mod", path))].sort());
+        const plan = resolveLayers(guestFiles(base, "rom"), [layer!], ["mod"]), read = async (path: string) => new TextDecoder().decode(await base.readEntry(plan.files.get(path)!.file));
+        expect([await read("game/data/text.pak"), await read("game/data/new.pak"), await read("game/game.exe")]).toEqual(["modded", "new", "MZ version 1.0"]);
+        await ok(...adding());
+        expect((await readContentLayers(await archive()))[0]!.layer).toEqual(layer!.layer);
     });
 
     test("versions without layers refuse a bundle that needs one", async () => {

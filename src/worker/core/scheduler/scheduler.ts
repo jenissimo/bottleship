@@ -2423,6 +2423,7 @@ export class Scheduler {
         this.assigned = [];
         this.away = null;
         this.awayOffered = false;
+        second?.setWanted(false);
         this.sectionRetry = 0;
         this.srwRetry = { exclusive: 0, shared: 0 };
         this.shareRanges();
@@ -2529,6 +2530,15 @@ export class Scheduler {
         return true;
     }
 
+    /** Whether a thread other than `except` waits until the processor has room. */
+    private secondIsWanted(except: Thread | null): boolean {
+        if (this.assigned.length < 2) return false;
+        for (const id of this.runQueue) {
+            if (id !== except?.id && this.assigned.includes(id) && this.isRunnable(this.threads.get(id))) return true;
+        }
+        return false;
+    }
+
     /** The processor has room: for one that became READY while another thread was there. */
     private offerWaitingThread(): void {
         if (this.assigned.length === 0) return;
@@ -2610,6 +2620,7 @@ export class Scheduler {
             this.displaced = null;
         }
         this.accumThreadCpu();
+        const yields = !failed && (this.switchMode as SwitchMode) === SwitchMode.ANY && this.secondIsWanted(displaced);
         // Of what was requested meanwhile, only a readied thread concerns the main CPU.
         if ((this.switchMode as SwitchMode) !== SwitchMode.PREEMPT) {
             this.switchRequested = switchRequested;
@@ -2617,6 +2628,13 @@ export class Scheduler {
         }
         this.yieldToHostMs = yieldToHostMs;
 
+        // SwitchToThread there: its processor goes to one that has waited for it.
+        if (yields && this.currentThreadId === thread.id && thread.state === ThreadState.RUNNING) {
+            second.load(eip);
+            thread.context = saveCpuContext(cpu);
+            this.setThreadState(thread, ThreadState.READY);
+            this.queueReady(thread.id, false);
+        }
         if (failed || this.currentThreadId !== thread.id || thread.state !== ThreadState.RUNNING) {
             second.release();
             this.offerWaitingThread();
@@ -2690,6 +2708,7 @@ export class Scheduler {
         if (this.away && (!chosen.includes(this.away.id) || (shared && assigned.length === 1))) this.recallAwayThread();
         this.assigned = chosen;
         this.second?.setShared(shared);
+        this.publishRunnablePeers();
         Logger.log(LogCategory.THREAD, `Second processor: ${chosen.map(id => `T${id}`).join(" ") || "nobody"}`);
     }
 
@@ -6383,9 +6402,10 @@ export class Scheduler {
         if (this.ready.enqueue(threadId, first)) this.publishRunnablePeers();
     }
 
-    /** The WASM Sleep(0) handler answers without a yield while this says nobody is ready. */
+    /** The WASM handlers of Sleep(0) and SwitchToThread answer without a yield while this says nobody is ready. */
     private publishRunnablePeers(): void {
         hypercallDataManager.updateRunnablePeersFlag(this.runQueue.length > 0);
+        this.second?.setWanted(this.secondIsWanted(null));
     }
 
     hasOtherRunnableThreads(excludeId: number): boolean {

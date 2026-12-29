@@ -7,7 +7,7 @@
 
 export { getCodePageDecoder, decodeAnsiString, encodeAnsiString } from "../core/emulator-config-manager";
 import { EmulatorConfig, encodeAnsiString } from "../core/emulator-config-manager";
-import { decodeAnsi } from "../core/memory/ansi-text";
+import { decodeAnsi, encodeAnsiWithin } from "../core/memory/ansi-text";
 
 /** Get the active ANSI code page from EmulatorConfig. */
 export function getAnsiCodePage(): number {
@@ -29,17 +29,16 @@ export function readAnsiFromGuest(mem: Uint8Array, ptr: number, maxLen?: number)
 }
 
 /**
- * Write a JS string to guest memory as null-terminated ANSI bytes.
- * Returns bytes written (excluding null terminator).
+ * Write a JS string to guest memory as null-terminated ANSI bytes: as many whole characters as
+ * `maxBytes` has room for beside the zero. Returns bytes written (excluding null terminator).
  * Replaces: `charCodeAt(i) & 0xFF` loops and `new TextEncoder().encode(...)`.
  */
 export function writeAnsiToGuest(mem: Uint8Array, addr: number, str: string, maxBytes?: number): number {
-    if (!addr || addr < 0 || addr >= mem.length) return 0;
-    const encoded = encodeAnsiString(str, EmulatorConfig.getInstance().ansiCodePage);
-    const limit = maxBytes !== undefined ? Math.min(encoded.length, maxBytes - 1) : encoded.length;
-    mem.set(encoded.subarray(0, limit), addr);
-    mem[addr + limit] = 0;
-    return limit;
+    if (!addr || addr < 0 || addr >= mem.length || (maxBytes !== undefined && maxBytes <= 0)) return 0;
+    const encoded = encodeAnsiWithin(str, maxBytes === undefined ? Infinity : maxBytes - 1);
+    mem.set(encoded, addr);
+    mem[addr + encoded.length] = 0;
+    return encoded.length;
 }
 
 /**

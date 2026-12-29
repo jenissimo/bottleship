@@ -7,6 +7,7 @@ import type { ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
 import { Logger, LogCategory } from '../../core/logger';
 import { System } from '../../core/system';
 import { Marshaler } from '../../core/memory/marshaler';
+import { encodeAnsi } from '../codepage-utils';
 import type { GDIContext } from '../gdi32/context';
 import { getBitmapObjectDimensions, getIconObjectDimensions } from '../gdi32/bitmap-resolve';
 import { getSystemColorBrush } from './system';
@@ -42,7 +43,8 @@ function textExtent(gdi: GDIContext, hdc: number, text: string, format: number):
 
 function readText(mem: Uint8Array, ptr: number, count: number, wide: boolean): string {
     if (!ptr) return '';
-    const text = wide ? Marshaler.readWideString(mem, ptr) : Marshaler.readString(mem, ptr);
+    if (!wide) return count > 0 ? Marshaler.readStringN(mem, ptr, count) : Marshaler.readString(mem, ptr);
+    const text = Marshaler.readWideString(mem, ptr);
     return count > 0 ? text.substring(0, count) : text;
 }
 
@@ -244,7 +246,7 @@ function grayString(ctx: Parameters<ThunkImplementation>[0], mem: Uint8Array, ar
     if (!proc) {
         return finish(gdi.drawText(work, text, { left: 0, top: 0, right: width, bottom: height }, DT_NOPREFIX | DT_SINGLELINE | DT_NOCLIP) ? 1 : 0);
     }
-    return callImageProc(ctx, proc, [work, lpData, count || text.length], 36, 'GrayString', finish, () => gdi.releaseDC(work));
+    return callImageProc(ctx, proc, [work, lpData, count || (wide ? text : encodeAnsi(text)).length], 36, 'GrayString', finish, () => gdi.releaseDC(work));
 }
 
 export function registerDrawStateExports(exports: Record<string, ThunkImplementation>): void {

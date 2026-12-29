@@ -56,6 +56,21 @@ An index with content layers has version 2 and names them in the order in which 
 
 Paths have forward slashes, are relative to `dir`, and are compared without case. A field that the reader does not know is an error with its name, because a layer that is applied only in part is a broken game.
 
+### In a file of its own
+
+A layer can also be a `.wgbl` file beside the bundle. The bundle does not have to be written again for it, and a mod can be shared without the game. A `.wgbl` is a ZIP with the same `__wgb/layers/` folder as a bundle, exactly one content layer, and no `manifest.json`. Such a layer cannot be `required`.
+
+```sh
+# the same options as above; game.wgb is only read
+bun tools/wgb.ts add-layer game.wgb ./russian --id ru --kind language --locale ru-RU --out ru.wgbl
+# does it fit?
+bun tools/wgb.ts layers game.wgb ru.wgbl
+```
+
+In the library, **Mods and languages** on the card of a game takes such a file. It also makes one from the files of a mod, a patch or a language in a ZIP or a folder: it guesses where in the game they go, leaves out what the game has already, and notes what they replace, compared with the game and the patches that are switched on. If the files have a DLL of Windows beside the program, such as `dinput8.dll` or `ddraw.dll`, it offers to use that one and not the built-in one (`appDirDlls`), because many mods get into the game this way. Registry values, removed files, the difference between two folders and the other options are only in `add-layer`. The button beside an added layer saves it as a `.wgbl` to share.
+
+The browser keeps these files in `bottleship/wgb-layers/<file name of the bundle>/<id>.wgbl`, and removes them with the game. A file takes the place of the bundle's layer with the same id, unless that one is required. A file that this version cannot read stops only a start with that layer.
+
 ### Which file the guest sees
 
 Layers are applied in the order of the index: patches, then mods, then languages, and each after the layers it needs. The last one that brings a file wins. Size and CRC-32 come from the ZIP directory, so the check at the start reads no file contents.
@@ -74,7 +89,7 @@ AOT code belongs to the files of the bundle itself. A program that a layer bring
 
 The layers with `default`, until the player chooses others. A required layer is always active.
 
-In the library, a game with layers has the button **Mods and languages** on its card. It lists the layers, says which of them do not fit, and stores the choice in this browser; the bundle stays as it is. Switching on a layer also switches on those it needs and replaces the active one of its group. The card names the active layers.
+In the library, every added game has the button **Mods and languages** on its card. It lists the layers, says which of them do not fit, and stores the choice in this browser; the bundle stays as it is. Switching on a layer also switches on those it needs and replaces the active one of its group. The card names the active layers.
 
 The address and the harness can name layers for one start, whatever is chosen on the card:
 

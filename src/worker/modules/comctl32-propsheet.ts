@@ -26,7 +26,7 @@ import { Mem } from '../core/memory/mem-accessor';
 import { System } from '../core/system';
 import { ThunkResult } from '../core/thunking/thunk-dispatcher';
 import { findResourceInPE } from './kernel32/resource';
-import { encodeAnsi } from './codepage-utils';
+import { writeAnsiToGuest } from './codepage-utils';
 import {
     WindowInfo, windows, reorderChildInParent,
     finalizeWindowDestroy, registerControlStatePurger, getVirtualScreenRect,
@@ -354,11 +354,7 @@ function readCaption(mem: Uint8Array, ptr: number, unicode: boolean): string {
 }
 
 function writeAnsiZ(mem: Uint8Array, ptr: number, text: string, maxBytes: number): number {
-    const bytes = encodeAnsi(text);
-    const n = Math.min(bytes.length, Math.max(0, maxBytes - 1));
-    for (let i = 0; i < n; i++) mem[ptr + i] = bytes[i];
-    mem[ptr + n] = 0;
-    return n + 1;
+    return writeAnsiToGuest(mem, ptr, text, Math.max(1, maxBytes)) + 1;
 }
 
 // ---------------------------------------------------------------------------

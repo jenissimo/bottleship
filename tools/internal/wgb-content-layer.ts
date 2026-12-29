@@ -1,15 +1,20 @@
 /** `wgb.ts add-layer`, `remove-layer` and `layers`: patches, mods and languages in a bundle (docs/wgb-layers.md). */
 import { closeSync, fstatSync, openSync, readdirSync, readFileSync, readSync } from "node:fs";
-import { join, relative } from "node:path";
+import { basename, join, relative } from "node:path";
 import { parseArgs } from "node:util";
 import {
-    insertLayer, joinGuestPath, layerMember, layerStamp, markRequired, parseContentLayer, readContentLayers, resolveLayers, sameStamp,
+    insertLayer, joinGuestPath, layerMember, layerStamp, markRequired, resolveLayers, sameStamp,
     type ContentLayer, type FileStamp, type LayerFile, type LayerKind, type LoadedLayer,
 } from "@bottleship/formats/wgb/content-layers";
-import { encodeLayerIndex, guestFiles, normalizeWgbZipPath, readAotLayer, WGB_CONTENT_DIR, WGB_LAYER_ID, WGB_LAYERS_INDEX } from "@bottleship/formats/wgb/layers";
+import { buildLayer, layerFileEntries, ownWindowsDlls } from "@bottleship/formats/wgb/layer-build";
+import {
+    encodeLayerIndex, guestFiles, guestPathOf, normalizeWgbZipPath, readAotLayer, WGB_CONTENT_DIR, WGB_LAYER_ID, WGB_LAYERS_INDEX,
+} from "@bottleship/formats/wgb/layers";
+import { BlobSource, ZipArchive } from "@bottleship/formats/zip";
 import { parseRegFile, type RegSeed } from "@bottleship/formats/reg";
 import { LANGUAGE_PRESETS } from "../../src/wizard/language-presets";
-import { openZip } from "./wgb-aot-layer";
+import { readBundleLayers } from "../../src/worker/runtime/filesystem/bundle-names";
+import { openZip, saveZip } from "./wgb-aot-layer";
 import { crc32Final, crc32Update } from "./zip-store-writer";
 
 /** Rewrites the bundle once: without the members `drop` names, with `members` put in or replaced. */
@@ -23,6 +28,7 @@ const OPTIONS = {
     remove: { type: "string", multiple: true }, registry: { type: "string" }, args: { type: "string" }, exe: { type: "string" },
     "working-dir": { type: "string" }, locale: { type: "string" }, "create-dirs": { type: "string" }, "app-dir-dlls": { type: "string" },
     requires: { type: "string" }, saves: { type: "string" }, default: { type: "boolean" }, required: { type: "boolean" },
+    out: { type: "string" },
 } as const;
 
 const ADD_LAYER_USAGE = `Usage: wgb.ts add-layer <archive.wgb> [<folder>] --id <id> --kind patch|mod|language [options]
@@ -42,7 +48,8 @@ const ADD_LAYER_USAGE = `Usage: wgb.ts add-layer <archive.wgb> [<folder>] --id <
   --requires a,b       layers it needs;  --group <name>  only one layer of a group is active
   --saves shared|own   default: own for a mod, shared for the others
   --default            active until the player chooses
-  --required           the bundle does not work without it; BottleShip 0.9.2 and older refuse such a bundle`;
+  --required           the bundle does not work without it; BottleShip 0.9.2 and older refuse such a bundle
+  --out <file.wgbl>    write the layer to a file of its own and leave the bundle as it is`;
 
 const names = (value: string | undefined) => value?.split(/[,;]/).map(name => name.trim()).filter(Boolean);
 const slashes = (path: string) => path.replaceAll("\\", "/").replace(/^\.\//, "").replace(/\/+$/, "");
@@ -85,7 +92,8 @@ function readRegistry(path: string): RegSeed[] {
 
 interface BundleManifest { rom?: string; entrypoint?: string; registry?: string }
 
-async function openBundle(path: string) {
+/** A bundle with its layers and those of the files in `beside`. */
+async function openBundle(path: string, beside: string[] = []) {
     const archive = await openZip(path);
     const json = async (name: string) => {
         const entry = archive.listEntries().find(({ name: other }) => normalizeWgbZipPath(other).toLowerCase() === name.toLowerCase());
@@ -93,13 +101,12 @@ async function openBundle(path: string) {
     };
     const manifest: BundleManifest | undefined = (await json("manifest.json")).value;
     if (!manifest) throw new Error(`${path} has no manifest.json`);
-    const rom = manifest.rom ?? "assets", root = normalizeWgbZipPath(rom).replace(/\/*$/, "/");
-    const program = normalizeWgbZipPath(manifest.entrypoint ?? "");
-    return {
-        archive, manifest, registry: await json(normalizeWgbZipPath(manifest.registry ?? "registry.json")),
-        base: guestFiles(archive, rom), layers: await readContentLayers(archive),
-        program: program.toLowerCase().startsWith(root.toLowerCase()) ? program.slice(root.length) : program,
-    };
+    const registry = await json(normalizeWgbZipPath(manifest.registry ?? "registry.json"));
+    // Compared by the names that the game sees; the manifest of the bundle keeps those it has.
+    const seen = structuredClone(manifest);
+    const layers = await readBundleLayers(archive, seen, new Map(beside.map(file => [basename(file), new ZipArchive(new BlobSource(Bun.file(file)))])));
+    const { rom = "assets", entrypoint = "" } = seen;
+    return { archive, manifest, registry, layers, base: guestFiles(archive, rom), program: guestPathOf(entrypoint, rom) ?? "" };
 }
 
 /** The index, and the mark for old versions when the first required layer comes or the last one goes. */
@@ -147,7 +154,7 @@ export async function addLayer(argv: string[], rewrite: RewriteBundle): Promise<
     const hasFolder = (path: string) => [...below.files.keys()].some(file => file.startsWith(path.toLowerCase() + "/"));
     if (dir && !hasFolder(dir)) throw new Error(`The bundle has no folder ${dir}`);
 
-    const files = new Map<string, LocalFile>(), replaces: Record<string, FileStamp> = {}, removes: Record<string, FileStamp> = {};
+    const files = new Map<string, LocalFile>(), removes: Record<string, FileStamp> = {};
     const remove = (path: string) => {
         const there = inDir(path);
         if (!there) throw new Error(`${path} is not in the bundle, so the layer cannot remove it`);
@@ -164,8 +171,6 @@ export async function addLayer(argv: string[], rewrite: RewriteBundle): Promise<
         const before = previous && layerStamp(localFile(previous.source));
         if (before && sameStamp(before, layerStamp(file))) continue;
         if (opt.before !== undefined && !(before && there ? sameStamp(before, layerStamp(there.file)) : !before === !there)) foreign.push(path);
-        if (there && sameStamp(layerStamp(there.file), layerStamp(file))) continue;
-        if (there) replaces[path] = layerStamp(there.file);
         files.set(path, file);
     }
     for (const { path, source } of old.values()) {
@@ -183,41 +188,43 @@ export async function addLayer(argv: string[], rewrite: RewriteBundle): Promise<
     const oldDirs = new Set(game.emptyDirs.map(path => path.toLowerCase()));
     const createDirs = [...names(opt["create-dirs"]) ?? [], ...brought.emptyDirs.filter(path => !oldDirs.has(path.toLowerCase()) && !hasFolder(joinGuestPath(dir, path)))];
 
-    const program = bundle.program.toLowerCase(), inside = dir ? program.startsWith(dir.toLowerCase() + "/") : program !== "";
     const locale = LANGUAGE_PRESETS.find(preset => preset.id.toLowerCase() === opt.locale?.toLowerCase());
     if (opt.locale && !locale) throw new Error(`--locale ${opt.locale}: use one of ${LANGUAGE_PRESETS.map(preset => preset.id).join(", ")}`);
     const some = <T extends object>(value: T) => Object.keys(value).length ? value : undefined;
-    const changes = {
-        replaces: some(replaces), removes: some(removes), registry: opt.registry ? readRegistry(opt.registry) : undefined,
-        args: opt.args, exe: opt.exe && slashes(opt.exe), workingDir: opt["working-dir"] && slashes(opt["working-dir"]), locale: locale?.v,
-        createDirs: some(createDirs.map(slashes)), appDirDlls: names(opt["app-dir-dlls"]),
-    };
-    if (!files.size && Object.values(changes).every(value => value === undefined)) throw new Error("The layer changes nothing: the bundle has all these files");
-    const draft: ContentLayer = {
+    if (opt.out && opt.required) throw new Error("--required: a layer in a file of its own cannot be required");
+    const added = buildLayer({
         id, title: opt.title ?? id, kind: opt.kind as LayerKind, version: opt.version, group: opt.group,
         default: opt.default, required: opt.required, saves: opt.saves as ContentLayer["saves"], requires,
-        dir: dir || undefined, anchor: opt.anchor ? slashes(opt.anchor) : inside ? bundle.program.slice(dir ? dir.length + 1 : 0) : undefined,
-        ...changes,
-    };
-    const text = JSON.stringify(draft, null, 2);
-    const added = { layer: parseContentLayer(JSON.parse(text), id, files.keys()), files };
+        dir, anchor: opt.anchor && slashes(opt.anchor),
+        removes: some(removes), registry: opt.registry ? readRegistry(opt.registry) : undefined,
+        args: opt.args, exe: opt.exe && slashes(opt.exe), workingDir: opt["working-dir"] && slashes(opt["working-dir"]), locale: locale?.v,
+        createDirs: some(createDirs.map(slashes)), appDirDlls: names(opt["app-dir-dlls"]),
+    }, files, below.files, bundle.program);
     const layers = insertLayer<LoadedLayer<LayerFile>>(others, added);
     // The layer by itself, then what a player gets who has not chosen anything.
     const problem = resolveLayers<LayerFile>(bundle.base, layers, [...needed, id]).problems[0]
         ?? resolveLayers<LayerFile>(bundle.base, layers).problems.find(({ refuse }) => refuse);
     if (problem) throw new Error(problem.text);
 
-    const members = new Map<string, Buffer | { path: string }>(await layerMembers(bundle, layers));
-    members.set(layerMember(id), Buffer.from(text));
-    for (const [path, { source }] of files) members.set(layerMember(id, path), { path: source });
-    rewrite(bundlePath, name => name.startsWith(`${WGB_CONTENT_DIR}${id}/`), members);
+    if (opt.out) {
+        await saveZip(opt.out, [...layerFileEntries(added, ({ source }) => new BlobSource(Bun.file(source)))]);
+        console.log(`Wrote ${opt.out}`);
+    } else {
+        const members = new Map<string, Buffer | { path: string }>(await layerMembers(bundle, layers));
+        members.set(layerMember(id), Buffer.from(JSON.stringify(added.layer, null, 2)));
+        for (const [path, { source }] of added.files) members.set(layerMember(id, path), { path: source });
+        rewrite(bundlePath, name => name.startsWith(`${WGB_CONTENT_DIR}${id}/`), members);
+    }
 
-    const changed = Object.keys(replaces), size = [...files.values()].reduce((sum, file) => sum + file.uncompressedSize, 0);
-    console.log(`${opt.kind} "${draft.title}" (${id}): ${files.size - changed.length} new files, ${changed.length} changed, ${Object.keys(removes).length} removed, ${mb(size)}`);
-    console.log(`  goes to C:/${dir}${draft.anchor ? `, found by ${draft.anchor}` : ""}`);
+    const { title, anchor, exe, appDirDlls, replaces = {} } = added.layer;
+    const changed = Object.keys(replaces), size = [...added.files.values()].reduce((sum, file) => sum + file.uncompressedSize, 0);
+    console.log(`${opt.kind} "${title}" (${id}): ${added.files.size - changed.length} new files, ${changed.length} changed, ${Object.keys(removes).length} removed, ${mb(size)}`);
+    console.log(`  goes to C:/${dir}${anchor ? `, found by ${anchor}` : ""}`);
     if (changed.length) console.log(`  changed files of the game, think of its owner before you share the layer: ${changed.slice(0, 20).join(", ")}${changed.length > 20 ? ` and ${changed.length - 20} more` : ""}`);
-    if (draft.required) console.log("  the bundle now needs this layer: BottleShip 0.9.2 and older refuse it");
-    await listLayers([bundlePath]);
+    const dlls = appDirDlls ? [] : ownWindowsDlls(brought.files.keys(), dir, exe ? joinGuestPath(dir, exe) : bundle.program);
+    if (dlls.length) console.log(`  to use its ${dlls.join(", ")} and not the built-in one, add --app-dir-dlls ${dlls.join(",")}`);
+    if (added.layer.required) console.log("  the bundle now needs this layer: BottleShip 0.9.2 and older refuse it");
+    await listLayers([bundlePath, ...opt.out ? [opt.out] : []]);
 }
 
 export async function removeLayer([bundlePath, id]: string[], rewrite: RewriteBundle): Promise<void> {
@@ -231,11 +238,15 @@ export async function removeLayer([bundlePath, id]: string[], rewrite: RewriteBu
 }
 
 /** Lists the layers in the order in which they are applied and checks each one, with the layers it needs, against the bundle. */
-export async function listLayers([bundlePath]: string[]): Promise<void> {
-    if (!bundlePath) throw new Error("Usage: wgb.ts layers <archive.wgb>");
-    const { base, layers } = await openBundle(bundlePath);
+export async function listLayers([bundlePath, ...beside]: string[]): Promise<void> {
+    if (!bundlePath) throw new Error("Usage: wgb.ts layers <archive.wgb> [<file.wgbl>...]");
+    const { base, layers } = await openBundle(bundlePath, beside);
     if (!layers.length) console.log("no layers");
-    for (const { layer, files } of layers) {
+    for (const { layer, files, broken } of layers) {
+        if (broken !== undefined) {
+            console.log(`${layer.id}: ${broken}`);
+            continue;
+        }
         const { problems } = resolveLayers(base, layers, withRequired(layers, [layer.id]));
         const flags = [layer.version, layer.required ? "required" : layer.default && "on by default", layer.requires && `needs ${layer.requires.join(", ")}`].filter(Boolean);
         const size = [...files.values()].reduce((sum, file) => sum + file.uncompressedSize, 0);

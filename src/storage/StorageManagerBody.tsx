@@ -170,7 +170,7 @@ export default function StorageManagerBody({ active }: { active: boolean }): Rea
             <div className={s["glist__row"]} key={b.key}>
               <div>
                 <div className={s["glist__name"]}>{b.key}</div>
-                <div className={s["glist__sub"]}>ROM cache · re-downloadable</div>
+                <div className={s["glist__sub"]}>ROM cache · re-downloadable{b.layerBytes > 0 && ` · with ${formatBytes(b.layerBytes)} of added mods and languages`}</div>
               </div>
               <span className={s["glist__sz"]}>{formatBytes(b.bytes)}</span>
               <div className={s["glist__actions"]}>
@@ -198,7 +198,9 @@ export default function StorageManagerBody({ active }: { active: boolean }): Rea
                   danger
                   disabled={busy}
                   onClick={async () => {
-                    await evictCachedBundle(b.key);
+                    if (b.layerBytes > 0 && !confirm(`Delete "${b.key}" with the mods and languages that you added to it?`)) return;
+                    try { await evictCachedBundle(b.key); }
+                    catch (error) { alert(error instanceof Error ? error.message : String(error)); }
                     void refresh();
                   }}
                 />

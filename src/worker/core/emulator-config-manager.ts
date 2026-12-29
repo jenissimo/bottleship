@@ -264,14 +264,14 @@ function buildReverseTable(codePage: number): Map<number, number> {
     return table;
 }
 
-/** The bytes of a JS string in a code page. Characters that the page does not have become '?'. */
-export function encodeAnsiString(str: string, codePage: number): Uint8Array {
+/** The bytes of a JS string in a code page. Characters that the page does not have become `fallback`, usually '?'. */
+export function encodeAnsiString(str: string, codePage: number, fallback = 0x3F): Uint8Array {
     // UTF-8 fast path
     if (codePage === 65001) {
         return new TextEncoder().encode(str);
     }
     const doubleByte = doubleBytePage(codePage);
-    if (doubleByte) return doubleByte.encode(str, undefined, true);
+    if (doubleByte) return doubleByte.encode(str, fallback, true);
     let table = encoderCache.get(codePage);
     if (!table) {
         table = buildReverseTable(codePage);
@@ -280,7 +280,7 @@ export function encodeAnsiString(str: string, codePage: number): Uint8Array {
     const result = new Uint8Array(str.length);
     for (let i = 0; i < str.length; i++) {
         const cp = str.codePointAt(i)!;
-        result[i] = table.get(cp) ?? 0x3F; // '?' for unmappable
+        result[i] = table.get(cp) ?? fallback;
     }
     return result;
 }

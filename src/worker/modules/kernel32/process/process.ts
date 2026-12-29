@@ -24,7 +24,7 @@ import { Marshaler } from '../../../core/memory/marshaler';
 import { SystemResourceProvider } from '../../../core/resources/system-resource-provider';
 import { exports as fileIo } from '../file-io';
 import { onLastHandle } from '../../../winapi/kernel32/handles32';
-import { encodeAnsi } from '../../codepage-utils';
+import { encodeAnsi, writeAnsiToGuest } from '../../codepage-utils';
 import { isDifferentCommandLine } from '../../shell32';
 import { getVirtualProcessManager, VIRTUAL_CURRENT_PROCESS_ID } from './virtual-process-manager';
 import { listProcesses, listThreads, type ProcessEntry, type ThreadEntry } from './process-list';
@@ -201,10 +201,7 @@ function process32Impl(mem: Uint8Array, hSnapshot: number, lppe: number, isFirst
         }
         view.setUint16(nameOffset + maxChars * 2, 0, true);
     } else {
-        const exeBytes = encodeAnsi(proc.exeName);
-        const maxChars = Math.min(exeBytes.length, 259);
-        mem.set(exeBytes.subarray(0, maxChars), nameOffset);
-        mem[nameOffset + maxChars] = 0;
+        writeAnsiToGuest(mem, nameOffset, proc.exeName, 260);
     }
 
     return { value: 1, stackCleanup: 8 }; // TRUE
@@ -317,18 +314,10 @@ function module32Impl(mem: Uint8Array, hSnapshot: number, lpme: number, isFirst:
         view.setUint16(pathOffset + pathChars * 2, 0, true);
     } else {
         // szModule at +32 (char[256])
-        const moduleOffset = lpme + 32;
-        const nameBytes = encodeAnsi(m.name);
-        const nameLen = Math.min(nameBytes.length, 255);
-        mem.set(nameBytes.subarray(0, nameLen), moduleOffset);
-        mem[moduleOffset + nameLen] = 0;
+        writeAnsiToGuest(mem, lpme + 32, m.name, 256);
 
         // szExePath at +288 (char[260])
-        const pathOffset = lpme + 288;
-        const pathBytes = encodeAnsi(m.path);
-        const pathLen = Math.min(pathBytes.length, 259);
-        mem.set(pathBytes.subarray(0, pathLen), pathOffset);
-        mem[pathOffset + pathLen] = 0;
+        writeAnsiToGuest(mem, lpme + 288, m.path, 260);
     }
 
     return { value: 1, stackCleanup: 8 }; // TRUE
@@ -490,7 +479,7 @@ const startupStrings = (memory: Uint8Array, info: ProcessStartupInfo, isWide: bo
         const owner = System.getInstance().process;
         const place = (text: string): number => {
             if (!text || !owner) return 0;
-            const size = isWide ? (text.length + 1) * 2 : text.length + 1;
+            const size = isWide ? (text.length + 1) * 2 : encodeAnsi(text).length + 1;
             try {
                 const at = owner.memory.alloc(size, 'THUNK_DATA', 'rw');
                 if (!at) return 0;
