@@ -131,6 +131,15 @@ describe("files by name", () => {
             expect(failure("SetCurrentDirectoryW", 0)).toEqual([0, 87]);
         });
 
+        test("the root of a drive that holds the game is a directory like the folder of any other", () => {
+            const answers = () => [".///", "c:\\", "G:\\"].map(name => failure("CreateDirectoryW", wide(name), 0)[1]);
+            expect(answers()).toEqual([5, 5, 5]);
+            files.programDir = "C:\\";
+            expect(answers()).toEqual([183, 183, 5]);
+            files.programDir = "C:\\Game\\";
+            expect(answers()).toEqual([5, 5, 5]);
+        });
+
         test.each(Object.entries(REFUSED))("%s says what is wrong with a name", async (name, errors) => {
             const result = name === "FindFirstFileW" || name === "GetFileAttributesW" ? NONE : 0;
             for (const [path, error] of Object.entries(errors)) {
