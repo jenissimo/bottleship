@@ -79,6 +79,9 @@ export const binkw32Module: ModuleDescriptor = {
         makeFunc("_BinkSetSoundOnOff@8", 2),      // handle, onoff
         makeFunc("_BinkSetSoundTrack@8", 2),      // from 1.5: count, trackIds
         makeFunc("_BinkSetSoundTrack@4", 1),      // up to 1.1: trackid
+        makeFunc("_BinkGetTrackID@8", 2),         // handle, trackindex
+        makeFunc("_BinkGetTrackType@8", 2),       // handle, trackindex
+        makeFunc("_BinkGetTrackMaxSize@8", 2),    // handle, trackindex
         makeFunc("_BinkSetVideoOnOff@8", 2),      // handle, onoff
 
         // I/O

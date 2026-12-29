@@ -14,8 +14,10 @@
  *   decoder_get_frame_rgba_ptr() as a zero-copy view into WASM linear memory.
  *   (Function keeps its name for ABI stability; output is BGRA byte order.)
  *
- *   Audio output is similarly stored in an internal ring; JS drains it via
- *   decoder_get_audio_ptr() / decoder_get_audio_len() after each DoFrame call.
+ *   Audio output is similarly stored in an internal ring per audio stream that is listened
+ *   to; JS drains it via decoder_get_audio_available() / decoder_get_audio_frame() after each
+ *   DoFrame call. The audio getters take the track as their LAST parameter, so a caller that
+ *   leaves it out gets track 0.
  */
 
 #include <stdint.h>
@@ -36,7 +38,7 @@
 /* Animated backgrounds can keep both scenes' sprite streams live during a transition. */
 #define MAX_HANDLES        64
 #define AVIO_BUF_SIZE      32768
-/* PCM S16 ring buffer per session: power-of-two for safe masking.
+/* PCM S16 ring buffer per audio track: power-of-two for safe masking.
  * 262144 bytes = ~1.5 sec of 44100 Hz stereo S16. */
 #define AUDIO_RING_BYTES   262144
 #define AUDIO_RING_MASK    (AUDIO_RING_BYTES - 1)
@@ -103,6 +105,20 @@ static int64_t mem_seek(void *opaque, int64_t offset, int whence) {
 }
 
 /* ── Per-session state ────────────────────────────────────────────────────── */
+
+/* An audio stream that is listened to: its decoder, and the PCM that JS has not taken yet. */
+typedef struct {
+    int                stream_idx;
+    AVCodecContext    *ctx;
+    struct SwrContext *swr;
+    /* PCM S16 ring — power-of-two sized, indices are uint32_t with masking */
+    uint8_t           *ring;           /* NULL: the stream cannot be decoded */
+    uint32_t           ring_wr;        /* monotonic write offset (bytes) */
+    uint32_t           ring_rd;        /* monotonic read offset (bytes) */
+    int                sample_rate;
+    int                channels;
+} AudioTrack;
+
 typedef struct {
     /* ownership */
     uint8_t       *input_data;    /* malloc'd copy of the entire file */
@@ -113,7 +129,6 @@ typedef struct {
     AVIOContext   *avio;
     AVFormatContext *fmt_ctx;
     int            video_stream_idx;
-    int            audio_stream_idx;
 
     /* Video */
     AVCodecContext *video_ctx;
@@ -143,16 +158,10 @@ typedef struct {
     int             has_pal8;        /* 1 if codec outputs AV_PIX_FMT_PAL8 */
 
     /* Audio */
-    AVCodecContext  *audio_ctx;
-    AVFrame         *audio_raw_frame;
-    struct SwrContext *swr_ctx;
-    int16_t         *audio_tmp;         /* per-session SWR conversion buffer */
-    /* PCM S16 ring — power-of-two sized, indices are uint32_t with masking */
-    uint8_t         *audio_ring;
-    uint32_t         audio_ring_wr;     /* monotonic write offset (bytes) */
-    uint32_t         audio_ring_rd;     /* monotonic read offset (bytes) */
-    int              sample_rate;
-    int              channels;
+    AudioTrack      *audio;
+    int              audio_count;
+    AVFrame         *audio_raw_frame;   /* the tracks decode one after another through these two */
+    int16_t         *audio_tmp;         /* SWR conversion buffer, room for stereo */
 
     int              valid;
 } Session;
@@ -161,41 +170,130 @@ static Session sessions[MAX_HANDLES];
 
 /* ── Helpers ──────────────────────────────────────────────────────────────── */
 
-/** Write samples of S16 PCM into the session ring buffer. */
-static void audio_ring_write(Session *s, const int16_t *src, int samples) {
-    int bytes = samples * s->channels * 2;
+/** Write samples of S16 PCM into the track's ring buffer. */
+static void audio_ring_write(AudioTrack *t, const int16_t *src, int samples) {
+    int bytes = samples * t->channels * 2;
     const uint8_t *p = (const uint8_t *)src;
     /* Available space = ring size minus pending data */
-    uint32_t pending = s->audio_ring_wr - s->audio_ring_rd;
+    uint32_t pending = t->ring_wr - t->ring_rd;
     uint32_t space = AUDIO_RING_BYTES - pending;
     if ((uint32_t)bytes > space) bytes = (int)space;   /* drop if full */
-    uint32_t wr = s->audio_ring_wr & AUDIO_RING_MASK;
+    uint32_t wr = t->ring_wr & AUDIO_RING_MASK;
     uint32_t chunk1 = AUDIO_RING_BYTES - wr;
     if ((uint32_t)bytes <= chunk1) {
-        memcpy(s->audio_ring + wr, p, bytes);
+        memcpy(t->ring + wr, p, bytes);
     } else {
-        memcpy(s->audio_ring + wr, p, chunk1);
-        memcpy(s->audio_ring, p + chunk1, bytes - chunk1);
+        memcpy(t->ring + wr, p, chunk1);
+        memcpy(t->ring, p + chunk1, bytes - chunk1);
     }
-    s->audio_ring_wr += (uint32_t)bytes;
+    t->ring_wr += (uint32_t)bytes;
 }
 
 /** Linear copy of all pending PCM bytes from ring into a flat linear buffer.
  *  Returns number of bytes copied (max out_size). */
-static int audio_ring_drain(Session *s, uint8_t *dst, int out_size) {
-    uint32_t avail = s->audio_ring_wr - s->audio_ring_rd;
+static int audio_ring_drain(AudioTrack *t, uint8_t *dst, int out_size) {
+    uint32_t avail = t->ring_wr - t->ring_rd;
     int to_copy = (int)avail < out_size ? (int)avail : out_size;
     if (to_copy <= 0) return 0;
-    uint32_t rd = s->audio_ring_rd & AUDIO_RING_MASK;
+    uint32_t rd = t->ring_rd & AUDIO_RING_MASK;
     uint32_t chunk1 = AUDIO_RING_BYTES - rd;
     if ((uint32_t)to_copy <= chunk1) {
-        memcpy(dst, s->audio_ring + rd, to_copy);
+        memcpy(dst, t->ring + rd, to_copy);
     } else {
-        memcpy(dst,           s->audio_ring + rd, chunk1);
-        memcpy(dst + chunk1,  s->audio_ring,       to_copy - chunk1);
+        memcpy(dst,           t->ring + rd, chunk1);
+        memcpy(dst + chunk1,  t->ring,       to_copy - chunk1);
     }
-    s->audio_ring_rd += (uint32_t)to_copy;
+    t->ring_rd += (uint32_t)to_copy;
     return to_copy;
+}
+
+/* ── Audio tracks ─────────────────────────────────────────────────────────── */
+
+static void audio_track_close(AudioTrack *t) {
+    if (t->swr) swr_free(&t->swr);
+    if (t->ctx) avcodec_free_context(&t->ctx);
+    free(t->ring);
+    memset(t, 0, sizeof(*t));
+    t->stream_idx = -1;
+}
+
+/** A stream without a decoder leaves the track silent, with a sample rate of 0. */
+static void audio_track_open(Session *s, AudioTrack *t, int stream_idx) {
+    memset(t, 0, sizeof(*t));
+    t->stream_idx = stream_idx;
+    AVCodecParameters *par = s->fmt_ctx->streams[stream_idx]->codecpar;
+    const AVCodec *codec   = avcodec_find_decoder(par->codec_id);
+    if (!codec) goto fail;
+    t->ctx = avcodec_alloc_context3(codec);
+    if (!t->ctx ||
+        avcodec_parameters_to_context(t->ctx, par) < 0 ||
+        avcodec_open2(t->ctx, codec, NULL) < 0) goto fail;
+
+    int channels = t->ctx->ch_layout.nb_channels;
+    if (channels <= 0) channels = 1;
+    if (channels > 2)  channels = 2;
+
+    /* swresample: codec output → S16 interleaved */
+    AVChannelLayout out_layout;
+    av_channel_layout_default(&out_layout, channels);
+    int ret = swr_alloc_set_opts2(&t->swr,
+        &out_layout,        AV_SAMPLE_FMT_S16,  t->ctx->sample_rate,
+        &t->ctx->ch_layout, t->ctx->sample_fmt, t->ctx->sample_rate, 0, NULL);
+    av_channel_layout_uninit(&out_layout);
+    if (ret < 0 || swr_init(t->swr) < 0) goto fail;
+
+    t->ring = (uint8_t *)malloc(AUDIO_RING_BYTES);
+    if (!t->ring) goto fail;
+    t->sample_rate = t->ctx->sample_rate;
+    t->channels    = channels;
+    return;
+
+fail:
+    audio_track_close(t);
+}
+
+static void audio_close(Session *s) {
+    for (int i = 0; i < s->audio_count; i++) audio_track_close(&s->audio[i]);
+    free(s->audio);
+    s->audio = NULL;
+    s->audio_count = 0;
+}
+
+/** Listen to these streams of the file and to no others. Returns 0, or -1 when out of memory. */
+static int audio_open(Session *s, const int *stream_idx, int count) {
+    audio_close(s);
+    if (count <= 0) return 0;
+    if (!s->audio_raw_frame) s->audio_raw_frame = av_frame_alloc();
+    if (!s->audio_tmp) s->audio_tmp = (int16_t *)malloc(MAX_AUDIO_SAMPLES * 2 * sizeof(int16_t));
+    s->audio = (AudioTrack *)calloc((size_t)count, sizeof(AudioTrack));
+    if (!s->audio_raw_frame || !s->audio_tmp || !s->audio) return -1;
+    s->audio_count = count;
+    for (int i = 0; i < count; i++) audio_track_open(s, &s->audio[i], stream_idx[i]);
+    return 0;
+}
+
+/** Decode a packet into the track that listens to its stream, if one does. */
+static void audio_decode(Session *s, const AVPacket *pkt) {
+    AudioTrack *t = NULL;
+    for (int i = 0; i < s->audio_count; i++) {
+        if (s->audio[i].stream_idx == pkt->stream_index) { t = &s->audio[i]; break; }
+    }
+    if (!t || !t->ring || avcodec_send_packet(t->ctx, pkt) != 0) return;
+    /* Drain all samples (audio doesn't have the 1-frame constraint) */
+    while (avcodec_receive_frame(t->ctx, s->audio_raw_frame) == 0) {
+        uint8_t *dst = (uint8_t *)s->audio_tmp;
+        int n = swr_convert(t->swr, &dst, MAX_AUDIO_SAMPLES,
+                            (const uint8_t **)s->audio_raw_frame->data,
+                            s->audio_raw_frame->nb_samples);
+        if (n > 0) audio_ring_write(t, s->audio_tmp, n);
+        av_frame_unref(s->audio_raw_frame);
+    }
+}
+
+static AudioTrack *audio_track(int32_t handle, int32_t track) {
+    if (handle < 0 || handle >= MAX_HANDLES || !sessions[handle].valid) return NULL;
+    Session *s = &sessions[handle];
+    return track >= 0 && track < s->audio_count && s->audio[track].ring ? &s->audio[track] : NULL;
 }
 
 /* ── Frame → BGRA ─────────────────────────────────────────────────────────── */
@@ -353,7 +451,6 @@ int32_t decoder_open(const uint8_t *data, int32_t size) {
     Session *s = &sessions[handle];
     memset(s, 0, sizeof(Session));
     s->video_stream_idx = -1;
-    s->audio_stream_idx = -1;
 
     /* Take ownership of the input buffer */
     s->input_data = (uint8_t *)data;
@@ -409,9 +506,6 @@ int32_t decoder_open(const uint8_t *data, int32_t size) {
         s->fmt_ctx, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
     if (s->video_stream_idx < 0) goto fail;   /* no decodable video */
 
-    s->audio_stream_idx = av_find_best_stream(
-        s->fmt_ctx, AVMEDIA_TYPE_AUDIO, -1, s->video_stream_idx, NULL, 0);
-
     /* Open video decoder */
     {
         AVCodecParameters *par = s->fmt_ctx->streams[s->video_stream_idx]->codecpar;
@@ -426,37 +520,11 @@ int32_t decoder_open(const uint8_t *data, int32_t size) {
         if (s->width <= 0 || s->height <= 0) goto fail;
     }
 
-    /* Open audio decoder (optional) */
-    if (s->audio_stream_idx >= 0) {
-        AVCodecParameters *par = s->fmt_ctx->streams[s->audio_stream_idx]->codecpar;
-        const AVCodec *codec   = avcodec_find_decoder(par->codec_id);
-        if (codec) {
-            s->audio_ctx = avcodec_alloc_context3(codec);
-            if (s->audio_ctx &&
-                avcodec_parameters_to_context(s->audio_ctx, par) >= 0 &&
-                avcodec_open2(s->audio_ctx, codec, NULL) >= 0)
-            {
-                s->sample_rate = s->audio_ctx->sample_rate;
-                s->channels    = s->audio_ctx->ch_layout.nb_channels;
-                if (s->channels <= 0) s->channels = 1;
-                if (s->channels > 2)  s->channels = 2;
-
-                /* Build swresample: codec output → S16 interleaved */
-                AVChannelLayout out_layout;
-                av_channel_layout_default(&out_layout, s->channels);
-                if (swr_alloc_set_opts2(&s->swr_ctx,
-                        &out_layout,             AV_SAMPLE_FMT_S16, s->sample_rate,
-                        &s->audio_ctx->ch_layout, s->audio_ctx->sample_fmt,
-                        s->audio_ctx->sample_rate, 0, NULL) >= 0) {
-                    swr_init(s->swr_ctx);
-                }
-                av_channel_layout_uninit(&out_layout);
-
-                s->audio_ring       = (uint8_t *)calloc(1, AUDIO_RING_BYTES);
-                s->audio_tmp        = (int16_t *)malloc(MAX_AUDIO_SAMPLES * s->channels * sizeof(int16_t));
-                s->audio_raw_frame  = av_frame_alloc();
-            }
-        }
+    /* Until decoder_select_audio() says otherwise, listen to the stream FFmpeg tools would play */
+    {
+        int best = av_find_best_stream(
+            s->fmt_ctx, AVMEDIA_TYPE_AUDIO, -1, s->video_stream_idx, NULL, 0);
+        if (best >= 0 && audio_open(s, &best, 1) < 0) goto fail;
     }
 
     /* FPS and frame count */
@@ -497,6 +565,31 @@ fail:
     s->input_data = NULL; /* Failed opens leave the input with the caller. */
     decoder_close(handle);
     return -1;
+}
+
+/**
+ * Listen to these audio streams, and to no others: numbers[i], counted in file order among the
+ * audio streams of the file, becomes track i of the audio getters. No stream may be named twice.
+ * Call it before the first frame, because packets that were read already are gone.
+ * Returns 0, or -1 when a stream does not exist (then nothing changes) or memory ran out.
+ */
+int32_t decoder_select_audio(int32_t handle, const int32_t *numbers, int32_t count) {
+    if (handle < 0 || handle >= MAX_HANDLES || !sessions[handle].valid) return -1;
+    Session *s = &sessions[handle];
+    if (count <= 0) { audio_close(s); return 0; }
+    int *streams = (int *)malloc((size_t)count * sizeof(int));
+    if (!streams) return -1;
+    int found = 0;
+    for (int i = 0; i < count; i++) {
+        int number = 0;
+        for (unsigned k = 0; k < s->fmt_ctx->nb_streams; k++) {
+            if (s->fmt_ctx->streams[k]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO) continue;
+            if (number++ == numbers[i]) { streams[i] = (int)k; found++; break; }
+        }
+    }
+    int ret = found == count ? audio_open(s, streams, count) : -1;
+    free(streams);
+    return ret;
 }
 
 /**
@@ -563,20 +656,8 @@ int32_t decoder_do_frame(int32_t handle) {
                     got_video = 1;
                 }
             }
-        } else if (pkt->stream_index == s->audio_stream_idx && s->audio_ctx && s->audio_ring) {
-            /* Audio: drain all samples (audio doesn't have the 1-frame constraint) */
-            if (avcodec_send_packet(s->audio_ctx, pkt) == 0) {
-                while (avcodec_receive_frame(s->audio_ctx, s->audio_raw_frame) == 0) {
-                    if (s->swr_ctx && s->audio_tmp) {
-                        uint8_t *dst = (uint8_t *)s->audio_tmp;
-                        int n = swr_convert(s->swr_ctx, &dst, MAX_AUDIO_SAMPLES,
-                                            (const uint8_t **)s->audio_raw_frame->data,
-                                            s->audio_raw_frame->nb_samples);
-                        if (n > 0) audio_ring_write(s, s->audio_tmp, n);
-                    }
-                    av_frame_unref(s->audio_raw_frame);
-                }
-            }
+        } else {
+            audio_decode(s, pkt);
         }
 
         av_packet_unref(pkt);
@@ -686,19 +767,15 @@ const uint8_t *decoder_get_frame_palette_ptr(int32_t handle) {
 }
 
 /** Drain available PCM S16 bytes into caller's buffer. Returns bytes written. */
-int32_t decoder_get_audio_frame(int32_t handle, uint8_t *out, int32_t out_size) {
-    if (handle < 0 || handle >= MAX_HANDLES || !sessions[handle].valid) return 0;
-    Session *s = &sessions[handle];
-    if (!s->audio_ring) return 0;
-    return audio_ring_drain(s, out, out_size);
+int32_t decoder_get_audio_frame(int32_t handle, uint8_t *out, int32_t out_size, int32_t track) {
+    AudioTrack *t = audio_track(handle, track);
+    return t ? audio_ring_drain(t, out, out_size) : 0;
 }
 
 /** Return number of pending audio bytes available to drain. */
-int32_t decoder_get_audio_available(int32_t handle) {
-    if (handle < 0 || handle >= MAX_HANDLES || !sessions[handle].valid) return 0;
-    Session *s = &sessions[handle];
-    if (!s->audio_ring) return 0;
-    return (int32_t)(s->audio_ring_wr - s->audio_ring_rd);
+int32_t decoder_get_audio_available(int32_t handle, int32_t track) {
+    AudioTrack *t = audio_track(handle, track);
+    return t ? (int32_t)(t->ring_wr - t->ring_rd) : 0;
 }
 
 /** Advance to next logical frame (no-op; decoder_do_frame already advances). */
@@ -738,14 +815,15 @@ float decoder_get_fps(int32_t handle) {
     return (float)sessions[handle].fps;
 }
 
-int32_t decoder_get_audio_sample_rate(int32_t handle) {
-    if (handle < 0 || handle >= MAX_HANDLES || !sessions[handle].valid) return 0;
-    return sessions[handle].sample_rate;
+/** 0 when there is no such track, or no decoder for it. */
+int32_t decoder_get_audio_sample_rate(int32_t handle, int32_t track) {
+    AudioTrack *t = audio_track(handle, track);
+    return t ? t->sample_rate : 0;
 }
 
-int32_t decoder_get_audio_channels(int32_t handle) {
-    if (handle < 0 || handle >= MAX_HANDLES || !sessions[handle].valid) return 0;
-    return sessions[handle].channels;
+int32_t decoder_get_audio_channels(int32_t handle, int32_t track) {
+    AudioTrack *t = audio_track(handle, track);
+    return t ? t->channels : 0;
 }
 
 void decoder_goto_frame(int32_t handle, int32_t frame) {
@@ -757,10 +835,12 @@ void decoder_goto_frame(int32_t handle, int32_t frame) {
     int64_t ts = (int64_t)(ts_secs / av_q2d(vs->time_base));
     av_seek_frame(s->fmt_ctx, s->video_stream_idx, ts, AVSEEK_FLAG_BACKWARD);
     avcodec_flush_buffers(s->video_ctx);
-    if (s->audio_ctx) avcodec_flush_buffers(s->audio_ctx);
     s->current_frame = frame;
-    /* Reset audio ring */
-    s->audio_ring_rd = s->audio_ring_wr = 0;
+    for (int i = 0; i < s->audio_count; i++) {
+        AudioTrack *t = &s->audio[i];
+        if (t->ctx) avcodec_flush_buffers(t->ctx);
+        t->ring_rd = t->ring_wr = 0;
+    }
 }
 
 /** Return the FFmpeg codec ID for the video stream (e.g. AV_CODEC_ID_INDEO3). */
@@ -843,9 +923,8 @@ void decoder_close(int32_t handle) {
     Session *s = &sessions[handle];
 
     if (s->sws_ctx)        { sws_freeContext(s->sws_ctx); s->sws_ctx = NULL; }
-    if (s->swr_ctx)        { swr_free(&s->swr_ctx); }
+    audio_close(s);
     if (s->video_ctx)      { avcodec_free_context(&s->video_ctx); }
-    if (s->audio_ctx)      { avcodec_free_context(&s->audio_ctx); }
     if (s->raw_frame)      { av_frame_free(&s->raw_frame); }
     if (s->audio_raw_frame){ av_frame_free(&s->audio_raw_frame); }
     if (s->fmt_ctx) {
@@ -861,7 +940,6 @@ void decoder_close(int32_t handle) {
     av_free(s->bgra_buf);
     free(s->rgb565_buf);
     free(s->pal8_indices);
-    free(s->audio_ring);
     free(s->audio_tmp);
     free(s->input_data);
 
