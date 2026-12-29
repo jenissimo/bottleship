@@ -55,6 +55,7 @@ test("every handler is declared with the argument count of the real export", () 
         __vcrt_InitializeCriticalSectionEx: 3, __vcrt_GetModuleFileNameW: 3, __vcrt_GetModuleHandleW: 1, __vcrt_LoadLibraryExW: 3,
         __std_type_info_compare: 2, __std_type_info_hash: 1, __std_type_info_name: 2,
         __telemetry_main_invoke_trigger: 1, __telemetry_main_return_trigger: 1, __report_gsfailure: 0,
+        __crtSetUnhandledExceptionFilter: 1, __crtUnhandledException: 1, __crtTerminateProcess: 1,
     };
     expect(Object.keys(exports).sort()).toEqual(Object.keys(args).sort());
     for (const [name, count] of Object.entries(args)) {
@@ -79,6 +80,25 @@ test("a kernel32 forwarder calls the stdcall export and leaves the caller's argu
     expect(cpu.reg32[0]).toBe(1);
     expect(cpu.instruction_pointer[0]).toBe(RETURN);
     expect(cpu.reg32[4] >>> 0).toBe(ENTRY + 4);
+});
+
+test("__crtUnhandledException takes the program's filter away and asks the default one", () => {
+    const finish = (id: number, eax: number): void => {
+        cpu.reg32[4] = manager.getPendingCallback(id)!.espBeforeInvoke! - 4;
+        view.setUint32(cpu.reg32[4], eax, true);
+        manager.handleCallbackReturn(id);
+    };
+    const result = call("__crtUnhandledException", 0x5000);
+    expect([asked.join(), view.getUint32((cpu.reg32[4] >>> 0) + 4, true)]).toEqual(["SetUnhandledExceptionFilter", 0]);
+    finish(result.callbackId, 0x401000);
+    expect([asked.at(-1), view.getUint32((cpu.reg32[4] >>> 0) + 4, true)]).toEqual(["UnhandledExceptionFilter", 0x5000]);
+    finish([...(manager as any).pendingCallbacks.keys()].at(-1), 1);
+    expect([cpu.reg32[0], cpu.instruction_pointer[0], cpu.reg32[4] >>> 0]).toEqual([1, RETURN, ENTRY + 4]);
+});
+
+test("__crtTerminateProcess ends the program with the caller's code", () => {
+    call("__crtTerminateProcess", 0xc0000417);
+    expect(ended).toEqual([0xc0000417]);
 });
 
 test("a kernel32 without the export answers failure", () => {
