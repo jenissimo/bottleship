@@ -16,6 +16,7 @@ import { System } from "../core/system";
 import type { OpenGL32 } from "./opengl32";
 import { bitsToF64, pushF64 } from "./opengl32/by-value";
 import { mat4Multiply } from "./opengl32/context";
+import { setTextureImage } from "./opengl32/texture";
 
 // ---- f64 argument reader (each double = 2 DWORD slots in stdcall) ----
 
@@ -376,12 +377,7 @@ export class Glu32 implements IModule {
             }
 
             // Set level 0
-            tex.width = w0;
-            tex.height = h0;
-            tex.internalFormat = internalFormat;
-            tex.data = level0;
-            tex.dirty = true;
-            tex.gpuVersion++;
+            setTextureImage(ctx, tex, w0, h0, internalFormat, level0);
             ctx.frameSnapshot.texUploads++;
 
             // We only upload level 0 — WebGPU can generate mipmaps via compute or we skip them.

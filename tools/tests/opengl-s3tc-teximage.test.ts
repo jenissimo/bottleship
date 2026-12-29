@@ -3,13 +3,13 @@ import {Mem} from '../../src/worker/core/memory/mem-accessor';
 import {createTextureExports} from '../../src/worker/modules/opengl32/texture';
 import {createQueryExports} from '../../src/worker/modules/opengl32/query';
 import {createStateExports} from '../../src/worker/modules/opengl32/state';
-import {createTextureUnit, type OpenGLContext} from '../../src/worker/modules/opengl32/context';
+import {createTextureUnit, GLCommandStream, type OpenGLContext} from '../../src/worker/modules/opengl32/context';
 
 function fixture() {
     const mem = new Uint8Array(0x8000);
     Mem.bind(() => mem);
     const ctx = {
-        process: {getCurrentMemory: () => mem}, textures: new Map(),
+        process: {getCurrentMemory: () => mem}, textures: new Map(), commands: new GLCommandStream(),
         textureUnits: [createTextureUnit(), createTextureUnit()], activeTextureUnit: 0,
         unpackAlignment: 4, unpackRowLength: 0, unpackSkipPixels: 0, unpackSkipRows: 0,
         packAlignment: 4, packRowLength: 0, packSkipPixels: 0, packSkipRows: 0,

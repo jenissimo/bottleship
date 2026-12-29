@@ -14,7 +14,7 @@
 import { describe, expect, test } from "bun:test";
 import { createTextureExports } from "../../src/worker/modules/opengl32/texture";
 import {
-    boundTextureStorageId, createTextureUnit, DEFAULT_TEXTURE_STORAGE_ID,
+    boundTextureStorageId, createTextureUnit, DEFAULT_TEXTURE_STORAGE_ID, GLCommandStream,
     type GLTextureObject, type OpenGLContext,
 } from "../../src/worker/modules/opengl32/context";
 
@@ -42,6 +42,7 @@ function makeCtx() {
         textures: new Map<number, GLTextureObject>(),
         textureUnits: [createTextureUnit(), createTextureUnit()],
         activeTextureUnit: 0,
+        commands: new GLCommandStream(),
         nextTextureId: 1,
         unpackAlignment: 4,
         unpackRowLength: 0,

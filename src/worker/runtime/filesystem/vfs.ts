@@ -1484,6 +1484,11 @@ export class VirtualFileSystem {
         this.overlay?.holdFlush(path);
     }
 
+    /** As holdFlush, but a file that is closed again and again is left to the idle commit. */
+    holdFlushUnlessRepeated(path: string): void {
+        this.overlay?.holdFlushUnlessRepeated(path);
+    }
+
     setPageHidden(hidden: boolean): void {
         this.overlay?.setHidden(hidden);
     }
@@ -2674,6 +2679,9 @@ class OpfsOverlay {
     private readonly HIDDEN_QUIET_MS = 100;
     private readonly MAX_QUIET_MS = 500;
     private readonly MAX_HOLD_MS = 15_000;
+    private readonly REPEAT_MS = 5_000;
+    /** How often a file was closed since `since`, see holdFlushUnlessRepeated. */
+    private readonly closes = new Map<string, { since: number; count: number }>();
     private readonly JOURNAL_COMMIT_MS = 30_000;
     private readonly journal = new OverlayJournal();
     private readonly journaled = new Map<string, JournaledFile>();
@@ -3895,6 +3903,22 @@ class OpfsOverlay {
         // The journal does not take a burst above its limit, so waiting would only pile up memory.
         if (this.heldBytes > OverlayJournal.MAX_BYTES) void this.releaseHeld(false);
         else this.scheduleRelease();
+    }
+
+    /**
+     * A log that is opened, written and closed with every line is no save, and each commit copies
+     * the whole file. Until its writes stop it is committed at most twice per REPEAT_MS this way.
+     */
+    holdFlushUnlessRepeated(path: string): void {
+        const key = toKey(path), now = performance.now();
+        const seen = this.closes.get(key);
+        if (!seen || now - seen.since > this.REPEAT_MS) {
+            if (this.closes.size >= 1024) this.closes.clear();
+            this.closes.set(key, { since: now, count: 1 });
+        } else if (++seen.count > 2 && !this.held.has(key)) {
+            return;
+        }
+        this.holdFlush(path);
     }
 
     private countHeld(file: HeldFile, bytes: number): void {
