@@ -8,7 +8,7 @@ import { bothWays, type Page } from "./texture-levels";
 // ---- Cube maps
 
 /** Directions along s and t and towards the middle, for every side in the order of the targets. */
-const SIDES = [
+export const SIDES = [
     [0, 0, -1, 0, -1, 0, 1, 0, 0], [0, 0, 1, 0, -1, 0, -1, 0, 0], [1, 0, 0, 0, 0, 1, 0, 1, 0],
     [1, 0, 0, 0, 0, -1, 0, -1, 0], [1, 0, 0, 0, -1, 0, 0, 0, 1], [-1, 0, 0, 0, -1, 0, 0, 0, -1],
 ];
@@ -23,7 +23,7 @@ interface Cube {
 }
 
 const whole = ({ image }: Cube, shade?: number): void => SIDES.forEach((_, side) => [4, 2, 1].forEach((size, level) => image(side, level, size, shade)));
-const everySide = ({ draw }: Cube, level = 0): void => SIDES.forEach((_, side) => draw(side, level));
+export const everySide = ({ draw }: Cube, level = 0): void => SIDES.forEach((_, side) => draw(side, level));
 
 const CUBES: Readonly<Record<string, (cube: Cube) => void>> = {
     "the sides of a cube map and their levels"(cube) {
@@ -87,7 +87,7 @@ const CUBES: Readonly<Record<string, (cube: Cube) => void>> = {
     },
 };
 
-function drawCubes(gl: SceneGL, story: (cube: Cube) => void, lookup: string): void {
+export function drawCubes(gl: SceneGL, story: (cube: Cube) => void, lookup: string): void {
     const program = gl.program(
         "in vec2 corner; uniform vec2 square; uniform mat3 side; out vec3 at;" +
         "void main() { gl_Position = vec4((corner + square) * 0.5 - 1.0, 0.0, 1.0); at = side * vec3(corner * 2.0 - 1.0, 1.0); }",
@@ -125,7 +125,7 @@ function drawCubes(gl: SceneGL, story: (cube: Cube) => void, lookup: string): vo
     if (index > 16) throw new Error("the story has too many squares");
 }
 
-const LEVEL_ASKED = "textureLod(picture, at, level)";
+export const LEVEL_ASKED = "textureLod(picture, at, level)";
 const cubes = Object.entries(CUBES).map(([name, story]): Scene => ({ name, oneScale: true, draw: gl => drawCubes(gl, story, LEVEL_ASKED) }));
 
 // ---- Blocks

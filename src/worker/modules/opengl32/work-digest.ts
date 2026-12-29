@@ -4,7 +4,7 @@ import {
     CI_VERT_COUNT, CI_FLAGS, CI_SCISSOR_X, CI_VP_X, DF_FOG, CI_PROGRAM_PIPELINE, CI_PROGRAM_FIRST, CI_PROGRAM_COUNT,
     CI_PROGRAM_BASE, CI_PROGRAM_INSTANCES, CI_PROGRAM_INDEX_SIZE, CI_STENCIL_REF, CF_ALPHA_REF, CF_PROGRAM_BLEND_COLOR, CF_DEPTH_RANGE_NEAR,
     CF_DEPTH_RANGE_FAR, CI_COPY_TEX_SOURCE_IMAGE, CI_TARGET_OUTPUTS, CI_TARGET_OUTPUT_COUNT, CI_BLIT_DEPTH_IMAGE, CI_CLEAR_COMPONENTS, CI_CLEAR_MASK, CI_CLEAR_STENCIL,
-    CI_CLEAR_STENCIL_MASK, CLEAR_PART, type OpenGLContext,
+    CI_CLEAR_STENCIL_MASK, CI_MIPMAPS_REPEATED, CLEAR_PART, LAST_COMMAND_TYPE, type OpenGLContext,
 } from './context';
 
 export interface GLWorkExecutorAudit {
@@ -49,7 +49,7 @@ const PROGRAM_FLOATS = [CF_ALPHA_REF, ...[0, 1, 2, 3].map(k => CF_PROGRAM_BLEND_
 function canonical(ctx: OpenGLContext, hash: boolean) {
     const s = ctx.commands, I = s.i32, F = s.f32, arena = ctx.vertArena;
     if (!Number.isSafeInteger(s.count) || s.count < 0 || s.count * CMD_I32 > I.length || s.count * CMD_F32 > F.length) throw new Error('invalid command extent');
-    const types: number[] = new Array(GLDrawCommandType.BLIT + 1).fill(0), h = hash ? new WordHash() : null;
+    const types: number[] = new Array(LAST_COMMAND_TYPE + 1).fill(0), h = hash ? new WordHash() : null;
     // Typed views preserve exact F32 bits (including signed zero), not rounded min/max.
     const fb = hash ? new Uint32Array(F.buffer, F.byteOffset, F.length) : null;
     const vb = hash ? new Uint32Array(arena.data.buffer, arena.data.byteOffset, arena.data.length) : null;
@@ -57,7 +57,7 @@ function canonical(ctx: OpenGLContext, hash: boolean) {
     let draws = 0, vertices = 0, words = 0;
     for (let c = 0; c < s.count; c++) {
         const i = c * CMD_I32, f = c * CMD_F32, type = I[i + CI_TYPE]!;
-        if (type < 0 || type > GLDrawCommandType.BLIT) throw new Error('unknown command type');
+        if (type < 0 || type > LAST_COMMAND_TYPE) throw new Error('unknown command type');
         types[type]++;
         h?.add(type);
         words += CMD_I32 + CMD_F32;
@@ -93,6 +93,8 @@ function canonical(ctx: OpenGLContext, hash: boolean) {
             for (let k = 0; k < 4; k++) h.add(I[i + CI_SCISSOR_X + k]!);
         } else if (h && type === GLDrawCommandType.COPY_TEX_IMAGE) {
             for (let k = 1; k <= CI_COPY_TEX_SOURCE_IMAGE; k++) h.add(I[i + k]!);
+        } else if (h && type === GLDrawCommandType.MIPMAPS) {
+            for (let k = 1; k <= CI_MIPMAPS_REPEATED; k++) h.add(I[i + k]!);
         } else if (h && type === GLDrawCommandType.TARGET) {
             for (let k = 1; k < CI_TARGET_OUTPUTS + 2 * I[i + CI_TARGET_OUTPUT_COUNT]!; k++) h.add(I[i + k]!);
         } else if (h && type === GLDrawCommandType.BLIT) {

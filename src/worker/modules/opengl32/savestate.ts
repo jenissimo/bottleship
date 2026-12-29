@@ -242,6 +242,7 @@ export const GL_TEXTURE_FIELDS = {
     borderColor: "save",
     swizzle: "save",
     priority: "save",
+    generateMipmap: "save",
     version: "derive",
 } as const satisfies Record<keyof GLTextureObject, FieldPolicy>;
 
@@ -462,6 +463,19 @@ function withParameters(state: SaveValue, ...names: (keyof GLTextureParameters)[
     return { ...saved, context: { ...saved.context, textures } } as unknown as SaveValue;
 }
 
+/** Version 25 had no levels but those that the program brought. */
+export function migrateGivenLevels(state: SaveValue): SaveValue {
+    const saved = withParameters(state, "generateMipmap") as unknown as OpenGLSavedState;
+    const { records, ...stack } = saved.context.attributeStack as { records: (Record<string, SaveValue> & { textureParameters: Record<string, SaveValue>[] })[] };
+    return {
+        ...saved,
+        context: {
+            ...saved.context,
+            attributeStack: { ...stack, records: records.map(record => ({ ...record, textureParameters: record.textureParameters.map(parameters => ({ ...parameters, generateMipmap: false })) })) },
+        },
+    } as unknown as SaveValue;
+}
+
 /** What versions up to 24 kept of the outputs: one buffer, and switches for all of them. */
 function withOutputs({ colorMaskR, colorMaskG, colorMaskB, colorMaskA, drawBuffer, ...state }: Record<string, SaveValue>, blends: boolean): Record<string, SaveValue> {
     const components = [colorMaskR, colorMaskG, colorMaskB, colorMaskA].reduce((bits: number, on, i) => on ? bits | 1 << i : bits, 0);
@@ -472,13 +486,13 @@ function withOutputs({ colorMaskR, colorMaskG, colorMaskB, colorMaskA, drawBuffe
 export function migrateSingleOutput(state: SaveValue): SaveValue {
     const saved = state as unknown as OpenGLSavedState, { context } = saved, flags = context.enableFlags as number[];
     const { records, ...stack } = context.attributeStack as { records: (Record<string, SaveValue> & { enabled: Uint8Array })[] };
-    return {
+    return migrateGivenLevels({
         ...saved,
         context: {
             ...withOutputs(context, flags.includes(GL_BLEND)), enableFlags: flags.filter(name => name !== GL_BLEND), objects: withDrawBuffers(context.objects),
             attributeStack: { ...stack, records: records.map(record => ({ ...withOutputs(record, record.enabled[1] !== 0), enabled: record.enabled.filter((_, i) => i !== 1) })) },
         },
-    } as unknown as SaveValue;
+    } as unknown as SaveValue);
 }
 
 /** Version 23 had one sample for every pixel. */

@@ -3,6 +3,7 @@
  * once, commands of an encoder with its submit. `renderBatch` runs a batch as the executor does and
  * tells what every draw sampled.
  */
+import { OpenGLMipmaps } from "../../../src/worker/backends/webgpu/opengl/opengl-mipmaps";
 import { TextureStore } from "../../../src/worker/backends/webgpu/opengl/texture-store";
 import {
     CI_COPY_TEX_ID, CI_COPY_TEX_IMAGE, CI_COPY_TEX_FLAGS, CI_TEX_ID0, CI_TYPE, CMD_I32, COPY_REPLACING, GLDrawCommandType, type GLCommandStream,
@@ -58,16 +59,24 @@ export function textureGpu() {
         },
         createBuffer({ size }: { size: number }) { counts.buffers.push(size); return { size, bytes: new Uint8Array(size), destroy() {} }; },
         createSampler: (description: GPUSamplerDescriptor) => description,
+        createShaderModule: () => ({}),
+        createRenderPipeline: () => ({ getBindGroupLayout: () => ({}) }),
+        createBindGroup: ({ entries: [{ resource }] }: { entries: { resource: FakeView }[] }) => resource,
         createCommandEncoder() {
             const work: (() => void)[] = [];
             return {
                 work, finish: () => work,
-                // Only what clears a new image.
+                // Clears a new image, or makes a level: one more than the first byte of the level above it.
                 beginRenderPass: ({ colorAttachments: [color], depthStencilAttachment: depth }: { colorAttachments: { view: FakeView }[]; depthStencilAttachment?: { view: FakeView } }) => {
                     const { texture, base, layer } = (color ?? depth!).view;
                     if (!texture.canBeTarget) throw new Error("not a view to draw to");
                     work.push(() => texture.images[base][layer].fill(0));
-                    return { end() {} };
+                    let from: FakeView;
+                    return {
+                        setPipeline() {}, end() {},
+                        setBindGroup: (_: number, group: FakeView) => { from = group; },
+                        draw: () => work.push(() => texture.images[base][layer].fill(from.texture.images[from.base][from.layer][0] + 1)),
+                    };
                 },
                 copyTextureToTexture: (from: Place, to: Place, size: Extent) => {
                     const { texture, mipLevel = 0, origin } = from;
@@ -97,7 +106,7 @@ export function textureGpu() {
 export type Sampled = number[][] | null;
 
 export function renderBatch(gpu: ReturnType<typeof textureGpu>, store: TextureStore, textures: ReadonlyMap<number, GLTextureObject>, commands: GLCommandStream): Sampled[] {
-    const encoder = gpu.device.createCommandEncoder(), draws: Sampled[] = [], open = () => encoder as never;
+    const encoder = gpu.device.createCommandEncoder(), draws: Sampled[] = [], open = () => encoder as never, mipmaps = new OpenGLMipmaps(gpu.device as never);
     const { list } = commands.textureChanges;
     store.begin(textures, commands.textureChanges);
     for (let c = 0, next = 0; c <= commands.count; c++) {
@@ -108,6 +117,8 @@ export function renderBatch(gpu: ReturnType<typeof textureGpu>, store: TextureSt
             const view = store.target(I[i + CI_COPY_TEX_ID], I[i + CI_COPY_TEX_IMAGE], (I[i + CI_COPY_TEX_FLAGS] & COPY_REPLACING) !== 0, open)?.view as unknown as FakeView | undefined;
             if (view && (!view.texture.canBeTarget || view.layers !== 1 || view.dimension !== "2d")) throw new Error("not a view to draw to");
             if (view) encoder.work.push(() => view.texture.images[view.base][view.layer].fill(COPIED));
+        } else if (I[i + CI_TYPE] === GLDrawCommandType.MIPMAPS) {
+            mipmaps.make(store, open, I, i);
         } else if (I[i + CI_TYPE] === GLDrawCommandType.DRAW) {
             const view = store.texture(I[i + CI_TEX_ID0])?.view as unknown as FakeView | undefined, draw = draws.push(null) - 1;
             if (view && (view.dimension === "cube") !== (view.layers === 6)) throw new Error("not a view of all sides");

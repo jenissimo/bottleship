@@ -25,6 +25,7 @@ import {
     CI_SCISSOR_X, CI_SCISSOR_Y, CI_SCISSOR_W, CI_SCISSOR_H,
     CI_VP_X, CI_VP_Y, CI_VP_W, CI_VP_H, CI_CLEAR_MASK, CI_CLEAR_COMPONENTS, CI_CLEAR_STENCIL_MASK, CLEAR_PART, CI_COPY_TEX_ID, CI_COPY_TEX_IMAGE, CI_COPY_TEX_FLAGS, CI_COPY_TEX_SOURCE_ID, CI_COPY_TEX_SOURCE_IMAGE, COPY_FROM_IMAGE,
     CI_TARGET_WIDTH, CI_TARGET_HEIGHT, CI_TARGET_DEPTH_ID, CI_TARGET_DEPTH_IMAGE, CI_TARGET_OUTPUT_COUNT, CI_TARGET_OUTPUTS,
+    CI_MIPMAPS_ID, CI_MIPMAPS_SIDES, CI_MIPMAPS_FIRST_SIDE, CI_MIPMAPS_END_SIDE, CI_MIPMAPS_BASE, CI_MIPMAPS_LAST, CI_MIPMAPS_REPEATED,
     CI_BLIT_MASK, CI_BLIT_FLAGS, CI_BLIT_FROM, CI_BLIT_TO, CI_BLIT_COLOR_ID, CI_BLIT_COLOR_IMAGE, CI_BLIT_DEPTH_ID, CI_BLIT_DEPTH_IMAGE, BLIT_FROM_WINDOW, BLIT_LINEAR, BLIT_SCISSOR,
     CI_TEXENV0, CI_TEXENV1, CI_COMBINE0_RGB, CI_COMBINE0_ALPHA, CI_COMBINE1_RGB, CI_COMBINE1_ALPHA,
     CF_ENV_COLOR0, CF_ENV_COLOR1,
@@ -118,6 +119,12 @@ export function countGLPasses({ count, i32, textureChanges }: Pick<GLFrameCaptur
     for (let k = 0; k < count; k++) {
         const type = i32[k * CMD_I32 + CI_TYPE], isClear = type === GLDrawCommandType.CLEAR;
         if (type === GLDrawCommandType.COPY_TEX_IMAGE) { all++; open = false; continue; }
+        if (type === GLDrawCommandType.MIPMAPS) {
+            const i = k * CMD_I32;
+            if (!i32[i + CI_MIPMAPS_REPEATED]) all += (i32[i + CI_MIPMAPS_LAST] - i32[i + CI_MIPMAPS_BASE]) * (i32[i + CI_MIPMAPS_END_SIDE] - i32[i + CI_MIPMAPS_FIRST_SIDE]);
+            open = false;
+            continue;
+        }
         if (isClear && !(i32[k * CMD_I32 + CI_CLEAR_MASK] & CLEAR_PART)) { all++; open = true; continue; }
         if (type === GLDrawCommandType.TARGET) open = false;
         if (type !== GLDrawCommandType.DRAW && type !== GLDrawCommandType.PROGRAM_DRAW && type !== GLDrawCommandType.BLIT && !isClear) continue;
@@ -178,6 +185,13 @@ export function registerGlCommands(svc: HarnessService): void {
             if (type === GLDrawCommandType.COPY_TEX_IMAGE) {
                 const source = I[i + CI_COPY_TEX_FLAGS] & COPY_FROM_IMAGE ? [I[i + CI_COPY_TEX_SOURCE_ID], I[i + CI_COPY_TEX_SOURCE_IMAGE]] : "window";
                 commands.push({ k, cmd: "COPY_TEX_IMAGE", texId: I[i + CI_COPY_TEX_ID], image: I[i + CI_COPY_TEX_IMAGE], source });
+                continue;
+            }
+            if (type === GLDrawCommandType.MIPMAPS) {
+                commands.push({
+                    k, cmd: "MIPMAPS", texId: I[i + CI_MIPMAPS_ID], from: I[i + CI_MIPMAPS_BASE], to: I[i + CI_MIPMAPS_LAST], repeated: I[i + CI_MIPMAPS_REPEATED] !== 0,
+                    ...(I[i + CI_MIPMAPS_SIDES] > 1 ? { sides: [I[i + CI_MIPMAPS_FIRST_SIDE], I[i + CI_MIPMAPS_END_SIDE] - 1] } : {}),
+                });
                 continue;
             }
             if (type === GLDrawCommandType.TARGET) {
