@@ -100,7 +100,7 @@ export async function installWwtHypercall(
         memory: machine.memory, refresh_clock: refreshClock, crt_math: crtMath, wait_for_lock: lockWaiter(machine.memory),
         wake_processors: processorWaker(machine.memory),
         // Only another processor's thread waits or signals without the scheduler.
-        wake_waiters: () => {}, sleep_processor: () => 0,
+        wake_waiters: () => {}, sleep_processor: () => 0, yielded: () => {},
     } });
     const wasm = instance.exports as HypercallExports;
     if (wasm.abi_version?.() !== ABI_VERSION) throw new Error("WWT hypercall ABI mismatch");

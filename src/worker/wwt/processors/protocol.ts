@@ -43,8 +43,8 @@ export const SIGNALS = 32;
 export const SIGNAL_WORDS = 64;
 /**
  * Float64 values, by their index in the block: the guest's clock in ms at the last answer, at the
- * last call, and when RDTSC's tick was 0. How long the processor has slept for want of an object, and
- * since when it does, 0 if it does not.
+ * last call, and when RDTSC's tick was 0. How long the processor has slept for want of an object or
+ * its thread has yielded in a loop, and since when it sleeps, 0 if it does not.
  */
 export const ANSWERED_AT = 7;
 export const CALLED_AT = 8;

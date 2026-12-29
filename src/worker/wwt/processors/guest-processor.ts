@@ -11,6 +11,8 @@ type WasmFn = (...args: number[]) => number;
 
 /** Looks at the answer this many times before it sleeps: waking a thread costs more than most calls. */
 const ANSWER_SPINS = 2000;
+/** A thread that yields again within this many milliseconds only waits. */
+const WAITING_YIELD_MS = 0.05;
 /** Fields of the hypercall page (hypercall-data.ts). */
 const TICK_COUNT = 0x10, PERF_COUNTER = 0x14, INSN_AT_TIME_UPDATE = 0x2c, LATEST_TIME = 0x38, CLOCK_SETTING = 0x40, OBJECTS_PAGE = 0x1c60;
 
@@ -30,6 +32,7 @@ export class GuestProcessor {
     private clockSetting = 0;
     private clockOffset = -Infinity;
     private lastNow = 0;
+    private yieldedAt = 0;
 
     constructor(private readonly start: P.ProcessorStart) {
         const { memory } = start;
@@ -53,6 +56,7 @@ export class GuestProcessor {
             memory, refresh_clock: () => this.refreshClock(), crt_math: crtMath, wait_for_lock: lockWaiter(memory), wake_processors: processorWaker(memory),
             wake_waiters: (slot: number) => this.wakeWaiters(slot),
             sleep_processor: (changes: number, seen: number, ms: number) => Number(this.sleep(changes >>> 2, seen, ms)),
+            yielded: () => this.countYield(),
         } }).exports;
         (hypercall.__stack_pointer as WebAssembly.Global).value = start.hypercallStackTop;
         const dispatch = hypercall.dispatch_integer_native as WasmFn;
@@ -182,6 +186,13 @@ export class GuestProcessor {
             times[P.ASLEEP_SINCE] = 0;
         }
         return Atomics.load(ints, preemptAt) !== P.DUE;
+    }
+
+    /** The scheduler chooses threads by their load, and one that waits in a loop has none. */
+    private countYield(): void {
+        const now = this.now(), waited = now - this.yieldedAt;
+        if (waited < WAITING_YIELD_MS) this.times[P.SLEPT] += waited;
+        this.yieldedAt = now;
     }
 
     /** Hands a request to the main worker and waits for where to go on. */

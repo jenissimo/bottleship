@@ -4,7 +4,7 @@ const hypercall = readFileSync(new URL("../../public/wwt-hypercall.wasm", import
 const module = new WebAssembly.Module(hypercall);
 const imports = WebAssembly.Module.imports(module);
 const imported = imports.map(entry => `${entry.module}.${entry.name}:${entry.kind}`).sort().join();
-const services = ["crt_math", "refresh_clock", "sleep_processor", "wait_for_lock", "wake_processors", "wake_waiters"];
+const services = ["crt_math", "refresh_clock", "sleep_processor", "wait_for_lock", "wake_processors", "wake_waiters", "yielded"];
 if (imported !== ["env.memory:memory", ...services.map(name => `env.${name}:function`)].sort().join()) {
     throw new Error("WWT hypercall must import only the guest memory, the CRT's math, the clock refresh and what processors wait with, not " + imported);
 }

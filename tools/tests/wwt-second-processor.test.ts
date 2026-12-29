@@ -589,7 +589,7 @@ describe("two processors", () => {
     }, 60_000);
 
     const yields = [["SwitchToThread", { call: SWITCH_STUB }], ["Sleep(0)", [0x6a, 0], { call: SLEEP_STUB }]] as Array<[string, ...Part[]]>;
-    test.each(yields)("a thread that waits there with %s leaves the main CPU its time", async (_name, ...yieldNow) => {
+    test.each(yields)("a thread that waits there with %s leaves the main CPU its time, and does not count as busy", async (_name, ...yieldNow) => {
         assemble(CODE, [
             threadId, [0x83, 0xf8, SECOND], { op: JE, to: "wait" },
             [0xb9, ...u32(50_000_000)], "work", [0x49], { op: JNE, to: "work" }, // mov ecx, ... ; dec ecx ; jnz work
@@ -598,11 +598,13 @@ describe("two processors", () => {
             [0x83, 0x3d, ...u32(LOCKED), 0], { op: JE, to: "wait" },  // cmp [LOCKED], 0 ; je wait
             [0x6a, 0, 0x6a, 1], { call: FINISHED_STUB }, [0xeb, 0xfe],
         ]);
-        const served = spyServed();
+        cpu.second!.takeLoads();
+        const served = spyServed(), before = performance.now();
         start([MAIN, SECOND]);
         await runUntilFinished(2);
         // The end of the thread, and code that it did not have yet.
         expect(served()).toBeLessThan(12);
+        expect(cpu.second!.takeLoads().get(SECOND)!.ms).toBeLessThan((performance.now() - before) / 4);
     });
 
     test.each(yields)("%s there gives the processor to another thread that waits for it", async (_name, ...yieldNow) => {

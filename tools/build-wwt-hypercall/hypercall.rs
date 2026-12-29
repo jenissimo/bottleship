@@ -49,6 +49,8 @@ extern "C" {
     fn wake_waiters(slot: u32);
     /// Sleeps for at most ms while changes holds seen. Returns 0 if the host wants the processor.
     fn sleep_processor(changes: u32, seen: u32, ms: f64) -> u32;
+    /// The thread gave way, and nobody took its place.
+    fn yielded();
 }
 
 unsafe fn u32_at(address: u32) -> u32 {
@@ -1180,6 +1182,7 @@ unsafe fn handle(guest: Guest, page: u32, id: u8) -> Option<u32> {
                 return sleep_on_processor(guest, page);
             }
             if u32_at(page + OFF_HC_HAS_RUNNABLE_PEERS) == 0 {
+                yielded();
                 return Some(0);
             }
             let counter = u32_at(page + OFF_HC_SLEEP_STARVATION_COUNTER);
@@ -1304,7 +1307,13 @@ unsafe fn handle(guest: Guest, page: u32, id: u8) -> Option<u32> {
         116 | 117 => crt_format::measured(guest, id == 117),
         118 | 119 => heap_slab::crt(guest, page, id == 118),
         // SwitchToThread. Where nobody else is ready, it answers FALSE and the thread goes on.
-        120 => (u32_at(page + OFF_HC_HAS_RUNNABLE_PEERS) == 0).then_some(0),
+        120 => {
+            if u32_at(page + OFF_HC_HAS_RUNNABLE_PEERS) != 0 {
+                return None;
+            }
+            yielded();
+            Some(0)
+        }
         132 => eagl_token::dispatch(guest, page),
         135 => inflate_fast::run(guest),
         _ => None,
