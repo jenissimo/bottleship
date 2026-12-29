@@ -219,6 +219,7 @@ const HANDLER_SCPRINTF = 116;
 const HANDLER_VSCPRINTF = 117;
 const HANDLER_MALLOC = 118;
 const HANDLER_FREE = 119;
+const HANDLER_SWITCH_TO_THREAD = 120;
 /** v86 has no arm for these, and would answer such a call with an untouched EAX. */
 // @transient(constant handler-id set, never mutated)
 const WWT_ONLY_HANDLERS = new Set([
@@ -229,6 +230,7 @@ const WWT_ONLY_HANDLERS = new Set([
     HANDLER_FREAD, HANDLER_FSEEK, HANDLER_FTELL, HANDLER_FGETC,
     HANDLER_SPRINTF, HANDLER_VSPRINTF, HANDLER_SNPRINTF, HANDLER_VSNPRINTF, HANDLER_SPRINTF_S, HANDLER_VSPRINTF_S,
     HANDLER_SNPRINTF_S, HANDLER_VSNPRINTF_S, HANDLER_SCPRINTF, HANDLER_VSCPRINTF, HANDLER_MALLOC, HANDLER_FREE,
+    HANDLER_SWITCH_TO_THREAD,
 ]);
 
 // Arena slab control offsets (must match hypercall.rs)
@@ -303,6 +305,7 @@ const HANDLER_MAP: Record<string, number> = {
     'user32.peekmessagea': HANDLER_PEEK_MESSAGE,
     'user32.peekmessagew': HANDLER_PEEK_MESSAGE,
     'kernel32.sleep': HANDLER_SLEEP,
+    'kernel32.switchtothread': HANDLER_SWITCH_TO_THREAD,
     'kernel32.setevent': HANDLER_SET_EVENT,
     'kernel32.releasemutex': HANDLER_RELEASE_MUTEX,
     'kernel32.waitforsingleobject': HANDLER_WAIT_FOR_SINGLE_OBJECT,

@@ -14,6 +14,8 @@ import { writeHeapSlabStubs } from "../../src/worker/modules/kernel32/heap-slab-
 import { resetAllSrwLocks } from "../../src/worker/modules/kernel32/srw-lock";
 import { contendedEnter, writeSyncStubs, type SyncInlineStubs } from "../../src/worker/modules/kernel32/sync-stubs";
 import { exports as sync, registerFastPathSyncFunctions } from "../../src/worker/modules/kernel32/sync";
+import { exports as processes } from "../../src/worker/modules/kernel32/process/process";
+import { exports as times } from "../../src/worker/modules/kernel32/time/time";
 import type { FastPathImplementation } from "../../src/worker/core/thunking/thunk-dispatcher";
 import { TEB_OFFSETS } from "../../src/worker/core/teb-manager";
 import { setGuestProcessorCount } from "../../src/worker/core/guest-cpu-identity";
@@ -51,14 +53,15 @@ const TRAPS = {
 const HANDLERS: Record<number, string> = {
     101: "EnterCriticalSection", 102: "TryEnterCriticalSection", 103: "LeaveCriticalSection",
     104: "AcquireSRWLockExclusive", 106: "ReleaseSRWLockExclusive",
-    204: "SetEvent", 205: "ReleaseMutex", 206: "WaitForSingleObject",
+    204: "SetEvent", 205: "ReleaseMutex", 206: "WaitForSingleObject", 207: "Sleep", 211: "SwitchToThread",
 };
+const HOST = { ...sync, ...times, ...processes };
 /** What the dispatcher asks before the handlers above. */
 const fastPaths: Record<string, FastPathImplementation> = {};
 registerFastPathSyncFunctions({ registerFastPath: (_dll: string, name: string, impl: FastPathImplementation) => { fastPaths[name] = impl; } } as never);
-const HOST_CALL = 200, FINISHED = 201, HEAP_ALLOC = 202, HEAP_FREE = 203, SET_EVENT = 204, RELEASE_MUTEX = 205, WAIT = 206, SLEEP = 207, HOST_FLOAT = 208, TICK_COUNT = 209, PERF_COUNTER = 210;
+const HOST_CALL = 200, FINISHED = 201, HEAP_ALLOC = 202, HEAP_FREE = 203, SET_EVENT = 204, RELEASE_MUTEX = 205, WAIT = 206, SLEEP = 207, HOST_FLOAT = 208, TICK_COUNT = 209, PERF_COUNTER = 210, SWITCH_TO_THREAD = 211;
 /** Those that hypercall.rs has a handler for. */
-const NATIVE = [[HEAP_ALLOC, 70], [HEAP_FREE, 71], [SET_EVENT, 72], [RELEASE_MUTEX, 80], [WAIT, 81], [SLEEP, 63], [TICK_COUNT, 1], [PERF_COUNTER, 3]] as const;
+const NATIVE = [[HEAP_ALLOC, 70], [HEAP_FREE, 71], [SET_EVENT, 72], [RELEASE_MUTEX, 80], [WAIT, 81], [SLEEP, 63], [TICK_COUNT, 1], [PERF_COUNTER, 3], [SWITCH_TO_THREAD, 120]] as const;
 /** Calls of the C runtime with a known answer. HOST_FLOAT is one that only the host answers. */
 const TEXTS = DATA + 0x800, OPERANDS = DATA + 0x900, ANSWERS = DATA + 0xa00;
 interface CrtCall { handler: number; text?: string; args?: number[]; doubles?: number[]; st?: number[]; answer: number; kind?: "eax" | "edx:eax" }
@@ -114,7 +117,7 @@ const trap = (id: number, pop: number) => [0xb8, ...u32(id), 0xba, ...u32(0xb077
 
 const HOST_STUB = STUBS + 0x1000, FINISHED_STUB = STUBS + 0x1020, ALLOC_STUB = STUBS + 0x1040, FREE_STUB = STUBS + 0x1060,
     SET_STUB = STUBS + 0x1080, RELEASE_STUB = STUBS + 0x10a0, WAIT_STUB = STUBS + 0x10c0, SLEEP_STUB = STUBS + 0x10e0, CRT_STUBS = STUBS + 0x1100,
-    TICK_STUB = STUBS + 0x1300, PERF_STUB = STUBS + 0x1320;
+    TICK_STUB = STUBS + 0x1300, PERF_STUB = STUBS + 0x1320, SWITCH_STUB = STUBS + 0x1340;
 
 /**
  * ebx = rounds. Each round counts once with `lock`, once inside the critical section, once inside the
@@ -293,6 +296,7 @@ beforeAll(async () => {
     mem.set(trap(SLEEP, 4), SLEEP_STUB);
     mem.set(trap(TICK_COUNT, 0), TICK_STUB);
     mem.set(trap(PERF_COUNTER, 4), PERF_STUB);
+    mem.set(trap(SWITCH_TO_THREAD, 0), SWITCH_STUB);
     CRT_CALLS.forEach(({ handler }, i) => mem.set(trap(crtTrap(handler), 0), CRT_STUBS + 32 * i));
     heap = writeHeapSlabStubs({ alloc: (n: number) => { const a = bump; bump += (n + 15) & ~15; return a; } }, () => mem,
         SLAB, BINS, ALLOC_STUB, FREE_STUB);
@@ -352,11 +356,11 @@ function hostCall(id: number): void {
             return;
         }
         const ctx = { eax: id, esp, ecx: cpu.reg32[1], edx: cpu.reg32[2], ebx: cpu.reg32[3], ebp: cpu.reg32[5], esi: cpu.reg32[6], edi: cpu.reg32[7], eflags: 0x202 };
-        const answer = sync[name]!(ctx as never, mem, [argument, view.getUint32(esp + 8, true)] as never) as number | { value: number; blockedNoSwitch?: boolean };
+        const answer = HOST[name]!(ctx as never, mem, [argument, view.getUint32(esp + 8, true)] as never) as number | { value: number; blockedNoSwitch?: boolean };
         const result = typeof answer === "number" ? { value: answer } : answer;
         cpu.reg32[0] = result.value;
         if (!result.blockedNoSwitch) {
-            scheduler.onThunkBoundary(cpu, ThunkBoundaryKind.THUNK_STUB, id === WAIT ? 8 : 4);
+            scheduler.onThunkBoundary(cpu, ThunkBoundaryKind.THUNK_STUB, id === WAIT ? 8 : id === SWITCH_TO_THREAD ? 0 : 4);
             return;
         }
     }
@@ -583,6 +587,43 @@ describe("two processors", () => {
         expect([LOCKED, GUARDED].map(at => view.getUint32(at, true))).toEqual([3000, 3000]);
         expect([MAIN, SECOND, THIRD].map(result)).toEqual([[1, 0], [1, 0], [1, 0]]);
     }, 60_000);
+
+    const yields = [["SwitchToThread", { call: SWITCH_STUB }], ["Sleep(0)", [0x6a, 0], { call: SLEEP_STUB }]] as Array<[string, ...Part[]]>;
+    test.each(yields)("a thread that waits there with %s leaves the main CPU its time", async (_name, ...yieldNow) => {
+        assemble(CODE, [
+            threadId, [0x83, 0xf8, SECOND], { op: JE, to: "wait" },
+            [0xb9, ...u32(50_000_000)], "work", [0x49], { op: JNE, to: "work" }, // mov ecx, ... ; dec ecx ; jnz work
+            countRound, [0x6a, 0, 0x6a, 1], { call: FINISHED_STUB }, [0xeb, 0xfe],
+            "wait", ...yieldNow,
+            [0x83, 0x3d, ...u32(LOCKED), 0], { op: JE, to: "wait" },  // cmp [LOCKED], 0 ; je wait
+            [0x6a, 0, 0x6a, 1], { call: FINISHED_STUB }, [0xeb, 0xfe],
+        ]);
+        const served = spyServed();
+        start([MAIN, SECOND]);
+        await runUntilFinished(2);
+        // The end of the thread, and code that it did not have yet.
+        expect(served()).toBeLessThan(12);
+    });
+
+    test.each(yields)("%s there gives the processor to another thread that waits for it", async (_name, ...yieldNow) => {
+        const event = scheduler.createEvent(false, false);
+        assemble(CODE, [
+            threadId, [0x83, 0xf8, THIRD], { op: JE, to: "third" }, [0x83, 0xf8, SECOND], { op: JE, to: "second" },
+            "main", [0x83, 0x3d, ...u32(LOCKED), 0], { op: JE, to: "main" }, { op: [0xe9], to: "end" }, // cmp [LOCKED], 0 ; je main ; jmp end
+            "second", ...yieldNow, [0x83, 0x3d, ...u32(LOCKED), 0], { op: JE, to: "second" }, { op: [0xe9], to: "end" },
+            "third", [0x6a, 0xff, 0x68, ...u32(event)], { call: WAIT_STUB }, countRound, // push -1 ; push event ; call
+            "end", [0x6a, 0, 0x6a, 1], { call: FINISHED_STUB }, [0xeb, 0xfe],
+        ]);
+        scheduler.assignThreads([SECOND, THIRD]);
+        start([MAIN, SECOND, THIRD]);
+        // THREAD_PRIORITY_TIME_CRITICAL, so the main CPU does not take the thread that wakes up.
+        scheduler.threads.get(MAIN).priority = 15;
+        await runUntil(() => scheduler.threads.get(THIRD).state === ThreadState.WAITING && scheduler.away?.id === SECOND && cpu.second!.busy, "one waits, the other yields");
+        const there = spyThreads();
+        scheduler.setEvent(event);
+        await runUntilFinished(3);
+        expect(there()).toContain(THIRD);
+    });
 
     test("two threads that both may run there compute as before, whoever has it", async () => {
         writeProgram(50_000);

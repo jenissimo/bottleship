@@ -48,6 +48,8 @@ export interface SecondProcessor {
     setContendedEnter(trap: number, retry: number): void;
     /** Whether threads take turns there, so that one that waits has to leave. */
     setShared(shared: boolean): void;
+    /** Whether one of them waits until the processor has room, so that a thread there that yields gives it up. */
+    setWanted(wanted: boolean): void;
     /** The load of each thread that was there since the last time this was asked. */
     takeLoads(): Map<number, AwayLoad>;
 }
