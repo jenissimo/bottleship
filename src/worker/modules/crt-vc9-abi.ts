@@ -6,7 +6,7 @@ import { ThunkImplementation, ThunkResult } from "../core/thunking/thunk-dispatc
 import { Mem } from "../core/memory/mem-accessor";
 import { System } from "../core/system";
 import { ensureSrwWaitEvent, releaseSrwLock, tryAcquireSrwLock } from "./kernel32/srw-lock";
-import { fpuGetST, fpuPop, fpuSetST0 } from "../core/fpu-helper";
+import { fpuGetST, fpuPop, fpuSetST0, MSVC_CONTROL_BITS, MSVC_EM_DENORMAL } from "../core/fpu-helper";
 import type { Process } from "../core/process";
 
 export interface Vc9CrtHost {
@@ -95,10 +95,13 @@ export function registerVc9AbiExports(exports: Record<string, ThunkImplementatio
     exports["_controlfp_s"] = (_ctx, mem, args) => {
         const currentOut = args[0] ?? 0;
         const newVal = args[1] ?? 0;
-        const mask = args[2] ?? 0;
-        const old = host.controlfp(newVal, mask);
-        if (currentOut) Mem.writeUint32(currentOut, old >>> 0);
-        return 0;
+        const mask = (args[2] ?? 0) & ~MSVC_EM_DENORMAL;
+        const valid = (newVal & mask & ~MSVC_CONTROL_BITS) === 0;
+        const control = host.controlfp(newVal, valid ? mask : 0);
+        if (currentOut) Mem.writeUint32(currentOut, control >>> 0);
+        if (valid) return 0;
+        host.setErrno(22); // EINVAL
+        return 22;
     };
 
     exports["memchr"] = (_ctx, mem, args) => {

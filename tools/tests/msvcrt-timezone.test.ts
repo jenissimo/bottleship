@@ -133,7 +133,7 @@ describe("CRT timezone DATA and _tzset state", () => {
                 next += n;
                 return p;
             },
-            hasCLocale: () => true,
+            timeLocale: () => "C",
             setErrno: () => {},
             timezoneName: i => state.name(i),
         });
