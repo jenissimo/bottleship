@@ -173,8 +173,8 @@ export class OpenGLRemoteExecutor {
         });
     }
 
-    readTexture(id: number, level: number): Promise<Uint8Array | null> {
-        return this.enqueue({ type: "texture-read", id, level }) as Promise<Uint8Array | null>;
+    readTexture(id: number, index: number): Promise<Uint8Array | null> {
+        return this.enqueue({ type: "texture-read", id, index }) as Promise<Uint8Array | null>;
     }
 
     readPixels(x: number, y: number, width: number, height: number): Promise<Uint8Array | null> {

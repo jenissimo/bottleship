@@ -10,7 +10,7 @@ import { elemSize, guestViews, type GuestViews } from "./client-arrays";
 import {
     GL_ALPHA_TEST, GL_BLEND, GL_CULL_FACE, GL_CW, GL_DEPTH_TEST, GL_FRONT, GL_FRONT_AND_BACK, GL_INVALID_ENUM, GL_INVALID_OPERATION,
     GL_LINE, GL_LINE_LOOP, GL_NEVER, GL_POLYGON, GL_POLYGON_OFFSET_FILL, GL_RENDER, GL_SCISSOR_TEST, GL_STENCIL_TEST, GL_TRIANGLE_FAN,
-    GL_TRIANGLES, GL_UNSIGNED_BYTE, GL_UNSIGNED_INT, GL_UNSIGNED_SHORT,
+    GL_COMPRESSED_RGB_S3TC_DXT1_EXT, GL_TRIANGLES, GL_UNSIGNED_BYTE, GL_UNSIGNED_INT, GL_UNSIGNED_SHORT,
 } from "./constants";
 import {
     boundTextureStorageId, CF_ALPHA_REF, CF_DEPTH_RANGE_FAR, CF_DEPTH_RANGE_NEAR, CF_PROGRAM_BLEND_COLOR, CI_FLAGS, CI_PROGRAM_BASE,
@@ -20,13 +20,17 @@ import {
     CI_VP_X, CI_VP_Y, CMD_F32, CMD_I32, DF_ALPHA_TEST, DF_SCISSOR, DF_STENCIL_TEST, GLDrawCommandType, type OpenGLContext,
 } from "./context";
 import { BUFFER_PADDING, FRAME_BYTES, UNIFORM_ALIGNMENT, type GLFrameData } from "./frame-data";
+import { TEXTURE_FLAG } from "./glsl/helpers";
 import { fail, MAX_VERTEX_ATTRIBS, type GLBuffer } from "./objects";
 import { packVertexInput, PipelineFlag, PipelineWord, Topology } from "./pipeline-key";
 import { assembledCount, assembleIndices } from "./primitive-indices";
+import { sidesOf, TextureTarget, type GLTextureObject } from "./texture-object";
 import type { GLExecutable } from "./uniforms";
 import { inputs, inputsOf, layOutStreams, MAX_ARRAY_STREAMS, streams, writeLastStream, type ProgramInput } from "./vertex-streams";
 
 const GL_VERTEX_PROGRAM_TWO_SIDE = 0x8643;
+
+const TARGETS: Readonly<Record<string, TextureTarget | undefined>> = { "2d": TextureTarget.D2, cube: TextureTarget.CUBE };
 
 /** What every draw with a linked program asks for. */
 interface ProgramFeed {
@@ -35,6 +39,8 @@ interface ProgramFeed {
     readonly countsVertices: boolean;
     /** False for integer outputs, which are undefined in a frame buffer with normalized colours. */
     readonly writesColor: boolean;
+    /** The binding that every sampler reads, null while there is no texture that fits its type. */
+    readonly targets: readonly (TextureTarget | null)[];
     /** Where the default block of a version went in a batch. */
     batch: number;
     version: number;
@@ -50,7 +56,8 @@ function feedOf(executable: GLExecutable): ProgramFeed {
         feed = {
             inputs: inputsOf(program),
             countsVertices: program.vertex.text.includes("@builtin(vertex_index)"),
-            writesColor: program.outputs.every(({ scalar }) => scalar === "float"), batch: 0, version: 0, offset: 0,
+            writesColor: program.outputs.every(({ scalar }) => scalar === "float"),
+            targets: program.textures.map(({ type: { dim, scalar, shadow } }) => scalar === "float" && !shadow ? TARGETS[dim] ?? null : null), batch: 0, version: 0, offset: 0,
         };
         feeds.set(executable, feed);
     }
@@ -130,7 +137,16 @@ function describeState(ctx: OpenGLContext, executable: GLExecutable, topology: T
     key[PipelineWord.FLAGS] = flags;
 }
 
-/** Fills the key and returns its length. */
+/** Red, green, blue, 1. */
+const OPAQUE = TEXTURE_FLAG.swizzle | (0 | 1 << 3 | 2 << 6 | 5 << 9) << TEXTURE_FLAG.swizzleShift;
+
+/** What a sampler has to do that the texture and the sampler of the GPU do not. */
+function samplingFlags(texture: GLTextureObject | undefined): number {
+    // The blocks of this format can give alpha 0 where RGB has none.
+    return texture?.images[texture.baseLevel * sidesOf(texture.target)]?.internalFormat === GL_COMPRESSED_RGB_S3TC_DXT1_EXT ? OPAQUE : 0;
+}
+
+/** Fills the key and returns its length. The textures are linked already. */
 function describePipeline(ctx: OpenGLContext, executable: GLExecutable, inputCount: number, topology: Topology, lastStride: number): number {
     describeState(ctx, executable, topology);
     if (topology === Topology.LINE_STRIP || topology === Topology.TRIANGLE_STRIP) key[PipelineWord.STRIP_INDEX] = draw.indexSize;
@@ -145,7 +161,8 @@ function describePipeline(ctx: OpenGLContext, executable: GLExecutable, inputCou
         const stream = inputs.stream[i];
         key[length++] = packVertexInput(inputs.format[i], stream < 0 ? streams.count : stream, inputs.offset[i]);
     }
-    for (let slot = 0; slot < executable.units.length; slot++) key[length++] = 0;
+    const { links } = ctx.frame;
+    for (let slot = 0; slot < executable.units.length; slot++) key[length++] = samplingFlags(ctx.textures.get(links[draw.textures + slot]));
     return length;
 }
 
@@ -283,7 +300,7 @@ function linkBlocks(ctx: OpenGLContext, views: GuestViews, { program, blockBindi
 }
 
 /** What the record points at: buffer and offset of every stream and block, then the textures. */
-function linkResources(ctx: OpenGLContext, views: GuestViews, executable: GLExecutable): void {
+function linkResources(ctx: OpenGLContext, views: GuestViews, executable: GLExecutable, { targets }: ProgramFeed): void {
     const { frame } = ctx;
     draw.links = frame.linkCount;
     for (let s = 0; s < streams.count; s++) {
@@ -298,8 +315,8 @@ function linkResources(ctx: OpenGLContext, views: GuestViews, executable: GLExec
     linkBlocks(ctx, views, executable);
     draw.textures = frame.linkCount;
     for (let slot = 0; slot < executable.units.length; slot++) {
-        const unit = ctx.textureUnits[executable.units[slot]];
-        frame.link(unit && executable.program.textures[slot].type.dim === "2d" ? boundTextureStorageId(unit) : 0);
+        const unit = ctx.textureUnits[executable.units[slot]], target = targets[slot];
+        frame.link(unit && target !== null ? boundTextureStorageId(unit, target) : 0);
     }
 }
 
@@ -347,7 +364,7 @@ export function drawWithProgram(
     if (!draw.count) return;
     ctx.frame.useProgram(executable);
     draw.uniforms = defaultBlock(ctx.frame, executable, feed);
-    linkResources(ctx, views, executable);
+    linkResources(ctx, views, executable, feed);
     const topology = outlines ? Topology.LINES : TOPOLOGY_OF[mode] ?? Topology.TRIANGLES;
     const length = describePipeline(ctx, executable, feed.inputs.length, topology, lastStride);
 

@@ -31,7 +31,7 @@ import {
     CI_SCISSOR_X, CI_SCISSOR_Y, CI_SCISSOR_W, CI_SCISSOR_H, CI_VP_X, CI_VP_Y, CI_VP_W, CI_VP_H,
     CI_CLEAR_MASK, CI_CLEAR_STENCIL, CI_PROGRAM_COUNT, CI_PROGRAM_INSTANCES,
     CI_COPY_TEX_ID, CI_COPY_TEX_REPLACING, CI_COPY_TEX_FORMAT, CI_COPY_TEX_X, CI_COPY_TEX_Y,
-    CI_COPY_TEX_W, CI_COPY_TEX_H, CI_COPY_TEX_DST_X, CI_COPY_TEX_DST_Y, CI_COPY_TEX_LEVEL,
+    CI_COPY_TEX_W, CI_COPY_TEX_H, CI_COPY_TEX_DST_X, CI_COPY_TEX_DST_Y, CI_COPY_TEX_IMAGE,
     CF_ALPHA_REF, CF_FOG_R, CF_FOG_G, CF_FOG_B, CF_FOG_A, CF_FOG_DENSITY, CF_FOG_START, CF_FOG_END,
     CF_DEPTH_RANGE_NEAR, CF_DEPTH_RANGE_FAR, CF_POLYGON_OFFSET_FACTOR, CF_POLYGON_OFFSET_UNITS,
     CI_COMBINE0_RGB, CI_COMBINE0_ALPHA, CI_COMBINE1_RGB, CI_COMBINE1_ALPHA,
@@ -76,7 +76,7 @@ import {
     GL_STENCIL_BUFFER_BIT,
 } from "../../../modules/opengl32/constants";
 import { baseInternalFormat, BaseFormat } from "../../../modules/opengl32/texture";
-import type { GLTextureObject } from "../../../modules/opengl32/texture-object";
+import { TextureTarget, type GLTextureObject } from "../../../modules/opengl32/texture-object";
 import { Logger, LogCategory } from "../../../core/logger";
 import { WebGPUBackend } from "../webgpu-backend";
 import { statsOverlay } from "../../../core/stats-overlay";
@@ -323,7 +323,9 @@ export class OpenGLBackendExecutor {
         this.presentSourceH = renderH;
         this.ensureStaticResources(device);
         this.ensureTargets(device, renderW, renderH, format);
-        if (this.textures?.device !== device) this.textures = new TextureStore(device, this.ownsTexels, () => this.dropTextureGroups());
+        if (this.textures?.device !== device) {
+            this.textures = new TextureStore(device, this.backend.supportsBC(), this.ownsTexels, () => this.dropTextureGroups());
+        }
         const { textures } = this, { list: changes } = input.commands.textureChanges;
         textures.begin(input.textures, input.commands.textureChanges);
 
@@ -837,8 +839,8 @@ export class OpenGLBackendExecutor {
         return pixels;
     }
 
-    async readTexture(id: number, level: number): Promise<Uint8Array | null> {
-        return this.textures?.read(id, level) ?? null;
+    async readTexture(id: number, index: number): Promise<Uint8Array | null> {
+        return this.textures?.read(id, index) ?? null;
     }
     seedColor(rgba: Uint8Array, width: number, height: number): void {
         this.colorSeed = width > 0 && height > 0 && rgba.length === width * height * 4 ? { rgba, width, height } : null;
@@ -1176,7 +1178,7 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         const height = I[i + CI_COPY_TEX_H] | 0;
         const dstX = I[i + CI_COPY_TEX_DST_X] | 0;
         const dstY = I[i + CI_COPY_TEX_DST_Y] | 0;
-        const view = textures.target(texId, I[i + CI_COPY_TEX_LEVEL], replacing, open);
+        const view = textures.target(texId, I[i + CI_COPY_TEX_IMAGE], replacing, open);
         if (!view) return;
         const guestW = this.offscreenGuestW > 0 ? this.offscreenGuestW : (this.offscreenSize?.width ?? 0);
         const guestH = this.offscreenGuestH > 0 ? this.offscreenGuestH : (this.offscreenSize?.height ?? 0);
@@ -1247,12 +1249,11 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         store: TextureStore, textures: ReadonlyMap<number, GLTextureObject>,
     ): { id: number; view: GPUTextureView; width: number; height: number } | null {
         // Texture 1 is common for simple fixed-function video quads; otherwise the one that changed last.
+        const hasPicture = (texture: GLTextureObject): boolean => texture.target !== TextureTarget.CUBE && !!texture.images[texture.baseLevel];
         let best = textures.get(1);
-        if (!best?.images[best.baseLevel]) {
+        if (!best || !hasPicture(best)) {
             best = undefined;
-            for (const texture of textures.values()) {
-                if (texture.images[texture.baseLevel] && (!best || texture.version > best.version)) best = texture;
-            }
+            for (const texture of textures.values()) if (hasPicture(texture) && (!best || texture.version > best.version)) best = texture;
         }
         const image = best && store.baseImage(best);
         return image ? { id: best!.id, ...image } : null;

@@ -7,11 +7,12 @@ import { gammaService } from "../../core/gamma-service";
 import { pushF64 } from "./by-value";
 import { createOpenGLExecutor } from "./remote-executor";
 import {
-    CMD_F32, CMD_I32, LEGACY_CMD_F32, TEXTURE_UNITS, VERT_FLOATS, createTextureUnit, resetOpenGLContext,
+    CMD_F32, CMD_I32, DEFAULT_TEXTURE_STORAGE_ID, LEGACY_CMD_F32, TEXTURE_UNITS, VERT_FLOATS, createTextureUnit, resetOpenGLContext,
     type GLDisplayList, type GLLightState, type GLListCommand, type GLMatrixStack,
     type GLTexGenState, type GLTextureUnit, type OpenGLContext,
 } from "./context";
-import { createTexture, nextTextureVersion, type GLTextureImage, type GLTextureObject } from "./texture-object";
+import type { TexelLayout } from "./texel-layout";
+import { createTexture, nextTextureVersion, TextureTarget, type GLTextureImage, type GLTextureObject } from "./texture-object";
 import type { GLCvaAttrib, GLCvaState } from "./client-arrays";
 import { prebakeDisplayList } from "./lists";
 import { captureImmediateMaterials, restoreImmediateMaterials, resetImmediateMaterials, type ImmediateMaterialSnapshot } from "./lighting";
@@ -189,6 +190,7 @@ export const OPENGL_CONTEXT_FIELDS = {
 
 export const GL_TEXTURE_FIELDS = {
     id: "save",
+    target: "save",
     images: "save",
     wrapS: "save",
     wrapT: "save",
@@ -206,6 +208,7 @@ export const GL_TEXTURE_IMAGE_FIELDS = {
     width: "save",
     height: "save",
     internalFormat: "save",
+    layout: "save",
     data: "save",
     dirty: "derive",
     version: "derive",
@@ -213,7 +216,7 @@ export const GL_TEXTURE_IMAGE_FIELDS = {
 
 export const GL_TEXTURE_UNIT_FIELDS = {
     enabled2d: "save",
-    boundTexture: "save",
+    bound: "save",
     texEnvMode: "save",
     envColor: "save",
     combineRgb: "save",
@@ -380,6 +383,20 @@ function withDoublesAsDwords(commands: SaveValue): SaveValue {
     }) as unknown as SaveValue;
 }
 
+/** Version 11 had one binding for all targets and drew only from 2D textures, all of them RGBA8. */
+export function migrateSingleTarget(state: SaveValue): SaveValue {
+    const saved = state as unknown as OpenGLSavedState;
+    const units = saved.context.textureUnits as Record<string, SaveValue>[];
+    const bound = new Set(units.map(({ boundTexture }) => boundTexture));
+    const textures = (saved.context.textures as [number, Record<string, SaveValue>][]).map(([id, texture]) => {
+        const images = (texture.images as (Record<string, SaveValue> | null)[]).map(image => image && { ...image, layout: "rgba8unorm" });
+        // A name that was never bound can still become a cube.
+        return [id, { ...texture, target: images.length || bound.has(id) || id >= DEFAULT_TEXTURE_STORAGE_ID ? TextureTarget.D2 : null, images }];
+    });
+    const textureUnits = units.map(({ boundTexture = 0, ...unit }) => ({ ...unit, bound: [boundTexture, 0, 0, 0] }));
+    return { ...saved, context: { ...saved.context, textures, textureUnits } } as unknown as SaveValue;
+}
+
 /** Version 10 knew one image per texture and no levels, so what drew then draws with that image alone. */
 export function migrateSingleImages(state: SaveValue): SaveValue {
     const saved = state as unknown as OpenGLSavedState;
@@ -388,7 +405,7 @@ export function migrateSingleImages(state: SaveValue): SaveValue {
             ...parameters, images: data === null ? [] : [{ width, height, internalFormat, data }],
             baseLevel: 0, maxLevel: data === null ? 1000 : 0, minLod: -1000, maxLod: 1000,
         }]);
-    return { ...saved, context: { ...saved.context, textures } } as unknown as SaveValue;
+    return migrateSingleTarget({ ...saved, context: { ...saved.context, textures } } as unknown as SaveValue);
 }
 
 /** Version 8 had one blending for colour and alpha, one stencil for both faces, two texture units, and
@@ -657,11 +674,12 @@ function restoreTexture(saved: SaveValue, blob: RestoreContext["blob"]): GLTextu
         width: image.width as number,
         height: image.height as number,
         internalFormat: image.internalFormat as number,
+        layout: image.layout as TexelLayout,
         data: decodePixels(image.data!, blob),
         dirty: true,
         version: nextTextureVersion(),
     });
-    return { ...createTexture(s.id as number), ...decodePlain({ ...s, images: null }) as object, images };
+    return { ...createTexture(s.id as number, null), ...decodePlain({ ...s, images: null }) as object, images };
 }
 
 function restoreDisplayList(saved: SaveValue): GLDisplayList {
@@ -804,10 +822,10 @@ export async function prepareOpenGL(ctx: OpenGLContext | null): Promise<void> {
     try {
         if (ctx.commands.textureChanges.list.length || ctx.frame.packet()) ctx.presenter?.flushForReadback();
         for (const texture of ctx.textures.values()) {
-            for (const [level, image] of texture.images.entries()) {
+            for (const [index, image] of texture.images.entries()) {
                 if (!image || image.data) continue;
                 ctx.presenter?.flushForReadback();
-                const data = await executor.readTexture(texture.id, level);
+                const data = await executor.readTexture(texture.id, index);
                 if (data?.length !== image.width * image.height * 4) throw new Error("OpenGL texture readback failed");
                 image.data = data;
             }

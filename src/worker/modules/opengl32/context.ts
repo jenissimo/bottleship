@@ -11,7 +11,7 @@ import { DEFAULT_LIMITS } from "./glsl/builtins";
 import { createGLObjects, type GLBuffer, type GLObjects } from "./objects";
 import { GLFrameData } from "./frame-data";
 import { GLTextureChanges } from "./texture-changes";
-import type { GLTextureObject } from "./texture-object";
+import { TEXTURE_TARGETS, TextureTarget, type GLTextureObject } from "./texture-object";
 import { GL_MODELVIEW, GL_LESS, GL_ONE, GL_ZERO, GL_FUNC_ADD, GL_ALWAYS, GL_BACK, GL_CCW, GL_SMOOTH,
          GL_FILL, GL_LINEAR, GL_MODULATE, GL_NEAREST, GL_REPEAT, GL_TEXTURE0,
          GL_EYE_LINEAR,
@@ -123,7 +123,7 @@ export const CI_COPY_TEX_W = 6;
 export const CI_COPY_TEX_H = 7;
 export const CI_COPY_TEX_DST_X = 8;
 export const CI_COPY_TEX_DST_Y = 9;
-export const CI_COPY_TEX_LEVEL = 10;
+export const CI_COPY_TEX_IMAGE = 10;
 
 // PROGRAM_DRAW; flags, stencil reference, scissor and viewport lie where DRAW has them
 /** Number of its description (pipeline-key.ts). */
@@ -285,12 +285,13 @@ export class GLVertexArena {
  *  It is only unnameable — glGenTextures never returns it and glDeleteTextures ignores it.
  *  Its storage needs a key outside the generated name space because the command buffer
  *  spells "texturing disabled" as 0, and id Tech 2's Draw_StretchRaw uploads every
- *  cinematic frame into it. */
+ *  cinematic frame into it. The one of the first target, the others follow. */
 export const DEFAULT_TEXTURE_STORAGE_ID = 0x7FFFFF01;
 
 export interface GLTextureUnit {
     enabled2d: boolean;
-    boundTexture: number; // texture name (0 = the default texture object)
+    /** Texture name by TextureTarget, 0 for the default texture object. */
+    bound: number[];
     texEnvMode: number;
     /** GL_TEXTURE_ENV_COLOR — the GL_CONSTANT combiner argument. */
     envColor: Float32Array;
@@ -306,9 +307,12 @@ export interface GLTextureUnit {
     alphaScale: number;    // GL_ALPHA_SCALE
 }
 
+/** Storage key of a texture name. */
+export const textureStorageId = (name: number, target: TextureTarget): number => name || DEFAULT_TEXTURE_STORAGE_ID + target;
+
 /** Storage key for whatever this unit has bound, the default object included. */
-export function boundTextureStorageId(unit: GLTextureUnit): number {
-    return unit.boundTexture === 0 ? DEFAULT_TEXTURE_STORAGE_ID : unit.boundTexture;
+export function boundTextureStorageId(unit: GLTextureUnit, target: TextureTarget = TextureTarget.D2): number {
+    return textureStorageId(unit.bound[target], target);
 }
 
 export const TEXTURE_UNITS = DEFAULT_LIMITS.MaxCombinedTextureImageUnits;
@@ -316,7 +320,7 @@ export const TEXTURE_UNITS = DEFAULT_LIMITS.MaxCombinedTextureImageUnits;
 export function createTextureUnit(): GLTextureUnit {
     return {
         enabled2d: false,
-        boundTexture: 0,
+        bound: new Array<number>(TEXTURE_TARGETS).fill(0),
         texEnvMode: GL_MODULATE,
         envColor: new Float32Array([0, 0, 0, 0]),
         combineRgb: GL_MODULATE,

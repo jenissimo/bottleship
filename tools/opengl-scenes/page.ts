@@ -4,6 +4,7 @@ import type { WebGPUBackend } from "../../src/worker/backends/webgpu/webgpu-back
 import { guestGL, referenceGL, SIZE, type ExecutorKind } from "./guest-gl";
 import { SCENES, type Scene } from "./scenes";
 import { TEXTURE_CHANGES } from "./texture-changes";
+import { TEXTURE_FORMATS } from "./texture-formats";
 import { TEXTURE_LEVELS } from "./texture-levels";
 
 const FORMAT: GPUTextureFormat = "bgra8unorm";
@@ -49,10 +50,11 @@ async function ours(device: GPUDevice, backend: WebGPUBackend, scene: Scene, kin
         if (scene.guest) await scene.guest(guest);
         else scene.draw(guest.gl);
         const error = guest.call("glGetError");
-        const { pixels, lost, draws, encoded } = await guest.finish();
+        const { pixels, lost, lostTextures, draws, encoded } = await guest.finish();
         problem = error ? `GL error 0x${error.toString(16)}` : difference(pixels, want, (scene.tolerance ?? 1) + (kind === "scaled" ? 1 : 0), kind === "scaled");
         const expectedLoss = scene.lost ?? 0;
         if (!problem && lost !== expectedLoss) problem = `${lost} frames asked for their objects, want ${expectedLoss}`;
+        if (!problem && lostTextures && !expectedLoss) problem = `${lostTextures} frames asked for their textures`;
         if (!problem && encoded !== draws - expectedLoss) problem = `${encoded} of ${draws} draws were encoded`;
     } catch (error) {
         problem = String((error as Error)?.stack ?? error);
@@ -64,19 +66,25 @@ async function ours(device: GPUDevice, backend: WebGPUBackend, scene: Scene, kin
 async function run(): Promise<unknown> {
     const adapter = await navigator.gpu?.requestAdapter();
     if (!adapter) throw new Error("no WebGPU adapter");
-    const device = await adapter.requestDevice();
+    const compression = "texture-compression-bc", hasBlocks = adapter.features.has(compression);
+    const device = await adapter.requestDevice({ requiredFeatures: hasBlocks ? [compression] : [] });
     const context = new OffscreenCanvas(SIZE, SIZE).getContext("webgpu")!;
     context.configure({ device, format: FORMAT });
-    const backend = { getDevice: () => device, getContext: () => context, getQueue: () => device.queue, getFormat: () => FORMAT } as unknown as WebGPUBackend;
+    const backendWith = (supportsBC: boolean): WebGPUBackend => ({
+        getDevice: () => device, getContext: () => context, getQueue: () => device.queue, getFormat: () => FORMAT, supportsBC: () => supportsBC,
+        getMaxTextureSize: () => device.limits.maxTextureDimension2D,
+    }) as unknown as WebGPUBackend;
     const results: { name: string; problems: string[] }[] = [];
-    for (const scene of [...SCENES, ...TEXTURE_CHANGES, ...TEXTURE_LEVELS]) {
+    for (const scene of [...SCENES, ...TEXTURE_CHANGES, ...TEXTURE_LEVELS, ...TEXTURE_FORMATS]) {
         const problems: string[] = [];
         try {
             const want = reference(scene);
             for (const kind of ["direct", "packet", "scaled"] as const) {
                 if (kind === "scaled" && scene.oneScale) continue;
-                const problem = await ours(device, backend, scene, kind, want);
-                if (problem) problems.push(`${kind}: ${problem}`);
+                for (const blocks of scene.blocks && hasBlocks ? [true, false] : [hasBlocks]) {
+                    const problem = await ours(device, backendWith(blocks), scene, kind, want);
+                    if (problem) problems.push(`${kind}${blocks === hasBlocks ? "" : " without formats for blocks"}: ${problem}`);
+                }
             }
         } catch (error) {
             problems.push(String(error));

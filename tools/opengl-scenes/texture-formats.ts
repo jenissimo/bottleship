@@ -1,0 +1,259 @@
+/** Cube maps, and images made of S3TC blocks. */
+
+import { compressedLayout, texelBytes, unpackTexels } from "../../src/worker/modules/opengl32/texel-layout";
+import type { SceneGL } from "./guest-gl";
+import type { Scene } from "./scenes";
+import { bothWays, type Page } from "./texture-levels";
+
+// ---- Cube maps
+
+/** Directions along s and t and towards the middle, for every side in the order of the targets. */
+const SIDES = [
+    [0, 0, -1, 0, -1, 0, 1, 0, 0], [0, 0, 1, 0, -1, 0, -1, 0, 0], [1, 0, 0, 0, 0, 1, 0, 1, 0],
+    [1, 0, 0, 0, 0, -1, 0, -1, 0], [1, 0, 0, 0, -1, 0, 0, 0, 1], [-1, 0, 0, 0, -1, 0, 0, 0, -1],
+];
+
+interface Cube {
+    readonly gl: SceneGL;
+    /** Fills the next square with a side. */
+    draw(side: number, level: number): void;
+    /** Every texel has a colour of its own; `shade` tells images apart. */
+    image(side: number, level: number, size: number, shade?: number): void;
+    rectangle(side: number, level: number, x: number, y: number, width: number, height: number): void;
+}
+
+const whole = ({ image }: Cube, shade?: number): void => SIDES.forEach((_, side) => [4, 2, 1].forEach((size, level) => image(side, level, size, shade)));
+const everySide = ({ draw }: Cube, level = 0): void => SIDES.forEach((_, side) => draw(side, level));
+
+const CUBES: Readonly<Record<string, (cube: Cube) => void>> = {
+    "the sides of a cube map and their levels"(cube) {
+        whole(cube);
+        everySide(cube);
+        everySide(cube, 1);
+        for (const side of [0, 2, 3, 5]) cube.draw(side, 2);
+    },
+    "a cube map without one of its sides"(cube) {
+        const { gl, image, draw } = cube;
+        for (let side = 0; side < 5; side++) image(side, 0, 4);
+        gl.texParameteri(gl.TEXTURE_CUBE_MAP, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        draw(0, 0);
+        gl.submit();
+        draw(1, 0);
+        image(5, 0, 4);
+        everySide(cube);
+        // A side of another size does not fit either.
+        image(3, 0, 2);
+        draw(3, 0);
+        gl.submit();
+        image(3, 0, 4, 90);
+        everySide(cube);
+    },
+    "sides that change between the draws"(cube) {
+        const { gl, image, rectangle, draw } = cube;
+        whole(cube);
+        draw(2, 0);
+        rectangle(2, 0, 1, 2, 2, 1);
+        draw(2, 0);
+        draw(3, 0);
+        gl.submit();
+        rectangle(3, 1, 0, 0, 1, 2);
+        draw(3, 1);
+        image(4, 0, 4, 120);
+        draw(4, 0);
+        gl.submit();
+        draw(3, 1);
+        everySide(cube);
+    },
+    "all sides of another size between the draws"(cube) {
+        const { gl, image, draw } = cube;
+        whole(cube);
+        draw(1, 0);
+        SIDES.forEach((_, side) => [2, 1].forEach((size, level) => image(side, level, size, 100)));
+        everySide(cube);
+        gl.submit();
+        everySide(cube, 1);
+    },
+    "copies of the framebuffer into sides"(cube) {
+        const { gl, draw } = cube, { TEXTURE_CUBE_MAP_POSITIVE_X: first } = gl;
+        gl.clearColor(1, 1, 0, 1);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        whole(cube);
+        draw(0, 0);
+        gl.copyTexSubImage2D(first + 1, 0, 0, 1, 14, 2, 4, 2);
+        gl.copyTexImage2D(first + 4, 1, gl.RGBA, 40, 40, 2, 2, 0);
+        everySide(cube);
+        gl.submit();
+        everySide(cube, 1);
+    },
+};
+
+function drawCubes(gl: SceneGL, story: (cube: Cube) => void, lookup: string): void {
+    const program = gl.program(
+        "in vec2 corner; uniform vec2 square; uniform mat3 side; out vec3 at;" +
+        "void main() { gl_Position = vec4((corner + square) * 0.5 - 1.0, 0.0, 1.0); at = side * vec3(corner * 2.0 - 1.0, 1.0); }",
+        `in vec3 at; uniform samplerCube picture; uniform float level; out vec4 result; void main() { result = ${lookup}; }`, { corner: 0 });
+    gl.useProgram(program);
+    const [square, sideOf, levelOf] = ["square", "side", "level"].map(name => gl.getUniformLocation(program, name));
+    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+    gl.bufferData(gl.ARRAY_BUFFER, Float32Array.of(0, 0, 1, 0, 0, 1, 1, 1), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    gl.viewport(0, 0, 64, 64);
+    gl.clearColor(0.25, 0.25, 0.25, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.bindTexture(gl.TEXTURE_CUBE_MAP, gl.createTexture());
+    gl.texParameteri(gl.TEXTURE_CUBE_MAP, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_CUBE_MAP, gl.TEXTURE_MIN_FILTER, gl.NEAREST_MIPMAP_NEAREST);
+    // The other binding of the unit, which the program does not read.
+    gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+    const texels = (side: number, level: number, width: number, height: number, shade: number): Uint8Array =>
+        Uint8Array.from({ length: width * height * 4 }, (_, i) => [side * 40 + (i >> 2) % width * 10, Math.floor((i >> 2) / width) * 60, level * 60 + shade, 255][i & 3]);
+    let index = 0;
+    story({
+        gl,
+        draw(side, level) {
+            gl.uniform2f(square, index % 4, Math.floor(index++ / 4));
+            gl.uniformMatrix3fv(sideOf, false, SIDES[side]);
+            gl.uniform1f(levelOf, level);
+            gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        },
+        image: (side, level, size, shade = 0) => gl.texImage2D(
+            gl.TEXTURE_CUBE_MAP_POSITIVE_X + side, level, gl.RGBA, size, size, 0, gl.RGBA, gl.UNSIGNED_BYTE, texels(side, level, size, size, shade)),
+        rectangle: (side, level, x, y, width, height) => gl.texSubImage2D(
+            gl.TEXTURE_CUBE_MAP_POSITIVE_X + side, level, x, y, width, height, gl.RGBA, gl.UNSIGNED_BYTE, texels(side, level, width, height, 130)),
+    });
+    if (index > 16) throw new Error("the story has too many squares");
+}
+
+const LEVEL_ASKED = "textureLod(picture, at, level)";
+const cubes = Object.entries(CUBES).map(([name, story]): Scene => ({ name, oneScale: true, draw: gl => drawCubes(gl, story, LEVEL_ASKED) }));
+
+// ---- Blocks
+
+const DXT1_RGB = 0x83F0, DXT1 = 0x83F1, DXT3 = 0x83F2, DXT5 = 0x83F3;
+/** Between the colours in the middle of a block as a graphics card makes them and as we do. */
+const DECODERS_DIFFER = 6;
+
+/** Blocks with every index, in both orders of the end colours. Those are pure colours, of which every decoder makes the same. */
+function blocks(format: number, width: number, height: number, seed: number): Uint8Array {
+    const data = new Uint8Array(texelBytes(compressedLayout(format), width, height)), view = new DataView(data.buffer);
+    const next = (values: number): number => ((seed = Math.imul(seed, 1103515245) + 12345) >>> 16) % values;
+    const color = (): number => next(2) * 0xF800 | next(2) * 0x07E0 | next(2) * 0x001F;
+    const alphaBytes = format === DXT1 || format === DXT1_RGB ? 0 : 8;
+    for (let at = 0; at < data.length; at += alphaBytes + 8) {
+        for (let i = 0; i < alphaBytes; i++) data[at + i] = next(256);
+        view.setUint16(at + alphaBytes, color(), true);
+        view.setUint16(at + alphaBytes + 2, color(), true);
+        for (let i = 4; i < 8; i++) data[at + alphaBytes + i] = next(256);
+    }
+    return data;
+}
+
+type Upload = (target: number, level: number, format: number, width: number, height: number, data: Uint8Array) => void;
+interface BlockPage extends Page {
+    /** An image, for WebGL2 as RGBA where the story does something that it refuses for blocks. */
+    readonly packed: Upload;
+}
+
+const packedLevels = ({ gl, packed }: BlockPage, format: number, sizes: readonly (readonly [number, number])[], seed: number): void =>
+    sizes.forEach(([width, height], level) => packed(gl.TEXTURE_2D, level, format, width, height, blocks(format, width, height, seed + level)));
+const EIGHT = [[8, 8], [4, 4], [2, 2], [1, 1]] as const;
+
+const BLOCKS: Readonly<Record<string, (page: BlockPage) => void>> = {
+    "every format of blocks with its levels"(page) {
+        [DXT1_RGB, DXT1, DXT3, DXT5].forEach((format, i) => {
+            if (i) page.texture();
+            packedLevels(page, format, EIGHT, i * 10 + 1);
+            for (const detail of [0, 1, 2, 3]) page.draw(8, detail);
+        });
+    },
+    "rectangles of blocks between the draws"(page) {
+        const { gl, draw } = page;
+        const rectangle = (level: number, x: number, y: number, width: number, height: number, seed: number): void =>
+            gl.compressedTexSubImage2D(gl.TEXTURE_2D, level, x, y, width, height, DXT5, blocks(DXT5, width, height, seed));
+        packedLevels(page, DXT5, EIGHT, 5);
+        draw(8, 0);
+        rectangle(0, 4, 0, 4, 8, 20);
+        draw(8, 0);
+        rectangle(2, 0, 0, 2, 2, 21);
+        draw(8, 2);
+        gl.submit();
+        rectangle(0, 0, 4, 4, 4, 22);
+        rectangle(1, 0, 0, 4, 4, 23);
+        for (const detail of [0, 1, 2]) draw(8, detail);
+        gl.submit();
+        draw(8, 0);
+    },
+};
+
+/** WebGL2 gets the texels of these. */
+const UNPACKED: typeof BLOCKS = {
+    "images that end inside a block"(page) {
+        const { gl, packed, draw, filter } = page;
+        packedLevels(page, DXT1, [[6, 5], [3, 2], [1, 1]], 30);
+        for (const detail of [0, 1, 2]) draw(6, detail);
+        gl.submit();
+        // Without its first level the rest of this one begins with whole blocks.
+        page.texture();
+        packedLevels(page, DXT1_RGB, [[9, 8], [4, 4], [2, 2], [1, 1]], 40);
+        draw(8, 1);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_BASE_LEVEL, 1);
+        for (const detail of [0, 1, 2]) draw(4, detail);
+        packed(gl.TEXTURE_2D, 0, DXT1_RGB, 8, 8, blocks(DXT1_RGB, 8, 8, 50));
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_BASE_LEVEL, 0);
+        filter(gl.NEAREST);
+        draw(8, 0);
+    },
+    "single texels into an image of blocks"(page) {
+        const { gl, draw, rectangle } = page;
+        packedLevels(page, DXT1_RGB, EIGHT, 60);
+        for (const detail of [0, 1]) draw(8, detail);
+        rectangle(0, 0, 4, 4, 4, [255, 0, 255, 255]);
+        for (const detail of [0, 1]) draw(8, detail);
+        gl.submit();
+        for (const detail of [0, 1, 2]) draw(8, detail);
+    },
+    "a copy of the framebuffer into an image of blocks"(page) {
+        const { gl, draw } = page;
+        gl.clearColor(1, 1, 0, 1);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        packedLevels(page, DXT5, EIGHT, 70);
+        draw(8, 0);
+        gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 4, 0, 40, 40, 4, 8);
+        for (const detail of [0, 1]) draw(8, detail);
+        gl.submit();
+        for (const detail of [0, 1]) draw(8, detail);
+    },
+};
+
+const asBlocks = (gl: SceneGL): Upload => (target, level, format, width, height, data) => gl.compressedTexImage2D(target, level, format, width, height, 0, data);
+const asTexels = (gl: SceneGL): Upload => (target, level, format, width, height, data) =>
+    gl.texImage2D(target, level, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, unpackTexels(data, width, height, format));
+
+/** Browsers give alpha 0 for the transparent texels of the RGB format, which has no alpha. */
+const asBrowserBlocks = (gl: SceneGL): Upload => (target, level, format, ...image) => (format === DXT1_RGB ? asTexels : asBlocks)(gl)(target, level, format, ...image);
+
+const blockScenes = (stories: typeof BLOCKS, reference: (gl: SceneGL) => Upload): Scene[] => Object.entries(stories).flatMap(([name, story]) =>
+    bothWays(name, page => story({ ...page, packed: asBlocks(page.gl) }), page => story({ ...page, packed: reference(page.gl) }),
+        { blocks: true, tolerance: DECODERS_DIFFER }));
+
+const cubeOfBlocks: Scene = {
+    name: "a cube map of blocks", oneScale: true, blocks: true, tolerance: DECODERS_DIFFER,
+    draw: gl => drawCubes(gl, cube => {
+        SIDES.forEach((_, side) => [8, 4, 2, 1].forEach((size, level) =>
+            asBlocks(gl)(gl.TEXTURE_CUBE_MAP_POSITIVE_X + side, level, DXT1, size, size, blocks(DXT1, size, size, side * 4 + level))));
+        everySide(cube);
+        everySide(cube, 1);
+        for (const side of [1, 4]) cube.draw(side, 2);
+    }, LEVEL_ASKED),
+};
+
+const chosenLevel: Scene = {
+    name: "the level of a cube map that fits its size on the screen", oneScale: true,
+    draw: gl => drawCubes(gl, cube => {
+        SIDES.forEach((_, side) => [32, 16, 8, 4, 2, 1].forEach((size, level) => cube.image(side, level, size)));
+        everySide(cube);
+    }, "texture(picture, at) + level * 0.0"),
+};
+
+export const TEXTURE_FORMATS: readonly Scene[] = [...cubes, chosenLevel, cubeOfBlocks, ...blockScenes(BLOCKS, asBrowserBlocks), ...blockScenes(UNPACKED, asTexels)];

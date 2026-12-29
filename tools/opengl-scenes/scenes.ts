@@ -15,6 +15,8 @@ export interface Scene {
     readonly tolerance?: number;
     /** The picture depends on the resolution, so that twice as many pixels show something else. */
     readonly oneScale?: boolean;
+    /** Has S3TC images, so our side runs without GPU formats for them as well. */
+    readonly blocks?: boolean;
     /** Frames that the renderer could not draw as a whole. */
     readonly lost?: number;
 }

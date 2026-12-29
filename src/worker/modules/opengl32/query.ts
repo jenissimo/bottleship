@@ -48,12 +48,15 @@ import {
     GL_TEXTURE_WIDTH, GL_TEXTURE_HEIGHT, GL_TEXTURE_DEPTH, GL_TEXTURE_INTERNAL_FORMAT,
     GL_TEXTURE_BORDER, GL_TEXTURE_RED_SIZE, GL_TEXTURE_GREEN_SIZE, GL_TEXTURE_BLUE_SIZE,
     GL_TEXTURE_ALPHA_SIZE, GL_TEXTURE_LUMINANCE_SIZE, GL_TEXTURE_INTENSITY_SIZE,
+    GL_TEXTURE_BINDING_1D, GL_TEXTURE_BINDING_3D, GL_TEXTURE_BINDING_CUBE_MAP, GL_PROXY_TEXTURE_CUBE_MAP,
     GL_TEXTURE_COMPRESSED, GL_TEXTURE_COMPRESSED_IMAGE_SIZE,
 } from "./constants";
 import { GL_CONTEXT_CORE_PROFILE_BIT, capabilitiesOf, extensionsOf, limitOf } from "./capabilities";
 import { blendStencilState } from "./blend-stencil";
 import { GL_MAX_TEXTURE_MAX_ANISOTROPY, GL_TEXTURE_MAX_ANISOTROPY } from "./extensions";
-import { boundObject } from "./objects";
+import { boundObject, fail } from "./objects";
+import { isBlocks, texelBytes, type TexelLayout } from "./texel-layout";
+import { imageTargetOf, sidesOf, TextureTarget, textureTargetOf, type GLTextureObject } from "./texture-object";
 import { Logger, LogCategory } from "../../core/logger";
 import { GL_PACK_ROW_LENGTH, GL_PACK_SKIP_PIXELS, GL_PACK_SKIP_ROWS } from "./constants";
 
@@ -229,7 +232,10 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
             case GL_MATRIX_MODE: return ctx.matrixMode;
             case GL_ACTIVE_TEXTURE: return GL_TEXTURE0 + ctx.activeTextureUnit;
             case GL_CLIENT_ACTIVE_TEXTURE: return GL_TEXTURE0 + ctx.clientActiveTextureUnit;
-            case GL_TEXTURE_BINDING_2D: return ctx.textureUnits[ctx.activeTextureUnit].boundTexture;
+            case GL_TEXTURE_BINDING_2D: return ctx.textureUnits[ctx.activeTextureUnit].bound[TextureTarget.D2];
+            case GL_TEXTURE_BINDING_CUBE_MAP: return ctx.textureUnits[ctx.activeTextureUnit].bound[TextureTarget.CUBE];
+            case GL_TEXTURE_BINDING_1D: return ctx.textureUnits[ctx.activeTextureUnit].bound[TextureTarget.D1];
+            case GL_TEXTURE_BINDING_3D: return ctx.textureUnits[ctx.activeTextureUnit].bound[TextureTarget.D3];
             case GL_MODELVIEW_STACK_DEPTH: return ctx.modelviewStack.top + 1;
             case GL_PROJECTION_STACK_DEPTH: return ctx.projectionStack.top + 1;
             case GL_TEXTURE_STACK_DEPTH: return ctx.textureStack.top + 1;
@@ -435,8 +441,12 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
     exports['glGetMaterialfv'] = (): number => 0;
     exports['glGetMaterialiv'] = (): number => 0;
 
-    function texParameterValue(pname: number): number | null {
-        const tex = ctx.textures.get(boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit]));
+    const boundTexture = (target: TextureTarget): GLTextureObject | undefined =>
+        ctx.textures.get(boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit], target));
+
+    function texParameterValue(name: number, pname: number): number | null {
+        const target = textureTargetOf(name), tex = target === null ? null : boundTexture(target);
+        if (target === null) fail(ctx, GL_INVALID_ENUM);
         if (!tex) return null;
         switch (pname) {
             case GL_TEXTURE_WRAP_S: return tex.wrapS;
@@ -454,7 +464,7 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
 
     exports['glGetTexParameterfv'] = (_ctx, _mem, args): number => {
         const ptr = args[2] >>> 0;
-        const v = texParameterValue(args[1] >>> 0);
+        const v = texParameterValue(args[0] >>> 0, args[1] >>> 0);
         if (!ptr || v === null) return 0;
         const mem = ctx.process.getCurrentMemory();
         new DataView(mem.buffer, mem.byteOffset).setFloat32(ptr, v, true);
@@ -463,28 +473,30 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
 
     exports['glGetTexParameteriv'] = (_ctx, _mem, args): number => {
         const ptr = args[2] >>> 0;
-        const v = texParameterValue(args[1] >>> 0);
+        const v = texParameterValue(args[0] >>> 0, args[1] >>> 0);
         if (!ptr || v === null) return 0;
         Mem.writeUint32(ptr, v | 0);
         return 0;
     };
 
     /**
-     * glGetTexLevelParameter — for GL_PROXY_TEXTURE_2D this is the OTHER half of the
+     * glGetTexLevelParameter — for a proxy target this is the OTHER half of the
      * "will this texture fit?" probe: the proxy glTexImage2D records the verdict and
      * this reads it back. Answering 0 without writing left the verdict as whatever was
      * on the caller's stack, so a format probe was nondeterministic.
      */
     function texLevelValue(target: number, level: number, pname: number): number | null {
-        let width: number, height: number, internalFormat: number;
-        if (target === GL_PROXY_TEXTURE_2D) {
+        let width: number, height: number, internalFormat: number, layout: TexelLayout = "rgba8unorm";
+        if (target === GL_PROXY_TEXTURE_2D || target === GL_PROXY_TEXTURE_CUBE_MAP) {
             width = ctx.proxyTextureWidth;
             height = ctx.proxyTextureHeight;
             internalFormat = ctx.proxyTextureInternalFormat;
         } else {
-            const image = ctx.textures.get(boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit]))?.images[level];
+            const named = imageTargetOf(target);
+            if (!named) { fail(ctx, GL_INVALID_ENUM); return null; }
+            const image = boundTexture(named.target)?.images[level * sidesOf(named.target) + named.side];
             // What a level without an image has: one component is the first internal format of all.
-            ({ width, height, internalFormat } = image ?? { width: 0, height: 0, internalFormat: 1 });
+            ({ width, height, internalFormat, layout } = image ?? { width: 0, height: 0, internalFormat: 1, layout });
         }
         const present = width > 0 && height > 0;
         switch (pname) {
@@ -493,14 +505,16 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
             case GL_TEXTURE_DEPTH: return present ? 1 : 0;
             case GL_TEXTURE_INTERNAL_FORMAT: return internalFormat;
             case GL_TEXTURE_BORDER: return 0;
-            // We decompress on upload and store RGBA8, so the component sizes a caller
-            // sees are the ones it will actually sample.
+            // What a program samples, of blocks as well.
             case GL_TEXTURE_RED_SIZE: case GL_TEXTURE_GREEN_SIZE:
             case GL_TEXTURE_BLUE_SIZE: return present ? 8 : 0;
             case GL_TEXTURE_ALPHA_SIZE: return present && baseInternalFormat(internalFormat) !== BaseFormat.RGB ? 8 : 0;
             case GL_TEXTURE_LUMINANCE_SIZE: case GL_TEXTURE_INTENSITY_SIZE: return 0;
-            case GL_TEXTURE_COMPRESSED: return GL_FALSE;
-            case GL_TEXTURE_COMPRESSED_IMAGE_SIZE: ctx.error = GL_INVALID_OPERATION; return null;
+            case GL_TEXTURE_COMPRESSED: return isBlocks(layout) ? GL_TRUE : GL_FALSE;
+            case GL_TEXTURE_COMPRESSED_IMAGE_SIZE:
+                if (isBlocks(layout)) return texelBytes(layout, width, height);
+                fail(ctx, GL_INVALID_OPERATION);
+                return null;
             default: return null;
         }
     }

@@ -12,13 +12,14 @@ import {
     type GLCommandStream,
 } from "./context";
 import type { GLFrameData } from "./frame-data";
-import { nextTextureVersion, snapshotTexture, writeRectangle, type GLTextureImage, type GLTextureObject } from "./texture-object";
+import { writeRectangle, type TexelLayout } from "./texel-layout";
+import { nextTextureVersion, snapshotTexture, type GLTextureImage, type GLTextureObject } from "./texture-object";
 
 /** The object from here on, null once it is deleted. Without `image` only its parameters are new. */
 export type GLTextureDefinition = { at: number; id: number; object: GLTextureObject | null; image: boolean };
-/** New texels of a rectangle, RGBA8. */
+/** New texels of a rectangle, in the layout of the image. */
 export type GLTexturePatch = {
-    at: number; id: number; level: number; x: number; y: number; width: number; height: number; texels: Uint8Array; version: number;
+    at: number; id: number; index: number; layout: TexelLayout; x: number; y: number; width: number; height: number; texels: Uint8Array; version: number;
 };
 export type GLTextureChange = GLTextureDefinition | GLTexturePatch;
 
@@ -47,17 +48,20 @@ export class GLTextureChanges {
         this.addDefinition(texture.id, texture, false, used);
     }
 
-    /** Gives a level a new image or none. `data` is RGBA8, which the entry may keep, or null when the renderer makes the image. */
-    setImage(texture: GLTextureObject, level: number, image: Pick<GLTextureImage, "width" | "height" | "internalFormat" | "data"> | null): void {
-        const { images } = texture, old = images[level];
-        if (image?.data && old && old.width === image.width && old.height === image.height && old.internalFormat === image.internalFormat) {
-            this.patch(texture, level, 0, 0, image.width, image.height, image.data);
+    /** Replaces an image, or takes it away. `data` is RGBA8 without a layout; the entry may keep it. Null when the renderer makes the image. */
+    setImage(
+        texture: GLTextureObject, index: number,
+        image: Pick<GLTextureImage, "width" | "height" | "internalFormat" | "data"> & { layout?: TexelLayout } | null,
+    ): void {
+        const { images } = texture, old = images[index], layout = image?.layout ?? "rgba8unorm";
+        if (image?.data && old && old.width === image.width && old.height === image.height && old.internalFormat === image.internalFormat && old.layout === layout) {
+            this.patch(texture, index, 0, 0, image.width, image.height, image.data);
             return;
         }
         const used = this.keepBase(texture);
         texture.version = nextTextureVersion();
-        while (images.length <= level) images.push(null);
-        images[level] = image && { ...image, dirty: image.data !== null, version: texture.version };
+        while (images.length <= index) images.push(null);
+        images[index] = image && { ...image, layout, dirty: image.data !== null, version: texture.version };
         this.addDefinition(texture.id, texture, true, used);
     }
 
@@ -66,9 +70,9 @@ export class GLTextureChanges {
         this.addDefinition(texture.id, null, true, this.keepBase(texture));
     }
 
-    /** Replaces a rectangle, which lies inside the image, by RGBA8 texels that the entry may keep. */
-    patch(texture: GLTextureObject, level: number, x: number, y: number, width: number, height: number, texels: Uint8Array): void {
-        const { id } = texture, image = texture.images[level]!, whole = width === image.width && height === image.height;
+    /** Replaces a rectangle, which lies inside the image, by texels in its layout that the entry may keep. */
+    patch(texture: GLTextureObject, index: number, x: number, y: number, width: number, height: number, texels: Uint8Array): void {
+        const { id } = texture, image = texture.images[index]!, { layout } = image, whole = width === image.width && height === image.height;
         const used = this.keepBase(texture), last = this.last.get(id);
         // The renderer gets the texels with the image itself: at the end of the batch, or with an entry that no draw has seen.
         const joined = !used && image.dirty && (!last || !isPatch(last));
@@ -76,19 +80,19 @@ export class GLTextureChanges {
         const version = image.version = texture.version = nextTextureVersion();
         if (!joined) {
             if (whole) this.shown.add(texels);
-            this.add({ at: this.stream.count, id, level, x, y, width, height, texels, version });
+            this.add({ at: this.stream.count, id, index, layout, x, y, width, height, texels, version });
         }
         if (whole) image.data = texels;
         else if (image.data) {
             if (this.shown.has(image.data)) image.data = image.data.slice();
-            writeRectangle(image.data, image.width, x, y, width, height, texels);
+            writeRectangle(layout, image.data, image.width, x, y, width, height, texels);
         }
         if (joined && last && !isPatch(last)) last.object = snapshotTexture(texture);
     }
 
     /** The commands from here on have the renderer write into an image, so the texels here are out of date. */
-    leaveToRenderer(texture: GLTextureObject, level: number): void {
-        const image = texture.images[level]!;
+    leaveToRenderer(texture: GLTextureObject, index: number): void {
+        const image = texture.images[index]!;
         if (!image.data) return;
         if (image.dirty && !this.last.has(texture.id)) this.begin(texture);
         image.data = null;

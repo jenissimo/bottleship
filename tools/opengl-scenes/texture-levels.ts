@@ -11,13 +11,15 @@ const SQUARE = 16, SQUARES = 64 / SQUARE;
 const COLORS = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 0, 255]];
 const WHITE = [255, 255, 255, 255];
 
-interface Page {
+export interface Page {
     readonly gl: SceneGL;
     /** Fills the next square with a texture of `size` texels, 2 ** detail of them to a pixel. */
     draw(size: number, detail: number): void;
     image(level: number, width: number, height: number, color?: number[]): void;
     rectangle(level: number, x: number, y: number, width: number, height: number, color: number[]): void;
     filter(min: number): void;
+    /** Goes on with a new texture. */
+    texture(): void;
 }
 
 /** An image of 8 x 8 and every level below it. */
@@ -144,14 +146,17 @@ function play(gl: SceneGL, story: (page: Page) => void, square: (index: number, 
     gl.viewport(0, 0, 64, 64);
     gl.clearColor(0.25, 0.25, 0.25, 1);
     gl.clear(gl.COLOR_BUFFER_BIT);
-    gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
     const texels = (count: number, color: number[]): Uint8Array => Uint8Array.from(Array(count).fill(color).flat());
     const filter = (min: number): void => gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, min);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-    filter(gl.NEAREST_MIPMAP_NEAREST);
+    const texture = (): void => {
+        gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        filter(gl.NEAREST_MIPMAP_NEAREST);
+    };
+    texture();
     let index = 0;
     story({
-        gl, filter,
+        gl, filter, texture,
         draw: (size, detail) => square(index++, SQUARE * 2 ** detail / size),
         image: (level, width, height, color = COLORS[level]) =>
             gl.texImage2D(gl.TEXTURE_2D, level, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, texels(width * height, color)),
@@ -199,7 +204,13 @@ function withFixedFunctions({ gl, call }: Guest, story: (page: Page) => void): v
     });
 }
 
-export const TEXTURE_LEVELS: readonly Scene[] = Object.entries(STORIES).flatMap(([name, story]): Scene[] => [
-    { name, oneScale: true, draw: gl => withProgram(gl, story) },
-    { name: `${name}, with glBegin`, oneScale: true, draw: gl => withProgram(gl, story), guest: guest => withFixedFunctions(guest, story) },
-]);
+/** Our side tells `story` twice, and WebGL2 `reference`. */
+export function bothWays(name: string, story: (page: Page) => void, reference = story, more: Partial<Scene> = {}): Scene[] {
+    const draw = (gl: SceneGL): void => withProgram(gl, reference);
+    return [
+        { ...more, name, oneScale: true, draw, guest: ({ gl }) => withProgram(gl, story) },
+        { ...more, name: `${name}, with glBegin`, oneScale: true, draw, guest: guest => withFixedFunctions(guest, story) },
+    ];
+}
+
+export const TEXTURE_LEVELS: readonly Scene[] = Object.entries(STORIES).flatMap(([name, story]) => bothWays(name, story));
