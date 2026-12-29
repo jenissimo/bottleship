@@ -294,7 +294,7 @@ describe("file handles are waitable", () => {
 
     // FILE_OBJECT.Event: cleared by an IRP, set by its successful completion — or, for an
     // overlapped request carrying its own hEvent, that event is set instead.
-    const BUF = 0x4000, OVL = 0x5000, OUT = 0x5100;
+    const BUF = 0x14000, OVL = 0x15000, OUT = 0x15100;
     const GENERIC_READ = 0x80000000, OPEN_EXISTING = 3, FILE_FLAG_OVERLAPPED = 0x40000000;
     const overlapped = (hEvent: number) => {
         mem.fill(0, OVL, OVL + 20);
@@ -302,7 +302,7 @@ describe("file handles are waitable", () => {
         return OVL;
     };
     beforeEach(() => {
-        system.process = Object.assign(system.process ?? {}, { addressSpace: { validateRange: () => true } });
+        system.process = Object.assign(system.process ?? {}, { addressSpace: { validateRange: () => true, getRegion: () => null } });
     });
 
     test("an overlapped write with its own event signals that event, not the file", async () => {
@@ -323,7 +323,7 @@ describe("file handles are waitable", () => {
         expect(await poll(h)).toBe(WAIT_TIMEOUT);
     });
 
-    test("an overlapped read at end of file fails with ERROR_HANDLE_EOF and leaves Internal pending", async () => {
+    test("an overlapped read at end of file fails with ERROR_HANDLE_EOF and is done all the same", async () => {
         create("C:\\save\\eof.dat");
         const h = await call(fileIo, "CreateFileA", str("C:\\save\\eof.dat"), GENERIC_READ, 0, 0, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, 0);
         const dv = new DataView(mem.buffer);
@@ -331,8 +331,8 @@ describe("file handles are waitable", () => {
         expect(await call(fileIo, "ReadFile", h, BUF, 16, OUT, overlapped(0))).toBe(0);
         expect(sched.getLastError()).toBe(38);
         expect(dv.getUint32(OUT, true)).toBe(0);
-        expect(dv.getUint32(OVL, true)).toBe(0x103);                  // STATUS_PENDING: the IOSB is not written
-        expect(await poll(h)).toBe(WAIT_TIMEOUT);
+        expect(dv.getUint32(OVL, true)).toBe(0xc0000011);             // STATUS_END_OF_FILE
+        expect(await poll(h)).toBe(WAIT_OBJECT_0);
     });
 
     test("fast I/O on a cached synchronous file object leaves the event as it was", async () => {

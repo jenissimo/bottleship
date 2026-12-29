@@ -21,7 +21,7 @@ const saved = {
 };
 const GENERIC_READ = 0x80000000, GENERIC_WRITE = 0x40000000;
 const CREATE_ALWAYS = 2, OPEN_EXISTING = 3, OPEN_ALWAYS = 4, TRUNCATE_EXISTING = 5;
-const S1 = 0x1000, S2 = 0x1400, S3 = 0x1800, S4 = 0x1c00, OUT = 0x2000, DATA = 0x3000, COUNT = 0x4000, VIEW = 0x5000;
+const S1 = 0x11000, S2 = 0x11400, S3 = 0x11800, S4 = 0x11c00, OUT = 0x12000, DATA = 0x13000, COUNT = 0x14000, VIEW = 0x15000;
 const INI = "C:\\G\\Game.ini", OTHER = "C:\\G\\other.txt", ROM_INI = "C:\\rom.ini";
 const OLD = "[Set]\r\nKey=old\r\n", NEW = "[Set]\r\nKey=new\r\n";
 let mem: Uint8Array;
@@ -35,13 +35,13 @@ beforeEach(async () => {
     vfs.mountRom({ readEntryRangeSync: () => null } as unknown as ZipArchive, "rom", new Map([["rom.ini", entry]]));
     await vfs.initOverlay("test:profile-changes");
     vfs.createDirectorySync("C:\\G");
-    mem = new Uint8Array(1 << 16);
+    mem = new Uint8Array(1 << 17);
     Mem.bind(() => mem);
     system.fileSystem = vfs;
     system.scheduler = new Scheduler();
     system.process = {
         getCurrentMemory: () => mem, memory: { alloc: () => VIEW }, resetGeneration: 0,
-        addressSpace: { validateRange: (at: number, size: number) => at > 0 && at + size <= mem.length },
+        addressSpace: { validateRange: (at: number, size: number) => at > 0 && at + size <= mem.length, getRegion: () => null },
     };
     resetFileIoState();
     store(INI, OLD);

@@ -50,7 +50,7 @@ describe("kernel32 _hwrite", () => {
 
     test("a zero count truncates at the file pointer and returns 0", async () => {
         const r = await fileIo["_hwrite"]!(null as any, mem, [HANDLE, BUF, 0]);
-        expect(r).toEqual({ value: 0 });
+        expect(r).toBe(0);
         expect(truncated).toEqual([["C:\\save.dat", 3]]);
         expect(written).toEqual([]);
     });

@@ -24,6 +24,8 @@ export class FileObject {
     /** FILE_FLAG_OVERLAPPED: not FO_SYNCHRONOUS_IO, so every request goes to the driver as an IRP. */
     readonly overlapped: boolean;
     readonly noBuffering: boolean;
+    /** What its handles may do, as SHARE_ bits. */
+    readonly rights: number;
     /** The file system has initialized the cache map (PrivateCacheMap) on its first buffered IRP. */
     cacheMapped = false;
     /** FILE_OBJECT.Event: IopParseDevice signals it once the create completes. */
@@ -36,12 +38,22 @@ export class FileObject {
     constructor(readonly vfsHandle: VfsFileHandle, flags = 0) {
         this.overlapped = (flags & OVERLAPPED) !== 0;
         this.noBuffering = (flags & NO_BUFFERING) !== 0;
+        this.rights = rightsOf(vfsHandle.access);
         // The host's overlay shows what a starting game loads.
         noteBootFileActivity(vfsHandle.path, vfsHandle.source);
     }
 
-    /** NtReadFile and NtWriteFile take the fast path (FO_SYNCHRONOUS_IO with a PrivateCacheMap). */
-    get fastIo(): boolean { return !this.overlapped && this.cacheMapped; }
+    /**
+     * Counts a request that is done as the I/O manager does (WRK io/read.c, io/write.c, iosubs.c IopCompleteRequest).
+     * Returns whether the event of the file is set by it. Fast I/O, which a synchronous file gets once it is in the
+     * cache, leaves the event alone. An IRP clears it, and its completion sets it, unless the request has an event of
+     * its own, or has failed without an OVERLAPPED that would tell of it.
+     */
+    finished(succeeded: boolean, overlapped: boolean, hasEvent: boolean): boolean {
+        if (!this.overlapped && this.cacheMapped) return false;
+        if (succeeded && !this.noBuffering) this.cacheMapped = true;
+        return this.ioSignaled = (succeeded || overlapped) && !(hasEvent && this.overlapped);
+    }
 }
 
 /**
