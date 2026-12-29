@@ -281,6 +281,10 @@ export class GlidePresenter implements RenderActive {
         };
     }
 
+    redrawBeneath(): void {
+        this.context.executor?.redrawBeneath();
+    }
+
     /** PNG of the screen. The executor's own capture reads the offscreen texture, which
      *  predates the video/GDI/stats composite done straight onto the canvas — canvas first. */
     async captureFrame(): Promise<Blob> {

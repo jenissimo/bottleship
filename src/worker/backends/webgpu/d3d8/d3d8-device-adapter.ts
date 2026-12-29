@@ -4194,6 +4194,17 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         framePacer.releaseFrameSlot();
     }
 
+    redrawBeneath(): void {
+        if (this.splitScreen) return this.splitScreen.repaintLastFrame();
+        const source = this.lastPresentSource, backend = System.getInstance().services.render.getBackend();
+        if (!source?.gpuTextureView || !WebGPUBackend.supports(backend)) return;
+        const webgpu = backend as WebGPUBackend, device = webgpu.getDevice(), queue = webgpu.getQueue();
+        if (!device || !queue) return;
+        const encoder = device.createCommandEncoder();
+        presentD3D8FrameToCanvas(webgpu, source.gpuTextureView, source.width, source.height, encoder);
+        queue.submit([encoder.finish()]);
+    }
+
     /** PNG of the screen — the canvas, i.e. the final composite (RT + GDI/video/stats
      *  overlays), snapshotted from the last present so it works while paused. */
     async captureFrame(): Promise<Blob> {
