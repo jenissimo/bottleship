@@ -28,6 +28,8 @@ export interface GLCapabilities {
      *  a rendering path, and drops the fallback it would otherwise have drawn correctly. */
     readonly extensions: readonly string[];
     readonly limits: Readonly<Record<number, readonly number[]>>;
+    /** Programs in the assembly language of GL_ARB_vertex_program and GL_ARB_fragment_program. */
+    readonly assemblyPrograms: boolean;
 }
 
 /** Every WebGPU device has textures of this size. */
@@ -96,10 +98,10 @@ const NEWER_LIMITS: GLCapabilities["limits"] = {
 };
 
 const CAPABILITIES = {
-    "1.3": { version: 13, versionString: "1.3.0", shadingLanguage: null, extensions: LEGACY_EXTENSIONS, limits: LEGACY_LIMITS },
+    "1.3": { version: 13, versionString: "1.3.0", shadingLanguage: null, extensions: LEGACY_EXTENSIONS, limits: LEGACY_LIMITS, assemblyPrograms: false },
     "3.2": {
         version: 32, versionString: "3.2.0", shadingLanguage: "1.50",
-        extensions: [...LEGACY_EXTENSIONS, ...extensionsOfVersion(32, NEWER_LIMITS)], limits: NEWER_LIMITS,
+        extensions: [...LEGACY_EXTENSIONS, ...extensionsOfVersion(32, NEWER_LIMITS)], limits: NEWER_LIMITS, assemblyPrograms: true,
     },
 } as const satisfies Record<string, GLCapabilities>;
 
@@ -142,6 +144,10 @@ export function textureCoordinatesOf(offer: GLContextOffer): number {
     const { limits, shadingLanguage } = capabilitiesOf(offer);
     return shadingLanguage ? MaxTextureCoords : limits[GL_MAX_TEXTURE_UNITS][0];
 }
+
+/** They work next to the fixed functions, which the core profile does not have. */
+export const hasAssemblyPrograms = (offer: GLContextOffer): boolean =>
+    capabilitiesOf(offer).assemblyPrograms && offer.profile !== GL_CONTEXT_CORE_PROFILE_BIT;
 
 export function extensionsOf(offer: GLContextOffer): readonly string[] {
     const { extensions } = capabilitiesOf(offer);

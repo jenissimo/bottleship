@@ -20,10 +20,11 @@ import { resetWglState, type WGLContextBinding, type WglContextEntry, type WglSt
 import { captureGluState, restoreGluState, type GluQuadric, type GluState } from "../glu32";
 import { plainContextOffer } from "./capabilities";
 import { GL_FUNC_ADD } from "./constants";
+import { PROGRAM_MATRICES } from "./assembly-programs";
 import { createGLObjects, MAX_TEXTURE_COORDS, type GLObjects } from "./objects";
 import {
-    GL_ARRAY_POINTER_FIELDS, GL_BUFFER_FIELDS, GL_EXECUTABLE_FIELDS, GL_OBJECTS_FIELDS, GL_PROGRAM_FIELDS, GL_SHADER_FIELDS,
-    GL_VERTEX_ARRAY_FIELDS, objectsOfOldState, restoreObjects, saveObjects, withEveryFixedArray,
+    GL_ARRAY_POINTER_FIELDS, GL_ASSEMBLY_FIELDS, GL_ASSEMBLY_PROGRAM_FIELDS, GL_ASSEMBLY_TARGET_FIELDS, GL_BUFFER_FIELDS, GL_EXECUTABLE_FIELDS, GL_OBJECTS_FIELDS, GL_PROGRAM_FIELDS, GL_SHADER_FIELDS,
+    GL_VERTEX_ARRAY_FIELDS, objectsOfOldState, restoreObjects, saveObjects, withAssembly, withEveryFixedArray,
 } from "./savestate-objects";
 
 export const OPENGL_CONTEXT_FIELDS = {
@@ -39,6 +40,7 @@ export const OPENGL_CONTEXT_FIELDS = {
     modelviewStack: "save",
     projectionStack: "save",
     textureStacks: "save",
+    programStacks: "save",
     currentStack: "host",
     currentMatrix: "host",
     enableFlags: "save",
@@ -339,6 +341,9 @@ export const OPENGL32_SCHEMA = {
     shader: GL_SHADER_FIELDS,
     program: GL_PROGRAM_FIELDS,
     executable: GL_EXECUTABLE_FIELDS,
+    assembly: GL_ASSEMBLY_FIELDS,
+    assemblyTarget: GL_ASSEMBLY_TARGET_FIELDS,
+    assemblyProgram: GL_ASSEMBLY_PROGRAM_FIELDS,
     texGen: GL_TEXGEN_FIELDS,
     cva: GL_CVA_FIELDS,
     cvaAttrib: GL_CVA_ATTRIB_FIELDS,
@@ -385,12 +390,19 @@ function withDoublesAsDwords(commands: SaveValue): SaveValue {
     }) as unknown as SaveValue;
 }
 
+/** Version 13 knew no assembly programs. */
+export function migrateWithoutAssembly(state: SaveValue): SaveValue {
+    const saved = state as unknown as OpenGLSavedState;
+    const programStacks = Array.from({ length: PROGRAM_MATRICES }, () => createMatrixStack(1));
+    return { ...saved, context: { ...saved.context, objects: withAssembly(saved.context.objects), programStacks } } as unknown as SaveValue;
+}
+
 /** Version 12 had two sets of texture coordinates and one texture matrix, and neither secondary colours nor fog coordinates. */
 export function migrateTwoCoordinateSets(state: SaveValue): SaveValue {
     const saved = state as unknown as OpenGLSavedState;
     const { textureStack, ...context } = saved.context;
     const coordinates = context.currentTexCoord as Float32Array[];
-    return {
+    return migrateWithoutAssembly({
         ...saved,
         context: {
             ...context,
@@ -399,7 +411,7 @@ export function migrateTwoCoordinateSets(state: SaveValue): SaveValue {
             currentTexCoord: [...coordinates, ...Array.from({ length: MAX_TEXTURE_COORDS - coordinates.length }, createTexCoord)],
             currentSecondaryColor: new Float32Array([0, 0, 0, 1]), currentFogCoord: 0,
         },
-    } as unknown as SaveValue;
+    } as unknown as SaveValue);
 }
 
 /** Version 11 had one binding for all targets and drew only from 2D textures, all of them RGBA8. */
@@ -580,6 +592,7 @@ const CONTEXT_ENCODERS: Readonly<Record<string, Encoder>> = {
     modelviewStack: record(GL_MATRIX_STACK_FIELDS),
     projectionStack: record(GL_MATRIX_STACK_FIELDS),
     textureStacks: listOf(record(GL_MATRIX_STACK_FIELDS)),
+    programStacks: listOf(record(GL_MATRIX_STACK_FIELDS)),
     lights: listOf(record(GL_LIGHT_FIELDS)),
     textureUnits: listOf(record(GL_TEXTURE_UNIT_FIELDS)),
     objects: value => saveObjects(value as GLObjects),

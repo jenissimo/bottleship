@@ -3,9 +3,11 @@
  * Column-major 4x4 matrices (OpenGL convention).
  */
 import type { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
+import { PROGRAM_MATRICES } from "./assembly-programs";
 import { bitsToF32, bitsToF64 } from "./by-value";
+import { hasAssemblyPrograms } from "./capabilities";
 import { OpenGLContext, mat4Identity, mat4Multiply } from "./context";
-import { GL_MODELVIEW, GL_PROJECTION, GL_TEXTURE, GL_STACK_OVERFLOW, GL_STACK_UNDERFLOW,
+import { GL_MATRIX0, GL_MODELVIEW, GL_PROJECTION, GL_TEXTURE, GL_STACK_OVERFLOW, GL_STACK_UNDERFLOW,
          GL_INVALID_ENUM, GL_NO_ERROR } from "./constants";
 
 // ---- Matrix construction helpers (column-major) ----
@@ -148,7 +150,8 @@ export function createMatrixExports(ctx: OpenGLContext): Record<string, ThunkImp
         // 1. glMatrixMode
         glMatrixMode: (_sysCtx, _mem, args) => {
             const mode = args[0] | 0;
-            if (mode !== GL_MODELVIEW && mode !== GL_PROJECTION && mode !== GL_TEXTURE) {
+            const isProgramMatrix = mode >= GL_MATRIX0 && mode < GL_MATRIX0 + PROGRAM_MATRICES && hasAssemblyPrograms(ctx.offer);
+            if (mode !== GL_MODELVIEW && mode !== GL_PROJECTION && mode !== GL_TEXTURE && !isProgramMatrix) {
                 if (ctx.error === GL_NO_ERROR) ctx.error = GL_INVALID_ENUM;
                 return 0;
             }

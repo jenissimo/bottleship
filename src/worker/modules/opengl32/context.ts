@@ -8,6 +8,7 @@ import { WebGPUBackend } from "../../backends/webgpu/webgpu-backend";
 import { GLCvaState, createCvaState } from "./client-arrays";
 import { plainContextOffer, type GLContextOffer } from "./capabilities";
 import { DEFAULT_LIMITS } from "./glsl/builtins";
+import { PROGRAM_MATRICES } from "./assembly-programs";
 import { createGLObjects, MAX_TEXTURE_COORDS, type GLBuffer, type GLObjects } from "./objects";
 import { GLFrameData } from "./frame-data";
 import { GLTextureChanges } from "./texture-changes";
@@ -20,7 +21,7 @@ import { GL_MODELVIEW, GL_LESS, GL_ONE, GL_ZERO, GL_FUNC_ADD, GL_ALWAYS, GL_BACK
          GL_TEXTURE, GL_CONSTANT, GL_PRIMARY_COLOR, GL_PREVIOUS,
          GL_SRC_COLOR, GL_ONE_MINUS_SRC_COLOR, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA,
          GL_COMBINE, GL_RENDER, NAME_STACK_MAX_DEPTH,
-         GL_COLOR_MATERIAL, GL_FRONT, GL_AMBIENT, GL_DIFFUSE, GL_SPECULAR,
+         GL_MATRIX0, GL_COLOR_MATERIAL, GL_FRONT, GL_AMBIENT, GL_DIFFUSE, GL_SPECULAR,
          GL_EMISSION, GL_AMBIENT_AND_DIFFUSE, GL_DITHER, GL_MULTISAMPLE,
        } from "./constants";
 
@@ -556,6 +557,8 @@ export interface OpenGLContext {
     projectionStack: GLMatrixStack;
     /** By texture unit. */
     textureStacks: GLMatrixStack[];
+    /** Those of glMatrixMode(GL_MATRIX0_ARB) and up. */
+    programStacks: GLMatrixStack[];
 
     // Current matrix getter
     currentStack(): GLMatrixStack;
@@ -895,13 +898,14 @@ export function createOpenGLContext(process: Process): OpenGLContext {
         modelviewStack,
         projectionStack,
         textureStacks,
+        programStacks: Array.from({ length: PROGRAM_MATRICES }, () => createMatrixStack(1)),
 
         currentStack() {
             switch (this.matrixMode) {
                 case GL_MODELVIEW: return this.modelviewStack;
                 case 0x1701: return this.projectionStack; // GL_PROJECTION
                 case 0x1702: return this.textureStacks[this.activeTextureUnit]; // GL_TEXTURE
-                default: return this.modelviewStack;
+                default: return this.programStacks[this.matrixMode - GL_MATRIX0] ?? this.modelviewStack;
             }
         },
         currentMatrix() {

@@ -64,6 +64,7 @@ function extentsOf(name: string): readonly Extent[] | null {
         const size = Number(match[1]) * Number(match[2] ?? match[1]) * 4;
         return [[3, args => args[1] * size]];
     }
+    if ((match = /^glProgram(?:Env|Local)Parameter4([fd])vARB$/.exec(name))) return [[2, 4 * TYPE_SIZE[match[1]]]];
     if (/^glCompressedTex(?:Sub)?Image[123]D$/.test(name)) return [[-1, args => args[args.length - 2]]];
     if ((match = ATTRIBUTE_VECTOR.exec(name))) return [[match[1] ? 1 : 0, Number(match[2] || 1) * TYPE_SIZE[match[3]]]];
     if ((match = /^glRect([dfis])v$/.exec(name))) return [[0, 2 * TYPE_SIZE[match[1]]], [1, 2 * TYPE_SIZE[match[1]]]];
@@ -83,6 +84,7 @@ function extentsOf(name: string): readonly Extent[] | null {
     switch (name) {
         case "glCallLists": return [[2, args => args[0] * (LIST_NAME_SIZE[args[1] - 0x1400] ?? 0)]];
         case "glClipPlane": return [[1, 32]];
+        case "glProgramStringARB": return [[3, args => args[2]]];
         case "glEdgeFlagv": return [[0, 1]];
         case "glPrioritizeTextures": return [[1, args => args[0] * 4], [2, args => args[0] * 4]];
         default: return null;

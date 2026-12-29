@@ -8,7 +8,7 @@ import { AssemblyError } from "./lexer";
 import { PROGRAM_LIMITS, type ProgramLimits } from "./parameters";
 import { AssemblyParser, type AssembledProgram } from "./parser";
 
-export { PROGRAM_LIMITS, type ParameterRun, type ParameterSource, type ProgramLimits, type StateName, type StateSource } from "./parameters";
+export { PROGRAM_LIMITS, stateSource, type ParameterRun, type ParameterSource, type ProgramLimits, type StateName, type StateSource } from "./parameters";
 export type { AssembledProgram, ProgramResources } from "./parser";
 
 export interface AssembleResult {
