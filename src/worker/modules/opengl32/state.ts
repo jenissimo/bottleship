@@ -52,7 +52,7 @@ import {
 import { Logger, LogCategory } from "../../core/logger";
 import { isValidAddress } from "../../core/memory/address-guard";
 import { bitsToF32, bitsToF64 } from "./by-value";
-import { decodePixels, encodePixels, packStore, pixelError, pixelLayout, unpackStore } from "./client-pixels";
+import { canConvert, decodePixels, encodePixels, isIntegerFormat, packStore, pixelError, pixelLayout, unpackStore } from "./client-pixels";
 import { fail } from "./objects";
 import { createTexture, TextureTarget } from "./texture-object";
 import { setUnitCapability } from "./texture-coordinates";
@@ -757,9 +757,10 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
             const type = args[3] >>> 0;
             const pixels = args[4] >>> 0;
 
-            const error = pixelError(format, type);
+            const error = isIntegerFormat(format) ? GL_INVALID_OPERATION : pixelError(ctx, format, type);
             if (error) return fail(ctx, error);
-            if (width <= 0 || height <= 0 || pixels === 0) return 0;
+            if (width <= 0 || height <= 0 || pixels === 0 || !canConvert(format, type)) return 0;
+            if (format === GL_DEPTH_COMPONENT) return stubWarn("glDrawPixels into the depth buffer");
 
             const rgba = decodePixels(ctx.process.getCurrentMemory(), pixels, width, height, format, type, unpackStore(ctx));
 
@@ -918,9 +919,9 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
             const width = args[2] | 0, height = args[3] | 0;
             const format = args[4] >>> 0, type = args[5] >>> 0;
             const dst = args[6] >>> 0;
-            const error = pixelError(format, type);
+            const error = pixelError(ctx, format, type);
             if (error) return fail(ctx, error);
-            if (!dst || width <= 0 || height <= 0) return 0;
+            if (!dst || width <= 0 || height <= 0 || !canConvert(format, type)) return 0;
             if (format === GL_DEPTH_COMPONENT) return stubWarn("glReadPixels of the depth buffer");
 
             const store = packStore(ctx), { end } = pixelLayout(width, height, format, type, store);

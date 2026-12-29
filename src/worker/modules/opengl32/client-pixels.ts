@@ -3,10 +3,12 @@
  * GL_RG and GL_HALF_FLOAT, to and from the RGBA8 of our images.
  */
 
+import { Logger, LogCategory } from "../../core/logger";
 import { halfToFloat } from "../../backends/webgpu/shared/gpu-readback";
+import { capabilitiesOf } from "./capabilities";
 import {
-    GL_ALPHA, GL_BGR, GL_BGRA, GL_BLUE, GL_BYTE, GL_DEPTH_COMPONENT, GL_FLOAT, GL_GREEN, GL_HALF_FLOAT, GL_INT, GL_INVALID_ENUM, GL_INVALID_OPERATION,
-    GL_LUMINANCE, GL_LUMINANCE_ALPHA, GL_RED, GL_RG, GL_RGB, GL_RGBA, GL_SHORT, GL_UNSIGNED_BYTE, GL_UNSIGNED_BYTE_2_3_3_REV, GL_UNSIGNED_BYTE_3_3_2,
+    GL_ALPHA, GL_BGR, GL_BGRA, GL_BGRA_INTEGER, GL_BITMAP, GL_BLUE, GL_BYTE, GL_COLOR_INDEX, GL_DEPTH_COMPONENT, GL_DEPTH_STENCIL, GL_FLOAT, GL_GREEN, GL_HALF_FLOAT, GL_INT, GL_INVALID_ENUM, GL_INVALID_OPERATION,
+    GL_LUMINANCE, GL_LUMINANCE_ALPHA, GL_RED, GL_RED_INTEGER, GL_RG, GL_RG_INTEGER, GL_RGB, GL_RGBA, GL_SHORT, GL_STENCIL_INDEX, GL_UNSIGNED_BYTE, GL_UNSIGNED_BYTE_2_3_3_REV, GL_UNSIGNED_BYTE_3_3_2,
     GL_UNSIGNED_INT, GL_UNSIGNED_INT_10_10_10_2, GL_UNSIGNED_INT_2_10_10_10_REV, GL_UNSIGNED_INT_8_8_8_8, GL_UNSIGNED_INT_8_8_8_8_REV,
     GL_UNSIGNED_SHORT, GL_UNSIGNED_SHORT_1_5_5_5_REV, GL_UNSIGNED_SHORT_4_4_4_4, GL_UNSIGNED_SHORT_4_4_4_4_REV, GL_UNSIGNED_SHORT_5_5_5_1,
     GL_UNSIGNED_SHORT_5_6_5, GL_UNSIGNED_SHORT_5_6_5_REV,
@@ -67,10 +69,38 @@ const PACKED: Readonly<Record<number, PackedType>> = {
 
 const componentCount = (format: number): number => Math.max(...FORMATS[format]) + 1;
 
+/** Formats that our images have no place for, with the version that has them: indices, stencil and whole numbers. */
+const UNSTORED: Readonly<Record<number, number>> = {
+    [GL_COLOR_INDEX]: 10, [GL_STENCIL_INDEX]: 10, [GL_DEPTH_STENCIL]: 30, [GL_RG_INTEGER]: 30,
+    ...Object.fromEntries(Array.from({ length: GL_BGRA_INTEGER - GL_RED_INTEGER + 1 }, (_, i) => [GL_RED_INTEGER + i, 30])),
+};
+/** Types of OpenGL 3.0 with the only format that each has: depth and stencil, and numbers above 1. */
+const LATER_TYPES: Readonly<Record<number, number>> = {
+    0x84FA: GL_DEPTH_STENCIL, 0x8DAD: GL_DEPTH_STENCIL, // GL_UNSIGNED_INT_24_8, GL_FLOAT_32_UNSIGNED_INT_24_8_REV
+    0x8C3B: GL_RGB, 0x8C3E: GL_RGB, // GL_UNSIGNED_INT_10F_11F_11F_REV, GL_UNSIGNED_INT_5_9_9_9_REV
+};
+export const isIntegerFormat = (format: number): boolean => format === GL_RG_INTEGER || (format >= GL_RED_INTEGER && format <= GL_BGRA_INTEGER);
+
 /** The error of a call that gets or gives such pixels, 0 for none. */
-export function pixelError(format: number, type: number): number {
-    if (!FORMATS[format] || !NUMBERS[type] && !PACKED[type]) return GL_INVALID_ENUM;
-    return PACKED[type] && (PACKED[type].bits.length !== componentCount(format) || format === GL_BGR) ? GL_INVALID_OPERATION : 0;
+export function pixelError({ offer }: Pick<OpenGLContext, "offer">, format: number, type: number): number {
+    const { version } = capabilitiesOf(offer), only = version >= 30 ? LATER_TYPES[type] : 0, isIndex = format === GL_COLOR_INDEX || format === GL_STENCIL_INDEX;
+    if (!(FORMATS[format] || version >= UNSTORED[format]) || !(only || NUMBERS[type] || PACKED[type] || (isIndex && type === GL_BITMAP))) return GL_INVALID_ENUM;
+    if (only) return format === only ? 0 : GL_INVALID_OPERATION;
+    if (format === GL_DEPTH_STENCIL || (isIntegerFormat(format) && (type === GL_FLOAT || type === GL_HALF_FLOAT))) return GL_INVALID_ENUM;
+    if (!PACKED[type] || isIntegerFormat(format)) return 0;
+    return isIndex || PACKED[type].bits.length !== componentCount(format) || format === GL_BGR ? GL_INVALID_OPERATION : 0;
+}
+
+/** @transient(log-once memo, not guest state) */
+const unconverted = new Set<string>();
+
+/** Whether our images have a place for such pixels. A pair without one is no error of the program, so it goes to the log. */
+export function canConvert(format: number, type: number): boolean {
+    if (FORMATS[format] && !LATER_TYPES[type]) return true;
+    const pair = `format 0x${format.toString(16)}, type 0x${type.toString(16)}`;
+    if (!unconverted.has(pair)) Logger.warn(LogCategory.SYSTEM, `opengl32: pixels of ${pair} are left out`);
+    unconverted.add(pair);
+    return false;
 }
 
 /** Pixel store state of one direction. */
@@ -114,7 +144,7 @@ const ONE_BYTE: Readonly<Record<number, readonly [factor: number, rest: number]>
 /** Four components in this type are bytes in the order of the format. */
 const isBytes = (type: number, swapBytes: boolean): boolean => type === GL_UNSIGNED_BYTE || type === (swapBytes ? GL_UNSIGNED_INT_8_8_8_8 : GL_UNSIGNED_INT_8_8_8_8_REV);
 
-/** The texels of an image in memory, which `pixelError` has nothing against. An image that ends outside of memory is zero. */
+/** The texels of an image in memory, which `canConvert` agrees to. An image that ends outside of memory is zero. */
 export function decodePixels(mem: Uint8Array, address: number, width: number, height: number, format: number, type: number, store: PixelStore): Uint8Array {
     const rgba = new Uint8Array(width * height * 4), texels = new Uint32Array(rgba.buffer);
     const { start, stride, end } = pixelLayout(width, height, format, type, store), first = address + start;

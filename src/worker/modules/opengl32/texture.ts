@@ -17,7 +17,7 @@ import {
     GL_TEXTURE_SWIZZLE_R, GL_TEXTURE_SWIZZLE_A, GL_TEXTURE_SWIZZLE_RGBA, GL_ZERO, GL_ONE,
     GL_RG, GL_R8, GL_R16, GL_R16F, GL_R32F, GL_RG8, GL_RG16, GL_RG16F, GL_RG32F,
     GL_INVALID_ENUM, GL_INVALID_VALUE, GL_INVALID_OPERATION,
-    GL_RED, GL_GREEN, GL_BLUE, GL_DEPTH_COMPONENT,
+    GL_RED, GL_GREEN, GL_BLUE, GL_DEPTH_COMPONENT, GL_DEPTH_STENCIL, GL_STENCIL_INDEX,
     GL_RGB, GL_R3_G3_B2, GL_RGB4, GL_RGB5, GL_RGB8, GL_RGB10, GL_RGB12, GL_RGB16,
     GL_LUMINANCE, GL_LUMINANCE4, GL_LUMINANCE8, GL_LUMINANCE12, GL_LUMINANCE16,
     GL_ALPHA, GL_ALPHA4, GL_ALPHA8, GL_ALPHA12, GL_ALPHA16,
@@ -32,7 +32,7 @@ import {
 } from "./constants";
 import { bitsToF32 } from "./by-value";
 import { capabilitiesOf, maxTextureSize } from "./capabilities";
-import { decodePixels, encodePixels, packStore, pixelError, pixelLayout, unpackStore } from "./client-pixels";
+import { canConvert, decodePixels, encodePixels, packStore, pixelError, pixelLayout, unpackStore } from "./client-pixels";
 import { GL_MAX_TEXTURE_MAX_ANISOTROPY, GL_TEXTURE_MAX_ANISOTROPY } from "./extensions";
 import { fail } from "./objects";
 import { compressedBytes, compressedLayout, isBlocks, unpackTexels } from "./texel-layout";
@@ -306,6 +306,9 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
         return 0;
     };
 
+    /** No texture has a stencil alone. */
+    const imageError = (format: number, type: number): number => format === GL_STENCIL_INDEX ? GL_INVALID_ENUM : pixelError(ctx, format, type);
+
     exports['glTexImage2D'] = (_c, _m, args): number => {
         const target = args[0] >>> 0;
         const level = args[1] | 0;
@@ -323,7 +326,7 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
         if (border < 0 || border > 1 || (args[3] | 0) < 0 || (args[4] | 0) < 0 || !canHaveSize(place, Math.max(0, width), Math.max(0, height))) {
             return fail(ctx, GL_INVALID_VALUE);
         }
-        const error = pixelError(format, type);
+        const error = imageError(format, type);
         if (error) return fail(ctx, error);
         const { texture, index } = place;
         if (width <= 0 || height <= 0) {
@@ -331,7 +334,7 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
             return 0;
         }
         let rgba: Uint8Array;
-        if (pixels !== 0) {
+        if (canConvert(format, type) && pixels !== 0) {
             const store = unpackStore(ctx);
             // The border is left out: no sampler here reads it.
             rgba = decodePixels(ctx.process.getCurrentMemory(), pixels, width, height, format, type, border ? {
@@ -374,8 +377,9 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
 
         const place = placeOf(target, level);
         if (!place || !isInside(place, xoffset, yoffset, width, height) || pixels === 0) return 0;
-        const error = pixelError(format, type);
+        const error = imageError(format, type);
         if (error) return fail(ctx, error);
+        if (!canConvert(format, type)) return 0;
         const { texture, index } = place;
         const mem = ctx.process.getCurrentMemory();
         const sub = decodePixels(mem, pixels, width, height, format, type, unpackStore(ctx));
@@ -410,12 +414,12 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
         const target = args[0] >>> 0, level = args[1] | 0;
         const format = args[2] >>> 0, type = args[3] >>> 0, dst = args[4] >>> 0;
         if (ctx.immediateMode) { ctx.error = GL_INVALID_OPERATION; return 0; }
-        const error = format === GL_DEPTH_COMPONENT ? GL_INVALID_OPERATION : pixelError(format, type);
+        const error = imageError(format, type) || (format === GL_DEPTH_COMPONENT || format === GL_DEPTH_STENCIL ? GL_INVALID_OPERATION : 0);
         if (error) return fail(ctx, error);
         const place = placeOf(target, level);
         // An undefined level has no texels, so the destination stays as it is.
         const image = place?.texture.images[place.index];
-        if (!place || !image) return 0;
+        if (!place || !image || !canConvert(format, type)) return 0;
         const { texture, index } = place, { width, height, version, internalFormat } = image;
         if (!image.data) {
             if (!ctx.executor?.readTexture) return fail(ctx, GL_INVALID_OPERATION);

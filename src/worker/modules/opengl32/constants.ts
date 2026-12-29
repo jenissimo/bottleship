@@ -137,6 +137,10 @@ export const GL_DEPTH_FUNC = 0x0B74;
 export const GL_DEPTH_RANGE = 0x0B70;
 export const GL_DEPTH_WRITEMASK = 0x0B72;
 export const GL_DEPTH_COMPONENT = 0x1902;
+export const GL_DEPTH_STENCIL = 0x84F9;
+export const GL_RG_INTEGER = 0x8228;
+export const GL_RED_INTEGER = 0x8D94;
+export const GL_BGRA_INTEGER = 0x8D9B;
 
 // Lighting
 export const GL_LIGHTING = 0x0B50;
@@ -255,6 +259,8 @@ export const GL_DECR = 0x1E03;
 // Buffers, Pixel Drawing/Reading
 export const GL_NONE = 0x0;
 export const GL_COLOR_INDEX = 0x1900;
+export const GL_STENCIL_INDEX = 0x1901;
+export const GL_BITMAP = 0x1A00;
 export const GL_RED = 0x1903;
 export const GL_GREEN = 0x1904;
 export const GL_BLUE = 0x1905;
