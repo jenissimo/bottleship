@@ -148,11 +148,8 @@ function enter(guest: Guest, section: number): number {
         Logger.warn(LogCategory.KERNEL32, `Critical section 0x${section.toString(16)}: T${me} takes it, its owner T${owner} has ended`);
     } else if (owner !== 0) {
         const event = lockEvent(memory, kernel, section);
-        // A hand-over that found only suspended waiters leaves the old owner and the signal: the
-        // section belongs to whoever consumes it.
-        if (!kernel.handsSectionsOver || !kernel.syncObjects.tryWait([event], false, me, () => null).ready) {
-            return guest.waitForSection(section, event);
-        }
+        kernel.resetEvent(event);
+        return guest.waitForSection(section, event);
     }
     takeCriticalSection(memory, kernel, section, me);
     return 0;
@@ -189,12 +186,13 @@ export function releaseCriticalSection({ memory, kernel }: Guest, section: numbe
     memory.setU32(section + at.RecursionCount, 0);
     // Handed over, the section never looks free: the waiter wakes up as its owner. Otherwise it is
     // free for whoever comes first (see Scheduler.waitForCriticalSection).
-    if (!awaited || !kernel.handsSectionsOver) {
+    const parked = awaited && kernel.handsSectionsOver && !!kernel.onlySuspendedWaiters?.(event);
+    if (!awaited || parked || !kernel.handsSectionsOver) {
         memory.setU32(section + at.LockCount, FREE);
         memory.setPointer(section + at.OwningThread, 0);
     }
     kernel.clearCriticalSectionOwner(section, owner);
-    if (awaited) kernel.setEvent(event);
+    if (awaited && !parked) kernel.setEvent(event);
 }
 
 export const CRITICAL_SECTION_EXPORTS: SharedExports = {
