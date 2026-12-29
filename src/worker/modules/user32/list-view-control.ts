@@ -6,7 +6,7 @@
 import { Logger, LogCategory } from '../../core/logger';
 import { Marshaler } from '../../core/memory/marshaler';
 import { System } from '../../core/system';
-import { encodeAnsi } from '../codepage-utils';
+import { writeAnsiToGuest } from '../codepage-utils';
 import { WindowInfo, registerControlStatePurger } from './shared-state';
 import { SB_WIDTH } from './scrollbar-paint';
 import { controlClientInset } from './controls';
@@ -429,11 +429,7 @@ function writeGuestText(
     if (wide) {
         Marshaler.writeWideString(mem, pszText, text, cchTextMax);
     } else {
-        const bytes = encodeAnsi(text);
-        const max = Math.max(0, cchTextMax - 1);
-        const n = Math.min(bytes.length, max);
-        for (let i = 0; i < n; i++) mem[pszText + i] = bytes[i];
-        mem[pszText + n] = 0;
+        writeAnsiToGuest(mem, pszText, text, cchTextMax);
     }
 }
 

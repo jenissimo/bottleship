@@ -64,6 +64,8 @@ describe("the class of a character", () => {
         expect(classes(0x41)).toBe("alpha upper xdigit alnum print graph");
         expect(classes(0x416)).toContain("alpha");
         expect([classes(0x20), classes(0xa0), classes(0x85), classes(0xd7), classes(0xffff)]).toEqual(["space print", "space print", "cntrl", "punct print graph", ""]);
+        // GetStringTypeW calls these letters.
+        expect([classes(0xaa), classes(0xb5), classes(0xe9)]).toEqual(["punct print graph", "punct print graph", "alpha lower alnum print graph"]);
         expect([call("iswspace", 0x4120), call("iswctype", 0x4120, 8), call("iswctype", 0x20, 8)]).toEqual([0, 0, 8]);
         expect([call("iswascii", 0x7f), call("iswascii", 0x80), call("__isascii", 0x7f), call("__isascii", -1)]).toEqual([1, 0, 1, 0]);
     });

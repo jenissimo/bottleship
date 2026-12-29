@@ -11,7 +11,10 @@ import { System } from '../../core/system';
 import { Mem } from '../../core/memory/mem-accessor';
 import { WindowInfo, windows, registerControlStatePurger } from './shared-state';
 import { getClipboardText, setClipboardText } from './clipboard-text';
-import { readAnsiOrWideFromGuest, encodeAnsi } from '../codepage-utils';
+import { encodeAnsiWithin } from '../../core/memory/ansi-text';
+import { readAnsiOrWideFromGuest } from '../codepage-utils';
+import { takesWideText } from './class';
+import { unitOfCharMessage } from './translate-message';
 import { SB_WIDTH } from './scrollbar-paint';
 import { textCellHeight } from '../win32-text';
 
@@ -117,6 +120,10 @@ export type SavedEditState = Omit<EditState, 'lineCacheKey' | 'lineCache'>;
 
 // @participant(user32)
 const editStates = new Map<number, EditState>();
+
+/** The first byte of a character of two, between its two WM_CHAR messages. */
+// @transient(half of a key press)
+let leadByte = { hwnd: 0, value: 0 };
 
 export function captureEditControls(): Array<[number, SavedEditState]> {
     return [...editStates].sort((a, b) => a[0] - b[0]).map(([hwnd, state]) => [hwnd, pickSaved(state, EDIT_STATE_FIELDS)]);
@@ -778,7 +785,7 @@ export function handleEditMessage(
                 for (let i = 0; i < length; ++i) Mem.writeUint16(lParam + 2 * i, text.charCodeAt(i));
                 return length;
             }
-            const encoded = encodeAnsi(text).subarray(0, cap);
+            const encoded = encodeAnsiWithin(text, cap);
             if (encoded.length > 0) Mem.writeBytes(lParam, encoded);
             return encoded.length;
         }
@@ -860,7 +867,10 @@ export function handleEditMessage(
             return 1;
 
         case WM_CHAR: {
-            const ch = wParam & 0xFFFF;
+            const ch = unitOfCharMessage(wParam, textWidth ? textWidth === 'wide' : takesWideText(child) ?? false,
+                leadByte.hwnd === child.handle ? leadByte.value : 0);
+            leadByte = { hwnd: child.handle, value: ch < 0 ? wParam & 0xFF : 0 };
+            if (ch < 0) return 0;
             if (ch === 0x08) { // backspace
                 if (isReadOnly(child)) return 0;
                 if (state.selStart !== state.selEnd) {

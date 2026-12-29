@@ -449,17 +449,9 @@ export function handleSystemControlMessage(
             }
             return 1;
         case WM_GETTEXT:
-            if (lParam && wParam > 0) {
-                const text = child.title;
-                const encoded = encodeAnsi(text);
-                const writeLen = Math.min(encoded.length, wParam - 1);
-                mem.set(encoded.subarray(0, writeLen), lParam);
-                mem[lParam + writeLen] = 0;
-                return writeLen;
-            }
-            return 0;
+            return lParam && wParam > 0 ? writeText(memory32, lParam, wParam, child.title, textWidth === 'wide') : 0;
         case WM_GETTEXTLENGTH:
-            return child.title.length;
+            return (textWidth === 'wide' ? child.title : encodeAnsi(child.title)).length;
         case WM_ENABLE:
             if (wParam) child.style &= ~WS_DISABLED;
             else child.style |= WS_DISABLED;

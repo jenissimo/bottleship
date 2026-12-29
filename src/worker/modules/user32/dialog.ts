@@ -13,7 +13,7 @@ import { registerMessageBoxExports } from './dialog-messagebox';
 import { System } from '../../core/system';
 import { WindowInfo, windows, controlImageHandles, getAbsoluteWindowPosition, getGroupSiblingRange, getVirtualScreenRect, killWindowTimers, noteTimerMessageRemoved, finalizeWindowDestroy, buttonCheckStates, findChildByControlId, isEffectivelyVisible } from './shared-state';
 import { validateWindow } from './paint-region';
-import { translateKeyMessage } from './translate-message';
+import { translateKeyMessage, unitOfCharMessage } from './translate-message';
 import { WH_CBT, HCBT_ACTIVATE, HCBT_CREATEWND, getHooksOfType, popActiveHook, pushActiveHook } from './hooks';
 import { encodeAnsi } from '../codepage-utils';
 import { ERROR_INVALID_PARAMETER } from '../../core/thunking/thunk-errors';
@@ -29,7 +29,7 @@ import { showDialogWindow } from './window-visibility';
 import { paintDialogToOverlay, finalizeDialogPaint, repaintDialogOverlayIfVisible, repaintDialogAfterContentChange } from './dialog-paint';
 import { handleSystemControlMessage, applyStaticSetImageAutoSize, isContentChangingMessage } from './dialog-control-messages';
 import { getDefWindowProcAddress } from './system-classes';
-import { getWindowClassByName } from './class';
+import { getWindowClassByName, takesWideText } from './class';
 import { runDefaultWindowPaint, defaultWindowProc } from './window';
 import { emitDialogShow } from '../../core/debug/dbg-commands';
 import {
@@ -405,8 +405,9 @@ function pressMnemonic(hDlg: number, message: number, unit: number): boolean {
     const focus = windows.get(System.getInstance().windowManager.getFocusHwnd());
     if (message === WM_CHAR && focus && focus.handle !== hDlg && (!focus.isSystemControl || focus.wndProcSubclassed
         || TYPING_CONTROLS.includes((focus.systemControlClass ?? '').toLowerCase()))) return false;
-    const letter = String.fromCharCode(unit).toLowerCase();
-    if (letter <= ' ') return false;
+    const typed = unitOfCharMessage(unit, takesWideText(focus ?? windows.get(hDlg) ?? {}) ?? false);
+    if (typed <= 0x20) return false;
+    const letter = String.fromCharCode(typed).toLowerCase();
     const button = collectDialogControls(hDlg).find(control => isVisibleEnabledControl(control) && isButtonSystemControl(control)
         && !isGroupBoxSystemControl(control) && control.title.replace(/&&/g, '').toLowerCase().includes('&' + letter));
     if (!button) return false;

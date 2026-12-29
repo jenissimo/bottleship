@@ -1,6 +1,7 @@
 import { persistentStorageBlocked } from "./memory-opfs";
 import { Logger, LogCategory } from "../../core/logger";
-import { SyncAccessHandleSource, ZipDamagedError } from "@bottleship/formats/zip";
+import { BlobSource, SyncAccessHandleSource, ZipDamagedError, type ZipSource } from "@bottleship/formats/zip";
+import { CachedSource } from "./cached-source";
 import { asWriteChunk } from "../../../dom-buffer";
 import type { SyncAccessHandleLike } from "@bottleship/formats/zip";
 
@@ -34,9 +35,24 @@ export class WgbCache {
     private static currentSource: SyncAccessHandleSource | null = null;
     /** OPFS cache key (filename) for {@link currentSource}, if any. */
     private static currentSourceKey: string | null = null;
+    /** Readers of the layer files that lie on the mounted bundle. @transient(closed and forgotten with it) */
+    private static readonly layerSources: SyncAccessHandleSource[] = [];
+
+    /** Open a layer file for the game that is about to start. It is read like the bundle, and closed with it. */
+    static async openLayerSource(file: FileSystemFileHandle): Promise<ZipSource> {
+        try {
+            const sah = await (file as unknown as { createSyncAccessHandle(): Promise<SyncAccessHandleLike> }).createSyncAccessHandle();
+            const source = new SyncAccessHandleSource(sah, sah.getSize());
+            this.layerSources.push(source);
+            return source;
+        } catch {
+            return new CachedSource(new BlobSource(await file.getFile()), { name: "layer" });
+        }
+    }
 
     /** Close the mounted bundle sync reader so OPFS writes to the same file can proceed. */
     static releaseMountedSource(): void {
+        for (const source of this.layerSources.splice(0)) source.close();
         if (this.currentSource) {
             this.currentSource.close();
             this.currentSource = null;

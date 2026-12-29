@@ -14,7 +14,10 @@
 import { ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
 import { Logger, LogCategory } from '../../core/logger';
 import { Marshaler } from '../../core/memory/marshaler';
-import { encodeAnsi } from '../codepage-utils';
+import { System } from '../../core/system';
+import { encodeAnsi, writeAnsiToGuest } from '../codepage-utils';
+
+const ERROR_MORE_DATA = 234;
 
 const MAXINTATOM = 0xC000;
 const LAST_ATOM = 0xFFFF;
@@ -171,11 +174,12 @@ function getAtomNameA(table: AtomTable, mem: Uint8Array, args: number[]): number
         Logger.warn(LogCategory.KERNEL32, `${table.label}: GetAtomNameA(0x${(args[0] >>> 0).toString(16)}) failed`);
         return 0;
     }
-    const bytes = encodeAnsi(name);
-    const length = Math.min(bytes.length, nSize - 1);
-    mem.set(bytes.subarray(0, length), lpBuffer);
-    mem[lpBuffer + length] = 0;
-    return length;
+    // The size counts characters first, and bytes when their characters are written.
+    const text = name.slice(0, nSize - 1), length = encodeAnsi(text).length;
+    writeAnsiToGuest(mem, lpBuffer, text, nSize);
+    if (length < nSize) return length;
+    System.getInstance().scheduler.setLastError(ERROR_MORE_DATA);
+    return 0;
 }
 
 function getAtomNameW(table: AtomTable, mem: Uint8Array, args: number[]): number {

@@ -582,18 +582,16 @@ function AddedCard({
           }
         />
         <div className={s["card__tools"]}>
-          {game.layers && (
-            <button
-              className={s["tool"]}
-              title="Mods and languages"
-              onClick={(e) => {
-                e.stopPropagation();
-                onLayers();
-              }}
-            >
-              <PuzzlePiece size={14} aria-hidden />
-            </button>
-          )}
+          <button
+            className={s["tool"]}
+            title="Mods and languages"
+            onClick={(e) => {
+              e.stopPropagation();
+              onLayers();
+            }}
+          >
+            <PuzzlePiece size={14} aria-hidden />
+          </button>
           <button
             className={s["tool"]}
             title="Edit manifest"
@@ -611,7 +609,7 @@ function AddedCard({
               e.stopPropagation();
               if (
                 confirm(
-                  `Remove "${game.name}" from your library? The cached bundle is deleted (re-add anytime).`,
+                  `Remove "${game.name}" from your library? The cached bundle is deleted with the mods and languages that you added to it (re-add anytime).`,
                 )
               ) {
                 onRemove();

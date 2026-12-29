@@ -1303,6 +1303,8 @@ unsafe fn handle(guest: Guest, page: u32, id: u8) -> Option<u32> {
         114 | 115 => crt_format::checked_counted(guest, id == 115),
         116 | 117 => crt_format::measured(guest, id == 117),
         118 | 119 => heap_slab::crt(guest, page, id == 118),
+        // SwitchToThread. Where nobody else is ready, it answers FALSE and the thread goes on.
+        120 => (u32_at(page + OFF_HC_HAS_RUNNABLE_PEERS) == 0).then_some(0),
         132 => eagl_token::dispatch(guest, page),
         135 => inflate_fast::run(guest),
         _ => None,
@@ -1318,7 +1320,7 @@ pub extern "C" fn abi_version() -> u32 {
 
 #[no_mangle]
 pub extern "C" fn supports_handler(id: u32) -> u32 {
-    matches!(id, 1 | 3..=45 | 51..=68 | 70..=119 | 128..=132 | 135) as u32
+    matches!(id, 1 | 3..=45 | 51..=68 | 70..=120 | 128..=132 | 135) as u32
 }
 
 #[no_mangle]

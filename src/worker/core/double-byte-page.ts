@@ -178,6 +178,13 @@ export class DoubleBytePage {
         return true;
     }
 
+    /** Is the last byte a lead byte whose trail byte is missing? */
+    endsInHalf(bytes: Uint8Array): boolean {
+        let at = 0;
+        while (at < bytes.length) at += this.leads[bytes[at]!] ? 2 : 1;
+        return at > bytes.length;
+    }
+
     /** How many of the first `limit` bytes are whole characters. */
     wholeCharacters(bytes: Uint8Array, limit: number): number {
         if (limit >= bytes.length) return bytes.length;

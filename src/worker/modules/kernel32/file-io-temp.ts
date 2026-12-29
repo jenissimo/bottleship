@@ -5,7 +5,8 @@
 import type { ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
 import { System } from '../../core/system';
 import { ThreadState } from '../../core/scheduler/types';
-import { decodeAnsiString, encodeAnsiString, isSingleByteCodePage } from '../../core/emulator-config-manager';
+import { decodeAnsiString, encodeAnsiString } from '../../core/emulator-config-manager';
+import { doubleBytePage } from '../../core/double-byte-page';
 import { TimeService } from '../../runtime/time';
 import { encodeUTF16LE, fileApiCodePage } from './file-io-strings';
 
@@ -38,18 +39,18 @@ function temporaryFileName(wide: boolean): ThunkImplementation {
             space.validateRange(pointer, size, permission);
         const [pathPointer, prefixPointer, uniqueArgument, outputPointer] = args.map(value => value >>> 0);
         const cp = fileApiCodePage();
-        // The ANSI conversion has no DBCS tables; refuse rather than mangle the name.
-        if (!wide && !isSingleByteCodePage(cp) && cp !== 65001) return fail(50);
+        const page = wide ? null : doubleBytePage(cp);
         const read = (pointer: number, maximum: number, prefix: boolean): string => {
             if (!pointer) throw new TempNameError(87);
             let result = '';
             const utf8 = !wide && cp === 65001 ? new TextDecoder('utf-8') : null;
-            for (let offset = 0; offset < maximum * (wide ? 2 : utf8 ? 4 : 1);) {
-                const width = wide ? 2 : 1;
+            for (let offset = 0; offset < maximum * (wide || page ? 2 : utf8 ? 4 : 1);) {
+                let width = wide ? 2 : 1;
                 if (!valid(mem, pointer + offset, width, 'r')) throw new TempNameError(87);
                 const code = wide ? mem[pointer + offset] | (mem[pointer + offset + 1] << 8) : mem[pointer + offset];
                 if (!code) return result + (utf8 ? utf8.decode() : '');
-                result += wide ? String.fromCharCode(code) : utf8 ? utf8.decode(Uint8Array.of(code), { stream: true }) : decodeAnsiString(mem, pointer + offset, 1, cp);
+                if (page?.isLead(code) && valid(mem, pointer + offset + 1, 1, 'r') && mem[pointer + offset + 1]) width = 2;
+                result += wide ? String.fromCharCode(code) : utf8 ? utf8.decode(Uint8Array.of(code), { stream: true }) : decodeAnsiString(mem, pointer + offset, width, cp);
                 offset += width;
                 if (result.length >= maximum) {
                     if (prefix) return result.slice(0, maximum);
