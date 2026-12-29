@@ -8,6 +8,12 @@ import { encodeAnsiString, getCodePageDecoder } from '../../core/emulator-config
 
 export type StoredTextReader = (text: string) => string;
 
+/** `storedTextReader` for paths with slashes as well, as a bundle has them. */
+export function storedPathReader(codePage: number): StoredTextReader | null {
+    const read = storedTextReader(codePage);
+    return read && (path => path.includes('/') ? read(path.replaceAll('/', '\\')).replaceAll('\\', '/') : read(path));
+}
+
 /**
  * Reads stored text as the program meant it; text that was right all along stays. Null for a page
  * where nothing changed. Give it whole paths with backslashes, not their components: a backslash

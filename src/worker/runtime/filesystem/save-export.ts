@@ -11,7 +11,9 @@
  */
 import { buildZip, crc32 } from "@bottleship/formats/wgb/zip-build";
 import { BlobSource, BufferSource, ZipArchive, type ZipEntry } from "@bottleship/formats/zip";
-import { getContainerDir, MAX_SAVE_CONTENT_BYTES, PERSISTENT_ROOT_FILES, SHADOW_INDEX_FILE } from "./container-store";
+import {
+    getContainerDir, LAYER_STATE_FILE, MAX_SAVE_CONTENT_BYTES, PERSISTENT_DIRS, PERSISTENT_ROOT_FILES, SHADOW_INDEX_FILE,
+} from "./container-store";
 import { OVERLAY_JOURNAL_FILE } from "./overlay-journal";
 import { Logger, LogCategory } from "../../core/logger";
 import { asWriteChunk } from "../../../dom-buffer";
@@ -81,10 +83,12 @@ export async function collectPersistentFiles(
         budget.take(file.size);
         files.set(name, new Uint8Array(await file.arrayBuffer()));
     }
-    let overlay: FileSystemDirectoryHandle | null = null;
-    try { overlay = await container.getDirectoryHandle("overlay"); }
-    catch { overlay = null; }
-    if (overlay) await collectDir(overlay, "overlay", files, budget, skipLocked);
+    for (const name of PERSISTENT_DIRS) {
+        let dir: FileSystemDirectoryHandle;
+        try { dir = await container.getDirectoryHandle(name); }
+        catch { continue; }
+        await collectDir(dir, name, files, budget, skipLocked);
+    }
     return files;
 }
 
@@ -136,8 +140,8 @@ export async function readSaveArchive(
         const parts = path.split("/");
         const validPath = parts.every(part => part && part !== "." && part !== ".." && !/[\x00-\x1f\x7f]/.test(part));
         const persistentRoot = !directory && PERSISTENT_ROOT_FILES.includes(path);
-        const withinOverlay = parts[0] === "overlay" && (directory || parts.length > 1);
-        if (!validPath || !(persistentRoot || withinOverlay)) throw new Error(`Invalid save archive path: ${entry.name}`);
+        const withinDir = PERSISTENT_DIRS.includes(parts[0]!) && (directory || parts.length > 1);
+        if (!validPath || !(persistentRoot || withinDir)) throw new Error(`Invalid save archive path: ${entry.name}`);
         if (directory) directories.add(path);
         else {
             if (paths.has(path)) throw new Error(`Duplicate save archive path: ${path}`);
@@ -183,7 +187,8 @@ export async function restorePersistentFiles(
             throw error;
         }
     }
-    for (const name of files.has(SHADOW_INDEX_FILE) ? [OVERLAY_JOURNAL_FILE] : [SHADOW_INDEX_FILE, OVERLAY_JOURNAL_FILE]) {
+    for (const name of [SHADOW_INDEX_FILE, LAYER_STATE_FILE, OVERLAY_JOURNAL_FILE]) {
+        if (files.has(name)) continue;
         try { await container.removeEntry(name); }
         catch (error) { if ((error as DOMException).name !== "NotFoundError") throw error; }
     }

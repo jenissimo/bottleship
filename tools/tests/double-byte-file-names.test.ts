@@ -157,12 +157,40 @@ describe("text that was stored as windows-1252", () => {
     });
 
     test("a file that already has the right name stays", async () => {
-        const game = "test:double-byte-" + ++games, old = await mountShipped(game, {});
-        await write(old, "C:\\セーブ.dat", [1]);
-        await write(old, "C:\\" + mangled("セーブ.dat"), [2]);
+        const game = "test:double-byte-" + ++games, shippedSave = { "セーブ.dat": [9, 9, 9, 9] }, old = await mountShipped(game, shippedSave);
+        const names = ["C:\\セーブ.dat", "C:\\" + mangled("セーブ.dat")], times = [11n, 22n].map(time => ({ creation: time, access: time, write: time }));
+        // The program has written over the beginning of the one, and all of the other.
+        await write(old, names[0]!, [1], 3);
+        await write(old, names[1]!, [2]);
+        names.forEach((name, i) => old.setTimes(name, times[i]!));
+        const files = await restart(old, game, shippedSave);
+        expect(await contents(files, names[0]!)).toEqual([1, 9, 9, 9]);
+        expect(await contents(files, names[1]!)).toEqual([2]);
+        expect(names.map(name => files.statEntry(name)!.times)).toEqual(times);
+    });
+
+    test("of two files with one name only the first gets it", async () => {
+        // 褜 has a second code, which only decodes.
+        const game = "test:double-byte-" + ++games, old = await mountShipped(game, {}), names = ["\xed\x41.dat", "\xfa\x5d.dat"].map(name => "C:\\" + name);
+        for (const [i, name] of names.entries()) await write(old, name, [i]);
         const files = await restart(old, game);
-        expect(await contents(files, "C:\\セーブ.dat")).toEqual([1]);
-        expect(await contents(files, "C:\\" + mangled("セーブ.dat"))).toEqual([2]);
+        expect(await contents(files, "C:\\褜.dat")).toEqual([0]);
+        expect(files.listDirectory("C:\\").length).toBe(2);
+    });
+
+    test("a folder that is there takes the files of the other one", async () => {
+        const game = "test:double-byte-" + ++games, old = await mountShipped(game, {});
+        for (const [i, name] of ["データ", mangled("データ")].entries()) {
+            await old.createDirectory("C:\\" + name);
+            await write(old, `C:\\${name}\\${i}.dat`, [i]);
+        }
+        const times = [11n, 22n].map(time => ({ creation: time, access: time, write: time }));
+        ["データ", mangled("データ")].forEach((name, i) => old.setTimes("C:\\" + name, times[i]!));
+        await old.createDirectory("C:\\" + mangled("空"));
+        const files = await restart(old, game);
+        expect(files.listDirectory("C:\\").map(({ name }) => name).sort()).toEqual(["データ", "空"].sort());
+        expect(files.statEntry("C:\\データ")!.times).toEqual(times[0]!);
+        expect(files.listDirectory("C:\\データ").map(({ name }) => name).sort()).toEqual(["0.dat", "1.dat"]);
     });
 
     test("the registry", async () => {

@@ -21,7 +21,7 @@ Before using one entry, the loader checks the trusted signature, the WGB catalog
 
 ## Content layers
 
-A content layer is a patch, a mod or a language that lies on an untouched bundle and can be switched on by itself. It changes the list "guest path → archive entry" and a few settings; the files of the game stay as they are in the archive. This version writes, reads and checks content layers. It does not mount them yet.
+A content layer is a patch, a mod or a language that lies on an untouched bundle and can be switched on by itself. It changes the list "guest path → archive entry" and a few settings; the files of the game stay as they are in the archive, and nothing is copied at the start.
 
 ```sh
 # the difference between the game without and with a patch
@@ -64,4 +64,23 @@ Layers are applied in the order of the index: patches, then mods, then languages
 - A mod or a language in the same situation is used, with a warning.
 - A missing requirement, two layers of one group, or a game that the anchor does not find stop the start.
 
+The page shows warnings when the game has started, and the log has them with the active layers in a line that begins with `WGB: layers`.
+
 AOT code belongs to the files of the bundle itself. A program that a layer brings is translated on the player's machine.
+
+### Which layers are active
+
+The layers with `default`, unless the start names others. A required layer is always active.
+
+- `?game=dev&load=<url>&layers=ru,coop` starts a bundle with these layers, and `&layers=` with none.
+- `harness().openWgb(url, { layers: ["ru", "coop"] })` does the same in the [harness](harness.md).
+
+### Saves and settings of the player
+
+Each set of mods has a save folder of its own, which starts with a copy of the game's saves and settings. Patches and languages use the folder of the game, and so do mods with `"saves": "shared"`. A new version of a mod keeps its saves.
+
+A file that the game has written belongs to the version of the file that was below it. When the choice of layers changes that version, the written file is put aside, the page names it, and it comes back when that version is used again. The game can write only a part of a file and read the rest from the bundle, so the old changes over a new version would be a damaged file.
+
+Registry values of a layer are set when they are new or differ from those of the last start. After that the game can change them like all others. When the layer is no longer active, the values that the game has not changed are the bundle's again.
+
+Savestates belong to one set of layers with their versions: `manifest.layers`, which is part of what a savestate is compared with, lists them.

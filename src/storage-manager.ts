@@ -10,7 +10,7 @@
  *
  * The container layout is owned by container-store.ts (worker), imported here for one source of truth.
  */
-import { BOTTLESHIP_ROOT, GAMES_DIR } from "./worker/runtime/filesystem/container-store";
+import { BOTTLESHIP_ROOT, GAMES_DIR, PERSISTENT_DIRS } from "./worker/runtime/filesystem/container-store";
 import {
     SAVE_LIMITS, buildSaveArchive, collectPersistentFiles, readSaveArchive, restorePersistentFiles,
     type SaveLimits,
@@ -125,7 +125,9 @@ export async function listGameStorage(): Promise<GameStorageInfo[]> {
         const container = handle as FileSystemDirectoryHandle;
         let overlayBytes = 0;
         let registryBytes = 0;
-        try { overlayBytes = await dirSize(await container.getDirectoryHandle("overlay")); } catch { /* none */ }
+        for (const dir of PERSISTENT_DIRS) {
+            try { overlayBytes += await dirSize(await container.getDirectoryHandle(dir)); } catch { /* none */ }
+        }
         for (const f of ["registry.json", "meta.json"]) {
             try { registryBytes += (await (await container.getFileHandle(f)).getFile()).size; } catch { /* none */ }
         }

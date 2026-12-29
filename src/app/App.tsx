@@ -51,6 +51,7 @@ import {
   type NetworkConfig, type NetworkStatus, type RememberedConsent,
 } from "../network-config";
 import NetworkPanel, { NetworkIndicator } from "./NetworkPanel";
+import { LayerNotes } from "./LayerNotes";
 import { NetworkHint } from "./NetworkHint";
 import type { NetworkReason } from "./network-reason-text";
 import { RoomCommsClient } from "./room-comms-client";
@@ -223,8 +224,10 @@ const POINTER_LOCK_EXIT_COOLDOWN_MS = 1300;
  * a momentary graze, not a committed interaction.
  */
 const POINTER_LOCK_RELEASE_SUSTAIN_MS = 500;
-/** Bundle URL a pending re-exec must re-open once window.loadApp exists (dev/harness boots). */
-let reExecBundleUrl: string | null = null;
+/** Bundle a pending re-exec must re-open once window.loadApp exists (dev/harness boots). */
+let reExecBundle: { url: string; layers?: string[] } | null = null;
+/** `&layers=ru,coop`: the content layers to use instead of the default ones, none when it is empty. */
+const layersFromLocation = () => new URLSearchParams(window.location.search).get("layers")?.split(",").filter(Boolean);
 let globalWorker: Worker | null = null;
 let globalSab: SharedArrayBuffer | null = null;
 let globalInputView: Int32Array | null = null;
@@ -391,6 +394,8 @@ export default function App() {
   const [statsOverlayEnabled, setStatsOverlayEnabled] = useState(false);
   const [perfHint, setPerfHint] = useState<PerfHint | null>(null);
   const dismissPerfHint = useCallback(() => setPerfHint(null), []);
+  const [layerNotes, setLayerNotes] = useState<string[]>([]);
+  const dismissLayerNotes = useCallback(() => setLayerNotes([]), []);
   const [fpuStrictEnabled, setFpuStrictEnabled] = useState(false);
   const [messageBox, setMessageBox] = useState<MessageBoxRequest | null>(null);
   const fileDialogSerial = useRef(0);
@@ -1319,14 +1324,14 @@ export default function App() {
         const pendingReExec = sessionStorage.getItem(REEXEC_KEY);
         if (pendingReExec) {
           sessionStorage.removeItem(REEXEC_KEY);
-          const { args, url, image, patches, inherited } = JSON.parse(pendingReExec) as
-            { args: string; url: string | null; image?: string | null; patches?: unknown[] | null; inherited?: unknown[] | null };
+          const { args, url, layers, image, patches, inherited } = JSON.parse(pendingReExec) as
+            { args: string; url: string | null; layers?: string[]; image?: string | null; patches?: unknown[] | null; inherited?: unknown[] | null };
           globalWorker.postMessage({
             type: "set_boot_args", args, image: image ?? null,
             patches: patches ?? null, inherited: inherited ?? null,
           });
           console.info("[bs] re-exec boot:", image ?? "(manifest entrypoint)", args, url ? `(url ${url})` : "");
-          if (url) reExecBundleUrl = url;
+          if (url) reExecBundle = { url, layers };
         }
       } catch { /* corrupt/no pending re-exec */ }
 
@@ -1735,6 +1740,7 @@ export default function App() {
           sessionStorage.setItem(REEXEC_KEY, JSON.stringify({
             args: String(event.data.args ?? ""),
             url: typeof event.data.url === "string" ? event.data.url : null,
+            layers: event.data.layers,
             // Set when the launcher started a DIFFERENT image from the same bundle: the
             // new worker boots that entry point instead of the manifest's.
             image: typeof event.data.image === "string" ? event.data.image : null,
@@ -1761,7 +1767,9 @@ export default function App() {
         if (name) setBundleDisplayName(name);
         setGameId(typeof event.data.gameId === "string" ? event.data.gameId : null);
         setManifestTouch((event.data.touch as ManifestTouch | null) ?? null);
+        setLayerNotes([]);
       }
+      if (event.data?.type === "layer_notes") setLayerNotes(event.data.notes as string[]);
       if (event.data?.type === "pe_aot_progress") {
         if (exitInfoRef.current) return;
         const progress = event.data as PeAotProgress;
@@ -2675,7 +2683,7 @@ export default function App() {
 
     // opts.preload: download the whole bundle to OPFS before starting instead of
     // streaming it on demand (catalog entry `preload`) — see the worker's URL path.
-    (window as any).loadApp = async (path: string, opts?: { preload?: boolean; args?: string; io?: import("@bottleship/formats/wgb/io-profile").WgbIoPolicy }) => {
+    (window as any).loadApp = async (path: string, opts?: { preload?: boolean; args?: string; layers?: string[]; io?: import("@bottleship/formats/wgb/io-profile").WgbIoPolicy }) => {
       console.log(`BottleShip: Loading App from ${path}`);
       launchedUrlRef.current = path;
       rotateLogFile(bundleLogName(path));
@@ -2702,7 +2710,8 @@ export default function App() {
       const lower = path.toLowerCase();
       if (lower.endsWith(".wgb")) {
         setLoadingProgress({ phase: "loading", percent: 0, label: "" });
-        globalWorker.postMessage({ type: "load_bundle", url: path, preload: opts?.preload === true, io: opts?.io, args: opts?.args });
+        globalWorker.postMessage({ type: "load_bundle", url: path, preload: opts?.preload === true, io: opts?.io, args: opts?.args,
+          layers: opts?.layers ?? layersFromLocation() });
         return;
       }
       try {
@@ -2729,10 +2738,10 @@ export default function App() {
     // lands on a page that boots no game by itself, so replay the URL now that loadApp
     // exists. The worker already holds the launcher's command line (set_boot_args above);
     // a registered `?game=<id>` boot needs nothing here — its normal path picks the args up.
-    if (reExecBundleUrl) {
-      const url = reExecBundleUrl;
-      reExecBundleUrl = null;
-      void (window as any).loadApp(url);
+    if (reExecBundle) {
+      const { url, layers } = reExecBundle;
+      reExecBundle = null;
+      void (window as any).loadApp(url, { layers });
     } else {
       // The dev bundle browser launches through a reload (see handleLaunchBundle): a fresh
       // page is the only teardown that is genuinely complete, so back-to-back regression
@@ -3719,7 +3728,10 @@ export default function App() {
             onDismiss={dismissPerfHint}
           />
         )}
-        {workerStatus === "ready" && networkHint && !perfHint && !loadingProgress && !networkDialogOpen && !exitInfo && (
+        {workerStatus === "ready" && layerNotes.length > 0 && !perfHint && !loadingProgress && !exitInfo && (
+          <LayerNotes notes={layerNotes} onDismiss={dismissLayerNotes} />
+        )}
+        {workerStatus === "ready" && networkHint && !perfHint && !layerNotes.length && !loadingProgress && !networkDialogOpen && !exitInfo && (
           <NetworkHint
             canSilence={!!consentGameKey}
             onChooseRoom={() => { dismissNetworkHint(); setNetworkPanelOpen(true); }}
