@@ -12,6 +12,7 @@ import type { ThunkImplementation } from "../../../src/worker/core/thunking/thun
 import { exports as files32 } from "../../../src/worker/modules/kernel32/file-io";
 import { exports as heap32 } from "../../../src/worker/modules/kernel32/memory";
 import { exports as sync } from "../../../src/worker/modules/kernel32/sync";
+import { exports as time32 } from "../../../src/worker/modules/kernel32/time/time";
 import { resetDpiAwareness } from "../../../src/worker/modules/user32/dpi-awareness";
 import { resetUser32Classes } from "../../../src/worker/modules/user32/class";
 import { createMessageExports } from "../../../src/worker/modules/user32/message";
@@ -81,7 +82,7 @@ export interface GuestRig {
 }
 
 const HANDLERS32: Record<string, ThunkImplementation> = {
-    ...heap32, ...sync, ...files32, ...exports32(CLIPBOARD_EXPORTS, userGuest32),
+    ...heap32, ...sync, ...time32, ...files32, ...exports32(CLIPBOARD_EXPORTS, userGuest32),
     ...exports32({ ...METRIC_EXPORTS, ...DPI_AWARENESS_EXPORTS, ...USER_ATOM_EXPORTS }),
 };
 
@@ -170,7 +171,7 @@ function i386(files?: VirtualFileSystem): GuestRig {
             return { callbackId: 1 };
         },
     };
-    system.process = { getCurrentMemory: () => mem, memory, v86: { cpu, mem8: mem }, dispatcher: { callbackManager }, getModule: () => undefined };
+    system.process = { getCurrentMemory: () => mem, memory, addressSpace: { validateRange: (at: number, size: number) => at + size <= mem.length }, v86: { cpu, mem8: mem }, dispatcher: { callbackManager }, getModule: () => undefined };
     const { windowManager: windows } = Object.assign(system, desktop(() => (sched as any).currentThreadId));
     installUser32WindowObservers(windows);
     sched.onThreadTerminated = tid => windows.threadEnded(tid);

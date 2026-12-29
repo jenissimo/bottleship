@@ -12,15 +12,20 @@ const methods = new Set([
     'resolveStoredFile', 'getFileSize', 'directoryExists', 'listDirectory', 'statEntry', 'unsavedOverlayFiles',
     'createDirectory', 'createDirectorySync', 'deleteFile', 'removeDirectory', 'replaceFile',
     'classifyOpenFailure', 'missingError', 'parentDirectoryExists', 'ensureParentDirsSync', 'ensureDirTreeSync',
-    'resolveRomMediaPath',
+    'resolveRomMediaPath', 'setTimes', 'setTimesByHandle',
 ]);
 const pathMethods = new Set([
     'open', 'openSync', 'flushFile', 'holdFlush', 'holdFlushUnlessRepeated', 'truncateAt', 'fileExists', 'hasRomFile',
     'resolveStoredFile', 'getFileSize', 'directoryExists', 'listDirectory', 'statEntry',
     'createDirectory', 'createDirectorySync', 'deleteFile', 'removeDirectory', 'replaceFile',
     'classifyOpenFailure', 'missingError', 'parentDirectoryExists', 'ensureParentDirsSync', 'ensureDirTreeSync',
-    'resolveRomMediaPath',
+    'resolveRomMediaPath', 'setTimes',
 ]);
+/** What they return has file times, which are bigints, and JSON has none. */
+// @transient(constant set)
+const timedMethods = new Set(['statEntry', 'listDirectory']);
+const packTime = (_key: string, value: unknown): unknown => typeof value === 'bigint' ? { fileTime: String(value) } : value;
+const unpackTime = (_key: string, value: any): unknown => typeof value?.fileTime === 'string' ? BigInt(value.fileTime) : value;
 // @transient(constant set)
 const mutators = new Set([
     'write', 'writeSync', 'truncateAt', 'deleteFile', 'removeDirectory', 'replaceFile',
@@ -287,7 +292,7 @@ export function createChildVfsServer(vfs: VirtualFileSystem, buffer: SharedArray
             response = { error: String(error) };
             traceChildVfs(method, args, undefined, response.error!);
         }
-        let bytes = encoder.encode(JSON.stringify(response));
+        let bytes = encoder.encode(JSON.stringify(response, timedMethods.has(method) ? packTime : undefined));
         if (bytes.length > payload.length) {
             bytes = encoder.encode(JSON.stringify({ error: 'Child VFS response exceeds mailbox capacity' }));
         }
@@ -357,7 +362,7 @@ export function createChildVfsClient(
             failed = true;
             throw new Error(`Child VFS ${method} timed out`);
         }
-        const response = JSON.parse(decoder.decode(payload.slice(0, Atomics.load(control, 1))));
+        const response = JSON.parse(decoder.decode(payload.slice(0, Atomics.load(control, 1))), timedMethods.has(method) ? unpackTime : undefined);
         // The parent's VFS made the change and told the parent's caches; this worker has its own.
         const changed = mutationTarget(method, args);
         if (changed !== null) publishContentChange(changed);

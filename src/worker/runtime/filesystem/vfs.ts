@@ -9,10 +9,15 @@ import { OverlayJournal, type JournalFile, type JournalRecord } from "./overlay-
 import { isVirtualHleSystemFile, VIRTUAL_HLE_DLL_SIZE } from "../../core/hle-system-catalog";
 import { expandFileLookupPaths } from "./guest-path-resolver";
 import { asArrayBuffer } from "../../../dom-buffer";
+import { fileTimeNow, fileTimeOfUnix, fileTimesOf, type FileTimes } from "./file-time";
 import {
     publishFsChange, fsChangeWatched, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_DIR_NAME,
-    FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_ACTION_ADDED, FILE_ACTION_REMOVED,
+    FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_LAST_ACCESS, FILE_NOTIFY_CHANGE_CREATION,
+    FILE_ACTION_ADDED, FILE_ACTION_REMOVED,
 } from "./fs-change";
+
+/** In SetFileTime: operations through this handle do not change the time. */
+const NEVER_UPDATE_TIME = 0xffff_ffff_ffff_ffffn;
 
 export type VfsEntryKind = "file" | "dir";
 
@@ -24,6 +29,8 @@ export interface VfsEntry {
     source: "rom" | "overlay";
     /** Last-write time the ROM entry records, as DOS wall-clock seconds (see file-time.ts); absent when storage has none. */
     modified?: number;
+    /** What the program has made of its times, in this session or an earlier one. */
+    times?: Readonly<FileTimes>;
 }
 
 export interface VfsFileHandle {
@@ -57,6 +64,8 @@ export interface VfsFileHandle {
      *  (CcScheduleReadAhead). A seek moves `position` and leaves this behind, which
      *  is what makes the pattern un-detect itself the instant the guest jumps. */
     lastReadEnd?: number;
+    /** SetFileTime gave the write time through this handle, so writes through it leave the time alone. */
+    keepsWriteTime?: boolean;
 }
 
 /**
@@ -729,6 +738,7 @@ export class VirtualFileSystem {
     private resetOverlayFileSync(full: string, existed: boolean): void {
         this.bumpWindowEpoch(full);
         this.overlay!.prepareCreateSync(full);
+        this.noteWritten(full, !existed);
         if (existed) publishFsChange(full, FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE);
         else publishFsChange(full, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_ADDED);
     }
@@ -736,6 +746,7 @@ export class VirtualFileSystem {
     private async resetOverlayFile(overlay: OpfsOverlay, full: string, existed: boolean): Promise<void> {
         this.bumpWindowEpoch(full);
         await overlay.truncateFile(full);
+        this.noteWritten(full, !existed);
         if (existed) publishFsChange(full, FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE);
         else publishFsChange(full, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_ADDED);
     }
@@ -814,6 +825,7 @@ export class VirtualFileSystem {
         this.overlay.ensureDirectory(full).catch((e) => {
             Logger.error(LogCategory.SYSTEM, `VFS: ensureDirectory("${full}") failed: ${e}`);
         });
+        this.noteWritten(full, true);
         publishFsChange(full, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_ACTION_ADDED);
         return { ok: true };
     }
@@ -1399,7 +1411,7 @@ export class VirtualFileSystem {
             const written = this.overlay.writeFileSync(handle.path, offset, data);
             if (written < 0) return -1;
             if (handle.source === "rom") handle.source = "overlay";
-            if (written > 0) this.publishWrite(handle.path, sizeBefore, offset + written);
+            if (written > 0) this.publishWrite(handle, sizeBefore, offset + written);
             // Harness fileWritten event (gated — this is the hot guest-write path).
             if (harnessBus.fileEvents && written > 0) harnessBus.emit("fileWritten", { path: handle.path, offset, length: written, sync: true });
             if (appendOnly) this.setPosition(handle, offset, 0);
@@ -1443,7 +1455,7 @@ export class VirtualFileSystem {
                 : await overlay.writeFile(handle.path, offset, payload);
             this.checkMount(generation);
             const writeTime = performance.now() - writeStart;
-            if (written > 0) this.publishWrite(handle.path, sizeBefore, offset + written);
+            if (written > 0) this.publishWrite(handle, sizeBefore, offset + written);
             if (harnessBus.fileEvents && written > 0) harnessBus.emit("fileWritten", { path: handle.path, offset, length: written, sync: false });
             if (appendOnly) this.setPosition(handle, offset, 0);
             this.advanceCursor(handle, written);
@@ -1458,8 +1470,38 @@ export class VirtualFileSystem {
     }
 
     /** A write always changes the last-write time; it changes the size only past the old EOF. */
-    private publishWrite(path: string, sizeBefore: number, end: number): void {
+    private publishWrite({ path, keepsWriteTime }: VfsFileHandle, sizeBefore: number, end: number): void {
+        if (!keepsWriteTime) this.noteWritten(path, false);
         publishFsChange(path, FILE_NOTIFY_CHANGE_LAST_WRITE | (end > sizeBefore ? FILE_NOTIFY_CHANGE_SIZE : 0));
+    }
+
+    /** The write time of a file is now, and with `made` every time of it. */
+    private noteWritten(path: string, made: boolean): void {
+        const { overlay } = this, now = fileTimeNow();
+        if (!overlay) return;
+        // A first write to a shipped file has given it an entry of the overlay, which has no times yet.
+        const known = made ? { creation: now, access: now }
+            : overlay.timesOf(path) ?? fileTimesOf(this.romIndex.get(this.relRomPath(this.resolvePath(path)).toLowerCase()));
+        overlay.setTimes(path, { ...known, write: now });
+    }
+
+    /** Gives a file or directory new times. Zero and all ones leave a time as it is. */
+    setTimes(path: string, { creation, access, write }: Readonly<FileTimes>): void {
+        const full = this.resolvePath(path), known = fileTimesOf(this.statEntry(full));
+        const given = (time: bigint) => time !== 0n && time !== NEVER_UPDATE_TIME;
+        this.overlay?.setTimes(full, {
+            creation: given(creation) ? creation : known.creation,
+            access: given(access) ? access : known.access,
+            write: given(write) ? write : known.write,
+        });
+        publishFsChange(full, (given(creation) ? FILE_NOTIFY_CHANGE_CREATION : 0)
+            | (given(access) ? FILE_NOTIFY_CHANGE_LAST_ACCESS : 0) | (given(write) ? FILE_NOTIFY_CHANGE_LAST_WRITE : 0));
+    }
+
+    /** SetFileTime: `setTimes`, after which writes through this handle no longer change a write time it gave or forbade to update. */
+    setTimesByHandle(handle: VfsFileHandle, times: Readonly<FileTimes>): void {
+        if (times.write !== 0n) handle.keepsWriteTime = true;
+        this.setTimes(handle.path, times);
     }
 
     async replaceFile(path: string, bytes: Uint8Array, overwrite = true): Promise<boolean> {
@@ -1476,6 +1518,7 @@ export class VirtualFileSystem {
         this.bumpWindowEpoch(full);
         this.clearRomWhiteout(full);
         if (existsInRom) overlay.markShadowed(full);
+        this.noteWritten(full, !existed);
         if (existed) publishFsChange(full, FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE);
         else publishFsChange(full, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_ADDED);
         return true;
@@ -1644,6 +1687,7 @@ export class VirtualFileSystem {
         // interleaves with the truncate cannot install bytes under the old epoch.
         this.bumpWindowEpoch(normalizePath(full));
         await this.overlay.truncateFileAt(full, size);
+        this.noteWritten(full, false);
         publishFsChange(full, FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE);
         // SetEndOfFile sets the authoritative EOF; beyond it Windows reads zero, never ROM.
         // Once a ROM-backed file's end is set here, the overlay masks the ROM underlay.
@@ -1939,7 +1983,13 @@ export class VirtualFileSystem {
             }
         }
 
-        return Array.from(entries.values());
+        return Array.from(entries.values(), entry => this.withTimes(entry));
+    }
+
+    private withTimes(entry: VfsEntry): VfsEntry {
+        const times = this.overlay?.timesOf(entry.path);
+        if (times) entry.times = times;
+        return entry;
     }
 
     /**
@@ -1965,17 +2015,17 @@ export class VirtualFileSystem {
         if (this.overlay) {
             const ov = this.overlay.getEntry(full);
             if (ov) {
-                return {
+                return this.withTimes({
                     path: ov.path,
                     name: basename(ov.path),
                     kind: ov.kind,
                     size: ov.kind === "dir" ? 0 : this.overlayFileSize(full, ov.size),
                     source: "overlay",
-                };
+                });
             }
             // Implicit overlay directory (a file exists under this prefix).
             if (this.overlay.hasDirectory(full)) {
-                return { path: full, name: basename(full), kind: "dir", size: 0, source: "overlay" };
+                return this.withTimes({ path: full, name: basename(full), kind: "dir", size: 0, source: "overlay" });
             }
         }
 
@@ -1987,14 +2037,14 @@ export class VirtualFileSystem {
         const fileEntry = this.romIndex.get(rel);
         if (fileEntry && !fileEntry.isDirectory && !this.romWhiteouts.has(rel)) {
             const originalRel = this.romEntryOriginalRel(fileEntry, rel);
-            return {
+            return this.withTimes({
                 path: this.romPathFromRel(originalRel),
                 name: basename(originalRel.replace(/\//g, "\\")),
                 kind: "file",
                 size: fileEntry.uncompressedSize,
                 source: "rom",
                 ...(fileEntry.modified !== undefined ? { modified: fileEntry.modified } : {}),
-            };
+            });
         }
 
         // ROM directory. O(1) existence check first (keeps not-found probes cheap);
@@ -2008,7 +2058,7 @@ export class VirtualFileSystem {
             if (this.romWhiteouts.has(key)) continue;
             const originalRel = this.romEntryOriginalRel(entry, key);
             const name = originalRel.split("/")[depth] ?? basename(full);
-            return { path: this.romPathFromRel(rel), name, kind: "dir", size: 0, source: "rom" };
+            return this.withTimes({ path: this.romPathFromRel(rel), name, kind: "dir", size: 0, source: "rom" });
         }
 
         return null;
@@ -2649,7 +2699,10 @@ class OpfsOverlay {
      * Persisted to a container sidecar so a relaunch re-opens the truncated state, not ROM.
      */
     private shadowed = new Set<string>();
-    private shadowDirty = false;
+    /** Times that the program gave its files by writing to them or with SetFileTime. OPFS keeps none that we could set. */
+    private readonly times = new Map<string, Readonly<FileTimes>>();
+    /** `shadowed` or `times` differs from the sidecar that keeps both. */
+    private indexDirty = false;
     private writerCache: Map<string, WriterCacheEntry> = new Map();
     private writerCleanupTimer: number | null = null;
     private readonly writerIdleCloseMs = 1000;
@@ -2819,25 +2872,40 @@ class OpfsOverlay {
         const key = toKey(path);
         if (!this.shadowed.has(key)) {
             this.shadowed.add(key);
-            this.shadowDirty = true;
+            this.indexDirty = true;
         }
     }
 
-    private clearShadowed(key: string): void {
-        if (this.shadowed.delete(key)) this.shadowDirty = true;
+    timesOf(path: string): Readonly<FileTimes> | undefined {
+        return this.times.size === 0 ? undefined : this.times.get(toKey(path));
     }
 
-    /** Load the persisted shadow (tombstone) set from the container sidecar. */
+    setTimes(path: string, times: Readonly<FileTimes>): void {
+        this.times.set(toKey(path), times);
+        this.indexDirty = true;
+    }
+
+    /** The file or directory is gone. */
+    private forget(key: string): void {
+        const shadowed = this.shadowed.delete(key), timed = this.times.delete(key);
+        if (shadowed || timed) this.indexDirty = true;
+    }
+
+    /** Load the persisted shadow (tombstone) set and the times of files from the container sidecar. */
     private async loadShadowIndex(): Promise<void> {
         this.shadowed.clear();
-        this.shadowDirty = false;
+        this.times.clear();
+        this.indexDirty = false;
         if (!this.container) return;
         try {
             const fh = await this.container.getFileHandle(SHADOW_INDEX_FILE, { create: false });
             const file = await fh.getFile();
-            const parsed = JSON.parse(await file.text()) as { shadowed?: string[] };
+            const parsed = JSON.parse(await file.text()) as { shadowed?: string[]; times?: Record<string, [string, string, string]> };
             if (Array.isArray(parsed.shadowed)) {
                 for (const k of parsed.shadowed) this.shadowed.add(toKey(k));
+            }
+            for (const [key, [creation, access, write]] of Object.entries(parsed.times ?? {})) {
+                this.times.set(key, { creation: BigInt(creation), access: BigInt(access), write: BigInt(write) });
             }
         } catch (e: any) {
             if (e?.name !== "NotFoundError") {
@@ -2847,11 +2915,11 @@ class OpfsOverlay {
     }
 
     /**
-     * Persist the shadow set to the container sidecar (sibling of overlay/, so it is never
-     * visible to the guest through C:\). Prunes tombstones whose overlay file is gone.
+     * Persist the shadow set and the times to the container sidecar (sibling of overlay/, so it is
+     * never visible to the guest through C:\). Prunes tombstones whose overlay file is gone.
      */
     private async saveShadowIndex(): Promise<void> {
-        if (!this.container || !this.shadowDirty) return;
+        if (!this.container || !this.indexDirty) return;
         try {
             for (const k of Array.from(this.shadowed)) {
                 const e = this.entries.get(k);
@@ -2859,16 +2927,20 @@ class OpfsOverlay {
             }
             await this.persistShadowIndex();
         } catch (e) {
-            this.shadowDirty = true;
+            this.indexDirty = true;
             Logger.warn(LogCategory.SYSTEM, `OPFS: saveShadowIndex failed: ${e}`);
         }
     }
 
     private async persistShadowIndex(): Promise<void> {
-        this.shadowDirty = false;
+        this.indexDirty = false;
         const fh = await this.container!.getFileHandle(SHADOW_INDEX_FILE, { create: true });
         const writable = await fh.createWritable();
-        await writable.write(JSON.stringify({ shadowed: Array.from(this.shadowed) }));
+        const times: Record<string, string[]> = {};
+        for (const [key, { creation, access, write }] of this.times) {
+            if (!this.ephemeralFiles.has(key)) times[key] = [`${creation}`, `${access}`, `${write}`];
+        }
+        await writable.write(JSON.stringify({ shadowed: Array.from(this.shadowed), times }));
         await writable.close();
     }
 
@@ -2907,7 +2979,8 @@ class OpfsOverlay {
         this.directoryNameIndexes.clear();
         this.pendingFlushes.clear();
         this.shadowed.clear();
-        this.shadowDirty = false;
+        this.times.clear();
+        this.indexDirty = false;
         this.root = null;
         this.container = null;
     }
@@ -4075,19 +4148,19 @@ class OpfsOverlay {
             return;
         }
         for (const [key, operations] of pending) {
+            const write = fileTimeOfUnix(0n) + BigInt(operations[operations.length - 1]!.time) * 10_000n;
+            this.times.set(key, { creation: write, access: write, ...this.times.get(key), write });
+            this.indexDirty = true;
             for (const { file } of operations) {
                 const handle = await this.getFileHandle(file.path, true);
                 const writer = await handle.createWritable({ keepExistingData: !file.replace });
                 await writer.seek(file.offset);
                 await writer.write(file.bytes.slice());
                 await writer.close();
-                if (file.shadowed && !this.shadowed.has(key)) {
-                    this.shadowed.add(key);
-                    this.shadowDirty = true;
-                }
+                if (file.shadowed) this.shadowed.add(key);
             }
         }
-        if (this.shadowDirty) await this.persistShadowIndex();
+        if (this.indexDirty) await this.persistShadowIndex();
         Logger.log(LogCategory.SYSTEM, `OPFS: finished an interrupted save of ${pending.size} file(s)`);
     }
 
@@ -4186,12 +4259,15 @@ class OpfsOverlay {
         if (this.ephemeralFiles.has(ephKey)) {
             this.ephemeralFiles.delete(ephKey);
             this.entries.delete(ephKey);
-            this.clearShadowed(ephKey);
+            this.forget(ephKey);
             return true;
         }
         const key = toKey(path);
         const existing = this.entries.get(key);
-        if (!existing || existing.kind !== "file") return false;
+        if (!existing || existing.kind !== "file") {
+            this.forget(key); // a shipped file can have times without having been written to
+            return false;
+        }
         await this.settleWritesBeforeDelete(path);
         this.forgetJournaled(key);
         this.failedCommits.delete(key);
@@ -4199,7 +4275,7 @@ class OpfsOverlay {
         try {
             await this.removePhysicalEntry(path, "file");
             this.contentCache.delete(key);
-            this.clearShadowed(key);
+            this.forget(key);
             this.entries.delete(key);
             return true;
         } catch (e: any) {
@@ -4210,7 +4286,7 @@ class OpfsOverlay {
                 // returning false here made DeleteFile/remove() fail on files the
                 // guest just created (Max Payne re-saving over a fresh slot).
                 this.contentCache.delete(key);
-                this.clearShadowed(key);
+                this.forget(key);
                 this.entries.delete(key);
                 return true;
             }
@@ -4232,6 +4308,7 @@ class OpfsOverlay {
             if (e?.name !== "NotFoundError") throw e; // never persisted → index-only dir
         }
         this.entries.delete(key);
+        this.forget(key);
         return true;
     }
 

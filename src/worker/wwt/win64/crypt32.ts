@@ -4,7 +4,7 @@ import type { Win64Handles } from "./handles";
 import type { Win64Heap } from "./heap";
 import type { Win64Machine } from "./machine";
 import { WRITE, Win64AccessViolation, type Win64Memory } from "./memory";
-import { fileTimeNow } from "../../winapi/kernel32/file-times";
+import { fileTimeNow } from "../../runtime/filesystem/file-time";
 
 const BAD_HANDLE = 6, NO_MEMORY = 8, INVALID_DATA = 13, NOT_SUPPORTED = 50, INVALID_PARAMETER = 87, NOACCESS = 998;
 const CRYPT_E_NOT_FOUND = 0x80092004, CRYPT_E_EXISTS = 0x80092005, CRYPT_E_PENDING_CLOSE = 0x8009200f;

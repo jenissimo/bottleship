@@ -19,7 +19,7 @@ import type { CaptureContext, RestoreContext } from '../../savestate/participant
 import { System } from '../../core/system';
 import { Process } from '../../core/process';
 import { VfsFileHandle, VirtualFileSystem, type VfsEntry } from '../../runtime/filesystem/vfs';
-import { fileTimeOf } from '../../runtime/filesystem/file-time';
+import { fileTimesOf, type FileTimes } from '../../runtime/filesystem/file-time';
 import { noteBootFileActivity } from '../../runtime/boot-status';
 import { EmulatorConfig } from '../../core/emulator-config-manager';
 import { getCodePageDecoder } from '../codepage-utils';
@@ -249,10 +249,10 @@ const GENERIC_WRITE = 0x40000000;
 const OPEN_EXISTING = 3;
 const CREATE_ALWAYS = 2;
 
-/** The time the file behind a handle reports (see file-time.ts). */
-function handleFileTime(fileHandle: { vfsHandle?: VfsFileHandle } | null | undefined): bigint {
+/** The times that the file behind a handle reports (see file-time.ts). */
+function handleFileTimes(fileHandle: { vfsHandle?: VfsFileHandle } | null | undefined): Readonly<FileTimes> {
     const path = fileHandle?.vfsHandle?.path;
-    return fileTimeOf(path ? System.getInstance().fileSystem.statEntry(path) : null);
+    return fileTimesOf(path ? System.getInstance().fileSystem.statEntry(path) : null);
 }
 
 objectCodecs.add({
@@ -2036,10 +2036,10 @@ const fileIoModule = (() => {
         // +44: nFileIndexHigh (DWORD)
         // +48: nFileIndexLow (DWORD)
         view.setUint32(lpFileInformation + 0, directory ? FILE_ATTRIBUTE_DIRECTORY : 0x80, true);
-        const fakeTime = handleFileTime(fileHandle);
-        view.setBigUint64(lpFileInformation + 4, fakeTime, true);
-        view.setBigUint64(lpFileInformation + 12, fakeTime, true);
-        view.setBigUint64(lpFileInformation + 20, fakeTime, true);
+        const { creation, access, write } = handleFileTimes(fileHandle);
+        view.setBigUint64(lpFileInformation + 4, creation, true);
+        view.setBigUint64(lpFileInformation + 12, access, true);
+        view.setBigUint64(lpFileInformation + 20, write, true);
         view.setUint32(lpFileInformation + 28, 0x12345678, true); // Volume serial
         view.setUint32(lpFileInformation + 32, (fileSize >>> 0) > 0xFFFFFFFF ? 1 : 0, true); // SizeHigh
         view.setUint32(lpFileInformation + 36, fileSize >>> 0, true); // SizeLow
@@ -2092,7 +2092,7 @@ const fileIoModule = (() => {
 
         const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
         const fileSize = (fileHandle?.size ?? 0) >>> 0;
-        const fakeTime = handleFileTime(fileHandle);
+        const { creation, access, write } = handleFileTimes(fileHandle);
 
         // FileBasicInfo = 0 (40 bytes)
         if (infoClass === 0) {
@@ -2102,10 +2102,10 @@ const fileIoModule = (() => {
             }
             // FILE_BASIC_INFO: CreationTime(0) LastAccessTime(8) LastWriteTime(16)
             // ChangeTime(24) FileAttributes(32) — 4 bytes trailing pad to 40.
-            view.setBigUint64(lpBuffer + 0, fakeTime, true);
-            view.setBigUint64(lpBuffer + 8, fakeTime, true);
-            view.setBigUint64(lpBuffer + 16, fakeTime, true);
-            view.setBigUint64(lpBuffer + 24, fakeTime, true); // ChangeTime
+            view.setBigUint64(lpBuffer + 0, creation, true);
+            view.setBigUint64(lpBuffer + 8, access, true);
+            view.setBigUint64(lpBuffer + 16, write, true);
+            view.setBigUint64(lpBuffer + 24, write, true); // ChangeTime
             view.setUint32(lpBuffer + 32, directory ? FILE_ATTRIBUTE_DIRECTORY : 0x80, true);
             view.setUint32(lpBuffer + 36, 0, true);           // pad
             return 1;
@@ -2153,7 +2153,6 @@ export const { captureFileMappings, restoreFileMappings } = fileIoModule;
 export function resetFileIoState(): void {
     fileIoModule.reset();
     setFileApisAnsi(true);
-    fileGuest32.times.clear();
     resetChangeNotifications();
 }
 

@@ -26,6 +26,7 @@ describe("crt-vc9-io", () => {
             fseek: () => 0,
             ftell: () => 42,
             filelength: () => 100,
+            pathOf: () => undefined,
             writeCString: (ptr, value) => {
                 for (let i = 0; i < value.length; i++) mem[ptr + i] = value.charCodeAt(i) & 0xff;
                 mem[ptr + value.length] = 0;

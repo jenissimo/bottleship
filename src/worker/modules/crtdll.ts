@@ -30,7 +30,7 @@ import { LARGE_IO_TRACE_ENABLED, traceLargeRead } from "../core/diagnostics/larg
 import { ensureNativeQsort } from "./crt-qsort";
 import { fillStatStruct, STAT32_OFFSETS } from "./crt-vc9-io";
 import { commitClosedFile } from "./crt-path";
-import { unixTimeOf } from "../runtime/filesystem/file-time";
+import { unixTimesOf } from "../runtime/filesystem/file-time";
 import { savestateParticipants, savestatesEnabled, stateKeys, type FieldPolicy } from "../savestate/participant";
 import { CaptureRefusal } from "../savestate/object-codecs";
 import type { SaveValue } from "../savestate/value-codec";
@@ -1040,7 +1040,7 @@ export class Crtdll implements IModule {
         }
         fillStatStruct(structPtr, STAT32_OFFSETS, 36, isFile ? vfs.getFileSize(resolved) : 0, isDir,
             (p, v, n) => { for (let off = 0; off < n; off += 4) Mem.writeUint32(p + off, v); },
-            unixTimeOf(isFile ? vfs.statEntry(resolved) : null));
+            unixTimesOf(isFile ? vfs.statEntry(resolved) : null));
         return 0;
     }
 

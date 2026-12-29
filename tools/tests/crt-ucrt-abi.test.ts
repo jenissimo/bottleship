@@ -358,9 +358,6 @@ describe("UCRT ABI surface", () => {
         expect(readCString(exports["_get_narrow_winmain_command_line"]!(null as never, mem, []) as number, 64)).toBe("");
     });
 
-    test("_utime64 reports failure rather than claiming it stamped the file", () => {
-        expect(exports["_utime64"]!(null as never, mem, [0x100, 0])).toBe(-1);
-    });
 
     test("countScanfConversions ignores %% and suppressed conversions", () => {
         expect(countScanfConversions("%d %s")).toBe(2);

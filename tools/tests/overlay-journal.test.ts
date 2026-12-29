@@ -81,13 +81,16 @@ async function oldSaveThenBurst(landed: number): Promise<VirtualFileSystem> {
 }
 
 test("a burst cut off between its files is completed by the next mount", async () => {
-    await oldSaveThenBurst(5);
+    const { creation, write } = (await oldSaveThenBurst(5)).statEntry("C:\\slot11.dat")!.times!;
     await settle(450);
     expect([...states()].sort()).toEqual([1, 2]);
     closeTab();
     const next = await mount();
     expect([...states()]).toEqual([2]);
     expect(findFakeByName(root, OVERLAY_JOURNAL_FILE)!.data.length).toBe(0);
+    const { times } = next.statEntry("C:\\slot11.dat")!;
+    expect(times!.creation).toBe(creation);
+    expect(times!.write).toBeGreaterThanOrEqual(write);
     const handle = (await next.open("C:\\slot11.dat", 0x80000000, 3))!;
     expect([...await next.read(handle, 64)]).toEqual(new Array(64).fill(2));
 });

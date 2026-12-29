@@ -5,7 +5,7 @@
 import { Mem } from "../core/memory/mem-accessor";
 import { System } from "../core/system";
 import type { VfsEntry } from "../runtime/filesystem/vfs";
-import { VFS_FILE_TIME_UNIX_SECONDS, unixTimeOf } from "../runtime/filesystem/file-time";
+import { unixTimesOf, type UnixTimes } from "../runtime/filesystem/file-time";
 import type { ThunkImplementation } from "../core/thunking/thunk-dispatcher";
 import { int64Argument, returnInt64 } from "./crt-int64";
 import { readCrtWString, withCrtAccessFault } from "./crt-checked-strings";
@@ -19,6 +19,7 @@ export interface Vc9IoHost {
     ftell(filePtr: number): number;
     tell(fd: number): number;
     filelength(fd: number): number;
+    pathOf(fd: number): string | undefined;
     writeCString(ptr: number, value: string): void;
     memset(ptr: number, val: number, size: number): number;
 }
@@ -140,10 +141,10 @@ function fillFindData64i32(structPtr: number, entry: VfsEntry, host: Vc9IoHost):
     writeFindName(structPtr, FINDDATA64I32_OFFSETS.name, FINDDATA64I32_NAME_CHARS, entry.name);
     Mem.writeUint32(structPtr + FINDDATA64I32_OFFSETS.size, entry.size >>> 0);
     Mem.writeUint32(structPtr + FINDDATA64I32_OFFSETS.attrib, findAttrib(entry));
-    const time = unixTimeOf(entry);
-    writeTimeT(structPtr, FINDDATA64I32_OFFSETS.time_create, true, time);
-    writeTimeT(structPtr, FINDDATA64I32_OFFSETS.time_access, true, time);
-    writeTimeT(structPtr, FINDDATA64I32_OFFSETS.time_write, true, time);
+    const { creation, access, write } = unixTimesOf(entry);
+    writeTimeT(structPtr, FINDDATA64I32_OFFSETS.time_create, true, creation);
+    writeTimeT(structPtr, FINDDATA64I32_OFFSETS.time_access, true, access);
+    writeTimeT(structPtr, FINDDATA64I32_OFFSETS.time_write, true, write);
 }
 
 function fillFindData32(structPtr: number, entry: VfsEntry, host: Vc9IoHost): void {
@@ -151,12 +152,13 @@ function fillFindData32(structPtr: number, entry: VfsEntry, host: Vc9IoHost): vo
     writeFindName(structPtr, FINDDATA32_OFFSETS.name, FINDDATA32_NAME_CHARS, entry.name);
     Mem.writeUint32(structPtr + FINDDATA32_OFFSETS.size, entry.size >>> 0);
     Mem.writeUint32(structPtr + FINDDATA32_OFFSETS.attrib, findAttrib(entry));
-    const time = unixTimeOf(entry);
-    writeTimeT(structPtr, FINDDATA32_OFFSETS.time_create, false, time);
-    writeTimeT(structPtr, FINDDATA32_OFFSETS.time_access, false, time);
-    writeTimeT(structPtr, FINDDATA32_OFFSETS.time_write, false, time);
+    const { creation, access, write } = unixTimesOf(entry);
+    writeTimeT(structPtr, FINDDATA32_OFFSETS.time_create, false, creation);
+    writeTimeT(structPtr, FINDDATA32_OFFSETS.time_access, false, access);
+    writeTimeT(structPtr, FINDDATA32_OFFSETS.time_write, false, write);
 }
 
+/** `times` are where creation, access and write stand. */
 interface FindLayout { times: readonly [number, number, number]; time64: boolean; size: number; size64: boolean; name: number; wide: boolean; bytes: number }
 
 export const FIND_LAYOUTS = {
@@ -180,8 +182,10 @@ function fillFindLayout(layout: FindLayout): (structPtr: number, entry: VfsEntry
         Mem.writeUint32(structPtr + layout.size, entry.size >>> 0);
         if (layout.size64) Mem.writeUint32(structPtr + layout.size + 4, Math.floor(entry.size / 0x100000000) >>> 0);
         Mem.writeUint32(structPtr, findAttrib(entry));
-        const time = unixTimeOf(entry);
-        for (const at of layout.times) writeTimeT(structPtr, at, layout.time64, time);
+        const { creation, access, write } = unixTimesOf(entry);
+        writeTimeT(structPtr, layout.times[0], layout.time64, creation);
+        writeTimeT(structPtr, layout.times[1], layout.time64, access);
+        writeTimeT(structPtr, layout.times[2], layout.time64, write);
     };
 }
 
@@ -227,7 +231,7 @@ export function fillStatStruct(
     size: number,
     isDir: boolean,
     memset: (ptr: number, val: number, size: number) => unknown,
-    time = VFS_FILE_TIME_UNIX_SECONDS,
+    { creation, access, write }: UnixTimes = unixTimesOf(null),
 ): void {
     memset(structPtr, 0, totalSize);
     Mem.writeUint16(structPtr + offsets.st_mode, isDir ? MODE_DIR : MODE_FILE);
@@ -237,29 +241,29 @@ export function fillStatStruct(
     if (offsets.st_atime - offsets.st_size === 8) Mem.writeUint32(structPtr + offsets.st_size + 4, 0);
     // 64-bit time_t is what puts st_mtime 8 bytes after st_atime; _stat's is 4.
     const wideTime = offsets.st_mtime - offsets.st_atime === 8;
-    writeTimeT(structPtr, offsets.st_atime, wideTime, time);
-    writeTimeT(structPtr, offsets.st_mtime, wideTime, time);
-    writeTimeT(structPtr, offsets.st_ctime, wideTime, time);
+    writeTimeT(structPtr, offsets.st_atime, wideTime, access);
+    writeTimeT(structPtr, offsets.st_mtime, wideTime, write);
+    writeTimeT(structPtr, offsets.st_ctime, wideTime, creation);
 }
 
 /** __stat64 (56 bytes) — 64-bit st_size. */
-function fillStat64(structPtr: number, size: number, isDir: boolean, host: Vc9IoHost, time?: number): void {
-    fillStatStruct(structPtr, STAT64_OFFSETS, 56, size, isDir, host.memset.bind(host), time);
+function fillStat64(structPtr: number, size: number, isDir: boolean, host: Vc9IoHost, times?: UnixTimes): void {
+    fillStatStruct(structPtr, STAT64_OFFSETS, 56, size, isDir, host.memset.bind(host), times);
 }
 
 /** _stat64i32 (48 bytes) — the layout `_stat64i32`/`_fstat64i32` actually take. */
-function fillStat64i32(structPtr: number, size: number, isDir: boolean, host: Vc9IoHost, time?: number): void {
-    fillStatStruct(structPtr, STAT64I32_OFFSETS, 48, size, isDir, host.memset.bind(host), time);
+function fillStat64i32(structPtr: number, size: number, isDir: boolean, host: Vc9IoHost, times?: UnixTimes): void {
+    fillStatStruct(structPtr, STAT64I32_OFFSETS, 48, size, isDir, host.memset.bind(host), times);
 }
 
 /** struct _stati64 (48 bytes) — 64-bit st_size, 32-bit time_t. */
-function fillStati64(structPtr: number, size: number, isDir: boolean, host: Vc9IoHost, time?: number): void {
-    fillStatStruct(structPtr, STATI64_OFFSETS, 48, size, isDir, host.memset.bind(host), time);
+function fillStati64(structPtr: number, size: number, isDir: boolean, host: Vc9IoHost, times?: UnixTimes): void {
+    fillStatStruct(structPtr, STATI64_OFFSETS, 48, size, isDir, host.memset.bind(host), times);
 }
 
 /** struct _stat (36 bytes) — 32-bit time_t and st_size. */
-function fillStat32(structPtr: number, size: number, isDir: boolean, host: Vc9IoHost, time?: number): void {
-    fillStatStruct(structPtr, STAT32_OFFSETS, 36, size, isDir, host.memset.bind(host), time);
+function fillStat32(structPtr: number, size: number, isDir: boolean, host: Vc9IoHost, times?: UnixTimes): void {
+    fillStatStruct(structPtr, STAT32_OFFSETS, 36, size, isDir, host.memset.bind(host), times);
 }
 
 export interface Vc9IoStatics { nextFindHandle: number }
@@ -281,7 +285,7 @@ export function registerVc9IoExports(exports: Record<string, ThunkImplementation
     const statByPath = (
         pathPtr: number,
         structPtr: number,
-        fill: (ptr: number, size: number, isDir: boolean, h: Vc9IoHost, time?: number) => void,
+        fill: (ptr: number, size: number, isDir: boolean, h: Vc9IoHost, times?: UnixTimes) => void,
         wide = false,
     ): number => {
         if (!pathPtr || !structPtr) {
@@ -298,13 +302,13 @@ export function registerVc9IoExports(exports: Record<string, ThunkImplementation
             host.setErrno(2);
             return -1;
         }
-        fill(structPtr, vfs.getFileSize(path), false, host, unixTimeOf(vfs.statEntry(path)));
+        fill(structPtr, vfs.getFileSize(path), false, host, unixTimesOf(vfs.statEntry(path)));
         return 0;
     };
     const statByFd = (
         fd: number,
         structPtr: number,
-        fill: (ptr: number, size: number, isDir: boolean, h: Vc9IoHost) => void,
+        fill: (ptr: number, size: number, isDir: boolean, h: Vc9IoHost, times?: UnixTimes) => void,
     ): number => {
         if (!structPtr) {
             host.setErrno(22);
@@ -315,7 +319,8 @@ export function registerVc9IoExports(exports: Record<string, ThunkImplementation
             host.setErrno(9);
             return -1;
         }
-        fill(structPtr, len, false, host);
+        const path = host.pathOf(fd);
+        fill(structPtr, len, false, host, unixTimesOf(path === undefined ? null : System.getInstance().fileSystem.statEntry(path)));
         return 0;
     };
 

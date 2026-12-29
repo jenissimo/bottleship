@@ -1,5 +1,5 @@
 import { TimeService } from "../../runtime/time";
-import { fileTimeNow } from "../../winapi/kernel32/file-times";
+import { fileTimeNow } from "../../runtime/filesystem/file-time";
 import type { Win64Call, Win64Handler } from "./abi";
 import type { Win64Machine } from "./machine";
 import { WRITE } from "./memory";
