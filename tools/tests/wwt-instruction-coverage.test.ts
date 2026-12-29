@@ -11,6 +11,7 @@ import { BottleShipMachine } from "../../src/worker/wwt/machine";
 import { WwtCompiler } from "../../src/worker/wwt/translator";
 import { WwtCpu } from "../../src/worker/wwt/cpu";
 import { installWwtHypercall } from "../../src/worker/wwt/hypercall";
+import { runGuest } from "./helpers/run-guest";
 
 const LIB = fileURLToPath(new URL("../../vendor/v86/build/libv86.mjs", import.meta.url));
 const V86_WASM = fileURLToPath(new URL("../../vendor/v86/build/v86.wasm", import.meta.url));
@@ -709,7 +710,7 @@ describe.each(["fast", "protected"] as const)("%s WwtCpu exception delivery", ki
         console.warn = (...args: unknown[]) => { warnings.push(args.join(" ")); };
         try {
             // A slice may end at the delivery itself; the handler runs in the next one.
-            for (let slice = 0; slice < 8 && !received.length; slice++) core.main_loop();
+            runGuest(core, () => received.length > 0);
         } finally { console.warn = warn; }
         const esp = core.reg32[4] >>> 0;
         return { received, frame: [view.getUint32(esp, true), view.getUint32(esp + 4, true) & 0xffff], esp, stack, warnings, core };

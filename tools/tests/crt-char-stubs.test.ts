@@ -14,6 +14,7 @@ import { installWwtHypercall } from "../../src/worker/wwt/hypercall";
 import { BottleShipMachine } from "../../src/worker/wwt/machine";
 import { WwtCompiler } from "../../src/worker/wwt/translator";
 import { preserveMemBinding } from "./helpers/scoped-process-state";
+import { runGuest } from "./helpers/run-guest";
 
 preserveMemBinding();
 
@@ -60,7 +61,7 @@ function stub(name: string, ...args: number[]): number {
     answer = -1;
     cpu.reg32.set([0xdead, 0x0c0c0c0c, 0x0d0d0d0d, SAVED[0]!, esp, SAVED[1]!, SAVED[2]!, SAVED[3]!]);
     cpu.instruction_pointer[0] = stubs[CRT_CHAR_STUB_EXPORTS.get(name)!];
-    for (let i = 0; i < 64 && answer < 0; i++) cpu.main_loop();
+    runGuest(cpu, () => answer >= 0);
     expect(cpu.reg32[4]! >>> 0).toBe(esp + 4);
     expect([3, 5, 6, 7].map((r) => cpu.reg32[r]! >>> 0)).toEqual(SAVED);
     return answer;

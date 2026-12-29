@@ -18,6 +18,7 @@ import { registerFastPathD3D9Functions } from "../../src/worker/modules/d3d9/fas
 import { devices } from "../../src/worker/modules/d3d9/shared-state";
 import { apiCensus } from "../../src/worker/core/diagnostics/api-census";
 import { System } from "../../src/worker/core/system";
+import { runGuest } from "./helpers/run-guest";
 
 type RingHandler = (mem8: Uint8Array, mem32: Uint32Array, ptr: number) => void;
 
@@ -93,7 +94,7 @@ describe("the DrawIndexedPrimitiveUP trampoline, executed", () => {
                     args.forEach((a, i) => put(STACK + 4 + i * 4, a));
                     core.reg32.set([FID, 0x0c0c0c0c, 0x0d0d0d0d, 0x0b0b0b0b, STACK, 0x0e0e0e0e, 0x51515151, 0xd1d1d1d1 | 0]);
                     core.instruction_pointer[0] = tramp;
-                    for (let i = 0; i < 64 && answer < 0; i++) core.main_loop();
+                    runGuest(core, () => answer >= 0);
                     expect(answer).not.toBe(-1);
                     // stdcall: nine arguments popped, callee-saved registers intact.
                     expect(core.reg32[4]! >>> 0).toBe(STACK + 40);

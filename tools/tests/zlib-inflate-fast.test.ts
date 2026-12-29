@@ -13,6 +13,7 @@ import { installWwtHypercall } from "../../src/worker/wwt/hypercall";
 import { BottleShipMachine } from "../../src/worker/wwt/machine";
 import { WwtCompiler } from "../../src/worker/wwt/translator";
 import { inflateWith, type InflateFast, type InflateOptions, type Places } from "./helpers/zlib-inflate-driver";
+import { runGuest } from "./helpers/run-guest";
 
 const asset = (path: string) => Bun.file(new URL(`../../public/${path}`, import.meta.url)).arrayBuffer();
 const RAM = 4 << 20, STACK = 0x40000, FILTERS = 0x22000, STUB = 0x20100, ORIGINAL = 0x20200, DONE = 0x21000, ID = 20;
@@ -54,7 +55,7 @@ const native: InflateFast = (stream, start) => {
     answer = -1;
     cpu.reg32.set([0xdead, 0x0c0c0c0c, 0x0d0d0d0d, SAVED[0]!, esp, SAVED[1]!, SAVED[2]!, SAVED[3]!]);
     cpu.instruction_pointer[0] = filter;
-    for (let i = 0; i < 64 && answer < 0; i++) cpu.main_loop();
+    runGuest(cpu, () => answer >= 0);
     expect([4, 3, 5, 6, 7].map(r => cpu.reg32[r]! >>> 0)).toEqual([esp + 4, ...SAVED]);
     expect([view.getUint32(esp + 4, true), view.getUint32(esp + 8, true)]).toEqual([stream, start]);
     return answer === 1 ? "done" : answer === 2 ? "stopped" : (() => { throw new Error(`answer ${answer}`); })();

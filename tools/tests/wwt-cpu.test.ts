@@ -18,6 +18,7 @@ import { peAotCacheKey } from "../../src/worker/wwt/pe-aot-cache";
 import { peProfileEntries } from "../../src/worker/wwt/pe-profile";
 import { installFakeOpfs } from "./fixtures/fake-opfs";
 import { minimalPe } from "./fixtures/minimal-pe";
+import { runGuest } from "./helpers/run-guest";
 
 let compilerBytes: ArrayBuffer;
 let machine: BottleShipMachine;
@@ -152,7 +153,7 @@ test.each([false, true])("native fabs pushes onto the live x87 stack across OUT 
             0xdd, 0x5c, 0x24, 20,
             0xba, 0x34, 0x12, 0, 0, 0xef,
         ], pc);
-        for (let i = 0; i < 8 && !done; i++) core.main_loop();
+        runGuest(core, () => done);
         expect(done).toBe(true);
         expect(view.getUint32(hypercall.pageAddress + 0x2000 + 4 * 40, true)).toBe(1);
         expect(view.getFloat64(stack + 12, true)).toBe(3.25);
@@ -503,7 +504,7 @@ test.each(tailCases)("Fast PE AOT with a writable executable tail (%s)", async m
         });
         core.enterProtectedMode({ eip: entry, esp: stack, gdtBase: 0, idtBase: 0 });
         core.reg32[2] = 0x1234;
-        for (let i = 0; i < 8 && !results.length; i++) core.main_loop();
+        runGuest(core, () => results.length > 0);
         expect(results).toEqual([42]);
         expect(core.reg32[1]).toBe(39);
         expect(core.reg32[4]).toBe(stack);

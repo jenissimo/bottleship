@@ -22,6 +22,7 @@ import { devices, resourceToDevice } from "../../src/worker/modules/d3d9/shared-
 import { attachD3D9Split, resetD3D9SplitStreamForTests } from "../../src/worker/modules/d3d9/split";
 import { splitFlush, splitStats } from "../../src/worker/render/split/stream";
 import { registerFastPathD3D9Functions } from "../../src/worker/modules/d3d9/fast-path";
+import { runGuest } from "./helpers/run-guest";
 
 const NOOVERWRITE = 0x1000, DISCARD = 0x2000, READONLY = 0x10, NOSYSLOCK = 0x800;
 
@@ -76,7 +77,7 @@ describe("the trampoline, executed", () => {
                     args.forEach((a, i) => put(STACK + 4 + i * 4, a));
                     core.reg32.set([FID, 0x0c0c0c0c, 0x0d0d0d0d, 0x0b0b0b0b, STACK, 0x0e0e0e0e, 0x51515151, 0xd1d1d1d1 | 0]);
                     core.instruction_pointer[0] = tramp;
-                    for (let i = 0; i < 8 && answer < 0; i++) core.main_loop();
+                    runGuest(core, () => answer >= 0);
                     expect(answer).not.toBe(-1);
                     // stdcall: five arguments popped, callee-saved registers intact.
                     expect(core.reg32[4]! >>> 0).toBe(STACK + STRIDE);
