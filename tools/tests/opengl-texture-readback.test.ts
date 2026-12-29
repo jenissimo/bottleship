@@ -6,12 +6,12 @@ import {
     createTextureUnit, GLCommandStream, GLDrawCommandType, CMD_I32,
     CI_TYPE, CI_COPY_TEX_ID, CI_COPY_TEX_REPLACING, CI_COPY_TEX_FORMAT,
     CI_COPY_TEX_X, CI_COPY_TEX_Y, CI_COPY_TEX_W, CI_COPY_TEX_H,
-    CI_COPY_TEX_DST_X, CI_COPY_TEX_DST_Y, CI_COPY_TEX_TEX_W, CI_COPY_TEX_TEX_H,
+    CI_COPY_TEX_DST_X, CI_COPY_TEX_DST_Y, CI_COPY_TEX_LEVEL,
     type OpenGLContext,
 } from '../../src/worker/modules/opengl32/context';
 import {
     GL_TEXTURE_2D, GL_RGBA, GL_RGB, GL_BGRA, GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA, GL_UNSIGNED_BYTE,
-    GL_INVALID_ENUM, GL_INVALID_VALUE, GL_LUMINANCE, GL_COMPRESSED_RGBA_S3TC_DXT1_EXT, GL_PACK_ALIGNMENT, GL_PACK_ROW_LENGTH,
+    GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE, GL_LUMINANCE, GL_COMPRESSED_RGBA_S3TC_DXT1_EXT, GL_PACK_ALIGNMENT, GL_PACK_ROW_LENGTH,
     GL_PACK_SKIP_ROWS, GL_PACK_SKIP_PIXELS,
 } from '../../src/worker/modules/opengl32/constants';
 
@@ -125,142 +125,50 @@ test('invalid arguments and undefined mip levels leave destination unchanged', (
     expect(ctx.packSkipRows).toBe(0);
 });
 
-test('glCopyTexImage2D and glCopyTexSubImage2D copy the framebuffer through the readback path', async () => {
-    const {ctx, mem, call, upload, read} = fixture();
-    const order: string[] = [];
-    ctx.presenter = { flushForReadback: () => { order.push('flush'); } } as unknown as OpenGLContext['presenter'];
-    ctx.executor = {
-        getDrawableSize: () => [16, 16],
-        readPixels: async (x: number, y: number, w: number, h: number) => {
-            order.push(`read ${x},${y} ${w}x${h}`);
-            return Uint8Array.from({length: w * h * 4}, (_, i) => 200 + i);
-        },
-    } as unknown as OpenGLContext['executor'];
-    call('glBindTexture', GL_TEXTURE_2D, 3);
-    await call('glCopyTexImage2D', GL_TEXTURE_2D, 0, GL_RGBA, 4, 5, 2, 1, 0);
-    expect(order).toEqual(['flush', 'read 4,5 2x1']);
-    read(GL_RGBA, 0x2000);
-    expect(Array.from(mem.subarray(0x2000, 0x2008))).toEqual([200, 201, 202, 203, 204, 205, 206, 207]);
-
-    upload(4, 2, 2, [1,2,3,4, 5,6,7,8, 9,10,11,12, 13,14,15,16]);
-    await call('glCopyTexSubImage2D', GL_TEXTURE_2D, 0, 1, 1, 0, 0, 1, 1);
-    read(GL_RGBA, 0x3000);
-    expect(Array.from(mem.subarray(0x3000, 0x3010))).toEqual([1,2,3,4, 5,6,7,8, 9,10,11,12, 200,201,202,203]);
-
-    ctx.error = 0;
-    await call('glCopyTexSubImage2D', GL_TEXTURE_2D, 0, 2, 2, 0, 0, 1, 1);
-    expect(ctx.error).toBe(GL_INVALID_VALUE);
-});
-
-function framebufferMock(size: number) {
-    const requests: string[] = [];
-    const executor = {
-        getDrawableSize: () => [size, size],
-        readPixels: async (x: number, y: number, w: number, h: number) => {
-            requests.push(`${x},${y} ${w}x${h}`);
-            if (x < 0 || y < 0 || x + w > size || y + h > size) return null;
-            const out = new Uint8Array(w * h * 4);
-            for (let row = 0; row < h; row++) {
-                for (let col = 0; col < w; col++) out.set([x + col + 1, y + row + 1, 50, 255], (row * w + col) * 4);
-            }
-            return out;
-        },
-    } as unknown as OpenGLContext['executor'];
-    return {executor, requests};
-}
-
-test('glCopyTexImage2D clips a partly outside source and offsets the valid pixels', async () => {
+test('glCopyTexImage2D rejects an unknown internal format before touching the texture', () => {
     const {ctx, call, upload, read, mem} = fixture();
-    const {executor, requests} = framebufferMock(8);
-    ctx.executor = executor;
-    upload(5, 2, 2, new Array(16).fill(9));
-    call('glBindTexture', GL_TEXTURE_2D, 5);
-    await call('glCopyTexImage2D', GL_TEXTURE_2D, 0, GL_RGBA, -1, 0, 4, 2, 0);
-    expect(requests).toEqual(['0,0 3x2']);
-    expect(ctx.error).toBe(0);
-    expect(ctx.textures.get(5)!.width).toBe(4);
-    expect(ctx.textures.get(5)!.height).toBe(2);
-    read(GL_RGBA, 0x2000);
-    const texels = Array.from({length: 8}, (_, i) => Array.from(mem.subarray(0x2000 + i * 4, 0x2004 + i * 4)));
-    expect(texels[0]).toEqual([0, 0, 0, 0]);
-    expect(texels.slice(1, 4)).toEqual([[1, 1, 50, 255], [2, 1, 50, 255], [3, 1, 50, 255]]);
-    expect(texels[4]).toEqual([0, 0, 0, 0]);
-    expect(texels.slice(5, 8)).toEqual([[1, 2, 50, 255], [2, 2, 50, 255], [3, 2, 50, 255]]);
-});
-
-test('glCopyTexImage2D past the far and top edges keeps the in-bounds corner', async () => {
-    const {ctx, call, read, mem} = fixture();
-    const {executor, requests} = framebufferMock(8);
-    ctx.executor = executor;
-    call('glBindTexture', GL_TEXTURE_2D, 6);
-    await call('glCopyTexImage2D', GL_TEXTURE_2D, 0, GL_RGBA, 6, 6, 4, 4, 0);
-    expect(requests).toEqual(['6,6 2x2']);
-    read(GL_RGBA, 0x2000);
-    expect(Array.from(mem.subarray(0x2000, 0x2004))).toEqual([7, 7, 50, 255]);
-    expect(Array.from(mem.subarray(0x2000 + (1 * 4 + 1) * 4, 0x2000 + (1 * 4 + 1) * 4 + 4))).toEqual([8, 8, 50, 255]);
-    expect(Array.from(mem.subarray(0x2000 + (2 * 4 + 2) * 4, 0x2000 + (2 * 4 + 2) * 4 + 4))).toEqual([0, 0, 0, 0]);
-});
-
-test('glCopyTexSubImage2D with a partly outside source updates only the valid pixels', async () => {
-    const {ctx, call, upload, read, mem} = fixture();
-    const {executor, requests} = framebufferMock(8);
-    ctx.executor = executor;
-    upload(7, 4, 1, new Array(16).fill(9));
-    await call('glCopyTexSubImage2D', GL_TEXTURE_2D, 0, 0, 0, -2, 0, 4, 1);
-    expect(requests).toEqual(['0,0 2x1']);
-    read(GL_RGBA, 0x2000);
-    expect(Array.from(mem.subarray(0x2000, 0x2010))).toEqual([9,9,9,9, 9,9,9,9, 1,1,50,255, 2,1,50,255]);
-    await call('glCopyTexSubImage2D', GL_TEXTURE_2D, 0, 0, 0, -10, 0, 4, 1);
-    read(GL_RGBA, 0x2000);
-    expect(Array.from(mem.subarray(0x2000, 0x2010))).toEqual([9,9,9,9, 9,9,9,9, 1,1,50,255, 2,1,50,255]);
-    expect(ctx.error).toBe(0);
-});
-
-test('glCopyTexImage2D rejects an unknown internal format before touching the texture', async () => {
-    const {ctx, call, upload, read, mem} = fixture();
-    const {executor, requests} = framebufferMock(8);
-    ctx.executor = executor;
+    ctx.executor = {};
     upload(8, 2, 2, new Array(16).fill(9));
     call('glBindTexture', GL_TEXTURE_2D, 8);
     for (const format of [0x1234, GL_COMPRESSED_RGBA_S3TC_DXT1_EXT]) {
         ctx.error = 0;
-        await call('glCopyTexImage2D', GL_TEXTURE_2D, 0, format, 0, 0, 4, 4, 0);
+        call('glCopyTexImage2D', GL_TEXTURE_2D, 0, format, 0, 0, 4, 4, 0);
         expect(ctx.error).toBe(GL_INVALID_ENUM);
     }
-    expect(requests).toEqual([]);
-    expect(ctx.textures.get(8)!.width).toBe(2);
+    expect(ctx.commands.count).toBe(0);
+    expect(ctx.textures.get(8)!.images[0]!.width).toBe(2);
     read(GL_RGBA, 0x2000);
     expect(Array.from(mem.subarray(0x2000, 0x2010))).toEqual(new Array(16).fill(9));
     ctx.error = 0;
-    await call('glCopyTexImage2D', GL_TEXTURE_2D, 0, GL_LUMINANCE, 0, 0, 1, 1, 0);
+    call('glCopyTexImage2D', GL_TEXTURE_2D, 0, GL_LUMINANCE, 0, 0, 1, 1, 0);
     expect(ctx.error).toBe(0);
-    expect(ctx.textures.get(8)!.internalFormat).toBe(GL_LUMINANCE);
+    expect(ctx.textures.get(8)!.images[0]!.internalFormat).toBe(GL_LUMINANCE);
 });
 
-test('a zero-sized glCopyTexImage2D replaces the level with an empty texture', async () => {
+test('a zero-sized glCopyTexImage2D leaves the level without an image', () => {
     const {ctx, call, upload} = fixture();
-    const {executor, requests} = framebufferMock(8);
-    ctx.executor = executor;
-    upload(9, 2, 2, new Array(16).fill(9));
-    call('glBindTexture', GL_TEXTURE_2D, 9);
+    ctx.executor = {};
     for (const [w, h] of [[0, 3], [3, 0], [0, 0]]) {
         upload(9, 2, 2, new Array(16).fill(9));
-        await call('glCopyTexImage2D', GL_TEXTURE_2D, 0, GL_RGBA, 0, 0, w, h, 0);
-        const texture = ctx.textures.get(9)!;
-        expect([texture.width, texture.height, texture.data?.length ?? 0]).toEqual([w, h, 0]);
+        call('glCopyTexImage2D', GL_TEXTURE_2D, 0, GL_RGBA, 0, 0, w, h, 0);
+        expect(ctx.textures.get(9)!.images).toEqual([null]);
     }
-    expect(requests).toEqual([]);
+    expect(ctx.commands.count).toBe(0);
     expect(ctx.error).toBe(0);
 });
 
 test('glTexSubImage2D into a smaller mip level leaves the base image untouched', () => {
-    const {mem, call, upload, read} = fixture();
+    const {ctx, mem, call, upload, read} = fixture();
     const base = Array.from({length: 16 * 4}, (_, i) => (i * 7) & 0xff);
     upload(3, 4, 4, base);
     mem.set([255, 255, 255, 255, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], 0x1800);
     call('glTexImage2D', GL_TEXTURE_2D, 1, GL_RGBA, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, 0);
     call('glTexSubImage2D', GL_TEXTURE_2D, 1, 0, 0, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, 0x1800);
+    expect(ctx.error).toBe(0);
     call('glTexSubImage2D', GL_TEXTURE_2D, 2, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, 0x1800);
+    expect(ctx.error).toBe(GL_INVALID_OPERATION);
+    read(GL_RGBA, 0x2000, 1);
+    expect(mem.subarray(0x2000, 0x2010)).toEqual(mem.subarray(0x1800, 0x1810));
     read();
     expect(Array.from(mem.subarray(0x2000, 0x2040))).toEqual(base);
     call('glTexSubImage2D', GL_TEXTURE_2D, 0, 1, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, 0x1800);
@@ -268,14 +176,13 @@ test('glTexSubImage2D into a smaller mip level leaves the base image untouched',
     expect(Array.from(mem.subarray(0x2014, 0x2018))).toEqual([255, 255, 255, 255]);
 });
 
-test('glCopyTexImage2D and glCopyTexSubImage2D enqueue GPU copy commands without CPU readback when supported', () => {
+test('glCopyTexImage2D and glCopyTexSubImage2D enqueue GPU copy commands without CPU readback', () => {
     const {ctx, call} = fixture();
     let flushes = 0;
     let reads = 0;
     ctx.commands = new GLCommandStream();
     ctx.presenter = { flushForReadback: () => { flushes++; } } as unknown as OpenGLContext['presenter'];
     ctx.executor = {
-        gpuCopies: new WeakSet(),
         getDrawableSize: () => [640, 480],
         readPixels: async () => { reads++; return null; },
     } as unknown as OpenGLContext['executor'];
@@ -283,18 +190,17 @@ test('glCopyTexImage2D and glCopyTexSubImage2D enqueue GPU copy commands without
     call('glBindTexture', GL_TEXTURE_2D, 11);
     const r1 = call('glCopyTexImage2D', GL_TEXTURE_2D, 0, GL_RGB, 10, 20, 128, 64, 0);
     const r2 = call('glCopyTexSubImage2D', GL_TEXTURE_2D, 0, 4, 8, 30, 40, 32, 16);
-    expect(r1).toBe(0);
-    expect(r2).toBe(0);
+    const r3 = call('glCopyTexImage2D', GL_TEXTURE_2D, 1, GL_RGB, 0, 0, 64, 32, 0);
+    expect([r1, r2, r3]).toEqual([0, 0, 0]);
     expect(flushes).toBe(0);
     expect(reads).toBe(0);
-    expect(ctx.commands.count).toBe(2);
+    expect(ctx.commands.count).toBe(3);
     const I = ctx.commands.i32;
     expect(I[CI_TYPE]).toBe(GLDrawCommandType.COPY_TEX_IMAGE);
     expect(I[CI_COPY_TEX_ID]).toBe(11);
     expect(I[CI_COPY_TEX_REPLACING]).toBe(1);
     expect(I[CI_COPY_TEX_FORMAT]).toBe(GL_RGB);
     expect([I[CI_COPY_TEX_X], I[CI_COPY_TEX_Y], I[CI_COPY_TEX_W], I[CI_COPY_TEX_H]]).toEqual([10, 20, 128, 64]);
-    expect([I[CI_COPY_TEX_TEX_W], I[CI_COPY_TEX_TEX_H]]).toEqual([128, 64]);
 
     const o = CMD_I32;
     expect(I[o + CI_TYPE]).toBe(GLDrawCommandType.COPY_TEX_IMAGE);
@@ -303,18 +209,19 @@ test('glCopyTexImage2D and glCopyTexSubImage2D enqueue GPU copy commands without
     expect(I[o + CI_COPY_TEX_FORMAT]).toBe(GL_RGB);
     expect([I[o + CI_COPY_TEX_X], I[o + CI_COPY_TEX_Y], I[o + CI_COPY_TEX_W], I[o + CI_COPY_TEX_H]]).toEqual([30, 40, 32, 16]);
     expect([I[o + CI_COPY_TEX_DST_X], I[o + CI_COPY_TEX_DST_Y]]).toEqual([4, 8]);
-    expect([I[o + CI_COPY_TEX_TEX_W], I[o + CI_COPY_TEX_TEX_H]]).toEqual([128, 64]);
+    expect([0, 1, 2].map(command => I[command * CMD_I32 + CI_COPY_TEX_LEVEL])).toEqual([0, 0, 1]);
+    expect(ctx.textures.get(11)!.images).toMatchObject([{width: 128, height: 64, data: null}, {width: 64, height: 32, data: null}]);
 });
 
 test('GPU copies validate mip levels and empty extents before recording commands', () => {
     const {ctx, call, upload} = fixture();
     ctx.commands = new GLCommandStream();
-    ctx.executor = {gpuCopies: new WeakSet()};
+    ctx.executor = {};
     upload(12, 2, 2, new Array(16).fill(17));
     const tex = ctx.textures.get(12)!;
-    const base = tex.data;
-    const version = tex.gpuVersion;
-    for (const level of [-1, 1, 3]) {
+    const base = tex.images[0]!.data;
+    const version = tex.version;
+    for (const level of [-1, 12]) {
         ctx.error = 0;
         call('glCopyTexImage2D', GL_TEXTURE_2D, level, GL_RGB, 0, 0, 1, 1, 0);
         expect(ctx.error).toBe(GL_INVALID_VALUE);
@@ -323,34 +230,36 @@ test('GPU copies validate mip levels and empty extents before recording commands
         expect(ctx.error).toBe(GL_INVALID_VALUE);
     }
     ctx.error = 0;
+    call('glCopyTexSubImage2D', GL_TEXTURE_2D, 1, 0, 0, 0, 0, 1, 1);
+    expect(ctx.error).toBe(GL_INVALID_OPERATION);
+    ctx.error = 0;
     call('glCopyTexSubImage2D', GL_TEXTURE_2D, 0, 1, 0, 0, 0, 0, 2);
-    expect(tex.data).toBe(base);
-    expect(tex.gpuVersion).toBe(version);
-    call('glCopyTexImage2D', GL_TEXTURE_2D, 0, GL_RGBA, 0, 0, 2, 0, 0);
-    expect([tex.width, tex.height, tex.data?.byteLength]).toEqual([2, 0, 0]);
+    expect(tex.images[0]!.data).toBe(base);
+    expect(tex.version).toBe(version);
     expect(ctx.commands.count).toBe(0);
     expect(ctx.error).toBe(0);
 });
 
-test('CPU access after a GPU sub-copy refreshes the shadow once and keeps untouched pixels', async () => {
+test('only a read of the image waits for a GPU sub-copy, and only once', async () => {
     const {ctx, call, upload, read, mem} = fixture();
     ctx.commands = new GLCommandStream();
     const events: string[] = [];
     ctx.presenter = {flushForReadback: () => events.push('flush')} as unknown as OpenGLContext['presenter'];
     ctx.executor = {
-        gpuCopies: new WeakSet(),
-        readTexture: async (id: number) => {
-            events.push('texture ' + id);
-            return Uint8Array.of(9, 8, 7, 6, 5, 6, 7, 8);
+        readTexture: async (id: number, level: number) => {
+            events.push(`texture ${id} level ${level}`);
+            return Uint8Array.of(9, 8, 7, 6, 11, 12, 13, 14);
         },
     };
     upload(13, 2, 1, [1, 2, 3, 4, 5, 6, 7, 8]);
     call('glCopyTexSubImage2D', GL_TEXTURE_2D, 0, 0, 0, 0, 0, 1, 1);
-    expect(events).toEqual([]);
     mem.set([11, 12, 13, 14], 0x1800);
-    await call('glTexSubImage2D', GL_TEXTURE_2D, 0, 1, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, 0x1800);
+    call('glTexSubImage2D', GL_TEXTURE_2D, 0, 1, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, 0x1800);
+    expect(events).toEqual([]);
+    expect(ctx.commands.textureChanges.list).toMatchObject([{at: 1, id: 13, x: 1, texels: Uint8Array.of(11, 12, 13, 14)}]);
     await read();
-    expect(events).toEqual(['flush', 'texture 13']);
+    await read();
+    expect(events).toEqual(['flush', 'texture 13 level 0']);
     expect(Array.from(mem.subarray(0x2000, 0x2008))).toEqual([9, 8, 7, 6, 11, 12, 13, 14]);
 });
 
@@ -358,7 +267,7 @@ test('GPU encoder clips the source before offsetting the destination and preserv
     const {OpenGLBackendExecutor} = await import('../../src/worker/backends/webgpu/opengl/opengl-backend-executor');
     const {ctx, call} = fixture();
     ctx.commands = new GLCommandStream();
-    ctx.executor = {gpuCopies: new WeakSet()};
+    ctx.executor = {};
     call('glBindTexture', GL_TEXTURE_2D, 14);
     call('glCopyTexImage2D', GL_TEXTURE_2D, 0, GL_RGBA, -2, -1, 8, 8, 0);
     call('glCopyTexSubImage2D', GL_TEXTURE_2D, 0, 3, 2, -1, 3, 4, 4);
@@ -374,14 +283,13 @@ test('GPU encoder clips the source before offsetting the destination and preserv
         },
     };
     const executor = Object.assign(Object.create(OpenGLBackendExecutor.prototype), {
-        textureCache: new Map([[14, {width: 8, height: 8, view: {}}]]),
         offscreenGuestW: 4, offscreenGuestH: 4, offscreenView: {}, renderScale: 1,
         copyTexUniformCursor: 0, copyTexUniformStaging: new Uint8Array(512),
         ensureCopyTexResources() {},
     });
     for (let i = 0; i < ctx.commands.count; i++) {
-        executor.encodeCopyTexImage({createBindGroup: () => ({})}, {}, encoder,
-            ctx.textures, ctx.commands.i32, i * CMD_I32, true);
+        executor.encodeCopyTexImage({createBindGroup: () => ({})}, {}, {target: () => ({})}, () => encoder,
+            ctx.commands.i32, i * CMD_I32, true);
     }
     expect(ops).toEqual(['clear', 'load']);
     expect(scissors).toEqual([[2, 1, 4, 4], [4, 2, 3, 1]]);
@@ -393,16 +301,15 @@ test('GPU encoder clips the source before offsetting the destination and preserv
 test('a new image after a draw leaves the copied one to the commands before it', () => {
     const {ctx, call, upload} = fixture();
     ctx.commands = new GLCommandStream();
-    ctx.executor = {gpuCopies: new WeakSet()} as never;
+    ctx.executor = {} as never;
     call('glBindTexture', GL_TEXTURE_2D, 11);
     call('glCopyTexImage2D', GL_TEXTURE_2D, 0, GL_RGBA, 0, 0, 2, 2, 0);
-    const version = ctx.textures.get(11)!.gpuVersion;
+    const {version} = ctx.textures.get(11)!;
     ctx.commands.alloc(GLDrawCommandType.DRAW);
     upload(11, 2, 2, new Array(16).fill(42));
     const { list, bases } = ctx.commands.textureChanges;
-    expect(list).toMatchObject([{at: 2, id: 11, image: true, object: {data: new Uint8Array(16).fill(42), gpuVersion: version + 1}}]);
-    expect(bases.get(11)).toMatchObject({data: null, gpuVersion: version});
-    expect(ctx.textures.get(11)).toMatchObject({dirty: true, gpuVersion: version + 1});
+    expect(list).toMatchObject([{at: 2, id: 11, width: 2, height: 2, texels: new Uint8Array(16).fill(42), version: ctx.textures.get(11)!.version}]);
+    expect(bases.get(11)).toMatchObject({images: [{data: null}], version});
     ctx.commands.reset();
     expect(list).toHaveLength(0);
 });

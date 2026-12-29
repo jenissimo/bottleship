@@ -29,10 +29,18 @@ interface StoredTexture {
     /** The version of the image in each level of the GPU texture, 0 for none. */
     readonly versions: number[];
     readonly views: Map<number, GPUTextureView>;
+    /** Earlier textures of the object, while they have images that the chain leaves out. */
+    readonly spares: StoredTexture[];
     /** The version of the object that `bound` was made for. */
     seen: number;
     /** Null while the texture is not complete. */
     bound: DrawTexture | null;
+}
+
+/** The one that has this version of a level. */
+function holderOf(stored: StoredTexture | null | undefined, level: number, version: number): StoredTexture | undefined {
+    const has = ({ chain, versions }: StoredTexture): boolean => versions[level - chain.first] === version;
+    return stored && has(stored) ? stored : stored?.spares.find(has);
 }
 
 /** Where commands between the draws go; ends the pass. */
@@ -72,9 +80,9 @@ export class TextureStore {
         this.changed.clear();
         this.lost = false;
         for (const [id, base] of bases) this.changed.set(id, keepTexels(base, objects.get(id)));
-        for (const [id, { texture }] of this.stored) {
+        for (const [id, stored] of this.stored) {
             if (objects.has(id) || bases.has(id)) continue;
-            texture.destroy();
+            for (const { texture } of [stored, ...stored.spares]) texture.destroy();
             this.stored.delete(id);
             gone = true;
         }
@@ -131,13 +139,13 @@ export class TextureStore {
     }
 
     async read(id: number, level: number): Promise<Uint8Array | null> {
-        const stored = this.stored.get(id), at = stored ? level - stored.chain.first : -1;
-        if (!stored || at < 0 || at >= stored.chain.count || !stored.versions[at]) return null;
-        const width = Math.max(1, stored.chain.width >> at), height = Math.max(1, stored.chain.height >> at);
+        const image = this.objectOf(id)?.images[level], holder = image && holderOf(this.stored.get(id), level, image.version);
+        if (!holder) return null;
+        const { width, height } = image, mipLevel = level - holder.chain.first;
         let texels: Uint8Array | null = null;
         await readTextureRegion(this.device, {
-            owner: this, texture: stored.texture, region: { x: 0, y: 0, width, height }, mipLevel: at,
-            stillCurrent: () => this.stored.get(id) === stored,
+            owner: this, texture: holder.texture, region: { x: 0, y: 0, width, height }, mipLevel,
+            stillCurrent: () => holderOf(this.stored.get(id), level, image.version) === holder,
         }, (rows, stride, rowBytes) => {
             texels = new Uint8Array(rowBytes * height);
             for (let y = 0; y < height; y++) texels.set(rows.subarray(y * stride, y * stride + rowBytes), y * rowBytes);
@@ -147,7 +155,7 @@ export class TextureStore {
     }
 
     destroy(): void {
-        for (const { texture } of this.stored.values()) texture.destroy();
+        for (const stored of this.stored.values()) for (const { texture } of [stored, ...stored.spares]) texture.destroy();
         for (const texture of this.replaced.splice(0)) texture.destroy();
         this.stored.clear();
         this.patchBuffer?.destroy();
@@ -201,21 +209,29 @@ export class TextureStore {
             size: { width: chain.width, height: chain.height }, mipLevelCount: chain.count, format: "rgba8unorm",
             usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
         });
-        const stored: StoredTexture = { chain, texture, versions: new Array<number>(chain.count).fill(0), views: new Map(), seen: 0, bound: null };
+        const stored: StoredTexture = { chain, texture, versions: new Array<number>(chain.count).fill(0), views: new Map(), spares: [], seen: 0, bound: null };
         this.stored.set(id, stored);
         if (!old) return stored;
         // Before the first change of the batch the copies can run ahead of it.
         let encoder: GPUCommandEncoder | null = null;
-        for (let at = 0; at < chain.count; at++) {
-            const level = chain.first + at, from = level - old.chain.first, { version, width, height } = images[level]!;
-            if (old.versions[from] !== version) continue;
+        for (const [level, image] of images.entries()) {
+            const at = level - chain.first, holder = image && holderOf(old, level, image.version);
+            if (!holder) continue;
+            if (at < 0 || at >= chain.count) {
+                if (!stored.spares.includes(holder)) stored.spares.push(holder);
+                continue;
+            }
             encoder ??= open ? open() : device.createCommandEncoder();
-            encoder.copyTextureToTexture({ texture: old.texture, mipLevel: from }, { texture, mipLevel: at }, { width, height });
-            stored.versions[at] = version;
+            encoder.copyTextureToTexture({ texture: holder.texture, mipLevel: level - holder.chain.first }, { texture, mipLevel: at }, image);
+            stored.versions[at] = image.version;
         }
         if (encoder && !open) device.queue.submit([encoder.finish()]);
-        this.replaced.push(old.texture);
+        this.retire([old, ...old.spares].filter(earlier => !stored.spares.includes(earlier)));
         return stored;
+    }
+
+    private retire(textures: readonly StoredTexture[]): void {
+        for (const { texture } of textures) this.replaced.push(texture);
     }
 
     /** Draws before this one keep the texture they were recorded with. */
@@ -229,7 +245,7 @@ export class TextureStore {
         } else {
             this.changed.set(id, null);
             const stored = this.stored.get(id);
-            if (stored) this.replaced.push(stored.texture);
+            if (stored) this.retire([stored, ...stored.spares]);
             this.stored.delete(id);
         }
     }
@@ -239,13 +255,14 @@ export class TextureStore {
         this.patchOffset += patchBytes(patch);
         const object = this.objectOf(id), image = object?.images[level];
         if (!object || !image) return;
-        const stored = this.update(object, open), at = stored ? level - stored.chain.first : -1;
+        this.update(object, open);
+        const stored = this.stored.get(id), holder = holderOf(stored, level, image.version);
         const data = image.data;
         const images = object.images.slice();
-        if (stored && at >= 0 && at < stored.chain.count && stored.versions[at] === image.version) {
+        if (holder) {
             open().copyBufferToTexture({ buffer: this.patchBuffer!, offset, bytesPerRow: patchPitch(width) },
-                { texture: stored.texture, mipLevel: at, origin: { x, y } }, { width, height });
-            stored.versions[at] = stored.seen = version;
+                { texture: holder.texture, mipLevel: level - holder.chain.first, origin: { x, y } }, { width, height });
+            holder.versions[level - holder.chain.first] = stored!.seen = version;
             images[level] = { ...image, data: null, version };
         } else if (data) {
             writeRectangle(data, image.width, x, y, width, height, texels);

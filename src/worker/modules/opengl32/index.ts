@@ -51,7 +51,7 @@ export class OpenGL32 implements IModule {
                 8: { schemaHash: 'db466857e009e4d3', migrate: migrateSharedSides },
                 // Only what a state leaves out has changed.
                 9: { schemaHash: 'e1272934aea649c6', migrate: migrateSingleImages },
-                10: { schemaHash: 'TODO', migrate: migrateSingleImages },
+                10: { schemaHash: 'fb415f824edae212', migrate: migrateSingleImages },
             },
             prepare: () => prepareOpenGL(this.context),
             capture: (io) => {

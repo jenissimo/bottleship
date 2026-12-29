@@ -386,7 +386,7 @@ export function migrateSingleImages(state: SaveValue): SaveValue {
     const textures = (saved.context.textures as [number, Record<string, SaveValue>][])
         .map(([id, { width, height, internalFormat, data, gpuVersion: _version, ...parameters }]) => [id, {
             ...parameters, images: data === null ? [] : [{ width, height, internalFormat, data }],
-            baseLevel: 0, maxLevel: 0, minLod: -1000, maxLod: 1000,
+            baseLevel: 0, maxLevel: data === null ? 1000 : 0, minLod: -1000, maxLod: 1000,
         }]);
     return { ...saved, context: { ...saved.context, textures } } as unknown as SaveValue;
 }

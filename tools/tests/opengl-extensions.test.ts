@@ -1,12 +1,17 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { openglIcdModule } from "../../src/worker/api/openglicd.api";
-import { OpenGLBackendExecutor } from "../../src/worker/backends/webgpu/opengl/opengl-backend-executor";
 import { Logger } from "../../src/worker/core/logger";
+import { GLCommandStream } from "../../src/worker/modules/opengl32/context";
 import { driverFunctionOf, extensionsOfVersion } from "../../src/worker/modules/opengl32/extensions";
+import { GLTextureChanges } from "../../src/worker/modules/opengl32/texture-changes";
+import { createTexture, nextTextureVersion } from "../../src/worker/modules/opengl32/texture-object";
 import { openGLRig } from "./helpers/opengl-rig";
 import { preserveMemBinding } from "./helpers/scoped-process-state";
+import { newStore, textureGpu } from "./helpers/texture-gpu";
+import { useWebGpuFlags } from "./helpers/scoped-globals";
 
 preserveMemBinding();
+useWebGpuFlags("GPUBufferUsage", "GPUTextureUsage");
 
 const flags = globalThis as { __gl32Contexts?: boolean };
 afterEach(() => { delete flags.__gl32Contexts; });
@@ -361,25 +366,19 @@ describe("texture parameters", () => {
     });
 
     test("anisotropy reaches the sampler as far as WebGPU allows it", () => {
-        const samplers: GPUSamplerDescriptor[] = [];
-        const device = { createSampler: (descriptor: GPUSamplerDescriptor) => { samplers.push(descriptor); return descriptor; } };
-        const executor = Object.create(OpenGLBackendExecutor.prototype) as {
-            samplerCache: Map<string, unknown>; textureCache: Map<number, object>;
-            getOrCreateSampler(device: unknown, state: object): unknown; resolveTexture(device: unknown, queue: unknown, textures: Map<number, object>, id: number): object;
-        };
-        executor.samplerCache = new Map();
-        // On the GPU since an earlier frame, with other parameters.
-        executor.textureCache = new Map([[7, { width: 4, height: 4, wrapS: 0, wrapT: 0, minFilter: 0, magFilter: 0, maxAnisotropy: 3 }]]);
+        const gpu = textureGpu(), store = newStore(gpu), texture = createTexture(7);
+        texture.images = [4, 2, 1].map(size => ({ width: size, height: size, internalFormat: 4, data: new Uint8Array(size * size * 4), dirty: true, version: nextTextureVersion() }));
         const sampler = (minFilter: number, maxAnisotropy: number) => {
-            const texture = { width: 4, height: 4, data: null, wrapS: 0x2901, wrapT: 0x2901, minFilter, magFilter: 0x2601, maxAnisotropy };
-            executor.getOrCreateSampler(device, executor.resolveTexture(device, null, new Map([[7, texture]]), 7));
-            return [samplers.at(-1)!.maxAnisotropy, samplers.at(-1)!.minFilter, samplers.at(-1)!.mipmapFilter];
+            Object.assign(texture, { minFilter, maxAnisotropy, version: nextTextureVersion() });
+            store.begin(new Map([[7, texture]]), new GLTextureChanges(new GLCommandStream()));
+            const { sampler } = store.texture(7) as unknown as { sampler: GPUSamplerDescriptor };
+            return [sampler.maxAnisotropy, sampler.minFilter, sampler.mipmapFilter];
         };
         const LINEAR = 0x2601, NEAREST = 0x2600, LINEAR_MIPMAP_NEAREST = 0x2701;
         expect(sampler(LINEAR_MIPMAP_NEAREST, 1)).toEqual([1, "linear", "nearest"]);
         expect(sampler(LINEAR_MIPMAP_NEAREST, 7.9)).toEqual([7, "linear", "linear"]);
         expect(sampler(LINEAR, 99)).toEqual([16, "linear", "linear"]);
         expect(sampler(NEAREST, 8)[0]).toBe(1);
-        expect(samplers).toHaveLength(4);
+        expect(gpu.counts.textures).toBe(1);
     });
 });
