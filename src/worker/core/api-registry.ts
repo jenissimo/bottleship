@@ -20,6 +20,7 @@ import { dpnetModule } from '../api/dpnet.api';
 import { dpnlobbyModule } from '../api/dpnlobby.api';
 import { d3dim700Module } from "../api/d3dim700.api";
 import { d3dxofModule } from "../api/d3dxof.api";
+import { d3d10Module, d3d10_1Module, d3d11Module } from "../api/d3d10.api";
 import { openglIcdModule } from "../api/openglicd.api";
 import { kernel32VistaSupplement } from "../api/kernel32-vista-supplement";
 import { REFERENCE_ARG_COUNTS } from "../reference-argcounts.generated";
@@ -117,6 +118,9 @@ export class APIRegistry {
         this.registerModule(dpnlobbyModule);
         this.registerModule(d3dim700Module);
         this.registerModule(d3dxofModule);
+        this.registerModule(d3d10Module);
+        this.registerModule(d3d10_1Module);
+        this.registerModule(d3d11Module);
         this.registerModule(openglIcdModule);
 
         try {

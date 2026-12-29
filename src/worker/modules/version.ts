@@ -18,7 +18,7 @@ import { Logger, LogCategory } from "../core/logger";
 import { Mem } from "../core/memory/mem-accessor";
 import { isValidAddress } from "../core/memory/address-guard";
 import { System } from "../core/system";
-import { isVirtualHleSystemFile, HLE_SYSTEM_DLL_NAMES } from "../core/hle-system-catalog";
+import { isHleSystemDll, isVirtualHleSystemFile } from "../core/hle-system-catalog";
 import { normalizeDllBaseName, resolveThunkedDllAlias } from "../core/dll-aliases";
 import { readPeVersionResourceBytes } from "../core/pe-version";
 import { buildHleDllVersionBlock } from "../core/hle-dll-versions";
@@ -158,7 +158,7 @@ export class Version implements IModule {
             // existence probes agree with LoadLibrary, but there are no PE bytes behind them.
             if (isVirtualHleSystemFile(path)) {
                 const canonical = resolveThunkedDllAlias(normalizeDllBaseName(path));
-                if (canonical && HLE_SYSTEM_DLL_NAMES.has(canonical)) {
+                if (canonical && isHleSystemDll(canonical)) {
                     const base = path.slice(path.lastIndexOf("\\") + 1);
                     const wide = buildHleDllVersionBlock(canonical, base, true);
                     if (wide) {

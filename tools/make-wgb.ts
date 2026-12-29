@@ -36,7 +36,10 @@
  *   --height <n>          Screen height (default: 480)
  *   --bpp    <n>          Bits per pixel (default: 16)
  *   --ram    <n>          RAM in MB (default: 64; the guest gets 1536 at least)
- *   --os     win95|win98|winnt|win2k|winxp  OS version preset (default: win98)
+ *   --os     win95|win98|winnt|win2k|winxp|vista|win7  OS version preset (default: win98)
+ *   --direct3d10          Let a 32-bit game find Direct3D 10 and 10.1 (with vista or win7) and
+ *                         11 (with win7). Leave it out for a game with a Direct3D 9 renderer
+ *                         that works.
  *   --reg-hive  HKLM|HKCU      Registry hive for InstallPath key (default: HKLM)
  *   --reg-path  <str>     Registry key path, backslash-separated (default: none)
  *   --reg-install <str>   Value data for the install-path key (default: the install dir).
@@ -175,6 +178,8 @@ const OS_PRESETS: Record<string, OsPreset> = {
     winnt: { major: 4, minor: 0,  build: 1381, platformId: 2 },
     win2k: { major: 5, minor: 0,  build: 2195, platformId: 2 },
     winxp: { major: 5, minor: 1,  build: 2600, platformId: 2 },
+    vista: { major: 6, minor: 0,  build: 6002, platformId: 2 },
+    win7:  { major: 6, minor: 1,  build: 7601, platformId: 2 },
 };
 
 // ---------------------------------------------------------------------------
@@ -473,6 +478,7 @@ const manifest: Record<string, unknown> = {
         screenResolution: { width, height, bpp },
         memory: { ram: ramMB * 1024 * 1024 },
         ...(has('--skip-video') ? { skipVideo: true } : {}),
+        ...(has('--direct3d10') ? { direct3d10: true } : {}),
         ...(get('--codepage') ? { codepage: parseInt(get('--codepage')!, 10) } : {}),
         ...(get('--oem-codepage') ? { oemCodepage: parseInt(get('--oem-codepage')!, 10) } : {}),
         ...(get('--lcid') ? { lcid: parseInt(get('--lcid')!, 16) } : {}),

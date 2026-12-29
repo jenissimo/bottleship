@@ -16,7 +16,7 @@ import { Logger, LogCategory } from "./logger";
 import { HLE_IMAGE_SLOT_SIZE, MEM_HLE_IMAGE_BASE, MEM_HLE_IMAGE_SIZE } from "./cpu/emulator-config";
 import {
     HLE_IMAGE_FIRST_FREE_SLOT, HLE_IMAGE_SLOT, HLE_IMAGE_SLOT_COUNT,
-    hleImageBaseForSlot, hleModuleMayHaveImage,
+    hleImageBaseForSlot, hleModuleMayHaveImage, isOptionalDll,
 } from "./hle-system-catalog";
 import { resolveThunkedDllAlias, normalizeDllBaseName } from "./dll-aliases";
 import { APIRegistry } from "./api-registry";
@@ -299,11 +299,13 @@ export function materializeHleModuleImages(process: any): void {
     redirectByAddress = new Map();
 
     // Pinned names first, then everything else the APIRegistry knows, sorted so the
-    // assignment does not depend on descriptor load order.
+    // assignment does not depend on descriptor load order. Those that came later go to the end,
+    // so that the others keep their slots.
+    const age = (name: string) => isOptionalDll(name) ? 2 : name === 'd3dxof' ? 1 : 0;
     const extra = registry.getModuleNames()
         .map(n => n.toLowerCase())
         .filter(n => !(n in HLE_IMAGE_SLOT))
-        .sort((a, b) => a === 'd3dxof' ? (b === 'd3dxof' ? 0 : 1) : b === 'd3dxof' ? -1 : (a < b ? -1 : a > b ? 1 : 0));
+        .sort((a, b) => age(a) - age(b) || (a < b ? -1 : a > b ? 1 : 0));
     let nextSlot = HLE_IMAGE_FIRST_FREE_SLOT;
     const planned: Array<{ name: string; slot: number }> = [];
     for (const [name, slot] of Object.entries(HLE_IMAGE_SLOT)) {

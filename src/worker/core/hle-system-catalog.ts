@@ -169,6 +169,22 @@ export function replacePackage(canonicalName: string, replaced: boolean): void {
     else replacedPackages.delete(canonicalName);
 }
 
+/**
+ * DLLs that came with a later Windows than most programs expect. A program that finds one can prefer it
+ * to what it uses today, so it gets them only if its bundle asks for them (emulator.direct3d10).
+ */
+const OPTIONAL_DLLS: readonly string[] = ["d3d10", "d3d10_1", "d3d11"];
+// @transient(settled for every program before the images are published)
+let offeredDlls: readonly string[] = [];
+
+export function offerOptionalDlls(canonicalNames: readonly string[]): void { offeredDlls = canonicalNames; }
+export const isOptionalDll = (canonicalName: string): boolean => OPTIONAL_DLLS.includes(canonicalName);
+/** This program must not find the DLL, although we have it. */
+export const isWithheldDll = (canonicalName: string): boolean => isOptionalDll(canonicalName) && !offeredDlls.includes(canonicalName);
+
+/** Is it a DLL of Windows for this program? */
+export const isHleSystemDll = (canonicalName: string): boolean => HLE_SYSTEM_DLL_NAMES.has(canonicalName) || offeredDlls.includes(canonicalName);
+
 /** Tables of entry points that no DLL exports: a program gets them from another API only. */
 const MODULES_WITHOUT_DLL: readonly string[] = ["openglicd"];
 
@@ -180,11 +196,12 @@ const MODULES_WITHOUT_DLL: readonly string[] = ["openglicd"];
  * REAL DLL is found instead. Whether an image exists is separate from who is handed its
  * base — LoadLibrary and GetModuleHandle still apply those policies before returning one.
  * The modules that must never have an image are the forced-native packages, because for them
- * an HLE presence at all is what suppresses the real load, and those that are no DLL.
+ * an HLE presence at all is what suppresses the real load, those that are no DLL, and those
+ * that this program must not find.
  */
 export function hleModuleMayHaveImage(canonicalName: string): boolean {
     if (FORCE_NATIVE_PACKAGE_LOAD.has(canonicalName) && !replacedPackages.has(canonicalName)) return false;
-    return !!canonicalName && !MODULES_WITHOUT_DLL.includes(canonicalName);
+    return !!canonicalName && !MODULES_WITHOUT_DLL.includes(canonicalName) && !isWithheldDll(canonicalName);
 }
 
 /**
@@ -195,7 +212,7 @@ export function isVirtualHleSystemFile(normalizedPath: string): boolean {
     if (!isUnderSystemDirectory(normalizedPath)) return false;
 
     const canonical = resolveThunkedDllAlias(normalizeDllBaseName(normalizedPath));
-    if (!canonical || !HLE_SYSTEM_DLL_NAMES.has(canonical)) return false;
+    if (!canonical || !isHleSystemDll(canonical)) return false;
 
     if (EMU_NATIVE_VIDEO_DLLS && VIDEO_DLL_NAMES.has(canonical)) {
         return false;

@@ -66,8 +66,8 @@ The [worker](../src/worker/emulator.worker.ts) selects AMD64 from the actual mac
 and PE32+ header after the existing bundle, overlay and registry setup. It stops the
 i386 CPU before starting a [Win64 process](../src/worker/wwt/win64/process.ts).
 The [production build](../vite.config.ts) keeps the i386 worker self-contained.
-Only an AMD64 launch imports the Win64 and D3D1x chunk, so this path requires
-dynamic import support in module workers.
+Only an AMD64 launch and a 32-bit program with Direct3D 10-11 import the Win64 and
+D3D1x chunk, so these paths require dynamic import support in module workers.
 Pause, resume, first present, durable exit and game switching use the regular worker
 interface. Switching cancels the previous process timer and retires its GPU resources.
 The outgoing process stops accepting file requests and drains admitted operations
@@ -108,6 +108,22 @@ viewports separately. Fault reporting uses
 [AMD64 unwind records](https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64)
 and a private register copy. The walker reports where it stopped. It does not
 dispatch Windows exception handlers.
+
+## 32-bit programs
+
+An i386 program uses the same objects. Its [guest](../src/worker/winapi/com-guest32.ts) builds
+`stdcall` tables with 4-byte pointers. The [setup](../src/worker/winapi/d3d1x/d3d-guest32.ts)
+connects them with the canvas, the window sizes and the frame pacer. A Present waits there
+for its turn, while the other threads of the program continue.
+
+A program finds the DLLs only if its bundle has `"direct3d10": true` under `emulator`
+(`--direct3d10` in [make-wgb](bundles.md#creating-a-bundle-make-wgb)) and reports a Windows that
+came with them: 6.0 for `d3d10.dll` and `d3d10_1.dll`, 6.1 for `d3d11.dll`. Without that there is
+no file, no module and no export, as on Windows XP. The renderer does not cover all of
+Direct3D 10-11 yet, and many games prefer it to a Direct3D 9 renderer that works.
+
+`dxgi.dll` with its `CreateDXGIFactory` is still missing for both ABIs. A program reaches the
+factory through its device.
 
 ## Graphics coverage
 

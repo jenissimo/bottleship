@@ -24,6 +24,8 @@ const DEVICE_REMOVED = 0x887a0005;
 const FL10 = 0xa000, FL10_1 = 0xa100, FL11 = 0xb000;
 type Api = D3D1xTarget["api"];
 export type ClientSize = (window: number) => { width: number; height: number } | undefined;
+/** What the calling thread has to wait for before a frame with this interval can go to the screen. */
+export type PresentTurn = (interval: number) => Promise<void> | undefined;
 type ObjectRef = ComObject<Payload>;
 const bindings = ["vs", "ps", "layout", "buffer", "view", "index", "depthView", "blend", "depthState", "raster"] as const;
 type Binding = typeof bindings[number];
@@ -226,7 +228,7 @@ interface DeviceRequest {
 }
 
 /** Direct3D 10, 10.1 and 11 for one program. It gets the tables of an interface with the first device that needs them. */
-export function createD3D1x(guest: ComGuest, source: D3D1xSink | D3D1xDeviceSource, clientSize?: ClientSize) {
+export function createD3D1x(guest: ComGuest, source: D3D1xSink | D3D1xDeviceSource, clientSize?: ClientSize, turn?: PresentTurn) {
     const { memory } = guest, { pointerSize } = memory;
     const drawDropReasons: Record<string, number> = {};
     const stats = {
@@ -424,12 +426,10 @@ export function createD3D1x(guest: ComGuest, source: D3D1xSink | D3D1xDeviceSour
             GetDevice: (self, iid, out) => com.query(self.data.state.owner, iid, out),
             Present(self, interval, flags) {
                 if (interval > 4 || flags & ~1) return INVALID_CALL;
-                const { sink } = self.data.state;
-                if (sink.removed) return DEVICE_REMOVED;
+                if (self.data.state.sink.removed) return DEVICE_REMOVED;
                 if (flags & 1) return 0; // DXGI_PRESENT_TEST does not submit work.
-                const hr = sink.present(self.data.target!, interval, flags);
-                if (!(hr & 0x80000000)) ++stats.presents;
-                return hr;
+                const wait = turn?.(interval);
+                return wait ? guest.park(wait.then(() => present(self, interval, flags))) : present(self, interval, flags);
             },
             GetBuffer(self, index, iid, out) {
                 if (!clear(out)) return E_POINTER;
@@ -447,6 +447,16 @@ export function createD3D1x(guest: ComGuest, source: D3D1xSink | D3D1xDeviceSour
     });
     let dxgiTypes: ReturnType<typeof defineDxgi> | undefined;
     const dxgi = () => dxgiTypes ??= defineDxgi();
+
+    function present(chain: ObjectRef, interval: number, flags: number): number {
+        // Other threads run while this one waits for its turn. They can release the chain or lose the device.
+        if (!chain.refs) return INVALID_CALL;
+        const { sink } = chain.data.state;
+        if (sink.removed) return DEVICE_REMOVED;
+        const hr = sink.present(chain.data.target!, interval, flags);
+        if (!(hr & 0x80000000)) ++stats.presents;
+        return hr;
+    }
 
     function defineApi(api: Api): { texture: ComType; device: ComType; context?: ComType } {
         const d11 = api === 110;

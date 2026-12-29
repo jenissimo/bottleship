@@ -1,15 +1,14 @@
-import type { D3D1xDeviceSource, D3D1xSink, D3D1xTarget } from "../../backends/d3d1x/commands";
-import { DxbcTranslator } from "../../backends/d3d1x/translator";
-import { createD3D1xCounters, D3D1xWebGpu } from "../../backends/d3d1x/webgpu";
-import { WebGPUBackend } from "../../backends/webgpu/webgpu-backend";
+import type { D3D1xDeviceSource, D3D1xSink, D3D1xTarget } from "./commands";
+import { DxbcTranslator } from "./translator";
+import { createD3D1xCounters, D3D1xWebGpu } from "./webgpu";
+import { WebGPUBackend } from "../webgpu/webgpu-backend";
 import { registerGpuDeviceObserver } from "../../core/gpu/gpu-device-lifecycle";
 import { Logger, LogCategory } from "../../core/logger";
 import type { System } from "../../core/system";
 import type { RenderActive } from "../../runtime/runtime-services";
 import { publishPresentedClient } from "../../runtime/windowing/fullscreen-window";
-import { UNSUPPORTED } from "../../winapi/d3d1x/resources";
 
-const DEVICE_REMOVED = 0x887a0005;
+const UNSUPPORTED = 0x887a0004, DEVICE_REMOVED = 0x887a0005;
 
 async function loadCompiler(): Promise<DxbcTranslator> {
     const response = await fetch("/wwt-dxbc.wasm");
@@ -20,11 +19,11 @@ async function loadCompiler(): Promise<DxbcTranslator> {
 type Host = Pick<System, "services" | "windowManager">;
 
 /** The guest process can outlive several GPU generations, or never use Direct3D. */
-export class Win64Presenter implements D3D1xDeviceSource {
-    private current?: Win64Surface;
+export class D3D1xPresenter implements D3D1xDeviceSource {
+    private current?: D3D1xSurface;
     private disposed = false;
     private compiler?: DxbcTranslator;
-    private pending?: Promise<Win64Surface | number>;
+    private pending?: Promise<D3D1xSurface | number>;
     private unregister?: () => void;
     private readonly counters = createD3D1xCounters();
     onFailure?: (error: Error) => void;
@@ -40,7 +39,7 @@ export class Win64Presenter implements D3D1xDeviceSource {
         return this.pending ??= this.prepare(backend).finally(() => { this.pending = undefined; });
     }
 
-    private async prepare(backend: WebGPUBackend): Promise<Win64Surface | number> {
+    private async prepare(backend: WebGPUBackend): Promise<D3D1xSurface | number> {
         try {
             this.compiler ??= await this.load();
         } catch (error) {
@@ -52,10 +51,10 @@ export class Win64Presenter implements D3D1xDeviceSource {
         if (this.disposed || !gpu || !backend.isDeviceUsable() || this.system.services.render.getBackend() !== backend) {
             return DEVICE_REMOVED;
         }
-        this.unregister ??= registerGpuDeviceObserver("Win64 D3D1x", {
+        this.unregister ??= registerGpuDeviceObserver("D3D1x", {
             onDeviceLost: () => this.retire(),
         });
-        const surface = this.current = new Win64Surface(this.system, backend, gpu, this.compiler, this.counters);
+        const surface = this.current = new D3D1xSurface(this.system, backend, gpu, this.compiler, this.counters);
         surface.onFailure = error => this.onFailure?.(error);
         surface.onPresented = interval => this.onPresented?.(interval);
         return surface;
@@ -91,7 +90,7 @@ export class Win64Presenter implements D3D1xDeviceSource {
     }
 }
 
-class Win64Surface extends D3D1xWebGpu implements RenderActive {
+class D3D1xSurface extends D3D1xWebGpu implements RenderActive {
     readonly suppressGdiOverlay = true;
     private lastDraws = 0;
     private submitted: number;
@@ -151,7 +150,7 @@ class Win64Surface extends D3D1xWebGpu implements RenderActive {
 
     async captureFrame() {
         const blob = await this.system.services.render.captureScreen();
-        if (!blob) throw new Error("No Win64 frame on the canvas");
+        if (!blob) throw new Error("No Direct3D frame on the canvas");
         return blob;
     }
 

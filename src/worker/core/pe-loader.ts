@@ -18,7 +18,7 @@ import { runNativeModulePatchers } from '../modules/native-patchers';
 import { savestatesEnabled } from '../savestate/participant';
 import { sha256HexSync } from '../savestate/sha256';
 import { findDllRule, normalizeDllPathToken } from './dll-rules';
-import { isUnderSystemDirectory } from './hle-system-catalog';
+import { isUnderSystemDirectory, isWithheldDll } from './hle-system-catalog';
 import { EmulatorConfig } from './emulator-config-manager';
 import { installCw3220Stdio } from '../modules/cw3220/cw3220-stdio';
 import { writeHeapSlabStubs } from '../modules/kernel32/heap-slab-stubs';
@@ -1622,7 +1622,7 @@ export class PELoader {
     /** What resolveImportBinding needs from the loader, bound to one search order. */
     private importBindingDeps(searchDirectories: readonly string[], quiet = false): ImportBindingDeps {
         return {
-            hasThunkedModule: (n) => this.apiRegistry.hasModule(n),
+            hasThunkedModule: (n) => this.apiRegistry.hasModule(n) && !isWithheldDll(n),
             findDllPath: (n) => this.findDllPath(n, 0, searchDirectories),
             appDirRule: (raw) => findDllRule(EmulatorConfig.getInstance().appDirDlls, raw),
             isUnderSystemDirectory: (p) => isUnderSystemDirectory(normalizeDllPathToken(p)),

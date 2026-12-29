@@ -46,7 +46,8 @@ It generates `manifest.json` + `registry.json` and packs everything in one step.
 | `--drive <dir>` | files that belong to the drive (`Windows\System32`, `Program Files`, `My Documents`) |
 | `--width` / `--height` / `--bpp` | display mode |
 | `--ram` | guest RAM (MB), if the game needs more than the usual 1536 |
-| `--os` | `win95` \| `win98` \| `winnt` \| `win2k` \| `winxp` |
+| `--os` | `win95` \| `win98` \| `winnt` \| `win2k` \| `winxp` \| `vista` \| `win7` |
+| `--direct3d10` | let a 32-bit game find Direct3D 10 (with `vista` or `win7`) and 11 (with `win7`); see [Direct3D 10-11](wwt64-d3d1x.md#32-bit-programs) |
 | `--reg-path` / `--reg-hive` / `--reg-install` | registry seed for the game's install key |
 | `--args` | command-line arguments |
 | `--skip-video` | make MCI/Bink/Smacker intros complete instantly |
