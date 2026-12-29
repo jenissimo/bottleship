@@ -1111,6 +1111,50 @@ export class BottleShipMachine implements WwtMachine {
         return {instance, entries: map[0]};
     }
 
+    private readonly hotModules = new Map<string, Map<number, number>>();
+    private readonly hotBefore = new Map<number, number>();
+    private hotNow = "";
+
+    /** Lab: loads modules of hot functions, and switches between them and what was linked before ("" for that). */
+    async hot({ url, name = "" }: { url?: string; name?: string }): Promise<unknown> {
+        if (url) {
+            const bytes = new Uint8Array(await (await fetch(url)).arrayBuffer());
+            const module = await WebAssembly.compile(bytes);
+            const entries = new Uint32Array(WebAssembly.Module.customSections(module, this.abi.funcs_section)[0]).slice(1);
+            const before = new Map(Array.from(entries, pc => [pc, this.lookup(pc)] as const));
+            this.useHot("");
+            for (const pc of entries) if (!this.hotBefore.has(pc)) this.hotBefore.set(pc, this.lookup(pc));
+            this.installCompiledModule(module, name);
+            this.hotModules.set(name, new Map(Array.from(entries, pc => [pc, this.lookup(pc)] as const)));
+            this.hotNow = name;
+            this.useHot("");
+            return { name, entries: entries.length, missing: [...before.values()].filter(slot => !slot).length,
+                guestLimit: this.guestLimit, flags: this.compiler.flags(this.guestLimit), precise: this.preciseFast, recording: this.compiler.recordCalls };
+        }
+        return { was: this.hotNow, changed: this.useHot(name), name, guestLimit: this.guestLimit };
+    }
+
+    private useHot(name: string): number {
+        const from = this.hotModules.get(this.hotNow), to = this.hotModules.get(name), moved = new Map<number, number>();
+        const put = (pc: number, slot: number) => {
+            const now = this.lookup(pc);
+            if (now === slot) return;
+            moved.set(now, slot);
+            if (this.l1At(pc >>> 12) !== this.zeroL2) Atomics.store(this.words, this.l1At(pc >>> 12) / 4 + (pc & (PAGE - 1)), slot);
+        };
+        if (from) for (const pc of from.keys()) if (!to?.has(pc)) put(pc, this.hotBefore.get(pc)!);
+        if (to) for (const [pc, slot] of to) put(pc, slot);
+        moved.delete(0);
+        for (const aliases of this.aliasesByTargetPage.values()) for (const [pc, slot] of aliases) {
+            const next = moved.get(slot);
+            if (next === undefined || this.lookup(pc) !== slot) continue;
+            aliases.set(pc, next);
+            Atomics.store(this.words, this.l1At(pc >>> 12) / 4 + (pc & (PAGE - 1)), next);
+        }
+        this.hotNow = name;
+        return moved.size;
+    }
+
     private linkModule(module: LinkedModule, keepExisting: boolean): void {
         const { code, entries, firstSlot, traps } = module;
         if (code) this.recheckPages(code);

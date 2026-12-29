@@ -562,6 +562,10 @@ export class WwtCpu {
         return readCallSamples(this.machine.abi.cpu, this.words, this.cpu, this.peAotGeneration, after);
     }
 
+    hot(what: { url?: string; name?: string }): unknown {
+        return (this.machine as unknown as { hot(what: unknown): Promise<unknown> }).hot(what);
+    }
+
     getTranslationStats() {
         const { EVENT_COUNTERS, EVENT_COUNT, SIZE } = this.machine.abi.cpu;
         const eventCounters = EVENT_COUNTERS >= 0 && EVENT_COUNT > 0 && EVENT_COUNTERS + EVENT_COUNT * 4 <= SIZE
