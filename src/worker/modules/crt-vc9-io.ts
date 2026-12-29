@@ -358,7 +358,8 @@ export function registerVc9IoExports(exports: Record<string, ThunkImplementation
         // stat the one name instead of listing (and pattern-matching) the directory.
         // Same fast path as FindFirstFileA/W.
         if (pattern && !/[*?]/.test(pattern)) {
-            const entry = vfs.statEntry(searchDir.endsWith("\\") ? searchDir + pattern : `${searchDir}\\${pattern}`);
+            const name = searchDir.endsWith("\\") ? searchDir + pattern : `${searchDir}\\${pattern}`;
+            const entry = vfs.statEntry(name) ?? vfs.statVirtualSystemFile(name);
             matched = entry ? [entry] : [];
         } else {
             matched = vfs.listDirectory(searchDir).filter((e) => matchWildcard(e.name, pattern));
