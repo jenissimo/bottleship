@@ -36,7 +36,8 @@ import {
 import { PipelineWord, TOPOLOGIES } from "../../modules/opengl32/pipeline-key";
 import { armGLFrameCapture, cancelGLFrameCapture, takeGLFrameCapture, summarizeGLComponents, type GLFrameCapture, type GLFrameCaptureOptions } from "../../modules/opengl32/frame-capture";
 import type { OpenGLContext } from "../../modules/opengl32/context";
-import { mipChainOf } from "../../modules/opengl32/texture-object";
+import { isBlocks, unpackTexels } from "../../modules/opengl32/texel-layout";
+import { mipChainOf, sidesOf } from "../../modules/opengl32/texture-object";
 import { armGLWorkDigest, readGLWorkDigest, offGLWorkDigest, type GLWorkOptions } from "../../modules/opengl32/work-digest";
 
 function glCtx(): OpenGLContext {
@@ -235,9 +236,9 @@ export function registerGlCommands(svc: HarnessService): void {
         const ctx = glCtx();
         const out: unknown[] = [];
         for (const [id, t] of ctx.textures) {
-            const image = t.images[t.baseLevel], chain = mipChainOf(t);
+            const image = t.images[t.baseLevel * sidesOf(t.target)], chain = mipChainOf(t, true);
             out.push({
-                id, width: image?.width ?? 0, height: image?.height ?? 0, internalFormat: "0x" + ((image?.internalFormat ?? 0) >>> 0).toString(16),
+                id, sides: sidesOf(t.target), layout: image?.layout ?? null, width: image?.width ?? 0, height: image?.height ?? 0, internalFormat: "0x" + ((image?.internalFormat ?? 0) >>> 0).toString(16),
                 levels: chain?.count ?? 0, minFilter: "0x" + t.minFilter.toString(16),
             });
         }
@@ -249,7 +250,8 @@ export function registerGlCommands(svc: HarnessService): void {
         const image = glCtx().textures.get(id)?.images[(args[1] as number | undefined) ?? 0];
         if (!image) throw new HarnessError(`no GL texture ${id}`, HarnessErrorCode.NOT_FOUND);
         if (!image.data) throw new HarnessError(`GL texture ${id} has no CPU copy`, HarnessErrorCode.UNSUPPORTED);
-        const { width, height, data } = image;
+        const { width, height, internalFormat, layout } = image;
+        const data = isBlocks(layout) ? unpackTexels(image.data, width, height, internalFormat) : image.data;
         const base64 = await encodePngBase64(data, width, height);
         const name = `gltex-${id}`;
         (self as unknown as Worker).postMessage({ type: "debug_png_dump", name, base64 });

@@ -175,6 +175,11 @@ export function registerCrtMathExports(exports: Record<string, ThunkImplementati
         return 0;
     };
 
+    exports["_copysign"] = (_c, _m, a) => {
+        fpuPush(host.process.v86, host.u32PairToDouble(a[0] ?? 0, ((a[1] ?? 0) & 0x7fffffff) | ((a[3] ?? 0) & 0x80000000)));
+        return 0;
+    };
+
     exports["_hypot"] = (_c, _m, a) => {
         const x = host.u32PairToDouble(a[0] ?? 0, a[1] ?? 0);
         const y = host.u32PairToDouble(a[2] ?? 0, a[3] ?? 0);

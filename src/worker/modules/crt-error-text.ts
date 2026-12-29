@@ -52,6 +52,12 @@ export function registerCrtErrorTextExports(exports: Record<string, ThunkImpleme
         const at = buffer();
         return writeCrtText(ctx, mem, form, at, form.units(text(a[0] ?? 0))) ?? at;
     };
+    exports["_get_errno"] = (_ctx, _mem, a) => {
+        if (!a[0]) { host.setErrno(EINVAL); return EINVAL; }
+        Mem.writeUint32(a[0], host.errno());
+        return 0;
+    };
+
     const wideBuffer = () => host.guestData("wideErrorText");
     exports["strerror"] = inBuffer(NARROW, host.narrowBuffer, crtErrorText);
     exports["_wcserror"] = inBuffer(WIDE, wideBuffer, crtErrorText);

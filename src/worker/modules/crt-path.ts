@@ -17,7 +17,7 @@ import { Mem } from "../core/memory/mem-accessor";
 import { Logger, LogCategory } from "../core/logger";
 import { legacyDiskGeometry } from "./kernel32/file-io-volume";
 import type { ThunkImplementation } from "../core/thunking/thunk-dispatcher";
-import { readCrtWString, withCrtReadFault } from "./crt-checked-strings";
+import { readCrtWString, withCrtAccessFault } from "./crt-checked-strings";
 import type { VfsFileHandle } from "../runtime/filesystem/vfs";
 
 export interface CrtPathHost {
@@ -239,8 +239,8 @@ export function registerCrtPathExports(exports: Record<string, ThunkImplementati
         return -1;
     }
 
-    function access(pathPtr: number, _mode: number): number {
-        const path = host.readCString(pathPtr, 512);
+    function access(pathPtr: number, read = narrow): number {
+        const path = read(pathPtr);
         if (!path) {
             host.setErrno(2);
             return -1;
@@ -392,7 +392,8 @@ export function registerCrtPathExports(exports: Record<string, ThunkImplementati
         return -1;
     }
 
-    exports["_access"] = (ctx, mem, args) => access(args[0] ?? 0, args[1] ?? 0);
+    exports["_access"] = (ctx, mem, args) => access(args[0] ?? 0);
+    exports["_waccess"] = withCrtAccessFault((ctx, mem, args) => access(args[0] ?? 0, wide));
     exports["_chmod"] = (ctx, mem, args) => chmodImpl(args[0] ?? 0);
     exports["_mkdir"] = (ctx, mem, args) => mkdir(args[0] ?? 0);
     exports["_rmdir"] = (ctx, mem, args) => rmdirImpl(args[0] ?? 0);
@@ -406,13 +407,13 @@ export function registerCrtPathExports(exports: Record<string, ThunkImplementati
     exports["remove"] = (ctx, mem, args) => unlinkImpl(args[0] ?? 0);
     exports["rename"] = (ctx, mem, args) => renameImpl(args[0] ?? 0, args[1] ?? 0);
 
-    exports["_wchmod"] = withCrtReadFault((ctx, mem, args) => chmodImpl(args[0] ?? 0, wide));
-    exports["_wmkdir"] = withCrtReadFault((ctx, mem, args) => mkdir(args[0] ?? 0, wide));
-    exports["_wrmdir"] = withCrtReadFault((ctx, mem, args) => rmdirImpl(args[0] ?? 0, wide));
-    exports["_wunlink"] = withCrtReadFault((ctx, mem, args) => unlinkImpl(args[0] ?? 0, wide));
-    exports["_wremove"] = withCrtReadFault((ctx, mem, args) => unlinkImpl(args[0] ?? 0, wide));
-    exports["_wrename"] = withCrtReadFault((ctx, mem, args) => renameImpl(args[0] ?? 0, args[1] ?? 0, wide));
-    exports["_wchdir"] = withCrtReadFault((ctx, mem, args) => chdir(args[0] ?? 0, wide));
+    exports["_wchmod"] = withCrtAccessFault((ctx, mem, args) => chmodImpl(args[0] ?? 0, wide));
+    exports["_wmkdir"] = withCrtAccessFault((ctx, mem, args) => mkdir(args[0] ?? 0, wide));
+    exports["_wrmdir"] = withCrtAccessFault((ctx, mem, args) => rmdirImpl(args[0] ?? 0, wide));
+    exports["_wunlink"] = withCrtAccessFault((ctx, mem, args) => unlinkImpl(args[0] ?? 0, wide));
+    exports["_wremove"] = withCrtAccessFault((ctx, mem, args) => unlinkImpl(args[0] ?? 0, wide));
+    exports["_wrename"] = withCrtAccessFault((ctx, mem, args) => renameImpl(args[0] ?? 0, args[1] ?? 0, wide));
+    exports["_wchdir"] = withCrtAccessFault((ctx, mem, args) => chdir(args[0] ?? 0, wide));
     exports["_wgetcwd"] = (ctx, mem, args) => getcwd(args[0] ?? 0, args[1] ?? 0, true);
     exports["_wgetdcwd"] = (ctx, mem, args) => {
         const drive = args[0] ?? 0;

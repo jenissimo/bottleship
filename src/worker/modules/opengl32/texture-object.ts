@@ -1,16 +1,47 @@
 /**
- * Texture objects: an image for every level, and which of them a draw can use. The front and the
- * renderer read them by the same rules; nothing here knows a context or a device.
+ * Texture objects: an image for every level and side, and which of them a draw can use. The front
+ * and the renderer read them by the same rules; nothing here knows a context or a device.
  */
 
-import { GL_LINEAR, GL_NEAREST, GL_NEAREST_MIPMAP_LINEAR, GL_REPEAT } from "./constants";
+import {
+    GL_LINEAR, GL_NEAREST, GL_NEAREST_MIPMAP_LINEAR, GL_REPEAT, GL_TEXTURE_1D, GL_TEXTURE_2D, GL_TEXTURE_3D, GL_TEXTURE_CUBE_MAP,
+    GL_TEXTURE_CUBE_MAP_POSITIVE_X,
+} from "./constants";
+import { isBlocks, texelBytes, type TexelLayout } from "./texel-layout";
+
+/** What a texture object is, and the place of its binding in a texture unit. */
+export const enum TextureTarget { D2 = 0, CUBE, D1, D3 }
+export const TEXTURE_TARGETS = 4;
+const CUBE_SIDES = 6;
+
+/** The target that a program binds and gives parameters to. */
+export function textureTargetOf(name: number): TextureTarget | null {
+    switch (name) {
+        case GL_TEXTURE_2D: return TextureTarget.D2;
+        case GL_TEXTURE_CUBE_MAP: return TextureTarget.CUBE;
+        case GL_TEXTURE_1D: return TextureTarget.D1;
+        case GL_TEXTURE_3D: return TextureTarget.D3;
+        default: return null;
+    }
+}
+
+/** The target and the side that a call for an image names. */
+export function imageTargetOf(name: number): { target: TextureTarget; side: number } | null {
+    const side = name - GL_TEXTURE_CUBE_MAP_POSITIVE_X;
+    if (side >= 0 && side < CUBE_SIDES) return { target: TextureTarget.CUBE, side };
+    return name === GL_TEXTURE_2D ? { target: TextureTarget.D2, side: 0 } : null;
+}
+
+/** Images of one level. */
+export const sidesOf = (target: TextureTarget | null): number => target === TextureTarget.CUBE ? CUBE_SIDES : 1;
 
 export interface GLTextureImage {
     readonly width: number;
     readonly height: number;
     /** What the program asked for: it decides which components a sample has. */
     readonly internalFormat: number;
-    /** RGBA8, null when only the renderer has it. */
+    readonly layout: TexelLayout;
+    /** Null when only the renderer has it. */
     data: Uint8Array | null;
     /** The renderer has not got `data` yet. */
     dirty: boolean;
@@ -33,7 +64,9 @@ export interface GLTextureParameters {
 
 export interface GLTextureObject extends GLTextureParameters {
     id: number;
-    /** By level. */
+    /** Null until the first bind decides it. */
+    target: TextureTarget | null;
+    /** Level by level, the sides of a cube one after the other. */
     images: (GLTextureImage | null)[];
     /** Another one for every change of an image or a parameter. */
     version: number;
@@ -44,9 +77,9 @@ let lastVersion = 0;
 /** For all textures together, because a deleted name comes back for another object. */
 export const nextTextureVersion = (): number => ++lastVersion;
 
-export function createTexture(id: number): GLTextureObject {
+export function createTexture(id: number, target: TextureTarget | null): GLTextureObject {
     return {
-        id, images: [], version: nextTextureVersion(),
+        id, target, images: [], version: nextTextureVersion(),
         wrapS: GL_REPEAT, wrapT: GL_REPEAT, minFilter: GL_NEAREST_MIPMAP_LINEAR, magFilter: GL_LINEAR, maxAnisotropy: 1,
         baseLevel: 0, maxLevel: 1000, minLod: -1000, maxLod: 1000,
     };
@@ -64,8 +97,8 @@ export function snapshotTexture(texture: GLTextureObject): GLTextureObject {
 
 /** Gives the images of a snapshot the texels that its reader still has. */
 export function keepTexels(snapshot: GLTextureObject, known: GLTextureObject | null | undefined): GLTextureObject {
-    snapshot.images.forEach((image, level) => {
-        const old = known?.images[level];
+    snapshot.images.forEach((image, index) => {
+        const old = known?.images[index];
         if (image && !image.data && old?.version === image.version) image.data = old.data;
     });
     return snapshot;
@@ -76,7 +109,7 @@ export function forgetTextures(textures: Iterable<GLTextureObject>): void {
     for (const texture of textures) {
         for (const image of texture.images) {
             if (!image) continue;
-            image.data ??= new Uint8Array(image.width * image.height * 4);
+            image.data ??= new Uint8Array(texelBytes(image.layout, image.width, image.height));
             image.dirty = true;
             image.version = nextTextureVersion();
         }
@@ -84,48 +117,65 @@ export function forgetTextures(textures: Iterable<GLTextureObject>): void {
     }
 }
 
-export function writeRectangle(image: Uint8Array, imageWidth: number, x: number, y: number, width: number, height: number, texels: Uint8Array): void {
-    for (let row = 0; row < height; row++) {
-        image.set(texels.subarray(row * width * 4, (row + 1) * width * 4), ((y + row) * imageWidth + x) * 4);
-    }
-}
-
 // ---- Levels
 
-/** The levels around the base level whose sizes follow each other: what one GPU texture holds. */
+/** The levels around the base level that fit each other: what one GPU texture holds. */
 export interface MipChain {
     /** The level of the largest image. */
     readonly first: number;
     readonly count: number;
     readonly width: number;
     readonly height: number;
+    readonly sides: number;
+    readonly layout: TexelLayout;
 }
 
-function follows(larger: GLTextureImage, smaller: GLTextureImage | null | undefined): smaller is GLTextureImage {
-    return !!smaller && larger.width + larger.height > 2
+/** The newest image of the level: while a cube gets sides of another size, the ones before them do not count. */
+function levelImage({ images, target }: GLTextureObject, level: number): GLTextureImage | null {
+    const sides = sidesOf(target);
+    let newest: GLTextureImage | null = null;
+    for (let i = Math.max(0, level * sides); i < (level + 1) * sides; i++) {
+        const image = images[i];
+        if (image && image.version > (newest?.version ?? 0)) newest = image;
+    }
+    return newest;
+}
+
+function follows(larger: GLTextureImage, smaller: GLTextureImage): boolean {
+    return larger.width + larger.height > 2 && larger.layout === smaller.layout
         && smaller.width === Math.max(1, larger.width >> 1) && smaller.height === Math.max(1, larger.height >> 1);
 }
 
-/** Null without an image at the base level. */
-export function mipChainOf({ images, baseLevel }: GLTextureObject): MipChain | null {
-    const base = images[baseLevel];
+/** Null without an image at the base level. `takesBlocks`: the GPU has formats for compressed textures. */
+export function mipChainOf(texture: GLTextureObject, takesBlocks: boolean): MipChain | null {
+    const base = levelImage(texture, texture.baseLevel);
     if (!base) return null;
-    let first = baseLevel, last = baseLevel;
-    for (let larger = images[first - 1]; larger && follows(larger, images[first]); larger = images[first - 1]) first--;
-    while (follows(images[last]!, images[last + 1])) last++;
-    const { width, height } = images[first]!;
-    return { first, count: last - first + 1, width, height };
+    let first = texture.baseLevel, last = first, largest = base, smallest = base;
+    for (let next = levelImage(texture, first - 1); next && follows(next, largest); next = levelImage(texture, first - 1)) { largest = next; first--; }
+    for (let next = levelImage(texture, last + 1); next && follows(smallest, next); next = levelImage(texture, last + 1)) { smallest = next; last++; }
+    const { width, height } = largest;
+    // WebGPU wants whole blocks in the largest image.
+    const asBrought = !isBlocks(largest.layout) || (takesBlocks && width % 4 === 0 && height % 4 === 0);
+    return { first, count: last - first + 1, width, height, sides: sidesOf(texture.target), layout: asBrought ? largest.layout : "rgba8unorm" };
 }
 
 export const sameChain = (a: MipChain, b: MipChain): boolean =>
-    a.first === b.first && a.count === b.count && a.width === b.width && a.height === b.height;
+    a.first === b.first && a.count === b.count && a.width === b.width && a.height === b.height && a.sides === b.sides && a.layout === b.layout;
+
+/** The place of an image in the GPU texture, numbered like the images; -1 without one or when it does not fit. */
+export function placeInChain({ first, count, width, height, sides, layout }: MipChain, index: number, image: GLTextureImage | null | undefined): number {
+    const level = Math.floor(index / sides) - first;
+    const fits = image && level >= 0 && level < count && image.width === Math.max(1, width >> level) && image.height === Math.max(1, height >> level)
+        && (layout === "rgba8unorm" || layout === image.layout);
+    return fits ? index - first * sides : -1;
+}
 
 /** The levels a sampler reads, counted from the first one of the chain; null when they are not all there. */
-export function levelsInUse({ baseLevel, maxLevel, minFilter }: GLTextureParameters, chain: MipChain): { base: number; count: number } | null {
-    const base = baseLevel - chain.first;
+export function levelsInUse({ baseLevel, maxLevel, minFilter, images }: GLTextureObject, chain: MipChain): { base: number; count: number } | null {
     if (baseLevel > maxLevel) return null;
-    if (minFilter === GL_NEAREST || minFilter === GL_LINEAR) return { base, count: 1 };
-    const size = Math.max(chain.width, chain.height) >> base;
-    const count = Math.min(maxLevel - baseLevel, Math.floor(Math.log2(Math.max(1, size)))) + 1;
-    return base + count > chain.count ? null : { base, count };
+    const base = baseLevel - chain.first, size = Math.max(chain.width, chain.height) >> base;
+    const count = minFilter === GL_NEAREST || minFilter === GL_LINEAR ? 1 : Math.min(maxLevel - baseLevel, Math.floor(Math.log2(Math.max(1, size)))) + 1;
+    if (base + count > chain.count) return null;
+    for (let i = baseLevel * chain.sides; i < (baseLevel + count) * chain.sides; i++) if (placeInChain(chain, i, images[i]) < 0) return null;
+    return { base, count };
 }

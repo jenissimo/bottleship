@@ -139,7 +139,7 @@ function executorProbe(dropDraw = false) {
     const encoder = { beginRenderPass() { return pass; }, finish() { return {}; } };
     const device = { limits: { maxTextureDimension2D: 8192 }, createCommandEncoder() { return encoder; } };
     const queue = { submit() { submits++; } };
-    const backend = { getDevice: () => device, getQueue: () => queue, getContext: () => ({ canvas: { width: 640, height: 480 }, getCurrentTexture: () => ({ createView: () => ({}) }) }), getFormat: () => 'bgra8unorm' };
+    const backend = { getDevice: () => device, getQueue: () => queue, getContext: () => ({ canvas: { width: 640, height: 480 }, getCurrentTexture: () => ({ createView: () => ({}) }) }), getFormat: () => 'bgra8unorm', supportsBC: () => true };
     const e = Object.assign(Object.create(OpenGLBackendExecutor.prototype), {
         backend, replacedTextures: [], offscreenView: {}, depthView: {}, uniformBuffer: {}, vertexBuffer: {},
         depthRangeMin: 0, depthRangeMax: 1, getDrawableSize: () => [640, 480], resolveRenderScale: () => 1,

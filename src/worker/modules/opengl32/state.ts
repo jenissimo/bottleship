@@ -63,7 +63,7 @@ import { Mem } from "../../core/memory/mem-accessor";
 import { isValidAddress } from "../../core/memory/address-guard";
 import { bitsToF32, bitsToF64 } from "./by-value";
 import { convertPixelsToRGBA8 } from "./texture";
-import { createTexture } from "./texture-object";
+import { createTexture, TextureTarget } from "./texture-object";
 import { createSelectionExports, setClipPlane, insideUserClipPlanes, selectionDepth } from "./selection";
 import { arenaReserve } from "./immediate";
 import { beforeImmediateMaterialChange, afterImmediateMaterialChange } from "./lighting";
@@ -836,7 +836,7 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
             const DRAWPIXELS_TEX_ID = 0x7FFFFF00;
             let tex = ctx.textures.get(DRAWPIXELS_TEX_ID);
             if (!tex) {
-                tex = Object.assign(createTexture(DRAWPIXELS_TEX_ID), { wrapS: GL_CLAMP_TO_EDGE, wrapT: GL_CLAMP_TO_EDGE, minFilter: GL_LINEAR });
+                tex = Object.assign(createTexture(DRAWPIXELS_TEX_ID, TextureTarget.D2), { wrapS: GL_CLAMP_TO_EDGE, wrapT: GL_CLAMP_TO_EDGE, minFilter: GL_LINEAR });
                 ctx.textures.set(DRAWPIXELS_TEX_ID, tex);
             }
             ctx.commands.textureChanges.setImage(tex, 0, { width, height, internalFormat: GL_RGBA, data: rgba });

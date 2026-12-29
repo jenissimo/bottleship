@@ -55,9 +55,16 @@ const FUNCTION_VERSIONS: ReadonlyMap<string, number> = new Map(Object.entries(OP
 
 const functionsOf = ({ functions }: Extension): string[] => functions?.split(" ") ?? [];
 
-/** Names with a suffix, the extension that brings each and the function behind it. @transient(constant, derived from the table) */
-const SUFFIXED: ReadonlyMap<string, readonly [extension: string, name: string]> = new Map(Object.entries(EXTENSIONS).flatMap(([extension, content]) =>
-    content.suffix ? functionsOf(content).map(name => [name + content.suffix, [extension, name]] as const) : []));
+/** Generic attributes under the names of GL_ARB_vertex_program and GL_ARB_vertex_shader. Drivers give these out
+ *  with OpenGL 2.0, and programs that draw with GLSL call them without looking for either extension. */
+const ATTRIBUTE_FUNCTIONS = Object.values(OPENGL_FUNCTIONS[20]).flatMap(names => names.split(" ")).filter(name => name.includes("VertexAttrib"));
+
+/** Names with a suffix, the extension that brings each ("" for none) and the function behind it. @transient(constant, derived from the tables) */
+const SUFFIXED: ReadonlyMap<string, readonly [extension: string, name: string]> = new Map([
+    ...ATTRIBUTE_FUNCTIONS.map(name => [`${name}ARB`, ["", name]] as const),
+    ...Object.entries(EXTENSIONS).flatMap(([extension, content]) =>
+        content.suffix ? functionsOf(content).map(name => [name + content.suffix, [extension, name]] as const) : []),
+]);
 
 /** What a context of this version and with these limits names. */
 export function extensionsOfVersion(version: number, limits: Readonly<Record<number, readonly number[]>>): string[] {

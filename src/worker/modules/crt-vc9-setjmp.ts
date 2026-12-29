@@ -52,6 +52,8 @@ export function registerVc9SetjmpExports(exports: Record<string, ThunkImplementa
         return 0;
     };
 
+    exports["_setjmp"] = exports["_setjmp3"]; // without the unwind data of a C++ frame
+
     exports["longjmp"] = (_ctx, _mem, args): ThunkResult | number => {
         const buf = args[0] ?? 0;
         if (!buf) return 0;

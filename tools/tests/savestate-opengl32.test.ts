@@ -101,8 +101,21 @@ function withoutObjects(context: Record<string, SaveValue>): void {
     Object.assign(context, { vertexArray, normalArray, colorArray, texCoordArrays });
 }
 
+/** Takes a saved context back to the time when every texture was 2D and RGBA8. */
+function withSingleTarget(context: Record<string, SaveValue>): void {
+    for (const unit of context.textureUnits as unknown as Record<string, SaveValue>[]) {
+        unit.boundTexture = (unit.bound as number[])[0];
+        delete unit.bound;
+    }
+    for (const [, texture] of context.textures as unknown as [number, Record<string, SaveValue>][]) {
+        delete texture.target;
+        for (const image of texture.images as Record<string, SaveValue>[]) delete image?.layout;
+    }
+}
+
 /** Takes a saved context back to the time when a texture was one image. */
 function withSingleImages(context: Record<string, SaveValue>): void {
+    withSingleTarget(context);
     for (const [, texture] of context.textures as unknown as [number, Record<string, SaveValue>][]) {
         const [image] = texture.images as Record<string, SaveValue>[];
         for (const name of ["images", "baseLevel", "maxLevel", "minLod", "maxLod"]) delete texture[name];
@@ -681,14 +694,45 @@ describe("opengl32 savestate participant", () => {
         restoreInto(restored, migration.migrate(old as unknown as SaveValue), graph);
         const texture = restored.ctx.textures.get(1)!;
         expect(texture.images).toMatchObject([{ width: 4, height: 4, internalFormat: GL_RGBA, dirty: true }]);
-        expect(levelsInUse(texture, mipChainOf(texture)!)).toEqual({ base: 0, count: 1 });
+        expect(levelsInUse(texture, mipChainOf(texture, true)!)).toEqual({ base: 0, count: 1 });
         expect(restored.ctx.textures.get(2)).toMatchObject({ images: [], maxLevel: 1000 });
     });
 
-    test("the schema is version 11 with a pinned hash", () => {
+    test("a version 11 save has 2D textures only, and names that can still become anything", () => {
         const r = makeRig();
-        expect(r.participant.version).toBe(11);
-        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 11, schemaHash: "f314dee905f5052d" });
+        r.call("glGenTextures", 2, PIX);
+        r.call("glActiveTexture", 0x84C1);
+        r.call("glBindTexture", GL_TEXTURE_2D, 5);
+        r.call("glBindTexture", GL_TEXTURE_2D, 1);
+        r.call("glTexImage2D", GL_TEXTURE_2D, 0, GL_RGBA, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, PIX);
+        r.call("glBindTexture", GL_TEXTURE_2D, 5);
+        const { saved, graph } = capture(r);
+        const old = structuredClone(saved) as { context: Record<string, SaveValue> };
+        withSingleTarget(old.context);
+        const migration = savestateParticipants.migrationFor("opengl32", { version: 11, schemaHash: "f314dee905f5052d" })!;
+        const restored = makeRig();
+        restoreInto(restored, migration.migrate(old as unknown as SaveValue), graph);
+        expect([1, 2, 5].map(id => restored.ctx.textures.get(id)!.target)).toEqual([0, null, 0]);
+        expect(bytes(capture(restored).saved)).toBe(bytes(saved));
+    });
+
+    test("blocks and the sides of a cube survive", () => {
+        const r = makeRig(), GL_TEXTURE_CUBE_MAP = 0x8513, DXT1 = 0x83F1;
+        for (let i = 0; i < 8; i++) r.mem[PIX + i] = i + 1;
+        r.call("glBindTexture", GL_TEXTURE_CUBE_MAP, 3);
+        for (let side = 0; side < 6; side++) r.call("glCompressedTexImage2D", GL_TEXTURE_CUBE_MAP + 2 + side, 0, DXT1, 4, 4, 0, 8, PIX);
+        const { saved, graph } = capture(r), restored = makeRig();
+        restoreInto(restored, saved, graph);
+        const { target, images } = restored.ctx.textures.get(3)!;
+        expect([target, images.length, restored.ctx.textureUnits[0].bound]).toEqual([1, 6, [0, 3, 0, 0]]);
+        expect(images[5]).toMatchObject({ width: 4, internalFormat: DXT1, layout: "bc1-rgba-unorm", data: Uint8Array.of(1, 2, 3, 4, 5, 6, 7, 8) });
+        expect(bytes(capture(restored).saved)).toBe(bytes(saved));
+    });
+
+    test("the schema is version 12 with a pinned hash", () => {
+        const r = makeRig();
+        expect(r.participant.version).toBe(12);
+        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 12, schemaHash: "dcdaf96f8bb64f75" });
     });
 });
 

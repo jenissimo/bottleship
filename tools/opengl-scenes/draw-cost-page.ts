@@ -116,7 +116,7 @@ async function run(): Promise<string[]> {
     const device = await (await navigator.gpu.requestAdapter())!.requestDevice();
     const context = new OffscreenCanvas(SIZE, SIZE).getContext("webgpu")!;
     context.configure({ device, format: "bgra8unorm" });
-    const backend = { getDevice: () => device, getContext: () => context, getQueue: () => device.queue, getFormat: () => "bgra8unorm" } as unknown as WebGPUBackend;
+    const backend = { getDevice: () => device, getContext: () => context, getQueue: () => device.queue, getFormat: () => "bgra8unorm", supportsBC: () => false } as unknown as WebGPUBackend;
     device.pushErrorScope("validation");
     const lines: string[] = [];
     for (const kind of KINDS) {

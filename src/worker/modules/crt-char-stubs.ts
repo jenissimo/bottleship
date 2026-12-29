@@ -34,7 +34,7 @@ export const CRT_CHAR_STUB_EXPORTS: ReadonlyMap<string, CrtCharStubName> = new M
     ...(Object.keys(CTYPE_MASK) as CrtCharStubName[]).map((name) => [name, name] as const),
     ['abs', 'abs'], ['labs', 'abs'],
     ['strspn', 'strspn'], ['strcspn', 'strcspn'], ['strpbrk', 'strpbrk'],
-    ['_setjmp3', 'setjmp'],
+    ['_setjmp3', 'setjmp'], ['_setjmp', 'setjmp'],
     ['_errno', 'errno'], ['__doserrno', 'doserrno'],
 ]);
 

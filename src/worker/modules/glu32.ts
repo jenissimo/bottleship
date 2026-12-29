@@ -15,11 +15,11 @@ import { Mem } from "../core/memory/mem-accessor";
 import { System } from "../core/system";
 import type { OpenGL32 } from "./opengl32";
 import { bitsToF64, pushF64 } from "./opengl32/by-value";
-import { GL_TEXTURE_2D } from "./opengl32/constants";
 import { maxTextureSize } from "./opengl32/capabilities";
 import { boundTextureStorageId, mat4Multiply } from "./opengl32/context";
 import { halveTexels, scaleTexels } from "./opengl32/mipmaps";
 import { applyInternalFormatComponents, convertPixelsToRGBA8, resolveTexImage2DInternalFormat, textureObject } from "./opengl32/texture";
+import { imageTargetOf, sidesOf } from "./opengl32/texture-object";
 
 // ---- f64 argument reader (each double = 2 DWORD slots in stdcall) ----
 
@@ -265,7 +265,7 @@ export class Glu32 implements IModule {
         // int gluBuild2DMipmaps(GLenum target, GLint internalFormat, GLsizei width, GLsizei height,
         //                       GLenum format, GLenum type, const void* data)
         this.exports["gluBuild2DMipmaps"] = (_ctx, _mem, args) => {
-            const target = args[0] >>> 0;
+            const place = imageTargetOf(args[0] >>> 0);
             const internalFormat = resolveTexImage2DInternalFormat(args[1] | 0);
             const width = args[2] | 0;
             const height = args[3] | 0;
@@ -273,7 +273,7 @@ export class Glu32 implements IModule {
             const type = args[5] >>> 0;
             const dataPtr = args[6] >>> 0;
 
-            if (target !== GL_TEXTURE_2D || dataPtr === 0) return 0;
+            if (!place || dataPtr === 0) return 0;
             if (width < 1 || height < 1) return GLU_INVALID_VALUE;
 
             const gl32 = process.getModule("opengl32") as OpenGL32 | undefined;
@@ -287,9 +287,10 @@ export class Glu32 implements IModule {
             let w = nearestTextureSize(width, largest), h = nearestTextureSize(height, largest);
             if (w !== width || h !== height) texels = scaleTexels(texels, width, height, w, h);
 
-            const texture = textureObject(ctx, boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit]));
+            const { target, side } = place, sides = sidesOf(target);
+            const texture = textureObject(ctx, boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit], target), target);
             for (let level = 0; ; level++) {
-                ctx.commands.textureChanges.setImage(texture, level, { width: w, height: h, internalFormat, data: texels });
+                ctx.commands.textureChanges.setImage(texture, level * sides + side, { width: w, height: h, internalFormat, data: texels });
                 if (w === 1 && h === 1) break;
                 texels = halveTexels(texels, w, h);
                 w = Math.max(1, w >> 1);

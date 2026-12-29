@@ -1108,6 +1108,11 @@ const _ctype1LUT: Uint16Array = (() => {
         if (c < 0x20 || c === 0x7F) v |= 0x0020;  // C1_CNTRL
         if ((c >= 0x21 && c <= 0x2F) || (c >= 0x3A && c <= 0x40) ||
             (c >= 0x5B && c <= 0x60) || (c >= 0x7B && c <= 0x7E)) v |= 0x0010; // C1_PUNCT
+        // Latin-1 supplement (0x80-0xBF and the two signs among the letters)
+        if (c >= 0x80 && c <= 0x9F) v |= 0x0020; // C1_CNTRL
+        if (c === 0xA0) v |= 0x0048;
+        if ((c >= 0xA1 && c <= 0xBF) || c === 0xD7 || c === 0xF7) v |= 0x0010;
+        if (c === 0xB2 || c === 0xB3 || c === 0xB9) v |= 0x0004; // superscript digits
         // Latin-1 supplement (0xC0-0xFF)
         if ((c >= 0xC0 && c <= 0xD6) || (c >= 0xD8 && c <= 0xDE)) v |= 0x0101; // C1_UPPER
         if ((c >= 0xE0 && c <= 0xF6) || (c >= 0xF8 && c <= 0xFF) || c === 0xDF) v |= 0x0102; // C1_LOWER
@@ -1118,6 +1123,9 @@ const _ctype1LUT: Uint16Array = (() => {
     }
     return t;
 })();
+
+/** The CT_CTYPE1 bits of a UTF-16 unit. */
+export const characterType = (unit: number): number => _ctype1LUT[unit & 0xffff]!;
 
 /**
  * GetStringTypeW: one WORD of CT_CTYPE1/2/3 bits per source character; -1 counts through

@@ -6,7 +6,7 @@
 import type { ThunkImplementation, X86Context } from "../core/thunking/thunk-dispatcher";
 import { EmulatorConfig, getCodePageDecoder } from "../core/emulator-config-manager";
 import { type ArrayVaListReader, formatCLazy, variadicArgs, VaListReader } from "./crt-format";
-import { CrtReadFault, readCrtWString, withCrtReadFault } from "./crt-checked-strings";
+import { CrtAccessFault, readCrtWString, withCrtAccessFault } from "./crt-checked-strings";
 import { readCrtUint8 } from "./crt-guest-access";
 import { clearCrtText, NARROW, readCrtCString, WIDE, writeCrtText, type CrtText } from "./crt-text";
 
@@ -43,7 +43,7 @@ export function registerCrtBoundedFormatExports(exports: Record<string, ThunkImp
         vaList ? new VaListReader((a[index] ?? 0) >>> 0) : variadicArgs(ctx, a, index);
 
     // (buffer, size, [count,] format, ...): `count` limits the output below the size of the buffer.
-    const secure = (form: CrtText, counted: boolean, vaList: boolean) => withCrtReadFault((ctx, mem, a) => {
+    const secure = (form: CrtText, counted: boolean, vaList: boolean) => withCrtAccessFault((ctx, mem, a) => {
         const dst = (a[0] ?? 0) >>> 0;
         const size = (a[1] ?? 0) >>> 0;
         const count = counted ? (a[2] ?? 0) >>> 0 : size;
@@ -71,7 +71,7 @@ export function registerCrtBoundedFormatExports(exports: Record<string, ThunkImp
     });
 
     // (buffer, count, format, [locale,] va_list): `count` includes the terminator, always written.
-    const conforming = (vaIndex: number) => withCrtReadFault((ctx, mem, a) => {
+    const conforming = (vaIndex: number) => withCrtAccessFault((ctx, mem, a) => {
         const dst = (a[0] ?? 0) >>> 0, count = (a[1] ?? 0) >>> 0, fmt = (a[2] ?? 0) >>> 0;
         if (!fmt || (!dst && count)) { host.setErrno(EINVAL); return -1; }
         const units = formatUnits(WIDE, WIDE.read(fmt, MAX_FORMAT), argsFrom(ctx, a, vaIndex, true));
@@ -83,7 +83,7 @@ export function registerCrtBoundedFormatExports(exports: Record<string, ThunkImp
     });
 
     // (format, ...): the length the output would have.
-    const measure = (form: CrtText, vaList: boolean) => withCrtReadFault((ctx, _mem, a) => {
+    const measure = (form: CrtText, vaList: boolean) => withCrtAccessFault((ctx, _mem, a) => {
         const fmt = (a[0] ?? 0) >>> 0;
         if (!fmt) { host.setErrno(EINVAL); return -1; }
         return formatUnits(form, form.read(fmt, MAX_FORMAT), argsFrom(ctx, a, 1, vaList)).length;
@@ -118,7 +118,7 @@ function readCrtFormatString(ptr: number, wide: boolean, precision: number | nul
     let text = "";
     for (let i = 0; i < 0x100000; i++) {
         const address = ptr + i, value = readCrtUint8(address);
-        if (value === null) throw new CrtReadFault(address);
+        if (value === null) throw new CrtAccessFault(address);
         if (value === 0) return (text + (decoder?.decode() ?? "")).slice(0, precision);
         byte[0] = value;
         text += decoder ? decoder.decode(byte, {stream: true}) : codepage.decode(byte);

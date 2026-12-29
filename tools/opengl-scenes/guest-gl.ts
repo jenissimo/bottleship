@@ -39,6 +39,7 @@ export function referenceGL(): SceneGL {
     const gl = new OffscreenCanvas(SIZE, SIZE).getContext("webgl2", {
         alpha: true, depth: true, stencil: true, antialias: false, premultipliedAlpha: false, preserveDrawingBuffer: true,
     })!;
+    gl.getExtension("WEBGL_compressed_texture_s3tc");
     const extras: SceneExtras = {
         program(vertex, fragment, attributes = {}) {
             const program = gl.createProgram()!;
@@ -94,7 +95,8 @@ export interface Guest {
     batchBytes(): number;
     /** Waits for the renderer's answers to every batch so far. */
     answered(): Promise<unknown>;
-    finish(): Promise<{ pixels: Uint8Array; lost: number; draws: number; encoded: number }>;
+    /** `lost` counts frames without their objects, `lostTextures` those without texels. */
+    finish(): Promise<{ pixels: Uint8Array; lost: number; lostTextures: number; draws: number; encoded: number }>;
 }
 
 export function guestGL(backend: WebGPUBackend, kind: ExecutorKind): Guest {
@@ -109,14 +111,14 @@ export function guestGL(backend: WebGPUBackend, kind: ExecutorKind): Guest {
     EmulatorConfig.getInstance().quality.internalScale = kind === "scaled" ? 2 : 1;
     const ctx = rig.context();
     const audit: GLWorkExecutorAudit = { encodedDraws: 0, encodedVertices: 0, submissions: 0, fallback: false };
-    let client = CLIENT, lost = 0, draws = 0, encoded = 0;
+    let client = CLIENT, lost = 0, lostTextures = 0, draws = 0, encoded = 0;
     const pending: Promise<unknown>[] = [];
 
     const createExecutor = () => {
         const executor = kind === "packet" ? new OpenGLRemoteExecutor(backend, Promise.resolve(null), () => true) : new OpenGLBackendExecutor(backend);
         executor.setDrawableSize(SIZE, SIZE);
         executor.onObjectsLost = () => { lost++; ctx.frame.forget(); };
-        executor.onTexturesLost = () => forgetTextures(ctx.textures.values());
+        executor.onTexturesLost = () => { lostTextures++; forgetTextures(ctx.textures.values()); };
         ctx.executor = executor;
         return executor;
     };
@@ -194,6 +196,10 @@ export function guestGL(backend: WebGPUBackend, kind: ExecutorKind): Guest {
             call("glTexImage2D", target, level, internal, width, height, border, format, type, data ? store(data) : 0),
         texSubImage2D: (target: number, level: number, x: number, y: number, width: number, height: number, format: number, type: number, data: Data) =>
             call("glTexSubImage2D", target, level, x, y, width, height, format, type, put(data)),
+        compressedTexImage2D: (target: number, level: number, format: number, width: number, height: number, border: number, data: Data) =>
+            call("glCompressedTexImage2D", target, level, format, width, height, border, data.byteLength, put(data)),
+        compressedTexSubImage2D: (target: number, level: number, x: number, y: number, width: number, height: number, format: number, data: Data) =>
+            call("glCompressedTexSubImage2D", target, level, x, y, width, height, format, data.byteLength, put(data)),
         getUniformLocation: (program: number, name: string) => call("glGetUniformLocation", program, writeText(name)) | 0,
         getAttribLocation: (program: number, name: string) => call("glGetAttribLocation", program, writeText(name)) | 0,
         getUniformBlockIndex: (program: number, name: string) => call("glGetUniformBlockIndex", program, writeText(name)),
@@ -229,7 +235,7 @@ export function guestGL(backend: WebGPUBackend, kind: ExecutorKind): Guest {
             const pixels = await last.readPixels(0, 0, SIZE, SIZE);
             last.destroy();
             if (!pixels) throw new Error("no pixels");
-            return { pixels, lost, draws, encoded };
+            return { pixels, lost, lostTextures, draws, encoded };
         },
     };
 }

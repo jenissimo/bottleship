@@ -404,6 +404,7 @@ export const GL_PROXY_TEXTURE_2D = 0x8064;
 
 export const GL_TEXTURE_BINDING_1D = 0x8068;
 export const GL_TEXTURE_BINDING_2D = 0x8069;
+export const GL_TEXTURE_BINDING_3D = 0x806A;
 export const GL_ALPHA4 = 0x803B;
 export const GL_ALPHA8 = 0x803C;
 export const GL_ALPHA12 = 0x803D;
@@ -528,6 +529,10 @@ export const GL_ALPHA_SCALE = 0x0D1C;
 
 // Cube map
 export const GL_TEXTURE_CUBE_MAP = 0x8513;
+export const GL_TEXTURE_BINDING_CUBE_MAP = 0x8514;
+export const GL_TEXTURE_CUBE_MAP_POSITIVE_X = 0x8515;
+export const GL_PROXY_TEXTURE_CUBE_MAP = 0x851B;
+export const GL_MAX_CUBE_MAP_TEXTURE_SIZE = 0x851C;
 export const GL_NORMAL_MAP = 0x8511;
 export const GL_REFLECTION_MAP = 0x8512;
 

@@ -1,7 +1,5 @@
 /**
- * CRT string search/compare/case functions (strstr, strpbrk, strncmp, _strupr,
- * strtok, memcmp). Host supplies readCString / compareCString; strtok's saved
- * pointer lives here (single-stream static in C; one Msvcrt instance).
+ * CRT string search/compare/case functions (strstr, strncmp, _strupr, memcmp).
  */
 import { ThunkImplementation } from '../core/thunking/thunk-dispatcher';
 import { Mem } from '../core/memory/mem-accessor';
@@ -14,35 +12,14 @@ const EINVAL = 22;
 
 export interface CrtStringHost {
     setErrno(code: number): void;
-    readCString(ptr: number, maxLen: number): string;
     compareCString(aPtr: number, bPtr: number, ignoreCase: boolean, max: number): number;
 }
 
-export interface CrtStringState {
-    strtok(): number;
-    restoreStrtok(ptr: number): void;
-}
-
-export function registerCrtStringExports(exports: Record<string, ThunkImplementation>, host: CrtStringHost): CrtStringState {
-    let strtokPtr = 0; // static state for strtok
-
+export function registerCrtStringExports(exports: Record<string, ThunkImplementation>, host: CrtStringHost): void {
     exports["strstr"] = (_c, _m, a) => {
         const haystack = a[0] ?? 0, needle = a[1] ?? 0;
         if (!haystack || !needle) return 0;
         return findString(haystack, needle, false);
-    };
-
-    exports["strpbrk"] = (_c, _m, a) => {
-        const str = a[0] ?? 0, charset = a[1] ?? 0;
-        if (!str || !charset) return 0;
-        const s = host.readCString(str, 0x100000);
-        const chars = host.readCString(charset, 256);
-        for (let i = 0; i < s.length; i++) {
-            if (chars.includes(s[i])) {
-                return (str + i) >>> 0;
-            }
-        }
-        return 0;
     };
 
     exports["strncmp"] = (_c, _m, a) =>
@@ -94,38 +71,6 @@ export function registerCrtStringExports(exports: Record<string, ThunkImplementa
         return ptr >>> 0;
     };
 
-    exports["strtok"] = (_c, _m, a) => {
-        const strPtr = a[0] ?? 0, delimPtr = a[1] ?? 0;
-        if (!delimPtr) return 0;
-        const delims = host.readCString(delimPtr, 256);
-        // If strPtr is non-null, start a new tokenization
-        if (strPtr) strtokPtr = strPtr;
-        if (!strtokPtr) return 0;
-
-        // Skip leading delimiters
-        let pos = strtokPtr;
-        while (true) {
-            const c = Mem.readUint8(pos);
-            if (c === null || c === 0) { strtokPtr = 0; return 0; }
-            if (!delims.includes(String.fromCharCode(c))) break;
-            pos++;
-        }
-
-        // Find end of token
-        const tokenStart = pos;
-        while (true) {
-            const c = Mem.readUint8(pos);
-            if (c === null || c === 0) { strtokPtr = 0; break; }
-            if (delims.includes(String.fromCharCode(c))) {
-                Mem.writeBytes(pos, new Uint8Array([0])); // null-terminate
-                strtokPtr = pos + 1;
-                break;
-            }
-            pos++;
-        }
-        return tokenStart >>> 0;
-    };
-
     exports["memcmp"] = (_c, _m, a) => {
         const aPtr = a[0] ?? 0, bPtr = a[1] ?? 0, n = (a[2] ?? 0) >>> 0;
         if (!aPtr || !bPtr || n === 0) return 0;
@@ -151,6 +96,4 @@ export function registerCrtStringExports(exports: Record<string, ThunkImplementa
         return 0;
     };
     exports["_memicmp_l"] = exports["_memicmp"];
-
-    return { strtok: () => strtokPtr, restoreStrtok: (ptr) => { strtokPtr = ptr >>> 0; } };
 }
