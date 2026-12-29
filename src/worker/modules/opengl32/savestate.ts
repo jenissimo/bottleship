@@ -15,6 +15,7 @@ import {
 import type { TexelLayout } from "./texel-layout";
 import { createTexture, nextTextureVersion, TextureTarget, textureTargetOf, type GLTextureImage, type GLTextureObject, type GLTextureParameters } from "./texture-object";
 import type { GLCvaAttrib, GLCvaState } from "./client-arrays";
+import { floatsPerVertex, resumePrimitive } from "./immediate";
 import { prebakeDisplayList } from "./lists";
 import { captureImmediateMaterials, restoreImmediateMaterials, resetImmediateMaterials, type ImmediateMaterialSnapshot } from "./lighting";
 import { resetWglState, type WGLContextBinding, type WglContextEntry, type WglState } from "./wgl";
@@ -150,6 +151,7 @@ export const OPENGL_CONTEXT_FIELDS = {
     immediateFlatBuf: "save",
     immediateFlatCount: "save",
     immediatePrimMode: "save",
+    immediateProgram: "derive",
     currentColor: "save",
     currentNormal: "save",
     currentTexCoord: "save",
@@ -744,7 +746,7 @@ function encodeArena(ctx: OpenGLContext, io: Io): SaveValue {
 
 function encodeImmediate(ctx: OpenGLContext, io: Io): SaveValue {
     if (!ctx.immediateMode && ctx.immediateFlatCount === 0) return null;
-    const floats = ctx.immediateFlatCount * VERT_FLOATS;
+    const floats = ctx.immediateFlatCount * floatsPerVertex(ctx);
     return floats > 0 ? io.blob(ownedBytes(ctx.immediateFlatBuf.subarray(0, floats))) : null;
 }
 
@@ -862,6 +864,7 @@ export function restoreOpenGL(
     resetImmediateMaterials(ctx);
     resetWglState(wgl);
     const target = ctx as unknown as Record<string, unknown>;
+    let immediateFloats = 0;
     for (const key of Object.keys(OPENGL_CONTEXT_FIELDS) as (keyof typeof OPENGL_CONTEXT_FIELDS)[]) {
         if (OPENGL_CONTEXT_FIELDS[key] !== "save") continue;
         const saved = state.context[key];
@@ -904,6 +907,7 @@ export function restoreOpenGL(
                 const floats = new Float32Array(bytes.buffer, 0, bytes.byteLength >> 2);
                 if (floats.length > ctx.immediateFlatBuf.length) ctx.immediateFlatBuf = new Float32Array(floats.length * 2);
                 ctx.immediateFlatBuf.set(floats);
+                immediateFloats = floats.length;
                 break;
             }
             default: {
@@ -924,6 +928,7 @@ export function restoreOpenGL(
     restoreGluState(state.glu);
     if (state.immediateMaterials === undefined) throw new Error("opengl32: the saved state has no immediateMaterials");
     restoreImmediateMaterials(ctx, state.immediateMaterials);
+    resumePrimitive(ctx, immediateFloats);
 
     const render = System.getInstance().services.render;
     if (state.presenterActive && state.gamma !== undefined) {

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { VERT_FLOATS } from "../../src/worker/modules/opengl32/context";
 import { prebakeDisplayList } from "../../src/worker/modules/opengl32/lists";
 import { openGLRig } from "./helpers/opengl-rig";
 import { preserveMemBinding } from "./helpers/scoped-process-state";
@@ -253,20 +254,34 @@ describe("glPushAttrib", () => {
         expect(color()).toEqual([1, 1, 1, 1]);
     });
 
-    test("a list whose glPopAttrib takes what was saved outside of it is not baked", () => {
-        const bakes = (...calls: [string, ...number[]][]) => {
+    test("a list whose glPopAttrib takes what was saved outside of it draws like its commands", () => {
+        const LIT = 0x0B50, colors = (listed: boolean) => {
             const r = openGLRig();
-            r.call("glNewList", 1, COMPILE);
-            for (const [name, ...args] of calls) r.call(name, ...args);
-            for (const _ of [0, 1]) {
+            const triangle = () => {
                 r.call("glBegin", 4);
                 for (let i = 0; i < 3; i++) r.call("glVertex2f", bits(i & 1), bits(i >> 1));
                 r.call("glEnd");
+            };
+            r.call("glEnable", LIT);
+            r.call("glMaterialfv", 0x0408, 0x1600, vector(r, 0, 0, 0.5, 1));
+            r.call("glPushAttrib", -1);
+            r.call("glDisable", LIT);
+            r.call("glColor3f", bits(0.25), 0, 0);
+            if (listed) r.call("glNewList", 1, COMPILE);
+            triangle();
+            r.call("glPopAttrib");
+            triangle();
+            if (listed) {
+                r.call("glEndList");
+                expect(prebakeDisplayList(r.context().displayLists.get(1)!.commands)).not.toBeNull();
+                r.call("glCallList", 1);
             }
-            r.call("glEndList");
-            return prebakeDisplayList(r.context().displayLists.get(1)!.commands) !== null;
+            const { data, used } = r.context().vertArena;
+            return Array.from({ length: used / VERT_FLOATS }, (_, i) => [...data.subarray(i * VERT_FLOATS + 4, i * VERT_FLOATS + 7)].map(value => +value.toFixed(3)));
         };
-        expect([bakes(["glPushAttrib", -1], ["glPopAttrib"]), bakes(["glPopAttrib"]), bakes(["glPushAttrib", 1], ["glPopAttrib"], ["glPopAttrib"])]).toEqual([true, false, false]);
+        const [first, , , second] = colors(false);
+        expect([first[0], first[2], second[2] - first[2] >= 0.5]).toEqual([0.25, 0, true]);
+        expect(colors(true)).toEqual(colors(false));
     });
 });
 

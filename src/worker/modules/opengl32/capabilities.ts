@@ -9,7 +9,7 @@
 import { opengl32Module } from "../../api/opengl32.api";
 import { openglIcdModule } from "../../api/openglicd.api";
 import type { ModuleDescriptor } from "../../api/types";
-import { driverFunctionOf, extensionsOfVersion, GL_MAX_TEXTURE_MAX_ANISOTROPY } from "./extensions";
+import { ASSEMBLY_EXTENSIONS, driverFunctionOf, extensionsOfVersion, GL_MAX_TEXTURE_MAX_ANISOTROPY } from "./extensions";
 import type { OpenGLContext } from "./context";
 import { DEFAULT_LIMITS } from "./glsl/builtins";
 import {
@@ -94,16 +94,33 @@ const LEGACY_EXTENSIONS = [
     "GL_EXT_texture_compression_latc",
 ] as const;
 
+/** Units of the fixed functions where they run as programs. */
+const PROGRAM_TEXTURE_UNITS = 4;
+
 const NEWER_LIMITS: GLCapabilities["limits"] = {
     ...LEGACY_LIMITS, ...SHADER_LIMITS,
+    [GL_MAX_TEXTURE_UNITS]: [PROGRAM_TEXTURE_UNITS],
     [GL_MAX_TEXTURE_MAX_ANISOTROPY]: [16],
     [GL_MAX_TEXTURE_LOD_BIAS]: [15],
     [GL_MAX_CUBE_MAP_TEXTURE_SIZE]: [MAX_TEXTURE_SIZE],
     0x9111: [0x7FFFFFFF], // GL_MAX_SERVER_WAIT_TIMEOUT, in nanoseconds
 };
 
+/** Cube maps are part of 1.3, but the fixed functions have them only as programs. */
+const PLAIN_PROGRAM_LIMITS: GLCapabilities["limits"] = {
+    ...LEGACY_LIMITS,
+    [GL_MAX_TEXTURE_UNITS]: [PROGRAM_TEXTURE_UNITS],
+    [GL_MAX_CUBE_MAP_TEXTURE_SIZE]: [MAX_TEXTURE_SIZE],
+    // GL_MAX_VERTEX_ATTRIBS, TEXTURE_IMAGE_UNITS, TEXTURE_COORDS
+    0x8869: [MaxVertexAttribs], 0x8872: [MaxTextureImageUnits], 0x8871: [MaxTextureCoords],
+};
+
 const CAPABILITIES = {
     "1.3": { version: 13, versionString: "1.3.0", shadingLanguage: null, extensions: LEGACY_EXTENSIONS, limits: LEGACY_LIMITS, assemblyPrograms: false },
+    "1.3 with programs": {
+        version: 13, versionString: "1.3.0", shadingLanguage: null,
+        extensions: [...LEGACY_EXTENSIONS, ...extensionsOfVersion(13, PLAIN_PROGRAM_LIMITS)], limits: PLAIN_PROGRAM_LIMITS, assemblyPrograms: true,
+    },
     "3.2": {
         version: 32, versionString: "3.2.0", shadingLanguage: "1.50",
         extensions: [...LEGACY_EXTENSIONS, ...extensionsOfVersion(32, NEWER_LIMITS)], limits: NEWER_LIMITS, assemblyPrograms: true,
@@ -140,14 +157,14 @@ export const maxTextureSize = (ctx: OpenGLContext): number => limitOf(ctx, GL_MA
 
 /** Texture units that glActiveTexture reaches. */
 export function textureUnitsOf(offer: GLContextOffer): number {
-    const { limits, shadingLanguage } = capabilitiesOf(offer);
-    return shadingLanguage ? MaxCombinedTextureImageUnits : limits[GL_MAX_TEXTURE_UNITS][0];
+    const { limits, shadingLanguage, assemblyPrograms } = capabilitiesOf(offer);
+    return shadingLanguage ? MaxCombinedTextureImageUnits : assemblyPrograms ? MaxTextureImageUnits : limits[GL_MAX_TEXTURE_UNITS][0];
 }
 
 /** Sets of texture coordinates that glClientActiveTexture and glMultiTexCoord* reach. */
 export function textureCoordinatesOf(offer: GLContextOffer): number {
-    const { limits, shadingLanguage } = capabilitiesOf(offer);
-    return shadingLanguage ? MaxTextureCoords : limits[GL_MAX_TEXTURE_UNITS][0];
+    const { limits, shadingLanguage, assemblyPrograms } = capabilitiesOf(offer);
+    return shadingLanguage || assemblyPrograms ? MaxTextureCoords : limits[GL_MAX_TEXTURE_UNITS][0];
 }
 
 /** They work next to the fixed functions, which the core profile does not have. */
@@ -155,13 +172,16 @@ export const hasAssemblyPrograms = (offer: GLContextOffer): boolean =>
     capabilitiesOf(offer).assemblyPrograms && offer.profile !== GL_CONTEXT_CORE_PROFILE_BIT;
 
 export function extensionsOf(offer: GLContextOffer): readonly string[] {
-    const { extensions } = capabilitiesOf(offer);
-    return offer.profile === GL_CONTEXT_COMPATIBILITY_PROFILE_BIT ? [...extensions, "GL_ARB_compatibility"] : extensions;
+    const names: string[] = [...capabilitiesOf(offer).extensions];
+    if (hasAssemblyPrograms(offer)) names.push(...ASSEMBLY_EXTENSIONS);
+    if (offer.profile === GL_CONTEXT_COMPATIBILITY_PROFILE_BIT) names.push("GL_ARB_compatibility");
+    return names;
 }
 
 // ---- Policy
 
 const PLAIN_OFFER: GLContextOffer = { set: "1.3", profile: 0, flags: 0 };
+const PLAIN_OFFER_WITH_PROGRAMS: GLContextOffer = { set: "1.3 with programs", profile: 0, flags: 0 };
 
 /** Development flag `__gl32Contexts`, until the 3.2 set has everything its version promises.
  *  Without it a program finds no way to ask for a newer context. */
@@ -170,9 +190,11 @@ export function newerContextsEnabled(): boolean {
 }
 
 /** The context of wglCreateContext. A driver gives its newest compatible version here; titles that
- *  read GL_VERSION to choose a renderer would change it, so raising this needs a run of the library. */
+ *  read GL_VERSION or the extensions to choose a renderer would change it, so raising this needs a run of
+ *  the library. The development flag `__glPlainPrograms` is for such a run: assembly programs, and the
+ *  fixed functions as programs. */
 export function plainContextOffer(): GLContextOffer {
-    return PLAIN_OFFER;
+    return (globalThis as { __glPlainPrograms?: boolean }).__glPlainPrograms ? PLAIN_OFFER_WITH_PROGRAMS : PLAIN_OFFER;
 }
 
 export interface ContextRequest {
@@ -202,7 +224,7 @@ export function requestedContextOffer(request: ContextRequest): GLContextOffer |
     if (minor < 0 || minor > (LAST_MINOR[major] ?? -1) || (forward && wanted < 30)) return ERROR_INVALID_VERSION_ARB;
     // Before 3.2 there are no profiles and the mask is ignored.
     if (wanted >= 32 && profile !== GL_CONTEXT_CORE_PROFILE_BIT && profile !== GL_CONTEXT_COMPATIBILITY_PROFILE_BIT) return ERROR_INVALID_PROFILE_ARB;
-    if (wanted <= CAPABILITIES[PLAIN_OFFER.set].version) return PLAIN_OFFER;
+    if (wanted <= CAPABILITIES[PLAIN_OFFER.set].version) return plainContextOffer();
     if (!newerContextsEnabled() || wanted > CAPABILITIES["3.2"].version) return ERROR_INVALID_VERSION_ARB;
     const core = wanted >= 32 ? profile === GL_CONTEXT_CORE_PROFILE_BIT : forward;
     return {
@@ -229,8 +251,7 @@ const NEWER_CONTEXT_FUNCTIONS: readonly string[] = [
  */
 export function driverFunction(offer: GLContextOffer, name: string): string | null {
     if (NEWER_CONTEXT_FUNCTIONS.includes(name)) return newerContextsEnabled() ? name : null;
-    const { version, extensions } = capabilitiesOf(offer);
-    return driverFunctionOf(version, extensions, name);
+    return driverFunctionOf(capabilitiesOf(offer).version, extensionsOf(offer), name);
 }
 
 const namesOf = (module: ModuleDescriptor): string[] => module.functions.map(({ name }) => name);

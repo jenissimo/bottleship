@@ -148,9 +148,6 @@ export interface GLObjects {
     readonly shaders: GLNames<GLShader | GLProgram>;
     program: GLProgram | null;
     readonly assembly: GLAssembly;
-    /** A program here takes its positions from the matrices of the fixed functions. What it draws has to meet
-     *  their draws at the same depth, so from then on both compute it on the GPU. */
-    sharesTransform: boolean;
     /** Nothing but names: a fence is signalled from the start. */
     readonly fences: GLNames<never>;
 }
@@ -191,7 +188,6 @@ export function createGLObjects(): GLObjects {
         shaders: new GLNames(),
         program: null,
         assembly: createGLAssembly(),
-        sharesTransform: false,
         fences: new GLNames(),
     };
 }

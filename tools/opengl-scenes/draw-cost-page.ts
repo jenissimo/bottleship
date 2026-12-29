@@ -31,7 +31,8 @@ const median = (values: number[]): number => values.sort((a, b) => a - b)[values
 
 interface Cost { calls: number; renderer: number; bytes: number }
 
-async function timeFrames(device: GPUDevice, { gl, call, batchBytes, finish }: Guest, drawFrame: () => void): Promise<Cost> {
+/** `merges`: the front may put draws together. */
+async function timeFrames(device: GPUDevice, { gl, call, batchBytes, finish }: Guest, drawFrame: () => void, merges = false): Promise<Cost> {
     const calls: number[] = [], renderer: number[] = [];
     let bytes = 0;
     for (let frame = 0; frame < WARM_UP + FRAMES; frame++) {
@@ -49,7 +50,7 @@ async function timeFrames(device: GPUDevice, { gl, call, batchBytes, finish }: G
     }
     const error = call("glGetError");
     const { draws, encoded } = await finish();
-    if (error || draws !== encoded || draws !== DRAWS * (WARM_UP + FRAMES)) throw new Error(`error ${error}, ${encoded} of ${draws} draws`);
+    if (error || draws !== encoded || (!merges && draws !== DRAWS * (WARM_UP + FRAMES))) throw new Error(`error ${error}, ${encoded} of ${draws} draws`);
     return { calls: median(calls), renderer: median(renderer), bytes };
 }
 
@@ -112,12 +113,9 @@ async function measure(device: GPUDevice, backend: WebGPUBackend, { dynamic, poi
     });
 }
 
-const VERTEX_PROGRAM = 0x8620, INVARIANT = "!!ARBvp1.0 OPTION ARB_position_invariant; END";
-
 /** Lit meshes with two textures; every eighth draw has another matrix and another material. */
 async function measureFixed(device: GPUDevice, backend: WebGPUBackend, asPrograms: boolean): Promise<Cost> {
-    const guest = guestGL(backend, "direct"), { gl, call, store } = guest;
-    if (asPrograms) call("glProgramStringARB", VERTEX_PROGRAM, 0x8875, INVARIANT.length, store(new TextEncoder().encode(INVARIANT)));
+    const guest = guestGL(backend, "direct", asPrograms ? "plain with programs" : "plain"), { gl, call, store } = guest;
     const textures = createTextures(gl);
     for (const texture of textures) {
         gl.bindTexture(gl.TEXTURE_2D, texture as never);
@@ -149,6 +147,31 @@ async function measureFixed(device: GPUDevice, backend: WebGPUBackend, asProgram
     });
 }
 
+/** Pictures of four vertices each, every eighth with another texture. */
+async function measureQuads(device: GPUDevice, backend: WebGPUBackend, asPrograms: boolean): Promise<Cost> {
+    const guest = guestGL(backend, "direct", asPrograms ? "plain with programs" : "plain"), { gl, call } = guest;
+    const textures = createTextures(gl);
+    for (const texture of textures) {
+        gl.bindTexture(gl.TEXTURE_2D, texture as never);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    }
+    gl.enable(gl.TEXTURE_2D);
+    const words = Array.from({ length: 9 }, (_, i) => new Uint32Array(Float32Array.of(i / 8).buffer)[0]);
+    return timeFrames(device, guest, () => {
+        for (let i = 0; i < DRAWS; i++) {
+            if (!(i & 7)) call("glBindTexture", 0xDE1, textures[(i >> 3) % 12]);
+            call("glBegin", 7);
+            call("glColor4f", words[i & 7], words[8], words[8], words[8]);
+            for (let corner = 0; corner < 4; corner++) {
+                const x = words[corner === 1 || corner === 2 ? 1 : 0], y = words[corner >> 1];
+                call("glTexCoord2f", x, y);
+                call("glVertex3f", x, y, 0);
+            }
+            call("glEnd");
+        }
+    }, true);
+}
+
 /** Compiling and linking on their own, with every text a new one. */
 function compileTimes(): string {
     const once = (i: number): number => {
@@ -176,6 +199,7 @@ async function run(): Promise<string[]> {
     };
     for (const kind of KINDS) report(kind.name, await measure(device, backend, kind));
     for (const asPrograms of [false, true]) report(`fixed functions${asPrograms ? ", as generated programs" : ""}`, await measureFixed(device, backend, asPrograms));
+    for (const asPrograms of [false, true]) report(`glBegin with four vertices${asPrograms ? ", as generated programs" : ""}`, await measureQuads(device, backend, asPrograms));
     const error = await device.popErrorScope();
     if (error) throw new Error(error.message);
     return [...lines, compileTimes()];
