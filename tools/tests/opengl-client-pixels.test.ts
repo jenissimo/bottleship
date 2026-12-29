@@ -1,9 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { decodePixels, encodePixels, pixelError, type PixelStore } from "../../src/worker/modules/opengl32/client-pixels";
+import { plainContextOffer } from "../../src/worker/modules/opengl32/capabilities";
+import { canConvert, decodePixels, encodePixels, pixelError, type PixelStore } from "../../src/worker/modules/opengl32/client-pixels";
 import { openGLRig } from "./helpers/opengl-rig";
 
 const RED = 0x1903, GREEN = 0x1904, BLUE = 0x1905, ALPHA = 0x1906, RGB = 0x1907, RGBA = 0x1908, LUMINANCE = 0x1909, LUMINANCE_ALPHA = 0x190A;
-const BGR = 0x80E0, BGRA = 0x80E1, RG = 0x8227, DEPTH_COMPONENT = 0x1902, COLOR_INDEX = 0x1900;
+const BGR = 0x80E0, BGRA = 0x80E1, RG = 0x8227, DEPTH_COMPONENT = 0x1902, DEPTH_STENCIL = 0x84F9, COLOR_INDEX = 0x1900, STENCIL_INDEX = 0x1901;
 const BYTE = 0x1400, UNSIGNED_BYTE = 0x1401, SHORT = 0x1402, UNSIGNED_SHORT = 0x1403, INT = 0x1404, UNSIGNED_INT = 0x1405, FLOAT = 0x1406, HALF_FLOAT = 0x140B;
 const UNSIGNED_SHORT_5_6_5 = 0x8363, UNSIGNED_INT_8_8_8_8 = 0x8035, UNSIGNED_INT_8_8_8_8_REV = 0x8367;
 const UNPACK_SWAP_BYTES = 0x0CF0, UNPACK_LSB_FIRST = 0x0CF1, UNPACK_ALIGNMENT = 0x0CF5, PACK_SWAP_BYTES = 0x0D00, PACK_LSB_FIRST = 0x0D01;
@@ -147,11 +148,27 @@ describe("the pixel store", () => {
     });
 });
 
-test("a type in one number needs a format with as many components", () => {
-    for (const [format, type, error] of [
-        [RGB, 0x8363, 0], [RGBA, 0x8363, INVALID_OPERATION], [BGR, 0x8363, INVALID_OPERATION], [RGB, 0x8367, INVALID_OPERATION], [BGRA, 0x8367, 0],
-        [LUMINANCE, 0x8033, INVALID_OPERATION], [RGBA, 0x1A00, INVALID_ENUM], [COLOR_INDEX, UNSIGNED_BYTE, INVALID_ENUM], [DEPTH_COMPONENT, FLOAT, 0],
-    ]) expect([format, type, pixelError(format, type)]).toEqual([format, type, error]);
+describe("the error of a pair", () => {
+    const plain = plainContextOffer(), newer: typeof plain = { ...plain, set: "3.2" };
+    test("is one of the enum or of the number of components", () => {
+        for (const [format, type, error] of [
+            [RGB, 0x8363, 0], [RGBA, 0x8363, INVALID_OPERATION], [BGR, 0x8363, INVALID_OPERATION], [RGB, 0x8367, INVALID_OPERATION], [BGRA, 0x8367, 0],
+            [LUMINANCE, 0x8033, INVALID_OPERATION], [RGBA, 0x1A00, INVALID_ENUM], [RGBA, 0x1234, INVALID_ENUM], [DEPTH_COMPONENT, FLOAT, 0],
+            [COLOR_INDEX, UNSIGNED_BYTE, 0], [COLOR_INDEX, 0x1A00, 0], [STENCIL_INDEX, UNSIGNED_BYTE, 0], [COLOR_INDEX, 0x8032, INVALID_OPERATION],
+        ]) for (const offer of [plain, newer]) expect([format, type, pixelError({ offer }, format, type)]).toEqual([format, type, error]);
+    });
+
+    test("knows the formats and types of OpenGL 3.0 only from there on", () => {
+        const RGBA_INTEGER = 0x8D99, RG_INTEGER = 0x8228, UNSIGNED_INT_24_8 = 0x84FA, FLOAT_32_24_8 = 0x8DAD, FLOATS_11 = 0x8C3B, FLOATS_9 = 0x8C3E;
+        for (const [format, type, error] of [
+            [DEPTH_STENCIL, UNSIGNED_INT_24_8, 0], [DEPTH_STENCIL, FLOAT_32_24_8, 0], [DEPTH_STENCIL, UNSIGNED_INT, INVALID_ENUM], [DEPTH_COMPONENT, UNSIGNED_INT_24_8, INVALID_OPERATION],
+            [RGB, FLOATS_11, 0], [RGB, FLOATS_9, 0], [RGBA, FLOATS_9, INVALID_OPERATION], [RGBA_INTEGER, UNSIGNED_BYTE, 0], [RG_INTEGER, INT, 0], [RGBA_INTEGER, FLOAT, INVALID_ENUM],
+        ]) {
+            expect([format, type, pixelError({ offer: newer }, format, type)]).toEqual([format, type, error]);
+            expect([format, type, pixelError({ offer: plain }, format, type)]).toEqual([format, type, INVALID_ENUM]);
+            if (!error) expect([format, type, canConvert(format, type)]).toEqual([format, type, false]);
+        }
+    });
 });
 
 describe("calls with pixels", () => {
@@ -237,6 +254,23 @@ describe("calls with pixels", () => {
             r.call("glTexSubImage2D", TEXTURE_2D, 0, 0, 0, 1, 1, format, type, DATA);
             expect([r.call("glGetError"), image(r)]).toEqual([error, [1, 2, 3, 4]]);
         }
+    });
+
+    test("without a place for the pixels leave a texture black, and nothing else as it was", () => {
+        const r = openGLRig();
+        r.mem.fill(1, DATA, DATA + 4);
+        r.call("glTexImage2D", TEXTURE_2D, 0, RGBA, 1, 1, 0, COLOR_INDEX, UNSIGNED_BYTE, DATA);
+        expect([image(r), r.call("glGetError")]).toEqual([[0, 0, 0, 0], 0]);
+        r.call("glTexSubImage2D", TEXTURE_2D, 0, 0, 0, 1, 1, RGBA, UNSIGNED_BYTE, DATA);
+        r.call("glTexSubImage2D", TEXTURE_2D, 0, 0, 0, 1, 1, COLOR_INDEX, UNSIGNED_BYTE, DATA);
+        expect([image(r), r.call("glGetError")]).toEqual([[1, 1, 1, 1], 0]);
+        r.call("glTexImage2D", TEXTURE_2D, 0, RGBA, 1, 1, 0, STENCIL_INDEX, UNSIGNED_BYTE, DATA);
+        expect([image(r), r.call("glGetError")]).toEqual([[1, 1, 1, 1], INVALID_ENUM]);
+        const { drawCalls } = r.context().frameSnapshot;
+        for (const format of [DEPTH_COMPONENT, STENCIL_INDEX, COLOR_INDEX]) r.call("glDrawPixels", 1, 1, format, UNSIGNED_BYTE, DATA);
+        expect([r.context().frameSnapshot.drawCalls, r.call("glGetError")]).toEqual([drawCalls, 0]);
+        r.call("glDrawPixels", 1, 1, RGBA, UNSIGNED_BYTE, DATA);
+        expect(r.context().frameSnapshot.drawCalls).toBe(drawCalls + 1);
     });
 
     test("read what a texture stores", () => {
