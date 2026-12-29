@@ -656,8 +656,15 @@ describe("two processors", () => {
     test("a thread asleep on its own processor comes back when others are to share it", async () => {
         const event = scheduler.createEvent(false, false);
         writeCalls(event, [{ stub: WAIT_STUB, args: [event, 60_000] }]);
-        start([SECOND]);
-        await runUntil(() => cpu.second!.waitsFor(event), "it waits there");
+        // It sleeps there for a few milliseconds and waits at home for the rest: a look that comes later tries again.
+        for (let asleep = false; !asleep;) {
+            finished.clear();
+            start([SECOND]);
+            await runUntil(() => (asleep = cpu.second!.waitsFor(event)) || scheduler.threads.get(SECOND).state === ThreadState.WAITING, "it waits");
+            if (asleep) break;
+            scheduler.setEvent(event);
+            await runUntilFinished(1);
+        }
         scheduler.assignThreads([SECOND, THIRD]);
         expect([scheduler.away, cpu.second!.busy]).toEqual([null, false]);
         scheduler.setEvent(event);
