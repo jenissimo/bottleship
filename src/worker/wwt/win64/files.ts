@@ -3,6 +3,7 @@ import { decodeAnsi } from "../../core/memory/ansi-text";
 import type { System } from "../../core/system";
 import { PARKED } from "../../winapi/guest";
 import { FILE_ATTRIBUTE_EXPORTS } from "../../winapi/kernel32/attributes";
+import { COMPLETION_PORT_EXPORTS } from "../../winapi/kernel32/completion-ports";
 import { CREATE_FILE_EXPORTS } from "../../winapi/kernel32/create-file";
 import { DIRECTORY_EXPORTS } from "../../winapi/kernel32/directories";
 import type { Device, FileGuest } from "../../winapi/kernel32/file-guest";
@@ -88,6 +89,9 @@ export function installWin64Files(machine: Win64Machine, system: Pick<System, "f
         ...FILE_NAME_EXPORTS, ...DIRECTORY_EXPORTS, ...FILE_ATTRIBUTE_EXPORTS, ...FIND_EXPORTS, ...FILE_MOVE_EXPORTS,
         ...CREATE_FILE_EXPORTS, ...OPEN_FILE_EXPORTS, ...TRANSFER_EXPORTS, ...OVERLAPPED_RESULT_EXPORTS,
     });
+
+    // Threads that wait for packets are no work of the storage.
+    defineShared(machine.imports, "kernel32.dll", { ...caller, handles }, COMPLETION_PORT_EXPORTS);
 
     const fail = (c: Win64Call, error: number, result: Result = 0) => failure(memory, c.teb, error, result);
 

@@ -1,5 +1,6 @@
 import type { VirtualFileSystem } from "../../runtime/filesystem/vfs";
 import type { DirectoryFileHandle } from "../../core/resources/system-resource-provider";
+import type { CompletionPorts, PortFile } from "./completion-ports";
 import type { FileObject } from "./file-object";
 import type { FileSharing } from "./file-sharing";
 import type { HandleGuest, Handles } from "./handles";
@@ -21,9 +22,12 @@ export const DIRECTORY = 0x10, ARCHIVE = 0x20;
 export type OpenedFile = FileObject | DirectoryFileHandle;
 
 export interface FileHandles extends Handles {
+    readonly ports: CompletionPorts;
     /** The handle of an open file or directory, which are kept apart from other objects. 0 when the table is full. */
     addFile(file: OpenedFile): number;
     file(handle: number): OpenedFile | undefined;
+    /** What a completion port can be told of: an open file or directory, or a socket. */
+    portFile(handle: number): PortFile | undefined;
 }
 
 /** What is no file although ReadFile and WriteFile take its handle. */
@@ -43,11 +47,8 @@ export interface FileGuest extends HandleGuest {
     device?(handle: number): Device | undefined;
     /** The storage has filled memory of the program, which may hold code. */
     filled?(address: number, size: number): void;
-    /**
-     * A request on the file behind `handle` is done. `signalled`: threads that wait for the file go on.
-     * With `overlapped`, which is 0 otherwise, its completion port gets a packet.
-     */
-    transferred?(handle: number, signalled: boolean, bytes: number, overlapped: number): void;
+    /** A request on the file behind `handle` is done, and threads that wait for the file go on. */
+    transferred?(handle: number): void;
 }
 
 /**

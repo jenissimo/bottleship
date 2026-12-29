@@ -28,6 +28,8 @@ import { TimeService } from "../../../src/worker/runtime/time";
 import { WindowManager } from "../../../src/worker/runtime/windowing/window-manager";
 import type { GuestKernel, GuestMemory } from "../../../src/worker/winapi/guest";
 import { exports32, memory32 } from "../../../src/worker/winapi/guest32";
+import type { FileHandles } from "../../../src/worker/winapi/kernel32/file-guest";
+import { fileGuest32 } from "../../../src/worker/winapi/kernel32/file-guest32";
 import { CLIPBOARD_EXPORTS } from "../../../src/worker/winapi/user32/clipboard";
 import { DPI_AWARENESS_EXPORTS, METRIC_EXPORTS } from "../../../src/worker/winapi/user32/metrics";
 import { USER_ATOM_EXPORTS, resetUserAtoms } from "../../../src/worker/winapi/user32/user-atoms";
@@ -79,6 +81,7 @@ export interface GuestRig {
     readonly me: number;
     readonly windows: WindowManager;
     readonly sockets: WsaSocketTable;
+    readonly handles: FileHandles;
     /** A kernel32, user32 or ws2_32 call of the first thread, or of the one whose code runs. Negative arguments are sign-extended. */
     call(name: string, ...args: number[]): number;
     /** `call` for a function that returns a pointer: `call` tells only the lower half. */
@@ -344,7 +347,7 @@ function i386(files?: VirtualFileSystem): GuestRig {
     add(1, ThreadState.RUNNING);
     (sched as any).currentThreadId = 1;
     return {
-        memory: memory32, kernel: sched, me: 1, windows, sockets: winsock.table,
+        memory: memory32, kernel: sched, me: 1, windows, sockets: winsock.table, handles: fileGuest32.handles,
         call(name, ...args) {
             const runner = runnerOf(once([name, ...args]));
             advance((sched as any).currentThreadId, runner);
@@ -468,7 +471,7 @@ function amd64(files?: VirtualFileSystem): GuestRig {
     };
     threads.run();
     return {
-        memory, kernel: threads, me: main.tid, windows, sockets,
+        memory, kernel: threads, me: main.tid, windows, sockets, handles,
         call(name, ...args) { return Number(BigInt.asUintN(32, invoke(name, args.map(word)))); },
         pointer(name, ...args) { return Number(invoke(name, args.map(word))); },
         lastError: () => memory.u32(machine.call.teb + 0x68n),

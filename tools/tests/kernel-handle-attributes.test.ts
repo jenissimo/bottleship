@@ -6,8 +6,10 @@ import {SystemResourceProvider,IO_COMPLETION_ALL_ACCESS} from '../../src/worker/
 import {Mem} from '../../src/worker/core/memory/mem-accessor';
 import {AddressSpace} from '../../src/worker/core/memory/address-space';
 import {EmulatorConfig,VER_PLATFORM_WIN32_NT} from '../../src/worker/core/emulator-config-manager';
-import {exports as sync,captureFileIoCompletion,resetSyncState} from '../../src/worker/modules/kernel32/sync';
-import {exports as fileIo} from '../../src/worker/modules/kernel32/file-io';
+import {exports as sync,resetSyncState} from '../../src/worker/modules/kernel32/sync';
+import {exports as fileIo,resetFileIoState} from '../../src/worker/modules/kernel32/file-io';
+import {ports32} from '../../src/worker/winapi/kernel32/completion-ports32';
+import type {DirectoryFileHandle} from '../../src/worker/core/resources/system-resource-provider';
 // Measured Windows native74, nonce1634478063. Independent expected results, no build/log dependency.
 const native={cases:[1,0].flatMap(nullTarget=>[1,3].map(options=>({nullTarget,options,duplicated:1,duplicateLastError:0x1234,sourceInfoSuccess:1,sourceInfoLastError:0x2345,sourceFlags:1,sourcePostSuccess:options===1?0:1,sourcePostLastError:options===1?5:0x5678,monitorPostSuccess:1,monitorPostLastError:0x3456})))};
 const system=System.getInstance(),scheduler=system.scheduler,resources=system.resourceProvider;
@@ -25,22 +27,23 @@ function handleOutputFault(handle:number,output:number){
  try{expect(fileIo.GetHandleInformation!(ctx,ram,[handle,output])).toEqual({value:0,skipStackCheck:true});return calls;}
  finally{process.v86=previousV86;process.dispatcher=previousDispatcher;}
 }
+function openFile(){const file:DirectoryFileHandle={kind:'directory-file',path:'C:\\',access:1,overlapped:true,ioSignaled:true},handle=resources.registerFileHandle(file);files.push(handle);return {file,handle};}
 const value=(result:any)=>typeof result==='number'?result:result.value;
 const get=(ptr:number)=>new DataView(ram.buffer).getUint32(ptr,true),set=(ptr:number,n:number)=>new DataView(ram.buffer).setUint32(ptr,n,true);
 function duplicate(source:number,output:number,options:number,inherit=true){return value(fileIo.DuplicateHandle!(ctx,ram,[0xffffffff,source,0xffffffff,output,0,+inherit,options]));}
 function close(handle:number){return value(fileIo.CloseHandle!(ctx,ram,[handle]));}
-function create(){const handle=value(sync.CreateIoCompletionPort!(ctx,ram,[0xffffffff,0,0,1]));return {handle,object:resources.getKernelObject(handle)};}
-function post(handle:number,bytes:number,key:number){return value(sync.PostQueuedCompletionStatus!(ctx,ram,[handle,bytes,key,0]));}
+function create(){const handle=value(fileIo.CreateIoCompletionPort!(ctx,ram,[0xffffffff,0,0,1]));return {handle,object:resources.getKernelObject(handle)};}
+function post(handle:number,bytes:number,key:number){return value(fileIo.PostQueuedCompletionStatus!(ctx,ram,[handle,bytes,key,0]));}
 function info(handle:number){const fn=kernel.exports.GetHandleInformation;if(!fn)return {implemented:false,value:null,error:null,flags:null};set(0x10050,0xfeed);error=0x2345;const result=value(fn(ctx,ram,[handle,0x10050]));return {implemented:true,value:result,error,flags:get(0x10050)};}
 beforeEach(()=>{
- resetSyncState();ram=new Uint8Array(0x20000);Mem.bind(()=>ram);error=0;readonly=false;created=[];files=[];
+ resetSyncState();resetFileIoState();ram=new Uint8Array(0x20000);Mem.bind(()=>ram);error=0;readonly=false;created=[];files=[];
  resources.registerKernelObject=function(object:any){const handle=register.call(this,object);created.push(handle);return handle;};
  const owner=Object.create(Process.prototype) as Process;Object.assign(owner,{resetGeneration:0,getMemory:()=>ram,addressSpace:{validateRange:(ptr:number,size:number,perms='rw')=>ptr>0&&ptr+size<=ram.length&&!(readonly&&ptr<0x10044&&ptr+size>0x10040&&perms.includes('w')),write:(ptr:number,bytes:Uint8Array)=>{ram.set(bytes,ptr);return bytes.length;}}});
  system.process=owner;scheduler.getCurrentThreadId=()=>7;scheduler.setLastError=code=>{error=code;};scheduler.setLastErrorForThread=(_tid,code)=>{error=code;};
  kernel=new Kernel32();kernel.initialize(owner);
 });
 afterEach(()=>{
- resetSyncState();for(const handle of created){if(resources.getKernelObject(handle)?.kind==='event')scheduler.syncObjects.closeEvent(handle);else resources.unregisterKernelObject(handle);}for(const handle of files)resources.unregisterFileHandle(handle);
+ resetSyncState();resetFileIoState();for(const handle of created){if(resources.getKernelObject(handle)?.kind==='event')scheduler.syncObjects.closeEvent(handle);else resources.unregisterKernelObject(handle);}for(const handle of files)resources.unregisterFileHandle(handle);
  resources.registerKernelObject=register;system.process=savedProcess;scheduler.setLastError=savedError;scheduler.setLastErrorForThread=savedOwnerError;scheduler.getCurrentThreadId=savedTid;
  for(const key of ['memoryGetter','validateRange','getRegion'])Object.defineProperty(Mem,key,savedMem[key]!);
 });
@@ -55,11 +58,12 @@ for(const reference of native.cases)test('native74 same-process CLOSE_SOURCE nul
 });
 test('NULL CLOSE_SOURCE has no unreachable IOCP alias after all caller-visible handles close',()=>{
  const {handle,object}=create();expect(duplicate(handle,0x10020,2,false)).toBe(1);const monitor=get(0x10020);
- const file=resources.registerFileHandle({});files.push(file);expect(value(sync.CreateIoCompletionPort!(ctx,ram,[file,handle,42,0]))).toBe(handle);
- const completion=captureFileIoCompletion(file)!;expect(duplicate(handle,0,3)).toBe(1);
- expect(completion.post(3,0x180)).toBe(true);close(handle);close(monitor);
- const result={remainingReferences:resources.kernelObjectReferenceCount(object),targetStillPosts:completion.post(4,0x184)};observed.push({lifetime:result});
- expect(result).toEqual({remainingReferences:0,targetStillPosts:false});
+ const {file,handle:opened}=openFile();expect(value(fileIo.CreateIoCompletionPort!(ctx,ram,[opened,handle,42,0]))).toBe(handle);
+ expect(duplicate(handle,0,3)).toBe(1);const queue=(object as any).queue;
+ ports32.finished(ports32.of(file),3,0x180,0,false);expect(queue.length).toBe(1);close(handle);close(monitor);
+ ports32.finished(ports32.of(file),4,0x184,0,false);
+ const result={remainingReferences:resources.kernelObjectReferenceCount(object),packets:queue.length};observed.push({lifetime:result});
+ expect(result).toEqual({remainingReferences:0,packets:1});
 });
 for(const output of [4095,0xfffffff0])test('failed CLOSE_SOURCE output cannot leak an unreachable alias output='+output,()=>{
  const {handle,object}=create();expect(duplicate(handle,0x10020,2,false)).toBe(1);const monitor=get(0x10020),before=resources.kernelObjectReferenceCount(object);
@@ -90,12 +94,12 @@ for(const access of [0,1,2,0x20000,0x80000000,0x40000000,0x20000000,0x10000000])
  const {handle,object}=create();const allowed=access===2||access===0x40000000||access===0x10000000;
  error=0x1234;expect(value(fileIo.DuplicateHandle!(ctx,ram,[0xffffffff,handle,0xffffffff,0x10040,access,0,0]))).toBe(1);expect(error).toBe(0x1234);const copy=get(0x10040);
  error=0x2345;expect(post(copy,6,41)).toBe(allowed?1:0);expect(error).toBe(allowed?0x2345:5);
- expect(post(handle,7,42)).toBe(1);set(100,0xfeed);set(104,0xfeed);set(108,0xfeed);error=0x3456;
- expect(value(sync.GetQueuedCompletionStatus!(ctx,ram,[copy,100,104,108,0]))).toBe(allowed?1:0);expect(error).toBe(allowed?0x3456:5);
- expect([get(100),get(104),get(108)]).toEqual(allowed?[6,41,0]:[0xfeed,0xfeed,0]);
- if(!allowed){expect(value(sync.GetQueuedCompletionStatus!(ctx,ram,[handle,100,104,108,0]))).toBe(1);expect([get(100),get(104)]).toEqual([7,42]);}
- const file=resources.registerFileHandle({});files.push(file);error=0x4567;
- expect(value(sync.CreateIoCompletionPort!(ctx,ram,[file,copy,43,0]))).toBe(allowed?copy:0);expect(error).toBe(allowed?0x4567:5);
+ expect(post(handle,7,42)).toBe(1);set(0x10060,0xfeed);set(0x10064,0xfeed);set(0x10068,0xfeed);error=0x3456;
+ expect(value(fileIo.GetQueuedCompletionStatus!(ctx,ram,[copy,0x10060,0x10064,0x10068,0]))).toBe(allowed?1:0);expect(error).toBe(allowed?0x3456:5);
+ expect([get(0x10060),get(0x10064),get(0x10068)]).toEqual(allowed?[6,41,0]:[0xfeed,0xfeed,0]);
+ if(!allowed){expect(value(fileIo.GetQueuedCompletionStatus!(ctx,ram,[handle,0x10060,0x10064,0x10068,0]))).toBe(1);expect([get(0x10060),get(0x10064)]).toEqual([7,42]);}
+ const file=openFile().handle;error=0x4567;
+ expect(value(fileIo.CreateIoCompletionPort!(ctx,ram,[file,copy,43,0]))).toBe(allowed?copy:0);expect(error).toBe(allowed?0x4567:5);
  expect(resources.getKernelObject(copy)).toBe(object);expect(resources.getHandleAttributes(handle)?.grantedAccess).toBe(IO_COMPLETION_ALL_ACCESS);
 });
 test('kernel HANDLE metadata and object references expire across allocator cleanup and numeric reuse',()=>{
@@ -113,12 +117,12 @@ for(const options of [1,3])test('native182 NT-profile low output CLOSE_SOURCE pr
   Mem.bind(()=>ram,(pointer,size,perms)=>space.validateRange(pointer,size,perms));
   const {handle,object}=create(),monitorOutput=0x10020;
   expect(duplicate(handle,monitorOutput,2,false)).toBe(1);const monitor=get(monitorOutput);
-  const file=resources.registerFileHandle({});files.push(file);expect(value(sync.CreateIoCompletionPort!(ctx,ram,[file,handle,42,0]))).toBe(handle);
-  const completion=captureFileIoCompletion(file)!,before=ram.slice(0,16);error=0x1234;
+  const {file,handle:opened}=openFile();expect(value(fileIo.CreateIoCompletionPort!(ctx,ram,[opened,handle,42,0]))).toBe(handle);
+  const before=ram.slice(0,16);error=0x1234;
   expect(duplicate(handle,1,options)).toBe(0);expect(error).toBe(998);expect(ram.slice(0,16)).toEqual(before);
   expect(resources.getKernelObject(handle)).toBeNull();expect(resources.getKernelObject(monitor)).toBe(object);
-  expect(resources.kernelObjectReferenceCount(object)).toBe(1);expect(completion.post(3,0x123456)).toBe(true);
-  expect(value(sync.GetQueuedCompletionStatus!(ctx,ram,[monitor,0x10040,0x10044,0x10048,0]))).toBe(1);
+  expect(resources.kernelObjectReferenceCount(object)).toBe(1);ports32.finished(ports32.of(file),3,0x123456,0,false);
+  expect(value(fileIo.GetQueuedCompletionStatus!(ctx,ram,[monitor,0x10040,0x10044,0x10048,0]))).toBe(1);
   expect([get(0x10040),get(0x10044),get(0x10048)]).toEqual([3,42,0x123456]);
  }finally{config.osVersion=previous;}
 });

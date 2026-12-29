@@ -64,15 +64,16 @@ function report({ kernel, memory }: FileGuest, count: number, overlapped: number
 
 /** Ends a request that has transferred `bytes`. Returns its error, 0 for none. */
 function finish(guest: FileGuest, request: Request, bytes: number): number {
-    const { write, handle, file, buffer, length, count, overlapped, event, packet } = request;
+    const { write, handle, file, buffer, length, count, overlapped, event, packet } = request, { ports } = guest.handles;
     if (write && bytes < length) return DISK_FULL;
     noteTransfer(guest, file, handle, write, length, bytes);
     if (write && bytes) mirrorGuestLog(file.vfsHandle.path, guest.memory.bytes(buffer, bytes));
     else if (bytes) guest.filled?.(buffer, bytes);
     const atEnd = !write && !bytes && length > 0, signalled = file.finished(!atEnd, overlapped !== 0, event !== 0);
     const error = report(guest, count, overlapped, event, bytes, atEnd);
+    if (signalled) guest.transferred?.(handle);
     // A request that has failed at once posts nothing.
-    guest.transferred?.(handle, signalled, bytes, packet && !error ? overlapped : 0);
+    if (overlapped && packet && !error) ports.finished(ports.of(file), bytes, overlapped, 0, true);
     return error;
 }
 

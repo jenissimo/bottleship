@@ -6,8 +6,9 @@ import { isConsoleDeviceHandle } from "../../modules/kernel32/file-io-console";
 import { cancelFileReadEx } from "../../modules/kernel32/file-io-ex";
 import { namedObjects } from "../../modules/kernel32/named-objects";
 import { getVirtualProcessManager, VIRTUAL_CURRENT_PROCESS_ID } from "../../modules/kernel32/process/virtual-process-manager";
-import { abandonIoCompletionWaiters, dissociateIoCompletionHandle } from "../../modules/kernel32/sync";
 import { getWsaNativeSocketTable } from "../../modules/wsa-stub-shared";
+import { socketFile, type CompletionPort, type PortFile } from "./completion-ports";
+import { ports32 } from "./completion-ports32";
 import type { FileGuest, FileHandles, OpenedFile } from "./file-guest";
 import { closeFile, FileObject } from "./file-object";
 import { CURRENT_PROCESS, CURRENT_THREAD } from "./handles";
@@ -28,8 +29,12 @@ function socketsOf(handle: number) {
     return process ? getWsaNativeSocketTable(process, handle) : undefined;
 }
 
+onLastHandle<CompletionPort>("iocp", port => { ports32.close(port); });
+
 /** The handles of an i386 program. */
 export class Handles32 implements FileHandles {
+    readonly ports = ports32;
+
     constructor(private readonly guest: FileGuest) {}
 
     private get table() { return System.getInstance().resourceProvider; }
@@ -40,6 +45,11 @@ export class Handles32 implements FileHandles {
     file(handle: number): OpenedFile | undefined {
         const file = this.table.getFileHandle(handle);
         return file instanceof FileObject ? file : this.table.getDirectoryHandle(handle) ?? undefined;
+    }
+
+    portFile(handle: number): PortFile | undefined {
+        const file = this.file(handle), sockets = file ? undefined : socketsOf(handle);
+        return sockets ? socketFile(sockets, handle) : file;
     }
 
     attributes(handle: number): HandleAttributes | undefined {
@@ -81,8 +91,6 @@ export class Handles32 implements FileHandles {
             sockets.nativeHandleView.closesocket(handle);
             return true;
         }
-        // A file is bound to its completion port by number, a socket by its object.
-        dissociateIoCompletionHandle(handle);
         const resource = table.getResource(handle);
         switch (resource?.type) {
             case ResourceType.FILE_HANDLE: return this.closeFile(handle);
@@ -98,7 +106,10 @@ export class Handles32 implements FileHandles {
         if (table.hasKernelObjectReference(file)) return true;
         if (file instanceof FileObject) return closeFile(this.guest, file) ?? true;
         if (isConsoleDeviceHandle(file)) file.close();
-        else closeDirectoryHandle(file);
+        else {
+            closeDirectoryHandle(file);
+            this.ports.forget(file);
+        }
         return true;
     }
 
@@ -109,9 +120,7 @@ export class Handles32 implements FileHandles {
         switch (object.kind) {
             case "event": hypercallDataManager.unregisterEventMirror(handle); break;
             case "mutex": hypercallDataManager.unregisterMutexMirror(handle); break;
-            case "thread": hypercallDataManager.forgetThreadSuspendCount(handle); break;
-            // Through another handle the port still gets packets for those who wait.
-            case "iocp": if (table.kernelObjectReferenceCount(object) === 1) abandonIoCompletionWaiters(handle);
+            case "thread": hypercallDataManager.forgetThreadSuspendCount(handle);
         }
         table.unregisterKernelObject(handle);
         if (!table.hasKernelObjectReference(object)) ends.get(object.kind)?.(object as never);

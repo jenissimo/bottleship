@@ -15,7 +15,8 @@ import type { DirectoryFileHandle } from '../../core/resources/system-resource-p
 import { normalizePath } from '../../runtime/filesystem/vfs';
 import { setFsChangeListener, FILE_NOTIFY_CHANGE_VALID_MASK } from '../../runtime/filesystem/fs-change';
 import { readStringA, readStringW } from './file-io-strings';
-import { postFileIoCompletion } from './sync';
+import { ports32 } from '../../winapi/kernel32/completion-ports32';
+import { errorOfStatus, STATUS_PENDING, succeeded } from '../../winapi/kernel32/overlapped';
 
 const INVALID_HANDLE_VALUE = 0xFFFFFFFF;
 const ERROR_FILE_NOT_FOUND = 2;
@@ -23,6 +24,7 @@ const ERROR_PATH_NOT_FOUND = 3;
 const ERROR_INVALID_HANDLE = 6;
 const ERROR_INVALID_PARAMETER = 87;
 const ERROR_DIRECTORY = 267;
+const STATUS_NOTIFY_CLEANUP = 0x10b, STATUS_ACCESS_VIOLATION = 0xc0000005, STATUS_CANCELLED = 0xc0000120;
 
 interface ChangeWatch {
     /** Lower-cased normalized directory, with its trailing separator ("c:\\", "c:\\save\\"). */
@@ -48,7 +50,7 @@ interface DirectoryRequest {
     readonly subtree: boolean;
     readonly filter: number;
     readonly length: number;
-    complete(bytes: Uint8Array, error: number): void;
+    complete(bytes: Uint8Array, status: number): void;
 }
 
 interface DirectoryWatch {
@@ -108,7 +110,7 @@ function stopListeningIfIdle(): void {
     if (watches.size === 0 && directoryWatches.size === 0) setFsChangeListener(null);
 }
 
-export function cancelDirectoryChanges(directory: DirectoryFileHandle, overlapped = 0, thread?: number): number {
+export function cancelDirectoryChanges(directory: DirectoryFileHandle, overlapped = 0, thread?: number, status = STATUS_CANCELLED): number {
     const watch = directoryWatches.get(directory);
     if (!watch) return 0;
     let cancelled = 0;
@@ -117,7 +119,7 @@ export function cancelDirectoryChanges(directory: DirectoryFileHandle, overlappe
         if ((overlapped && request.overlapped !== overlapped) ||
             (thread !== undefined && request.thread !== thread)) continue;
         watch.queue.splice(i, 1);
-        request.complete(EMPTY_NOTICE, 995); // ERROR_OPERATION_ABORTED
+        request.complete(EMPTY_NOTICE, status);
         cancelled++;
     }
     const next = watch.queue[0];
@@ -129,7 +131,7 @@ export function cancelDirectoryChanges(directory: DirectoryFileHandle, overlappe
 }
 
 export function closeDirectoryHandle(directory: DirectoryFileHandle): void {
-    cancelDirectoryChanges(directory);
+    cancelDirectoryChanges(directory, 0, undefined, STATUS_NOTIFY_CLEANUP);
     directoryWatches.delete(directory);
     stopListeningIfIdle();
 }
@@ -166,7 +168,7 @@ function readDirectoryChanges(args: number[]): number | Promise<number> {
     if (directory.overlapped) {
         const memory = process.getCurrentMemory();
         event = new DataView(memory.buffer, memory.byteOffset, memory.byteLength).getUint32(overlapped + 16, true);
-        setStatus(overlapped, 0x103, 0); // STATUS_PENDING
+        setStatus(overlapped, STATUS_PENDING, 0);
         if (event && !routine) scheduler.resetEvent(event & ~1);
     }
     directory.ioSignaled = false;
@@ -179,21 +181,24 @@ function readDirectoryChanges(args: number[]): number | Promise<number> {
             directoryWatches.set(directory, watch);
             setFsChangeListener(onFsChange);
         }
-        const complete = (bytes: Uint8Array, error: number) => {
+        const complete = (bytes: Uint8Array, status: number) => {
             if (!current()) { resolve?.(0); return; }
+            // By the time that the program hears of it the directory can be closed.
+            const binding = ports32.of(directory);
             const publish = () => {
                 if (!current()) { resolve?.(0); return; }
                 if (bytes.length && (!valid(buffer, bytes.length, "w") ||
-                    process.addressSpace.write(buffer, bytes) !== bytes.length)) error = 998;
-                let count = error ? 0 : bytes.length;
+                    process.addressSpace.write(buffer, bytes) !== bytes.length)) status = STATUS_ACCESS_VIOLATION;
+                let count = succeeded(status) ? bytes.length : 0;
                 if (overlapped && valid(overlapped, 8, "w")) {
-                    setStatus(overlapped, error === 995 ? 0xc0000120 : error ? 0xc0000005 : 0, count);
+                    setStatus(overlapped, status, count);
                 } else if (!overlapped && valid(bytesOut, 4, "w")) {
                     setStatus(bytesOut, count);
                 } else {
-                    error = 998;
+                    status = STATUS_ACCESS_VIOLATION;
                     count = 0;
                 }
+                const error = succeeded(status) ? 0 : errorOfStatus(status);
                 if (!overlapped || (!event && !routine)) {
                     directory.ioSignaled = true;
                     if (resourceProvider.getDirectoryHandle(handle) === directory) scheduler.signalExternalWaitable(handle);
@@ -202,7 +207,7 @@ function readDirectoryChanges(args: number[]): number | Promise<number> {
                     scheduler.queueIoCompletionApc(thread, routine, error, count, overlapped);
                 } else if (overlapped) {
                     if (event & ~1) scheduler.setEvent(event & ~1);
-                    if (!(event & 1)) postFileIoCompletion(handle, count, overlapped, error);
+                    if (!(event & 1)) ports32.finished(binding, count, overlapped, status, false);
                 } else {
                     if (error) scheduler.setLastErrorForThread(thread, error);
                     resolve?.(error ? 0 : 1);

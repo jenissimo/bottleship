@@ -7,7 +7,7 @@ import type { Process } from "../core/process";
 import type { ApcCallbackLifetime } from "../core/scheduler/types";
 import { System } from "../core/system";
 import type { DeferredWrite } from "../core/thunking/thunk-dispatcher";
-import { captureFileIoCompletion, captureSocketIoCompletion, type IoCompletionTarget } from "./kernel32/sync";
+import { ports32 } from "../winapi/kernel32/completion-ports32";
 import { WsaSocketTable, WsaFailure, WSA, type WsaNativeIoLease } from "./wsa-network";
 
 export interface WsaIoResult { bytes: number; flags: number; writes: DeferredWrite[]; error?: number; status?: number; }
@@ -23,8 +23,9 @@ export interface WsaIoPolicy {
     deferStatusWhenImmediate?: boolean;
     forcePending?: boolean | ((result: WsaIoResult) => boolean);
     cancellable?: boolean;
-    completionError?: (error: number) => number;
     completionRoutineKind?: 'file';
+    /** What a routine of this kind gets. */
+    completionError?: (error: number) => number;
     initializePending?: boolean;
     immediateReturnError?: (result: WsaIoResult) => number | undefined;
     completionBytes?: (result: WsaIoResult) => number;
@@ -40,7 +41,7 @@ interface Request {
     done: boolean; publishing: boolean; cancel?: () => void; result?: WsaIoResult;
     policy?: WsaIoPolicy; deferredStatus?: boolean; processGeneration: number;
     operationTable?: WsaSocketTable; operationGeneration?: number; nativeIoLease?: WsaNativeIoLease; objectId: number; nativeGeneration: number;
-    completionTarget?: IoCompletionTarget;
+    completionTarget?: ReturnType<typeof ports32.of>;
     waiters: Array<(value: WsaIoResult) => void>;
 }
 const STATUS_PENDING = 0x103;
@@ -147,8 +148,8 @@ export class WsaOverlapped {
             objectId: (policy?.nativeIoLease?.table ?? this.table.nativeHandleView).fileObjectId(socket), nativeGeneration: this.table.nativeIoGeneration,
             nativeHandleIo: !!policy?.nativeHandleIo, operationTable: policy?.nativeIoLease?.table,
             operationGeneration: policy?.nativeIoLease?.table.generation, nativeIoLease: policy?.nativeIoLease,
-            attempt, done: false, publishing: false, cancel, waiters: [], policy, processGeneration: this.process.resetGeneration,
-            completionTarget: !routine && !(event & 1) ? captureFileIoCompletion(socket) : undefined };
+            attempt, done: false, publishing: false, cancel, waiters: [], policy, processGeneration: this.process.resetGeneration };
+        if (!routine && !(event & 1)) request.completionTarget = this.portOf(request);
         this.requests.delete(overlapped);
         if (this.requests.size >= 4096) {
             for (const [key, value] of this.requests) if (value.done) { this.requests.delete(key); break; }
@@ -212,6 +213,7 @@ export class WsaOverlapped {
         request.waiters.push(callback);
         return () => { const index = request.waiters.indexOf(callback); if (index >= 0) request.waiters.splice(index, 1); };
     }
+    private portOf({ objectId }: Request) { return ports32.of({ sockets: this.table.nativeHandleView, id: objectId }); }
     private completionWrites(request: Request, result: WsaIoResult): DeferredWrite[] {
         // Winsock leaves Offset/OffsetHigh untouched; flags belong to lpFlags/the provider result.
         return [...result.writes, ...(request.deferredStatus ? [] : this.statusWrites(request, result))];
@@ -233,7 +235,7 @@ export class WsaOverlapped {
         }
         request.publishing = true;
         // Late IOCP binding affects the completion destination, but leaves issue-time IOSB publication policy intact.
-        request.completionTarget ??= captureSocketIoCompletion(this.table, request.objectId);
+        request.completionTarget ??= this.portOf(request);
         // No operation can execute again after this point; publication retains only copied results.
         this.releaseNativeIo(request);
         request.deferredStatus = !!request.policy?.deferStatusUntilDequeue && (!immediate || !!request.policy?.deferStatusWhenImmediate);
@@ -256,15 +258,11 @@ export class WsaOverlapped {
             }
             else {
                 if (request.event & ~3) request.scheduler.setEvent(request.event & ~3);
-                if (!(request.event & 1)) target?.post(answer.bytes, request.overlapped,
-                    request.policy?.completionError?.(answer.error ?? 0) ?? answer.error ?? 0,
-                    request.deferredStatus ? {
-                        deferredWrites: this.statusWrites(request, answer),
-                        isCurrent: () => this.isCurrent(request),
-                        didPublish: () => {
-                            request.deferredStatus = false;
-                            for (const waiter of request.waiters.splice(0)) waiter(request.result!);
-                        },
+                if (!(request.event & 1)) ports32.finished(target, answer.bytes, request.overlapped,
+                    answer.status ?? wsaErrorStatus(answer.error ?? 0), immediate, request.deferredStatus ? () => {
+                        if (!this.isCurrent(request) || !publishWsaWrites(this.statusWrites(request, answer))) return;
+                        request.deferredStatus = false;
+                        for (const waiter of request.waiters.splice(0)) waiter(request.result!);
                     } : undefined);
             }
             request.policy = undefined;
