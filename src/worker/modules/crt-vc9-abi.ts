@@ -22,8 +22,6 @@ export interface Vc9CrtHost {
     exitProcess(code: number): ThunkResult;
     terminateProcess(code: number, reason: string): ThunkResult;
     getcwd(buffer: number, maxLen: number): number;
-    computeCtypeFlags(ch: number): number;
-    ischartype(ch: number, mask: number): number;
     /** The CRT's _locktable: CRT_LOCK_COUNT SRW locks in guest memory. */
     lockTable(): number;
 }
@@ -115,44 +113,9 @@ export function registerVc9AbiExports(exports: Record<string, ThunkImplementatio
         return 0;
     };
 
-    exports["strcspn"] = (_ctx, _mem, args) => {
-        const s = args[0] ?? 0;
-        const reject = args[1] ?? 0;
-        if (!s || !reject) return 0;
-        const str = host.readCString(s, 0x10000);
-        const rej = host.readCString(reject, 256);
-        const rejSet = new Set(rej.split(""));
-        let n = 0;
-        for (; n < str.length && str.charCodeAt(n) !== 0; n++) {
-            if (rejSet.has(str[n]!)) break;
-        }
-        return n;
-    };
-
-    exports["strspn"] = (_ctx, _mem, args) => {
-        const s = args[0] ?? 0;
-        const accept = args[1] ?? 0;
-        if (!s || !accept) return 0;
-        const str = host.readCString(s, 0x10000);
-        const accSet = new Set(host.readCString(accept, 256).split(""));
-        let n = 0;
-        for (; n < str.length; n++) {
-            if (!accSet.has(str[n]!)) break;
-        }
-        return n;
-    };
-
     exports["_ismbblead"] = (_ctx, _mem, args) => {
         const c = args[0] ?? 0;
         return c >= 0x80 && c <= 0xff ? 1 : 0;
-    };
-
-    exports["iswspace"] = (_ctx, _mem, args) => host.ischartype(args[0] ?? 0, 0x0008);
-
-    exports["iswctype"] = (_ctx, _mem, args) => {
-        const ch = args[0] ?? 0;
-        const mask = args[1] ?? 0;
-        return (host.computeCtypeFlags(ch & 0xffff) & mask) !== 0 ? 1 : 0;
     };
 
     exports["strncpy_s"] = (_ctx, _mem, args) => {
@@ -198,6 +161,8 @@ export function registerVc9AbiExports(exports: Record<string, ThunkImplementatio
         Mem.writeUint8(dest + length, 0);
         return truncated ? 80 : 0;
     };
+    // One counts bytes, the other characters, which have one byte in the code pages that work here.
+    exports["_mbsnbcpy_s"] = exports["_mbsncpy_s"] = exports["strncpy_s"];
 
     exports["_getdrive"] = () => 3;
 

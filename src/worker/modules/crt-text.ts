@@ -7,7 +7,7 @@ import { Mem } from "../core/memory/mem-accessor";
 import { raiseGuestAccessViolation } from "../core/thunking/guest-fault";
 import type { ThunkResult } from "../core/thunking/thunk-dispatcher";
 import { crtFaultAddress, crtReadableTo, readCrtUint16, readCrtUint8, writeCrtBytes, writeCrtUint16, writeCrtUint8 } from "./crt-guest-access";
-import { CrtReadFault, readCrtWString } from "./crt-checked-strings";
+import { CrtAccessFault, readCrtWString } from "./crt-checked-strings";
 import { encodeAnsi } from "./crt-format";
 
 export interface CrtText {
@@ -15,7 +15,7 @@ export interface CrtText {
     readonly bytes: 1 | 2;
     readUnit(address: number): number | null;
     writeUnit(address: number, value: number): boolean;
-    /** The text up to its terminator. An unreadable address throws CrtReadFault. */
+    /** The text up to its terminator. An unreadable address throws CrtAccessFault. */
     read(ptr: number, max: number): string;
     /** The text as stored in guest memory, without a terminator. */
     units(text: string): Uint8Array | Uint16Array;
@@ -29,7 +29,7 @@ export function readCrtCString(ptr: number, maxBytes: number): string {
         const run = Math.min(stop, crtReadableTo(end, 1));
         end = Mem.cStringEnd(end, run - end);
         if (end < run || run === 0) {
-            if (readCrtUint8(end) === null) throw new CrtReadFault(end);
+            if (readCrtUint8(end) === null) throw new CrtAccessFault(end);
             break;
         }
     }
@@ -44,6 +44,33 @@ export const WIDE: CrtText = {
     bytes: 2, readUnit: readCrtUint16, writeUnit: writeCrtUint16, read: readCrtWString,
     units: (text) => Uint16Array.from({ length: text.length }, (_, i) => text.charCodeAt(i)),
 };
+
+/** Reads units that follow each other, with one access check per page. An unreadable one throws CrtAccessFault. */
+export function unitReader(form: CrtText): (address: number) => number {
+    let readable = 0;
+    return (address) => {
+        if (address + form.bytes > readable) readable = crtReadableTo(address, form.bytes);
+        const unit = readable ? (form.bytes === 1 ? Mem.readUint8(address) : Mem.readUint16(address)) : null;
+        if (unit === null) throw new CrtAccessFault(crtFaultAddress(address, form.bytes, "r"));
+        return unit;
+    };
+}
+
+/** The units up to the terminator, at most `max`. */
+export function readUnits(form: CrtText, text: number, max = Infinity): Uint8Array | Uint16Array {
+    const read = unitReader(form), units: number[] = [];
+    while (units.length < max) {
+        const unit = read(text + units.length * form.bytes);
+        if (unit === 0) break;
+        units.push(unit);
+    }
+    return form.bytes === 1 ? Uint8Array.from(units) : Uint16Array.from(units);
+}
+
+/** Writes one unit or throws CrtAccessFault. */
+export function putUnit(form: CrtText, address: number, unit: number): void {
+    if (!form.writeUnit(address, unit)) throw new CrtAccessFault(crtFaultAddress(address, form.bytes, "w"), "w");
+}
 
 /** Writes the units and a terminator. The result is the guest fault to return, if there was one. */
 export function writeCrtText(

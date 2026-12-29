@@ -1,6 +1,6 @@
 /**
  * CRT conversion functions (_ltoa/_ultoa/_itoa, toupper/tolower, abs/labs,
- * mbstowcs/wcstombs/wctomb, _ecvt/_fcvt); text to number is in crt-number-text.
+ * mbstowcs/wcstombs/mbtowc/wctomb and their checked forms, _ecvt/_fcvt); text to number is in crt-number-text.
  *
  * Host supplies codepage-aware string readers/writers and locale-aware case-fold LUT
  * addresses (toupper/tolower index the same guest tables the trap-free inline
@@ -11,7 +11,10 @@
 import { Mem } from "../core/memory/mem-accessor";
 import { System } from "../core/system";
 import { fltout, fptostr } from "./crt-float-digits";
+import { decodeAnsi } from "../core/memory/ansi-text";
+import { withCrtAccessFault } from "./crt-checked-strings";
 import { encodeAnsi } from "./crt-format";
+import { NARROW, putUnit, readUnits, unitReader, WIDE, writeCrtText, type CrtText } from "./crt-text";
 import { STATUS_INTEGER_DIVIDE_BY_ZERO, STATUS_INTEGER_OVERFLOW } from "../core/cpu/divide-error";
 import { cpuViews } from "../core/cpu/cpu-views";
 import { raiseGuestException } from "../core/thunking/guest-fault";
@@ -19,11 +22,14 @@ import { getCPU } from "../core/thunking/thunk-utils";
 import type { ThunkImplementation } from "../core/thunking/thunk-dispatcher";
 import type { Process } from "../core/process";
 
+const EINVAL = 22, ERANGE = 34, EILSEQ = 42, STRUNCATE = 80;
+const TRUNCATE = 0xffffffff;
+const EOF = -1, WEOF = 0xffff;
+
 export interface CrtConvHost {
     process: Process;
-    readCString(ptr: number, maxLen: number): string;
     writeCString(ptr: number, value: string): void;
-    writeUint16(addr: number, value: number): void;
+    setErrno(code: number): void;
     hasCLocale(): boolean;
     /** Live guest address of the tolower LUT (0 until allocated) — see Msvcrt.buildCaseTables. */
     caseLowerTableAddr(): number;
@@ -85,54 +91,87 @@ export function registerCrtConvExports(exports: Record<string, ThunkImplementati
         return (numerator / denominator) | 0;
     };
 
-    function mbtowc(dest: number, src: number, count: number): number {
+    // The "C" locale does not convert: a byte and the wide character with the same number are one character.
+    const widen = (bytes: Uint8Array): Uint16Array => (host.hasCLocale() ? Uint16Array.from(bytes) : WIDE.units(decodeAnsi(bytes)) as Uint16Array);
+    /** null when a character has no byte, which the CRT reports as EILSEQ. */
+    const narrow = (units: Uint16Array): Uint8Array | null => {
+        if (host.hasCLocale()) return units.some((unit) => unit > 0xff) ? null : Uint8Array.from(units);
+        const text = String.fromCharCode(...units), bytes = encodeAnsi(text);
+        return decodeAnsi(bytes) === text ? bytes : null;
+    };
+    const failed = (code: number, result: number): number => { host.setErrno(code); return result; };
+
+    /** The converted text, null after EILSEQ. Of a text without a terminator only what `count` characters can need is read. */
+    const converted = (from: CrtText, src: number, count: number): Uint8Array | Uint16Array | null => {
+        const units = readUnits(from, src, from === NARROW && !host.hasCLocale() ? 2 * count : count);
+        const out = from === NARROW ? widen(units as Uint8Array) : narrow(units as Uint16Array);
+        if (!out) host.setErrno(EILSEQ);
+        return out;
+    };
+
+    /** mbstowcs and wcstombs: the length without the terminator, which is only stored if there is room. */
+    const convert = (from: CrtText, to: CrtText) => withCrtAccessFault((_ctx, _mem, a) => {
+        const dst = (a[0] ?? 0) >>> 0, src = (a[1] ?? 0) >>> 0, count = (a[2] ?? 0) >>> 0;
+        if (dst && !count) return 0;
+        if (!src) return failed(EINVAL, -1);
+        const out = converted(from, src, dst ? count : Infinity);
+        if (!out || !dst) return out ? out.length : -1;
+        const length = Math.min(out.length, count);
+        for (let i = 0; i < length; i++) putUnit(to, dst + i * to.bytes, out[i]!);
+        if (length < count) putUnit(to, dst + length * to.bytes, 0);
+        return length;
+    });
+    exports["mbstowcs"] = convert(NARROW, WIDE);
+    exports["wcstombs"] = convert(WIDE, NARROW);
+
+    /** mbstowcs_s and wcstombs_s: the length stored at the first argument counts the terminator. */
+    const convertChecked = (from: CrtText, to: CrtText) => withCrtAccessFault((ctx, mem, a) => {
+        const [lengthOut, dst, size, src, count] = [0, 1, 2, 3, 4].map((i) => (a[i] ?? 0) >>> 0) as [number, number, number, number, number];
+        const setLength = (length: number): void => { if (lengthOut) Mem.writeUint32(lengthOut, length); };
+        const refuse = (code: number): number => {
+            if (dst && size) putUnit(to, dst, 0);
+            return failed(code, code);
+        };
+        setLength(0);
+        if ((dst !== 0) !== (size !== 0) || !src) return refuse(EINVAL);
+        const out = converted(from, src, dst ? count : Infinity);
+        if (!out) return refuse(EILSEQ);
+        const wanted = Math.min(out.length, dst ? count : Infinity);
+        if (dst && wanted >= size && count !== TRUNCATE) return refuse(ERANGE);
+        const length = dst ? Math.min(wanted, size - 1) : wanted;
+        const fault = dst ? writeCrtText(ctx, mem, to, dst, out.subarray(0, length)) : undefined;
+        if (fault) return fault;
+        setLength(length + 1);
+        return length < wanted ? STRUNCATE : 0;
+    });
+    exports["mbstowcs_s"] = convertChecked(NARROW, WIDE);
+    exports["wcstombs_s"] = convertChecked(WIDE, NARROW);
+
+    /** mblen and mbtowc: 0 at the end of the text, otherwise the one byte that a character has here. */
+    const characterAt = (src: number, count: number, dst: number): number => {
         if (!src || !count) return 0;
-        const byte = Mem.readUint8(src) ?? 0;
-        // The "C" locale does not convert: a byte becomes the wide character with the same number.
-        if (dest) host.writeUint16(dest, host.hasCLocale() ? byte : host.readCString(src, 1).charCodeAt(0) || 0);
+        const byte = unitReader(NARROW)(src);
+        if (dst) putUnit(WIDE, dst, byte ? widen(Uint8Array.of(byte))[0]! : 0);
         return byte ? 1 : 0;
-    }
-
-    function mbstowcs(dest: number, src: number, count: number): number {
-        if (!src) return 0;
-        const maxChars = count >>> 0;
-        const str = host.readCString(src, maxChars > 0 ? maxChars : 0x100000);
-        if (!dest) return str.length;
-        const writeChars = Math.min(str.length, maxChars > 0 ? maxChars : str.length);
-        for (let i = 0; i < writeChars; i++) {
-            host.writeUint16(dest + i * 2, str.charCodeAt(i));
-        }
-        if (writeChars < maxChars) {
-            host.writeUint16(dest + writeChars * 2, 0);
-        }
-        return writeChars;
-    }
-
-    function wcstombs(dest: number, src: number, count: number): number {
-        if (!src) return 0;
-        const maxBytes = count >>> 0;
-        const wideStr: number[] = [];
-        for (let i = 0; i < 0x100000; i += 2) {
-            const ch = Mem.readUint16(src + i);
-            if (ch === null || ch === 0) break;
-            wideStr.push(ch);
-        }
-        const str = String.fromCharCode(...wideStr);
-        const bytes = encodeAnsi(str);
-        if (!dest) return bytes.length;
-        const copyLen = Math.min(bytes.length, maxBytes > 0 ? maxBytes - 1 : bytes.length);
-        Mem.writeBytes(dest, bytes.subarray(0, copyLen));
-        if (maxBytes > copyLen) {
-            Mem.writeBytes(dest + copyLen, new Uint8Array([0]));
-        }
-        return copyLen;
-    }
-
-    function wctomb(dest: number, wchar: number): number {
-        if (!dest) return 0;
-        Mem.writeBytes(dest, new Uint8Array([wchar & 0xff]));
-        return 1;
-    }
+    };
+    exports["mblen"] = withCrtAccessFault((_ctx, _mem, a) => characterAt((a[0] ?? 0) >>> 0, (a[1] ?? 0) >>> 0, 0));
+    exports["mbtowc"] = withCrtAccessFault((_ctx, _mem, a) => characterAt((a[1] ?? 0) >>> 0, (a[2] ?? 0) >>> 0, (a[0] ?? 0) >>> 0));
+    exports["wctomb"] = withCrtAccessFault((_ctx, _mem, a) => {
+        const dst = (a[0] ?? 0) >>> 0;
+        if (!dst) return 0;
+        const bytes = narrow(Uint16Array.of(a[1] ?? 0));
+        if (!bytes) return failed(EILSEQ, -1);
+        bytes.forEach((byte, i) => putUnit(NARROW, dst + i, byte));
+        return bytes.length;
+    });
+    exports["btowc"] = (_ctx, _mem, a) => {
+        const byte = (a[0] ?? 0) | 0;
+        return byte === EOF ? WEOF : widen(Uint8Array.of(byte))[0]!;
+    };
+    exports["wctob"] = (_ctx, _mem, a) => {
+        const unit = (a[0] ?? 0) & 0xffff, bytes = unit === WEOF ? null : narrow(Uint16Array.of(unit));
+        return bytes?.length === 1 ? bytes[0]! : EOF;
+    };
 
     exports["_ltoa"] = (ctx, mem, args) => ltoa(args[0] ?? 0, args[1] ?? 0, args[2] ?? 10);
     exports["_ultoa"] = (ctx, mem, args) => ultoa(args[0] ?? 0, args[1] ?? 0, args[2] ?? 10);
@@ -143,10 +182,6 @@ export function registerCrtConvExports(exports: Record<string, ThunkImplementati
     exports["labs"] = (ctx, mem, args) => abs(args[0] ?? 0);
     exports["_itoa"] = (ctx, mem, args) => ltoa(args[0] ?? 0, args[1] ?? 0, args[2] ?? 10);
     exports["div"] = exports["ldiv"] = divide;
-    exports["mbtowc"] = (ctx, mem, args) => mbtowc((args[0] ?? 0) >>> 0, (args[1] ?? 0) >>> 0, (args[2] ?? 0) >>> 0);
-    exports["mbstowcs"] = (ctx, mem, args) => mbstowcs(args[0] ?? 0, args[1] ?? 0, args[2] ?? 0);
-    exports["wcstombs"] = (ctx, mem, args) => wcstombs(args[0] ?? 0, args[1] ?? 0, args[2] ?? 0);
-    exports["wctomb"] = (ctx, mem, args) => wctomb(args[0] ?? 0, args[1] ?? 0);
 
     /** _ecvt/_fcvt: write the digits into the calling thread's _cvtbuf; *dec and *sign as the CRT reports them. */
     function cvt(lo: number, hi: number, ndigit: number, fixed: boolean, decPtr: number, signPtr: number): number {

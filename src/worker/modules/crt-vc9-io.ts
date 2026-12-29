@@ -8,7 +8,7 @@ import type { VfsEntry } from "../runtime/filesystem/vfs";
 import { VFS_FILE_TIME_UNIX_SECONDS, unixTimeOf } from "../runtime/filesystem/file-time";
 import type { ThunkImplementation } from "../core/thunking/thunk-dispatcher";
 import { int64Argument, returnInt64 } from "./crt-int64";
-import { readCrtWString, withCrtReadFault } from "./crt-checked-strings";
+import { readCrtWString, withCrtAccessFault } from "./crt-checked-strings";
 
 export interface Vc9IoHost {
     process: { v86: unknown };
@@ -282,12 +282,13 @@ export function registerVc9IoExports(exports: Record<string, ThunkImplementation
         pathPtr: number,
         structPtr: number,
         fill: (ptr: number, size: number, isDir: boolean, h: Vc9IoHost, time?: number) => void,
+        wide = false,
     ): number => {
         if (!pathPtr || !structPtr) {
             host.setErrno(22);
             return -1;
         }
-        const path = host.readCString(pathPtr, 512);
+        const path = wide ? readCrtWString(pathPtr, 512) : host.readCString(pathPtr, 512);
         const vfs = System.getInstance().fileSystem;
         if (vfs.directoryExists(path)) {
             fill(structPtr, 0, true, host);
@@ -319,6 +320,7 @@ export function registerVc9IoExports(exports: Record<string, ThunkImplementation
     };
 
     exports["_stat64i32"] = (_ctx, _mem, args) => statByPath(args[0] ?? 0, args[1] ?? 0, fillStat64i32);
+    exports["_wstat64i32"] = withCrtAccessFault((_ctx, _mem, args) => statByPath(args[0] ?? 0, args[1] ?? 0, fillStat64i32, true));
     exports["_stat64"] = (_ctx, _mem, args) => statByPath(args[0] ?? 0, args[1] ?? 0, fillStat64);
     exports["_fstat64i32"] = (_ctx, _mem, args) => statByFd(args[0] ?? 0, args[1] ?? 0, fillStat64i32);
     exports["_fstat64"] = (_ctx, _mem, args) => statByFd(args[0] ?? 0, args[1] ?? 0, fillStat64);
@@ -428,7 +430,7 @@ export function registerVc9IoExports(exports: Record<string, ThunkImplementation
     ] as const) {
         const fill = fillFindLayout(layout);
         const prefix = wide ? "_w" : "_";
-        exports[`${prefix}findfirst${suffix}`] = withCrtReadFault((_ctx, _mem, args) => findFirstImpl(args[0] ?? 0, args[1] ?? 0, fill, wide));
+        exports[`${prefix}findfirst${suffix}`] = withCrtAccessFault((_ctx, _mem, args) => findFirstImpl(args[0] ?? 0, args[1] ?? 0, fill, wide));
         exports[`${prefix}findnext${suffix}`] = (_ctx, _mem, args) => findNextImpl(args[0] ?? 0, args[1] ?? 0, fill);
     }
 

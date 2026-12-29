@@ -48,13 +48,6 @@ export function registerCrtVc8Exports(exports: Record<string, ThunkImplementatio
         return idx < 0 ? 0 : (ptr + idx * 2) >>> 0;
     };
 
-    // No locale collation table beyond "C", where strcoll IS strcmp.
-    exports["strcoll"] = (_c, _m, a) => {
-        const x = host.readCString((a[0] ?? 0) >>> 0, MAX_STR);
-        const y = host.readCString((a[1] ?? 0) >>> 0, MAX_STR);
-        return x < y ? -1 : x > y ? 1 : 0;
-    };
-
     exports["towlower"] = (_c, _m, a) => String.fromCharCode((a[0] ?? 0) & 0xffff).toLowerCase().charCodeAt(0) & 0xffff;
     exports["towupper"] = (_c, _m, a) => String.fromCharCode((a[0] ?? 0) & 0xffff).toUpperCase().charCodeAt(0) & 0xffff;
 
@@ -85,36 +78,6 @@ export function registerCrtVc8Exports(exports: Record<string, ThunkImplementatio
         const dst = (a[0] ?? 0) >>> 0, size = (a[1] ?? 0) >>> 0;
         if (!dst || !size) { host.setErrno(EINVAL); return EINVAL; }
         return copyChecked(dst, size, Mem.cStringEnd(dst, size), (a[2] ?? 0) >>> 0);
-    };
-
-    /**
-     * strtok_s keeps its cursor in the CALLER's context pointer rather than a static, which
-     * is the only difference from strtok — and the reason a caller may interleave two
-     * tokenizations that strtok would corrupt.
-     */
-    exports["strtok_s"] = (_c, _m, a) => {
-        const strPtr = (a[0] ?? 0) >>> 0;
-        const delimPtr = (a[1] ?? 0) >>> 0;
-        const ctxPtr = (a[2] ?? 0) >>> 0;
-        if (!delimPtr || !ctxPtr) return 0;
-        let cursor = strPtr ? strPtr : ((Mem.readUint32(ctxPtr) ?? 0) >>> 0);
-        if (!cursor) return 0;
-
-        const delims = host.readCString(delimPtr, 256);
-        const rest = host.readCString(cursor, MAX_STR);
-        let i = 0;
-        while (i < rest.length && delims.includes(rest[i]!)) i++;
-        if (i >= rest.length) { Mem.writeUint32(ctxPtr, 0); return 0; }
-        const tokenStart = cursor + i;
-        let end = i;
-        while (end < rest.length && !delims.includes(rest[end]!)) end++;
-        if (end < rest.length) {
-            Mem.writeUint8(cursor + end, 0);
-            Mem.writeUint32(ctxPtr, (cursor + end + 1) >>> 0);
-        } else {
-            Mem.writeUint32(ctxPtr, 0);
-        }
-        return tokenStart >>> 0;
     };
 
 

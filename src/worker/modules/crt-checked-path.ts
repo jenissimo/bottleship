@@ -2,7 +2,7 @@
 import { System } from "../core/system";
 import type { ThunkResult, ThunkImplementation } from "../core/thunking/thunk-dispatcher";
 
-import {withCrtReadFault} from "./crt-checked-strings";
+import {withCrtAccessFault} from "./crt-checked-strings";
 import {clearCrtText, NARROW, WIDE, writeCrtText, type CrtText} from "./crt-text";
 
 interface CheckedPathHost {
@@ -60,7 +60,7 @@ function fullPath(path: string, cwd: string): string {
 
 export function registerCrtCheckedPathExports(exports: Record<string, ThunkImplementation>, host: CheckedPathHost): void {
     const error = (code: number): number => { host.setErrno(code); return code; };
-    exports["_wfullpath"] = withCrtReadFault((ctx, mem, a) => {
+    exports["_wfullpath"] = withCrtAccessFault((ctx, mem, a) => {
         const dst = (a[0] ?? 0) >>> 0, size = (a[2] ?? 0) >>> 0;
         if (dst && size === 0) { error(EINVAL); return 0; }
         const result = fullPath(WIDE.read((a[1] ?? 0) >>> 0, MAX_PATH_CHARS), System.getInstance().fileSystem.currentDir || "C:\\");
@@ -74,7 +74,7 @@ export function registerCrtCheckedPathExports(exports: Record<string, ThunkImple
         return writeCrtText(ctx, mem, WIDE, out, WIDE.units(result)) ?? out >>> 0;
     });
 
-    const makePath = (form: CrtText) => withCrtReadFault((ctx, mem, a) => {
+    const makePath = (form: CrtText) => withCrtAccessFault((ctx, mem, a) => {
         const dst = (a[0] ?? 0) >>> 0, size = (a[1] ?? 0) >>> 0;
         if (!dst || !size) return error(EINVAL);
         const [drive = "", dir = "", name = "", ext = ""] = a.slice(2, 6).map((ptr) => form.read(ptr >>> 0, MAX_PATH_CHARS));
@@ -85,7 +85,7 @@ export function registerCrtCheckedPathExports(exports: Record<string, ThunkImple
     });
 
     // (path, drive, size, dir, size, name, size, extension, size); a part that is not wanted is NULL and 0.
-    const splitPath = (form: CrtText) => withCrtReadFault((ctx, mem, a) => {
+    const splitPath = (form: CrtText) => withCrtAccessFault((ctx, mem, a) => {
         const buffers = [1, 3, 5, 7].map((i) => ({ dst: (a[i] ?? 0) >>> 0, size: (a[i + 1] ?? 0) >>> 0 }));
         const refuse = (code: number): number | ThunkResult => {
             for (const { dst, size } of buffers) {

@@ -11,7 +11,7 @@
  *   - whitespace skipping and literal matching
  *   - field width, '*' assignment suppression
  *   - length modifiers: h/hh (short/char), l/ll/L/I64 (long/wide/64-bit)
- *   - conversions: d i u x X o p f e g E G a A s c %  and scansets %[...] (with ^ negation)
+ *   - conversions: d i u x X o p f e g E G a A s S c C %  and scansets %[...] (with ^ negation)
  *   - %n (store consumed count; not counted as an assignment)
  * Integer conversions honor the C base rules: %i auto-detects (0x→hex, 0→octal), and the
  * hex conversions consume an optional "0x"/"0X" prefix.
@@ -125,7 +125,8 @@ const enum IntSize { Char = 1, Short = 2, Int = 4, Long8 = 8 }
  * form: a field that does not fit empties the buffer and ends the scan, as the CRT does when
  * its invalid-parameter handler returns.
  *
- * `more` gives a longer beginning of the text, or the same one at its end.
+ * `more` gives a longer beginning of the text, or the same one at its end. `wideApi` is a function
+ * of the swscanf family, whose %s and %c store wide characters and %S and %C narrow ones.
  */
 export function scanfCore(
     input: string,
@@ -134,6 +135,7 @@ export function scanfCore(
     argStart: number,
     secure = false,
     more?: () => string,
+    wideApi = false,
 ): ScanfResult {
     /** Is there a character at this index? Asks for more of the text at its end. */
     const has = (at: number): boolean => {
@@ -200,10 +202,12 @@ export function scanfCore(
             : hCount === 1 ? IntSize.Short
             : IntSize.Int;                          // single 'l' → long → 4 bytes on Win32
         const doubleFloat = lCount >= 1 || bigL;    // %lf / %Lf → 8-byte double
-        const wide = wideMod || lCount >= 1;        // %ls / %lc / %l[ → wchar_t
 
-        const spec = format[fi]; fi++;
-        if (spec === undefined) break;
+        const letter = format[fi]; fi++;
+        if (letter === undefined) break;
+        const other = letter === "S" || letter === "C";
+        const spec = other ? letter.toLowerCase() : letter;
+        const wide = hCount > 0 ? false : wideMod || lCount >= 1 || wideApi !== other;
 
         if (spec === "%") {
             // '%%' skips leading whitespace then matches a single '%'.
@@ -328,7 +332,7 @@ export function scanfCore(
             for (let n = 0; n < want; n++) {
                 if (outPtr) {
                     if (wide) Mem.writeUint16(outPtr + n * 2, input.charCodeAt(ip) & 0xffff);
-                    else Mem.writeUint8(outPtr + n, input.charCodeAt(ip) & 0xff);
+                    else Mem.writeUint8(outPtr + n, encodeAnsi(input[ip]!)[0]!);
                 }
                 ip++;
             }
