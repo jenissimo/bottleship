@@ -3,9 +3,8 @@ import { System } from '../../src/worker/core/system';
 import { Mem } from '../../src/worker/core/memory/mem-accessor';
 import { VirtualFileSystem } from '../../src/worker/runtime/filesystem/vfs';
 import { VFS_FILETIME } from '../../src/worker/runtime/filesystem/file-time';
-import { registerFileIoAttributeExports } from '../../src/worker/modules/kernel32/file-io-attributes';
+import { exports } from '../../src/worker/modules/kernel32/file-io';
 import type { Process } from '../../src/worker/core/process';
-import type { ThunkImplementation } from '../../src/worker/core/thunking/thunk-dispatcher';
 import type { ZipArchive, ZipEntry } from '@bottleship/formats/zip';
 
 const system = System.getInstance();
@@ -13,18 +12,17 @@ const originalProcess = system.process;
 const originalVfs = system.fileSystem;
 const originalSetError = system.scheduler.setLastError;
 const memory = new Uint8Array(0x4000);
-const exports: Record<string, ThunkImplementation> = {};
-registerFileIoAttributeExports(exports);
 let error = 0;
 let writable = true;
 beforeEach(() => {
     memory.fill(0x5a);
     error = 0;
     writable = true;
-    const validate = (address: number, size: number, perms?: string) => address >= 0x1000
-        && address + size <= memory.length && (perms !== 'rw' || writable);
-    Mem.bind(() => memory, validate);
-    system.process = { addressSpace: { validateRange: validate } } as unknown as Process;
+    Mem.bind(() => memory);
+    system.process = {
+        getCurrentMemory: () => memory,
+        pageTableManager: { isRangeAccessible: (_address: number, _size: number, write: boolean) => !write || writable },
+    } as unknown as Process;
     system.scheduler.setLastError = value => { error = value; };
     const vfs = new VirtualFileSystem();
     const name = 'bin/данные.dll';

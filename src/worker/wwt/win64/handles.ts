@@ -22,6 +22,9 @@ export class Win64Handles {
         return this.add({ kind, data, close });
     }
 
+    /** What a handle of any kind names. */
+    object(handle: number): unknown { return this.at(handle); }
+
     get<T>(handle: number | bigint, kind: string): T | undefined {
         const object = this.at(handle);
         return object?.kind === kind ? object.data as T : undefined;

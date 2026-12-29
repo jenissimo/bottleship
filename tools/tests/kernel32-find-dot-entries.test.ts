@@ -70,6 +70,8 @@ describe("FindFirstFile reports . and .. outside a drive root", () => {
             listDirectory: (p: string) => (LISTING[fake.resolvePath(p)] ?? []).map(e => ({ ...e, path: "", size: 0, source: "overlay" })),
             statEntry: () => null,
             statVirtualSystemFile: () => null,
+            fileExists: () => false,
+            missingError: () => 3,
         };
         system.fileSystem = fake;
         restore.push(() => { system.resourceProvider = rp; system.fileSystem = fs; });

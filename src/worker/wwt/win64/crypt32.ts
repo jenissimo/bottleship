@@ -4,7 +4,7 @@ import type { Win64Handles } from "./handles";
 import type { Win64Heap } from "./heap";
 import type { Win64Machine } from "./machine";
 import { WRITE, Win64AccessViolation, type Win64Memory } from "./memory";
-import { win64FileTime } from "./time";
+import { fileTimeNow } from "../../winapi/kernel32/file-times";
 
 const BAD_HANDLE = 6, NO_MEMORY = 8, INVALID_DATA = 13, NOT_SUPPORTED = 50, INVALID_PARAMETER = 87, NOACCESS = 998;
 const CRYPT_E_NOT_FOUND = 0x80092004, CRYPT_E_EXISTS = 0x80092005, CRYPT_E_PENDING_CLOSE = 0x8009200f;
@@ -444,7 +444,7 @@ export function installWin64Crypt32(machine: Win64Machine, system: Pick<System, 
         if (store && !handles.get<Store>(store, "certStore")) return error(BAD_HANDLE);
         if (reserved || !params || memory.u32(params) < 32) return error(INVALID_PARAMETER);
         const context = contexts.get(end) ?? error(INVALID_PARAMETER);
-        const instant = time ? memory.u64(time) : win64FileTime();
+        const instant = time ? memory.u64(time) : fileTimeNow();
         const ptr = untrustedChain(memory, heap, end, context.certificate, instant);
         ++context.refs;
         chains.set(ptr, { end, context });

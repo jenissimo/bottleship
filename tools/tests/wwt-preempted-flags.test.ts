@@ -11,34 +11,39 @@ const RAM = 4 << 20, CODE = 0x20000, DATA = 0x30000, STACK = 0x54000;
 /** CF, PF, AF, ZF, SF and OF. */
 const ARITHMETIC_FLAGS = 0x8d5;
 const NEVER = 0x70000000;
+/** Words at DATA that a program may write. */
+const WORDS = 0x200;
 
-/** Each ends by setting the flags: what it returns with keeps none of the loop's alive. */
+/**
+ * Each ends by setting the flags: what it returns with keeps none of the loop's alive. The loops run 512
+ * rounds, because a short one looks at its deadline only every 64.
+ */
 const programs: Record<string, { code: number[]; expected: number }> = {
-    // xor ecx, ecx; cmp ecx, 20h; again: jae out; mov byte [esi+ecx], 0; inc ecx; cmp ecx, 20h; jl again;
+    // xor ecx, ecx; cmp ecx, 200h; again: jae out; mov byte [esi+ecx], 0; inc ecx; cmp ecx, 200h; jl again;
     // out: mov eax, ecx; test eax, eax; ret
     "a condition on operands compared before the loop": {
-        code: [0x31, 0xc9, 0x83, 0xf9, 0x20, 0x73, 0x0a, 0xc6, 0x04, 0x0e, 0, 0x41, 0x83, 0xf9, 0x20, 0x7c, 0xf4,
+        code: [0x31, 0xc9, 0x81, 0xf9, 0, 2, 0, 0, 0x73, 0x0d, 0xc6, 0x04, 0x0e, 0, 0x41, 0x81, 0xf9, 0, 2, 0, 0, 0x7c, 0xf1,
             0x89, 0xc8, 0x85, 0xc0, 0xc3],
-        expected: 0x20,
+        expected: 0x200,
     },
-    // xor eax, eax; mov ecx, 9; test ecx, ecx; again: adc eax, 1; dec ecx; test ecx, ecx; jne again; test eax, eax; ret
+    // xor eax, eax; mov ecx, 200h; test ecx, ecx; again: adc eax, 1; dec ecx; test ecx, ecx; jne again; test eax, eax; ret
     "a carry that is always clear": {
-        code: [0x31, 0xc0, 0xb9, 9, 0, 0, 0, 0x85, 0xc9, 0x83, 0xd0, 1, 0x49, 0x85, 0xc9, 0x75, 0xf8, 0x85, 0xc0, 0xc3],
-        expected: 9,
+        code: [0x31, 0xc0, 0xb9, 0, 2, 0, 0, 0x85, 0xc9, 0x83, 0xd0, 1, 0x49, 0x85, 0xc9, 0x75, 0xf8, 0x85, 0xc0, 0xc3],
+        expected: 0x200,
     },
-    // xor ecx, ecx; mov edx, 8; or eax, -1; stc; again: adc [esi+ecx*4], eax; inc ecx; dec edx; jne again;
+    // xor ecx, ecx; mov edx, 200h; or eax, -1; stc; again: adc [esi+ecx*4], eax; inc ecx; dec edx; jne again;
     // setc al; movzx eax, al; test eax, eax; ret
     "a carry that inc and dec keep": {
-        code: [0x31, 0xc9, 0xba, 8, 0, 0, 0, 0x83, 0xc8, 0xff, 0xf9, 0x11, 0x04, 0x8e, 0x41, 0x4a, 0x75, 0xf9,
+        code: [0x31, 0xc9, 0xba, 0, 2, 0, 0, 0x83, 0xc8, 0xff, 0xf9, 0x11, 0x04, 0x8e, 0x41, 0x4a, 0x75, 0xf9,
             0x0f, 0x92, 0xc0, 0x0f, 0xb6, 0xc0, 0x85, 0xc0, 0xc3],
         expected: 1,
     },
-    // xor ecx, ecx; test esi, esi; je second; first: adc ecx, 0; cmp ecx, 64h; second: adc ecx, 1;
-    // cmp ecx, 64h; jb first; mov eax, ecx; test eax, eax; ret
+    // xor ecx, ecx; test esi, esi; je second; first: adc ecx, 0; cmp ecx, 600h; second: adc ecx, 1;
+    // cmp ecx, 600h; jb first; mov eax, ecx; test eax, eax; ret
     "a loop with two entries": {
-        code: [0x31, 0xc9, 0x85, 0xf6, 0x74, 0x06, 0x83, 0xd1, 0, 0x83, 0xf9, 0x64, 0x83, 0xd1, 1, 0x83, 0xf9, 0x64,
-            0x72, 0xf2, 0x89, 0xc8, 0x85, 0xc0, 0xc3],
-        expected: 0x65,
+        code: [0x31, 0xc9, 0x85, 0xf6, 0x74, 0x09, 0x83, 0xd1, 0, 0x81, 0xf9, 0, 6, 0, 0, 0x83, 0xd1, 1, 0x81, 0xf9, 0, 6, 0, 0,
+            0x72, 0xec, 0x89, 0xc8, 0x85, 0xc0, 0xc3],
+        expected: 0x601,
     },
 };
 
@@ -60,7 +65,7 @@ function run(entry: number, preempted: boolean, staleFlags: number) {
         words[(cpu + FK) >>> 2] = 0;
         words[(cpu + FR) >>> 2] = flags & ARITHMETIC_FLAGS;
     };
-    words.fill(0x01010101, DATA >>> 2, (DATA >>> 2) + 16);
+    words.fill(0x01010101, DATA >>> 2, (DATA >>> 2) + WORDS);
     words.fill(0, (cpu + GPR) >>> 2, ((cpu + GPR) >>> 2) + 8);
     words[(cpu + GPR + 16) >>> 2] = STACK;
     words[(cpu + GPR + 24) >>> 2] = DATA;
@@ -71,7 +76,7 @@ function run(entry: number, preempted: boolean, staleFlags: number) {
     machine.onPreempt = (_cpu, eip) => { resume = eip; return true; };
     // The host takes the flags as one value and gives them back that way.
     while (machine.run(cpu, resume) !== machine.stopAddress && stops++ < 1000) setFlags(machine.eflags(cpu));
-    const result = { eax: words[(cpu + GPR) >>> 2]!, memory: [...words.subarray(DATA >>> 2, (DATA >>> 2) + 16)] };
+    const result = { eax: words[(cpu + GPR) >>> 2]!, memory: [...words.subarray(DATA >>> 2, (DATA >>> 2) + WORDS)] };
     machine.freeCpu(cpu);
     return { result, stops };
 }

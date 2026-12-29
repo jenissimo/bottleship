@@ -1,10 +1,13 @@
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { Logger, LogCategory } from "../../core/logger";
-import { MemoryGuard } from "../../core/memory/mem-guard";
+import { Mem } from "../../core/memory/mem-accessor";
 import { MSSContext } from "./context";
-import { defaultStreamBufferSize, refreshSampleLenDone, getMemory } from "./helpers";
-import { decodeRawSampleData } from "./sample";
-import { loadSampleBuffer, updateSampleBufferPlayback } from "./sample-buffer-playback";
+import { setSampleType } from "./sample";
+import { loadSampleBuffer, sampleBufferOrder, sampleBufferProgress, sampleBuffersStarved, updateSampleBufferPlayback } from "./sample-buffer-playback";
+
+function writeOut(address: number, value: number): void {
+    if (address) Mem.writeUint32(address, value >>> 0);
+}
 
 export function createSampleBufferExports(ctx: MSSContext): Record<string, ThunkImplementation> {
     const exports: Record<string, ThunkImplementation> = {};
@@ -35,38 +38,8 @@ export function createSampleBufferExports(ctx: MSSContext): Record<string, Thunk
 
     // _AIL_set_sample_type@12
     exports["_AIL_set_sample_type@12"] = (ctxThunk, mem, args) => {
-        const sample = args[0];
-        const format = args[1] >>> 0;
-        const flags = args[2] >>> 0;
-        const sampleObj = ctx.samples.get(sample);
-        if (!sampleObj) return 0;
-        sampleObj.sampleTypeFormat = format;
-        sampleObj.sampleTypeFlags = flags;
-
-        const stereo = (format & 0x2) !== 0;
-        const sixteen = (format & 0x1) !== 0;
-        sampleObj.channels = stereo ? 2 : 1;
-        sampleObj.bitsPerSample = sixteen ? 16 : 8;
-        sampleObj.blockAlign = sampleObj.channels * (sampleObj.bitsPerSample >> 3);
-        sampleObj.formatTag = 1;
-
-        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        MemoryGuard.writeUint32(mem, view, sample + 0x2C, sampleObj.formatTag, "MSS32:set_sample_type:format");
-        MemoryGuard.writeUint32(mem, view, sample + 0x30, flags, "MSS32:set_sample_type:flags");
-        MemoryGuard.writeUint32(mem, view, sample + 0x34, (sampleObj.playbackRateHz ?? sampleObj.sampleRate) >>> 0, "MSS32:set_sample_type:rate");
-        MemoryGuard.writeUint32(mem, view, sample + 0x38, sampleObj.volume >>> 0, "MSS32:set_sample_type:vol");
-        if (sampleObj.fileFormat === "raw" && sampleObj.fileData) {
-            // Re-interpret the image the voice points at, as it is in guest memory now.
-            const address = sampleObj.fileDataAddress ?? 0;
-            const length = sampleObj.fileData.length;
-            const guest = getMemory(ctx);
-            if (address && MemoryGuard.isValidRange(guest, address, length)) {
-                decodeRawSampleData(sampleObj, guest, address, length);
-            } else {
-                decodeRawSampleData(sampleObj);
-            }
-            refreshSampleLenDone(ctx, sampleObj);
-        }
+        const sampleObj = ctx.samples.get(args[0]);
+        if (sampleObj) setSampleType(ctx, mem, sampleObj, args[1] >>> 0, args[2] >>> 0);
         return 0;
     };
 
@@ -80,27 +53,31 @@ export function createSampleBufferExports(ctx: MSSContext): Record<string, Thunk
         return -1;
     };
 
-    // _AIL_sample_buffer_info@20
+    // Both answer whether the sample has run out of data.
+    // _AIL_sample_buffer_info@20 (S, U32* pos0, U32* len0, U32* pos1, U32* len1)
     exports["_AIL_sample_buffer_info@20"] = (ctxThunk, mem, args) => {
-        const sample = args[0];
-        const bufIndex = args[1] | 0;
-        const startPtrOut = args[2];
-        const lenPtrOut = args[3];
-        const statusPtrOut = args[4];
-        const sampleObj = ctx.samples.get(sample);
+        const sampleObj = ctx.samples.get(args[0]);
         if (!sampleObj) return 0;
         updateSampleBufferPlayback(ctx, sampleObj);
-        if (!sampleObj.streamBuffers) sampleObj.streamBuffers = [];
-        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+        for (let slot = 0; slot < 2; slot++) {
+            const { pos, len } = sampleBufferProgress(sampleObj, slot);
+            writeOut(args[1 + slot * 2]!, pos);
+            writeOut(args[2 + slot * 2]!, len);
+        }
+        return sampleBuffersStarved(sampleObj) ? 1 : 0;
+    };
 
-        const buf = sampleObj.streamBuffers[bufIndex] ?? { ptr: 0, size: defaultStreamBufferSize(sampleObj), inUse: false };
-        sampleObj.streamBuffers[bufIndex] = buf;
-
-        if (startPtrOut) view.setUint32(startPtrOut, buf.ptr, true);
-        if (lenPtrOut) view.setUint32(lenPtrOut, buf.size, true);
-        if (statusPtrOut) view.setUint32(statusPtrOut, buf.inUse ? 1 : 0, true);
-
-        return 1;
+    // _AIL_sample_buffer_info@24 (S, S32 buffer, U32* pos, U32* len, S32* head, S32* tail)
+    exports["_AIL_sample_buffer_info@24"] = (ctxThunk, mem, args) => {
+        const sampleObj = ctx.samples.get(args[0]!);
+        if (sampleObj) updateSampleBufferPlayback(ctx, sampleObj);
+        const { pos, len } = sampleObj ? sampleBufferProgress(sampleObj, args[1]!) : { pos: 0, len: 0 };
+        const { head, tail } = sampleObj ? sampleBufferOrder(sampleObj) : { head: -1, tail: -1 };
+        writeOut(args[2]!, pos);
+        writeOut(args[3]!, len);
+        writeOut(args[4]!, head);
+        writeOut(args[5]!, tail);
+        return sampleObj && sampleBuffersStarved(sampleObj) ? 1 : 0;
     };
 
     return exports;

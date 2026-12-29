@@ -40,6 +40,11 @@ export default function ExitOverlay({ exitInfo, errorMessage, gameName, onDismis
                 {`${exitInfo.unsavedFiles.length} file(s) could not be saved: ${exitInfo.unsavedFiles.slice(0, 5).join(", ")}`}
               </div>
             )}
+            {exitInfo.nextWithOneProcessor && (
+              <div className={s["app__exit-sub"]}>
+                The game had two processors. It gets one at the next start, in case that was the cause.
+              </div>
+            )}
             {exitInfo.fault?.lastThunk && (
               <div className={s["app__exit-sub"]}>Last call: {exitInfo.fault.lastThunk}</div>
             )}

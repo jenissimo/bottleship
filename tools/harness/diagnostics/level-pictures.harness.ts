@@ -9,6 +9,7 @@
  *
  *   FRAMES=128,64  frames before each picture (default 128,128)
  *   GAME           quake2 or quake3, for games on these engines as well
+ *   ARGS           more arguments for the game, before the map
  *   FOLDER         where the game puts its pictures, if it is not the default of the engine
  */
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -33,7 +34,7 @@ const ENGINES: Record<string, Engine> = {
     },
 };
 
-const { WGB, MAP, OUT, NAME = "build", GAME = "quake2", FRAMES = "128,128" } = process.env;
+const { WGB, MAP, OUT, NAME = "build", GAME = "quake2", FRAMES = "128,128", ARGS = "" } = process.env;
 const engine = ENGINES[GAME];
 if (!WGB || !MAP || !OUT || !engine) throw new Error(`Set WGB, MAP and OUT, and GAME to one of ${Object.keys(ENGINES).join(", ")}`);
 const folder = process.env.FOLDER ?? engine.folder;
@@ -45,7 +46,7 @@ async function pictures(): Promise<Entry[]> {
     return (named.fsList ?? []).filter(({ name }) => /\.tga$/i.test(name)).sort((a, b) => a.name.localeCompare(b.name));
 }
 
-const args = [engine.start(MAP), ...frames.flatMap(count => [`+${engine.wait(count)}`, "+screenshot"]), engine.end && `+${engine.end}`].join(" ");
+const args = [ARGS, engine.start(MAP), ...frames.flatMap(count => [`+${engine.wait(count)}`, "+screenshot"]), engine.end && `+${engine.end}`].filter(Boolean).join(" ");
 await harness().openWgb(/^(https?:|\/)/.test(WGB) ? WGB : `/__wgb/?path=${encodeURIComponent(WGB)}`, { args }).run();
 const old = new Set((await pictures()).map(({ name }) => name));
 

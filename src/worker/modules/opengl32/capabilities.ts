@@ -7,9 +7,10 @@
  */
 
 import { driverFunctionOf, extensionsOfVersion, GL_MAX_TEXTURE_MAX_ANISOTROPY } from "./extensions";
+import type { OpenGLContext } from "./context";
 import { DEFAULT_LIMITS } from "./glsl/builtins";
 import {
-    GL_IMPL_MAX_TEXTURE_SIZE, GL_MAX_ATTRIB_STACK_DEPTH, GL_MAX_CLIENT_ATTRIB_STACK_DEPTH, GL_MAX_CLIP_PLANES,
+    GL_MAX_ATTRIB_STACK_DEPTH, GL_MAX_CLIENT_ATTRIB_STACK_DEPTH, GL_MAX_CLIP_PLANES,
     GL_MAX_ELEMENTS_INDICES, GL_MAX_ELEMENTS_VERTICES, GL_MAX_LIGHTS, GL_MAX_MODELVIEW_STACK_DEPTH,
     GL_MAX_PROJECTION_STACK_DEPTH, GL_MAX_TEXTURE_SIZE, GL_MAX_TEXTURE_STACK_DEPTH, GL_MAX_TEXTURE_UNITS,
     GL_MAX_VIEWPORT_DIMS, MAX_UNIFORM_BUFFER_BINDINGS, NAME_STACK_MAX_DEPTH, UNIFORM_OFFSET_ALIGNMENT,
@@ -29,8 +30,11 @@ export interface GLCapabilities {
     readonly limits: Readonly<Record<number, readonly number[]>>;
 }
 
+/** Every WebGPU device has textures of this size. */
+const MAX_TEXTURE_SIZE = 8192;
+
 const LEGACY_LIMITS: GLCapabilities["limits"] = {
-    [GL_MAX_TEXTURE_SIZE]: [GL_IMPL_MAX_TEXTURE_SIZE],
+    [GL_MAX_TEXTURE_SIZE]: [MAX_TEXTURE_SIZE],
     [GL_MAX_TEXTURE_UNITS]: [2],
     [GL_MAX_NAME_STACK_DEPTH]: [NAME_STACK_MAX_DEPTH],
     [GL_MAX_LIST_NESTING]: [64],
@@ -39,7 +43,7 @@ const LEGACY_LIMITS: GLCapabilities["limits"] = {
     [GL_MAX_TEXTURE_STACK_DEPTH]: [32],
     [GL_MAX_LIGHTS]: [8],
     [GL_MAX_CLIP_PLANES]: [6],
-    [GL_MAX_VIEWPORT_DIMS]: [4096, 4096],
+    [GL_MAX_VIEWPORT_DIMS]: [MAX_TEXTURE_SIZE, MAX_TEXTURE_SIZE],
     [GL_MAX_ATTRIB_STACK_DEPTH]: [16],
     [GL_MAX_CLIENT_ATTRIB_STACK_DEPTH]: [16],
     [GL_MAX_ELEMENTS_VERTICES]: [65536],
@@ -115,6 +119,15 @@ export interface GLContextOffer {
 export function capabilitiesOf(offer: GLContextOffer): GLCapabilities {
     return CAPABILITIES[offer.set];
 }
+
+/** What a query of a limit answers. WebGL2 promises textures of 2048 only, and what we draw into is a texture. */
+export function limitOf({ offer, backend }: Pick<OpenGLContext, "offer" | "backend">, name: number): readonly number[] | undefined {
+    const values = capabilitiesOf(offer).limits[name];
+    if (!backend || (name !== GL_MAX_TEXTURE_SIZE && name !== GL_MAX_VIEWPORT_DIMS)) return values;
+    return values.map(value => Math.min(value, backend.getMaxTextureSize()));
+}
+
+export const maxTextureSize = (ctx: OpenGLContext): number => limitOf(ctx, GL_MAX_TEXTURE_SIZE)![0];
 
 /** Texture units that glActiveTexture reaches. */
 export function textureUnitsOf(offer: GLContextOffer): number {

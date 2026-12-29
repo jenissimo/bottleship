@@ -1,9 +1,10 @@
 import type { WebGPUBackend } from "../../backends/webgpu/webgpu-backend";
 import type { OpenGLFrameInput } from "../../backends/webgpu/opengl/opengl-types";
 import type { GLWorkExecutorAudit } from "./work-digest";
-import { CMD_I32, CMD_F32, type GLTextureObject, type OpenGLContext } from "./context";
+import { CMD_I32, CMD_F32, type OpenGLContext } from "./context";
 import type { GLFramePacket } from "./frame-data";
 import { isPatch } from "./texture-changes";
+import { forgetTextures, snapshotTexture, type GLTextureObject } from "./texture-object";
 import { repaintLocalOpenGLSlot, replayOpenGLPacket, type OpenGLPacket, type OpenGLFrameReply } from "./render-packets";
 import { OpenGLBackendExecutor } from "../../backends/webgpu/opengl/opengl-backend-executor";
 import { acquireSplitRenderClient, type SplitRenderClient } from "../../render/split/render-client";
@@ -18,9 +19,15 @@ let nextSlot = 1;
 /** A new executor has none of the objects that an earlier one had. */
 export function createOpenGLExecutor(ctx: OpenGLContext, backend: WebGPUBackend): OpenGLRemoteExecutor | OpenGLBackendExecutor {
     const executor = chooseExecutor(ctx, backend);
-    executor.onObjectsLost = () => ctx.frame.forget();
-    ctx.frame.forget();
+    connectExecutor(ctx, executor);
     return executor;
+}
+
+export function connectExecutor(ctx: OpenGLContext, executor: OpenGLRemoteExecutor | OpenGLBackendExecutor): void {
+    executor.onObjectsLost = () => ctx.frame.forget();
+    executor.onTexturesLost = () => forgetTextures(ctx.textures.values());
+    executor.onObjectsLost();
+    executor.onTexturesLost();
 }
 
 function chooseExecutor(ctx: OpenGLContext, backend: WebGPUBackend): OpenGLRemoteExecutor | OpenGLBackendExecutor {
@@ -30,6 +37,20 @@ function chooseExecutor(ctx: OpenGLContext, backend: WebGPUBackend): OpenGLRemot
             () => System.getInstance().services.render.getActive() === ctx.presenter);
     }
     return new OpenGLBackendExecutor(backend);
+}
+
+/** Texels of a packet: the array of a live image goes as a copy, any other one as it is. */
+function texelOwner(textures: ReadonlyMap<number, GLTextureObject>, transfer: Transferable[]): (id: number, texels: Uint8Array) => Uint8Array {
+    const owned = new Map<Uint8Array, Uint8Array>();
+    return (id, texels) => {
+        let mine = owned.get(texels);
+        if (!mine) {
+            mine = textures.get(id)?.images.some(image => image?.data === texels) ? texels.slice() : texels;
+            owned.set(texels, mine);
+            transfer.push(mine.buffer);
+        }
+        return mine;
+    };
 }
 
 /** The arrays of a packet are views of memory that the next batch writes to. */
@@ -42,10 +63,11 @@ function ownPacket(packet: GLFramePacket, transfer: Transferable[]): GLFramePack
 export class OpenGLRemoteExecutor {
     /** Called when the renderer does not have what a frame counted on. */
     onObjectsLost: (() => void) | null = null;
-    readonly gpuCopies = new WeakSet<GLTextureObject>();
+    onTexturesLost: (() => void) | null = null;
     private readonly slot = nextSlot++;
     private readonly screen: PacketScreen;
-    private readonly textures = new Map<number, GLTextureObject>();
+    /** Versions of the textures that the renderer has. */
+    private readonly textures = new Map<number, number>();
     private tail: Promise<void> = Promise.resolve();
     private width = 0;
     private height = 0;
@@ -108,33 +130,23 @@ export class OpenGLRemoteExecutor {
         const transfer: Transferable[] = [i32.buffer, f32.buffer, vertices.buffer];
         const changed: GLTextureObject[] = [], removed: number[] = [];
         const { list, bases } = commands.textureChanges;
-        const own = (data: Uint8Array | null, tex: GLTextureObject | undefined): Uint8Array | null => {
-            const mine = data && data === tex?.data ? data.slice() : data;
-            if (mine) transfer.push(mine.buffer);
-            return mine;
-        };
+        const own = texelOwner(input.textures, transfer);
+        const ownImages = (texture: GLTextureObject): GLTextureObject => ({
+            ...texture, images: texture.images.map(image => image?.data ? { ...image, data: own(texture.id, image.data) } : image),
+        });
         for (const id of this.textures.keys()) {
             if (!input.textures.has(id)) { this.textures.delete(id); removed.push(id); }
         }
         for (const [id, tex] of input.textures) {
-            const old = this.textures.get(id);
-            if (old?.gpuVersion === tex.gpuVersion && old.data === tex.data &&
-                old.width === tex.width && old.height === tex.height && old.internalFormat === tex.internalFormat &&
-                old.wrapS === tex.wrapS && old.wrapT === tex.wrapT &&
-                old.minFilter === tex.minFilter && old.magFilter === tex.magFilter && old.maxAnisotropy === tex.maxAnisotropy) continue;
-            this.textures.set(id, { ...tex, dirty: false });
-            // Every image between the draws goes with the changes, if the worker has or gets the first one.
-            const base = bases.get(id);
-            changed.push({ ...tex, data: base && (base.data || old) ? null : own(tex.data, tex) });
-            tex.dirty = false;
+            if (this.textures.get(id) === tex.version) continue;
+            this.textures.set(id, tex.version);
+            changed.push(ownImages(snapshotTexture(tex)));
+            for (const image of tex.images) if (image) image.dirty = false;
         }
-        const textureChanges = list.length ? {
-            bases: new Map([...bases].map(([id, base]) => [id, { ...base, data: own(base.data, input.textures.get(id)) }])),
-            list: list.map(change => {
-                if (isPatch(change)) return { ...change, rgba: own(change.rgba, undefined)! };
-                const { object } = change;
-                return { ...change, object: object && { ...object, data: own(object.data, input.textures.get(change.id)) } };
-            }),
+        const textureChanges = bases.size ? {
+            bases: new Map([...bases].map(([id, base]) => [id, ownImages(base)])),
+            list: list.map(change => isPatch(change) ? { ...change, texels: own(change.id, change.texels) }
+                : { ...change, object: change.object && ownImages(change.object) }),
         } : undefined;
         this.pendingPresentation = !present;
         const resetTextures = this.resetTextures;
@@ -145,6 +157,7 @@ export class OpenGLRemoteExecutor {
             const reply = raw as OpenGLFrameReply;
             this.renderSpace = reply.space;
             if (reply.objectsLost) this.onObjectsLost?.();
+            if (reply.texturesLost) this.onTexturesLost?.();
             if (audit && reply.audit) Object.assign(audit, reply.audit);
             if (!reply.bitmap) return reply.submitted;
             this.workerFrames++;
@@ -154,13 +167,14 @@ export class OpenGLRemoteExecutor {
             // The worker may not hold the textures this frame carried: replace its whole set.
             this.textures.clear();
             this.resetTextures = true;
+            this.onTexturesLost?.();
             if (input.programs) this.onObjectsLost?.();
             throw error;
         });
     }
 
-    readTexture(id: number): Promise<Uint8Array | null> {
-        return this.enqueue({ type: "texture-read", id }) as Promise<Uint8Array | null>;
+    readTexture(id: number, level: number): Promise<Uint8Array | null> {
+        return this.enqueue({ type: "texture-read", id, level }) as Promise<Uint8Array | null>;
     }
 
     readPixels(x: number, y: number, width: number, height: number): Promise<Uint8Array | null> {

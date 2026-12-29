@@ -44,12 +44,13 @@ import {
     GL_OPERAND0_RGB, GL_OPERAND1_RGB, GL_OPERAND2_RGB,
     GL_OPERAND0_ALPHA, GL_OPERAND1_ALPHA, GL_OPERAND2_ALPHA,
     GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER,
+    GL_TEXTURE_BASE_LEVEL, GL_TEXTURE_MAX_LEVEL, GL_TEXTURE_MIN_LOD, GL_TEXTURE_MAX_LOD,
     GL_TEXTURE_WIDTH, GL_TEXTURE_HEIGHT, GL_TEXTURE_DEPTH, GL_TEXTURE_INTERNAL_FORMAT,
     GL_TEXTURE_BORDER, GL_TEXTURE_RED_SIZE, GL_TEXTURE_GREEN_SIZE, GL_TEXTURE_BLUE_SIZE,
     GL_TEXTURE_ALPHA_SIZE, GL_TEXTURE_LUMINANCE_SIZE, GL_TEXTURE_INTENSITY_SIZE,
     GL_TEXTURE_COMPRESSED, GL_TEXTURE_COMPRESSED_IMAGE_SIZE,
 } from "./constants";
-import { GL_CONTEXT_CORE_PROFILE_BIT, capabilitiesOf, extensionsOf } from "./capabilities";
+import { GL_CONTEXT_CORE_PROFILE_BIT, capabilitiesOf, extensionsOf, limitOf } from "./capabilities";
 import { blendStencilState } from "./blend-stencil";
 import { GL_MAX_TEXTURE_MAX_ANISOTROPY, GL_TEXTURE_MAX_ANISOTROPY } from "./extensions";
 import { boundObject } from "./objects";
@@ -187,8 +188,8 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
 
     /** State that GL keeps as integers; null for a name that this context does not know. */
     function integerState(pname: number): number | readonly number[] | null {
-        const { version, limits } = capabilitiesOf(ctx.offer);
-        if (limits[pname]) return limits[pname];
+        const { version } = capabilitiesOf(ctx.offer), limit = limitOf(ctx, pname);
+        if (limit) return limit;
         const known = boundObject(ctx, pname) ?? blendStencilState(ctx, pname);
         if (known !== null) return known;
         const on = enabled(pname);
@@ -442,6 +443,10 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
             case GL_TEXTURE_WRAP_T: return tex.wrapT;
             case GL_TEXTURE_MIN_FILTER: return tex.minFilter;
             case GL_TEXTURE_MAG_FILTER: return tex.magFilter;
+            case GL_TEXTURE_BASE_LEVEL: return tex.baseLevel;
+            case GL_TEXTURE_MAX_LEVEL: return tex.maxLevel;
+            case GL_TEXTURE_MIN_LOD: return tex.minLod;
+            case GL_TEXTURE_MAX_LOD: return tex.maxLod;
             case GL_TEXTURE_MAX_ANISOTROPY: return GL_MAX_TEXTURE_MAX_ANISOTROPY in capabilitiesOf(ctx.offer).limits ? tex.maxAnisotropy : null;
             default: return null;
         }
@@ -477,9 +482,9 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
             height = ctx.proxyTextureHeight;
             internalFormat = ctx.proxyTextureInternalFormat;
         } else {
-            const tex = ctx.textures.get(boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit]));
-            if (!tex || level !== 0) return 0;
-            width = tex.width; height = tex.height; internalFormat = tex.internalFormat;
+            const image = ctx.textures.get(boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit]))?.images[level];
+            // What a level without an image has: one component is the first internal format of all.
+            ({ width, height, internalFormat } = image ?? { width: 0, height: 0, internalFormat: 1 });
         }
         const present = width > 0 && height > 0;
         switch (pname) {

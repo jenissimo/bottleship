@@ -1,7 +1,6 @@
 /**
- * kernel32 path/directory query handlers (GetCurrentDirectory, GetFullPathName,
- * SearchPath, GetShortPathName/GetLongPathName, GetTempPath, SetCurrentDirectory)
- * plus their path-normalization helpers. All state lives in the VFS / process
+ * kernel32 path query handlers (GetFullPathName, SearchPath, GetShortPathName/GetLongPathName,
+ * GetTempPath) plus their path-normalization helpers. All state lives in the VFS / process
  * environment.
  */
 import { ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
@@ -124,55 +123,8 @@ export function ensureTempDirectories(environment: Map<string, string>, vfs: Pic
     }
 }
 
-/** GetCurrentDirectory carries a trailing backslash only for a drive root ("C:\\"). */
-function windowsCurrentDirectory(): string {
-    const dir = System.getInstance().fileSystem.currentDir || 'C:\\';
-    return dir.length > 3 && dir.endsWith('\\') ? dir.slice(0, -1) : dir;
-}
-
 export function registerFileIoPathExports(exports: Record<string, ThunkImplementation>): void {
     registerFileIoTempExports(exports);
-    exports['GetCurrentDirectoryA'] = (ctx, mem, args) => {
-        const nBufferLength = args[0];
-        const lpBuffer = args[1];
-
-        Logger.verbose(LogCategory.KERNEL32, `GetCurrentDirectoryA(${nBufferLength})`);
-
-        const currentDir = windowsCurrentDirectory();
-
-        const dirBytes = encodeFileApiString(currentDir + '\0');
-
-        if (nBufferLength < dirBytes.length) {
-            return dirBytes.length; // Required buffer size
-        }
-
-        mem.set(dirBytes, lpBuffer);
-        Logger.verbose(LogCategory.KERNEL32, `GetCurrentDirectoryA -> "${currentDir}"`);
-        return dirBytes.length - 1; // Length without null terminator
-    };
-
-    exports['GetCurrentDirectoryW'] = (ctx, mem, args) => {
-        const nBufferLength = args[0];
-        const lpBuffer = args[1];
-
-        Logger.verbose(LogCategory.KERNEL32, `GetCurrentDirectoryW(${nBufferLength})`);
-
-        const currentDir = windowsCurrentDirectory();
-
-        const dirBytes = encodeUTF16LE(currentDir);
-        const dirLengthChars = dirBytes.length / 2 - 1; // Length without null terminator (in characters)
-
-        if (nBufferLength < dirLengthChars + 1) {
-            return dirLengthChars + 1; // Required buffer size in characters (including null terminator)
-        }
-
-        if (lpBuffer) {
-            mem.set(dirBytes, lpBuffer);
-        }
-        Logger.verbose(LogCategory.KERNEL32, `GetCurrentDirectoryW -> "${currentDir}"`);
-        return dirLengthChars; // Length without null terminator (in characters)
-    };
-
     exports['GetFullPathNameA'] = (ctx, mem, args) => {
         const lpFileName = args[0];
         const nBufferLength = args[1];
@@ -574,34 +526,5 @@ export function registerFileIoPathExports(exports: Record<string, ThunkImplement
         }
 
         return tempPath.length; // Length without null terminator
-    };
-
-    exports['SetCurrentDirectoryA'] = (ctx, mem, args) => {
-        const lpPathName = args[0];
-
-        const path = lpPathName ? readStringA(mem, lpPathName) : '';
-        const fs = System.getInstance().fileSystem;
-        if (fs) {
-            const ok = fs.setCurrentDirectory(path);
-            Logger.log(LogCategory.KERNEL32, `SetCurrentDirectoryA("${path}") -> ${ok ? 'TRUE' : 'FALSE'} (currentDir="${fs.currentDir}")`);
-            return ok ? 1 : 0;
-        }
-
-        return 0; // FALSE
-    };
-
-    exports['SetCurrentDirectoryW'] = (ctx, mem, args) => {
-        const lpPathName = args[0];
-
-        // For simplicity, convert wide string to ASCII
-        const path = lpPathName ? readStringW(mem, lpPathName) : '';
-        const fs = System.getInstance().fileSystem;
-        if (fs) {
-            const ok = fs.setCurrentDirectory(path);
-            Logger.log(LogCategory.KERNEL32, `SetCurrentDirectoryW("${path}") -> ${ok ? 'TRUE' : 'FALSE'} (currentDir="${fs.currentDir}")`);
-            return ok ? 1 : 0;
-        }
-
-        return 0; // FALSE
     };
 }

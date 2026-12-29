@@ -145,6 +145,9 @@ export interface BinkBuild {
      * evidence read from the shipped DLL over an unmeasured entry, and say which it used.
      */
     measured: boolean;
+    /** What BINKSNDTRACK plays when BinkSetSoundTrack was not called: the release that takes a
+     *  list (RET 8, from 1.5) begins with track 0 in it, the one that takes a track with none. */
+    defaultTracks: readonly number[];
 }
 
 /**
@@ -153,16 +156,16 @@ export interface BinkBuild {
  * `setVolumePops` measured by reading the export's own RET out of shipped DLLs:
  *   0.8i (The Longest Journey)  RET 8
  *   1.0v (Gothic, pre-Union)    RET 8
+ *   1.1b (XIII demo)            RET 8
  *   1.5v (Gothic, Union)        RET 12
- * 0.5x and 1.1–1.4 are unmeasured and say so; 2.x is Bink 2, a different DLL entirely.
+ * 0.5x and 1.2–1.4 are unmeasured and say so; 2.x is Bink 2, a different DLL entirely.
  */
 export function binkBuildFor(major: number, minor: number): BinkBuild {
     const layout = binkLayoutFor(major, minor);
-    if (major === 0) return { id: layout.id, layout, setVolumePops: 8, measured: minor >= 8 };
-    if (major === 1 && minor <= 0) return { id: layout.id, layout, setVolumePops: 8, measured: true };
-    if (major === 1 && minor >= 5) return { id: layout.id, layout, setVolumePops: 12, measured: true };
-    // 1.1–1.4 sit between two measured points, and 2.x is past the last one.
-    return { id: layout.id, layout, setVolumePops: 12, measured: false };
+    if (major === 0) return { id: layout.id, layout, setVolumePops: 8, measured: minor >= 8, defaultTracks: [] };
+    if (major === 1 && minor <= 1) return { id: layout.id, layout, setVolumePops: 8, measured: true, defaultTracks: [] };
+    // 1.2–1.4 sit between two measured points, and 2.x is past the last one.
+    return { id: layout.id, layout, setVolumePops: 12, measured: major === 1 && minor >= 5, defaultTracks: [0] };
 }
 
 /** {@link binkBuildFor} keyed by a FileVersion string; null when it is unreadable. */

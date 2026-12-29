@@ -191,47 +191,19 @@ export function createSampleExports(ctx: MSSContext): Record<string, ThunkImplem
     // _AIL_init_sample@4
     exports["_AIL_init_sample@4"] = (ctxThunk, mem, args) => {
         const handle = args[0];
-        Logger.log(LogCategory.SYSTEM, `MSS32: _AIL_init_sample@4: handle=0x${handle.toString(16)}`);
         const sampleObj = ctx.samples.get(handle);
-        if (!sampleObj) {
-            Logger.log(LogCategory.SYSTEM, `MSS32: _AIL_init_sample@4: 0x${handle.toString(16)} (not found)`);
-            return 1;
-        }
+        if (sampleObj) initSample(ctx, mem, sampleObj);
+        Logger.log(LogCategory.SYSTEM, `MSS32: _AIL_init_sample@4: 0x${handle.toString(16)} (${sampleObj ? "reset" : "not found"})`);
+        return 1;
+    };
 
-        // A later ordinary sample must not inherit the old circular streaming ring.
-        if (sampleObj.bufferPlayback) releaseRingBuffer(sampleObj.id);
-        else if (sampleObj.isPlaying || sampleObj.isStopped) {
-            if (!stopRingBuffer(sampleObj.id)) {
-                self.postMessage({ type: "audio_stop", payload: { id: sampleObj.id } });
-            }
-        }
-
-        cancelPendingSampleEOB(ctx, handle);
-
-        // Reset runtime state to defaults
-        sampleObj.eobCallback = undefined;
-        sampleObj.bufferPlayback = undefined;
-        sampleObj.streamBuffers = undefined;
-        sampleObj.volume = 127;
-        sampleObj.pan = 64;
-        sampleObj.sampleRate = 22050;
-        resetSampleDefaults(sampleObj);
-        sampleObj.isPlaying = false;
-        sampleObj.isStopped = false;
-        sampleObj.pendingStart = false;
-        sampleObj.position = 0;
-        sampleObj.startTime = undefined;
-        sampleObj.lastAudioPositionTime = undefined;
-        sampleObj.lastAudioPositionBytes = undefined;
-        sampleObj.lastRingCursorBytes = undefined;
-        sampleObj.lastRingCursorTime = undefined;
-
-        // Full guest struct reinitialization (matching real MSS32)
-        const dig = ctx.digitalDriverHandle;
-        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        initSampleStruct(view, handle, dig);
-
-        Logger.log(LogCategory.SYSTEM, `MSS32: _AIL_init_sample@4: 0x${handle.toString(16)} (reset)`);
+    // _AIL_init_sample@8: a sample that is reset and has its type, in one call
+    exports["_AIL_init_sample@8"] = (ctxThunk, mem, args) => {
+        const sampleObj = ctx.samples.get(args[0]!);
+        if (!sampleObj) return 0;
+        const format = args[1]! & 0xffff;
+        initSample(ctx, mem, sampleObj);
+        setSampleType(ctx, mem, sampleObj, format, format & DIG_F_16BITS_MASK ? DIG_PCM_SIGN : 0);
         return 1;
     };
 
@@ -1249,6 +1221,70 @@ export function createSampleExports(ctx: MSSContext): Record<string, ThunkImplem
 }
 
 // ==================== Private helpers ====================
+
+/** Give the sample back the state it has after AIL_allocate_sample_handle. */
+function initSample(ctx: MSSContext, mem: Uint8Array, sampleObj: MSSSample): void {
+    // A later ordinary sample must not inherit the old circular streaming ring.
+    if (sampleObj.bufferPlayback) releaseRingBuffer(sampleObj.id);
+    else if (sampleObj.isPlaying || sampleObj.isStopped) {
+        if (!stopRingBuffer(sampleObj.id)) {
+            self.postMessage({ type: "audio_stop", payload: { id: sampleObj.id } });
+        }
+    }
+
+    cancelPendingSampleEOB(ctx, sampleObj.handle);
+
+    sampleObj.eobCallback = undefined;
+    sampleObj.bufferPlayback = undefined;
+    sampleObj.streamBuffers = undefined;
+    sampleObj.volume = 127;
+    sampleObj.pan = 64;
+    sampleObj.sampleRate = 22050;
+    resetSampleDefaults(sampleObj);
+    sampleObj.isPlaying = false;
+    sampleObj.isStopped = false;
+    sampleObj.pendingStart = false;
+    sampleObj.position = 0;
+    sampleObj.startTime = undefined;
+    sampleObj.lastAudioPositionTime = undefined;
+    sampleObj.lastAudioPositionBytes = undefined;
+    sampleObj.lastRingCursorBytes = undefined;
+    sampleObj.lastRingCursorTime = undefined;
+
+    // Full guest struct reinitialization (matching real MSS32)
+    const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+    initSampleStruct(view, sampleObj.handle, ctx.digitalDriverHandle);
+}
+
+/** AIL_set_sample_type: the layout of the raw data the sample is going to play. */
+export function setSampleType(ctx: MSSContext, mem: Uint8Array, sampleObj: MSSSample, format: number, flags: number): void {
+    const sample = sampleObj.handle;
+    sampleObj.sampleTypeFormat = format;
+    sampleObj.sampleTypeFlags = flags;
+
+    sampleObj.channels = format & DIG_F_STEREO_MASK ? 2 : 1;
+    sampleObj.bitsPerSample = format & DIG_F_16BITS_MASK ? 16 : 8;
+    sampleObj.blockAlign = sampleObj.channels * (sampleObj.bitsPerSample >> 3);
+    sampleObj.formatTag = 1;
+
+    const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+    MemoryGuard.writeUint32(mem, view, sample + 0x2C, sampleObj.formatTag, "MSS32:set_sample_type:format");
+    MemoryGuard.writeUint32(mem, view, sample + 0x30, flags, "MSS32:set_sample_type:flags");
+    MemoryGuard.writeUint32(mem, view, sample + 0x34, (sampleObj.playbackRateHz ?? sampleObj.sampleRate) >>> 0, "MSS32:set_sample_type:rate");
+    MemoryGuard.writeUint32(mem, view, sample + 0x38, sampleObj.volume >>> 0, "MSS32:set_sample_type:vol");
+    if (sampleObj.fileFormat === "raw" && sampleObj.fileData) {
+        // Re-interpret the image the voice points at, as it is in guest memory now.
+        const address = sampleObj.fileDataAddress ?? 0;
+        const length = sampleObj.fileData.length;
+        const guest = getMemory(ctx);
+        if (address && MemoryGuard.isValidRange(guest, address, length)) {
+            decodeRawSampleData(sampleObj, guest, address, length);
+        } else {
+            decodeRawSampleData(sampleObj);
+        }
+        refreshSampleLenDone(ctx, sampleObj);
+    }
+}
 
 /** A new file or AILSOUNDINFO auto-initializes the voice. A raw address keeps the caller's rate. */
 function resetSampleDefaults(sample: MSSSample): void {

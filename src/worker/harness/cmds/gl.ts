@@ -35,7 +35,8 @@ import {
 } from "../../modules/opengl32/context";
 import { PipelineWord, TOPOLOGIES } from "../../modules/opengl32/pipeline-key";
 import { armGLFrameCapture, cancelGLFrameCapture, takeGLFrameCapture, summarizeGLComponents, type GLFrameCapture, type GLFrameCaptureOptions } from "../../modules/opengl32/frame-capture";
-import type { OpenGLContext, GLTextureObject } from "../../modules/opengl32/context";
+import type { OpenGLContext } from "../../modules/opengl32/context";
+import { mipChainOf } from "../../modules/opengl32/texture-object";
 import { armGLWorkDigest, readGLWorkDigest, offGLWorkDigest, type GLWorkOptions } from "../../modules/opengl32/work-digest";
 
 function glCtx(): OpenGLContext {
@@ -234,21 +235,24 @@ export function registerGlCommands(svc: HarnessService): void {
         const ctx = glCtx();
         const out: unknown[] = [];
         for (const [id, t] of ctx.textures) {
-            out.push({ id, width: t.width, height: t.height, internalFormat: "0x" + (t.internalFormat >>> 0).toString(16) });
+            const image = t.images[t.baseLevel], chain = mipChainOf(t);
+            out.push({
+                id, width: image?.width ?? 0, height: image?.height ?? 0, internalFormat: "0x" + ((image?.internalFormat ?? 0) >>> 0).toString(16),
+                levels: chain?.count ?? 0, minFilter: "0x" + t.minFilter.toString(16),
+            });
         }
         return out;
     });
 
     svc.register("glDumpTexture", async (args) => {
         const id = (args[0] as number) >>> 0;
-        const ctx = glCtx();
-        const t: GLTextureObject | undefined = ctx.textures.get(id);
-        if (!t) throw new HarnessError(`no GL texture ${id}`, HarnessErrorCode.NOT_FOUND);
-        if (!t.data) throw new HarnessError(`GL texture ${id} has no CPU copy`, HarnessErrorCode.UNSUPPORTED);
-        const rgba = new Uint8Array(t.data.buffer, t.data.byteOffset, t.width * t.height * 4);
-        const base64 = await encodePngBase64(rgba, t.width, t.height);
+        const image = glCtx().textures.get(id)?.images[(args[1] as number | undefined) ?? 0];
+        if (!image) throw new HarnessError(`no GL texture ${id}`, HarnessErrorCode.NOT_FOUND);
+        if (!image.data) throw new HarnessError(`GL texture ${id} has no CPU copy`, HarnessErrorCode.UNSUPPORTED);
+        const { width, height, data } = image;
+        const base64 = await encodePngBase64(data, width, height);
         const name = `gltex-${id}`;
         (self as unknown as Worker).postMessage({ type: "debug_png_dump", name, base64 });
-        return { id, width: t.width, height: t.height, saved: debugDumpPath(name) };
+        return { id, width, height, saved: debugDumpPath(name) };
     });
 }

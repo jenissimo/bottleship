@@ -1,4 +1,5 @@
 import { TimeService } from "../../runtime/time";
+import { fileTimeNow } from "../../winapi/kernel32/file-times";
 import type { Win64Call, Win64Handler } from "./abi";
 import type { Win64Machine } from "./machine";
 import { WRITE } from "./memory";
@@ -6,10 +7,6 @@ import { WRITE } from "./memory";
 const UNIX_EPOCH_MS = 11_644_473_600_000n;
 const TICKS_PER_MS = 10_000n;
 const INVALID_PARAMETER = 87;
-
-export function win64FileTime(): bigint {
-    return (BigInt(Math.trunc(TimeService.getInstance().nowUnixMs())) + UNIX_EPOCH_MS) * TICKS_PER_MS;
-}
 
 function writeSystemTime(call: Win64Call, address: bigint, date: Date, local: boolean): void {
     const output = call.memory.view(address, 16, WRITE);
@@ -56,7 +53,7 @@ export function installWin64Time(machine: Win64Machine): void {
     const uptime = () => Math.floor(clock.nowMs() + TimeService.GUEST_BOOT_UPTIME_MS);
     kernel("GetSystemTime", c => writeSystemTime(c, c.arg(0), now(), false));
     kernel("GetLocalTime", c => writeSystemTime(c, c.arg(0), now(), true));
-    kernel("GetSystemTimeAsFileTime", c => c.memory.set64(c.arg(0), win64FileTime()));
+    kernel("GetSystemTimeAsFileTime", c => c.memory.set64(c.arg(0), fileTimeNow()));
     kernel("SystemTimeToFileTime", systemTimeToFileTime);
     kernel("FileTimeToSystemTime", fileTimeToSystemTime);
     kernel("QueryPerformanceCounter", c => {

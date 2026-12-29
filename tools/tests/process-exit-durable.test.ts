@@ -89,6 +89,21 @@ test('a write the storage refuses is reported instead of dropped in silence', as
     expect(committed('good.dat', 1)).toBe(true);
 });
 
+test('the notice of a crash waits for what the crash handler adds to it', async () => {
+    const { scheduler, onCrash, isExiting } = system;
+    system.scheduler = { terminateAllThreads() {} } as unknown as typeof scheduler;
+    system.onCrash = async notice => {
+        await new Promise(r => setTimeout(r, 20));
+        notice.nextWithOneProcessor = true;
+    };
+    try {
+        system.reportGuestCrash({ reason: 'test', eip: 0x401000, threadId: 1 });
+        expect(await exit).toMatchObject({ crashed: true, nextWithOneProcessor: true, fault: { reason: 'test' } });
+    } finally {
+        Object.assign(system, { scheduler, onCrash, isExiting });
+    }
+});
+
 const until = async (done: () => boolean) => { while (!done()) await new Promise(r => setTimeout(r, 5)); };
 const refuseUntil = () => {
     const storage = { refused: 0, full: true };

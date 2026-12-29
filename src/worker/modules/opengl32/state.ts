@@ -22,7 +22,7 @@ import {
     DF_BLEND, DF_COLOR_MASK_R, DF_COLOR_MASK_G, DF_COLOR_MASK_B, DF_COLOR_MASK_A, DF_SCISSOR, DF_STENCIL_TEST,
 } from "./context";
 import {
-    GL_RGBA, GL_RGB, GL_BGR, GL_BGRA, GL_RED, GL_ALPHA, GL_UNSIGNED_BYTE, GL_QUADS, GL_COLOR_BUFFER_BIT, GL_TRIANGLES,
+    GL_CLAMP_TO_EDGE, GL_LINEAR, GL_RGBA, GL_RGB, GL_BGR, GL_BGRA, GL_RED, GL_ALPHA, GL_UNSIGNED_BYTE, GL_QUADS, GL_COLOR_BUFFER_BIT, GL_TRIANGLES,
     GL_STENCIL_BUFFER_BIT, GL_ALWAYS, GL_KEEP, GL_REPLACE,
     GL_PACK_ROW_LENGTH, GL_PACK_SKIP_PIXELS, GL_PACK_SKIP_ROWS,
     GL_NO_ERROR, GL_INVALID_ENUM, GL_INVALID_VALUE,
@@ -62,7 +62,8 @@ import { Logger, LogCategory } from "../../core/logger";
 import { Mem } from "../../core/memory/mem-accessor";
 import { isValidAddress } from "../../core/memory/address-guard";
 import { bitsToF32, bitsToF64 } from "./by-value";
-import { convertPixelsToRGBA8, setTextureImage } from "./texture";
+import { convertPixelsToRGBA8 } from "./texture";
+import { createTexture } from "./texture-object";
 import { createSelectionExports, setClipPlane, insideUserClipPlanes, selectionDepth } from "./selection";
 import { arenaReserve } from "./immediate";
 import { beforeImmediateMaterialChange, afterImmediateMaterialChange } from "./lighting";
@@ -835,15 +836,10 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
             const DRAWPIXELS_TEX_ID = 0x7FFFFF00;
             let tex = ctx.textures.get(DRAWPIXELS_TEX_ID);
             if (!tex) {
-                tex = {
-                    id: DRAWPIXELS_TEX_ID, width: 0, height: 0, internalFormat: GL_RGBA,
-                    data: null, wrapS: 0x812F, wrapT: 0x812F, // GL_CLAMP_TO_EDGE
-                    minFilter: 0x2601, magFilter: 0x2601, maxAnisotropy: 1, // GL_LINEAR
-                    dirty: false, gpuVersion: 0,
-                };
+                tex = Object.assign(createTexture(DRAWPIXELS_TEX_ID), { wrapS: GL_CLAMP_TO_EDGE, wrapT: GL_CLAMP_TO_EDGE, minFilter: GL_LINEAR });
                 ctx.textures.set(DRAWPIXELS_TEX_ID, tex);
             }
-            setTextureImage(ctx, tex, width, height, GL_RGBA, rgba);
+            ctx.commands.textureChanges.setImage(tex, 0, { width, height, internalFormat: GL_RGBA, data: rgba });
 
             // Build a screen-space quad at raster position.
             // glDrawPixels renders from raster pos rightward and upward.

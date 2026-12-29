@@ -59,10 +59,11 @@ describe("kernel32 file times", () => {
         Mem.bind(() => mem);
         const system = System.getInstance() as any;
         const fs = system.fileSystem;
-        const { statEntry, listDirectory } = fs;
+        const { statEntry, listDirectory, directoryExists } = fs;
         fs.statEntry = (p: string) => [save, map].find((e) => e.path.toLowerCase() === p.toLowerCase()) ?? null;
         fs.listDirectory = () => [dir, save];
-        restore.push(() => { fs.statEntry = statEntry; fs.listDirectory = listDirectory; });
+        fs.directoryExists = (p: string) => p === "C:\\Saves";
+        restore.push(() => { Object.assign(fs, { statEntry, listDirectory, directoryExists }); });
         const rp = system.resourceProvider;
         const objects = new Map<number, unknown>();
         let next = 0x30000;

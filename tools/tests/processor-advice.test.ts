@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { bundleProcessorAdvice, imagesThatPlaceThreads, placesThreads, processorAdvice } from "@bottleship/repack/processor-advice";
+import { bundlePredatesTwoProcessors, bundleProcessorAdvice, imagesThatPlaceThreads, placesThreads, processorAdvice } from "@bottleship/repack/processor-advice";
 import { buildZip } from "@bottleship/formats/wgb/zip-build";
 import { BufferSource, ZipArchive } from "@bottleship/formats/zip";
 import { peWithImports } from "./helpers/pe-with-imports";
@@ -34,8 +34,23 @@ describe("the sign that a game is made for several processors", () => {
         expect((await bundleProcessorAdvice(archive)).images).toEqual(["game.exe"]);
     });
 
-    it("never says more than that a try is worth it", () => {
-        expect(processorAdvice([])).toContain("keep the default");
-        expect(processorAdvice(["a.dll", "b.dll", "c.dll", "d.dll"])).toBe("a.dll, b.dll, c.dll and 1 more place their threads on processors: two may be faster. Measure before you set it.");
+    it("goes with the age of the program that the bundle starts", async () => {
+        const bundle = async (program: Uint8Array, entrypoint: string) => {
+            const manifest = new TextEncoder().encode(JSON.stringify({ entrypoint }));
+            const archive = new ZipArchive(new BufferSource(buildZip(new Map([["manifest.json", manifest], ["rom/Game/Game.exe", program]]))));
+            await archive.init();
+            return archive;
+        };
+        const old = peWithImports({ "KERNEL32.dll": ["CreateThread"] }, 7);
+        expect(await bundlePredatesTwoProcessors(await bundle(old, "rom\\game\\game.exe"))).toBe(true);
+        expect(await bundlePredatesTwoProcessors(await bundle(creating, "rom/Game/Game.exe"))).toBe(false);
+        expect(await bundlePredatesTwoProcessors(await bundle(old, "rom/Game/other.exe"))).toBe(false);
+        expect((await bundleProcessorAdvice(await bundle(old, "rom/Game/Game.exe"))).text).toBe("The program is older than PCs with two processors, so it gets one. Keep the default.");
+        expect(processorAdvice(["engine.dll"], true)).toEndWith("try it with 2.");
+    });
+
+    it("never asks for a setting on its own", () => {
+        expect(processorAdvice([])).toContain("if it crashes or hangs there, try it with 1");
+        expect(processorAdvice(["a.dll", "b.dll", "c.dll", "d.dll"])).toBe("a.dll, b.dll, c.dll and 1 more place their threads on processors: made for several. Keep the default.");
     });
 });

@@ -9,18 +9,16 @@ import { type HleDispatcher, ThunkImplementation, ThunkResult, DeferredWrite } f
 import { Logger, LogCategory, LogLevel } from '../../core/logger';
 import { registerFileIoCommExports } from './file-io-comm';
 import { registerFileIoConsoleExports, ConsoleDeviceHandle, isConsoleDeviceHandle, isWindowsDevice } from './file-io-console';
-import { registerFileIoFindExports } from './file-io-find';
 import { registerFileIoVolumeExports } from './file-io-volume';
 import { registerFileIoPathExports } from './file-io-path';
-import { registerFileIoAttributeExports } from './file-io-attributes';
-import { readStringA, readStringW, encodeFileApiString, setFileApisAnsi, areFileApisAnsi } from './file-io-strings';
+import { readStringA, readStringW, encodeFileApiString, setFileApisAnsi } from './file-io-strings';
 import { MemoryGuard } from '../../core/memory/mem-guard';
 import { Mem } from '../../core/memory/mem-accessor';
 import { objectCodecs } from '../../savestate/object-codecs';
 import type { CaptureContext, RestoreContext } from '../../savestate/participant';
 import { System } from '../../core/system';
 import { Process } from '../../core/process';
-import { VfsFileHandle, VirtualFileSystem } from '../../runtime/filesystem/vfs';
+import { VfsFileHandle, VirtualFileSystem, type VfsEntry } from '../../runtime/filesystem/vfs';
 import { fileTimeOf } from '../../runtime/filesystem/file-time';
 import { noteBootFileActivity } from '../../runtime/boot-status';
 import { EmulatorConfig } from '../../core/emulator-config-manager';
@@ -35,9 +33,15 @@ import { cancelWsaIo, hasWsaSocket, getWsaNativeSocketTable } from '../wsa-stub-
 import { trySocketFileIo, cancelSocketFileIo } from './socket-file-io';
 import { installReadFileEx, cancelFileReadEx } from './file-io-ex';
 import { cancelDirectoryChanges, closeDirectoryHandle, openDirectoryHandle, registerFileIoChangeExports, resetChangeNotifications } from './file-io-change';
-import { publishFsChange, FILE_NOTIFY_CHANGE_ATTRIBUTES } from '../../runtime/filesystem/fs-change';
 import { registerExternalWaitable } from '../../core/scheduler/sync-objects';
 import { SystemResourceProvider } from '../../core/resources/system-resource-provider';
+import { exports32 } from '../../winapi/guest32';
+import { FILE_ATTRIBUTE_EXPORTS } from '../../winapi/kernel32/attributes';
+import { DIRECTORY_EXPORTS } from '../../winapi/kernel32/directories';
+import { fileGuest32, type FileGuest32 } from '../../winapi/kernel32/file-guest32';
+import { FIND_EXPORTS, type FindHandle } from '../../winapi/kernel32/find';
+import { FILE_MOVE_EXPORTS } from '../../winapi/kernel32/moves';
+import { FILE_NAME_EXPORTS } from '../../winapi/kernel32/names';
 
 // @transient(diagnostics)
 const readFileFirstLogged = new Set<number>();
@@ -270,6 +274,26 @@ objectCodecs.add({
     matches: (o: unknown): o is ConsoleDeviceHandle => o instanceof ConsoleDeviceHandle,
     capture: (o: ConsoleDeviceHandle) => ({ deviceType: o.deviceType }),
     restore: (d: { deviceType: 'CONOUT' | 'CONIN' | 'NUL' }) => new ConsoleDeviceHandle(d.deviceType),
+});
+
+type SavedFindEntry = [path: string, name: string, kind: VfsEntry['kind'], size: number, source: VfsEntry['source'], modified: number];
+
+objectCodecs.add<FindHandle>({
+    tag: 'kernel32-find',
+    matches: (o: unknown): o is FindHandle => typeof o === 'object' && o !== null
+        && (o as { kind?: unknown }).kind === 'find' && Array.isArray((o as { entries?: unknown }).entries),
+    capture: (o) => ({
+        remaining: o.entries.slice(o.index).map((e): SavedFindEntry => [e.path, e.name, e.kind, e.size, e.source, e.modified ?? -1]),
+    }),
+    restore: (d: { remaining: SavedFindEntry[] }): FindHandle => ({
+        kind: 'find',
+        index: 0,
+        entries: d.remaining.map(([path, name, kind, size, source, modified]) => {
+            const entry: VfsEntry = { path, name, kind, size, source };
+            if (modified >= 0) entry.modified = modified;
+            return entry;
+        }),
+    }),
 });
 
 /** Record the caller's declared access pattern on the file object. NT takes this at
@@ -539,81 +563,12 @@ const fileIoModule = (() => {
 
     registerFileIoCommExports(exports);
     registerFileIoConsoleExports(exports);
-    registerFileIoFindExports(exports);
+    Object.assign(exports, exports32<FileGuest32>({
+        ...FILE_NAME_EXPORTS, ...DIRECTORY_EXPORTS, ...FILE_ATTRIBUTE_EXPORTS, ...FIND_EXPORTS, ...FILE_MOVE_EXPORTS,
+    }, fileGuest32));
     registerFileIoVolumeExports(exports);
     registerFileIoPathExports(exports);
-    registerFileIoAttributeExports(exports);
     registerFileIoChangeExports(exports);
-
-    exports['CreateDirectoryA'] = (ctx, mem, args) => {
-        const lpPathName = args[0];
-        const path = lpPathName ? readStringA(mem, lpPathName) : '';
-        Logger.log(LogCategory.KERNEL32, `CreateDirectoryA("${path}")`);
-
-        if (/^[A-Za-z]:\\?$/.test(path.trim())) {
-            System.getInstance().scheduler.setLastError(0);
-            return 1;
-        }
-
-        const vfs = System.getInstance().fileSystem;
-        const result = vfs.createDirectorySync(path);
-        if (result.ok) {
-            System.getInstance().scheduler.setLastError(0);
-            return 1;
-        }
-        System.getInstance().scheduler.setLastError(result.error);
-        return 0;
-    };
-
-    exports['CreateDirectoryW'] = (ctx, mem, args) => {
-        const lpPathName = args[0];
-        const path = lpPathName ? readStringW(mem, lpPathName) : '';
-        Logger.log(LogCategory.KERNEL32, `CreateDirectoryW("${path}")`);
-
-        if (/^[A-Za-z]:\\?$/.test(path.trim())) {
-            System.getInstance().scheduler.setLastError(0);
-            return 1;
-        }
-
-        const vfs = System.getInstance().fileSystem;
-        const result = vfs.createDirectorySync(path);
-        if (result.ok) {
-            System.getInstance().scheduler.setLastError(0);
-            return 1;
-        }
-        System.getInstance().scheduler.setLastError(result.error);
-        return 0;
-    };
-
-    const removeDirectoryImpl = async (path: string): Promise<number> => {
-        if (!path) {
-            System.getInstance().scheduler.setLastError(ERROR_INVALID_PARAMETER);
-            return 0;
-        }
-        const result = await System.getInstance().fileSystem.removeDirectory(path);
-        if (result.ok) {
-            System.getInstance().scheduler.setLastError(0);
-            return 1;
-        }
-        System.getInstance().scheduler.setLastError(result.error);
-        return 0;
-    };
-
-    exports['RemoveDirectoryA'] = async (ctx, mem, args) => {
-        const lpPathName = args[0];
-        const path = lpPathName ? readStringA(mem, lpPathName) : '';
-        const result = await removeDirectoryImpl(path);
-        Logger.log(LogCategory.KERNEL32, `RemoveDirectoryA("${path}") -> ${result ? 'OK' : `FAILED err=${System.getInstance().scheduler.getLastError()}`}`);
-        return result;
-    };
-
-    exports['RemoveDirectoryW'] = async (ctx, mem, args) => {
-        const lpPathName = args[0];
-        const path = lpPathName ? readStringW(mem, lpPathName) : '';
-        const result = await removeDirectoryImpl(path);
-        Logger.log(LogCategory.KERNEL32, `RemoveDirectoryW("${path}") -> ${result ? 'OK' : `FAILED err=${System.getInstance().scheduler.getLastError()}`}`);
-        return result;
-    };
 
     exports['CreateFileA'] = (ctx, mem, args) => {
         const perfStart = performance.now();
@@ -873,244 +828,6 @@ const fileIoModule = (() => {
                 return INVALID_HANDLE_VALUE;
             }
         })();
-    };
-
-    const copyFileImpl = async (srcPath: string, dstPath: string, bFailIfExists: boolean): Promise<number> => {
-        const vfs = System.getInstance().fileSystem;
-
-        try {
-            if (!srcPath || !dstPath) {
-                System.getInstance().scheduler.setLastError(ERROR_INVALID_PARAMETER);
-                return 0;
-            }
-
-            const srcHandle = await vfs.open(srcPath, 0x80000000, 3); // GENERIC_READ, OPEN_EXISTING
-            if (!srcHandle) {
-                System.getInstance().scheduler.setLastError(ERROR_FILE_NOT_FOUND);
-                return 0;
-            }
-
-            if (bFailIfExists) {
-                const existing = vfs.openSync(dstPath, 0x80000000, 3);
-                if (existing !== null) {
-                    System.getInstance().scheduler.setLastError(ERROR_ALREADY_EXISTS);
-                    return 0;
-                }
-            }
-
-            const dstHandle = await vfs.open(dstPath, 0x40000000, bFailIfExists ? 1 : 2); // CREATE_NEW or CREATE_ALWAYS
-            if (!dstHandle) {
-                System.getInstance().scheduler.setLastError(ERROR_ACCESS_DENIED);
-                return 0;
-            }
-
-            const totalSize = vfs.getFileSize(srcHandle.path);
-            const chunkSize = 256 * 1024;
-            let remaining = totalSize;
-
-            srcHandle.position = 0;
-            dstHandle.position = 0;
-
-            while (remaining > 0) {
-                const toRead = Math.min(chunkSize, remaining);
-                const data = await vfs.read(srcHandle, toRead);
-                if (data.length === 0) break;
-                await vfs.write(dstHandle, data);
-                remaining -= data.length;
-            }
-
-            System.getInstance().scheduler.setLastError(0);
-            return 1;
-        } catch (error) {
-            Logger.error(LogCategory.KERNEL32, `CopyFile failed: ${error}`);
-            System.getInstance().scheduler.setLastError(ERROR_ACCESS_DENIED);
-            return 0;
-        }
-    };
-
-    const isExactTildeTempForSource = (srcPath: string, dstPath: string): boolean => {
-        const vfs = System.getInstance().fileSystem;
-        const src = normalizeWinPath(vfs.resolvePath(srcPath));
-        const dst = normalizeWinPath(vfs.resolvePath(dstPath));
-        return dst === `${src}~`;
-    };
-
-    const discardStaleRomRenameTemp = async (srcPath: string, dstPath: string): Promise<void> => {
-        const vfs = System.getInstance().fileSystem;
-        const srcExisting = vfs.openSync(srcPath, 0x80000000, 3); // GENERIC_READ, OPEN_EXISTING
-        if (srcExisting?.source !== "rom" || !isExactTildeTempForSource(srcPath, dstPath)) return;
-
-        const dstExisting = vfs.openSync(dstPath, 0x80000000, 3);
-        if (dstExisting?.source !== "overlay" || vfs.hasRomFile(dstPath)) return;
-
-        const deleted = await deleteFileImpl(dstPath);
-        if (deleted) {
-            Logger.log(
-                LogCategory.KERNEL32,
-                `MoveFile: discarded stale overlay temp "${dstPath}" before ROM COW rename`
-            );
-        }
-    };
-
-    const deleteFileImpl = async (filename: string): Promise<number> => {
-        if (!filename) {
-            System.getInstance().scheduler.setLastError(ERROR_INVALID_PARAMETER);
-            return 0;
-        }
-
-        const vfs = System.getInstance().fileSystem;
-        const resolved = vfs.resolvePath(filename);
-
-        // Win32: DeleteFile on directories fails with ERROR_ACCESS_DENIED.
-        if (vfs.directoryExists(resolved)) {
-            System.getInstance().scheduler.setLastError(ERROR_ACCESS_DENIED);
-            return 0;
-        }
-
-        const existing = vfs.openSync(resolved, 0x80000000, 3); // GENERIC_READ, OPEN_EXISTING
-        if (!existing) {
-            System.getInstance().scheduler.setLastError(ERROR_FILE_NOT_FOUND);
-            return 0;
-        }
-
-        try {
-            const deleted = await vfs.deleteFile(resolved);
-            if (!deleted) {
-                System.getInstance().scheduler.setLastError(ERROR_FILE_NOT_FOUND);
-                return 0;
-            }
-
-            System.getInstance().scheduler.setLastError(0);
-            return 1;
-        } catch (error) {
-            Logger.error(LogCategory.KERNEL32, `DeleteFileA failed: ${error}`);
-            System.getInstance().scheduler.setLastError(ERROR_ACCESS_DENIED);
-            return 0;
-        }
-    };
-
-    exports['CopyFileA'] = async (ctx, mem, args) => {
-        const lpExistingFileName = args[0];
-        const lpNewFileName = args[1];
-        const bFailIfExists = args[2] !== 0;
-
-        const srcPath = lpExistingFileName ? readStringA(mem, lpExistingFileName) : '';
-        const dstPath = lpNewFileName ? readStringA(mem, lpNewFileName) : '';
-        Logger.log(LogCategory.KERNEL32, `CopyFileA("${srcPath}" -> "${dstPath}", failIfExists=${bFailIfExists ? 1 : 0})`);
-        const result = await copyFileImpl(srcPath, dstPath, bFailIfExists);
-        if (!result) {
-            Logger.log(LogCategory.KERNEL32, `CopyFileA: FAILED "${srcPath}" -> "${dstPath}" err=${System.getInstance().scheduler.getLastError()}`);
-        }
-        return result;
-    };
-
-    exports['CopyFileW'] = async (ctx, mem, args) => {
-        const lpExistingFileName = args[0];
-        const lpNewFileName = args[1];
-        const bFailIfExists = args[2] !== 0;
-
-        const srcPath = lpExistingFileName ? readStringW(mem, lpExistingFileName) : '';
-        const dstPath = lpNewFileName ? readStringW(mem, lpNewFileName) : '';
-        Logger.log(LogCategory.KERNEL32, `CopyFileW("${srcPath}" -> "${dstPath}", failIfExists=${bFailIfExists ? 1 : 0})`);
-        const result = await copyFileImpl(srcPath, dstPath, bFailIfExists);
-        if (!result) {
-            Logger.log(LogCategory.KERNEL32, `CopyFileW: FAILED "${srcPath}" -> "${dstPath}" err=${System.getInstance().scheduler.getLastError()}`);
-        }
-        return result;
-    };
-
-    exports['DeleteFileA'] = async (ctx, mem, args) => {
-        const lpFileName = args[0];
-        const filename = lpFileName ? readStringA(mem, lpFileName) : '';
-        Logger.log(LogCategory.KERNEL32, `DeleteFileA("${filename}")`);
-        const result = await deleteFileImpl(filename);
-        Logger.log(LogCategory.KERNEL32, result
-            ? `DeleteFileA: OK "${filename}"`
-            : `DeleteFileA: FAILED "${filename}" err=${System.getInstance().scheduler.getLastError()}`);
-        return result;
-    };
-
-    exports['DeleteFileW'] = async (ctx, mem, args) => {
-        const lpFileName = args[0];
-        const filename = lpFileName ? readStringW(mem, lpFileName) : '';
-        Logger.log(LogCategory.KERNEL32, `DeleteFileW("${filename}")`);
-        const result = await deleteFileImpl(filename);
-        Logger.log(LogCategory.KERNEL32, result
-            ? `DeleteFileW: OK "${filename}"`
-            : `DeleteFileW: FAILED "${filename}" err=${System.getInstance().scheduler.getLastError()}`);
-        return result;
-    };
-
-    exports['MoveFileA'] = async (ctx, mem, args) => {
-        const lpExistingFileName = args[0];
-        const lpNewFileName = args[1];
-        const srcPath = lpExistingFileName ? readStringA(mem, lpExistingFileName) : '';
-        const dstPath = lpNewFileName ? readStringA(mem, lpNewFileName) : '';
-        Logger.log(LogCategory.KERNEL32, `MoveFileA("${srcPath}" -> "${dstPath}")`);
-
-        await discardStaleRomRenameTemp(srcPath, dstPath);
-        const copyResult = await copyFileImpl(srcPath, dstPath, true);
-        if (!copyResult) {
-            Logger.log(LogCategory.KERNEL32, `MoveFileA: FAILED copy "${srcPath}" -> "${dstPath}" err=${System.getInstance().scheduler.getLastError()}`);
-            return 0;
-        }
-        const deleteResult = await deleteFileImpl(srcPath);
-        Logger.log(LogCategory.KERNEL32, deleteResult
-            ? `MoveFileA: OK "${srcPath}" -> "${dstPath}"`
-            : `MoveFileA: FAILED delete-source "${srcPath}" -> "${dstPath}" err=${System.getInstance().scheduler.getLastError()}`);
-        return deleteResult;
-    };
-
-    exports['MoveFileW'] = async (ctx, mem, args) => {
-        const lpExistingFileName = args[0];
-        const lpNewFileName = args[1];
-        const srcPath = lpExistingFileName ? readStringW(mem, lpExistingFileName) : '';
-        const dstPath = lpNewFileName ? readStringW(mem, lpNewFileName) : '';
-        Logger.log(LogCategory.KERNEL32, `MoveFileW("${srcPath}" -> "${dstPath}")`);
-
-        await discardStaleRomRenameTemp(srcPath, dstPath);
-        const copyResult = await copyFileImpl(srcPath, dstPath, true);
-        if (!copyResult) {
-            Logger.log(LogCategory.KERNEL32, `MoveFileW: FAILED copy "${srcPath}" -> "${dstPath}" err=${System.getInstance().scheduler.getLastError()}`);
-            return 0;
-        }
-        const deleteResult = await deleteFileImpl(srcPath);
-        Logger.log(LogCategory.KERNEL32, deleteResult
-            ? `MoveFileW: OK "${srcPath}" -> "${dstPath}"`
-            : `MoveFileW: FAILED delete-source "${srcPath}" -> "${dstPath}" err=${System.getInstance().scheduler.getLastError()}`);
-        return deleteResult;
-    };
-
-    // MoveFileEx(lpExisting, lpNew, dwFlags). Unlike MoveFile it can overwrite an
-    // existing destination when MOVEFILE_REPLACE_EXISTING is set — several installers
-    // and self-test paths (Worms Armageddon's startup FS check) rely on the Ex form.
-    const MOVEFILE_REPLACE_EXISTING = 0x1;
-    const moveFileExImpl = async (srcPath: string, dstPath: string, dwFlags: number, tag: string): Promise<number> => {
-        const failIfExists = (dwFlags & MOVEFILE_REPLACE_EXISTING) === 0;
-        Logger.log(LogCategory.KERNEL32, `${tag}("${srcPath}" -> "${dstPath}", flags=0x${(dwFlags >>> 0).toString(16)})`);
-        await discardStaleRomRenameTemp(srcPath, dstPath);
-        const copyResult = await copyFileImpl(srcPath, dstPath, failIfExists);
-        if (!copyResult) {
-            Logger.log(LogCategory.KERNEL32, `${tag}: FAILED copy "${srcPath}" -> "${dstPath}" err=${System.getInstance().scheduler.getLastError()}`);
-            return 0;
-        }
-        const deleteResult = await deleteFileImpl(srcPath);
-        Logger.log(LogCategory.KERNEL32, deleteResult
-            ? `${tag}: OK "${srcPath}" -> "${dstPath}"`
-            : `${tag}: FAILED delete-source "${srcPath}" -> "${dstPath}" err=${System.getInstance().scheduler.getLastError()}`);
-        return deleteResult;
-    };
-
-    exports['MoveFileExA'] = async (ctx, mem, args) => {
-        const srcPath = args[0] ? readStringA(mem, args[0]) : '';
-        const dstPath = args[1] ? readStringA(mem, args[1]) : '';
-        return moveFileExImpl(srcPath, dstPath, args[2] >>> 0, 'MoveFileExA');
-    };
-
-    exports['MoveFileExW'] = async (ctx, mem, args) => {
-        const srcPath = args[0] ? readStringW(mem, args[0]) : '';
-        const dstPath = args[1] ? readStringW(mem, args[1]) : '';
-        return moveFileExImpl(srcPath, dstPath, args[2] >>> 0, 'MoveFileExW');
     };
 
     function createFileMapping(name: string, args: ArrayLike<number>): number {
@@ -1997,128 +1714,6 @@ const fileIoModule = (() => {
         return 1; // TRUE
     };
 
-    // All ANSI functions (ending with 'A') use UTF-8 encoding instead of system codepage (Windows-1251, Latin1, etc.)
-    // This is a simplification for the emulator. Real Windows uses the current system ANSI codepage,
-    // which may affect legacy applications with non-ASCII filenames.
-    exports['GetFileAttributesA'] = (ctx, mem, args) => {
-        const lpFileName = args[0];
-        const filename = lpFileName ? readStringA(mem, lpFileName) : '';
-        if (filename.toLowerCase().endsWith('.bmp')) {
-            Logger.log(LogCategory.KERNEL32, `GetFileAttributesA BMP: "${filename}"`);
-        } else {
-            Logger.log(LogCategory.KERNEL32, `GetFileAttributesA("${filename}")`);
-        }
-
-        if (filename === '') {
-            System.getInstance().scheduler.setLastError(ERROR_PATH_NOT_FOUND);
-            return INVALID_FILE_ATTRIBUTES;
-        }
-        const vfs = System.getInstance().fileSystem;
-        const resolved = vfs.resolvePath(filename);
-        if (filename.toLowerCase().endsWith('.bmp')) {
-            const relRom = (vfs as any).relRomPath ? (vfs as any).relRomPath(resolved) : "";
-            const hasRom = vfs.hasRomFile(resolved);
-            const romSize = (vfs as any).romIndex?.size ?? 0;
-            Logger.log(
-                LogCategory.KERNEL32,
-                `GetFileAttributesA BMP diag: resolved="${resolved}" relRom="${relRom}" hasRom=${hasRom} romIndexSize=${romSize}`
-            );
-        }
-
-        if (vfs.directoryExists(resolved)) {
-            return FILE_ATTRIBUTE_DIRECTORY;
-        }
-
-        if (vfs.fileExists(resolved)) {
-            return FILE_ATTRIBUTE_ARCHIVE;
-        }
-
-        Logger.verbose(LogCategory.KERNEL32, `GetFileAttributesA: file not found "${filename}"`);
-        System.getInstance().scheduler.setLastError(ERROR_FILE_NOT_FOUND);
-        return INVALID_FILE_ATTRIBUTES;
-    };
-
-    exports['GetFileAttributesW'] = (ctx, mem, args) => {
-        const lpFileName = args[0];
-        const filename = lpFileName ? readStringW(mem, lpFileName) : '';
-        if (filename.toLowerCase().endsWith('.bmp')) {
-            Logger.log(LogCategory.KERNEL32, `GetFileAttributesW BMP: "${filename}"`);
-        } else {
-            Logger.log(LogCategory.KERNEL32, `GetFileAttributesW("${filename}")`);
-        }
-
-        if (filename === '') {
-            System.getInstance().scheduler.setLastError(ERROR_PATH_NOT_FOUND);
-            return INVALID_FILE_ATTRIBUTES;
-        }
-        const vfs = System.getInstance().fileSystem;
-        const resolved = vfs.resolvePath(filename);
-        if (filename.toLowerCase().endsWith('.bmp')) {
-            const relRom = (vfs as any).relRomPath ? (vfs as any).relRomPath(resolved) : "";
-            const hasRom = vfs.hasRomFile(resolved);
-            const romSize = (vfs as any).romIndex?.size ?? 0;
-            Logger.log(
-                LogCategory.KERNEL32,
-                `GetFileAttributesW BMP diag: resolved="${resolved}" relRom="${relRom}" hasRom=${hasRom} romIndexSize=${romSize}`
-            );
-        }
-
-        if (vfs.directoryExists(resolved)) {
-            return FILE_ATTRIBUTE_DIRECTORY;
-        }
-
-        if (vfs.fileExists(resolved)) {
-            return FILE_ATTRIBUTE_ARCHIVE;
-        }
-
-        Logger.verbose(LogCategory.KERNEL32, `GetFileAttributesW: file not found "${filename}"`);
-        System.getInstance().scheduler.setLastError(ERROR_FILE_NOT_FOUND);
-        return INVALID_FILE_ATTRIBUTES;
-    };
-
-    exports['SetFileAttributesA'] = (ctx, mem, args) => {
-        const lpFileName = args[0];
-        const dwFileAttributes = args[1];
-        const filename = lpFileName ? readStringA(mem, lpFileName) : '';
-
-        Logger.verbose(LogCategory.KERNEL32, `SetFileAttributesA("${filename}", 0x${dwFileAttributes.toString(16)})`);
-
-        // In the emulator's VFS, we don't actually support file attributes modification
-        // since the underlying storage (ROM/OPFS) doesn't have traditional Windows attributes.
-        // We'll just pretend success if the file exists.
-        const vfs = System.getInstance().fileSystem;
-        const resolved = vfs.resolvePath(filename);
-
-        if (vfs.directoryExists(resolved) || vfs.fileExists(resolved)) {
-            // File exists - pretend we set attributes successfully
-            publishFsChange(resolved, FILE_NOTIFY_CHANGE_ATTRIBUTES);
-            return 1; // TRUE
-        }
-
-        // File not found
-        System.getInstance().scheduler.setLastError(ERROR_FILE_NOT_FOUND);
-        return 0; // FALSE
-    };
-
-    exports['SetFileAttributesW'] = (ctx, mem, args) => {
-        const lpFileName = args[0];
-        const dwFileAttributes = args[1];
-        const filename = lpFileName ? readStringW(mem, lpFileName) : '';
-
-        Logger.verbose(LogCategory.KERNEL32, `SetFileAttributesW("${filename}", 0x${dwFileAttributes.toString(16)})`);
-
-        const vfs = System.getInstance().fileSystem;
-        const resolved = vfs.resolvePath(filename);
-
-        if (vfs.directoryExists(resolved) || vfs.fileExists(resolved)) {
-            publishFsChange(resolved, FILE_NOTIFY_CHANGE_ATTRIBUTES);
-            return 1; // TRUE
-        }
-
-        System.getInstance().scheduler.setLastError(ERROR_FILE_NOT_FOUND);
-        return 0; // FALSE
-    };
-
     // CloseHandle is now synchronous - overlay flush is fire-and-forget
     exports['CloseHandle'] = (ctx, mem, args) => {
         const hObject = args[0] >>> 0;
@@ -2481,12 +2076,6 @@ const fileIoModule = (() => {
     exports['CreateSymbolicLinkA'] = (_ctx, mem, args) => createSymbolicLink(
         args[0] ? readStringA(mem, args[0]) : null, args[1] ? readStringA(mem, args[1]) : null, args[2]! >>> 0);
 
-    // SetFileApisToOEM / SetFileApisToANSI switch the code page of every A file API: the
-    // paths they read and the names they return.
-    exports['SetFileApisToANSI'] = (_ctx, _mem, _args) => { setFileApisAnsi(true); return 0; };
-    exports['SetFileApisToOEM'] = (_ctx, _mem, _args) => { setFileApisAnsi(false); return 0; };
-    exports['AreFileApisANSI'] = (_ctx, _mem, _args) => (areFileApisAnsi() ? 1 : 0);
-
     exports['GetFileInformationByHandleEx'] = (ctx, mem, args) => {
         const hFile = args[0] >>> 0;
         const infoClass = args[1] >>> 0;
@@ -2564,6 +2153,7 @@ export const { captureFileMappings, restoreFileMappings } = fileIoModule;
 export function resetFileIoState(): void {
     fileIoModule.reset();
     setFileApisAnsi(true);
+    fileGuest32.times.clear();
     resetChangeNotifications();
 }
 
