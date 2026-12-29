@@ -9,7 +9,7 @@ const MODULES = join(import.meta.dir, "../../src/worker/modules");
 
 test("the runtime modules name their variables, those of a loop too, and their handlers", () => {
     const { variables, handlers } = crtModuleExports();
-    const lacking = ([["msvcrt", "_fmode"], ["msvcrt", "??_7bad_cast@std@@6B@"], ["crtdll", "_adjust_fdiv"], ["msvcp90", "_FInf"],
+    const lacking = ([["msvcrt", "_fmode"], ["msvcr90", "_fmode"], ["msvcr90", "qsort"], ["msvcp80", "_FInf"], ["msvcrt", "??_7bad_cast@std@@6B@"], ["crtdll", "_adjust_fdiv"], ["msvcp90", "_FInf"],
         ["msvcp60", "??_7out_of_range@std@@6B@"], ["msvcp140", "?_BADOFF@std@@3_JB"], ["msvcp140", "?cout@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A"]] as const)
         .filter(([module, name]) => !variables.get(module)?.has(name));
     expect(lacking).toEqual([]);

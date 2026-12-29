@@ -496,10 +496,10 @@ async function main(): Promise<void> {
                 const func = entry.name ?? (entry.ordinal === undefined ? undefined : `ord_${entry.ordinal}`);
                 if (!func || tables.runtime.variables.get(mod)?.has(func)) continue;
                 if (isBindable(tables, mod, func)) {
+                    if (tables.runtime.handlers.get(mod)?.has(func)) continue;
                     // Without a descriptor the name binds through the win32 reference alone:
                     // there is no HLE module at all, so the loader synthesizes a stub and
                     // nothing answers it (xinput imported by ordinal).
-                    if (tables.runtime.handlers.get(mod)?.has(func)) continue;
                     noteUnimplemented(coverage, unimplemented, importedMod, mod, func, name, hasDescriptor ? otherForms(tables, mod, func) : []);
                     continue;
                 }

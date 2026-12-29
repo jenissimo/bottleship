@@ -6,7 +6,7 @@
 import type { IModule } from "../src/worker/core/module";
 import { Mem } from "../src/worker/core/memory/mem-accessor";
 import type { Process } from "../src/worker/core/process";
-import type { ThunkGenerator } from "../src/worker/core/thunking/thunk-generator";
+import { DATA_EXPORT_DLL_FORWARDS, type ThunkGenerator } from "../src/worker/core/thunking/thunk-generator";
 import { Crtdll } from "../src/worker/modules/crtdll";
 import { Msvcp140 } from "../src/worker/modules/msvcp140";
 import { Msvcp60 } from "../src/worker/modules/msvcp60";
@@ -46,5 +46,8 @@ export function crtModuleExports(): CrtModuleExports {
     for (const module of cpp) module.setMsvcrt(msvcrt);
     const modules: IModule[] = [msvcrt, new Crtdll(), ...cpp];
     for (const module of modules) module.initialize(process);
+    for (const [module, target] of Object.entries(DATA_EXPORT_DLL_FORWARDS)) {
+        variables.set(module, new Set([...(variables.get(module) ?? []), ...(variables.get(target) ?? [])]));
+    }
     return { variables, handlers: new Map(modules.map(({ name, exports }) => [name, new Set(Object.keys(exports))])) };
 }
