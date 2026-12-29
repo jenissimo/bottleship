@@ -3,7 +3,7 @@ import {Mem} from '../../src/worker/core/memory/mem-accessor';
 import {createTextureExports} from '../../src/worker/modules/opengl32/texture';
 import {createStateExports} from '../../src/worker/modules/opengl32/state';
 import {
-    createTextureUnit, GLCommandStream, GLDrawCommandType, CMD_I32,
+    createOpenGLContext, GLCommandStream, GLDrawCommandType, CMD_I32,
     CI_TYPE, CI_COPY_TEX_ID, CI_COPY_TEX_REPLACING, CI_COPY_TEX_FORMAT,
     CI_COPY_TEX_X, CI_COPY_TEX_Y, CI_COPY_TEX_W, CI_COPY_TEX_H,
     CI_COPY_TEX_DST_X, CI_COPY_TEX_DST_Y, CI_COPY_TEX_LEVEL,
@@ -18,13 +18,7 @@ import {
 function fixture() {
     const mem = new Uint8Array(0x8000);
     Mem.bind(() => mem);
-    const ctx = {
-        process: {getCurrentMemory: () => mem}, textures: new Map(), commands: new GLCommandStream(),
-        textureUnits: [createTextureUnit(), createTextureUnit()], activeTextureUnit: 0,
-        unpackAlignment: 4, unpackRowLength: 0, unpackSkipPixels: 0, unpackSkipRows: 0,
-        packAlignment: 4, packRowLength: 0, packSkipPixels: 0, packSkipRows: 0,
-        frameSnapshot: {texUploads: 0}, error: 0,
-    } as unknown as OpenGLContext;
+    const ctx = createOpenGLContext({getCurrentMemory: () => mem} as never);
     const exports = {...createStateExports(ctx), ...createTextureExports(ctx)};
     const call = (name: string, ...args: number[]) => exports[name](null as never, mem, args);
     const upload = (id: number, width: number, height: number, pixels: number[]) => {
@@ -221,7 +215,7 @@ test('GPU copies validate mip levels and empty extents before recording commands
     const tex = ctx.textures.get(12)!;
     const base = tex.images[0]!.data;
     const version = tex.version;
-    for (const level of [-1, 12]) {
+    for (const level of [-1, 14]) {
         ctx.error = 0;
         call('glCopyTexImage2D', GL_TEXTURE_2D, level, GL_RGB, 0, 0, 1, 1, 0);
         expect(ctx.error).toBe(GL_INVALID_VALUE);

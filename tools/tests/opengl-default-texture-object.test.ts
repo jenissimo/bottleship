@@ -14,10 +14,9 @@
 import { describe, expect, test } from "bun:test";
 import { createTextureExports } from "../../src/worker/modules/opengl32/texture";
 import {
-    boundTextureStorageId, createTextureUnit, DEFAULT_TEXTURE_STORAGE_ID, GLCommandStream,
+    boundTextureStorageId, createOpenGLContext, DEFAULT_TEXTURE_STORAGE_ID,
     type OpenGLContext,
 } from "../../src/worker/modules/opengl32/context";
-import type { GLTextureObject } from "../../src/worker/modules/opengl32/texture-object";
 
 const GL_TEXTURE_2D = 0x0DE1;
 const GL_RGB = 0x1907;
@@ -38,20 +37,7 @@ function makeCtx() {
         mem[PIXELS_PTR + i * 4 + 2] = 0x20;
         mem[PIXELS_PTR + i * 4 + 3] = 0xFF;
     }
-    const ctx = {
-        process: { getCurrentMemory: () => mem },
-        textures: new Map<number, GLTextureObject>(),
-        textureUnits: [createTextureUnit(), createTextureUnit()],
-        activeTextureUnit: 0,
-        commands: new GLCommandStream(),
-        nextTextureId: 1,
-        unpackAlignment: 4,
-        unpackRowLength: 0,
-        unpackSkipPixels: 0,
-        unpackSkipRows: 0,
-        frameSnapshot: { texUploads: 0 },
-        error: 0,
-    } as unknown as OpenGLContext;
+    const ctx = createOpenGLContext({ getCurrentMemory: () => mem } as never);
     return { ctx, exports: createTextureExports(ctx), mem };
 }
 
