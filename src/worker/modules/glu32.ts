@@ -15,7 +15,8 @@ import { Mem } from "../core/memory/mem-accessor";
 import { System } from "../core/system";
 import type { OpenGL32 } from "./opengl32";
 import { bitsToF64, pushF64 } from "./opengl32/by-value";
-import { GL_IMPL_MAX_TEXTURE_SIZE, GL_TEXTURE_2D } from "./opengl32/constants";
+import { GL_TEXTURE_2D } from "./opengl32/constants";
+import { maxTextureSize } from "./opengl32/capabilities";
 import { boundTextureStorageId, mat4Multiply } from "./opengl32/context";
 import { halveTexels, scaleTexels } from "./opengl32/mipmaps";
 import { applyInternalFormatComponents, convertPixelsToRGBA8, resolveTexImage2DInternalFormat, textureObject } from "./opengl32/texture";
@@ -80,9 +81,9 @@ function multiplyCurrentMatrix(process: Process, temp: Float32Array): void {
 // ---- Mipmaps ----
 
 /** The power of two that GLU scales an edge of an image to. */
-function nearestTextureSize(size: number): number {
+function nearestTextureSize(size: number, largest: number): number {
     const lower = 2 ** Math.floor(Math.log2(size));
-    return Math.min(size >= lower * 1.5 ? lower * 2 : lower, GL_IMPL_MAX_TEXTURE_SIZE);
+    return Math.min(size >= lower * 1.5 ? lower * 2 : lower, largest);
 }
 
 const GLU_INVALID_VALUE = 100901;
@@ -282,7 +283,8 @@ export class Glu32 implements IModule {
             let texels = convertPixelsToRGBA8(process.getCurrentMemory(), dataPtr, width, height, format, type,
                 ctx.unpackAlignment, ctx.unpackRowLength, ctx.unpackSkipPixels, ctx.unpackSkipRows);
             applyInternalFormatComponents(texels, internalFormat);
-            let w = nearestTextureSize(width), h = nearestTextureSize(height);
+            const largest = maxTextureSize(ctx);
+            let w = nearestTextureSize(width, largest), h = nearestTextureSize(height, largest);
             if (w !== width || h !== height) texels = scaleTexels(texels, width, height, w, h);
 
             const texture = textureObject(ctx, boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit]));

@@ -316,11 +316,35 @@ test("a value has the same meaning in every type it can be asked in", () => {
         as("glGetDoublev", at => r.view.getFloat64(at, true), pname), as("glGetInteger64v", at => Number(r.view.getBigInt64(at, true)), pname),
     ];
     expect(all(MAX_ANISOTROPY)).toEqual([16, 16, 16, 16]);
-    expect(all(0x0D33)).toEqual([2048, 2048, 2048, 2048]);
+    expect(all(0x0D33)).toEqual([8192, 8192, 8192, 8192]);
     r.call("glViewport", -5, 0, 640, 480);
     expect(all(0x0BA2)).toEqual([-5, -5, -5, -5]);
     r.call("glLineWidth", bits(2.5));
     expect([as("glGetFloatv", at => r.view.getFloat32(at, true), 0x0B21), as("glGetDoublev", at => r.view.getFloat64(at, true), 0x0B21)]).toEqual([2.5, 2.5]);
+});
+
+test.each([[null, 8192], [16384, 8192], [2048, 2048]])("textures of a device with %p texels can have %p", (device, largest) => {
+    const r = plain();
+    if (device) r.context().backend = { getMaxTextureSize: () => device } as never;
+    const PROXY = 0x8064, WIDTH = 0x1000, RGBA = 0x1908, BYTE = 0x1401;
+    const image = (target: number, level: number, width: number, height: number) => {
+        r.call("glTexImage2D", target, level, RGBA, width, height, 0, RGBA, BYTE, 0);
+        return r.error();
+    };
+    const proxyWidth = (width: number) => {
+        image(PROXY, 0, width, 1);
+        r.call("glGetTexLevelParameteriv", PROXY, 0, WIDTH, OUT);
+        return r.view.getInt32(OUT, true);
+    };
+    r.call("glGetIntegerv", 0x0D33, OUT);
+    r.call("glGetIntegerv", 0x0D3A, OUT + 4);
+    expect([0, 4, 8].map(at => r.view.getInt32(OUT + at, true))).toEqual([largest, largest, largest]);
+    expect([proxyWidth(largest), proxyWidth(largest * 2)]).toEqual([largest, 0]);
+    expect([image(TEXTURE_2D, 0, largest, 1), image(TEXTURE_2D, 0, 1, largest + 1)]).toEqual([0, INVALID_VALUE]);
+    const last = Math.log2(largest);
+    expect([image(TEXTURE_2D, last, 1, 1), image(TEXTURE_2D, last + 1, 1, 1)]).toEqual([0, INVALID_VALUE]);
+    r.call("glCompressedTexImage2D", TEXTURE_2D, 0, 0x83F1, largest * 2, 4, 0, largest * 4, 0);
+    expect(r.error()).toBe(INVALID_VALUE);
 });
 
 describe("texture parameters", () => {

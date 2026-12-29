@@ -399,6 +399,25 @@ describe.each(["here", "in the render worker"])("a renderer %s", place => {
         expect([gpu.counts.live, gpu.counts.bytes]).toEqual([1, 21 * 4]);
     });
 
+    test("moves to other levels with what the same batch wrote into them", async () => {
+        const { bind, draw, frame, image, parameter, patch } = setup();
+        bind(1);
+        parameter(GL.GL_TEXTURE_MIN_FILTER, GL.GL_LINEAR);
+        for (const [level, size] of [4, 2, 1].entries()) image(size, size, level + 1, level);
+        draw(1);
+        await frame();
+        image(8, 8, 9);
+        draw(1);
+        await frame();
+        patch(0, 0, 1, 1, 7, 1);
+        draw(1);
+        parameter(GL.GL_TEXTURE_BASE_LEVEL, 1);
+        draw(1);
+        patch(1, 1, 1, 1, 8, 1);
+        draw(1);
+        expect(await frame()).toEqual([[Array<number>(64).fill(9)], [[7, 2, 2, 2]], [[7, 2, 2, 8]]]);
+    });
+
     test("keeps a copy of the framebuffer that nobody else has", async () => {
         const { bind, copy, ctx, draw, frame, image, parameter, patch } = setup();
         bind(1);

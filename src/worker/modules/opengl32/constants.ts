@@ -402,10 +402,6 @@ export const GL_ALL_ATTRIB_BITS = 0x000FFFFF;
 export const GL_PROXY_TEXTURE_1D = 0x8063;
 export const GL_PROXY_TEXTURE_2D = 0x8064;
 
-/** The GL_MAX_TEXTURE_SIZE we publish. One constant, because the proxy-texture probe
- *  and glGetIntegerv must agree — a probe that says "fits" for a size the query calls
- *  too large is worse than either answer alone. */
-export const GL_IMPL_MAX_TEXTURE_SIZE = 2048;
 export const GL_TEXTURE_BINDING_1D = 0x8068;
 export const GL_TEXTURE_BINDING_2D = 0x8069;
 export const GL_ALPHA4 = 0x803B;

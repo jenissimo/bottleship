@@ -241,7 +241,10 @@ export class TextureStore {
             this.changed.set(id, keepTexels(object, current));
             if (this.stored.has(id)) this.update(object, open, -1, true);
         } else if (object) {
-            this.changed.set(id, current ? { ...current, ...parametersOf(object), version: object.version } : object);
+            const changed = current ? { ...current, ...parametersOf(object), version: object.version } : object;
+            this.changed.set(id, changed);
+            // Another base level can need levels from a spare texture, with what the batch has written into it so far.
+            if (this.stored.has(id)) this.update(changed, open);
         } else {
             this.changed.set(id, null);
             const stored = this.stored.get(id);

@@ -50,7 +50,7 @@ import {
     GL_TEXTURE_ALPHA_SIZE, GL_TEXTURE_LUMINANCE_SIZE, GL_TEXTURE_INTENSITY_SIZE,
     GL_TEXTURE_COMPRESSED, GL_TEXTURE_COMPRESSED_IMAGE_SIZE,
 } from "./constants";
-import { GL_CONTEXT_CORE_PROFILE_BIT, capabilitiesOf, extensionsOf } from "./capabilities";
+import { GL_CONTEXT_CORE_PROFILE_BIT, capabilitiesOf, extensionsOf, limitOf } from "./capabilities";
 import { blendStencilState } from "./blend-stencil";
 import { GL_MAX_TEXTURE_MAX_ANISOTROPY, GL_TEXTURE_MAX_ANISOTROPY } from "./extensions";
 import { boundObject } from "./objects";
@@ -188,8 +188,8 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
 
     /** State that GL keeps as integers; null for a name that this context does not know. */
     function integerState(pname: number): number | readonly number[] | null {
-        const { version, limits } = capabilitiesOf(ctx.offer);
-        if (limits[pname]) return limits[pname];
+        const { version } = capabilitiesOf(ctx.offer), limit = limitOf(ctx, pname);
+        if (limit) return limit;
         const known = boundObject(ctx, pname) ?? blendStencilState(ctx, pname);
         if (known !== null) return known;
         const on = enabled(pname);

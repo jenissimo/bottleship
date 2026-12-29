@@ -3,7 +3,7 @@
  * renderer read them by the same rules; nothing here knows a context or a device.
  */
 
-import { GL_IMPL_MAX_TEXTURE_SIZE, GL_LINEAR, GL_NEAREST, GL_NEAREST_MIPMAP_LINEAR, GL_REPEAT } from "./constants";
+import { GL_LINEAR, GL_NEAREST, GL_NEAREST_MIPMAP_LINEAR, GL_REPEAT } from "./constants";
 
 export interface GLTextureImage {
     readonly width: number;
@@ -38,8 +38,6 @@ export interface GLTextureObject extends GLTextureParameters {
     /** Another one for every change of an image or a parameter. */
     version: number;
 }
-
-export const MAX_TEXTURE_LEVEL = Math.log2(GL_IMPL_MAX_TEXTURE_SIZE);
 
 /** @transient(only has to differ from every version before it) */
 let lastVersion = 0;

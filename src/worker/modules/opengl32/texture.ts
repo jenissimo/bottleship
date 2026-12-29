@@ -9,7 +9,7 @@ import {
 } from "./context";
 import {
     GL_TEXTURE_1D, GL_TEXTURE_2D, GL_TEXTURE_3D, GL_RGBA, GL_RGBA4, GL_RGB5_A1, GL_RGBA8,
-    GL_PROXY_TEXTURE_2D, GL_IMPL_MAX_TEXTURE_SIZE,
+    GL_PROXY_TEXTURE_2D,
     GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_TEXTURE_MAG_FILTER, GL_TEXTURE_MIN_FILTER,
     GL_TEXTURE_BASE_LEVEL, GL_TEXTURE_MAX_LEVEL, GL_TEXTURE_MIN_LOD, GL_TEXTURE_MAX_LOD,
     GL_INVALID_ENUM, GL_INVALID_VALUE, GL_INVALID_OPERATION,
@@ -24,10 +24,10 @@ import {
     GL_COMPRESSED_RGBA_S3TC_DXT3_EXT, GL_COMPRESSED_RGBA_S3TC_DXT5_EXT,
 } from "./constants";
 import { bitsToF32 } from "./by-value";
-import { capabilitiesOf } from "./capabilities";
+import { capabilitiesOf, maxTextureSize } from "./capabilities";
 import { GL_MAX_TEXTURE_MAX_ANISOTROPY, GL_TEXTURE_MAX_ANISOTROPY } from "./extensions";
 import { fail } from "./objects";
-import { createTexture, MAX_TEXTURE_LEVEL, type GLTextureObject, type GLTextureParameters } from "./texture-object";
+import { createTexture, type GLTextureObject, type GLTextureParameters } from "./texture-object";
 import { Logger, LogCategory } from "../../core/logger";
 import {
     decodeOpenGLCompressedTextureToRgba8,
@@ -180,8 +180,11 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
 
     const boundId = (): number => boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit]);
 
+    const isLevel = (level: number): boolean => level >= 0 && 2 ** level <= maxTextureSize(ctx);
+    const isTooLarge = (width: number, height: number): boolean => Math.max(width, height) > maxTextureSize(ctx);
+
     function levelExists(level: number): boolean {
-        if (level >= 0 && level <= MAX_TEXTURE_LEVEL) return true;
+        if (isLevel(level)) return true;
         fail(ctx, GL_INVALID_VALUE);
         return false;
     }
@@ -213,7 +216,7 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
         if (!isSupportedTextureTarget(target) || !levelExists(level)) return 0;
         const texHeight = target === GL_TEXTURE_1D ? 1 : height;
         const texDepth = target === GL_TEXTURE_3D ? Math.max(1, depth | 0) : 1;
-        if (border !== 0 || width <= 0 || texHeight <= 0 || texDepth <= 0) {
+        if (border !== 0 || width <= 0 || texHeight <= 0 || texDepth <= 0 || isTooLarge(width, texHeight)) {
             ctx.error = GL_INVALID_VALUE;
             return 0;
         }
@@ -326,8 +329,7 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
         // probe could pass or fail run to run.
         if (target === GL_PROXY_TEXTURE_2D) {
             const fits = level >= 0
-                && width > 0 && height > 0
-                && width <= GL_IMPL_MAX_TEXTURE_SIZE && height <= GL_IMPL_MAX_TEXTURE_SIZE;
+                && width > 0 && height > 0 && !isTooLarge(width, height);
             ctx.proxyTextureWidth = fits ? width : 0;
             ctx.proxyTextureHeight = fits ? height : 0;
             ctx.proxyTextureInternalFormat = fits ? internalformat : 0;
@@ -335,7 +337,7 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
         }
 
         if (target !== GL_TEXTURE_2D || !levelExists(level)) return 0;
-        if (border < 0 || border > 1 || (args[3] | 0) < 0 || (args[4] | 0) < 0 || width > GL_IMPL_MAX_TEXTURE_SIZE || height > GL_IMPL_MAX_TEXTURE_SIZE) {
+        if (border < 0 || border > 1 || (args[3] | 0) < 0 || (args[4] | 0) < 0 || isTooLarge(width, height)) {
             return fail(ctx, GL_INVALID_VALUE);
         }
         const texId = boundId();
@@ -555,8 +557,7 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
             ctx.error = GL_INVALID_ENUM;
             return 0;
         }
-        if (level < 0 || level > MAX_TEXTURE_LEVEL || width < 0 || height < 0 ||
-            width > GL_IMPL_MAX_TEXTURE_SIZE || height > GL_IMPL_MAX_TEXTURE_SIZE ||
+        if (!isLevel(level) || width < 0 || height < 0 || isTooLarge(width, height) ||
             ("border" in copyTo && copyTo.border !== 0)) {
             ctx.error = GL_INVALID_VALUE;
             return 0;
