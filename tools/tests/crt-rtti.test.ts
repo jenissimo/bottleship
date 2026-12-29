@@ -182,7 +182,7 @@ describe("rtDynamicCast — multiple inheritance", () => {
     test("dynamic_cast<void*> gives the complete object from any subobject", () => {
         const { b, obj } = buildMi();
         const exports: Record<string, any> = {};
-        registerRttiExports(exports, { throwBadCast: () => ({ value: 0 }), throwBadTypeid: () => ({ value: 0 }) });
+        registerRttiExports(exports, { raise: () => 0, allocateName: () => 0 });
         expect([0, obj, obj + 8].map((p) => exports["__RTCastToVoid"]({}, b.mem, [p]))).toEqual([0, obj, obj]);
     });
 

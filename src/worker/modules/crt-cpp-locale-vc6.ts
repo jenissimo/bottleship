@@ -7,7 +7,7 @@
  * throw: answering with the host's locale rules would silently change comparisons.
  */
 import type { ThunkImplementation } from "../core/thunking/thunk-dispatcher";
-import { vc6ReadBytes as bytes, vc6ReadU32 as u32, vc6WriteBytes, vc6WriteU32 } from "./crt-cpp-memory-vc6";
+import { readGuestBytes as bytes, readGuestU32 as u32, writeGuestBytes, writeGuestU32 } from "./crt-cpp-memory";
 
 export interface Vc6LocaleSnapshot {
     collateHandle: number;
@@ -62,7 +62,7 @@ export function registerVc6LocaleExports(exports: Record<string, ThunkImplementa
         const table = host.alloc(512);
         if (!table) throw new Error("msvcp60:_Getctype: allocation failed (bad_alloc dispatch unavailable)");
         try {
-            vc6WriteBytes(table, copy);
+            writeGuestBytes(table, copy);
             // _Getctype pairs the LC_COLLATE handle with the LC_CTYPE code page
             // (Wine's msvcp60 behavior, cited as observed; not checked against a native DLL).
             const result = new Uint8Array(16), view = new DataView(result.buffer);
@@ -70,7 +70,7 @@ export function registerVc6LocaleExports(exports: Record<string, ThunkImplementa
             view.setUint32(4, current.ctypeCodePage, true);
             view.setUint32(8, table, true);
             view.setUint32(12, 1, true); // Caller owns table and must delete it.
-            vc6WriteBytes(destination, result);
+            writeGuestBytes(destination, result);
         } catch (error) {
             host.free(table);
             throw error;
@@ -93,8 +93,8 @@ export function registerVc6LocaleExports(exports: Record<string, ThunkImplementa
         if (!count) return 0;
         requireC("_Mbrtowc", vector ?? 0);
         const ch = bytes(input! >>> 0, 1)[0]!;
-        if (out) vc6WriteBytes(out, new Uint8Array([ch, 0]));
-        if (state) vc6WriteU32(state, 0);
+        if (out) writeGuestBytes(out, new Uint8Array([ch, 0]));
+        if (state) writeGuestU32(state, 0);
         return ch === 0 ? 0 : 1;
     };
     exports["_Wcrtomb"] = (_ctx, _mem, args) => {
@@ -104,7 +104,7 @@ export function registerVc6LocaleExports(exports: Record<string, ThunkImplementa
             host.setErrno(42); // MSVC EILSEQ
             return -1;
         }
-        vc6WriteBytes(args[0]! >>> 0, new Uint8Array([ch]));
+        writeGuestBytes(args[0]! >>> 0, new Uint8Array([ch]));
         return 1;
     };
     exports["btowc"] = (_ctx, _mem, args) => {
@@ -137,7 +137,7 @@ export function registerVc6LocaleExports(exports: Record<string, ThunkImplementa
         const capacity = rangeLength(args[0]!, args[1]!);
         const length = rangeLength(args[2]!, args[3]!);
         if (length <= capacity && length > 0) {
-            vc6WriteBytes(args[0]!, new Uint8Array(bytes(args[2]!, length)));
+            writeGuestBytes(args[0]!, new Uint8Array(bytes(args[2]!, length)));
         }
         return length;
     };

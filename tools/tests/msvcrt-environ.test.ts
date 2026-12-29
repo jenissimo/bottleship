@@ -1,12 +1,16 @@
 import { expect, test } from 'bun:test';
 import { Mem } from '../../src/worker/core/memory/mem-accessor';
 import type { Process } from '../../src/worker/core/process';
+import { ThunkGenerator } from '../../src/worker/core/thunking/thunk-generator';
 import { Msvcrt } from '../../src/worker/modules/msvcrt';
 
 test('MinGW startup can dereference the __p__environ result and read the initial environment', () => {
     const mem = new Uint8Array(1 << 20);
     const data = new Map<string, number>();
     let next = 0x1000;
+    const thunkGenerator = new ThunkGenerator();
+    thunkGenerator.setBaseAddress(0x80000);
+    thunkGenerator.registerDataExport = (_dll, name, ptr) => { data.set(name, ptr); };
     const process = {
         resetGeneration: 0,
         environment: new Map([['PATH', 'C:\\WINDOWS']]),
@@ -20,9 +24,7 @@ test('MinGW startup can dereference the __p__environ result and read the initial
                 return ptr;
             },
         },
-        thunkGenerator: {
-            registerDataExport(_dll: string, name: string, ptr: number) { data.set(name, ptr); },
-        },
+        thunkGenerator,
     };
     Mem.bind(() => mem, (ptr, size) => ptr > 0 && ptr + size <= mem.length);
     const msvcrt = new Msvcrt();

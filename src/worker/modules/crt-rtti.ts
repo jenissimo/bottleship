@@ -6,9 +6,12 @@
  * dynamic_cast semantics (down-cast from the source subobject, else cross-cast to a
  * visible unambiguous target).
  */
-import type { ThunkImplementation, ThunkResult } from '../core/thunking/thunk-dispatcher';
+import { TYPE_INFO_EXPORTS, type CrtExceptionClass } from '../api/crt-cpp-exports';
+import type { ThunkImplementation, ThunkResult, X86Context } from '../core/thunking/thunk-dispatcher';
 import { Logger, LogCategory } from '../core/logger';
 import { demangleTypeInfoName } from '../core/tools/msvc-demangle';
+import { readGuestU32, writeGuestBytes, writeGuestU32 } from './crt-cpp-memory';
+import type { CrtExceptionText } from './crt-exceptions';
 
 export { demangleTypeInfoName };
 
@@ -29,28 +32,27 @@ interface BaseClassEntry {
     attributes: number;
 }
 
-function readTypeName(mem: Uint8Array, typeDescPtr: number): string {
-    if (typeDescPtr < 0x1000 || typeDescPtr + 16 >= mem.length) return '';
-    let name = '';
-    for (let i = 0; i < 256; i++) {
-        const off = typeDescPtr + 8 + i;
-        if (off >= mem.length) break;
-        const ch = mem[off];
-        if (ch === 0) break;
-        name += String.fromCharCode(ch);
+/** type_info and the type descriptor are one structure: vtable, readable name, decorated name. */
+const TYPE_READABLE = 4;
+const TYPE_DECORATED = 8;
+
+/**
+ * Orders two types by their decorated names, not their addresses: each module links its own copy
+ * of the descriptor of a shared type. The name of a template can have thousands of characters.
+ */
+export function compareTypes(mem: Uint8Array, lhsPtr: number, rhsPtr: number): number {
+    if (lhsPtr === rhsPtr) return 0;
+    for (let i = TYPE_DECORATED; ; i++) {
+        const a = mem[lhsPtr + i] ?? 0, b = mem[rhsPtr + i] ?? 0;
+        if (a !== b) return a < b ? -1 : 1;
+        if (a === 0) return 0;
     }
-    return name;
 }
 
-// TypeDescriptors are compared by decorated name, not address: each module links
-// its own copy of a shared type's descriptor.
 function sameType(mem: Uint8Array, lhsPtr: number, rhsPtr: number): boolean {
     if (!lhsPtr || !rhsPtr) return false;
-    if (lhsPtr === rhsPtr) return true;
-    const lhsName = readTypeName(mem, lhsPtr);
-    return lhsName.length > 0 && lhsName === readTypeName(mem, rhsPtr);
+    return lhsPtr === rhsPtr || (!!mem[lhsPtr + TYPE_DECORATED] && compareTypes(mem, lhsPtr, rhsPtr) === 0);
 }
-
 function readBaseClassEntry(mem: Uint8Array, dv: DataView, arrayPtr: number, index: number): BaseClassEntry | null {
     if (arrayPtr < 0x1000 || arrayPtr + 4 + index * 4 > mem.length) return null;
     const ptr = dv.getUint32(arrayPtr + index * 4, true);
@@ -127,6 +129,8 @@ function readHierarchy(mem: Uint8Array, dv: DataView, locatorPtr: number): Hiera
  * if all qualifying instances resolve to the SAME subobject offset.
  */
 const AMBIGUOUS = Symbol('ambiguous-cast');
+/** The object has no type information where its vtable should lead to it. */
+const NO_RTTI = Symbol('no-rtti');
 
 function resolveDownCast(
     mem: Uint8Array,
@@ -182,7 +186,8 @@ function resolveCrossCast(
     return null;
 }
 
-export function rtDynamicCast(mem: Uint8Array, args: number[]): number | null {
+/** The address of the target subobject, or null when the object is not of that type. */
+export function rtDynamicCast(mem: Uint8Array, args: number[]): number | null | typeof NO_RTTI {
     const inptr = args[0] >>> 0;
     const vfDelta = args[1] | 0;
     const srcTypePtr = args[2] >>> 0;
@@ -194,10 +199,10 @@ export function rtDynamicCast(mem: Uint8Array, args: number[]): number | null {
         const dv = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
         const locatorPtr = getCompleteObjectLocator(mem, dv, inptr);
         const completeObject = locateCompleteObject(mem, dv, inptr, locatorPtr);
-        if (!completeObject || !locatorPtr) return null;
+        if (!completeObject || !locatorPtr) return NO_RTTI;
 
         const hier = readHierarchy(mem, dv, locatorPtr);
-        if (!hier) return null;
+        if (!hier) return NO_RTTI;
 
         let target: BaseClassEntry | null;
         if ((hier.attributes & CHD_MULTINH) === 0) {
@@ -228,62 +233,79 @@ export function rtDynamicCast(mem: Uint8Array, args: number[]): number | null {
         return (completeObject + subobjectOffset(mem, dv, completeObject, target)) >>> 0;
     } catch (err) {
         Logger.warn(LogCategory.SYSTEM, `__RTDynamicCast: RTTI access failed: ${err}`);
-        return null;
+        return NO_RTTI;
     }
 }
 
-export function registerRttiExports(
-    exports: Record<string, ThunkImplementation>,
-    host: { throwBadCast: () => ThunkResult; throwBadTypeid: () => ThunkResult },
-): void {
-    // WASM hypercall handler 77 handles the hot path; JS remains the fallback for bad_cast
-    // (reference cast failure) and when hypercalls are disabled.
-    exports['__RTDynamicCast'] = (_ctx, mem, args) => {
+export interface RttiHost {
+    /** Throws an exception of the runtime in the calling program. */
+    raise(ctx: X86Context, mem: Uint8Array, name: CrtExceptionClass, text: CrtExceptionText): number | ThunkResult;
+    /** Memory for the readable name of a type, which stays for the life of the process. */
+    allocateName(bytes: number): number;
+}
+
+export function registerRttiExports(exports: Record<string, ThunkImplementation>, host: RttiHost): void {
+    // The Wasm module answers every cast that succeeds, and a failed cast of a pointer.
+    exports['__RTDynamicCast'] = (ctx, mem, args) => {
         const isReference = (args[4] | 0) !== 0;
         const result = rtDynamicCast(mem, args);
         Logger.verbose(
             LogCategory.SYSTEM,
             `__RTDynamicCast(in=0x${(args[0] >>> 0).toString(16)}, src=0x${(args[2] >>> 0).toString(16)}, ` +
             `tgt=0x${(args[3] >>> 0).toString(16)}, ref=${args[4]}) -> ` +
-            (result === null ? 'FAIL' : `0x${result.toString(16)}`),
+            (typeof result === 'number' ? `0x${result.toString(16)}` : 'FAIL'),
         );
-        if (result === null) {
-            if (isReference && (args[0] >>> 0) !== 0) return host.throwBadCast();
-            return 0;
-        }
-        return result;
+        if (typeof result === 'number') return result;
+        if (!isReference || !args[0]) return 0;
+        return result === NO_RTTI ? host.raise(ctx, mem, '__non_rtti_object', 'noAccess') : host.raise(ctx, mem, 'bad_cast', 'failedCast');
     };
 
     // void* __cdecl __RTCastToVoid(void *pv) — dynamic_cast<void*>, the complete object.
-    exports['__RTCastToVoid'] = (_ctx, mem, args) => {
+    exports['__RTCastToVoid'] = (ctx, mem, args) => {
         const inptr = args[0] >>> 0;
         if (!inptr) return 0;
         const dv = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        return locateCompleteObject(mem, dv, inptr, getCompleteObjectLocator(mem, dv, inptr)) || host.throwBadTypeid();
+        return locateCompleteObject(mem, dv, inptr, getCompleteObjectLocator(mem, dv, inptr)) || host.raise(ctx, mem, '__non_rtti_object', 'noAccess');
     };
 
     // type_info& __cdecl __RTtypeid(void *pv) — the typeid() operator on a polymorphic
     // (has-a-vtable) expression. pv's vtable[-1] slot is the RTTICompleteObjectLocator;
     // its pTypeDescriptor (+12) IS a type_info* (TypeDescriptor and type_info share layout:
     // +0 vfptr, +4 name-cache, +8 decorated name), so no separate type_info is constructed.
-    exports['__RTtypeid'] = (_ctx, mem, args) => {
+    exports['__RTtypeid'] = (ctx, mem, args) => {
         const inptr = args[0] >>> 0;
-        if (!inptr) {
-            Logger.warn(LogCategory.SYSTEM, '__RTtypeid: null pointer -> bad_typeid');
-            return host.throwBadTypeid();
-        }
-        try {
-            const dv = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-            const locatorPtr = getCompleteObjectLocator(mem, dv, inptr);
-            if (locatorPtr < 0x1000 || locatorPtr + 16 > mem.length) {
-                Logger.warn(LogCategory.SYSTEM,
-                    `__RTtypeid: no valid CompleteObjectLocator for 0x${inptr.toString(16)} -> bad_typeid`);
-                return host.throwBadTypeid();
-            }
-            return dv.getUint32(locatorPtr + 12, true) >>> 0; // pTypeDescriptor
-        } catch (err) {
-            Logger.warn(LogCategory.SYSTEM, `__RTtypeid: RTTI access failed: ${err}`);
-            return host.throwBadTypeid();
-        }
+        if (!inptr) return host.raise(ctx, mem, 'bad_typeid', 'nullTypeid');
+        const dv = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+        const locatorPtr = getCompleteObjectLocator(mem, dv, inptr);
+        if (locatorPtr < 0x1000 || locatorPtr + 16 > mem.length) return host.raise(ctx, mem, '__non_rtti_object', 'noAccess');
+        return dv.getUint32(locatorPtr + 12, true) || host.raise(ctx, mem, '__non_rtti_object', 'noType');
     };
+
+    /** name() makes the readable name once and keeps it in the type_info. */
+    const nameOf = (mem: Uint8Array, self: number): number => {
+        if (!self) return 0;
+        const known = readGuestU32(self + TYPE_READABLE);
+        if (known) return known;
+        let decorated = '';
+        for (let at = self + TYPE_DECORATED; mem[at]; at++) decorated += String.fromCharCode(mem[at]!);
+        const name = Uint8Array.from(`${demangleTypeInfoName(decorated)}\0`, c => c.charCodeAt(0));
+        const at = host.allocateName(name.length);
+        if (!at) return 0;
+        writeGuestBytes(at, name);
+        writeGuestU32(self + TYPE_READABLE, at);
+        return at;
+    };
+    const handlers: Record<string, (mem: Uint8Array, self: number, args: number[]) => number> = {
+        'type_info.dtor': () => 0,
+        'type_info.equal': (mem, self, [other]) => +sameType(mem, self, other! >>> 0),
+        'type_info.unequal': (mem, self, [other]) => +!sameType(mem, self, other! >>> 0),
+        'type_info.before': (mem, self, [other]) => +(self !== 0 && !!other && compareTypes(mem, self, other >>> 0) < 0),
+        'type_info.name': nameOf,
+        'type_info.nameOf': (mem, _self, [type]) => nameOf(mem, type! >>> 0),
+        'type_info.rawName': (_mem, self) => self && self + TYPE_DECORATED,
+    };
+    for (const { name, handler } of TYPE_INFO_EXPORTS) {
+        const run = handlers[handler]!;
+        exports[name] = (ctx, mem, args) => run(mem, ctx.ecx >>> 0, args);
+    }
 }
