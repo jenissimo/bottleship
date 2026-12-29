@@ -56,6 +56,7 @@ import {
     DDERR_WASSTILLDRAWING,
 } from "./constants";
 import { bytesToGuid, readRect, Rect, absToRel, readU16Abs, readU32Abs, surfaceAt } from "./helpers";
+import { isBlockCompressedFormat } from "../../backends/webgpu/shared/texture-formats";
 import { writeSurfaceDescV1 } from "./structs";
 import { DirectDrawSurfaceObject, DirectDrawSurfaceState, Direct3DTextureObject, Direct3DTexture2Object, DirectDrawGammaControlObject, DirectDrawClipperObject, Direct3DDevice3Object, isBitmapTexture, isRenderSurface } from "./com-objects";
 import { writePixelFormat, writeSurfaceDesc } from "./structs";
@@ -220,7 +221,11 @@ const consumeActiveLeaseWriteState = (
     const changed = !leaseRegionUnchanged(mem, base, snapshot, size);
     // When we skipped GPU→CPU on WRITEONLY, shrink dirtyRegion to the guest's
     // actual writes so a later upload cannot stomp still-correct GPU pixels.
-    if (changed && isRenderSurface(state) && state.width > 0 && state.height > 0) {
+    // That diff counts rows of pixels; a row of a block-compressed surface holds four of them,
+    // so there the whole locked rect counts as written.
+    if (changed && isBlockCompressedFormat(state.format.fourCC ?? 0)) {
+        unionSurfaceDirtyRegion(state, lease.rect ?? buildFullRect(state));
+    } else if (changed && isRenderSurface(state) && state.width > 0 && state.height > 0) {
         const bpp = Math.max(1, Math.floor(state.format.bpp / 8));
         const pitch = Math.max(state.pitch, state.width * bpp);
         // Only a writable lease reaches here, so the class is never in doubt.
