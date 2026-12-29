@@ -15,9 +15,12 @@ import { Mem } from '../../core/memory/mem-accessor';
 import { Logger, LogCategory } from '../../core/logger';
 import { createD3DXTextBuffer } from './buffer';
 import { getShaderConstantTable } from './shaders';
+import { bothSpellings, findSource, type GuestSteps, readText, RT_RCDATA, type Source, SourceFiles } from './source';
 
+const S_OK = 0;
 const E_FAIL = 0x80004005;
 const D3DERR_INVALIDCALL = 0x8876086c;
+const D3DXERR_INVALIDDATA = 0x88760b59;
 
 /** The compiler d3dx9_43 binds to (d3dx9_42 used d3dcompiler_42). */
 export const D3DX_COMPILER_DLL = 'd3dcompiler_43.dll';
@@ -40,10 +43,11 @@ const D3DPS20CAPS_NOTEXINSTRUCTIONLIMIT = 16;
 const PS_2_A_CAPS = D3DPS20CAPS_ARBITRARYSWIZZLE | D3DPS20CAPS_GRADIENTINSTRUCTIONS | D3DPS20CAPS_PREDICATION
     | D3DPS20CAPS_NODEPENDENTREADLIMIT | D3DPS20CAPS_NOTEXINSTRUCTIONLIMIT;
 
-/** IDirect3DDevice9::GetDeviceCaps; ID3DBlob/ID3DXBuffer::Release and ::GetBufferPointer. */
+/** IDirect3DDevice9::GetDeviceCaps; ID3DBlob/ID3DXBuffer::Release, ::GetBufferPointer and ::GetBufferSize. */
 const VTBL_GET_DEVICE_CAPS = 7;
 const VTBL_RELEASE = 2;
 const VTBL_GET_BUFFER_POINTER = 3;
+const VTBL_GET_BUFFER_SIZE = 4;
 
 interface CompilerBinding {
     /** D3DCompile, once resolved; the module stays loaded, as d3dx9 keeps it. */
@@ -109,7 +113,101 @@ export function pixelShaderProfile(caps: DataView): string | null {
     return null;
 }
 
-export function createCompileShaderExports(process: Process): Record<string, ThunkImplementation> {
+/** What D3DCompile takes. The macros and ID3DXInclude have the layouts that D3DX has. */
+interface HlslRequest {
+    source: Source;
+    defines: number;
+    include: number;
+    /** The function to start from, 0 for an effect. */
+    entry: number;
+    /** A string of the program, or the name. */
+    profile: number | string;
+    flags: number;
+}
+
+/** The blobs that the compiler has made, 0 for none. ID3DBlob is ID3DXBuffer's vtable. */
+interface HlslResult {
+    hr: number;
+    code: number;
+    errors: number;
+}
+
+/** LoadLibrary + GetProcAddress, as guest calls, so the loader and search order are Windows'. */
+function* bindCompiler(process: Process, scratch: number): GuestSteps<number> {
+    if (binding.d3dCompile) return binding.d3dCompile;
+    if (binding.missing) return 0;
+    const dispatcher = process.dispatcher;
+    const loadLibrary = resolveHleExportAddress(dispatcher, 'kernel32', 'LoadLibraryA');
+    const getProcAddress = resolveHleExportAddress(dispatcher, 'kernel32', 'GetProcAddress');
+    const dllName = scratch;
+    const procName = scratch + D3DX_COMPILER_DLL.length + 1;
+    writeAscii(dllName, D3DX_COMPILER_DLL);
+    writeAscii(procName, 'D3DCompile');
+
+    // Both return NULL on failure.
+    const module = yield { fn: loadLibrary, args: [dllName], tag: 'LoadLibraryA' };
+    const entry = module
+        ? yield { fn: getProcAddress, args: [module, procName], tag: 'GetProcAddress' }
+        : 0;
+    if (!entry) {
+        binding.missing = true;
+        Logger.error(LogCategory.D3D9,
+            `d3dx9: ${D3DX_COMPILER_DLL} could not be loaded — the DirectX runtime ` +
+            `installs it into C:\\Windows\\System32; without it no HLSL compiles`);
+        return 0;
+    }
+    binding.d3dCompile = entry >>> 0;
+    return binding.d3dCompile;
+}
+
+/** Null when there is no compiler. */
+export function* compileHlsl(process: Process, { source, defines, include, entry, profile, flags }: HlslRequest): GuestSteps<HlslResult | null> {
+    if ((flags & D3DXSHADER_USE_LEGACY_D3DX9_31_DLL) && !warnedLegacy) {
+        warnedLegacy = true;
+        Logger.warn(LogCategory.D3D9,
+            `d3dx9: D3DXSHADER_USE_LEGACY_D3DX9_31_DLL requested; compiling with ${D3DX_COMPILER_DLL} instead`);
+    }
+    // codeOut, errorOut, the profile, then the two names bindCompiler writes.
+    const scratch = process.memory.alloc(8 + 16 + 64, 'HEAP', 'rw') >>> 0;
+    if (!scratch) return { hr: E_FAIL, code: 0, errors: 0 };
+    const codeOut = scratch, errorOut = scratch + 4, profileName = scratch + 8;
+    try {
+        const d3dCompile = yield* bindCompiler(process, scratch + 24);
+        if (!d3dCompile) return null;
+        Mem.writeUint32(codeOut, 0);
+        Mem.writeUint32(errorOut, 0);
+        if (typeof profile === 'string') writeAscii(profileName, profile);
+        const hr = yield {
+            fn: d3dCompile,
+            args: [source.ptr, source.length, 0, defines, include, entry, typeof profile === 'string' ? profileName : profile,
+                flags & ~D3DXSHADER_USE_LEGACY_D3DX9_31_DLL, 0, codeOut, errorOut],
+            tag: 'D3DCompile',
+        };
+        return { hr, code: Mem.readUint32(codeOut) ?? 0, errors: Mem.readUint32(errorOut) ?? 0 };
+    } finally {
+        process.memory.free(scratch);
+    }
+}
+
+export function* releaseBlob(blob: number): GuestSteps<void> {
+    if (blob) yield { fn: vtableSlot(blob, VTBL_RELEASE), args: [blob], tag: 'ID3DBlob::Release' };
+}
+
+/** Gives the blob to the program if it has asked for it. */
+export function* handOver(blob: number, out: number): GuestSteps<void> {
+    if (out) Mem.writeUint32(out, blob);
+    else yield* releaseBlob(blob);
+}
+
+export const blobPointer = function* (blob: number): GuestSteps<number> {
+    return (yield { fn: vtableSlot(blob, VTBL_GET_BUFFER_POINTER), args: [blob], tag: 'ID3DBlob::GetBufferPointer' }) >>> 0;
+};
+
+export const blobSize = function* (blob: number): GuestSteps<number> {
+    return (yield { fn: vtableSlot(blob, VTBL_GET_BUFFER_SIZE), args: [blob], tag: 'ID3DBlob::GetBufferSize' }) >>> 0;
+};
+
+export function createCompileShaderExports(process: Process, files = new SourceFiles(process)): Record<string, ThunkImplementation> {
     const exports: Record<string, ThunkImplementation> = {};
 
     /** The profile names are static strings inside d3dx9; one guest copy per name. */
@@ -147,111 +245,66 @@ export function createCompileShaderExports(process: Process): Record<string, Thu
     exports['D3DXGetVertexShaderProfile'] = profileQuery('D3DXGetVertexShaderProfile', vertexShaderProfile);
     exports['D3DXGetPixelShaderProfile'] = profileQuery('D3DXGetPixelShaderProfile', pixelShaderProfile);
 
-    /** LoadLibrary + GetProcAddress, as guest calls, so the loader and search order are Windows'. */
-    function* bindCompiler(scratch: number): Generator<{ fn: number; args: number[]; tag: string }, number, number> {
-        if (binding.d3dCompile) return binding.d3dCompile;
-        if (binding.missing) return 0;
-        const dispatcher = process.dispatcher;
-        const loadLibrary = resolveHleExportAddress(dispatcher, 'kernel32', 'LoadLibraryA');
-        const getProcAddress = resolveHleExportAddress(dispatcher, 'kernel32', 'GetProcAddress');
-        const dllName = scratch;
-        const procName = scratch + D3DX_COMPILER_DLL.length + 1;
-        writeAscii(dllName, D3DX_COMPILER_DLL);
-        writeAscii(procName, 'D3DCompile');
+    /** `args` from pDefines on. */
+    function* compile(source: Source, include: number, args: readonly number[]): GuestRoutine {
+        const [pDefines, pInclude, pFunctionName, pProfile, flags, ppShader, ppErrorMsgs, ppConstantTable] =
+            args.map((a) => a >>> 0) as [number, number, number, number, number, number, number, number];
+        for (const out of [ppShader, ppErrorMsgs, ppConstantTable]) if (out) Mem.writeUint32(out, 0);
 
-        // Both return NULL on failure.
-        const module = yield { fn: loadLibrary, args: [dllName], tag: 'LoadLibraryA' };
-        const entry = module
-            ? yield { fn: getProcAddress, args: [module, procName], tag: 'GetProcAddress' }
-            : 0;
-        if (!entry) {
-            binding.missing = true;
-            Logger.error(LogCategory.D3D9,
-                `D3DXCompileShader: ${D3DX_COMPILER_DLL} could not be loaded — the DirectX runtime ` +
-                `installs it into C:\\Windows\\System32; without it no HLSL compiles`);
-            return 0;
+        const result = yield* compileHlsl(process, {
+            source, defines: pDefines, include: pInclude || include, entry: pFunctionName, profile: pProfile, flags,
+        });
+        if (!result) {
+            if (ppErrorMsgs) {
+                const msg = createD3DXTextBuffer(process, `${D3DX_COMPILER_DLL} is not installed`);
+                if (msg) Mem.writeUint32(ppErrorMsgs, msg);
+            }
+            return E_FAIL;
         }
-        binding.d3dCompile = entry >>> 0;
-        return binding.d3dCompile;
+        const { hr, code, errors } = result;
+        yield* handOver(errors, ppErrorMsgs);
+        const tableHr = !failed(hr) && code && ppConstantTable
+            ? getShaderConstantTable(process, yield* blobPointer(code), ppConstantTable) : S_OK;
+        if (failed(hr) || failed(tableHr)) {
+            yield* releaseBlob(code);
+            return failed(hr) ? hr : tableHr;
+        }
+        yield* handOver(code, ppShader);
+        return hr;
     }
 
     // HRESULT D3DXCompileShader(LPCSTR pSrcData, UINT SrcDataLen, CONST D3DXMACRO *pDefines,
     //     LPD3DXINCLUDE pInclude, LPCSTR pFunctionName, LPCSTR pProfile, DWORD Flags,
     //     LPD3DXBUFFER *ppShader, LPD3DXBUFFER *ppErrorMsgs, LPD3DXCONSTANTTABLE *ppConstantTable)
-    //
-    // D3DXMACRO/D3D_SHADER_MACRO and ID3DXInclude/ID3DInclude share their layouts, and
-    // ID3DBlob is ID3DXBuffer's vtable, so everything passes through unconverted.
     exports['D3DXCompileShader'] = (ctx, mem, args) => {
-        const [pSrcData, srcDataLen, pDefines, pInclude, pFunctionName, pProfile, flags,
-            ppShader, ppErrorMsgs, ppConstantTable] = args.map((a) => a >>> 0);
-        if (ppShader) Mem.writeUint32(ppShader, 0);
-        if (ppErrorMsgs) Mem.writeUint32(ppErrorMsgs, 0);
-        if (ppConstantTable) Mem.writeUint32(ppConstantTable, 0);
-        if (!pSrcData) return D3DERR_INVALIDCALL;
-
-        if ((flags & D3DXSHADER_USE_LEGACY_D3DX9_31_DLL) && !warnedLegacy) {
-            warnedLegacy = true;
-            Logger.warn(LogCategory.D3D9,
-                'D3DXCompileShader: D3DXSHADER_USE_LEGACY_D3DX9_31_DLL requested; compiling with ' +
-                `${D3DX_COMPILER_DLL} instead`);
+        const ptr = args[0]! >>> 0;
+        if (!ptr) {
+            for (const out of args.slice(7, 10)) if (out) Mem.writeUint32(out >>> 0, 0);
+            return D3DERR_INVALIDCALL;
         }
-
-        // codeOut, errorOut, then the two names bindCompiler writes.
-        const scratch = process.memory.alloc(8 + 64, 'HEAP', 'rw') >>> 0;
-        if (!scratch) return E_FAIL;
-        const codeOut = scratch;
-        const errorOut = scratch + 4;
-
-        return runGuestRoutine(ctx, mem, (function* (): GuestRoutine {
-            try {
-                Mem.writeUint32(codeOut, 0);
-                Mem.writeUint32(errorOut, 0);
-                const d3dCompile = yield* bindCompiler(scratch + 8);
-                if (!d3dCompile) {
-                    if (ppErrorMsgs) {
-                        const msg = createD3DXTextBuffer(process, `${D3DX_COMPILER_DLL} is not installed`);
-                        if (msg) Mem.writeUint32(ppErrorMsgs, msg);
-                    }
-                    return E_FAIL;
-                }
-
-                const hr = yield {
-                    fn: d3dCompile,
-                    args: [pSrcData, srcDataLen, 0, pDefines, pInclude, pFunctionName, pProfile,
-                        flags & ~D3DXSHADER_USE_LEGACY_D3DX9_31_DLL, 0, codeOut, errorOut],
-                    tag: 'D3DCompile',
-                };
-                const code = Mem.readUint32(codeOut) ?? 0;
-                const errors = Mem.readUint32(errorOut) ?? 0;
-
-                if (errors) {
-                    if (ppErrorMsgs) Mem.writeUint32(ppErrorMsgs, errors);
-                    else yield { fn: vtableSlot(errors, VTBL_RELEASE), args: [errors], tag: 'ID3DBlob::Release' };
-                }
-                if (failed(hr)) {
-                    if (code) yield { fn: vtableSlot(code, VTBL_RELEASE), args: [code], tag: 'ID3DBlob::Release' };
-                    return hr;
-                }
-
-                if (code && ppConstantTable) {
-                    const bytecode = yield {
-                        fn: vtableSlot(code, VTBL_GET_BUFFER_POINTER), args: [code], tag: 'ID3DBlob::GetBufferPointer',
-                    };
-                    const tableHr = getShaderConstantTable(process, bytecode >>> 0, ppConstantTable);
-                    if (failed(tableHr)) {
-                        yield { fn: vtableSlot(code, VTBL_RELEASE), args: [code], tag: 'ID3DBlob::Release' };
-                        return tableHr;
-                    }
-                }
-
-                if (ppShader) Mem.writeUint32(ppShader, code);
-                else if (code) yield { fn: vtableSlot(code, VTBL_RELEASE), args: [code], tag: 'ID3DBlob::Release' };
-                return hr;
-            } finally {
-                process.memory.free(scratch);
-            }
-        })(), 40, 'D3DXCompileShader');
+        return runGuestRoutine(ctx, mem, compile({ ptr, length: args[1]! >>> 0 }, 0, args.slice(2)), 40, 'D3DXCompileShader');
     };
+
+    // (hSrcModule, pSrcResource, pDefines, ...)
+    Object.assign(exports, bothSpellings('D3DXCompileShaderFromResource', (wide, name) => (ctx, mem, args) => {
+        const source = findSource(mem, args[0]! >>> 0, args[1]! >>> 0, wide, [RT_RCDATA]);
+        return source ? runGuestRoutine(ctx, mem, compile(source, 0, args.slice(2)), 40, name) : D3DXERR_INVALIDDATA;
+    }));
+
+    // (pSrcFile, pDefines, ...)
+    Object.assign(exports, bothSpellings('D3DXCompileShaderFromFile', (wide, name) => (ctx, mem, args) => {
+        if (!args[0]) return D3DERR_INVALIDCALL;
+        const path = readText(mem, args[0] >>> 0, wide), rest = args.slice(1);
+        return runGuestRoutine(ctx, mem, (function* (): GuestRoutine {
+            const file = yield* files.open(path);
+            if (!file) return E_FAIL;
+            try {
+                return yield* compile(file, file.include, rest);
+            } finally {
+                files.close(file);
+            }
+        })(), 36, name);
+    }));
 
     return exports;
 }

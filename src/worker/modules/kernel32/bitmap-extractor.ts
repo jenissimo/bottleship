@@ -6,7 +6,7 @@
  */
 
 import { findResourceInPE } from './resource';
-import { parseBMPHeader, parseBMPPixels } from '../gdi32/gdi-raster';
+import { bmpFileOfDib, parseBMPHeader, parseBMPPixels } from '../gdi32/gdi-raster';
 import { System } from '../../core/system';
 import { Logger, LogCategory } from '../../core/logger';
 
@@ -45,26 +45,7 @@ export function loadBitmapFromPeResource(
     }
 
     const dibOffset = moduleBase + entry.dataRVA;
-    const dibSize = entry.size;
-
-    const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-    const biSize = view.getUint32(dibOffset, true);
-    const biBitCount = view.getUint16(dibOffset + 14, true);
-    const biClrUsed = view.getUint32(dibOffset + 32, true);
-    const paletteColors = biClrUsed || (biBitCount <= 8 ? 1 << biBitCount : 0);
-    const paletteSize = paletteColors * 4;
-    const pixelDataOffset = 14 + biSize + paletteSize;
-
-    const totalSize = 14 + dibSize;
-    const bmpData = new Uint8Array(totalSize);
-    const bmpView = new DataView(bmpData.buffer);
-
-    bmpData[0] = 0x42;
-    bmpData[1] = 0x4D;
-    bmpView.setUint32(2, totalSize, true);
-    bmpView.setUint32(6, 0, true);
-    bmpView.setUint32(10, pixelDataOffset, true);
-    bmpData.set(mem.subarray(dibOffset, dibOffset + dibSize), 14);
+    const bmpData = bmpFileOfDib(mem.subarray(dibOffset, dibOffset + entry.size));
 
     const header = parseBMPHeader(bmpData);
     if (!header) {

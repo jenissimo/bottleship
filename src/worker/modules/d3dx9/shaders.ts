@@ -16,12 +16,15 @@ import { parseShader } from '../../backends/webgpu/d3d9/shader/sm-parser';
 import { assembleShader, disassembleShader } from './shader-asm';
 import { createD3DXBufferFrom, createD3DXTextBuffer } from './buffer';
 import { createConstantTable, noteConstantTableMissing } from './constant-table';
+import { type GuestRoutine, runGuestRoutine } from '../../core/thunking/guest-routine';
+import { bothSpellings, findSource, readText, RT_RCDATA, type Source, SourceFiles } from './source';
 
 const S_OK = 0;
 const D3DERR_INVALIDCALL = 0x8876086c;
 /** MAKE_D3DHRESULT(2905) — what D3DX returns for source it cannot assemble. 2900 is
  *  D3DXERR_CANNOTMODIFYINDEXBUFFER; the shipped d3dx9_43 answers 0x88760b59 here. */
 const D3DXERR_INVALIDDATA = 0x88760b59;
+const E_FAIL = 0x80004005;
 const E_OUTOFMEMORY = 0x8007000e;
 
 /** vs_3_0's ceiling is 32768 instruction slots; anything past this is not a shader. */
@@ -168,7 +171,7 @@ export function getShaderConstantTable(process: Process, pFunction: number, ppCo
     return Mem.writeUint32(ppConstantTable, objPtr) ? S_OK : D3DERR_INVALIDCALL;
 }
 
-export function createShaderExports(process: Process): Record<string, ThunkImplementation> {
+export function createShaderExports(process: Process, files = new SourceFiles(process)): Record<string, ThunkImplementation> {
     const exports: Record<string, ThunkImplementation> = {};
 
     /** Publish an error blob and the matching HRESULT — never S_OK with nothing in it. */
@@ -181,16 +184,13 @@ export function createShaderExports(process: Process): Record<string, ThunkImple
         return D3DXERR_INVALIDDATA;
     };
 
-    exports['D3DXAssembleShader'] = (_ctx, mem, args) => {
-        const pSrcData = args[0] >>> 0;
-        const srcDataLen = args[1] >>> 0;
-        const pDefines = args[2] >>> 0;
-        const ppShader = args[5] >>> 0;
-        const ppErrorMsgs = args[6] >>> 0;
+    /** `args` from pDefines on. */
+    const assemble = ({ ptr, length }: Source, args: readonly number[]): number => {
+        const [pDefines, , , ppShader, ppErrorMsgs] = args.map((a) => a >>> 0) as [number, number, number, number, number];
 
         if (ppShader) Mem.writeUint32(ppShader, 0);
         if (ppErrorMsgs) Mem.writeUint32(ppErrorMsgs, 0);
-        if (!pSrcData || !ppShader) return D3DERR_INVALIDCALL;
+        if (!ptr || !ppShader) return D3DERR_INVALIDCALL;
 
         // pInclude only matters once a #include appears, which the assembler
         // rejects on its own; a non-empty macro list, though, means the source
@@ -201,7 +201,7 @@ export function createShaderExports(process: Process): Record<string, ThunkImple
 
         let tokens: Uint32Array;
         try {
-            tokens = assembleShader(readSource(mem, pSrcData, srcDataLen));
+            tokens = assembleShader(readSource(Mem.getView()!, ptr, length));
         } catch (error) {
             return fail(ppErrorMsgs, error instanceof Error ? error.message : String(error));
         }
@@ -210,6 +210,29 @@ export function createShaderExports(process: Process): Record<string, ThunkImple
         if (!bufPtr) return E_OUTOFMEMORY;
         return Mem.writeUint32(ppShader, bufPtr) ? S_OK : D3DERR_INVALIDCALL;
     };
+
+    exports['D3DXAssembleShader'] = (_ctx, _mem, args) => assemble({ ptr: args[0]! >>> 0, length: args[1]! >>> 0 }, args.slice(2));
+
+    // (hSrcModule, pSrcResource, pDefines, ...)
+    Object.assign(exports, bothSpellings('D3DXAssembleShaderFromResource', (wide) => (_ctx, mem, args) => {
+        const source = findSource(mem, args[0]! >>> 0, args[1]! >>> 0, wide, [RT_RCDATA]);
+        return source ? assemble(source, args.slice(2)) : D3DXERR_INVALIDDATA;
+    }));
+
+    // (pSrcFile, pDefines, ...)
+    Object.assign(exports, bothSpellings('D3DXAssembleShaderFromFile', (wide, name) => (ctx, mem, args) => {
+        if (!args[0]) return D3DERR_INVALIDCALL;
+        const path = readText(mem, args[0] >>> 0, wide), rest = args.slice(1);
+        return runGuestRoutine(ctx, mem, (function* (): GuestRoutine {
+            const file = yield* files.open(path);
+            if (!file) return E_FAIL;
+            try {
+                return assemble(file, rest);
+            } finally {
+                files.close(file);
+            }
+        })(), 24, name);
+    }));
 
     exports['D3DXDisassembleShader'] = (_ctx, _mem, args) => {
         const pShader = args[0] >>> 0;

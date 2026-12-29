@@ -18,6 +18,7 @@ import { createGuestVolumeTexture } from '../d3d9/volume';
 import { createGuestCubeTexture } from '../d3d9/resources';
 import { getVolumeLevel } from '../d3d9/volume-resources';
 import { resourceToDevice } from '../d3d9/shared-state';
+import { bothSpellings, findSource, RT_BITMAP, RT_RCDATA } from './source';
 import { decodeImageBytes, imageFileFormatOf, readDdsInfo, readImageFile, ImageFileFormat } from './image-decode';
 import { isBlockCompressedFormat, isD3DFloatFormat } from '../../backends/webgpu/shared/texture-formats';
 
@@ -63,7 +64,7 @@ export function imageInfoWords(
     return Uint32Array.of(width, height, depth, mipLevels, format, resourceType, fileFormat);
 }
 
-function writeImageInfo(
+export function writeImageInfo(
     ptr: number,
     width: number,
     height: number,
@@ -81,7 +82,7 @@ function writeImageInfo(
     return true;
 }
 
-type ImageDescription = {
+export type ImageDescription = {
     width: number; height: number; depth: number; mipLevels: number;
     format: number; resourceType: number; fileFormat: number;
 };
@@ -92,7 +93,7 @@ type ImageDescription = {
  * an async thunk parks the calling thread and lets every other guest thread run inside what the
  * app wrote as a straight-line call.
  */
-function describeImageSync(data: Uint8Array): ImageDescription | null {
+export function describeImageSync(data: Uint8Array): ImageDescription | null {
     if (imageFileFormatOf(data) !== ImageFileFormat.Dds) return null;
     const dds = readDdsInfo(data);
     if (!dds) return null;
@@ -108,7 +109,7 @@ function describeImageSync(data: Uint8Array): ImageDescription | null {
 }
 
 /** The containers whose dimensions only a decode can answer. Only a DDS stores more than one level. */
-async function describeImage(data: Uint8Array): Promise<ImageDescription | null> {
+export async function describeImage(data: Uint8Array): Promise<ImageDescription | null> {
     const sync = describeImageSync(data);
     if (sync) return sync;
     const fileFormat = imageFileFormatOf(data);
@@ -243,6 +244,12 @@ function noteFormatSubstitution(format: number): void {
     );
 }
 
+/** A picture is a resource of the type BITMAP or a file among the raw data. */
+export function readImageResource(mem: Uint8Array, module: number, name: number, wide: boolean): Uint8Array | null {
+    const source = findSource(mem, module, name, wide, [RT_BITMAP, RT_RCDATA]);
+    return source && mem.subarray(source.ptr, source.ptr + source.length);
+}
+
 export function createTextureExports(): Record<string, ThunkImplementation> {
     const exports: Record<string, ThunkImplementation> = {};
 
@@ -302,10 +309,14 @@ export function createTextureExports(): Record<string, ThunkImplementation> {
     };
     exports['D3DXGetImageInfoFromFileA'] = getImageInfoFromFile(false);
     exports['D3DXGetImageInfoFromFileW'] = getImageInfoFromFile(true);
+    Object.assign(exports, bothSpellings('D3DXGetImageInfoFromResource', (wide) => (_ctx, mem, args) => {
+        const data = readImageResource(mem, args[0]! >>> 0, args[1]! >>> 0, wide);
+        return data ? getImageInfo(data, args[2]! >>> 0, 'FromResource') : D3DXERR_INVALIDDATA;
+    }));
 
     /**
      * Declare every spelling of one D3DX loader. They differ in where the bytes come from (a
-     * pointer and a size, or a path) and in whether the arguments behind that are spelled out;
+     * pointer and a size, a path, or a resource) and in whether the arguments behind that are spelled out;
      * `load` gets the bytes and the Ex arguments that follow the source.
      */
     const declareLoader = (kind: string, defaults: readonly number[], load: ImageLoader): void => {
@@ -323,6 +334,10 @@ export function createTextureExports(): Record<string, ThunkImplementation> {
             const data = await readImageFile(wide ? Marshaler.readWideString(mem, pathPtr) : Marshaler.readString(mem, pathPtr));
             return data ? load(devicePtr, data, rest) : D3DXERR_INVALIDDATA;
         };
+        const fromResource = (ex: boolean) => (wide: boolean): ThunkImplementation => (_ctx, mem, args) => {
+            const data = readImageResource(mem, args[1]! >>> 0, args[2]! >>> 0, wide);
+            return data ? load(args[0]! >>> 0, data, ex ? args.slice(3) : [...defaults, args[3]!]) : D3DXERR_INVALIDDATA;
+        };
         const name = `D3DXCreate${kind}FromFile`;
         exports[`${name}InMemory`] = fromMemory(false);
         exports[`${name}InMemoryEx`] = fromMemory(true);
@@ -330,6 +345,9 @@ export function createTextureExports(): Record<string, ThunkImplementation> {
         exports[`${name}W`] = fromFile(false, true);
         exports[`${name}ExA`] = fromFile(true, false);
         exports[`${name}ExW`] = fromFile(true, true);
+        Object.assign(exports,
+            bothSpellings(`D3DXCreate${kind}FromResource`, fromResource(false)),
+            bothSpellings(`D3DXCreate${kind}FromResourceEx`, fromResource(true)));
     };
 
     /**

@@ -1,7 +1,7 @@
 /**
  * ID3DXEffect for titles that load a .fx at runtime.
  *
- * The effect is a PASS-THROUGH: we do not compile HLSL, so the technique reports one
+ * Without a compiler for its text the effect is a PASS-THROUGH: the technique reports one
  * pass and the state-setting calls are accepted and dropped — the app's own geometry
  * still reaches the device through Begin/BeginPass/EndPass/End, it just renders with
  * the fixed-function/shader state the app set itself.
@@ -20,11 +20,14 @@
  */
 
 import { Process } from '../../core/process';
-import type { HleDispatcher, ThunkImplementation, X86Context } from '../../core/thunking/thunk-dispatcher';
+import type { HleDispatcher, ThunkImplementation, ThunkResult, X86Context } from '../../core/thunking/thunk-dispatcher';
 import { createVTablesFromDescriptor, VTableInfo } from '../../api/adapters/module-adapter';
 import { IUnknown } from '../../api/types';
 import { InterfaceDescriptor, ModuleDescriptor } from '../../api/types';
 import { createComObject, devices } from '../d3d9/shared-state';
+import { type GuestRoutine, runGuestRoutine } from '../../core/thunking/guest-routine';
+import { blobPointer, blobSize, compileHlsl, handOver, releaseBlob } from './compile-shader';
+import { bothSpellings, findSource, readText, RT_RCDATA, type Source, SourceFiles } from './source';
 import { bindSharedParameters } from './effect-pool';
 import { disposeEffectParameters, effectLostDevice, selectEffectTechnique } from './effect-lifetime';
 import { addComRef, registerComFinalizer, releaseComRef } from '../d3d9/com-refs';
@@ -85,7 +88,22 @@ import {
 import { applyPassStates, resetDeferredState, type EffectApplyDeps } from './effect-apply';
 
 const D3DERR_INVALIDCALL = 0x8876086c;
+const D3DXERR_INVALIDDATA = 0x88760b59;
+/** D3DXFX_NOT_CLONEABLE and D3DXFX_LARGEADDRESSAWARE, which say nothing to the compiler. */
+const D3DXFX_FLAGS = 1 << 11 | 1 << 17;
 
+/** What every form of D3DXCreateEffect takes behind the source. */
+interface EffectRequest {
+    device: number;
+    defines: number;
+    include: number;
+    /** A string with the names of the constants that the program sets itself. */
+    skipConstants: number;
+    flags: number;
+    pool: number;
+    ppEffect: number;
+    ppErrors: number;
+}
 /** Filled by createEffectExports; read by the harness `effectConstants` verb. */
 export let effectAnnotationReadCensus: () => Array<{ name: string; reads: number }> = () => [];
 /** No further technique — what d3dx returns once the walk runs out. */
@@ -233,7 +251,7 @@ function ensureEffectVtable(process: Process): number {
     return effectVtable?.address ?? 0;
 }
 
-export function createEffectExports(process: Process): Record<string, ThunkImplementation> {
+export function createEffectExports(process: Process, files = new SourceFiles(process)): Record<string, ThunkImplementation> {
     const exports: Record<string, ThunkImplementation> = {};
 
     // COM, not a placeholder: an effect is refcounted like every other object we publish, and
@@ -1165,19 +1183,12 @@ export function createEffectExports(process: Process): Record<string, ThunkImple
     };
 
     /**
-     * Parse the compiled effect if we were given one. A failure is NOT fatal: the effect
+     * Parse the compiled effect. A failure is NOT fatal: the effect
      * still exists and behaves as the old pass-through did, because a title that cannot
      * create its effect at all takes a much worse path than one whose effect renders
      * nothing. The reason is logged so the gap is visible rather than silent.
      */
-    const parseSource = (pSrcData: number, srcLen: number): EffectModel | null => {
-        if (!pSrcData || !srcLen) return null;
-        const bytes = Mem.readBytes(pSrcData, srcLen);
-        if (!bytes || bytes.length !== srcLen) return null;
-        if (!isCompiledEffect(bytes)) {
-            Logger.warn(LogCategory.D3D9, 'd3dx9: effect source is not compiled (HLSL text) — not supported');
-            return null;
-        }
+    const parseEffect = (bytes: Uint8Array): EffectModel | null => {
         try {
             const model = parseCompiledEffect(bytes);
             Logger.log(
@@ -1238,30 +1249,95 @@ export function createEffectExports(process: Process): Record<string, ThunkImple
         return Mem.writeUint32(ppEffect, effectPtr) ? D3D_OK : D3DERR_INVALIDCALL;
     };
 
-    // Every D3DXCreateEffect* overload differs only in where ppEffect sits: FromFile*
-    // drops SrcDataLen, and the Ex overloads add pSkipConstants after pInclude.
-    exports['D3DXCreateEffect'] = (_ctx, _mem, args) => {
-        noteSource(args[1] >>> 0, args[2] >>> 0);
-        // D3DXCreateEffect(pDevice, pSrcData, len, pDefines, pInclude, Flags, pPool, ppEffect)
-        return publishEffect(args[7] >>> 0, parseSource(args[1] >>> 0, args[2] >>> 0), args[0] >>> 0, args[6] >>> 0);
+    /** What follows the source in every form. Only the Ex forms have a list of constants to skip. */
+    const requestOf = (device: number, rest: readonly number[], ex: boolean): EffectRequest => {
+        const at = (i: number): number => (rest[i] ?? 0) >>> 0;
+        const later = ex ? 1 : 0;
+        return {
+            device: device >>> 0, defines: at(0), include: at(1), skipConstants: ex ? at(2) : 0,
+            flags: at(2 + later), pool: at(3 + later), ppEffect: at(4 + later), ppErrors: at(5 + later),
+        };
     };
-    // ...Ex adds pSkipConstants between pInclude and Flags, so ppEffect moves to index 8.
-    exports['D3DXCreateEffectEx'] = (_ctx, _mem, args) => {
-        noteSource(args[1] >>> 0, args[2] >>> 0);
-        // ...Ex: pPool moves to index 7 with ppEffect at 8.
-        return publishEffect(
-            args[8] >>> 0, parseSource(args[1] >>> 0, args[2] >>> 0), args[0] >>> 0, args[7] >>> 0,
-            parseSkipConstants(args[5] >>> 0),
-        );
+
+    const publish = (model: EffectModel | null, request: EffectRequest): number => request.ppEffect
+        ? publishEffect(request.ppEffect, model, request.device, request.pool, parseSkipConstants(request.skipConstants))
+        : D3D_OK;
+
+    /** Null when the source is text. */
+    const createFromBytecode = ({ ptr, length }: Source, request: EffectRequest): number | null => {
+        noteSource(ptr, length);
+        const bytes = Mem.readBytes(ptr, length);
+        if (!bytes || bytes.length !== length) return E_FAIL;
+        return isCompiledEffect(bytes) ? publish(parseEffect(bytes), request) : null;
     };
-    // The FromFile* forms would have to read the file themselves; nothing we host reaches
-    // them, so they keep the pass-through behaviour rather than pretend to parse.
-    exports['D3DXCreateEffectFromFileA'] = (_ctx, _mem, args) => publishEffect(args[6] >>> 0, null, args[0] >>> 0, args[5] >>> 0);
-    exports['D3DXCreateEffectFromFileW'] = (_ctx, _mem, args) => publishEffect(args[6] >>> 0, null, args[0] >>> 0, args[5] >>> 0);
-    exports['D3DXCreateEffectFromFileExA'] = (_ctx, _mem, args) =>
-        publishEffect(args[7] >>> 0, null, args[0] >>> 0, args[6] >>> 0, parseSkipConstants(args[4] >>> 0));
-    exports['D3DXCreateEffectFromFileExW'] = (_ctx, _mem, args) =>
-        publishEffect(args[7] >>> 0, null, args[0] >>> 0, args[6] >>> 0, parseSkipConstants(args[4] >>> 0));
+
+    /** D3DX compiles an effect in text with the compiler that it has for shaders. */
+    function* createFromText(source: Source, include: number, request: EffectRequest): GuestRoutine {
+        const { defines, flags, ppErrors } = request;
+        const result = yield* compileHlsl(process, {
+            source, defines, include: request.include || include, entry: 0, profile: 'fx_2_0', flags: flags & ~D3DXFX_FLAGS,
+        });
+        // A program without its effect takes a much worse path than one whose effect draws nothing.
+        if (!result) return publish(null, request);
+        const { hr, code, errors } = result;
+        yield* handOver(errors, ppErrors);
+        if ((hr & 0x80000000) !== 0 || !code) {
+            yield* releaseBlob(code);
+            return hr & 0x80000000 ? hr : E_FAIL;
+        }
+        const ptr = yield* blobPointer(code), length = yield* blobSize(code);
+        const bytes = Mem.readBytes(ptr, length);
+        const model = bytes && parseEffect(bytes);
+        yield* releaseBlob(code);
+        return publish(model, request);
+    }
+
+    const clearOutputs = ({ ppEffect, ppErrors }: EffectRequest): void => {
+        for (const out of [ppEffect, ppErrors]) if (out) Mem.writeUint32(out, 0);
+    };
+
+    const createEffect = (ctx: X86Context, mem: Uint8Array, stack: number, tag: string, source: Source, request: EffectRequest): number | ThunkResult => {
+        clearOutputs(request);
+        if (!request.device || !source.ptr) return D3DERR_INVALIDCALL;
+        if (!source.length) return E_FAIL;
+        return createFromBytecode(source, request)
+            ?? runGuestRoutine(ctx, mem, createFromText(source, 0, request), stack, tag);
+    };
+
+    const createEffectFromResource = (ex: boolean) => (wide: boolean, name: string): ThunkImplementation => (ctx, mem, args) => {
+        const request = requestOf(args[0]!, args.slice(3), ex), resource = args[2]! >>> 0;
+        clearOutputs(request);
+        if (!request.device || !resource) return D3DERR_INVALIDCALL;
+        const source = findSource(mem, args[1]! >>> 0, resource, wide, [RT_RCDATA]);
+        return source ? createEffect(ctx, mem, args.length * 4, name, source, request) : D3DXERR_INVALIDDATA;
+    };
+
+    const createEffectFromFile = (ex: boolean) => (wide: boolean, name: string): ThunkImplementation => (ctx, mem, args) => {
+        const request = requestOf(args[0]!, args.slice(2), ex);
+        clearOutputs(request);
+        if (!request.device || !args[1]) return D3DERR_INVALIDCALL;
+        const path = readText(mem, args[1] >>> 0, wide);
+        return runGuestRoutine(ctx, mem, (function* (): GuestRoutine {
+            const file = yield* files.open(path);
+            if (!file) return D3DXERR_INVALIDDATA;
+            try {
+                return createFromBytecode(file, request) ?? (yield* createFromText(file, file.include, request));
+            } finally {
+                files.close(file);
+            }
+        })(), args.length * 4, name);
+    };
+
+    for (const ex of [false, true]) {
+        const suffix = ex ? 'Ex' : '';
+        // (pDevice, pSrcData, SrcDataLen, pDefines, pInclude, [pSkipConstants,] Flags, pPool, ppEffect, ppCompilationErrors)
+        exports[`D3DXCreateEffect${suffix}`] = (ctx, mem, args) => createEffect(
+            ctx, mem, args.length * 4, 'D3DXCreateEffect',
+            { ptr: args[1]! >>> 0, length: args[2]! >>> 0 }, requestOf(args[0]!, args.slice(3), ex));
+        Object.assign(exports,
+            bothSpellings(`D3DXCreateEffectFromResource${suffix}`, createEffectFromResource(ex)),
+            bothSpellings(`D3DXCreateEffectFromFile${suffix}`, createEffectFromFile(ex)));
+    }
 
     registerSetterFastPaths(process, exports);
     return exports;
