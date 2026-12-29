@@ -79,7 +79,7 @@ export function referenceGL(): SceneGL {
 
 /** Arguments that are not integers: `i` integer, `f` float, `d` double. */
 const SIGNATURES: Readonly<Record<string, string>> = {
-    clearColor: "ffff", blendColor: "ffff", clearDepth: "d", depthRange: "dd", polygonOffset: "ff", alphaFunc: "if", lineWidth: "f", texParameterf: "iif", sampleCoverage: "fi",
+    clearColor: "ffff", blendColor: "ffff", clearDepth: "d", depthRange: "dd", polygonOffset: "ff", alphaFunc: "if", lineWidth: "f", texParameterf: "iif", sampleCoverage: "fi", clearBufferfi: "iifi",
     uniform1f: "if", uniform2f: "iff", uniform3f: "ifff", uniform4f: "iffff", vertexAttrib2f: "iff", vertexAttrib4f: "iffff",
     color4f: "ffff", vertex2f: "ff",
 };
@@ -207,6 +207,8 @@ export function guestGL(backend: WebGPUBackend, kind: ExecutorKind, context?: "p
             call("glDrawBuffer", 0);
             call("glReadBuffer", 0);
         },
+        clearBufferfv: (buffer: number, output: number, values: number[]) => call("glClearBufferfv", buffer, output, put(Float32Array.from(values))),
+        clearBufferiv: (buffer: number, output: number, values: number[]) => call("glClearBufferiv", buffer, output, put(Int32Array.from(values))),
         drawBuffers: (buffers: number[]) => call("glDrawBuffers", buffers.length, put(Int32Array.from(buffers))),
         createFramebuffer: generate("Framebuffers"), createRenderbuffer: generate("Renderbuffers"), deleteFramebuffer: remove("Framebuffers"), deleteRenderbuffer: remove("Renderbuffers"),
         createBuffer: generate("Buffers"), createTexture: generate("Textures"), createVertexArray: generate("VertexArrays"),

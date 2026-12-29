@@ -1,6 +1,6 @@
 import { expect, test, afterEach } from 'bun:test';
 import { GLCommandStream, GLVertexArena, GLDrawCommandType, VERT_FLOATS,
-    CI_MODE, CI_VERT_OFFSET, CI_VERT_COUNT, CI_FLAGS, CI_VP_W, CI_VP_H, CI_SCISSOR_X, DF_FOG,
+    CI_MODE, CI_VERT_OFFSET, CI_VERT_COUNT, CI_FLAGS, CI_VP_W, CI_VP_H, CI_SCISSOR_X, DF_FOG, CI_CLEAR_MASK, CI_CLEAR_COMPONENTS, CI_CLEAR_STENCIL_MASK, CLEAR_PART,
     type OpenGLContext } from '../../src/worker/modules/opengl32/context';
 import { GLFrameData } from '../../src/worker/modules/opengl32/frame-data';
 import { GLWorkWindow, armGLWorkDigest, readGLWorkDigest, offGLWorkDigest,
@@ -63,6 +63,13 @@ test('SCISSOR command fingerprints its own payload rather than recycled viewport
     const expected = fingerprint(ctx);
     ctx.commands.i32[CI_SCISSOR_X] = 7; expect(fingerprint(ctx)).not.toBe(expected);
     ctx.commands.i32[CI_SCISSOR_X] = 0; ctx.commands.i32[CI_VP_W] = 123; expect(fingerprint(ctx)).toBe(expected);
+});
+test('CLEAR fingerprints its components, bits and box only where it has them', () => {
+    const ctx = context(), I = ctx.commands.i32; I[0] = GLDrawCommandType.CLEAR; I[CI_CLEAR_MASK] = 0x4000;
+    const parts = [CI_CLEAR_COMPONENTS, CI_CLEAR_STENCIL_MASK, CI_SCISSOR_X, CI_SCISSOR_X + 3], change = (k: number) => { I[k]++; const digest = fingerprint(ctx); I[k]--; return digest; };
+    const whole = fingerprint(ctx); for (const k of parts) expect(change(k)).toBe(whole);
+    I[CI_CLEAR_MASK] |= CLEAR_PART;
+    const part = fingerprint(ctx); expect(new Set([whole, part, ...parts.map(change)]).size).toBe(6);
 });
 test('hash uses exact float bits, ignores non-rendered normals, and includes fog distance when active', () => {
     const ctx = context(), expected = fingerprint(ctx);

@@ -18,6 +18,7 @@ import { ProgramRenderer, type TextureSource } from "./program-renderer";
 import { TextureStore, type DrawTexture, type StoredImage } from "./texture-store";
 import { canSample, OpenGLPasses, writesTo, type PassTarget } from "./opengl-passes";
 import { BlitPart, OpenGLBlitter, type BlitSource } from "./opengl-blit";
+import { OpenGLClearer } from "./opengl-clear";
 import { EmulatorConfig } from "../../../core/emulator-config-manager";
 import { registerBackendQualitySupport } from "../shared/quality-capabilities";
 import { resolveInternalScaleFactor } from "../shared/internal-resolution";
@@ -33,7 +34,7 @@ import {
     CI_FOG_MODE, CI_POLYGON_MODE, CI_STENCIL_FUNC, CI_STENCIL_REF, CI_STENCIL_MASK,
     CI_STENCIL_FAIL, CI_STENCIL_ZFAIL, CI_STENCIL_ZPASS, CI_STENCIL_WRITE_MASK,
     CI_SCISSOR_X, CI_SCISSOR_Y, CI_SCISSOR_W, CI_SCISSOR_H, CI_VP_X, CI_VP_Y, CI_VP_W, CI_VP_H,
-    CI_CLEAR_MASK, CI_CLEAR_STENCIL, CI_PROGRAM_COUNT, CI_PROGRAM_INSTANCES,
+    CI_CLEAR_MASK, CI_PROGRAM_COUNT, CI_PROGRAM_INSTANCES,
     CI_COPY_TEX_ID, CI_COPY_TEX_FLAGS, CI_COPY_TEX_FORMAT, CI_COPY_TEX_X, CI_COPY_TEX_Y,
     CI_COPY_TEX_W, CI_COPY_TEX_H, CI_COPY_TEX_DST_X, CI_COPY_TEX_DST_Y, CI_COPY_TEX_IMAGE,
     CI_COPY_TEX_SOURCE_ID, CI_COPY_TEX_SOURCE_IMAGE, COPY_FROM_IMAGE, COPY_REPLACING,
@@ -47,7 +48,6 @@ import {
     COMBINER_FN_INTERPOLATE, COMBINER_FN_SUBTRACT, COMBINER_FN_DOT3_RGB, COMBINER_FN_DOT3_RGBA,
     COMBINER_SRC_CONSTANT, COMBINER_SRC_PRIMARY, COMBINER_SRC_PREVIOUS,
     COMBINER_OP_ONE_MINUS_SRC_COLOR, COMBINER_OP_SRC_ALPHA, COMBINER_OP_ONE_MINUS_SRC_ALPHA,
-    CF_CLEAR_R, CF_CLEAR_G, CF_CLEAR_B, CF_CLEAR_A, CF_CLEAR_DEPTH,
     DF_DEPTH_TEST, DF_DEPTH_MASK, DF_BLEND, DF_ALPHA_TEST, DF_CULL, DF_FOG, DF_POLYGON_STIPPLE,
     DF_COLOR_MASK_R, DF_STENCIL_TEST, DF_SCISSOR, DF_COVERAGE_SHIFT, DF_OTHER_BLENDS_SHIFT,
 } from "../../../modules/opengl32/context";
@@ -58,11 +58,9 @@ import {
     GL_BACK,
     GL_BLEND,
     GL_CCW,
-    GL_COLOR_BUFFER_BIT,
     GL_COMBINE,
     GL_CW,
     GL_DECAL,
-    GL_DEPTH_BUFFER_BIT,
     GL_EQUAL,
     GL_EXP,
     GL_EXP2,
@@ -82,7 +80,6 @@ import {
     GL_POINT,
     GL_POINTS,
     GL_REPLACE,
-    GL_STENCIL_BUFFER_BIT,
     MAX_DRAW_BUFFERS,
 } from "../../../modules/opengl32/constants";
 import { borderFunction, SWIZZLE_FUNCTION, TEXTURE_FLAG } from "../../../modules/opengl32/glsl/helpers";
@@ -127,6 +124,7 @@ export class OpenGLBackendExecutor {
     private programs: ProgramRenderer | null = null;
     private textures: TextureStore | null = null;
     private blitter: OpenGLBlitter | null = null;
+    private clearer: OpenGLClearer | null = null;
 
     private offscreenTexture: GPUTexture | null = null;
     private offscreenView: GPUTextureView | null = null;
@@ -364,6 +362,7 @@ export class OpenGLBackendExecutor {
         this.copyTexUniformCursor = 0;
         this.vertexUploadCursor = 0;
         if (this.blitter?.device !== device) this.blitter = null;
+        if (this.clearer?.device !== device) this.clearer = null;
         this.blitter?.begin();
 
         this.applyColorSeed(queue, renderW, renderH);
@@ -404,10 +403,9 @@ export class OpenGLBackendExecutor {
             const f = c * CMD_F32;
             switch (I[i + CI_TYPE]) {
                 case GLDrawCommandType.CLEAR: {
-                    passes.clear(
-                        I[i + CI_CLEAR_MASK] >>> 0, F[f + CF_CLEAR_R], F[f + CF_CLEAR_G], F[f + CF_CLEAR_B], F[f + CF_CLEAR_A],
-                        F[f + CF_CLEAR_DEPTH], I[i + CI_CLEAR_STENCIL] >>> 0,
-                    );
+                    this.clearer ??= new OpenGLClearer(device);
+                    this.clearer.clear(passes, stream, c);
+                    this.programs?.newPass();
                     break;
                 }
                 case GLDrawCommandType.TARGET: {
@@ -573,10 +571,7 @@ export class OpenGLBackendExecutor {
             }
         }
 
-        if (!windowTarget.hasColor) {
-            passes.use(windowTarget);
-            passes.clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT, 0, 0, 0, 1, 1, 0);
-        }
+        passes.fill(windowTarget);
 
         this.offscreenInitialized = windowTarget.hasColor;
         this.depthStencilInitialized = windowTarget.hasDepthStencil;

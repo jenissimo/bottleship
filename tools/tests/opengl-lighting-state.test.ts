@@ -19,18 +19,6 @@ function rig() {
 }
 
 describe("fixed-function lighting state contracts", () => {
-    test("scissored clear cannot inherit separate specular from reused arena memory", () => {
-        const { ctx, call } = rig();
-        ctx.vertArena.data.fill(0.75);
-        call("glEnable", GL.GL_SCISSOR_TEST);
-        call("glClear", GL.GL_COLOR_BUFFER_BIT);
-        expect(ctx.vertArena.used).toBe(6 * VERT_FLOATS);
-        for (let i = 0; i < 6; i++) {
-            const b = i * VERT_FLOATS + VERT_SECONDARY_COLOR;
-            expect([...ctx.vertArena.data.subarray(b,b+3)]).toEqual([0,0,0]);
-        }
-    });
-
     test("pixel raster quad cannot inherit separate specular from reused arena memory", () => {
         const { ctx, call, vector } = rig();
         ctx.vertArena.data.fill(0.75);

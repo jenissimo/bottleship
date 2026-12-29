@@ -4,19 +4,19 @@ import { complete, drawInto, image, inBatches, painter, start, storage, TILTED, 
 import type { Guest, SceneGL } from "./guest-gl";
 import { FLAT, PLACE, type Scene } from "./scenes";
 
-const QUARTERS: readonly Four[] = [[0.5, 0.5, -0.5, 0.5], [0.5, 0.5, 0.5, 0.5], [0.5, 0.5, -0.5, -0.5], [0.5, 0.5, 0.5, -0.5]];
+export const QUARTERS: readonly Four[] = [[0.5, 0.5, -0.5, 0.5], [0.5, 0.5, 0.5, 0.5], [0.5, 0.5, -0.5, -0.5], [0.5, 0.5, 0.5, -0.5]];
 const BLEND = 0x0BE2, VERTEX_PROGRAM = 0x8620, FRAGMENT_PROGRAM = 0x8804, ASCII = 0x8875;
 
 const colorsOf = (count: number): string => Array.from({ length: count }, (_, i) =>
     `vec4(fract(gl_FragCoord.x / ${8 + i * 4}.0), fract(gl_FragCoord.y / ${16 - i}.0), ${i}.0 / ${count}.0, ${count - i}.0 / ${count + 1}.0)`).join(", ");
 /** A colour of its own for each of the outputs at `locations`. */
-const outputs = (...locations: number[]): string =>
+export const outputs = (...locations: number[]): string =>
     `${locations.map(at => `layout(location = ${at}) out vec4 o${at};`).join(" ")} void main() { vec4 colors[4] = vec4[4](${colorsOf(4)}); ${locations.map(at => `o${at} = colors[${at}];`).join(" ")} }`;
 /** The colour of one of those outputs. */
 const ONE = `uniform int which; out vec4 result; void main() { vec4 colors[4] = vec4[4](${colorsOf(4)}); result = colors[which]; }`;
 
 /** A bound object with an image at each of its colour attachments that `points` names, all of them written to. */
-function targets(gl: SceneGL, points: readonly number[], formats: readonly number[] = []): { pictures: WebGLTexture[]; object: WebGLFramebuffer } {
+export function targets(gl: SceneGL, points: readonly number[], formats: readonly number[] = []): { pictures: WebGLTexture[]; object: WebGLFramebuffer } {
     const pictures = points.map((_, i) => image(gl, 32, 32, formats[i])), list = Array.from({ length: Math.max(...points) + 1 }, (_, i) => points.includes(i) ? gl.COLOR_ATTACHMENT0 + i : gl.NONE);
     const object = drawInto(gl, null, 32, 32);
     points.forEach((point, i) => gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + point, gl.TEXTURE_2D, pictures[i], 0));
@@ -25,7 +25,7 @@ function targets(gl: SceneGL, points: readonly number[], formats: readonly numbe
     return { pictures, object };
 }
 /** The reference of a scene whose draws write the same to every image: one after the other. */
-function oneByOne(gl: SceneGL, count: number, draw: (output: number) => void): WebGLTexture[] {
+export function oneByOne(gl: SceneGL, count: number, draw: (output: number) => void): WebGLTexture[] {
     return Array.from({ length: count }, (_, i) => {
         const { pictures: [picture] } = targets(gl, [0]);
         draw(i);

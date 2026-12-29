@@ -159,10 +159,10 @@ export function drawSize(ctx: OpenGLContext): { readonly width: number; readonly
     return typeof target === "number" ? guestDrawableSize(ctx.drawableDC) : target;
 }
 
-/** Where pixels are read from: an image, or null for the window; undefined after an error. Only glBlitFramebuffer reads an image with samples. */
+/** Where pixels are read from: an image, or null for the window; undefined after an error, as without a read buffer. Only glBlitFramebuffer reads an image with samples. */
 export function readSource(ctx: OpenGLContext): GLAttachment | null | undefined {
     const { readFramebuffer } = ctx.objects;
-    if (!readFramebuffer.name) return null;
+    if (!readFramebuffer.name && readFramebuffer.readBuffer !== GL_NONE) return null;
     const target = targetOf(ctx, readFramebuffer), source = readFramebuffer.color[readFramebuffer.readBuffer - GL_COLOR_ATTACHMENT0], isComplete = typeof target !== "number";
     if (isComplete && !target.samples && source) return source;
     fail(ctx, isComplete ? GL_INVALID_OPERATION : GL_INVALID_FRAMEBUFFER_OPERATION);
