@@ -18,8 +18,7 @@
  */
 
 import { Mem } from "../core/memory/mem-accessor";
-import { readAnsi } from "../core/memory/ansi-text";
-import { EmulatorConfig, isSingleByteCodePage } from "../core/emulator-config-manager";
+import { decodeAnsi, readByteText, textToBytes } from "../core/memory/ansi-text";
 import { encodeAnsi } from "./crt-format";
 import { Logger, LogCategory } from "../core/logger";
 
@@ -27,19 +26,18 @@ import { Logger, LogCategory } from "../core/logger";
 const SCAN_WINDOW = 64;
 
 /**
- * The input of a scanf over guest memory. A parser that walks a long text calls scanf once per
- * number with the rest of that text, so the scan must not cost its whole length.
+ * The input of a narrow scanf over guest memory, as byte text. A parser that walks a long text
+ * calls scanf once per number with the rest of that text, so the scan must not cost its whole length.
  */
 export function scanfText(ptr: number, limit: number): { text: string; more: () => string } {
-    // A character of several bytes could be cut at the edge of the window.
-    let window = isSingleByteCodePage(EmulatorConfig.getInstance().ansiCodePage) ? Math.min(limit, SCAN_WINDOW) : limit;
-    let text = readAnsi(ptr, window);
+    let window = Math.min(limit, SCAN_WINDOW);
+    let text = readByteText(ptr, window);
     return {
         text,
         more: () => {
             if (window < limit && text.length === window) {
                 window = Math.min(limit, window * 8);
-                text = readAnsi(ptr, window);
+                text = readByteText(ptr, window);
             }
             return text;
         },
@@ -70,22 +68,8 @@ function digitValue(c: string): number {
     return -1;
 }
 
-function writeNarrowString(ptr: number, value: string): void {
-    if (!ptr) return;
-    const encoded = encodeAnsi(value);
-    const bytes = new Uint8Array(encoded.length + 1);
-    bytes.set(encoded);
-    Mem.writeBytes(ptr, bytes);
-}
-
-function writeWideString(ptr: number, value: string): void {
-    if (!ptr) return;
-    for (let i = 0; i < value.length; i++) Mem.writeUint16(ptr + i * 2, value.charCodeAt(i) & 0xffff);
-    Mem.writeUint16(ptr + value.length * 2, 0); // wide null terminator
-}
-
-function writeNarrowOrWide(ptr: number, value: string, wide: boolean): void {
-    if (wide) writeWideString(ptr, value); else writeNarrowString(ptr, value);
+function writeUnits(ptr: number, units: Uint8Array | Uint16Array): void {
+    if (ptr) Mem.writeBytes(ptr, new Uint8Array(units.buffer));
 }
 
 /** A number stays exact through one more digit of any base up to 16. */
@@ -126,7 +110,8 @@ const enum IntSize { Char = 1, Short = 2, Int = 4, Long8 = 8 }
  * its invalid-parameter handler returns.
  *
  * `more` gives a longer beginning of the text, or the same one at its end. `wideApi` is a function
- * of the swscanf family, whose %s and %c store wide characters and %S and %C narrow ones.
+ * of the swscanf family, whose %s and %c store wide characters and %S and %C narrow ones. `wideText`
+ * tells that input and format are Unicode and not byte text (see ansi-text.ts).
  */
 export function scanfCore(
     input: string,
@@ -136,7 +121,20 @@ export function scanfCore(
     secure = false,
     more?: () => string,
     wideApi = false,
+    wideText = wideApi,
 ): ScanfResult {
+    /** `text` of the input as the target stores it. */
+    const unitsOf = (text: string, wide: boolean): Uint8Array | Uint16Array => {
+        if (!wide) return wideText ? encodeAnsi(text).slice() : textToBytes(text);
+        const units = wideText ? text : decodeAnsi(textToBytes(text));
+        return Uint16Array.from(units, (_, i) => units.charCodeAt(i));
+    };
+    /** Stores a string with its terminator; an empty one when it does not fit, and the scan is over. */
+    const storeString = (ptr: number, text: string, wide: boolean, room: number): boolean => {
+        const fits = unitsOf(text, wide).length < room;
+        writeUnits(ptr, unitsOf(fits ? text + "\0" : "\0", wide));
+        return fits;
+    };
     /** Is there a character at this index? Asks for more of the text at its end. */
     const has = (at: number): boolean => {
         while (at >= input.length) {
@@ -318,8 +316,7 @@ export function scanfCore(
             let s = ""; let n = 0;
             while (n < max && has(ip) && !isSpace(input[ip])) { s += input[ip++]; n++; }
             if (s.length === 0) { eof = assigned === 0 && !has(ip); break; }
-            if (s.length + 1 > bufChars) { if (outPtr) writeNarrowOrWide(outPtr, "", wide); break; }
-            if (wide) writeWideString(outPtr, s); else writeNarrowString(outPtr, s);
+            if (!storeString(outPtr, s, wide, bufChars)) break;
             if (!suppress) assigned++;
             continue;
         }
@@ -329,13 +326,8 @@ export function scanfCore(
             const want = hasWidth ? width : 1;
             if (want > 0 && !has(ip + want - 1)) { eof = assigned === 0; ip = input.length; break; }
             if (want > bufChars) break;
-            for (let n = 0; n < want; n++) {
-                if (outPtr) {
-                    if (wide) Mem.writeUint16(outPtr + n * 2, input.charCodeAt(ip) & 0xffff);
-                    else Mem.writeUint8(outPtr + n, encodeAnsi(input[ip]!)[0]!);
-                }
-                ip++;
-            }
+            writeUnits(outPtr, unitsOf(input.slice(ip, ip + want), wide));
+            ip += want;
             if (!suppress) assigned++;
             continue;
         }
@@ -366,8 +358,7 @@ export function scanfCore(
                 s += input[ip++]; n++;
             }
             if (s.length === 0) { eof = assigned === 0 && !has(ip); break; }
-            if (s.length + 1 > bufChars) { if (outPtr) writeNarrowOrWide(outPtr, "", wide); break; }
-            if (wide) writeWideString(outPtr, s); else writeNarrowString(outPtr, s);
+            if (!storeString(outPtr, s, wide, bufChars)) break;
             if (!suppress) assigned++;
             continue;
         }

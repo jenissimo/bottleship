@@ -2,6 +2,7 @@
  * Shared guest-string helpers for the kernel32 file-io module family.
  * Sibling submodules (console/find/volume/path) reuse these without a cycle.
  */
+import { doubleBytePage } from '../../core/double-byte-page';
 import { decodeAnsiString, encodeAnsiString, EmulatorConfig } from '../../core/emulator-config-manager';
 
 /** SetFileApisToOEM / SetFileApisToANSI: the code page every A file API speaks. */
@@ -42,7 +43,8 @@ export const readStringA = (mem: Uint8Array, addr: number, maxLen: number = MAX_
         }
     }
     const strEnd = nullPos !== -1 ? nullPos : maxEnd;
-    return decodeAnsiString(mem, addr, strEnd - addr, fileApiCodePage());
+    const codePage = fileApiCodePage();
+    return doubleBytePage(codePage)?.decode(mem.subarray(addr, strEnd)) ?? decodeAnsiString(mem, addr, strEnd - addr, codePage);
 };
 
 export const readStringW = (mem: Uint8Array, addr: number, maxChars: number = MAX_PATH): string => {

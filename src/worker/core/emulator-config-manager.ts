@@ -8,6 +8,7 @@ import {
     MEM_SURFACE_BASE,
 } from "./cpu/emulator-config";
 import { QualityConfig, DEFAULT_QUALITY, mergeQuality } from "./quality-config";
+import { doubleBytePage } from "./double-byte-page";
 import { asBufferSource } from "../../dom-buffer";
 import { normalizeNetworkConfig, type NetworkConfig } from "../../network-config";
 import type { ExeRegistryRedirect } from "@bottleship/formats/sdb";
@@ -190,10 +191,9 @@ const encoderCache = new Map<number, Map<number, number>>();
  * can answer with — the LUT decoders and every CP_TO_ENCODING label, plus the windows-1252
  * fallback an unknown page lands on — maps one byte to one code unit.
  *
- * This is an explicit list because the property CANNOT be probed from a decoder: today an
- * unlisted page falls back to windows-1252 and decodes byte-at-a-time, and even a real
- * shift_jis decoder turns a lone lead byte into exactly one U+FFFD. A caller that builds a
- * 256-entry table must ask here, not measure.
+ * This is an explicit list because the property CANNOT be probed from a decoder: an unlisted
+ * page falls back to windows-1252, and a multi-byte decoder turns a lone lead byte into one
+ * unit as well. A caller that builds a 256-entry table must ask here, not measure.
  */
 const MULTIBYTE_CODEPAGES = new Set([
     932, 936, 949, 950, 1361, 51932, 51936, 51949, 52936, 54936, 57002, 65000, 65001,
@@ -204,9 +204,18 @@ export function isSingleByteCodePage(codePage: number): boolean {
     return !MULTIBYTE_CODEPAGES.has(codePage);
 }
 
+/** Does a conversion through this page use a table of its own rather than the windows-1252 fallback? */
+export function isKnownCodePage(codePage: number): boolean {
+    return codePage in CP_TO_ENCODING || codePage in CP_TO_LUT || doubleBytePage(codePage) !== null;
+}
+
+const asBytes = (input?: BufferSource): Uint8Array =>
+    !input ? new Uint8Array(0) : ArrayBuffer.isView(input) ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength) : new Uint8Array(input);
+
 /**
  * Get a decoder for the given Windows code page.
- * Falls back to windows-1252 for unknown code pages.
+ * Falls back to windows-1252 for unknown code pages. Bytes that are no character of a
+ * double-byte page survive the way back through `encodeAnsiString`.
  * Uses a LUT-backed decoder for DOS code pages the browser doesn't support.
  */
 export function getCodePageDecoder(codePage: number): CodePageDecoder {
@@ -216,8 +225,11 @@ export function getCodePageDecoder(codePage: number): CodePageDecoder {
         if (lut) {
             decoder = new LutDecoder(lut);
         } else {
-            const label = CP_TO_ENCODING[codePage] ?? 'windows-1252';
-            decoder = new TextDecoder(label);
+            const page = doubleBytePage(codePage);
+            // A byte order mark is a character to MultiByteToWideChar.
+            decoder = page
+                ? { decode: input => page.decode(asBytes(input), true) }
+                : new TextDecoder(CP_TO_ENCODING[codePage] ?? 'windows-1252', { ignoreBOM: true });
         }
         decoderCache.set(codePage, decoder);
     }
@@ -252,15 +264,14 @@ function buildReverseTable(codePage: number): Map<number, number> {
     return table;
 }
 
-/**
- * Encode a JS string to a single-byte code page buffer.
- * Returns a Uint8Array. Characters not in the code page are replaced with '?'.
- */
+/** The bytes of a JS string in a code page. Characters that the page does not have become '?'. */
 export function encodeAnsiString(str: string, codePage: number): Uint8Array {
     // UTF-8 fast path
     if (codePage === 65001) {
         return new TextEncoder().encode(str);
     }
+    const doubleByte = doubleBytePage(codePage);
+    if (doubleByte) return doubleByte.encode(str, undefined, true);
     let table = encoderCache.get(codePage);
     if (!table) {
         table = buildReverseTable(codePage);
@@ -355,6 +366,12 @@ export class EmulatorConfig {
 
     // ANSI code page (GetACP) — default 1252 (Western European)
     public ansiCodePage = 1252;
+
+    /** The page of the CRT's multibyte functions while `_setmbcp` has it apart from the ANSI page, else 0. */
+    public crtCodePage = 0;
+
+    /** The page that `_mbs*` functions read text in. */
+    public get multibyteCodePage(): number { return this.crtCodePage || this.ansiCodePage; }
 
     // OEM code page (GetOEMCP) — default 437 (US IBM)
     public oemCodePage = 437;
@@ -774,6 +791,7 @@ export class EmulatorConfig {
         // Manifest-only when present: without this, a CP1251/non-US title leaves its
         // ACP/OEMCP/LCID for the next Western title that omits those fields.
         this.ansiCodePage = 1252;
+        this.crtCodePage = 0;
         this.oemCodePage = 437;
         this.lcid = 0x0409;
         // hleLibs intentionally NOT reset — it's a dev/debug toggle that the

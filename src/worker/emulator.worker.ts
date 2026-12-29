@@ -2087,6 +2087,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     if (streamed?.etag && blocks) await keepReadOrder(gameId, `${streamed.etag}|${streamed.size}`, blocks);
     bootMark("overlay-opened");
     await system.fileSystem.ensureOverlayIndex();
+    if (bundle.readStoredText) await system.fileSystem.restoreStoredNames(bundle.readStoredText);
     // Filled after manifest config is applied; AOT versioning depends on CPU flags.
     let aotPrepared: Promise<{ loaded: number; key: string } | { error: string; key?: string }> | null = null;
     // Install the per-game persist/ephemeral policy (#12): ephemeral writes stay in memory, never OPFS.
@@ -2304,7 +2305,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     }
 
     // Restore persisted (game-written) registry LAST so it overrides the bundle defaults.
-    const persistedState = await RegistryPersistence.load(savesId);
+    const persistedState = await RegistryPersistence.load(savesId, bundle.readStoredText);
     system.registry.restoreWithLayers(persistedState, layers?.active.flatMap(({ registry = [] }) => registry) ?? []);
     if (persistedState) Logger.log(LogCategory.SYSTEM, `Restored persisted registry for game "${savesId}"`);
 

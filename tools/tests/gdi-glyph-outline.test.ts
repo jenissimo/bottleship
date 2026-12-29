@@ -448,4 +448,5 @@ test.each([932, 936, 949, 950])("glyph DBCS support leaves global ANSI round tri
     const bytes = new Uint8Array([0x82, 0xa0, 0x2e, 0x73, 0x61, 0x76]);
     const decoded = getCodePageDecoder(codePage).decode(bytes);
     expect(encodeAnsiString(decoded, codePage)).toEqual(bytes);
+    expect(decoded.length).toBe(codePage === 950 ? 6 : 5);
 });

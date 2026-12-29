@@ -3,6 +3,8 @@
  * Provides VaListReader (lazy arg reading from va_list) and ANSI encoding.
  */
 
+import { doubleBytePage } from "../core/double-byte-page";
+import { bytesToText } from "../core/memory/ansi-text";
 import { Mem } from "../core/memory/mem-accessor";
 import { encodeAnsiString, getCodePageDecoder } from "../core/emulator-config-manager";
 import { EmulatorConfig } from "../core/emulator-config-manager";
@@ -53,15 +55,22 @@ export function variadicSlots(ctx: CallFrame, args: number[], index: number, cou
     return slots;
 }
 
-/** Encode string as ANSI using the active code page — 1 byte per char, no multi-byte */
+/** Encode string as ANSI using the active code page. */
 export function encodeAnsi(text: string): Uint8Array {
     return encodeAnsiString(text, EmulatorConfig.getInstance().ansiCodePage);
 }
 
 /** The character a byte of the active code page stands for. */
-export function ansiChar(byte: number): string {
+function ansiChar(byte: number): string {
     return byte < 0x80 ? String.fromCharCode(byte)
         : getCodePageDecoder(EmulatorConfig.getInstance().ansiCodePage).decode(Uint8Array.of(byte));
+}
+
+/** Wide text as the byte text that a narrow function prints, at most `limit` bytes and no half of a character. */
+function narrowText(text: string, limit: number | null): string {
+    const bytes = encodeAnsi(text);
+    if (limit === null || bytes.length <= limit) return bytesToText(bytes);
+    return bytesToText(bytes.subarray(0, doubleBytePage(EmulatorConfig.getInstance().ansiCodePage)?.wholeCharacters(bytes, limit) ?? limit));
 }
 
 function readWideString(addr: number, maxChars: number): string {
@@ -95,6 +104,9 @@ const INTEGER_CONVERSION = /[diouxX]/;
  * The SAME engine serves both the narrow and the wide CRT printf families: %s of a wide
  * function is a wide string and %S a narrow one, in a narrow function it is the reverse,
  * and h, l and w name the width themselves.
+ *
+ * A narrow function has byte text (see ansi-text.ts) for its format, for the strings `readCString`
+ * gives it and for its result; a wide one has Unicode text for all of them.
  *
  * On the x86 stack a double and a 64-bit integer take TWO slots, everything else one.
  */
@@ -198,12 +210,16 @@ export function formatCLazy(
                 else if (limit === 0) text = "";
                 else if (useWide) text = readWString(addr, limit);
                 else text = readCString(addr, limit);
+                if (useWide && !wideApi) text = narrowText(text, precision);
                 result += padConversion("", precision === null ? text : text.slice(0, precision), spec);
                 break;
             }
             case "c": case "C": {
                 const code = reader.nextUint32();
-                result += padConversion("", isWide() ? String.fromCharCode(code & 0xffff) : ansiChar(code & 0xff), spec);
+                let text: string;
+                if (isWide()) text = wideApi ? String.fromCharCode(code & 0xffff) : narrowText(String.fromCharCode(code & 0xffff), null);
+                else text = wideApi ? ansiChar(code & 0xff) : String.fromCharCode(code & 0xff);
+                result += padConversion("", text, spec);
                 break;
             }
             case "d": case "i": case "u": case "x": case "X": case "o": {

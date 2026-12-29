@@ -1393,11 +1393,11 @@ export class HypercallDataManager {
     /** Write the entry of the dispatch table, 0 for a call that JS has to answer. */
     private publishHandler(functionId: number, handlerId: number): void {
         const suppressed = this.isSuppressed(handlerId)
-            || (this.multibyteIds.has(functionId) && !isSingleByteCodePage(EmulatorConfig.getInstance().ansiCodePage));
+            || (this.multibyteIds.has(functionId) && !isSingleByteCodePage(EmulatorConfig.getInstance().multibyteCodePage));
         if (this.view) this.writeDispatchEntry(functionId, suppressed ? 0 : handlerId);
     }
 
-    /** The ANSI code page changed. */
+    /** The code page of the multibyte functions changed. */
     refreshMultibyteHandlers(): void {
         if (!this.initialized) return;
         this.refreshViews();

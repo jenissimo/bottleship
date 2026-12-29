@@ -4,10 +4,11 @@
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { resolveGameId } from "@bottleship/formats/wgb/container-id";
-import { layerMember, layerSavesId, layerStamp, markRequired, type ContentLayer } from "@bottleship/formats/wgb/content-layers";
+import { layerMember, layerSavesId, layerStamp, markRequired, resolveLayers, type ContentLayer } from "@bottleship/formats/wgb/content-layers";
 import { encodeLayerIndex, WGB_LAYERS_INDEX } from "@bottleship/formats/wgb/layers";
 import { buildZip, crc32 } from "@bottleship/formats/wgb/zip-build";
 import { getEffectiveManifest, listAddedGames, loadOverrides, readLayerSettings, saveLayerChoice, saveOverride } from "../../src/wgb-library";
+import { encodeAnsiString } from "../../src/worker/core/emulator-config-manager";
 import { applyLayers, LayerRefusal } from "../../src/worker/runtime/filesystem/bundle-layers";
 import { getContainerDir, LAYER_STATE_FILE, SET_ASIDE_DIR } from "../../src/worker/runtime/filesystem/container-store";
 import { copySavesOnce } from "../../src/worker/runtime/filesystem/layer-saves";
@@ -68,6 +69,7 @@ async function start(bytes: Uint8Array, chosen?: string[]) {
     if (savesId !== GAME) await copySavesOnce(GAME, savesId, () => { copied = true; });
     await vfs.initOverlay(savesId);
     await vfs.ensureOverlayIndex();
+    if (bundle.readStoredText) await vfs.restoreStoredNames(bundle.readStoredText);
     vfs.mountRom(bundle.archive, "rom", bundle.layers?.files ?? buildRomIndex(bundle.archive, "rom"));
     const setAside = await vfs.settleWrittenFiles(bundle.layers?.covered);
     return {
@@ -82,6 +84,13 @@ async function start(bytes: Uint8Array, chosen?: string[]) {
         },
         end: () => vfs.detachOverlay(),
     };
+}
+
+async function addToLibrary(name: string, bytes: Uint8Array) {
+    const cache = await (await disk.getDirectoryHandle("bottleship", { create: true })).getDirectoryHandle("wgb-cache", { create: true });
+    const writer = await (await cache.getFileHandle(name, { create: true })).createWritable() as unknown as FileSystemWritableFileStream;
+    await writer.write(bytes as Uint8Array<ArrayBuffer>);
+    await writer.close();
 }
 
 const TEXT = "C:\\Game\\Data\\Text.pak";
@@ -179,14 +188,88 @@ describe("a start with layers", () => {
     });
 });
 
+describe("a Japanese bundle whose names were stored as Western letters", () => {
+    const western = (text: string) => new TextDecoder("windows-1252").decode(Uint8Array.from(encodeAnsiString(text.replaceAll("/", "\\"), 932)));
+    const inZip = (text: string) => western(text).replaceAll("\\", "/");
+    const SAVE = "ゲーム\\データ\\セーブ.sav", japanese = "日本語";
+    const layer = (more: object) => ({ title: "x", kind: "language", dir: inZip("ゲーム"), ...more });
+    /** One layer was made from the names in the bundle, one with the right names. */
+    const bundled = (more: object = {}) => buildZip(new Map([
+        ["manifest.json", json({ ...MANIFEST, entrypoint: inZip("rom/ゲーム/表示.exe"), emulator: { codepage: 932, createDirs: [western("C:/ゲーム/能力")], writeFiles: [{ path: western("C:/ゲーム/設定.ini"), text: "" }] }, ...more })],
+        ["registry.json", json([])], [WGB_LAYERS_INDEX, encodeLayerIndex(undefined, ["old", "new", "en"])],
+        [inZip("rom/ゲーム/表示.exe"), encode("MZ")], [inZip("rom/ゲーム/データ/本文.txt"), encode(japanese)],
+        [layerMember("old"), json(layer({ id: "old", kind: "patch", replaces: { [inZip("データ/本文.txt")]: layerStamp({ uncompressedSize: 9, crc32: crc32(encode(japanese)) }) } }))],
+        [layerMember("old", inZip("データ/本文.txt")), encode("old")],
+        [layerMember("new"), json(layer({ id: "new", dir: "ゲーム", exe: "英語.exe" }))],
+        [layerMember("new", "データ/本文.txt"), encode("new")], [layerMember("new", "英語.exe"), encode("MZ new")],
+        [layerMember("en"), json(layer({ id: "en", locale: { codepage: 1252 } }))],
+    ]));
+    /** Release 0.9.2 has run the game. */
+    const played = async () => {
+        const vfs = new VirtualFileSystem();
+        await vfs.initOverlay(GAME);
+        await vfs.createDirectory("C:\\" + western("ゲーム"));
+        await vfs.createDirectory("C:\\" + western("ゲーム/データ"));
+        vfs.writeSync(vfs.openSync("C:\\" + western(SAVE), WRITE, CREATE_ALWAYS)!, encode("level 3"));
+        await vfs.detachOverlay();
+    };
+
+    test.each([[[], japanese, "表示.exe"], [["old"], "old", "表示.exe"], [["new"], "new", "英語.exe"], [["old", "new"], "new", "英語.exe"]])("with the layers %p", async (chosen, text, program) => {
+        await played();
+        const game = await start(bundled(), chosen);
+        expect(await game.read("C:\\ゲーム\\データ\\本文.txt")).toBe(text);
+        expect(await game.read("C:\\" + SAVE)).toBe("level 3");
+        expect(game.vfs.listDirectory("C:\\").map(({ name }) => name)).toEqual(["ゲーム"]);
+        expect(game.bundle.layers!.warnings).toEqual(chosen.includes("new") ? [`"x" was made for other files: データ/本文.txt (${chosen[1] ? `also in "x"` : "already there"}). It is used anyway.`] : []);
+        const { manifest, entrypointBytes, archive } = game.bundle;
+        expect(manifest).toMatchObject({ entrypoint: "rom/ゲーム/" + program, emulator: { createDirs: ["C:\\ゲーム\\能力"], writeFiles: [{ path: "C:\\ゲーム\\設定.ini" }] } });
+        expect(decode(entrypointBytes)).toBe(chosen.includes("new") ? "MZ new" : "MZ");
+        // The bundle comes here again after a change of the runtime.
+        const names = archive.listEntries().map(({ name }) => name), before = structuredClone(manifest);
+        await applyLayers({ ...game.bundle, layers: undefined }, []);
+        expect(archive.listEntries().map(({ name }) => name)).toEqual(names);
+        expect(manifest.emulator).toEqual(before.emulator);
+    });
+
+    test("the save folder keeps the name it has from the stored name of the program", async () => {
+        const nameless = { gameId: undefined, name: "" };
+        const { bundle } = await start(bundled(nameless));
+        expect(bundle.manifest.entrypoint).toBe("rom/ゲーム/表示.exe");
+        expect(resolveGameId(bundle.manifest)).toBe(resolveGameId({ ...nameless, entrypoint: inZip("rom/ゲーム/表示.exe") }));
+    });
+
+    test("the card in the library judges its layers as the start does", async () => {
+        await addToLibrary("game.wgb", bundled());
+        const { layers, files } = await readLayerSettings("game.wgb");
+        expect([...files.keys()]).toEqual(["ゲーム/表示.exe", "ゲーム/データ/本文.txt"]);
+        for (const id of ["old", "new"]) {
+            const { problems } = resolveLayers(files, layers, [id]), { bundle } = await start(bundled(), [id]);
+            expect(problems.map(({ text }) => text)).toEqual(bundle.layers!.warnings);
+        }
+    });
+
+    test("a layer with a Western code page asks for the saves by their old names", async () => {
+        await played();
+        const game = await start(bundled(), ["en"]);
+        expect(await game.read("C:\\" + western(SAVE))).toBe("level 3");
+        expect(await game.read("C:\\ゲーム\\データ\\本文.txt")).toBe(japanese);
+        await game.end();
+        expect(await (await start(bundled())).read("C:\\" + SAVE)).toBe("level 3");
+    });
+
+    test("a layer with a Japanese code page leaves the saves of a Western bundle alone", async () => {
+        const bytes = bundleWith({ ja: { kind: "language", locale: { codepage: 932 } } }), save = "C:\\Game\\Légende.sav";
+        const western = await start(bytes);
+        western.write(save, "level 3");
+        await western.end();
+        expect((await start(bytes, ["ja"])).vfs.listDirectory("C:\\Game").map(({ name }) => name)).toContain("Légende.sav");
+    });
+});
+
 describe("the choice in the library", () => {
     beforeEach(async () => {
-        const cache = await (await disk.getDirectoryHandle("bottleship", { create: true })).getDirectoryHandle("wgb-cache", { create: true });
-        for (const [name, bytes] of [["game.wgb", bundleWith({ patch: PATCH, coop: COOP })], ["plain.wgb", bundleWith()]] as const) {
-            const writer = await (await cache.getFileHandle(name, { create: true })).createWritable() as unknown as FileSystemWritableFileStream;
-            await writer.write(bytes as Uint8Array<ArrayBuffer>);
-            await writer.close();
-        }
+        await addToLibrary("game.wgb", bundleWith({ patch: PATCH, coop: COOP }));
+        await addToLibrary("plain.wgb", bundleWith());
     });
     const onCard = async () => (await listAddedGames()).map(({ key, layers }) => [key, layers]);
 

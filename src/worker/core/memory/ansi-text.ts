@@ -33,7 +33,11 @@ export function decodeAnsi(bytes: Uint8Array): string {
     if (length === 0) return '';
     const codePage = EmulatorConfig.getInstance().ansiCodePage;
     const t = length < TABLE_TEXT_LIMIT ? unitTable(codePage) : null;
-    if (!t) return getCodePageDecoder(codePage).decode(asBufferSource(bytes));
+    return t ? textThrough(bytes, t) : getCodePageDecoder(codePage).decode(asBufferSource(bytes));
+}
+
+function textThrough(bytes: Uint8Array, t: Uint16Array): string {
+    const length = bytes.length;
     let text = '', i = 0;
     for (; i + 8 <= length; i += 8) {
         text += String.fromCharCode(
@@ -46,7 +50,32 @@ export function decodeAnsi(bytes: Uint8Array): string {
 
 /** The zero-terminated text at `ptr`, at most `limit` bytes of it. Unreadable memory ends it. */
 export function readAnsi(ptr: number, limit: number): string {
-    const end = Mem.cStringEnd(ptr, limit);
-    const bytes = end > ptr ? Mem.readBytes(ptr, end - ptr) : null;
+    const bytes = readAnsiBytes(ptr, limit);
     return bytes ? decodeAnsi(bytes) : '';
+}
+
+/** The bytes of that text, null when there are none. */
+export function readAnsiBytes(ptr: number, limit: number): Uint8Array | null {
+    const end = Mem.cStringEnd(ptr, limit);
+    return end > ptr ? Mem.readBytes(ptr, end - ptr) : null;
+}
+
+const BYTE_UNITS = Uint16Array.from({ length: 256 }, (_, i) => i);
+
+/**
+ * Byte text has one character per byte whatever the code page. The narrow functions of the C runtime
+ * work on it: their widths and lengths count bytes, and text that they only copy keeps its bytes.
+ */
+export const bytesToText = (bytes: Uint8Array): string => textThrough(bytes, BYTE_UNITS);
+
+export function textToBytes(text: string): Uint8Array {
+    const bytes = new Uint8Array(text.length);
+    for (let i = 0; i < bytes.length; i++) bytes[i] = text.charCodeAt(i);
+    return bytes;
+}
+
+/** `readAnsi` for byte text. */
+export function readByteText(ptr: number, limit: number): string {
+    const bytes = readAnsiBytes(ptr, limit);
+    return bytes ? bytesToText(bytes) : '';
 }

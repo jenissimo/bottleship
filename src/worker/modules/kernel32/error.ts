@@ -7,6 +7,7 @@
 import { ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
 import { Logger, LogCategory } from '../../core/logger';
 import { System } from '../../core/system';
+import { readByteText } from '../../core/memory/ansi-text';
 import { Marshaler } from '../../core/memory/marshaler';
 import { Mem } from '../../core/memory/mem-accessor';
 import { encodeAnsi } from '../codepage-utils';
@@ -106,7 +107,7 @@ export const exports: Record<string, ThunkImplementation> = (() => {
             maxWidth: dwFlags & FORMAT_MESSAGE_MAX_WIDTH_MASK,
         }, slotBase ? {
             readSlot: (index) => Mem.readUint32(slotBase + index * 4) ?? 0,
-            readCString: (addr) => Marshaler.readString(mem, addr),
+            readCString: wide ? (addr) => Marshaler.readString(mem, addr) : readByteText,
             readWString: (addr) => Marshaler.readStringW(mem, addr),
             wide,
         } : null) : null;

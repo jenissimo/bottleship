@@ -1,9 +1,10 @@
 import { ZipArchive, BlobSource, type ZipEntry } from "@bottleship/formats/zip";
-import { readContentLayers, wantedLayers, type LoadedLayer } from "@bottleship/formats/wgb/content-layers";
+import { wantedLayers, type LoadedLayer } from "@bottleship/formats/wgb/content-layers";
 import { guestFiles } from "@bottleship/formats/wgb/layers";
 import { MAX_WGB_MANIFEST_BYTES, WGB_ZIP_OPTIONS } from "@bottleship/formats/wgb/limits";
 import { bundleProcessorAdvice } from "@bottleship/repack/processor-advice";
 import { asBlobPart } from "./dom-buffer";
+import { readBundleLayers } from "./worker/runtime/filesystem/bundle-names";
 
 /** A bring-your-own bundle the user has added — lives in OPFS bottleship/wgb-cache/. */
 export interface AddedGame {
@@ -66,7 +67,7 @@ async function readCardMeta(
     const entry = archive.getEntry("manifest.json");
     if (!entry) return { manifest: null };
     const manifest = JSON.parse(new TextDecoder().decode(await archive.readEntry(entry, MAX_WGB_MANIFEST_BYTES)));
-    const layers = await readContentLayers(archive).catch(() => []);
+    const layers = await readBundleLayers(archive, manifest).catch(() => []);
 
     const cover = typeof manifest?.meta?.cover === "string" ? manifest.meta.cover : undefined;
     if (!cover) return { manifest, layers };
@@ -144,10 +145,10 @@ export async function readLayerSettings(key: string): Promise<LayerSettings> {
   if (!file) throw new Error("the game is not in this library, or it is running");
   const archive = new ZipArchive(new BlobSource(file), WGB_ZIP_OPTIONS);
   await archive.init();
-  const { rom } = await getEffectiveManifest(key);
+  const manifest = await getEffectiveManifest(key), layers = await readBundleLayers(archive, manifest);
   return {
-    layers: await readContentLayers(archive),
-    files: guestFiles(archive, typeof rom === "string" ? rom : "assets"),
+    layers,
+    files: guestFiles(archive, typeof manifest.rom === "string" ? manifest.rom : "assets"),
     chosen: (await loadOverrides())[key]?.layers,
   };
 }

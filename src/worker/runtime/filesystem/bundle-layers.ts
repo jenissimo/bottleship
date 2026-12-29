@@ -1,11 +1,13 @@
 /** The content layers of a bundle at the start of the game (docs/wgb-layers.md). */
 import { resolveGameId } from "@bottleship/formats/wgb/container-id";
 import {
-    joinGuestPath, readContentLayers, resolveLayers, switchLayer, wantedLayers, type ContentLayer, type LayerProblem,
+    joinGuestPath, resolveLayers, switchLayer, wantedLayers, type ContentLayer, type LayerProblem,
 } from "@bottleship/formats/wgb/content-layers";
 import { normalizeWgbZipPath } from "@bottleship/formats/wgb/layers";
 import { MAX_WGB_ENTRYPOINT_BYTES } from "@bottleship/formats/wgb/limits";
 import type { ZipEntry } from "@bottleship/formats/zip";
+import { readBundleLayers } from "./bundle-names";
+import { storedTextReader } from "./stored-text";
 import { buildRomIndex, type WgbBundle } from "./wgb-loader";
 
 export interface BundleLayers {
@@ -38,11 +40,12 @@ const bundlePath = (path: unknown) => typeof path === "string" ? path.replace(/^
 
 /**
  * Changes the bundle to what the chosen layers make of it, and refuses a choice that does not fit.
- * Without a choice the default layers are active. A bundle without layers stays as it is.
+ * Without a choice the default layers are active. Without layers only the names can change.
  */
 export async function applyLayers(bundle: WgbBundle, chosen?: readonly string[]): Promise<void> {
-    const { archive, manifest } = bundle;
-    const layers = await readContentLayers(archive);
+    const { archive, manifest } = bundle, ownPage = manifest.emulator?.codepage;
+    const layers = await readBundleLayers(archive, manifest);
+    bundle.readStoredText = storedTextReader(ownPage ?? 0) ?? undefined;
     if (!layers.length && !chosen?.length) return;
     const romRoot = manifest.rom ?? "assets";
     const base = buildRomIndex(archive, romRoot);
@@ -80,6 +83,8 @@ export async function applyLayers(bundle: WgbBundle, chosen?: readonly string[])
         emulator.createDirs = append(emulator.createDirs, layer.createDirs?.map(path => guestPath(dir, path)));
         emulator.appDirDlls = append(emulator.appDirDlls, layer.appDirDlls);
     }
+    // With another page the game asks for its files by the names that they were stored under.
+    if (emulator.codepage !== ownPage) bundle.readStoredText = undefined;
     if (program === undefined) return;
     const image = plan.files.get(program.toLowerCase());
     if (!image) throw new Error(`The active layers remove ${program}, the program that the bundle starts.`);

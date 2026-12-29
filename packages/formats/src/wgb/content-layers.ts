@@ -131,8 +131,16 @@ export function parseContentLayer(value: unknown, id: string, files: Iterable<st
 export const layerMember = (id: string, path?: string): string => `${WGB_CONTENT_DIR}${id}/${path === undefined ? "layer.json" : `files/${path}`}`;
 export const isLayerPayload = (name: string): boolean => name.startsWith(WGB_CONTENT_DIR) && name.slice(WGB_CONTENT_DIR.length).split("/")[1] === "files";
 
-/** All content layers of a bundle, in the order in which they are applied. */
-export async function readContentLayers(archive: ZipArchive): Promise<LoadedLayer[]> {
+/** Every path in these fields as `read` reads it, in texts, lists and the names of a record. */
+export function readPathFields(record: object | undefined, fields: readonly string[], read: (path: string) => string): void {
+    const readAll = (value: unknown): unknown => typeof value === "string" ? read(value)
+        : Array.isArray(value) ? value.map(readAll)
+        : isRecord(value) ? Object.fromEntries(Object.entries(value).map(([path, data]) => [read(path), data])) : value;
+    if (isRecord(record)) for (const field of fields) if (Object.hasOwn(record, field)) record[field] = readAll(record[field]);
+}
+
+/** All content layers of a bundle, in the order in which they are applied. `readPath` reads their paths like the names in the archive were read. */
+export async function readContentLayers(archive: ZipArchive, readPath?: (path: string) => string): Promise<LoadedLayer[]> {
     const ids = await contentLayerIds(archive);
     if (!ids.length) return [];
     const files = new Map(ids.map(id => [id, new Map<string, ZipEntry>()]));
@@ -149,6 +157,7 @@ export async function readContentLayers(archive: ZipArchive): Promise<LoadedLaye
         let value: unknown;
         try { value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(await archive.readEntry(entry, MAX_DESCRIPTOR_BYTES))); }
         catch (error) { throw new Error(`Layer "${id}": layer.json is not readable (${(error as Error).message})`); }
+        if (readPath) readPathFields(value as object, ["dir", "anchor", "replaces", "removes", "exe", "workingDir", "createDirs"], readPath);
         const own = files.get(id)!;
         result.push({ layer: parseContentLayer(value, id, own.keys()), files: own });
     }
