@@ -10,6 +10,11 @@ import { Mem } from '../../src/worker/core/memory/mem-accessor';
 import { probeAudio } from '@bottleship/formats/audio';
 import { BufferSource } from '@bottleship/formats/unpack/source';
 const ownWave = new Uint8Array(readFileSync(new URL('../fixtures/mss-wave-mp3/own-tone.wav', import.meta.url)));
+/** The MP3 without the WAVE around it. */
+function payload(wave: Uint8Array): Uint8Array {
+    const { dataStart, dataEnd } = probeAudio(new BufferSource(wave))!;
+    return wave.slice(dataStart, dataEnd);
+}
 function repeatPayload(wave: Uint8Array, count: number): Uint8Array {
     const info = probeAudio(new BufferSource(wave))!;
     const payload = wave.subarray(info.dataStart, info.dataEnd);
@@ -78,13 +83,13 @@ describe('Miles WAVE_FORMAT_MPEGLAYER3', () => {
         expect(sample.fileFormat).toBe('unknown');
         expect(sample.decodedData).toBeNull();
     });
-    test.each(['resident', 'cold'])('a positioned borrowed handle bounds its RIFF and keeps the owner cursor (%s)', async (mode) => {
+    test.each([['resident', 'RIFF'], ['cold', 'RIFF'], ['resident', 'bare MP3 of a given size'], ['cold', 'bare MP3 of a given size']])('a positioned borrowed handle bounds its audio and keeps the owner cursor (%s, %s)', async (mode, kind) => {
         const { ctx, sample } = fixture();
         const stream = {
             ...sample, filename: 'borrowed'
         } as unknown as MSSStream;
         ctx.streams.set(stream.handle, stream);
-        const embedded = repeatPayload(ownWave, 64), origin = 123, archive = new Uint8Array(origin + embedded.length + 307);
+        const wave = repeatPayload(ownWave, 64), isWave = kind === 'RIFF', embedded = isWave ? wave : payload(wave), origin = 123, archive = new Uint8Array(origin + embedded.length + 307);
         archive.fill(0x71);
         archive.set(embedded, origin);
         const owner = {
@@ -114,11 +119,12 @@ describe('Miles WAVE_FORMAT_MPEGLAYER3', () => {
             } : undefined
         };
         try {
-            expect(await openVfsStreamFromHandle(ctx, stream, 77)).toBe(true);
+            expect(await openVfsStreamFromHandle(ctx, stream, 77, isWave ? -1 : embedded.length)).toBe(true);
             expect(owner.position).toBe(origin);
             expect(stream.fileFormat).toBe('mp3');
             expect(isMp3(stream.fileData!)).toBe(true);
-            expect(stream.fileData!.length).toBe(probeAudio(new BufferSource(embedded))!.dataEnd - probeAudio(new BufferSource(embedded))!.dataStart);
+            expect(stream.fileData!.length).toBe(payload(wave).length);
+            expect(stream.embedded).toEqual({ at: origin, length: embedded.length });
             expect(stream.filename).toBe(owner.path);
             expect(archive.subarray(origin, origin + embedded.length)).toEqual(embedded);
         }
