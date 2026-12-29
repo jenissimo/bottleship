@@ -29,6 +29,8 @@ const EXTENSIONS: Readonly<Record<string, Extension>> = {
             + " glMapBuffer glUnmapBuffer glGetBufferParameteriv glGetBufferPointerv",
     },
     GL_ARB_texture_non_power_of_two: { version: 20 },
+    GL_ARB_texture_swizzle: { version: 21 },
+    GL_EXT_texture_swizzle: { version: 21 },
     GL_ARB_half_float_vertex: { version: 30 },
     GL_ARB_map_buffer_range: { version: 30, functions: "glMapBufferRange glFlushMappedBufferRange" },
     GL_ARB_vertex_array_object: { version: 30, functions: "glBindVertexArray glDeleteVertexArrays glGenVertexArrays glIsVertexArray" },

@@ -725,6 +725,24 @@ describe("the state of a draw", () => {
         }
         expect(flags).toEqual([[0, 0, 0, 0], textures.map((_, at) => at === slot("2d") ? OPAQUE : 0)]);
     });
+
+    test("each draw has the swizzle of its moment", () => {
+        const r = numbered(3);
+        (globalThis as { __gl32Contexts?: boolean }).__gl32Contexts = true;
+        try {
+            r.makeCurrent(r.call("wglCreateContext", 0xdc));
+            r.makeCurrent(r.call("wglCreateContextAttribsARB", 0xdc, 0, r.put(Int32Array.of(0x2091, 3, 0x2092, 2, 0x9126, 2, 0))));
+        } finally { delete (globalThis as { __gl32Contexts?: boolean }).__gl32Contexts; }
+        r.program("in vec2 position; void main() { gl_Position = vec4(position, 0.0, 1.0); }",
+            "uniform sampler2D letters; out vec4 result; void main() { result = texture(letters, vec2(0.0)); }");
+        r.call("glBindTexture", 0xDE1, 11);
+        r.call("glTexImage2D", 0xDE1, 0, 0x1908, 2, 2, 0, 0x1908, 0x1401, 0);
+        for (const alpha of [0x1906, 0x1904, 1]) {
+            r.call("glTexParameteri", 0xDE1, 0x8E45, alpha);
+            r.call("glDrawArrays", TRIANGLES, 0, 3);
+        }
+        expect(r.take().map(({ key }) => key[key.length - 1])).toEqual([0, 1, 5].map(alpha => alpha && (32 | (0 | 1 << 3 | 2 << 6 | alpha << 9) << 8)));
+    });
 });
 
 describe("what the renderer has", () => {

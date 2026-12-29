@@ -4,7 +4,7 @@ import { Logger } from "../../src/worker/core/logger";
 import { GLCommandStream } from "../../src/worker/modules/opengl32/context";
 import { driverFunctionOf, extensionsOfVersion } from "../../src/worker/modules/opengl32/extensions";
 import { GLTextureChanges } from "../../src/worker/modules/opengl32/texture-changes";
-import { createTexture, nextTextureVersion, TextureTarget } from "../../src/worker/modules/opengl32/texture-object";
+import { createTexture, nextTextureVersion, RGBA_ORDER, samplingFlags, TextureTarget } from "../../src/worker/modules/opengl32/texture-object";
 import { openGLRig } from "./helpers/opengl-rig";
 import { preserveMemBinding } from "./helpers/scoped-process-state";
 import { newStore, textureGpu } from "./helpers/texture-gpu";
@@ -65,6 +65,8 @@ const NAMED: Readonly<Record<string, string>> = {
     GL_EXT_multi_draw_arrays: "glMultiDrawArraysEXT glMultiDrawElementsEXT",
     GL_ARB_half_float_vertex: "",
     GL_ARB_texture_non_power_of_two: "",
+    GL_ARB_texture_swizzle: "",
+    GL_EXT_texture_swizzle: "",
     GL_EXT_texture_filter_anisotropic: "",
 };
 
@@ -390,6 +392,67 @@ describe("texture parameters", () => {
             r.call("glTexParameterf", TEXTURE_2D, ANISOTROPY, bits(value));
             expect([r.error(), read(r, ANISOTROPY)]).toEqual([INVALID_VALUE, 2.5]);
         }
+    });
+
+    describe("of what a component shows", () => {
+        const [RED, GREEN, BLUE, ALPHA] = [0x1903, 0x1904, 0x1905, 0x1906], SWIZZLE = 0x8E42, ALL = 0x8E46, INVALID_OPERATION = 0x0502;
+        const shown = (r: Rig, name = "glGetTexParameteriv") => {
+            const get = (pname: number, count: number) => {
+                r.call(name, TEXTURE_2D, pname, OUT);
+                return Array.from({ length: count }, (_, i) => name.endsWith("fv") ? r.view.getFloat32(OUT + i * 4, true) : r.view.getInt32(OUT + i * 4, true));
+            };
+            const all = get(ALL, 4);
+            expect([0, 1, 2, 3].flatMap(i => get(SWIZZLE + i, 1))).toEqual(all);
+            return all;
+        };
+
+        test("change one by one and together, and can be asked for", () => {
+            const r = newer(), current = texture(r);
+            expect(shown(r)).toEqual([RED, GREEN, BLUE, ALPHA]);
+            r.call("glTexParameteri", TEXTURE_2D, SWIZZLE + 3, GREEN);
+            r.call("glTexParameterf", TEXTURE_2D, SWIZZLE, bits(1));
+            r.call("glTexParameteriv", TEXTURE_2D, SWIZZLE + 1, r.ints([0]));
+            r.call("glTexParameterfv", TEXTURE_2D, SWIZZLE + 2, r.floats([RED]));
+            expect([shown(r), shown(r, "glGetTexParameterfv")]).toEqual([[1, 0, RED, GREEN], [1, 0, RED, GREEN]]);
+            const { version } = current();
+            r.call("glTexParameteriv", TEXTURE_2D, ALL, r.ints([1, 1, 1, ALPHA]));
+            expect([shown(r), current().version > version]).toEqual([[1, 1, 1, ALPHA], true]);
+            r.call("glTexParameterfv", TEXTURE_2D, ALL, r.floats([ALPHA, BLUE, GREEN, RED]));
+            expect([shown(r), r.error()]).toEqual([[ALPHA, BLUE, GREEN, RED], 0]);
+        });
+
+        test("stay as they are after a value that is no component", () => {
+            const r = newer();
+            texture(r);
+            r.call("glTexParameteri", TEXTURE_2D, SWIZZLE, 2);
+            expect(r.error()).toBe(INVALID_OPERATION);
+            r.call("glTexParameteriv", TEXTURE_2D, ALL, r.ints([1, 1, 1, 0x1907]));
+            expect(r.error()).toBe(INVALID_OPERATION);
+            r.call("glTexParameteri", TEXTURE_2D, ALL, RED);
+            expect([r.error(), shown(r)]).toEqual([0x0500, [RED, GREEN, BLUE, ALPHA]]);
+        });
+
+        test("are nothing that a plain context knows", () => {
+            const r = plain(), current = texture(r), { version } = current();
+            r.call("glTexParameteri", TEXTURE_2D, SWIZZLE + 3, GREEN);
+            r.call("glTexParameteriv", TEXTURE_2D, ALL, r.ints([1, 1, 1, GREEN]));
+            expect([current().swizzle, current().version, r.error(), read(r, SWIZZLE)]).toEqual([RGBA_ORDER, version, 0, new Float32Array(Uint32Array.of(0xAAAAAAAA).buffer)[0]]);
+        });
+
+        test("come after what the format has", () => {
+            const texture = createTexture(7, TextureTarget.D2);
+            const flags = (internalFormat: number, swizzle: number) => {
+                texture.images = [{ width: 4, height: 4, internalFormat, layout: "rgba8unorm", data: null, dirty: false, version: 1 }];
+                texture.swizzle = swizzle;
+                return samplingFlags(texture);
+            };
+            const order = (...selectors: number[]) => selectors.reduce((sum, selector, i) => sum | selector << i * 3, 0), DXT1_RGB = 0x83F0, SWIZZLED = 32;
+            expect(samplingFlags(texture)).toBe(0);
+            expect(flags(4, RGBA_ORDER)).toBe(0);
+            expect(flags(4, order(5, 5, 5, 1))).toBe(SWIZZLED | order(5, 5, 5, 1) << 8);
+            expect(flags(DXT1_RGB, RGBA_ORDER)).toBe(SWIZZLED | order(0, 1, 2, 5) << 8);
+            expect(flags(DXT1_RGB, order(3, 2, 4, 1))).toBe(SWIZZLED | order(5, 2, 4, 1) << 8);
+        });
     });
 
     test("a plain context does not know anisotropy", () => {
