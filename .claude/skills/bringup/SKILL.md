@@ -108,7 +108,8 @@ CLI invocation reconnects without it.
   it reads exactly like a hang.
   `report().awaitingInput` names that case after the fact: non-null means a UI thread is
   blocked on its message queue in front of a window with enabled controls (listed) - a
-  launcher or setup dialog waiting for a click, not a stall at the last present serial.
+  launcher or setup dialog waiting for a click, not a stall at the last present serial - or
+  that a file dialog is open (`fileDialogs`), which the page draws and `chooseFile` answers.
 - A guest that EXITS CLEANLY while a wait is parked (tickFrames, stepFrames, sleep, waitUntil,
   waitForControl, waitForEvent) ends that wait with `{guestExited:{exitCode, presentSerial,
   lastOutput, lastOutputLine, report}}` instead of an error, and `run()` carries it as

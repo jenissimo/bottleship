@@ -21,6 +21,7 @@ import { getComboDropdownRect } from "../../modules/user32/controls";
 import { hitTestSystemControlAtScreenPoint } from "../../modules/user32/control-interaction";
 import { describeEditLayout } from "../../modules/user32/edit-control";
 import { getDeviceNotifications } from "../../modules/user32/device-notify";
+import { pendingMessageBoxes } from "../../runtime/dialog-bridge";
 import { describeDlgControl, findDlgControl } from "../dlg";
 import { recorder } from "../recorder";
 
@@ -421,10 +422,14 @@ export function registerInputCommands(svc: HarnessService): void {
      *  read, so a later look at that struct sees only the zeros after it. */
     svc.register("dinputDiag", () => input().getDInputDiagnostics());
 
-    /** dialogs() — enumerate all windows/controls with GLOBAL coords (read-only). */
+    /** dialogs() — enumerate all windows/controls with GLOBAL coords (read-only). An open file dialog comes
+     *  last, without a handle and a place: the page draws it, and chooseFile answers it. */
     svc.register("dialogs", () => {
         const out = [];
         for (const [hwnd, w] of windows) out.push(describeDlgControl(hwnd, w));
+        for (const { caption, fileDialog } of pendingMessageBoxes()) {
+            if (fileDialog) out.push({ hwnd: 0, id: null, title: caption, cls: "file dialog", x: 0, y: 0, w: 0, h: 0, cx: 0, cy: 0, visible: true, customPaint: false, style: 0, exStyle: 0 });
+        }
         return out;
     });
 

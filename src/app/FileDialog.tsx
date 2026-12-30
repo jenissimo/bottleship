@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { FileDialogChoice, FileDialogState, FileDialogView } from "../worker/runtime/dialog-bridge";
 
 export interface FileDialogRequest extends FileDialogView {
@@ -30,15 +30,17 @@ function matches(name: string, pattern: string) {
 
 /** The worker owns the guest filesystem, validation, and overwrite check. */
 export function FileDialog({ choose, initial, caption, filters, save, multiple, directory, entries, state, ...request }: FileDialogRequest) {
-  const dialog = useRef<HTMLDialogElement>(null);
+  const dialog = useRef<HTMLDialogElement>(null), field = useRef<HTMLInputElement>(null);
   const [name, setName] = useState(initial);
   const [index, setIndex] = useState(filters[request.index - 1] ? request.index : 1);
   // Of the name that was tried. Another one has nothing wrong with it yet.
   const [answer, setAnswer] = useState(state);
   useEffect(() => setAnswer(state), [state]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const element = dialog.current!;
     element.showModal();
+    field.current!.focus();
+    field.current!.select();
     return () => element.close();
   }, []);
 
@@ -71,7 +73,7 @@ export function FileDialog({ choose, initial, caption, filters, save, multiple, 
           }}>
           {shown.map(entry => <option key={entry.name} value={entry.name}>{entry.name}{entry.dir ? "\\" : ""}</option>)}
         </select>
-        <input autoFocus aria-label="File name" placeholder="File name" value={name} required
+        <input ref={field} aria-label="File name" placeholder="File name" value={name} required
           onChange={e => type(e.target.value)} />
         {filters.length > 0 && (
           <select aria-label="File type" value={index} style={{ width: "100%", minWidth: 0 }}

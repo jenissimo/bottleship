@@ -47,9 +47,10 @@ let nextId = 0;
 const open = new Map<number, OpenMessageBox>();
 
 /** report() has them: a program that waits for an answer looks like a hang otherwise. */
-export function pendingMessageBoxes(): Array<{ id: number; text: string; caption: string; uType: number; waitingMs: number }> {
+export function pendingMessageBoxes(): Array<{ id: number; text: string; caption: string; uType: number; waitingMs: number; fileDialog: boolean }> {
     const now = performance.now();
-    return [...open].map(([id, { text, caption, uType, sinceMs }]) => ({ id, text, caption, uType, waitingMs: Math.round(now - sinceMs) }));
+    return [...open].map(([id, { text, caption, uType, sinceMs, choose }]) =>
+        ({ id, text, caption, uType, waitingMs: Math.round(now - sinceMs), fileDialog: !!choose }));
 }
 
 function announce(type: string, text: string, caption: string, uType: number, answer: (result: number) => void,
@@ -57,7 +58,7 @@ function announce(type: string, text: string, caption: string, uType: number, an
     const id = ++nextId;
     open.set(id, { text, caption, uType, sinceMs: performance.now(), answer, remove, choose });
     self.postMessage({ type, id, text, caption, uType, ...more });
-    harnessBus.emit("modalShown", { id, text, caption, uType });
+    harnessBus.emit("modalShown", { id, text, caption, uType, fileDialog: !!choose });
     return id;
 }
 

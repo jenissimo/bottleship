@@ -45,7 +45,7 @@ const BROWSER_ONLY = new Set([
     "hostRecord", "hostRecordStop", "hostReplay", "networkConsent", "soundLedger",
 ]);
 
-type ChooseFile = (choice: { name: string; index: number; replace: boolean }) => void;
+type ChooseFile = (name: string, filter?: number, replace?: boolean) => void;
 
 export interface HarnessFacade {
     /** Low-level: invoke any worker command, await the {ok,result|error} reply. */
@@ -259,9 +259,9 @@ export function installHarnessFacade(worker: Worker, getInputView?: () => Int32A
         return { dismissed: true, text };
     }
 
-    function chooseFile(name: string, { filter = 1, replace = false }: { filter?: number; replace?: boolean } = {}): { caption?: string } {
+    function chooseFile(name: string, { filter, replace }: { filter?: number; replace?: boolean } = {}): { caption?: string } {
         if (!liveModal?.choose) throw new HarnessError("no file dialog is on screen", HarnessErrorCode.NOT_FOUND);
-        liveModal.choose({ name, index: filter, replace });
+        liveModal.choose(name, filter, replace);
         return { caption: liveModal.box.caption };
     }
 
@@ -700,7 +700,7 @@ export function installHarnessFacade(worker: Worker, getInputView?: () => Int32A
         if (step.cmd === "onModal") { onMessageBox((step.args[0] as string) ?? ".*", (step.args[1] as string | number) ?? "ok"); return { armed: true, pattern: step.args[0] ?? ".*" }; }
         if (step.cmd === "clearModals") { clearModalAnswers(); return { cleared: true }; }
         if (step.cmd === "dismissModal") return dismissModal((step.args[0] as number | string) ?? "ok", (step.args[1] as boolean) ?? true);
-        if (step.cmd === "chooseFile") return chooseFile(step.args[0] as string, step.args[1] as { filter?: number; replace?: boolean } | undefined);
+        if (step.cmd === "chooseFile") return chooseFile(step.args[0] as string, (step.args[1] as { filter?: number; replace?: boolean } | null) ?? {});
         if (step.cmd === "networkConsent") return networkConsent((step.args[0] as string) ?? "state", step.args[1] as string | undefined, step.args[2] as string | undefined);
         if (step.cmd === "report") return reportWithHost(step.args, step.opts);
         if (step.cmd === "hostModals") return { modals: hostModalCensus() };

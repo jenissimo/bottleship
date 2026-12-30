@@ -263,7 +263,7 @@ describe("file dialogs", () => {
 
         test("the harness sees an open dialog, and any button of it means Cancel", async () => {
             const dialog = await open({ caption: "Load" });
-            expect(pendingMessageBoxes()).toMatchObject([{ id: dialog.id, caption: "Load" }]);
+            expect(pendingMessageBoxes()).toMatchObject([{ id: dialog.id, caption: "Load", fileDialog: true }]);
             resolveMessageBox(dialog.id!, 1);
             await rig.settle();
             expect(sent.at(-1)).toEqual({ type: "message_box_closed", id: dialog.id });

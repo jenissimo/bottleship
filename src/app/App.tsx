@@ -2090,14 +2090,15 @@ export default function App() {
           : { x: Number(x) | 0, y: Number(event.data.y) | 0 };
       }
       if (event.data?.type === "show_file_dialog") {
-        const { id, text, caption } = event.data;
+        const { id, text, caption, index } = event.data;
         const targetWorker = worker instanceof SessionWorker ? worker.replyTarget(event) : event.target as Worker;
         const choose: FileDialogRequest["choose"] = choice => targetWorker.postMessage({ type: "file_dialog_answer", id, choice });
         const harness = (window as any).__BS__?.harness;
         // Whatever button the harness presses, the dialog is cancelled.
         if (typeof harness?.autoModalReply?.({ text, caption }) === "number") choose(null);
         else {
-          harness?.setLiveModal?.(() => choose(null), { text, caption }, choose);
+          harness?.setLiveModal?.(() => choose(null), { text, caption },
+            (name: string, filter = index, replace = false) => choose({ name, index: filter, replace }));
           setFileDialogs(queue => [...queue, { ...event.data, worker: targetWorker, choose, state: {}, directory: "", entries: [] }]);
         }
       }
