@@ -110,6 +110,8 @@ export interface ChildBoot extends ChildProcessRequest {
     sessionObjects?: SharedArrayBuffer;
     /** The parent's host JIT mode: the page that decided it is not this worker's. */
     jitMode?: HostJitMode;
+    /** What the page told the parent about the device. */
+    appleMobile?: boolean;
     cpuBackend?: 'v86' | 'wwt';
     wwtFlatRam?: boolean;
     wwtMode?: import("../wwt/mode").WwtMode;
@@ -200,7 +202,7 @@ let nextChildBootId = 1;
 const unfinished = new Set<ChildProcessRecord>();
 let publishSession: ((port: MessagePort, record: ChildProcessRecord) => void) | undefined;
 let sessionFinished: (() => void) | undefined;
-let bootContext: (() => Pick<ChildBoot, 'config' | 'registry' | 'sessionObjects' | 'jitMode' | 'jitReason' | 'cpuBackend' | 'wwtFlatRam' | 'wwtMode' | 'wwtProcessors' | 'processorsChosenFor' | 'debugFlags'>) | undefined;
+let bootContext: (() => Pick<ChildBoot, 'config' | 'registry' | 'sessionObjects' | 'jitMode' | 'jitReason' | 'appleMobile' | 'cpuBackend' | 'wwtFlatRam' | 'wwtMode' | 'wwtProcessors' | 'processorsChosenFor' | 'debugFlags'>) | undefined;
 export function setChildBootContext(provider: typeof bootContext): void { bootContext = provider; }
 
 /** Applies a child's registry write to THIS process's store — the registry is system-wide,

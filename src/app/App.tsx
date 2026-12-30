@@ -40,6 +40,7 @@ import { SOUND_LEDGER_KEY } from "../audio/sound-ledger";
 import { getLogClient, sendLogToServer, writeDebugFile, writeDebugFileBase64, rotateLogFile, logArtifactPath } from "../utils/log-client";
 import { bundleLogName } from "../utils/bundle-url";
 import { sessionFromLocation } from "../harness/session";
+import { isAppleMobile } from "../utils/apple-mobile";
 import { resolveHostJitPolicy } from "../utils/host-jit-policy";
 import { installHarnessFacade } from "../harness/facade";
 import { getCachedGamepadMeta, initGamepadCache, readLiveGamepad, rescanGamepads } from "../gamepad-cache";
@@ -1341,6 +1342,7 @@ export default function App() {
       // The network stays down until the game needs it and the user agrees: no relay
       // sees this page's address before that (see network-consent.ts).
       consentHandlersRef.current.syncConsentStance();
+      globalWorker.postMessage({ type: "set_apple_mobile", told: isAppleMobile(navigator) });
       const jitPolicy = resolveHostJitPolicy({
         userAgent: navigator.userAgent,
         maxTouchPoints: navigator.maxTouchPoints,

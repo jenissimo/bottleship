@@ -17,6 +17,8 @@
 //   nochain    JIT on, direct block chaining off (the default on Android and on iOS/iPadOS
 //              below 27, where block chaining has not been measured)
 
+import { isAppleMobile } from "./apple-mobile";
+
 export type HostJitMode = "on" | "off" | "notail" | "nochain";
 
 export interface HostJitPolicy {
@@ -42,11 +44,6 @@ export function isHostJitMode(value: unknown): value is HostJitMode {
     return value === "on" || value === "off" || value === "notail" || value === "nochain";
 }
 
-function isAppleMobileWebKit(ua: string, maxTouchPoints: number): boolean {
-    if (/\b(iPhone|iPad|iPod)\b/.test(ua)) return true;
-    // iPadOS "desktop" UA. No Mac has a touchscreen, so touch points are the tell.
-    return /\bMacintosh\b/.test(ua) && /AppleWebKit\//.test(ua) && maxTouchPoints > 1;
-}
 
 /**
  * The iOS major the UA describes, or null when it cannot be known. Safari's `Version/NN`
@@ -67,7 +64,7 @@ export function resolveHostJitPolicy(signals: HostJitSignals): HostJitPolicy {
     const forced = requested === null ? undefined : QUERY_MODES[requested.toLowerCase()];
     if (forced) return { mode: forced, reason: "query" };
 
-    if (isAppleMobileWebKit(signals.userAgent, signals.maxTouchPoints)) {
+    if (isAppleMobile(signals)) {
         const major = appleMobileMajor(signals.userAgent);
         // Unknown means a frozen token on iOS 26 or later; notail is safe on 26 as well.
         if (major === null || major >= IOS_WEBKIT_JIT_BROKEN_MAJOR) {
