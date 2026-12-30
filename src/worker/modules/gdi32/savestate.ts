@@ -22,6 +22,7 @@ export interface UserImageRecord {
     xHotspot?: number;
     yHotspot?: number;
     systemCursorId?: number;
+    systemIconId?: number;
     isTopDown?: boolean;
     bitCount?: number;
     dibStride?: number;
@@ -44,7 +45,7 @@ export interface UserImageRecord {
 
 export const USER_IMAGE_FIELDS = {
     type: 'save', name: 'save', width: 'save', height: 'save', pixels: 'save', loading: 'save', xHotspot: 'save',
-    yHotspot: 'save', systemCursorId: 'save', isTopDown: 'save', bitCount: 'save', dibStride: 'save', dibTopDown: 'save',
+    yHotspot: 'save', systemCursorId: 'save', systemIconId: 'save', isTopDown: 'save', bitCount: 'save', dibStride: 'save', dibTopDown: 'save',
     dibBits: 'save', palette: 'save', compatibleBitmap: 'save', compatibleEmpty: 'save', bitsPtr: 'save', bitsSize: 'save',
     bmBpp: 'save', dibBpp: 'save', dibMasks: 'save', dibPalette: 'save', dibBitsPtr: 'save', shared: 'save',
     deleted: 'save', rectScratch: 'transient',
@@ -147,10 +148,14 @@ export function registerGdi32Participants(): void {
         restore: (d: Record<string, SaveValue>) => restoreUserImage(d),
     });
     savestateParticipants.add({
-        id: 'gdi32', version: 3, order: 45, covers: ['gdi32'], schema: GDI32_SCHEMA as unknown as SaveValue,
-        // A DC of version 2 has the default mixing mode and brush origin, no pen of it has lengths of its own, and
-        // an object was gone as soon as it was deleted.
-        migrations: { 2: { schemaHash: 'ac40fa0b81963b47', migrate: s => s } },
+        id: 'gdi32', version: 4, order: 45, covers: ['gdi32'], schema: GDI32_SCHEMA as unknown as SaveValue,
+        migrations: {
+            // A DC of version 2 has the default mixing mode and brush origin, no pen of it has lengths of its own, and
+            // an object was gone as soon as it was deleted.
+            2: { schemaHash: 'ac40fa0b81963b47', migrate: s => s },
+            // Version 3 refused an image of LoadIcon(NULL, ...).
+            3: { schemaHash: '4aa919aaf9af765e', migrate: s => s },
+        },
         capture: () => {
             try {
                 return captureGdi32State() as unknown as SaveValue;
