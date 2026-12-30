@@ -2294,7 +2294,8 @@ export const exports: Record<string, ThunkImplementation> = (() => {
         ensureVirtualMemoryOwner();
         const process = System.getInstance().process!, end = page + size;
         const region = process.addressSpace.getRegion(page), owner = virtualAllocRegions.find(page);
-        if (!region || (owner && end > owner.base + owner.size) || decommittedPages.intersects(page, size) || freeVirtualPages.intersects(page, size)) return 0;
+        // The first 64 KB have a region, but on Windows nobody can have memory there.
+        if (!region || page < GRANULARITY || (owner && end > owner.base + owner.size) || decommittedPages.intersects(page, size) || freeVirtualPages.intersects(page, size)) return 0;
         for (const [base, length] of virtualAllocRegions) {
             if (base < end && base + length > page && base !== owner?.base) return 0;
         }

@@ -10,8 +10,20 @@ import { decodeSse3, type Sse3Instruction } from "./sse3";
 const MIB = 1024 * 1024;
 const L2_BYTES = PAGE * 4;
 const WASM_PAGE = 65536;
+/** No instruction is longer. */
+const INSTRUCTION = 15;
+const INT3 = 0xcc;
 type Word = number | bigint;
 const unsigned = (v: Word) => typeof v === "bigint" ? BigInt.asUintN(64, v) : BigInt(v >>> 0);
+
+const sameBytes = (a: Uint8Array, b: Uint8Array): boolean => a.length === b.length && a.every((byte, i) => byte === b[i]);
+
+/** Code that was translated, as it was then. */
+interface Translated {
+    readonly bytes: Uint8Array;
+    /** Table slots by the address of the function. */
+    readonly slots: Map<number, number>;
+}
 
 export function hasMemory64(): boolean {
     return WebAssembly.validate(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0, 5, 4, 1, 7, 1, 1));
@@ -89,6 +101,14 @@ export class Win64Machine {
     private faultPc?: bigint;
     private inHostCall = false;
     private image?: Pick<MappedPe64, "headers" | "baseAddress">;
+    /** The pages of the image as long as nobody can have changed its code. Then all of it is translated ahead. */
+    private fixed?: { readonly first: number; readonly end: number };
+    /** Other code is translated page by page, when it runs. It can change at any time. */
+    private readonly translated = new Map<number, Translated>();
+    /** Instructions that end in the next page. */
+    private readonly crossing = new Map<number, Translated>();
+    /** Wasm frames can be of functions that were translated from other code than there is now. */
+    private stale = false;
     private expectedReturn = 0n;
     private boundary: Win64Boundary | undefined;
     private terminated = false;
@@ -103,6 +123,7 @@ export class Win64Machine {
             size > (this.memory64 ? 16384 : 4096) * MIB) throw new RangeError("Invalid WWT memory size");
         const memory = sharedMemory(size / WASM_PAGE, this.memory64);
         this.memory = new Win64Memory(memory, limit);
+        this.memory.codeChanged = page => this.forget(page);
         this.imports = new Win64Imports(this.memory);
         this.stop = BigInt(this.memory64 ? abi.stop_address64! : abi.stop_address >>> 0);
         this.yieldPc = BigInt(this.memory64 ? abi.yield_address64! : abi.yield_address >>> 0);
@@ -140,6 +161,10 @@ export class Win64Machine {
                 const pc = this.imports.dispatch(this.call, this.faultPc);
                 this.inHostCall = false;
                 this.faultPc = undefined;
+                if (this.stale) {
+                    this.stale = false;
+                    if (this.started) this.boundary ??= { kind: "preempt" };
+                }
                 // Win64Call has already popped the return PC. Save that exact PC across a parked import.
                 if (this.boundary || this.deadlineReached()) {
                     this.nextPc = pc;
@@ -186,9 +211,9 @@ export class Win64Machine {
         return start;
     }
 
-    private register(pc: bigint, slot: number): void {
+    private register(pc: number, slot: number): void {
         if (!this.memory.valid(pc, 1, EXECUTE)) throw new Error(`Non-executable WWT entry 0x${pc.toString(16)}`);
-        const page = Math.floor(Number(pc) / PAGE);
+        const page = Math.floor(pc / PAGE);
         let l2 = Number(this.l1[page]);
         if (l2 === this.zeroL2) {
             l2 = this.pages.get(page) ?? this.take(L2_BYTES);
@@ -197,11 +222,44 @@ export class Win64Machine {
             this.l1[page] = this.word(l2);
             this.stores[page] |= 1;
         }
-        new DataView(this.memory.wasm.buffer, l2, L2_BYTES).setUint32(Number(pc % 4096n) * 4, slot, true);
+        new DataView(this.memory.wasm.buffer, l2, L2_BYTES).setUint32(pc % PAGE * 4, slot, true);
         this.stats.entries++;
     }
 
-    private install(bytes: Uint8Array<ArrayBuffer>, requested?: bigint): number {
+    /** Lookups find no code in the page any more. A store of translated code does the same. */
+    private unregister(page: number): void {
+        if (!(this.stores[page]! & 1)) return;
+        this.l1[page] = this.word(this.zeroL2);
+        this.stores[page]! &= ~1;
+    }
+
+    /** The code in the page changes. */
+    private forget(page: number): void {
+        const { fixed } = this;
+        if (fixed && page >= fixed.first && page < fixed.end) {
+            // Its functions call each other without a lookup.
+            this.fixed = undefined;
+            this.sse3.clear();
+            for (let i = fixed.first; i < fixed.end; ++i) this.unregister(i);
+        } else if (this.translated.has(page)) this.unregister(page);
+        else return;
+        this.stale = true;
+    }
+
+    /** The program says that it has written code, anywhere when `size` is 0. */
+    codeWritten(address: number, size: number): void {
+        if (!size) {
+            for (const page of this.translated.keys()) this.forget(page);
+            return;
+        }
+        const end = Math.min(address + size, this.memory.limit);
+        for (let page = Math.floor(address / PAGE); page * PAGE < end; ++page) {
+            if (this.translated.has(page)) this.forget(page);
+        }
+    }
+
+    /** Returns the table slot of each function in the module. */
+    private install(bytes: Uint8Array<ArrayBuffer>): Map<number, number> {
         const module = new WebAssembly.Module(bytes);
         const abi = this.compiler.abi;
         const name = this.memory64 ? abi.funcs64_section! : abi.funcs_section;
@@ -235,26 +293,69 @@ export class Win64Machine {
                 throw new Error(`WWT fault ${code} at RIP 0x${unsigned(pc).toString(16)}, info 0x${unsigned(info).toString(16)}`);
             },
         } });
-        let result = 0;
+        const slots = new Map<number, number>();
         for (let i = 0; i < count; ++i) {
-            const pc = this.memory64 ? list.getBigUint64(4 + 8 * i, true) : BigInt(list.getUint32(4 + 4 * i, true));
-            this.register(pc, base + i);
-            if (requested === pc) result = base + i;
+            slots.set(this.memory64 ? Number(list.getBigUint64(4 + 8 * i, true)) : list.getUint32(4 + 4 * i, true), base + i);
         }
-        return result;
+        return slots;
+    }
+
+    private isFixed(pc: Word): boolean {
+        const page = Math.floor(Number(pc) / PAGE);
+        return !!this.fixed && page >= this.fixed.first && page < this.fixed.end;
     }
 
     private miss(pc: bigint): number {
         this.stats.misses++;
         this.faultPc = pc;
-        let size = PAGE - Number(pc % BigInt(PAGE));
-        // An instruction can cross the end of its first page.
-        if (this.memory.valid(pc + BigInt(size), PAGE, EXECUTE)) size += PAGE;
-        const code = this.memory.bytes(pc, size, EXECUTE);
-        const slot = this.install(this.compiler.translateX64(code, pc, this.memory64), pc);
+        const at = Number(pc);
+        const slot = this.isFixed(pc) ? this.translateImage(at) : at % PAGE > PAGE - INSTRUCTION ? this.translateCrossing(at) : this.translatePage(at);
         if (!slot) throw new Error(`WWT did not compile RIP 0x${pc.toString(16)}`);
         this.faultPc = undefined;
         return slot;
+    }
+
+    /** Code of the image that nobody has seen when it was translated. */
+    private translateImage(at: number): number | undefined {
+        let size = PAGE - at % PAGE;
+        // An instruction can cross the end of its first page.
+        if (this.memory.valid(at + size, PAGE, EXECUTE)) size += PAGE;
+        const slots = this.install(this.compiler.translateX64(this.memory.bytes(at, size, EXECUTE), BigInt(at), this.memory64));
+        for (const [pc, slot] of slots) this.register(pc, slot);
+        return slots.get(at);
+    }
+
+    /** One page, so that a change in it makes only its own functions useless. Calls to other pages look them up. */
+    private translatePage(at: number): number | undefined {
+        const page = Math.floor(at / PAGE), bytes = this.memory.bytes(page * PAGE, PAGE, EXECUTE);
+        let known = this.translated.get(page);
+        if (!known || !sameBytes(known.bytes, bytes)) this.translated.set(page, known = { bytes: bytes.slice(), slots: new Map() });
+        let slot = known.slots.get(at);
+        if (slot === undefined) {
+            const code = this.compiler.translateX64(bytes, BigInt(page * PAGE), this.memory64, BigInt(at));
+            for (const [pc, slot] of this.install(code)) {
+                if (pc % PAGE > PAGE - INSTRUCTION) continue;
+                known.slots.set(pc, slot);
+                this.register(pc, slot);
+            }
+            slot = known.slots.get(at);
+        } else this.register(at, slot);
+        return slot;
+    }
+
+    /**
+     * Code where an instruction may end in the next page. A lookup would miss a change there, so such code has
+     * no entry and comes here every time.
+     */
+    private translateCrossing(at: number): number | undefined {
+        const first = PAGE - at % PAGE, bytes = new Uint8Array(first + INSTRUCTION).fill(INT3);
+        bytes.set(this.memory.bytes(at, first, EXECUTE));
+        if (this.memory.valid(at + first, INSTRUCTION, EXECUTE)) bytes.set(this.memory.bytes(at + first, INSTRUCTION, EXECUTE), first);
+        let known = this.crossing.get(at);
+        if (!known || !sameBytes(known.bytes, bytes)) {
+            this.crossing.set(at, known = { bytes, slots: this.install(this.compiler.translateX64(bytes, BigInt(at), this.memory64)) });
+        }
+        return known.slots.get(at);
     }
 
     load(file: Uint8Array, base?: bigint, startup: "invoke" | "scheduled" = "invoke"): bigint {
@@ -268,14 +369,14 @@ export class Win64Machine {
             maxImageBytes: Math.min(this.memory.limit, 256 * MIB),
             baseAddress: base ?? (fits ? h.preferredBase : this.memory.findSpace(h.sizeOfImage)),
         });
-        if (image.regions.some(r => r.write && r.execute)) throw new Error("Win64 writable code is unsupported");
         if (!image.regions.some(r => r.execute && r.rva <= h.entryPointRva && h.entryPointRva < r.rva + r.size)) {
             throw new Error("Win64 entry point is not executable");
         }
         if (h.sizeOfStackReserve > BigInt(this.memory.limit) || h.sizeOfStackCommit > h.sizeOfStackReserve) {
             throw new RangeError("Invalid Win64 stack size");
         }
-        const code = this.compiler.translatePe64(packMappedPe64(image), this.memory64);
+        // A program that can change its code usually does, for example because it is packed.
+        const code = image.regions.some(r => r.write && r.execute) ? undefined : this.compiler.translatePe64(packMappedPe64(image), this.memory64);
         this.memory.writeGuestCode(image);
         this.image = { headers: image.headers, baseAddress: image.baseAddress };
         const size = Math.max(WASM_PAGE, Number(h.sizeOfStackReserve));
@@ -296,7 +397,10 @@ export class Win64Machine {
         this.memory.set64(peb + 0x10n, image.baseAddress);
         this.call.setGs(teb);
         this.call.setReg(4, this.stackTop);
-        this.install(code);
+        if (code) {
+            for (const [pc, slot] of this.install(code)) this.register(pc, slot);
+            this.fixed = { first: Number(image.baseAddress) / PAGE, end: Math.ceil((Number(image.baseAddress) + h.sizeOfImage) / PAGE) };
+        }
         const { callbacks, block: tlsBlock } = this.setupTls(image, tls);
         this.entry = image.entryPoint;
         this.context = { call: this.call, tid: 0x14, stack: bottom, tlsBlock, pc: this.entry, expected: 0n };
@@ -514,7 +618,7 @@ export class Win64Machine {
                     if (!op) {
                         op = decodeSse3(this.memory, at);
                         if (!op) throw new Error("Unsupported AMD64 instruction at RIP 0x" + at.toString(16));
-                        this.sse3.set(at, op);
+                        if (this.isFixed(at)) this.sse3.set(at, op);
                     }
                     pc = op(this.call);
                     ++this.stats.sse3;

@@ -172,6 +172,18 @@ test("VirtualQuery keeps a spill that starts inside a page committed after the s
     });
 });
 
+test("VirtualQuery reports a heap block above the surfaces as committed and ends the free range before it", () => {
+    withHighHeap((memory, query) => {
+        memory.alloc(MEM_HEAP_SIZE);
+        const upper = memory.allocTopDown(3 * PAGE, PAGE), lower = memory.allocTopDown(PAGE, PAGE);
+        expect(lower).toBeGreaterThanOrEqual(MEM_HEAP_HIGH_BASE);
+        expect(query(upper + PAGE + 5)).toMatchObject({ base: upper + PAGE, allocationBase: upper + PAGE, regionSize: PAGE, state: MEM_COMMIT });
+        expect(query(lower)).toMatchObject({ regionSize: PAGE, state: MEM_COMMIT });
+        const gap = query(MEM_HEAP_HIGH_BASE);
+        expect([gap.state, gap.base + gap.regionSize]).toEqual([MEM_FREE, lower]);
+    });
+});
+
 test("surface backing falls back to the process heap when no upper RAM exists", () => {
     const ram = new Uint8Array(0x400000);
     const space = new AddressSpace(() => ram);

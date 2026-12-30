@@ -9,7 +9,7 @@ import { setFileApisAnsi } from "../../src/worker/modules/kernel32/file-io-strin
 import { Kernel32 } from "../../src/worker/modules/kernel32";
 import type { VirtualFileSystem } from "../../src/worker/runtime/filesystem/vfs";
 import { installFakeOpfs } from "./fixtures/fake-opfs";
-import { guestRigs, type GuestRig } from "./helpers/both-abis";
+import { guestRigs, queryMemory, type GuestRig } from "./helpers/both-abis";
 import { contents, mountShipped } from "./helpers/shipped-files";
 
 const MEMORY = -1, NONE = 0xffffffff, SAME_PROCESS = -1;
@@ -425,13 +425,8 @@ describe("file mappings", () => {
             expect((await contents(files, "a.dat"))!.slice(0, 3)).toEqual([1, 2, SMALL[2]!]);
         });
 
-        // An AMD64 program has no VirtualQuery and VirtualAlloc yet, and its code comes from images only.
-        if (abi === "i386") {
-            const query = (address: number) => {
-                const info = rig.data(28);
-                expect(rig.call("VirtualQuery", address, info, 28)).toBe(28);
-                return Array.from({ length: 7 }, (_, i) => rig.memory.u32(info + 4 * i));
-            };
+        {
+            const query = (address: number) => queryMemory(rig, address);
             const protect = (address: number, size: number, protection: number): [error: number, old: number] => {
                 const old = rig.data(4), error = errorOf("VirtualProtect", address, size, protection, old);
                 return [error, rig.memory.u32(old)];
@@ -475,7 +470,7 @@ describe("file mappings", () => {
                 expect([rig.call("VirtualAlloc", view, PAGE, COMMIT, READWRITE), rig.memory.u8(view)]).toEqual([view, 1]);
             });
 
-            test("translated code goes when a file comes in its place", async () => {
+            if (abi === "i386") test("translated code goes when a file comes in its place", async () => {
                 const dirty: [number, number][] = [], manager = preemptionManager as unknown as { wasmExports: unknown }, saved = manager.wasmExports;
                 const file = open("a.dat", GENERIC_READ + GENERIC_WRITE + GENERIC_EXECUTE), handle = section(file, 0x40);
                 const read = files.readInto.bind(files), covers = (at: number) => dirty.some(([from, to]) => from <= at && at < to);
