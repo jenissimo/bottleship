@@ -1,6 +1,9 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { encodeValue, type SaveValue } from "../../src/worker/savestate/value-codec";
 import { CaptureRefusal } from "../../src/worker/savestate/object-codecs";
+import { System } from "../../src/worker/core/system";
+import { getSystemIconHandle } from "../../src/worker/modules/user32/system-icons";
+import { getSystemCursorHandle } from "../../src/worker/modules/user32/system-cursors";
 import { GDIContext } from "../../src/worker/modules/gdi32/context";
 import { captureUserImage, restoreUserImage, type UserImageRecord } from "../../src/worker/modules/gdi32/savestate";
 import { defaultDrawingAttributes } from "../../src/worker/winapi/gdi32/device-context";
@@ -156,6 +159,16 @@ describe("user images", () => {
         const { rectScratch, ...rest } = record;
         expect(rectScratch!.length).toBe(8);
         expect(restoreUserImage(structuredClone(saved))).toEqual(rest);
+    });
+
+    test("the icons and cursors of Windows are saved, and keep their handle", () => {
+        const { resourceProvider } = System.getInstance();
+        for (const handleOf of [() => getSystemIconHandle(32516), () => getSystemCursorHandle(32512)]) {
+            const handle = handleOf();
+            const image = resourceProvider.getUserObject(handle) as unknown as UserImageRecord;
+            Object.assign(image, restoreUserImage(structuredClone(captureUserImage(image))));
+            expect(handleOf()).toBe(handle);
+        }
     });
 
     test("refuse a field without a policy and an image still loading", () => {
