@@ -16,6 +16,7 @@ import { RENDER_TWIN_KINDS } from "./twin-kinds";
 import { REPLY_LATER, type RenderRequest, type RenderTwinFactory, type RenderTwinHost } from "./render-twin";
 import type { SplitDevice } from "./types";
 import type { SplitQueryResult } from "./remote-state";
+import { PictureBellRope, sharedNow, type FinishedPicture, type PictureBellLine } from "./picture-bell";
 
 type RingHandler = (mem8: Uint8Array, mem32: Uint32Array, ptr: number) => void;
 
@@ -33,7 +34,8 @@ interface GammaMessage { type: "gamma"; ramp: GammaRampData | null }
 /** The running title: this device builds the pipelines it recorded for that title before. */
 interface PipelineLibraryMessage { type: "pipelineLibrary"; gameId: string | null }
 interface BundledPipelinesMessage { type: "bundledPipelines"; log: Uint8Array }
-type InMessage = InitMessage | TwinMessage | QueueMessage | RenderRequest | FlagsMessage | TargetMessage | GammaMessage | PipelineLibraryMessage | BundledPipelinesMessage;
+interface PictureBellMessage { type: "pictureBell"; line: PictureBellLine | null }
+type InMessage = InitMessage | TwinMessage | QueueMessage | RenderRequest | FlagsMessage | TargetMessage | GammaMessage | PipelineLibraryMessage | BundledPipelinesMessage | PictureBellMessage;
 
 // Filled by init: the modules are imported only after the flags they read at load are set.
 let replayer: import("./replay").SplitReplayer | null = null;
@@ -52,6 +54,13 @@ let argCounts = new Int32Array(0);
 let lastHandlers: { entries: Array<[number, string, number]>; splitRecordId: number } | null = null;
 const unknownIds = new Set<number>();
 const walk = { batches: 0, entries: 0, records: 0, unknown: 0, malformed: 0, handlerThrows: 0 };
+// @transient(render-worker lifetime: the emulator worker sends it again when it has another CPU)
+let pictureBell: PictureBellRope | null = null;
+// @transient(render-worker lifetime: a count that no bell starts again)
+let pictures = 0;
+// @transient(render-worker lifetime: the picture of the batch that is replayed)
+let pictureSent: FinishedPicture | null = null;
+const finishPicture = (): FinishedPicture => ({ number: ++pictures, finishedAt: sharedNow() });
 let presentCanvas: OffscreenCanvas | null = null;
 let renderBackend: import("../../backends/webgpu/webgpu-backend").WebGPUBackend | null = null;
 /** This worker's device lifecycle as [status, generation]: the fronts' loss source. */
@@ -74,7 +83,8 @@ const host: RenderTwinHost = {
         return renderBackend;
     },
     postFrame: (slot, bitmap, meta) => {
-        (self as unknown as Worker).postMessage({ type: "frame", slot, bitmap, meta }, [bitmap]);
+        pictureSent = finishPicture();
+        (self as unknown as Worker).postMessage({ type: "frame", slot, bitmap, meta, picture: pictureSent }, [bitmap]);
     },
     captureRingHandlers: (register) => captureRingHandlers(register),
     gateRingHandler: (name, gate) => { gatesByName.set(name, gate); },
@@ -203,6 +213,8 @@ async function replayQueue(msg: QueueMessage): Promise<void> {
         type: "retired", batch: msg.batch, gpuErrors: errors, gpu: gpuSnapshot?.(),
         queryResults: results.length ? results : undefined, bytes: msg.bytes,
     }, [msg.bytes]);
+    if (pictureSent) pictureBell?.ring(pictureSent.number);
+    pictureSent = null;
     drainQueryReadbacks();
 }
 
@@ -283,7 +295,9 @@ async function answer(msg: RenderRequest): Promise<void> {
                 const reply = await replayRenderPacket(renderBackend, presentCanvas, msg);
                 const gpuErrors = pendingGpuErrors.size ? [...pendingGpuErrors.values()] : undefined;
                 pendingGpuErrors.clear();
-                (self as unknown as Worker).postMessage({ type: "reply", id: msg.id, value: reply.value, gpuErrors }, reply.transfer);
+                const picture = reply.transfer.some(part => part instanceof ImageBitmap) ? finishPicture() : undefined;
+                (self as unknown as Worker).postMessage({ type: "reply", id: msg.id, value: reply.value, gpuErrors, picture }, reply.transfer);
+                if (picture) pictureBell?.ring(picture.number);
                 return;
             }
             case "stats":
@@ -383,6 +397,7 @@ self.onmessage = (e: MessageEvent<InMessage>) => {
         switch (msg.type) {
             case "init": await init(msg); break;
             case "flags": applyFlags(msg.flags); break;
+            case "pictureBell": pictureBell = msg.line && new PictureBellRope(msg.line); break;
             case "pipelineLibrary": {
                 const { pipelineLibrary } = await import("../../backends/webgpu/shared/pipeline-library");
                 await pipelineLibrary.open(msg.gameId, "render");

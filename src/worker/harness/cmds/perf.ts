@@ -1809,6 +1809,15 @@ export function registerPerfCommands(svc: HarnessService): void {
         };
     });
 
+    /** pictureWaits({reset?}) - how long finished pictures of the render worker waited until this worker took them, in ms
+     *  over the last 1024, and how many slices of the guest ended early for one. */
+    svc.register("pictureWaits", async (args) => {
+        const { getSplitRenderClient } = await import("../../render/split/render-client");
+        const waits = getSplitRenderClient()?.pictureWaits.summary(!!(args[0] as { reset?: boolean } | undefined)?.reset);
+        const { yieldCauses } = (cpu()?.getTranslationStats?.() ?? {}) as { yieldCauses?: { slices: number; pictures: number } };
+        return waits ? { ...waits, slices: yieldCauses?.slices ?? null, endedEarly: yieldCauses?.pictures ?? null } : null;
+    });
+
     /**
      * threadMarks() — emit a `bottleship.thread` UserTiming mark on this worker ("emulator") and
      * on the split render worker ("split-render"), INSIDE an active trace: every worker is a

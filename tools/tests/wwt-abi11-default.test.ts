@@ -6,6 +6,7 @@ import { WwtCompiler, WwtTranslationStackOverflow } from "../../src/worker/wwt/t
 import { WwtWallClock } from "../../src/worker/wwt/wall-clock";
 import { WwtCpu } from "../../src/worker/wwt/cpu";
 import { installWwtHypercall } from "../../src/worker/wwt/hypercall";
+import { PictureBellRope } from "../../src/worker/render/split/picture-bell";
 import { GUEST_CPU_SIGNATURE, guestProcessorCount } from "../../src/worker/core/guest-cpu-identity";
 import { runGuest } from "./helpers/run-guest";
 
@@ -391,6 +392,50 @@ describe("fast ABI11 in the BottleShip runtime", () => {
             runGuest(core, () => core.in_hlt[0] !== 0);
             expect(presents.length).toBeGreaterThan(0);
             expect(new Set(presents)).toEqual(new Set([7]));
+        } finally {
+            machine.dispose();
+        }
+    });
+
+    test("a finished picture ends one slice, after the host function that runs meanwhile", async () => {
+        const { machine, core } = await fastCpu();
+        try {
+            const rope = new PictureBellRope(core.pictureBell!.line), rounds = 100_000, returned = 0x31000;
+            const pictures = () => core.getTranslationStats().yieldCauses.pictures;
+            let rings = [1, 2];
+            core.io.register_write(0x99, null, undefined, undefined, () => { for (const picture of rings) rope.ring(picture); });
+            core.mem8.set([
+                0xba, 0x99, 0, 0, 0, 0xef,          // mov edx, 0x99; out dx, eax
+                0xff, 0x05, 0, 0x10, 0x03, 0,       // inc dword [returned]
+                0xbe, 0xa0, 0x86, 1, 0,             // mov esi, rounds
+                0x43, 0x4e, 0x75, 0xfc,             // L: inc ebx; dec esi; jnz L
+                0xf4,
+            ], PARK);
+            const start = () => {
+                core.in_hlt[0] = core.reg32[3] = 0;
+                core.reg32[4] = STACK;
+                core.instruction_pointer[0] = PARK;
+            };
+            // The guest's clock stands still here, so nothing else ends a slice.
+            start();
+            core.main_loop();
+            expect(core.mem8[returned]).toBe(1);
+            expect(core.in_hlt[0]).toBe(0);
+            expect(core.reg32[3]).toBeLessThan(rounds);
+            expect(pictures()).toBe(1);
+            core.main_loop();
+            expect(core.in_hlt[0]).toBe(1);
+            expect(core.reg32[3]).toBe(rounds);
+            expect(pictures()).toBe(1);
+
+            // The message was read between two slices, and the picture rings only then.
+            core.pictureBell!.hear(3);
+            rope.ring(3);
+            rings = [];
+            start();
+            core.main_loop();
+            expect(core.in_hlt[0]).toBe(1);
+            expect(pictures()).toBe(1);
         } finally {
             machine.dispose();
         }

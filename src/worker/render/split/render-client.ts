@@ -18,6 +18,7 @@ import { EmulatorConfig } from "../../core/emulator-config-manager";
 import { recordGpuError, type GpuErrorKind } from "../../core/gpu-error-log";
 import { pipelineLibrary } from "../../backends/webgpu/shared/pipeline-library";
 import { hostStall } from "../../runtime/host-stall";
+import { PictureWaits, type FinishedPicture, type PictureBell } from "./picture-bell";
 import {
     RemoteGpuLifecycle, SplitQueryResultTable, type RemoteGpuStatus, type SplitQueryResult,
 } from "./remote-state";
@@ -285,6 +286,18 @@ export class SplitRenderClient implements SplitRemote {
         this.sentGammaGeneration = generation;
     }
 
+    private bell: PictureBell | null = null;
+    readonly pictureWaits = new PictureWaits();
+
+    /** The bell belongs to the CPU, which another program may replace. `__noPictureBell` is for A/B. */
+    private syncPictureBell(): void {
+        const cpu = System.getInstance().process?.v86?.cpu as { pictureBell?: PictureBell } | undefined;
+        const bell = (globalThis as { __noPictureBell?: boolean }).__noPictureBell ? null : cpu?.pictureBell ?? null;
+        if (bell === this.bell) return;
+        this.bell = bell;
+        this.worker.postMessage({ type: "pictureBell", line: bell?.line ?? null });
+    }
+
     private syncPresentTarget(): void {
         const backend = System.getInstance().services.render.getBackend() as WebGPUBackend | null;
         const size = backend?.getCanvasSize();
@@ -299,6 +312,7 @@ export class SplitRenderClient implements SplitRemote {
 
     ship(queue: Uint8Array, end: number, splitRecordId: number, methodNames: readonly string[]): void {
         this.syncPresentTarget();
+        this.syncPictureBell();
         const generation = this.handlers.getWbufHandlerGeneration();
         const table = generation !== this.sentHandlerGeneration ? this.handlers.describeTransportSafeHandlers() : null;
         if (table) this.sentHandlerGeneration = table.generation;
@@ -382,6 +396,7 @@ export class SplitRenderClient implements SplitRemote {
     /** Submit an API packet in the same order as twin calls. */
     packet(api: string, slot: number, command: unknown, transfer: Transferable[] = []): Promise<unknown> {
         this.syncPresentTarget();
+        this.syncPictureBell();
         this.syncPipelineLibrary();
         this.syncGammaRamp();
         return this.request("packet", { api, slot, command }, transfer);
@@ -408,7 +423,12 @@ export class SplitRenderClient implements SplitRemote {
         gpu?: [RemoteGpuStatus, number];
         timestampQuery?: boolean;
         bytes?: ArrayBuffer;
+        picture?: FinishedPicture;
     }): void {
+        if (msg.picture) {
+            this.bell?.hear(msg.picture.number);
+            this.pictureWaits.note(msg.picture.finishedAt);
+        }
         switch (msg.type) {
             case "frame": {
                 const layer = this.screens.get(msg.slot ?? -1);

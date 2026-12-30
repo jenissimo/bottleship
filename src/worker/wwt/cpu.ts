@@ -6,6 +6,7 @@ import { loadWwtProvider, type WwtMachine } from "./cpu-provider";
 import type { BottleShipMachine } from "./machine";
 import { GuestProcessorClient } from "./processors/guest-processor-client";
 import { DUE } from "./processors/protocol";
+import { PictureBell } from "../render/split/picture-bell";
 import { deliverProtectedFault, emulateDescriptorInstruction, emulateProtectedInstruction, updateSegment } from "./cpu-protected";
 import { emulateWwtPortIo } from "./port-io";
 import { packMappedPe, readOnlyCodePrefix } from "./pe-aot";
@@ -204,7 +205,7 @@ export class WwtCpu {
         missAfterCall: 0, missOther: 0, missRepeat: 0, missSinceResume: 0, timerExtensions: 0 };
     private readonly missedOnce = new Set<number>();
     private resumedSlice = false;
-    private readonly yieldCauses = { slices: 0, timerCappedSlices: 0, requested: 0 };
+    private readonly yieldCauses = { slices: 0, timerCappedSlices: 0, requested: 0, pictures: 0 };
     /** Guest exits by the x87 precision-control field in force (PC=00, 01, 10, 11). */
     private readonly precisionControlExits = [0, 0, 0, 0];
     timerFiredByKind?: () => readonly number[];
@@ -280,6 +281,8 @@ export class WwtCpu {
         this.fpu_status_word = new Uint16Array(buffer, cpuStateBase + FPU_STATUS, 1);
         this.independentMmxRegisters = new Uint8Array(buffer, cpuStateBase + FPU_ST_OFFSET + 8 * F80_SIZE, 8 * 8);
         this.cpu = this.newCpu();
+        if (machine.wallClock) this.pictureBell = 
+            new PictureBell(buffer as unknown as SharedArrayBuffer, this.cpu + machine.abi.cpu.PREEMPT_AT);
         const budgetAddress = machine.nativeAlloc(4, 4);
         this.cycleBudget = new Uint32Array(buffer, budgetAddress, 1);
         const tlbBytes = (machine.abi.cpu.PAGE_TLB_SLOTS ?? 0) * 8;
@@ -330,6 +333,8 @@ export class WwtCpu {
     bundlePeAot?: BundlePeAot;
     /** How many frames the program has shown. */
     readPresents?: () => number | undefined;
+    /** The render worker rings it for a finished picture. */
+    readonly pictureBell?: PictureBell;
     private wallDeadline = 0;
     private timerSliceMs = 0;
     private readCodePermission?: (address: number) => boolean;
@@ -352,12 +357,12 @@ export class WwtCpu {
         this.armPreemption();
     }
 
-    /** The guest stops here for the deadline, or at once for a request of the second processor. */
+    /** The guest stops here for the deadline, or at once for a request of the second processor or a finished picture. */
     private armPreemption(): void {
         const { PREEMPT_AT } = this.machine.abi.cpu;
         Atomics.store(this.words, (this.cpu + PREEMPT_AT) >>> 2, this.wallDeadline);
-        // It writes the same word, after its request.
-        if (this.second?.calling || this.second?.signalled) this.setCpuWord(this.cpu, PREEMPT_AT, DUE);
+        // Both write the same word, after what they want.
+        if (this.second?.calling || this.second?.signalled || this.pictureBell?.rung) this.setCpuWord(this.cpu, PREEMPT_AT, DUE);
     }
 
     addProcessor(machine: BottleShipMachine): void {
@@ -952,8 +957,13 @@ export class WwtCpu {
                     this.publishGuestState(cpu, eip);
                     if (!this.attend()) return true;
                 }
-                this.armPreemption();
             }
+            if (this.pictureBell?.rung) {
+                this.pictureBell.hear();
+                if (!this.shouldYield()) this.yieldCauses.pictures++;
+                this.yieldRequested = true;
+            }
+            this.armPreemption();
             if (!this.yieldAtDeadline(cpu, eip, true)) return false;
             this.contract.preemptYields++;
             this.publishGuestState(cpu, eip);
