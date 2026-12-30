@@ -20,6 +20,7 @@ import type { FastPathImplementation } from "../../src/worker/core/thunking/thun
 import { TEB_OFFSETS } from "../../src/worker/core/teb-manager";
 import { setGuestProcessorCount } from "../../src/worker/core/guest-cpu-identity";
 import { hypercallDataManager } from "../../src/worker/core/cpu/hypercall-data";
+import { KERNEL_EVENT_HANDLE_BASE } from "../../src/worker/core/cpu/hypercall-event-mirror";
 import { TimeService } from "../../src/worker/runtime/time";
 import { readRetiredInsns } from "../../src/worker/core/cpu/cpu-views";
 import { fpuPush } from "../../src/worker/core/fpu-helper";
@@ -372,6 +373,8 @@ function hostCall(id: number): void {
 
 beforeEach(() => {
     finished.clear();
+    // Only the first handles have a place in the event table, and other test files have used some up.
+    (SystemResourceProvider.getInstance() as any).nextKernelHandle = KERNEL_EVENT_HANDLE_BASE;
     retired = readRetiredInsns(cpu as never);
     retiredSteppedBack = false;
     mem.fill(0, DATA, DATA + 0x1000);
