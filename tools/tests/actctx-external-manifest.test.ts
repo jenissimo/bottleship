@@ -107,3 +107,52 @@ test("a context redirects the names an assembly's manifest adds without loading 
         Object.assign(system, { process, scheduler, fileSystem });
     }
 });
+
+/** Files by lower-case path; a folder exists while something is in it. */
+function disk(paths: Record<string, string>) {
+    const files = new Map(Object.entries(paths).map(([path, text]) => [path.toLowerCase(), { path, bytes: new TextEncoder().encode(text) }]));
+    const made: string[] = [];
+    const vfs = {
+        statEntry: (path: string) => files.has(path.toLowerCase()) ? { kind: "file", path } : null,
+        listDirectory: (dir: string) => {
+            const inside = new Map<string, { name: string; path: string; kind: string; size: number }>();
+            for (const { path } of files.values()) {
+                if (!path.toLowerCase().startsWith(`${dir.toLowerCase()}\\`)) continue;
+                const [name, ...rest] = path.slice(dir.length + 1).split("\\");
+                inside.set(name!, { name: name!, path: `${dir}\\${name}`, kind: rest.length ? "dir" : "file", size: 1 });
+            }
+            return [...inside.values()];
+        },
+        ensureDirTreeSync: (dir: string) => { made.push(dir); },
+        open: async (path: string, _access: number, disposition: number) => {
+            if (disposition === 2) files.set(path.toLowerCase(), { path, bytes: new Uint8Array() });
+            return files.has(path.toLowerCase()) ? { path } : null;
+        },
+        getFileSize: (path: string) => files.get(path.toLowerCase())?.bytes.length ?? 0,
+        read: async (h: { path: string }) => files.get(h.path.toLowerCase())!.bytes,
+        write: async (h: { path: string }, data: Uint8Array) => { files.get(h.path.toLowerCase())!.bytes = data; return data.length; },
+    } as unknown as Parameters<SideBySideAssemblies["installLooseRuntimes"]>[2];
+    return { vfs, made, text: (path: string) => new TextDecoder().decode(files.get(path.toLowerCase())?.bytes) };
+}
+
+test("a runtime that lies loose beside the program is installed where its manifest is served from", async () => {
+    const xml = '<assembly><dependentAssembly><assemblyIdentity name="Microsoft.VC90.CRT" version="9.0.21022.8" publicKeyToken="1fc8b3b9a1e18e3b" processorArchitecture="x86" type="win32"/></dependentAssembly></assembly>';
+    const loose = { "C:\\Games\\T\\MSVCR90.dll": "runtime", "C:\\Games\\T\\msvcp90.dll": "library" };
+    const bind = async (files: Record<string, string>) => {
+        const made = disk(files), assemblies = new SideBySideAssemblies();
+        await assemblies.installLooseRuntimes(xml, "C:\\Games\\T\\", made.vfs);
+        assemblies.add(xml, "C:\\Games\\T\\", made.vfs);
+        return { ...made, found: assemblies.find("msvcr90.dll") };
+    };
+    const done = await bind(loose);
+    const folder = "C:\\WINDOWS\\WinSxS\\x86_Microsoft.VC90.CRT_1fc8b3b9a1e18e3b_9.0.21022.8_x-ww_0";
+    expect(done.found).toBe(`${folder}\\msvcr90.dll`);
+    expect(done.text(`${folder}\\msvcr90.dll`)).toBe("runtime");
+    expect(done.text(`${folder}\\msvcp90.dll`)).toBe("library");
+
+    // Its own manifest makes the loose copy a private assembly, an installed one comes first, and nothing comes from nothing.
+    expect((await bind({ ...loose, "C:\\Games\\T\\Microsoft.VC90.CRT.manifest": "<assembly/>" })).made).toEqual([]);
+    const other = "C:\\WINDOWS\\WinSxS\\x86_microsoft.vc90.crt_1fc8b3b9a1e18e3b_9.0.30729.17_none_a\\msvcr90.dll";
+    expect(await bind({ ...loose, [other]: "newer" })).toMatchObject({ made: [], found: other });
+    expect(await bind({ "C:\\Games\\T\\msvcp90.dll": "library" })).toMatchObject({ made: [], found: null });
+});
