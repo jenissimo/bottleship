@@ -1,5 +1,5 @@
 /**
- * Critical sections, SRW locks, Interlocked* and the pseudo handles answered in guest code
+ * Critical sections, SRW locks, Interlocked*, Encode/DecodePointer and the pseudo handles answered in guest code
  * (kernel32/sync-stubs.ts), EXECUTED as translated x86. The oracle is the JS handler each stub
  * stands in for: from the same section and thread, both must leave the same bytes and return the
  * same value, and a stub that cannot answer must trap with the section untouched.
@@ -11,6 +11,7 @@ import { WwtCpu } from "../../src/worker/wwt/cpu";
 import { installWwtHypercall } from "../../src/worker/wwt/hypercall";
 import { SYNC_STUB_EXPORTS, writeSyncStubs, type SyncInlineStubs } from "../../src/worker/modules/kernel32/sync-stubs";
 import { exports as sync } from "../../src/worker/modules/kernel32/sync";
+import { exports as exceptionApi, getPointerCookie } from "../../src/worker/modules/kernel32/exception";
 import { exports as processApi } from "../../src/worker/modules/kernel32/process/process";
 import { writeGatedReturnTrampoline } from "../../src/worker/modules/d3d9/capture-trampolines";
 import { TEB_OFFSETS } from "../../src/worker/core/teb-manager";
@@ -42,7 +43,7 @@ beforeAll(async () => {
     view = new DataView(mem.buffer, mem.byteOffset);
     let bump = 0x20000;
     const allocator = { alloc: (n: number) => { const a = bump; bump += (n + 15) & ~15; return a; } };
-    stubs = writeSyncStubs(allocator, () => mem, TRAPS);
+    stubs = writeSyncStubs(allocator, () => mem, TRAPS, getPointerCookie());
     gated = writeGatedReturnTrampoline(allocator, () => mem, { gateAddr: GATE, value: 0x1234, popBytes: 4 });
     mem.set([0xba, 0x34, 0x12, 0, 0, 0xef], DONE);            // mov edx,0x1234; out dx,eax
     view.setUint32(TEB + TEB_OFFSETS.clientIdThread, ME, true);
@@ -236,6 +237,18 @@ describe("Interlocked and pseudo-handle stubs", () => {
                 expect(run(stubs[SYNC_STUB_EXPORTS[name.toLowerCase()]!], [WORD, ...args])).toEqual({ value, trapped: [] });
                 expect(view.getUint32(WORD, true)).toBe(after);
             }
+        }
+    });
+
+    test("a pointer that the stub encodes is decoded by the handler, and the other way round", () => {
+        const encode = stubs[SYNC_STUB_EXPORTS.encodepointer!], decode = stubs[SYNC_STUB_EXPORTS.decodepointer!];
+        for (const pointer of [...VALUES, 0x401000]) {
+            const encoded = run(encode, [pointer]);
+            expect(encoded).toEqual({ value: handler("EncodePointer", [pointer], exceptionApi), trapped: [] });
+            // The CRT takes 0 for a pointer that it has not encoded yet.
+            if (pointer === 0) expect(encoded.value).not.toBe(0);
+            expect(handler("DecodePointer", [encoded.value], exceptionApi)).toBe(pointer);
+            expect(run(decode, [encoded.value])).toEqual({ value: pointer, trapped: [] });
         }
     });
 

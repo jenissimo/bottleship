@@ -42,6 +42,13 @@ export class Mp3Decoder {
 
 // @transient(shared codec Wasm with no session state between synchronous conversions)
 let codec: Promise<Mp3Decoder> | undefined;
+// @transient(the same codec, once it is there)
+let loaded: Mp3Decoder | null = null;
+
+/** For callers that cannot wait: null until a `loadMp3Decoder` has finished. */
+export function loadedMp3Decoder(): Mp3Decoder | null {
+    return loaded;
+}
 
 export function loadMp3Decoder(): Promise<Mp3Decoder> {
     codec ??= fetch("/mp3-decoder.wasm")
@@ -50,7 +57,7 @@ export function loadMp3Decoder(): Promise<Mp3Decoder> {
             return response.arrayBuffer();
         })
         .then(bytes => WebAssembly.instantiate(bytes))
-        .then(({ instance }) => new Mp3Decoder(instance.exports as Mp3Exports))
+        .then(({ instance }) => loaded = new Mp3Decoder(instance.exports as Mp3Exports))
         .catch(error => {
             codec = undefined;
             throw error;

@@ -231,10 +231,10 @@ describe("VirtualQuery fast path == full body", () => {
         (memExports["VirtualFree"] as any)(ctx, mem, [base, 0, 0x8000]);
     });
 
-    test("a free gap below the heap defers and coalesces to the next allocation", () => {
+    test("a gap below the heap, where nothing can be reserved, defers and coalesces to the next allocation", () => {
         const r = differential(0x00300000);
         expect(r.served).toBe(false);
-        expect(r.slow[4]).toBe(0x10000);           // MEM_FREE
+        expect(r.slow[4]).toBe(0x2000);            // MEM_RESERVE
         expect(r.slow[3]).toBe(0x00400000 - 0x00300000);
     });
 

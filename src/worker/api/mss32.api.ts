@@ -40,6 +40,7 @@ export const mss32Module: ModuleDescriptor = {
         makeFunc("_AIL_file_type@8", 2),      // @8 = 2 args (data, size)
         makeFunc("_AIL_WAV_info@8", 2),
         makeFunc("_AIL_decompress_ADPCM@12", 3),
+        makeFunc("_AIL_decompress_ASI@24", 6),
         
         // Sample handle management
         makeFunc("_AIL_allocate_sample_handle@4", 1),  // @4 = 1 arg
@@ -353,6 +354,7 @@ export const mss32Module: ModuleDescriptor = {
         makeFunc("AIL_file_type", 2),
         makeFunc("AIL_WAV_info", 2),
         makeFunc("AIL_decompress_ADPCM", 3),
+        makeFunc("AIL_decompress_ASI", 6),
         makeFunc("AIL_get_preference", 1),
         makeFunc("AIL_HWND", 0),
         makeFunc("AIL_init_sample", 1),

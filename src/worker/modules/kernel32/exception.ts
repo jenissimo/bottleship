@@ -117,11 +117,11 @@ export function captureCxxThrow(mem: Uint8Array, thunkEsp: number, thrownObjPtr:
     } catch { /* best-effort */ }
 }
 
-// EncodePointer/DecodePointer cookie — module-scope so fast path can access it.
+// EncodePointer/DecodePointer cookie — module-scope so the fast path and the guest stub can access it.
 // Must NOT be zero! See comment in exceptionExports below.
 // @participant(kernel32)
 let pointerCookie = 0;
-const getPointerCookie = (): number => {
+export const getPointerCookie = (): number => {
     if (pointerCookie === 0) {
         pointerCookie = ((Math.random() * 0x7FFFFFFF) >>> 0) | 0x40000000;
     }

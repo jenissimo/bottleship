@@ -31,6 +31,7 @@ import { writeMbwcStubs, resetMbwcInlineStubs, type MbwcInlineStubs } from '../m
 import { serializeMbwcStubTable, writeMbwcStubDestLimit } from '../modules/kernel32/codepage-lut';
 import { writeTebStubs, TEB_STUB_EXPORTS, type TebInlineStubs } from '../modules/kernel32/teb-stubs';
 import { contendedEnter, writeSyncStubs, SYNC_STUB_EXPORTS, type SyncInlineStubs } from '../modules/kernel32/sync-stubs';
+import { getPointerCookie } from '../modules/kernel32/exception';
 import { writeThreadInformationStub } from '../modules/ntdll/thread-information';
 import { loadDiagnostics } from './diagnostics/load-diagnostics';
 import { writeGuestCode, invalidateGuestCode } from './memory/guest-code';
@@ -476,8 +477,8 @@ export class PELoader {
         return this.thunkGenerator.findStubsByName('kernel32', name)[0]?.functionId;
     }
 
-    /** Emit the critical-section, SRW lock, Interlocked* and pseudo-handle stubs and point the image bodies
-     *  at them, as emitTebStubs does. */
+    /** Emit the critical-section, SRW lock, Interlocked*, pointer-coding and pseudo-handle stubs
+     *  and point the image bodies at them, as emitTebStubs does. */
     private emitSyncStubs(exportTable: Map<string, number>): SyncInlineStubs | null {
         const sys = System.getInstance();
         const tmm = sys.process?.thunkMemoryManager;
@@ -494,7 +495,7 @@ export class PELoader {
                 `[PE] sync stubs skipped: tmm=${!!tmm} traps=${JSON.stringify(traps)}`);
             return null;
         }
-        const stubs = writeSyncStubs(tmm.stubAllocator, this.getMemory, traps);
+        const stubs = writeSyncStubs(tmm.stubAllocator, this.getMemory, traps, getPointerCookie());
         sys.scheduler?.registerNonPreemptibleRange(stubs.regionBase, stubs.atomicEnd, true);
         sys.scheduler?.setContendedEnter(contendedEnter(stubs));
         const allowImage = !(globalThis as { __noImageIatBinding?: boolean }).__noImageIatBinding;
@@ -1950,7 +1951,8 @@ export class PELoader {
                 }
 
                 // One-time trap-free critical sections and Interlocked*: engines take them
-                // thousands of times a frame, nearly always uncontended. DEFAULT-ON; set
+                // thousands of times a frame, nearly always uncontended. Encode/DecodePointer too,
+                // which the CRT calls on every thread. DEFAULT-ON; set
                 // window.__noSyncStubs=true BEFORE loading a game for the A/B.
                 if (dllName === 'kernel32' && !this.syncInlineStubs
                     && !(globalThis as { __noSyncStubs?: boolean }).__noSyncStubs) {
@@ -2139,7 +2141,7 @@ export class PELoader {
                             const field = TEB_STUB_EXPORTS[funcKey];
                             if (field) inlineTarget = this.tebInlineStubs[field];
                         }
-                        // Critical sections, Interlocked* and the pseudo handles.
+                        // Critical sections, Interlocked*, Encode/DecodePointer and the pseudo handles.
                         if (this.syncInlineStubs && dllName === 'kernel32'
                             && !(globalThis as { __noSyncStubs?: boolean }).__noSyncStubs) {
                             const field = SYNC_STUB_EXPORTS[funcKey];
