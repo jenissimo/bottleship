@@ -101,7 +101,7 @@ export class TextureStore {
     /** What the changes made of the objects so far, null for a deleted one. */
     private readonly changed = new Map<number, GLTextureObject | null>();
     private quality = "";
-    private depthTexels: OpenGLDepthTexels | null = null;
+    private texelsOfDepth: OpenGLDepthTexels | null = null;
 
     private patchBuffer: GPUBuffer | null = null;
     private patchStaging = new Uint8Array(0);
@@ -205,31 +205,25 @@ export class TextureStore {
     async read(id: number, index: number, part?: ReadbackRect): Promise<Uint8Array | null> {
         const image = this.objectOf(id)?.images[index], holder = image && holderOf(this.stored.get(id), index, image.version);
         if (!holder || isBlocks(holder.chain.layout) || image.samples) return null;
-        const region = part ?? { x: 0, y: 0, width: image.width, height: image.height }, { height } = region, stored = this.imageAt(holder, index, image);
-        const values = holder.chain.layout === DEPTH_LAYOUT ? this.depthValues(stored) : null;
-        const { texture, mipLevel, side: layer } = values ? { texture: values, mipLevel: 0, side: 0 } : stored;
+        const region = part ?? { x: 0, y: 0, width: image.width, height: image.height }, { x, y, height } = region, stored = this.imageAt(holder, index, image);
+        const { texture, mipLevel, side: layer } = stored, convert = holder.chain.layout === DEPTH_LAYOUT ? this.depthTexels.reading(stored, [x + 0.5, y + 0.5], [1, 1]) : undefined;
         let texels: Uint8Array | null = null;
-        try {
-            await readTextureRegion(this.device, {
-                owner: this, texture, region, mipLevel, layer, stillCurrent: () => holderOf(this.stored.get(id), index, image.version) === holder,
-            }, (rows, stride, rowBytes) => {
-                texels = new Uint8Array(rowBytes * height);
-                for (let y = 0; y < height; y++) texels.set(rows.subarray(y * stride, y * stride + rowBytes), y * rowBytes);
-                return true;
-            });
-        } finally {
-            values?.destroy();
-        }
+        await readTextureRegion(this.device, {
+            owner: this, texture, region, mipLevel, layer, convert, stillCurrent: () => holderOf(this.stored.get(id), index, image.version) === holder,
+        }, (rows, stride, rowBytes) => {
+            texels = new Uint8Array(rowBytes * height);
+            for (let row = 0; row < height; row++) texels.set(rows.subarray(row * stride, row * stride + rowBytes), row * rowBytes);
+            return true;
+        });
         return texels;
     }
 
-    private depthValues(image: StoredImage): GPUTexture {
-        const encoder = this.device.createCommandEncoder(), values = (this.depthTexels ??= new OpenGLDepthTexels(this.device)).read(encoder, image);
-        this.device.queue.submit([encoder.finish()]);
-        return values;
+    get depthTexels(): OpenGLDepthTexels {
+        return this.texelsOfDepth ??= new OpenGLDepthTexels(this.device);
     }
 
     destroy(): void {
+        this.texelsOfDepth?.destroy();
         for (const stored of this.stored.values()) for (const { texture } of [stored, ...stored.spares]) texture.destroy();
         for (const resource of this.replaced.splice(0)) resource.destroy();
         this.stored.clear();
@@ -301,7 +295,6 @@ export class TextureStore {
 
     private writeDepth(stored: StoredTexture, index: number, image: GLTextureImage, values: Uint8Array, x: number, y: number, width: number, height: number, open?: OpenEncoder): void {
         const encoder = open ? open() : this.device.createCommandEncoder(), hasStencil = (depthStencilOf(image.internalFormat) & STENCIL) !== 0;
-        this.depthTexels ??= new OpenGLDepthTexels(this.device);
         this.replaced.push(this.depthTexels.write(encoder, this.imageAt(stored, index, image), values, hasStencil, x, y, width, height));
         if (!open) this.device.queue.submit([encoder.finish()]);
     }

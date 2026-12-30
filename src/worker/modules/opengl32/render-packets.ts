@@ -20,7 +20,7 @@ export type OpenGLPacket =
         /** Where the samples of queries go. It comes once, with the first of them. */
         queryAnswers?: MessagePort }
     | { type: "texture-read"; id: number; index: number; part?: ReadbackRect }
-    | { type: "read"; x: number; y: number; width: number; height: number }
+    | { type: "read"; x: number; y: number; width: number; height: number; depth: boolean }
     | { type: "seed"; rgba: Uint8Array; width: number; height: number }
     | { type: "drop" };
 
@@ -66,8 +66,9 @@ export async function replayOpenGLPacket(
         return { value: true, transfer: [] };
     }
     if (packet.type === "read" || packet.type === "texture-read") {
-        const rgba = packet.type === "texture-read" ? await executor.readTexture(packet.id, packet.index, packet.part) : await executor.readPixels(packet.x, packet.y, packet.width, packet.height);
-        return { value: rgba, transfer: rgba?.buffer instanceof ArrayBuffer ? [rgba.buffer] : [] };
+        const texels = packet.type === "texture-read" ? await executor.readTexture(packet.id, packet.index, packet.part)
+            : await executor[packet.depth ? "readDepth" : "readPixels"](packet.x, packet.y, packet.width, packet.height);
+        return { value: texels, transfer: texels?.buffer instanceof ArrayBuffer ? [texels.buffer] : [] };
     }
 
     if (packet.resetTextures) textures.clear();

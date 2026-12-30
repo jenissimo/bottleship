@@ -70,6 +70,15 @@ describe("pixels from a buffer", () => {
         expect([texels(), error()]).toEqual([[21, 22, 23, 24, 10, 11, 12, 255], 0]);
     });
 
+    test("have a size in formats that no image keeps as well", () => {
+        const { buffer, image, error } = setup(), RGBA_INTEGER = 0x8D99, RED_INTEGER = 0x8D94;
+        buffer(UNPACK, 1, count(8));
+        for (const [format, width, wanted] of [[RGBA_INTEGER, 2, 0], [RGBA_INTEGER, 3, INVALID_OPERATION], [RED_INTEGER, 8, 0], [RED_INTEGER, 9, INVALID_OPERATION]]) {
+            image(format, BYTE, width, 1, 0);
+            expect(error()).toBe(wanted);
+        }
+    });
+
     test("end inside the buffer, begin at a whole number, and leave a mapped buffer alone", () => {
         const { call, buffer, image, texels, error } = setup(), after = (...args: Parameters<typeof image>): number => { image(...args); return error(); };
         buffer(UNPACK, 1, count(16));

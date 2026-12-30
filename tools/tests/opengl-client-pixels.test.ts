@@ -267,7 +267,8 @@ describe("calls with pixels", () => {
         r.call("glTexImage2D", TEXTURE_2D, 0, RGBA, 1, 1, 0, STENCIL_INDEX, UNSIGNED_BYTE, DATA);
         expect([image(r), r.call("glGetError")]).toEqual([[1, 1, 1, 1], INVALID_ENUM]);
         const { drawCalls } = r.context().frameSnapshot;
-        for (const format of [DEPTH_COMPONENT, STENCIL_INDEX, COLOR_INDEX]) r.call("glDrawPixels", 1, 1, format, UNSIGNED_BYTE, DATA);
+        r.call("glDrawPixels", 1, 1, COLOR_INDEX, UNSIGNED_BYTE, DATA);
+        for (const format of [STENCIL_INDEX, COLOR_INDEX]) r.call("glDrawPixels", 8, 1, format, 0x1A00, DATA);
         expect([r.context().frameSnapshot.drawCalls, r.call("glGetError")]).toEqual([drawCalls, 0]);
         r.call("glDrawPixels", 1, 1, RGBA, UNSIGNED_BYTE, DATA);
         expect(r.context().frameSnapshot.drawCalls).toBe(drawCalls + 1);

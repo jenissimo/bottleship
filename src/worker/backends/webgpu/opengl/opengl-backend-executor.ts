@@ -43,7 +43,7 @@ import {
     CI_COPY_TEX_W, CI_COPY_TEX_H, CI_COPY_TEX_DST_X, CI_COPY_TEX_DST_Y, CI_COPY_TEX_IMAGE,
     CI_COPY_TEX_SOURCE_ID, CI_COPY_TEX_SOURCE_IMAGE, COPY_DEPTH, COPY_FROM_IMAGE, COPY_REPLACING, CI_BLIT_FROM, CI_BLIT_MASK, CI_BLIT_TO,
     CI_TARGET_WIDTH, CI_TARGET_HEIGHT, CI_TARGET_DEPTH_ID, CI_TARGET_DEPTH_IMAGE, CI_TARGET_COMPONENTS, CI_TARGET_OUTPUT_COUNT, CI_TARGET_OUTPUTS,
-    CI_BLIT_FLAGS, CI_BLIT_COLOR_ID, CI_BLIT_COLOR_IMAGE, CI_BLIT_DEPTH_ID, CI_BLIT_DEPTH_IMAGE, BLIT_FROM_WINDOW, CI_MIPMAPS_ID,
+    CI_BLIT_FLAGS, CI_BLIT_COLOR_ID, CI_BLIT_COLOR_IMAGE, CI_BLIT_DEPTH_ID, CI_BLIT_DEPTH_IMAGE, BLIT_FROM_WINDOW, BLIT_ZOOM, CF_BLIT_TO, CI_MIPMAPS_ID,
     CF_ALPHA_REF, CF_FOG_R, CF_FOG_G, CF_FOG_B, CF_FOG_A, CF_FOG_DENSITY, CF_FOG_START, CF_FOG_END,
     CF_DEPTH_RANGE_NEAR, CF_DEPTH_RANGE_FAR, CF_POLYGON_OFFSET_FACTOR, CF_POLYGON_OFFSET_UNITS,
     CI_COMBINE0_RGB, CI_COMBINE0_ALPHA, CI_COMBINE1_RGB, CI_COMBINE1_ALPHA, CI_OTHER_COLOR_MASKS,
@@ -550,7 +550,10 @@ export class OpenGLBackendExecutor {
                     this.queries?.leave(passes);
                     if (I[i + CI_BLIT_FLAGS] & BLIT_FROM_WINDOW) passes.fill(windowTarget);
                     this.blitter ??= new OpenGLBlitter(device);
-                    this.blitter.blit(passes, target, I, i, part => this.blitSource(textures, passes.open, I, i, part, target, windowTarget));
+                    this.blitter.blit(
+                        passes, target, I, i, part => this.blitSource(textures, passes.open, I, i, part, target, windowTarget),
+                        I[i + CI_BLIT_FLAGS] & BLIT_ZOOM ? F.subarray(f + CF_BLIT_TO, f + CF_BLIT_TO + 4) : undefined,
+                    );
                     this.programs?.newPass();
                     break;
                 }
@@ -811,11 +814,8 @@ export class OpenGLBackendExecutor {
         const device = this.backend.getDevice();
         const texture = this.offscreenTexture;
         const size = this.offscreenSize;
-        if (!device || !texture || !size || !this.offscreenInitialized) return null;
-        if (width <= 0 || height <= 0) return null;
-        const guestW = this.offscreenGuestW > 0 ? this.offscreenGuestW : size.width;
-        const guestH = this.offscreenGuestH > 0 ? this.offscreenGuestH : size.height;
-        if (x < 0 || y < 0 || x + width > guestW || y + height > guestH) return null;
+        const guestH = this.heightAround(x, y, width, height);
+        if (!device || !texture || !size || !guestH || !this.offscreenInitialized) return null;
 
         const scale = this.renderScale;
         const rect = readbackSourceRect(x, y, width, height, guestH, scale, size.width, size.height);
@@ -828,6 +828,33 @@ export class OpenGLBackendExecutor {
             return true;
         });
         return pixels;
+    }
+
+    /**
+     * The same for depth with stencil, in the values of depth-pixels.ts. With several samples in a pixel it takes the
+     * one in the middle: the mean of two depths is the depth of nothing.
+     */
+    async readDepth(x: number, y: number, width: number, height: number): Promise<Uint8Array | null> {
+        const { textures, depthTexture: texture, renderScale: scale } = this, guestH = this.heightAround(x, y, width, height);
+        if (!textures || !texture || !guestH || !this.depthStencilInitialized) return null;
+        let values: Uint8Array | null = null;
+        await readTextureRegion(textures.device, {
+            owner: this, texture, region: { x: 0, y: 0, width, height }, stillCurrent: () => texture === this.depthTexture,
+            convert: textures.depthTexels.reading({ mipLevel: 0, side: 0 }, [(x + 0.5) * scale, (guestH - y - 0.5) * scale], [scale, -scale], true),
+        }, rows => {
+            values = rows.slice();
+            return true;
+        });
+        return values;
+    }
+
+    /** The height of the window in pixels of the program, 0 when nothing was drawn or the rectangle is not inside. */
+    private heightAround(x: number, y: number, width: number, height: number): number {
+        const size = this.offscreenSize;
+        if (!size || width <= 0 || height <= 0) return 0;
+        const guestW = this.offscreenGuestW > 0 ? this.offscreenGuestW : size.width;
+        const guestH = this.offscreenGuestH > 0 ? this.offscreenGuestH : size.height;
+        return x < 0 || y < 0 || x + width > guestW || y + height > guestH ? 0 : guestH;
     }
 
     async readTexture(id: number, index: number, part?: ReadbackRect): Promise<Uint8Array | null> {

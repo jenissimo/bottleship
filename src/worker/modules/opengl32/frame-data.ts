@@ -123,6 +123,11 @@ export class GLFrameData {
     /** Changes with every submit. */
     batch = 1;
     readonly indexRanges = new IndexRanges();
+    /** How often the program looked at depth values of the window in this batch, and in the last one before in which it did. */
+    depthReads = 0;
+    lastDepthReads = 0;
+    /** All of those values, once they were worth it. */
+    windowDepth: Uint8Array | null = null;
 
     /** Changes when the renderer lost its objects. */
     private epoch = 1;
@@ -310,6 +315,9 @@ export class GLFrameData {
         this.reset = this.lost || (this.reset && !this.hasPacket());
         this.lost = this.hasDraws = false;
         this.batch++;
+        this.lastDepthReads = this.depthReads || this.lastDepthReads;
+        this.depthReads = 0;
+        this.windowDepth = null;
         const { used } = this;
         this.used = this.linkCount = this.uploadCount = 0;
         if (this.bytes.length > KEPT_BYTES && used < this.bytes.length >>> 2) this.useBytes(new Uint8Array(KEPT_BYTES));
