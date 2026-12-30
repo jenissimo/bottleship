@@ -83,14 +83,16 @@ describe("DC coordinate mapping", () => {
     test("StretchBlt maps both DCs before copying an OLE picture", () => {
         const originalState = captureDcRegionState();
         const gdi = System.getInstance().gdiContext;
-        const originalBlt = gdi.stretchBlt;
+        const { stretchBlt, bitBlt } = gdi;
         const calls: number[][] = [];
-        gdi.stretchBlt = (...args) => { calls.push(args); return true; };
+        const record = (...args: number[]) => { calls.push(args); return true; };
+        Object.assign(gdi, { stretchBlt: record, bitBlt: record });
         try {
             const api = createPaintingExports();
             const mem = new Uint8Array(0);
             const src = 0x20002;
             const dest = 0x20003;
+            for (const hdc of [src, dest]) gdi.hdcStates.set(hdc, {} as never);
             api.SetMapMode({} as never, mem, [src, MM_ANISOTROPIC]);
             api.SetWindowExtEx({} as never, mem, [src, 13229, 9922, 0]);
             api.SetViewportExtEx({} as never, mem, [src, 500, -375, 0]);
@@ -99,9 +101,15 @@ describe("DC coordinate mapping", () => {
             expect(api.StretchBlt({} as never, mem, [
                 dest, 0, 0, 500, 375, src, 0, 9921, 13229, -9922, 0x00cc0020,
             ])).toBe(1);
-            expect(calls).toEqual([[dest, 20, 5, 500, 375, src, 0, 0, 500, 375, 0x00cc0020]]);
+            // Both have the same size on the device, which is a plain copy.
+            expect(calls).toEqual([[dest, 20, 5, 500, 375, src, 0, 0, 0x00cc0020]]);
+            expect(api.StretchBlt({} as never, mem, [
+                dest, 0, 0, 250, 375, src, 0, 9921, 13229, -9922, 0x00cc0020,
+            ])).toBe(1);
+            expect(calls[1]).toEqual([dest, 20, 5, 250, 375, src, 0, 0, 500, 375, 0x00cc0020]);
         } finally {
-            gdi.stretchBlt = originalBlt;
+            Object.assign(gdi, { stretchBlt, bitBlt });
+            for (const hdc of [0x20002, 0x20003]) gdi.hdcStates.delete(hdc);
             restoreDcRegionState(originalState);
         }
     });

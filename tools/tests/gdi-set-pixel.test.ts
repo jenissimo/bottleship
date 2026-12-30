@@ -142,7 +142,7 @@ test('8 bpp DIB section: the palette index lands in the guest bits and the palet
     expect(memory[BITS + stride + 3]).toBe(5);
     expect([...pixels.subarray((8 + 3) * 4, (8 + 3) * 4 + 3)]).toEqual([255, 0, 255]);
     expect(call('GetPixel', HDC, 3, 1)).toBe(MAGENTA);
-    expect(pixels.context.reads).toEqual([16]);
+    expect(pixels.context.reads).toEqual([]);
 });
 
 test('4 bpp DIB section: only the addressed nibble changes', () => {
@@ -162,7 +162,7 @@ test('16 bpp 565 DIB section: the stored pixel and the returned colour are the q
     expect(memory[BITS + 2]! | (memory[BITS + 3]! << 8)).toBe((16 << 11) | (32 << 5) | 16);
     expect(set).toBe(0x00848284);
     expect(call('GetPixel', HDC, 1, 0)).toBe(set);
-    expect(pixels.context.reads).toEqual([4]);
+    expect(pixels.context.reads).toEqual([]);
 });
 
 test('24 and 32 bpp DIB sections take the pixel as B,G,R without a canvas read-back', () => {
