@@ -4,10 +4,20 @@ import type { Figure } from "./paths";
 /** Pixels that may be drawn; right and bottom are outside. */
 export interface Bounds { left: number; top: number; right: number; bottom: number }
 
-/** Rows of pixels as triples: y, first x, x after the last. */
-export type Rows = number[];
+/** Pixels as rectangles: left, top, right and bottom of each. What is drawn twice is in it twice. */
+export type Area = number[];
 
-/** Collects where edges cross the middle of the rows, and makes rows of pixels of that. */
+/** Adds pixels of a row. The last rectangle grows if they go on from it. */
+function add(area: Area, left: number, y: number, right: number): void {
+    const at = area.length - 4, l = area[at], t = area[at + 1], r = area[at + 2], b = area[at + 3];
+    if (l === left && r === right && b === y) area[at + 3] = y + 1;
+    else if (l === left && r === right && t === y + 1) area[at + 1] = y;
+    else if (t === y && b === y + 1 && r === left) area[at + 2] = right;
+    else if (t === y && b === y + 1 && l === right) area[at] = left;
+    else area.push(left, y, right, y + 1);
+}
+
+/** Collects where edges cross the middle of the rows, and tells which pixels are between them. */
 class Crossings {
     /** For every row twice the column behind the edge, plus one for an edge that goes down. */
     private readonly rows: number[][] = [];
@@ -34,7 +44,8 @@ class Crossings {
     }
 
     /** `winding` fills whatever the edges go around; without it every second area stays empty. */
-    fill(winding: boolean, rows: Rows): void {
+    fill(winding: boolean): Area {
+        const area: Area = [];
         this.rows.forEach((edges, i) => {
             edges.sort((a, b) => a - b);
             let depth = 0, from = 0;
@@ -42,18 +53,18 @@ class Crossings {
                 const was = depth, x = edge >> 1;
                 depth = winding ? depth + (edge & 1 ? 1 : -1) : depth ^ 1;
                 if (!was) from = x;
-                else if (!depth && x > from) rows.push(this.bounds.top + i, from, x);
+                else if (!depth && x > from) add(area, from, this.bounds.top + i, x);
             }
         });
+        return area;
     }
 }
 
 /** Pixels whose middle is inside. Those on the left and the upper edge belong to it, those on the right and the lower one do not. */
-export function fill(figures: readonly Figure[], winding: boolean, bounds: Bounds): Rows {
-    const crossings = new Crossings(bounds), rows: Rows = [];
+export function fill(figures: readonly Figure[], winding: boolean, bounds: Bounds): Area {
+    const crossings = new Crossings(bounds);
     for (const figure of figures) crossings.add(figure);
-    crossings.fill(winding, rows);
-    return rows;
+    return crossings.fill(winding);
 }
 
 /**
@@ -99,36 +110,28 @@ function line(x0: number, y0: number, x1: number, y1: number, bounds: Bounds, pi
     return count;
 }
 
-/** Lengths in pixels of what a dashed pen draws and leaves out in turn. */
-const DASHES: Record<number, readonly number[]> = { 1: [18, 6], 2: [3, 3], 3: [9, 6, 3, 6], 4: [9, 3, 3, 3, 3, 3] };
+/** Lengths in pixels of what a dashed pen draws and leaves out in turn, by its style. */
+export const DASHES: Readonly<Record<number, readonly number[]>> = { 1: [18, 6], 2: [3, 3], 3: [9, 6, 3, 6], 4: [9, 3, 3, 3, 3, 3] };
 
-/** An outline of one pixel. With the style of a dashed pen `gaps` gets the pixels between the dashes. */
-export function outline(figures: readonly Figure[], style: number, bounds: Bounds, gaps: Rows): Rows {
-    const rows: Rows = [], dashes = DASHES[style], period = dashes?.reduce((sum, length) => sum + length, 0) ?? 0;
+/** An outline of one pixel. With `dashes` the pixels between them come to `gaps`. */
+export function outline(figures: readonly Figure[], dashes: readonly number[] | undefined, bounds: Bounds, gaps: Area): Area {
+    const area: Area = [], period = dashes?.reduce((sum, length) => sum + length, 0) ?? 0;
     const drawn: boolean[] = dashes?.flatMap((length, i) => Array<boolean>(length).fill(!(i & 1))) ?? [];
-    const put = (to: Rows, x: number, y: number) => {
-        const last = to.length - 3;
-        if (last >= 0 && to[last] === y) {
-            if (to[last + 2] === x) { ++to[last + 2]!; return; }
-            if (to[last + 1] === x + 1) { --to[last + 1]!; return; }
-        }
-        to.push(y, x, x + 1);
-    };
     for (const { points, closed } of figures) {
         let phase = 0;
-        const pixel = (x: number, y: number, index: number) => put(!period || drawn[(phase + index) % period] ? rows : gaps, x, y);
+        const pixel = (x: number, y: number, index: number) => add(!period || drawn[(phase + index) % period] ? area : gaps, x, y, x + 1);
         for (let i = 2; i <= points.length; i += 2) {
             if (i === points.length && !closed) break;
             const next = i % points.length;
             phase += line(points[i - 2]!, points[i - 1]!, points[next]!, points[next + 1]!, bounds, pixel);
         }
     }
-    return rows;
+    return area;
 }
 
 /** The pixels that a pen with this outline goes over. */
-export function stroke(figures: readonly Figure[], pen: readonly number[], bounds: Bounds): Rows {
-    const crossings = new Crossings(bounds), rows: Rows = [], count = pen.length / 2, half = count / 2;
+export function stroke(figures: readonly Figure[], pen: readonly number[], bounds: Bounds): Area {
+    const crossings = new Crossings(bounds), count = pen.length / 2, half = count / 2;
     // The points of the pen between which it goes are put on halves of a pixel. The others are drawn in a little where the pen stands right on a pixel.
     const wide = pen.map(value => Math.sign(value) * Math.floor(Math.abs(value) / 8 + 0.5) * 8), small = pen.map(value => value - Math.sign(value));
     /** A part of the pen around the point it draws at, from one of its own points over the next ones. */
@@ -169,8 +172,7 @@ export function stroke(figures: readonly Figure[], pen: readonly number[], bound
         part(first ?? side(pen, 1, 0), half, x, y);
         part((last ?? side(pen, 1, 0)) + half, half, points[points.length - 2]!, points[points.length - 1]!);
     }
-    crossings.fill(true, rows);
-    return rows;
+    return crossings.fill(true);
 }
 
 /** Which point of a pen is the farthest one to its side when it goes in a direction. */

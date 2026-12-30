@@ -129,9 +129,9 @@ export function arc(box: Box, frame: Box, x1: number, y1: number, x2: number, y2
     return curve;
 }
 
-/** A part of a circle by its angles in degrees, which may go around more than once and in both directions. */
-export function angleArc(x: number, y: number, radius: number, start: number, sweep: number): Figure {
-    const box = { left: x - radius, top: y - radius, right: x + radius, bottom: y + radius, clockwise: sweep < 0 };
+/** A part of an ellipse by its angles in degrees, which may go around more than once and in both directions. */
+export function angleArc(x: number, y: number, width: number, height: number, start: number, sweep: number): Figure {
+    const box = { left: x - width, top: y - height, right: x + width, bottom: y + height, clockwise: sweep < 0 };
     const curve = new Curve(box), turned = (sweep < 0 ? -start : start) / 90, from = turned - 4 * Math.floor(turned / 4);
     const quarters = Math.abs(sweep) / 90, turns = Math.floor(quarters / 4);
     // Whole turns come first. Only whether their number is odd shows, when a pixel drawn twice is as it was before.
@@ -152,16 +152,16 @@ const THIN = [[], [], [8, -16, -8, -16, -16, 0], [8, -24, -8, -24, -24, -8, -24,
     [8, -40, -8, -40, -24, -32, -32, -24, -40, -8, -40, 8, -32, 24, -24, 32], [8, -48, -8, -48, -24, -40, -40, -24, -48, -8, -48, 8, -40, 24, -24, 40]];
 
 /** The outline of a round pen around the point that it draws at, from its highest point over the left to the lowest one and on. */
-export function roundPen(width: number): number[] {
-    const thin = width % UNIT ? undefined : THIN[width / UNIT];
+export function roundPen(width: number, height: number): number[] {
+    const thin = width !== height || width % UNIT ? undefined : THIN[width / UNIT];
     let half: number[];
     if (thin?.length) {
         half = thin;
     } else {
-        const radius = width / 2, curve = new Curve({ left: -radius, top: -radius, right: radius, bottom: radius, clockwise: false });
-        curve.quarter(0, radius, radius, true);
+        const x = width / 2, y = height / 2, curve = new Curve({ left: -x, top: -y, right: x, bottom: y, clockwise: false });
+        curve.quarter(0, x, y, true);
         const top = curve.points.length - 2;
-        curve.quarter(1, radius, radius, false);
+        curve.quarter(1, x, y, false);
         // The other half of the circle is this one turned around, so the quarter on the right goes to the left below.
         half = [...curve.points.slice(top, -2), ...curve.points.slice(0, top).map(value => -value)];
     }
