@@ -11,7 +11,7 @@ import { Logger, LogCategory } from "../core/logger";
 import { encodeAnsi } from "./codepage-utils";
 import { tokenInformationLayout } from "./advapi32-token";
 import { createSecurityExports, impersonationLevel, PROCESS_TOKEN, readableSidLength } from "./advapi32-security";
-import { objectCodecs } from "../savestate/object-codecs";
+import { CaptureRefusal, objectCodecs } from "../savestate/object-codecs";
 import { Md5, Sha1 } from "@bottleship/formats/unpack";
 
 
@@ -82,6 +82,23 @@ interface RegistryKeyHandle {
     kind: "reg";
     key: string;
 }
+
+/** CryptAcquireContext, CryptImportKey and CryptCreateHash. */
+type CryptObject = { kind: "crypt_prov" | "crypt_key" } | {
+    kind: "crypt_hash"; algId: number; bytesHashed: number; hasher: CryptHasher | null; finalDigest: Uint8Array | null;
+};
+
+objectCodecs.add<CryptObject>({
+    tag: "advapi32-crypt",
+    matches: (obj): obj is CryptObject => ["crypt_prov", "crypt_key", "crypt_hash"].includes((obj as CryptObject | null)?.kind ?? ""),
+    capture: obj => {
+        if (obj.kind !== "crypt_hash") return { ...obj };
+        if (obj.hasher && obj.bytesHashed && !obj.finalDigest) throw new CaptureRefusal("advapi32: a hash is being computed");
+        const { hasher: _, ...plain } = obj;
+        return plain;
+    },
+    restore: (obj: CryptObject) => obj.kind === "crypt_hash" ? { ...obj, hasher: makeCryptHasher(obj.algId) } : { ...obj },
+});
 
 objectCodecs.add<RegistryKeyHandle>({
     tag: "advapi32-registry-key",
