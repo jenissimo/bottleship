@@ -58,6 +58,7 @@ const D3DFMT_INDEX16 = 101;
 const D3DFMT_INDEX32 = 102;
 
 // Color formats valid in both versions and referenced by name below.
+const D3DFMT_R8G8B8 = 20;
 const D3DFMT_A8R8G8B8 = 21;
 const D3DFMT_X8R8G8B8 = 22;
 const D3DFMT_A8B8G8R8 = 32;
@@ -619,6 +620,9 @@ function computeDxDeviceFormat(
     // no palette to resolve it with. D3D8 keeps them; palettized surfaces are a normal
     // D3D8 path we convert.
     if (version === 9 && (fmt === D3DFMT_P8 || fmt === D3DFMT_A8P8)) return refuseFormat();
+    // No card has textures of 24 bits. A program asks, gets no and takes 32 bits, and its own code
+    // for pixels may rely on that. Plain surfaces in system memory have the format.
+    if (fmt === D3DFMT_R8G8B8 && (rType !== D3DRTYPE_SURFACE || usage & D3DUSAGE_RENDERTARGET)) return refuseFormat();
     if ((usage & D3DUSAGE_RENDERTARGET) && !isDxRenderableFormat(fmt, version)) return refuseFormat();
     if ((usage & D3DUSAGE_DEPTHSTENCIL) && !isDxDepthStencilFormat(fmt, version)) return refuseFormat();
 
