@@ -106,6 +106,34 @@ describe("a texture unit", () => {
         expect(coordinatesOf(r, [1, -2, -2]).slice(0, 2)).toEqual([round(mirrored[0] / m + 0.5), round(mirrored[1] / m + 0.5)]);
     });
 
+    test("follows the formulas of the specification in every mode", () => {
+        const OBJECT_LINEAR = 0x2401, SPHERE = 0x2402, NORMAL = 0x8511, REFLECTION = 0x8512;
+        let seed = 5;
+        const next = (): number => { seed = Math.imul(seed, 1103515245) + 12345 >>> 0; return Math.fround(seed / 2147483648 - 1); };
+        const dot = (a: readonly number[], b: readonly number[]): number => a.reduce((sum, value, i) => sum + value * b[i], 0);
+        const unit = (v: readonly number[]): number[] => v.map(value => value / Math.hypot(...v));
+        for (let round = 0; round < 300; round++) {
+            const r = openGLRig(), place = [next() * 4, next() * 4, next() * 4], shift = [next(), next(), next() - 6], scale = 0.5 + Math.abs(next());
+            const normal = [next(), next(), next()], modes = [0, 1].map(k => [OBJECT_LINEAR, EYE_LINEAR, SPHERE, NORMAL, REFLECTION][(round * (k + 1) + k) % 5]);
+            const planes = [0, 1].map(() => [next(), next(), next(), next()]);
+            r.call("glEnable", 0x0DE1);
+            [S, T].forEach((coordinate, k) => {
+                r.call("glTexGeni", coordinate, MODE, modes[k]);
+                plane(r, coordinate, OBJECT_PLANE, ...planes[k]);
+                plane(r, coordinate, EYE_PLANE, ...planes[k]);
+                r.call("glEnable", 0x0C60 + k);
+            });
+            r.call("glTranslatef", ...shift.map(bits));
+            r.call("glScalef", bits(scale), bits(scale), bits(scale));
+            r.call("glNormal3f", ...normal.map(bits));
+            const eye = place.map((value, i) => value * scale + shift[i]), toward = unit(eye), n = unit(normal);
+            const mirrored = toward.map((value, i) => value - 2 * n[i] * dot(n, toward)), m = 2 * Math.hypot(mirrored[0], mirrored[1], mirrored[2] + 1);
+            const expected = modes.map((mode, k) => mode === OBJECT_LINEAR ? dot([...place, 1], planes[k]) : mode === EYE_LINEAR ? dot([...eye, 1], planes[k])
+                : mode === SPHERE ? mirrored[k] / m + 0.5 : mode === NORMAL ? n[k] : mirrored[k]);
+            coordinatesOf(r, place).slice(0, 2).forEach((value, k) => { expect(Math.abs(value - expected[k])).toBeLessThan(2e-4 * Math.max(1, Math.abs(expected[k]))); });
+        }
+    });
+
     test("moves the coordinates of lists and of locked arrays too", () => {
         const r = openGLRig();
         r.call("glEnable", 0x0DE1);
