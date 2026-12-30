@@ -21,8 +21,8 @@ import { savestateParticipants, savestatesEnabled, stateKeys, type FieldPolicy }
 import { CaptureRefusal } from "../savestate/object-codecs";
 import type { SaveValue } from "../savestate/value-codec";
 import { comApartments, ComApartments, type ApartmentRow } from "../core/com/apartment";
-import { coCreateWebBrowser, liveWebBrowserInstances } from "./ole32-webbrowser";
-import { coCreateMlang, liveMlangInstances } from "./ole32-mlang-font-link";
+import { coCreateWebBrowser, captureWebBrowser, restoreWebBrowser, type WebBrowserState } from "./ole32-webbrowser";
+import { coCreateMlang, captureMlang, restoreMlang, type MlangState } from "./ole32-mlang-font-link";
 import { StructuredStorage } from "./ole32-storage";
 import { HGlobalStreams } from "./ole32-hglobal-stream";
 import { oleSaveToStream, oleLoadFromStream } from "./ole32-persist-stream";
@@ -68,6 +68,8 @@ export interface Ole32State {
     dragDropRegistrations: Array<[number, number]>;
     apartments: ApartmentRow[];
     comServerLoads: string[];
+    mlang: MlangState | null;
+    webBrowser: WebBrowserState | null;
 }
 
 const { structuredStorage: _derivedStorage, hglobalStreams: _derivedStreams, interfaceMarshaling: _derivedMarshaling, ...OLE32_SCHEMA_FIELDS } = OLE32_FIELDS;
@@ -79,10 +81,12 @@ export const OLE32_SCHEMA = {
     dragDropRow: ['hwnd', 'dropTarget'],
     apartmentRow: ['threadId', 'model', 'inits', 'oleInits'],
     comServerLoadRow: ['module'],
+    mlang: ['primaryVtable', 'linkVtable', 'instances', 'primary', 'link', 'refs', 'fonts'],
+    webBrowser: ['vtables', 'instances', 'faces', 'refs', 'site', 'unreleased', 'left', 'top', 'width', 'height', 'toolBar', 'bools'],
     state: stateKeys<Ole32State>({
         guidState: true, guidCounter: true, nextClassRegistration: true, messageFilter: true, classRegistrations: true,
         taskMemSizes: true, mallocObjAddr: true, blowfishVtableAddr: true, blowfishInstances: true, dragDropRegistrations: true,
-        apartments: true, comServerLoads: true,
+        apartments: true, comServerLoads: true, mlang: true, webBrowser: true,
     }),
 };
 
@@ -114,10 +118,6 @@ export class Ole32 implements IModule {
     });
 
     captureSavestate(): Ole32State {
-        const webBrowsers = liveWebBrowserInstances(this.process);
-        if (webBrowsers) throw new CaptureRefusal(`ole32: ${webBrowsers} live WebBrowser stand-in object(s) cannot be saved`);
-        const mlang = liveMlangInstances(this.process);
-        if (mlang) throw new CaptureRefusal(`ole32: ${mlang} live MLang object(s) cannot be saved`);
         if (this.structuredStorage?.hasOpenObjects) throw new CaptureRefusal('ole32: structured storage has open objects');
         if (this.hglobalStreams?.hasOpenObjects) throw new CaptureRefusal('ole32: global memory has open streams');
         if (this.interfaceMarshaling?.hasOpenObjects || hasLiveApartmentDispatch(this.process)) {
@@ -139,6 +139,8 @@ export class Ole32 implements IModule {
             dragDropRegistrations: this.dragDropRegistrations.captureState(),
             apartments: comApartments.captureState(),
             comServerLoads: captureHleComServerLoads(this.process),
+            mlang: captureMlang(this.process),
+            webBrowser: captureWebBrowser(this.process),
         };
     }
 
@@ -173,11 +175,18 @@ export class Ole32 implements IModule {
         this.dragDropRegistrations.restoreState(s.dragDropRegistrations);
         comApartments.restoreState(s.apartments);
         restoreHleComServerLoads(this.process, s.comServerLoads);
+        restoreMlang(this.process, s.mlang);
+        restoreWebBrowser(this.process, s.webBrowser);
     }
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'ole32', version: 2, order: 66, covers: ['ole32'], schema: OLE32_SCHEMA as unknown as SaveValue,
+            id: 'ole32', version: 3, order: 66, covers: ['ole32', 'mlang', 'webbrowser'], schema: OLE32_SCHEMA as unknown as SaveValue,
+            migrations: {
+                2: { schemaHash: "0f1a20eac3ad8590", migrate: saved => ({
+                    ...(saved as unknown as Ole32State), mlang: null, webBrowser: null,
+                }) as unknown as SaveValue },
+            },
             capture: () => {
                 try {
                     return this.captureSavestate() as unknown as SaveValue;

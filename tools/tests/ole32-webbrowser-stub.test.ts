@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test';
 import { System } from '../../src/worker/core/system';
 import { Mem } from '../../src/worker/core/memory/mem-accessor';
-import { coCreateWebBrowser, CLSID_WEBBROWSER } from '../../src/worker/modules/ole32-webbrowser';
+import { coCreateWebBrowser, CLSID_WEBBROWSER, captureWebBrowser, restoreWebBrowser } from '../../src/worker/modules/ole32-webbrowser';
 import { checkComGuard, resetComMemory, snapshotComVtableOwners } from '../../src/worker/core/com/com-memory';
 import type { Process } from '../../src/worker/core/process';
 import type { ThunkImplementation } from '../../src/worker/core/thunking/thunk-dispatcher';
@@ -382,4 +382,28 @@ test('a later site callback that throws in the real return handler completes the
         manager.reset();
         system.scheduler = scheduler;
     }
+});
+
+test('restores WebBrowser interface aliases, properties and reference counts', () => {
+    expect(coCreateWebBrowser(process, CLSID_WEBBROWSER, IOLEOBJECT, 2048)).toBe(0);
+    const object = view().getUint32(2048, true);
+    expect(call(object, 'QueryInterface', [iidAt('browser2'), 2300])).toBe(0);
+    const browser = view().getUint32(2300, true);
+    expect(call(browser, 'put_Left', [123])).toBe(0);
+    const saved = captureWebBrowser(process);
+    const stubs = new Map(Array.from(namesByStub, ([address, name]) => [name.toLowerCase(), address]));
+    process.resetGeneration++;
+    handlers.clear();
+    process.thunkGenerator.generateStubDll = (_name, methods) => ({
+        baseAddress: 0x20000, stubCode: new Uint8Array(),
+        exportTable: new Map(methods.map(method => [method.name.toLowerCase(), stubs.get(method.name.toLowerCase())!])),
+    });
+    restoreWebBrowser(process, saved);
+    expect(call(browser, 'get_Left', [2304])).toBe(0);
+    expect(view().getUint32(2304, true)).toBe(123);
+    expect(call(browser, 'QueryInterface', [iidAt('unknown'), 2308])).toBe(0);
+    expect(view().getUint32(2308, true)).toBe(object);
+    expect(call(browser, 'Release')).toBe(2);
+    expect(call(object, 'Release')).toBe(1);
+    expect(call(object, 'Release')).toBe(0);
 });

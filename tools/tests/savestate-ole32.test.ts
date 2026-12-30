@@ -10,7 +10,6 @@ import { comVtableOwner, registerComVtableOwner } from "../../src/worker/core/co
 import { registerHleComServer } from "../../src/worker/core/com/hle-com-registry";
 import { preserveComVtableOwners, preserveMemBinding } from "./helpers/scoped-process-state";
 import { coCreateWebBrowser, CLSID_WEBBROWSER, liveWebBrowserInstances } from "../../src/worker/modules/ole32-webbrowser";
-import { CaptureRefusal } from "../../src/worker/savestate/object-codecs";
 
 preserveMemBinding();
 preserveComVtableOwners();
@@ -105,10 +104,11 @@ describe("ole32 participant", () => {
             taskMemSizes: new Uint32Array([0x600000, 16]), mallocObjAddr: 0, blowfishVtableAddr: 0,
             blowfishInstances: [[0x700000, 3, boxes]], dragDropRegistrations: [[0x10002, 0x407000], [0x10003, 0x408000]],
             apartments: [[2, "mta", 1, 0]], comServerLoads: ["dpnet", "quartz"],
+            mlang: null, webBrowser: null,
         };
         expect(Object.keys(values).sort()).toEqual(Object.keys(base).sort());
         for (const [field, value] of Object.entries(values) as Array<[keyof Ole32State, unknown]>) {
-            if (field === "mallocObjAddr" || field === "blowfishVtableAddr") continue;
+            if (field === "mallocObjAddr" || field === "blowfishVtableAddr" || field === "mlang" || field === "webBrowser") continue;
             expect({ field, same: bytes(value) === bytes(base[field]) }).toEqual({ field, same: false });
             comApartments.reset();
             const fresh = boot().ole;
@@ -220,7 +220,7 @@ describe("ole32 participant", () => {
         expect(() => boot().ole.restoreSavestate(saved)).toThrow("Blowfish state of 4 words");
     });
 
-    test("a live WebBrowser stand-in refuses the capture by name, and the capture works again once it is released", () => {
+    test("a live WebBrowser stand-in is captured independently of future releases", () => {
         const { ole, handlers } = used();
         const process = ole.process as never as Parameters<typeof coCreateWebBrowser>[0];
         const fake = ole.process as unknown as Record<string, unknown>;
@@ -237,12 +237,13 @@ describe("ole32 participant", () => {
         } finally { fake.thunkGenerator = realGenerator; }
         const obj = new DataView(memory.buffer).getUint32(0x300000, true);
         expect(liveWebBrowserInstances(process)).toBe(1);
-        expect(() => ole.captureSavestate()).toThrow(CaptureRefusal);
-        expect(() => ole.captureSavestate()).toThrow(/WebBrowser/);
+        const saved = ole.captureSavestate();
+        expect(saved.webBrowser?.instances).toHaveLength(1);
         const release = handlers.get("webbrowser")!["WebBrowser_IOleObject_Release"]!;
         expect(release(null, memory, [obj])).toBe(0);
         expect(liveWebBrowserInstances(process)).toBe(0);
-        expect(() => ole.captureSavestate()).not.toThrow();
+        expect(ole.captureSavestate().webBrowser?.instances).toHaveLength(0);
+        expect(saved.webBrowser?.instances).toHaveLength(1);
     });
 
     test("the registered participant covers ole32 and has a pinned schema", () => {
@@ -250,7 +251,11 @@ describe("ole32 participant", () => {
         const undo = ole.registerSavestate();
         try {
             expect(savestateParticipants.coveredModules().has("ole32")).toBe(true);
-            expect(savestateParticipants.schemas().ole32).toEqual({ version: 2, schemaHash: "0f1a20eac3ad8590" });
+            expect(savestateParticipants.schemas().ole32).toEqual({ version: 3, schemaHash: "80f55cdbea292675" });
+            const { mlang, webBrowser, ...legacy } = ole.captureSavestate();
+            const migration = savestateParticipants.migrationFor("ole32", { version: 2, schemaHash: "0f1a20eac3ad8590" });
+            expect(migration!.migrate(legacy as unknown as SaveValue)).toEqual({ ...legacy, mlang: null, webBrowser: null } as unknown as SaveValue);
+            expect(savestateParticipants.migrationFor("ole32", { version: 2, schemaHash: "unknown" })).toBeUndefined();
         } finally {
             undo();
         }
