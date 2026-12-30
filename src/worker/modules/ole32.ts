@@ -144,6 +144,7 @@ export class Ole32 implements IModule {
 
     restoreSavestate(s: Ole32State): void {
         resetApartmentDispatch(this.process);
+        this.structuredStorage?.discard();
         this.structuredStorage = null;
         this.hglobalStreams = null;
         this.interfaceMarshaling = null;
@@ -1530,11 +1531,16 @@ export class Ole32 implements IModule {
         return objAddr;
     }
 
+    async cleanupProcessFiles(): Promise<void> {
+        await this.structuredStorage?.finish();
+    }
+
     /**
      * Drop process-scoped COM apartment / object maps before Process.reset() rewinds
      * THUNK_CODE. Stubs are regenerated in recreateVTables() after the new layout exists.
      */
     reset(): void {
+        this.structuredStorage?.discard();
         this.structuredStorage = null;
         this.hglobalStreams = null;
         this.interfaceMarshaling = null;
