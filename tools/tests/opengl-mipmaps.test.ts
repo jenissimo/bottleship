@@ -1,6 +1,6 @@
 /** glGenerateMipmap and GL_GENERATE_MIPMAP: which levels a call asks for. What they look like is in tools/opengl-scenes/mipmaps.ts. */
 import { afterEach, describe, expect, test } from "bun:test";
-import { MIPMAP_SHADER } from "../../src/worker/backends/webgpu/opengl/opengl-mipmaps";
+import { mipmapShader } from "../../src/worker/backends/webgpu/opengl/opengl-mipmaps";
 import { countGLPasses } from "../../src/worker/harness/cmds/gl";
 import * as GL from "../../src/worker/modules/opengl32/constants";
 import { CI_MIPMAPS_REPEATED, CMD_I32, GLDrawCommandType } from "../../src/worker/modules/opengl32/context";
@@ -243,7 +243,7 @@ describe("made levels in the renderer", () => {
         expect(passes()).toBe(0);
     });
 
-    test.skipIf(!validator.available)("have a valid shader", () => {
-        expect(validateWgslOffline(MIPMAP_SHADER, validator)).toMatchObject({ status: "passed" });
+    test.skipIf(!validator.available)("have a valid shader for colours and one for depth", () => {
+        for (const isDepth of [false, true]) expect(validateWgslOffline(mipmapShader(isDepth), validator)).toMatchObject({ status: "passed" });
     });
 });

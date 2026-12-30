@@ -5,6 +5,7 @@ import { ASSEMBLY_PROGRAMS } from "./assembly-programs";
 import { FIXED_FUNCTIONS } from "./fixed-functions";
 import { BLITS } from "./blits";
 import { CLEARS } from "./clears";
+import { DEPTH_TEXTURES } from "./depth-textures";
 import { DRAW_BUFFERS } from "./draw-buffers";
 import { FRAMEBUFFERS, intoImages } from "./framebuffers";
 import { MIPMAPS } from "./mipmaps";
@@ -95,7 +96,7 @@ async function run(): Promise<unknown> {
         getMaxTextureSize: () => device.limits.maxTextureDimension2D, getMaxDrawBuffers: () => bytes / 8,
     }) as unknown as WebGPUBackend;
     const results: { name: string; problems: string[] }[] = [];
-    for (const scene of [...SCENES, ...TEXTURE_CHANGES, ...TEXTURE_LEVELS, ...TEXTURE_FORMATS, ...ASSEMBLY_PROGRAMS, ...FIXED_FUNCTIONS, ...WINDOW_PIXELS, ...FRAMEBUFFERS, ...BLITS, ...DRAW_BUFFERS, ...CLEARS, ...MIPMAPS, ...INTO_IMAGES, ...IN_PLAIN_CONTEXTS, ...OTHER_WAYS]) {
+    for (const scene of [...SCENES, ...TEXTURE_CHANGES, ...TEXTURE_LEVELS, ...TEXTURE_FORMATS, ...ASSEMBLY_PROGRAMS, ...FIXED_FUNCTIONS, ...WINDOW_PIXELS, ...FRAMEBUFFERS, ...BLITS, ...DRAW_BUFFERS, ...CLEARS, ...MIPMAPS, ...DEPTH_TEXTURES, ...INTO_IMAGES, ...IN_PLAIN_CONTEXTS, ...OTHER_WAYS]) {
         const problems: string[] = [];
         try {
             const want = reference(scene);

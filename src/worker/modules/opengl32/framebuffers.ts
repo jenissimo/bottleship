@@ -7,14 +7,15 @@ import type { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { Mem } from "../../core/memory/mem-accessor";
 import { capabilitiesOf, maxTextureSize } from "./capabilities";
 import {
-    GL_COLOR_ATTACHMENT0, GL_DEPTH_COMPONENT, GL_DEPTH_STENCIL, GL_INVALID_ENUM, GL_INVALID_FRAMEBUFFER_OPERATION, GL_INVALID_OPERATION, GL_INVALID_VALUE,
-    GL_LINEAR, GL_NONE, GL_STENCIL_INDEX, GL_TEXTURE, GL_TEXTURE_1D, GL_TEXTURE_CUBE_MAP_POSITIVE_X, MAX_COLOR_ATTACHMENTS, MAX_SAMPLES,
+    GL_COLOR_ATTACHMENT0, GL_INVALID_ENUM, GL_INVALID_FRAMEBUFFER_OPERATION, GL_INVALID_OPERATION, GL_INVALID_VALUE,
+    GL_LINEAR, GL_NONE, GL_TEXTURE, GL_TEXTURE_1D, GL_TEXTURE_3D, GL_TEXTURE_CUBE_MAP_POSITIVE_X, MAX_COLOR_ATTACHMENTS, MAX_SAMPLES,
 } from "./constants";
 import {
     CI_COPY_TEX_DST_X, CI_COPY_TEX_DST_Y, CI_COPY_TEX_FLAGS, CI_COPY_TEX_FORMAT, CI_COPY_TEX_H, CI_COPY_TEX_ID, CI_COPY_TEX_IMAGE, CI_COPY_TEX_SOURCE_ID,
     CI_COPY_TEX_SOURCE_IMAGE, CI_COPY_TEX_W, CI_COPY_TEX_X, CI_COPY_TEX_Y, CI_TARGET_COMPONENTS, CI_TARGET_DEPTH_ID, CI_TARGET_DEPTH_IMAGE, CI_TARGET_HEIGHT,
-    CI_TARGET_OUTPUTS, CI_TARGET_OUTPUT_COUNT, CI_TARGET_WIDTH, CMD_I32, COPY_FROM_IMAGE, COPY_REPLACING, GLDrawCommandType, type OpenGLContext,
+    CI_TARGET_OUTPUTS, CI_TARGET_OUTPUT_COUNT, CI_TARGET_WIDTH, CMD_I32, COPY_DEPTH, COPY_FROM_IMAGE, COPY_REPLACING, GLDrawCommandType, type OpenGLContext,
 } from "./context";
+import { DEPTH, depthStencilOf, STENCIL } from "./depth-pixels";
 import { ColorFormat, DepthFormat, OUTPUT_BITS, windowTarget, type GLAttachment, type GLDrawTarget } from "./draw-target";
 import { guestDrawableSize } from "./drawable";
 import { createFramebuffer, fail, writeInts, type GLFramebuffer } from "./objects";
@@ -30,17 +31,6 @@ const COLOR_ATTACHMENT_NAMES = 16;
 const COMPLETE = 0x8CD5, INCOMPLETE_ATTACHMENT = 0x8CD6, INCOMPLETE_MISSING_ATTACHMENT = 0x8CD7, INCOMPLETE_DRAW_BUFFER = 0x8CDB,
     INCOMPLETE_READ_BUFFER = 0x8CDC, UNSUPPORTED = 0x8CDD, INCOMPLETE_MULTISAMPLE = 0x8D56;
 
-const DEPTH = 1, STENCIL = 2;
-/** Which of the two a format has. */
-const DEPTH_STENCIL_FORMATS: Readonly<Record<number, number>> = {
-    // With 16, 24 and 32 bits and with 32 bits in a float.
-    [GL_DEPTH_COMPONENT]: DEPTH, 0x81A5: DEPTH, 0x81A6: DEPTH, 0x81A7: DEPTH, 0x8CAC: DEPTH,
-    // GL_DEPTH24_STENCIL8, GL_DEPTH32F_STENCIL8
-    [GL_DEPTH_STENCIL]: DEPTH | STENCIL, 0x88F0: DEPTH | STENCIL, 0x8CAD: DEPTH | STENCIL,
-    // With 1, 4, 8 and 16 bits.
-    [GL_STENCIL_INDEX]: STENCIL, 0x8D46: STENCIL, 0x8D47: STENCIL, 0x8D48: STENCIL, 0x8D49: STENCIL,
-};
-const depthStencilOf = (format: number): number => DEPTH_STENCIL_FORMATS[format] ?? 0;
 
 /** The components that draws write to an image, by BaseFormat: red 1, green 2, blue 4, alpha 8. Luminance and intensity cannot be drawn to. */
 const COMPONENTS: readonly number[] = [15, 7, 8, 0, 0, 0, 1, 3];
@@ -150,6 +140,7 @@ export function useDrawTarget(ctx: OpenGLContext): GLDrawTarget | null {
         const output = target.outputs[k];
         if (output) commands.textureChanges.leaveToRenderer(output.texture, output.index);
     }
+    if (target.depthStencil) commands.textureChanges.leaveToRenderer(target.depthStencil.texture, target.depthStencil.index);
     return target;
 }
 
@@ -169,6 +160,16 @@ export function readSource(ctx: OpenGLContext): GLAttachment | null | undefined 
     return undefined;
 }
 
+/** The same for depth values, `parts` telling whether stencil values are wanted as well. */
+export function readDepthSource(ctx: OpenGLContext, parts: number): GLAttachment | null | undefined {
+    const { readFramebuffer } = ctx.objects;
+    if (!readFramebuffer.name) return null;
+    const target = targetOf(ctx, readFramebuffer), isComplete = typeof target !== "number";
+    if (isComplete && !target.samples && target.hasDepth && (target.hasStencil || !(parts & STENCIL))) return target.depthStencil;
+    fail(ctx, isComplete ? GL_INVALID_OPERATION : GL_INVALID_FRAMEBUFFER_OPERATION);
+    return undefined;
+}
+
 /** Records that the renderer copies pixels of `source` into an image; `replacing` when nothing else of the image stays. */
 export function recordCopy(
     { commands }: OpenGLContext, source: GLAttachment | null, { id, images }: GLTextureObject, index: number, replacing: boolean,
@@ -177,7 +178,7 @@ export function recordCopy(
     const i = commands.alloc(GLDrawCommandType.COPY_TEX_IMAGE) * CMD_I32, I = commands.i32;
     I[i + CI_COPY_TEX_ID] = id;
     I[i + CI_COPY_TEX_IMAGE] = index;
-    I[i + CI_COPY_TEX_FLAGS] = (replacing ? COPY_REPLACING : 0) | (source ? COPY_FROM_IMAGE : 0);
+    I[i + CI_COPY_TEX_FLAGS] = (replacing ? COPY_REPLACING : 0) | (source ? COPY_FROM_IMAGE : 0) | (images[index]!.layout === DEPTH_LAYOUT ? COPY_DEPTH : 0);
     I[i + CI_COPY_TEX_SOURCE_ID] = source?.texture.id ?? 0;
     I[i + CI_COPY_TEX_SOURCE_IMAGE] = source?.index ?? 0;
     I[i + CI_COPY_TEX_FORMAT] = images[index]!.internalFormat;
@@ -348,6 +349,33 @@ export function createFramebufferExports(ctx: OpenGLContext): Record<string, Thu
         return attach(framebuffer, point, { texture, index: level * sidesOf(target) + side });
     }
 
+    /** Before the functions of the extension any number could name an object, later only a generated one. */
+    function bindFramebuffer(target: number, name: number, takesAnyName: boolean): number {
+        const { framebuffers, defaultFramebuffer } = ctx.objects;
+        if (!boundTo(target)) return 0;
+        let framebuffer = name ? framebuffers.get(name) : defaultFramebuffer;
+        if (!framebuffer) {
+            if (!takesAnyName && !framebuffers.isTaken(name)) return fail(ctx, GL_INVALID_OPERATION);
+            framebuffers.set(name, framebuffer = createFramebuffer(name));
+        }
+        bind(target, framebuffer);
+        return 0;
+    }
+
+    function bindRenderbuffer(target: number, name: number, takesAnyName: boolean): number {
+        const { objects } = ctx, { renderbuffers } = objects;
+        if (target !== GL_RENDERBUFFER) return fail(ctx, GL_INVALID_ENUM);
+        let renderbuffer = name ? renderbuffers.get(name) : null;
+        if (name && !renderbuffer) {
+            // A frame buffer object can still have the storage of a deleted renderbuffer with this name.
+            if (!renderbuffers.isTaken(name) && (!takesAnyName || ctx.textures.has(-name))) return fail(ctx, GL_INVALID_OPERATION);
+            renderbuffers.set(name, renderbuffer = createTexture(-name, TextureTarget.D2));
+            ctx.textures.set(-name, renderbuffer);
+        }
+        objects.renderbuffer = renderbuffer;
+        return 0;
+    }
+
     /** Gives the bound renderbuffer a new image. */
     function setStorage(target: number, samples: number, internalFormat: number, width: number, height: number): number {
         const { renderbuffer } = ctx.objects, { textureChanges } = ctx.commands, isDepth = depthStencilOf(internalFormat) !== 0;
@@ -384,17 +412,8 @@ export function createFramebufferExports(ctx: OpenGLContext): Record<string, Thu
     return {
         glGenFramebuffers: (_c, _m, args) => generate(args, () => ctx.objects.framebuffers.generate()),
         glIsFramebuffer: (_c, _m, args) => ctx.objects.framebuffers.get(args[0] >>> 0) ? 1 : 0,
-        glBindFramebuffer: (_c, _m, args) => {
-            const target = args[0] >>> 0, name = args[1] >>> 0, { framebuffers, defaultFramebuffer } = ctx.objects;
-            if (!boundTo(target)) return 0;
-            let framebuffer = name ? framebuffers.get(name) : defaultFramebuffer;
-            if (!framebuffer) {
-                if (!framebuffers.isTaken(name)) return fail(ctx, GL_INVALID_OPERATION);
-                framebuffers.set(name, framebuffer = createFramebuffer(name));
-            }
-            bind(target, framebuffer);
-            return 0;
-        },
+        glBindFramebuffer: (_c, _m, args) => bindFramebuffer(args[0] >>> 0, args[1] >>> 0, false),
+        glBindFramebufferEXT: (_c, _m, args) => bindFramebuffer(args[0] >>> 0, args[1] >>> 0, true),
         glDeleteFramebuffers: (_c, _m, args) => eachName(args, name => {
             const { objects } = ctx, framebuffer = name ? objects.framebuffers.delete(name) : null;
             if (!framebuffer) return;
@@ -417,18 +436,8 @@ export function createFramebufferExports(ctx: OpenGLContext): Record<string, Thu
             }
         }),
         glIsRenderbuffer: (_c, _m, args) => renderbufferNamed(args[0] >>> 0) ? 1 : 0,
-        glBindRenderbuffer: (_c, _m, args) => {
-            const name = args[1] >>> 0, { objects } = ctx, { renderbuffers } = objects;
-            if (args[0] !== GL_RENDERBUFFER) return fail(ctx, GL_INVALID_ENUM);
-            if (name && !renderbuffers.isTaken(name)) return fail(ctx, GL_INVALID_OPERATION);
-            let renderbuffer = name ? renderbuffers.get(name) : null;
-            if (name && !renderbuffer) {
-                renderbuffers.set(name, renderbuffer = createTexture(-name, TextureTarget.D2));
-                ctx.textures.set(-name, renderbuffer);
-            }
-            objects.renderbuffer = renderbuffer;
-            return 0;
-        },
+        glBindRenderbuffer: (_c, _m, args) => bindRenderbuffer(args[0] >>> 0, args[1] >>> 0, false),
+        glBindRenderbufferEXT: (_c, _m, args) => bindRenderbuffer(args[0] >>> 0, args[1] >>> 0, true),
         glDeleteRenderbuffers: (_c, _m, args) => eachName(args, name => {
             const { objects } = ctx, { drawFramebuffer, readFramebuffer } = objects, texture = name ? objects.renderbuffers.delete(name) : null;
             if (!texture) return;
@@ -463,6 +472,20 @@ export function createFramebufferExports(ctx: OpenGLContext): Record<string, Thu
             if (!framebuffer) return 0;
             if (!name) return attach(framebuffer, point, null);
             return named ? attachTexture(framebuffer, point, name, named.target, named.side, args[4] | 0) : fail(ctx, GL_INVALID_ENUM);
+        },
+        // No texture has images with layers yet, so such an attachment is never complete.
+        glFramebufferTexture3D: (_c, _m, args) => {
+            const framebuffer = changeable(args[0] >>> 0), point = args[1] >>> 0, name = args[3] >>> 0;
+            if (!framebuffer) return 0;
+            if (!name) return attach(framebuffer, point, null);
+            if (args[2] !== GL_TEXTURE_3D) return fail(ctx, GL_INVALID_ENUM);
+            return (args[5] | 0) < 0 ? fail(ctx, GL_INVALID_VALUE) : attachTexture(framebuffer, point, name, TextureTarget.D3, 0, args[4] | 0);
+        },
+        glFramebufferTextureLayer: (_c, _m, args) => {
+            const framebuffer = changeable(args[0] >>> 0), point = args[1] >>> 0, name = args[2] >>> 0;
+            if (!framebuffer) return 0;
+            if (!name) return attach(framebuffer, point, null);
+            return (args[4] | 0) < 0 ? fail(ctx, GL_INVALID_VALUE) : attachTexture(framebuffer, point, name, TextureTarget.D3, 0, args[3] | 0);
         },
         glFramebufferRenderbuffer: (_c, _m, args) => {
             const framebuffer = changeable(args[0] >>> 0), name = args[3] >>> 0, texture = renderbufferNamed(name);

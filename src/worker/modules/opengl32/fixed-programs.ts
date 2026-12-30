@@ -7,18 +7,19 @@ import {
     GL_ADD, GL_ADD_SIGNED, GL_AMBIENT, GL_AMBIENT_AND_DIFFUSE, GL_BACK, GL_BLEND, GL_COLOR_MATERIAL, GL_COLOR_SUM, GL_COMBINE, GL_CONSTANT, GL_DECAL,
     GL_DIFFUSE, GL_DOT3_RGB, GL_DOT3_RGB_EXT, GL_DOT3_RGBA, GL_DOT3_RGBA_EXT, GL_EMISSION, GL_EXP, GL_EXP2, GL_EYE_LINEAR, GL_FOG, GL_FOG_COORD, GL_FRONT,
     GL_INTERPOLATE, GL_LIGHT0, GL_LIGHT_MODEL_COLOR_CONTROL, GL_LIGHT_MODEL_LOCAL_VIEWER, GL_LIGHT_MODEL_TWO_SIDE, GL_LIGHTING, GL_MAX_TEXTURE_UNITS,
-    GL_NORMALIZE, GL_NORMAL_MAP, GL_OBJECT_LINEAR, GL_ONE_MINUS_SRC_ALPHA, GL_ONE_MINUS_SRC_COLOR, GL_PREVIOUS, GL_PRIMARY_COLOR, GL_REFLECTION_MAP,
+    GL_NONE, GL_NORMALIZE, GL_NORMAL_MAP, GL_OBJECT_LINEAR, GL_ONE_MINUS_SRC_ALPHA, GL_ONE_MINUS_SRC_COLOR, GL_PREVIOUS, GL_PRIMARY_COLOR, GL_REFLECTION_MAP,
     GL_REPLACE, GL_RESCALE_NORMAL, GL_SEPARATE_SPECULAR_COLOR, GL_SPECULAR, GL_SPHERE_MAP, GL_SRC_ALPHA, GL_SUBTRACT, GL_TEXTURE0,
     MAX_TEXTURE_COORDS,
 } from "./constants";
 import { boundTextureStorageId, type GLTexGenState, type GLTextureUnit, type OpenGLContext } from "./context";
 import {
-    BACK_TRACKING_SHIFT, COLOR_SUM, Combine, COMBINE_ARGUMENT_BITS, COMBINE_ARGUMENTS_SHIFT, COMBINE_SCALE_SHIFT, CombineOperand, CombineSource, Environment,
+    BACK_TRACKING_SHIFT, COLOR_SUM, SHADOW_TARGET, Combine, COMBINE_ARGUMENT_BITS, COMBINE_ARGUMENTS_SHIFT, COMBINE_SCALE_SHIFT, CombineOperand, CombineSource, Environment,
     ENVIRONMENT_SHIFT, fixedFragmentText, fixedVertexText, FogMode, FragmentWord, FRONT_TRACKING_SHIFT, Generation, POSITIONAL_SHIFT, SPOT_SHIFT, Texel, Tracking,
     UNIT_WORDS, UnitWord, VertexFlag, VertexWord,
 } from "./fixed-program-text";
-import { baseInternalFormat, BaseFormat } from "./texture";
-import { levelsInUse, mipChainOf, sidesOf, TextureTarget, type GLTextureObject } from "./texture-object";
+import { DEPTH_LAYOUT } from "./texel-layout";
+import { BaseFormat, sampledFormat } from "./texture";
+import { levelsInUse, mipChainOf, TextureTarget, type GLTextureObject } from "./texture-object";
 import { WordMap } from "./word-map";
 
 function assemble(stage: "vertex" | "fragment", text: string): AssembledProgram {
@@ -113,7 +114,7 @@ export function fixedVertexProgram(ctx: OpenGLContext, fragment: AssembledProgra
 
 // ---- Fragments
 
-interface Sampled { version: number; /** The Texel bits, 0 for a texture that switches its unit off. */ has: number }
+interface Sampled { version: number; /** Target and Texel bits of the word TEXTURE, 0 for a texture that switches its unit off. */ word: number }
 /** @transient(follows the versions of the textures) */
 const sampled = new WeakMap<GLTextureObject, Sampled>();
 
@@ -127,15 +128,15 @@ function componentsOf(format: BaseFormat): number {
     }
 }
 
-function texelOf(texture: GLTextureObject | undefined): number {
+function textureWord(texture: GLTextureObject | undefined, target: TextureTarget): number {
     if (!texture) return 0;
     let known = sampled.get(texture);
     if (known?.version !== texture.version) {
-        const chain = mipChainOf(texture, true), image = texture.images[texture.baseLevel * sidesOf(texture.target)];
-        const has = chain && image && levelsInUse(texture, chain) ? componentsOf(baseInternalFormat(image.internalFormat)) : 0;
-        sampled.set(texture, known = { version: texture.version, has });
+        const chain = mipChainOf(texture, true), compares = target === TextureTarget.D2 && chain?.layout === DEPTH_LAYOUT && texture.compareMode !== GL_NONE;
+        const word = chain && levelsInUse(texture, chain) ? (compares ? SHADOW_TARGET : target + 1) | componentsOf(sampledFormat(texture)) : 0;
+        sampled.set(texture, known = { version: texture.version, word });
     }
-    return known.has;
+    return known.word;
 }
 
 /** Of the targets that are on, the one that a unit reads. */
@@ -190,10 +191,10 @@ function combineWord(operation: number, sources: Int32Array, operands: Int32Arra
 
 function describeUnit(ctx: OpenGLContext, unit: GLTextureUnit, at: number): void {
     if (!unit.enabled) return;
-    const target = targetOf(unit.enabled), texel = texelOf(ctx.textures.get(boundTextureStorageId(unit, target)));
-    if (!texel) return;
+    const target = targetOf(unit.enabled), texture = textureWord(ctx.textures.get(boundTextureStorageId(unit, target)), target);
+    if (!texture) return;
     const environment = environmentOf(unit.texEnvMode);
-    fragmentKey[at + UnitWord.TEXTURE] = target + 1 | texel | environment << ENVIRONMENT_SHIFT;
+    fragmentKey[at + UnitWord.TEXTURE] = texture | environment << ENVIRONMENT_SHIFT;
     if (environment !== Environment.COMBINE) return;
     fragmentKey[at + UnitWord.COMBINE_RGB] = combineWord(unit.combineRgb, unit.srcRgb, unit.opRgb, unit.rgbScale, false);
     fragmentKey[at + UnitWord.COMBINE_ALPHA] = combineWord(unit.combineAlpha, unit.srcAlpha, unit.opAlpha, unit.alphaScale, true);

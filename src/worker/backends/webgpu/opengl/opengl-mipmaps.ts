@@ -3,11 +3,12 @@
 import {
     CI_MIPMAPS_BASE, CI_MIPMAPS_END_SIDE, CI_MIPMAPS_FIRST_SIDE, CI_MIPMAPS_ID, CI_MIPMAPS_LAST, CI_MIPMAPS_REPEATED, CI_MIPMAPS_SIDES,
 } from "../../../modules/opengl32/context";
+import { DEPTH_LAYOUT } from "../../../modules/opengl32/texel-layout";
 import type { StoredImage, TextureStore } from "./texture-store";
 
 /** The same filter as scaleTexels. A linear sampler would leave out a part of the texels where their number is odd. */
-export const MIPMAP_SHADER = /* wgsl */`
-@group(0) @binding(0) var larger: texture_2d<f32>;
+export const mipmapShader = (isDepth: boolean): string => /* wgsl */`
+@group(0) @binding(0) var larger: ${isDepth ? "texture_depth_2d" : "texture_2d<f32>"};
 
 @vertex fn vertexMain(@builtin(vertex_index) corner: u32) -> @builtin(position) vec4f {
     return vec4f(f32(corner & 1u) * 4.0 - 1.0, f32(corner >> 1u) * 4.0 - 1.0, 0.0, 1.0);
@@ -21,12 +22,12 @@ fn parts(place: u32, size: u32) -> vec3f {
     return vec3f(1.0 - f32(place) * rest, 1.0, f32(place + 1u) * rest) * count / f32(size);
 }
 
-@fragment fn fragmentMain(@builtin(position) position: vec4f) -> @location(0) vec4f {
+@fragment fn fragmentMain(@builtin(position) position: vec4f) -> ${isDepth ? "@builtin(frag_depth) f32" : "@location(0) vec4f"} {
     let place = vec2u(position.xy);
     let size = textureDimensions(larger);
     let across = parts(place.x, size.x);
     let up = parts(place.y, size.y);
-    var sum = vec4f(0.0);
+    var sum = ${isDepth ? "0.0" : "vec4f(0.0)"};
     for (var y = 0u; y < 3u; y++) {
         for (var x = 0u; x < 3u; x++) {
             let part = across[x] * up[y];
@@ -37,14 +38,18 @@ fn parts(place: u32, size: u32) -> vec3f {
 }`;
 
 export class OpenGLMipmaps {
-    private readonly pipeline: GPURenderPipeline;
+    private colorPipeline: GPURenderPipeline | null = null;
+    private depthPipeline: GPURenderPipeline | null = null;
     private readonly groups = new WeakMap<GPUTextureView, GPUBindGroup>();
 
-    constructor(readonly device: GPUDevice) {
-        const module = device.createShaderModule({ label: "OpenGL mipmaps", code: MIPMAP_SHADER });
-        this.pipeline = device.createRenderPipeline({
+    constructor(readonly device: GPUDevice) {}
+
+    private createPipeline(isDepth: boolean): GPURenderPipeline {
+        const module = this.device.createShaderModule({ label: "OpenGL mipmaps", code: mipmapShader(isDepth) });
+        return this.device.createRenderPipeline({
             label: "OpenGL mipmaps", layout: "auto", vertex: { module, entryPoint: "vertexMain" },
-            fragment: { module, entryPoint: "fragmentMain", targets: [{ format: "rgba8unorm" }] },
+            fragment: { module, entryPoint: "fragmentMain", targets: isDepth ? [] : [{ format: "rgba8unorm" }] },
+            ...(isDepth && { depthStencil: { format: DEPTH_LAYOUT, depthWriteEnabled: true, depthCompare: "always" as const } }),
         });
     }
 
@@ -63,18 +68,29 @@ export class OpenGLMipmaps {
             images.push(image);
         }
         images.push(...made);
+        const isDepth = images[0].texture.format === DEPTH_LAYOUT;
+        const pipeline = isDepth ? this.depthPipeline ??= this.createPipeline(true) : this.colorPipeline ??= this.createPipeline(false);
         for (let k = 0; k < made.length; k++) {
-            const pass = encoder.beginRenderPass({ colorAttachments: [{ view: made[k].view, loadOp: "clear", storeOp: "store" }] });
-            pass.setPipeline(this.pipeline);
-            pass.setBindGroup(0, this.groupOf(images[k].view));
+            const { view } = made[k];
+            const pass = encoder.beginRenderPass(isDepth ? {
+                colorAttachments: [],
+                depthStencilAttachment: { view, depthLoadOp: "clear", depthStoreOp: "store", depthClearValue: 1, stencilLoadOp: "clear", stencilStoreOp: "store" },
+            } : { colorAttachments: [{ view, loadOp: "clear", storeOp: "store" }] });
+            pass.setPipeline(pipeline);
+            pass.setBindGroup(0, this.groupOf(pipeline, images[k], isDepth));
             pass.draw(3);
             pass.end();
         }
     }
 
-    private groupOf(larger: GPUTextureView): GPUBindGroup {
-        let group = this.groups.get(larger);
-        if (!group) this.groups.set(larger, group = this.device.createBindGroup({ layout: this.pipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: larger }] }));
+    private groupOf(pipeline: GPURenderPipeline, { view, texture, mipLevel, side }: StoredImage, isDepth: boolean): GPUBindGroup {
+        let group = this.groups.get(view);
+        if (!group) {
+            const resource = isDepth ? texture.createView({
+                aspect: "depth-only", dimension: "2d", baseMipLevel: mipLevel, mipLevelCount: 1, baseArrayLayer: side, arrayLayerCount: 1,
+            }) : view;
+            this.groups.set(view, group = this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource }] }));
+        }
         return group;
     }
 }

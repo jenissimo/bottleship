@@ -161,6 +161,8 @@ export const CI_COPY_TEX_SOURCE_IMAGE = 12;
 export const COPY_REPLACING = 1;
 /** The pixels are those of an image and not of the window. */
 export const COPY_FROM_IMAGE = 2;
+/** Depth values and not colours, with the stencil values if the format has them. */
+export const COPY_DEPTH = 4;
 
 // TARGET
 /** 0 for the window; the other slots then say nothing. */

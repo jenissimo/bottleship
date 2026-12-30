@@ -722,9 +722,9 @@ describe("the state of a draw", () => {
         r.call("glDrawArrays", TRIANGLES, 0, 3);
         const draws = r.take(), flags = draws.map(({ key }) => [...key.slice(key.length - units.length)]);
         for (const { textures: bound } of draws) {
-            expect([slot("2d"), slot("cube"), slot("2d", true), slot("2d", false, "int")].map(at => bound[at])).toEqual([11, 12, 0, 0]);
+            expect([slot("2d"), slot("cube"), slot("2d", true), slot("2d", false, "int")].map(at => bound[at])).toEqual([11, 12, 11, 0]);
         }
-        expect(flags).toEqual([[0, 0, 0, 0], textures.map((_, at) => at === slot("2d") ? OPAQUE : 0)]);
+        expect(flags).toEqual([[0, 0, 0, 0], textures.map(({ type }) => type.dim === "2d" && type.scalar === "float" ? OPAQUE : 0)]);
     });
 
     /** Draws that sample a texture at unit 0, in a 3.2 context. */
