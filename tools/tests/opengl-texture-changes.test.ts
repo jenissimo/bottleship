@@ -10,6 +10,7 @@ import {
     CI_COPY_TEX_ID, CI_PROGRAM_TEXTURE_COUNT, CI_PROGRAM_TEXTURES, CI_TEX_ID0, CMD_I32, createOpenGLContext, GLDrawCommandType,
 } from "../../src/worker/modules/opengl32/context";
 import { countGLPasses } from "../../src/worker/harness/cmds/gl";
+import { createGenerateMipmapExports } from "../../src/worker/modules/opengl32/generate-mipmap";
 import { createImmediateExports } from "../../src/worker/modules/opengl32/immediate";
 import { Glu32 } from "../../src/worker/modules/glu32";
 import { createStateExports } from "../../src/worker/modules/opengl32/state";
@@ -31,7 +32,7 @@ function guest() {
     const mem = new Uint8Array(0x8000);
     Mem.bind(() => mem);
     const ctx = createOpenGLContext({ getCurrentMemory: () => mem } as never);
-    const api = { ...createStateExports(ctx), ...createImmediateExports(ctx), ...createTextureExports(ctx) };
+    const api = { ...createStateExports(ctx), ...createImmediateExports(ctx), ...createTextureExports(ctx), ...createGenerateMipmapExports(ctx) };
     const call = (name: string, ...args: number[]) => api[name](null as never, mem, args);
     const parameter = (name: number, value: number) => call("glTexParameteri", GL.GL_TEXTURE_2D, name, value);
     return {
@@ -63,6 +64,7 @@ function guest() {
             call("glDeleteTextures", 1, POINTER);
         },
         copy: (level: number, width: number, height: number) => { call("glCopyTexImage2D", GL.GL_TEXTURE_2D, level, GL.GL_RGBA, 0, 0, width, height, 0); },
+        generate: (target: number = GL.GL_TEXTURE_2D) => { call("glGenerateMipmap", target); },
         draw: (id: number) => { ctx.commands.i32[ctx.commands.alloc(GLDrawCommandType.DRAW) * CMD_I32 + CI_TEX_ID0] = id; },
         triangle() {
             call("glBegin", GL.GL_TRIANGLES);
@@ -577,6 +579,64 @@ describe.each(["here", "in the render worker"])("a renderer %s", place => {
         draw(2);
         expect(await frame()).toEqual([[[1]], [[0]]]);
         expect(store.lost).toBe(false);
+    });
+
+    test("makes levels out of what the base level is at that moment", async () => {
+        const { bind, draw, frame, generate, image, patch, store } = setup(), all = (...values: number[]) => values.map((value, level) => Array<number>(16 >> level * 2).fill(value));
+        bind(1);
+        image(4, 4, 1);
+        generate();
+        draw(1);
+        patch(0, 0, 4, 4, 5);
+        draw(1);
+        generate();
+        patch(0, 0, 4, 4, 7);
+        generate();
+        draw(1);
+        expect(await frame()).toEqual([all(1, 2, 3), all(5, 2, 3), all(7, 8, 9)]);
+        draw(1);
+        patch(0, 0, 2, 2, 0, 1);
+        generate();
+        draw(1);
+        expect(await frame()).toEqual([all(7, 8, 9), all(7, 8, 9)]);
+        patch(0, 0, 4, 4, 9);
+        await frame();
+        draw(1);
+        expect(await frame()).toEqual([all(9, 8, 9)]);
+        expect(store.lost).toBe(false);
+    });
+
+    test("makes the levels of a cube map side by side, and those of blocks as texels", async () => {
+        const { bind, blocks, call, draw, frame, generate, side } = setup();
+        call("glBindTexture", GL.GL_TEXTURE_CUBE_MAP, 1);
+        for (let i = 0; i < 6; i++) side(i, 2, i * 10);
+        generate(GL.GL_TEXTURE_CUBE_MAP);
+        bind(2);
+        blocks(8, 8, 40);
+        generate();
+        draw(1);
+        draw(2);
+        const [cube, unpacked] = await frame();
+        expect(cube).toEqual([...[0, 10, 20, 30, 40, 50].map(value => Array(4).fill(value)), ...[1, 11, 21, 31, 41, 51].map(value => [value])]);
+        expect(unpacked!.map(level => level.length)).toEqual([64, 16, 4, 1]);
+        const base = unpacked![0][0];
+        expect(unpacked!.map(level => level[0])).toEqual([base, base + 1, base + 2, base + 3]);
+    });
+
+    test("loses made levels with its textures, and gets them from here again", async () => {
+        const { bind, draw, frame, generate, image, store } = setup();
+        bind(1);
+        image(2, 2, 8);
+        generate();
+        draw(1);
+        expect(await frame()).toEqual([[[8, 8, 8, 8], [9]]]);
+        (store as unknown as { stored: Map<number, unknown> }).stored.clear();
+        for (let i = 0; i < 2; i++) {
+            draw(1);
+            await frame();
+        }
+        draw(1);
+        expect([await frame(), store.lost]).toEqual([[[[8, 8, 8, 8], [8]]], false]);
     });
 
     test("has room for rectangles only as long as they come", async () => {

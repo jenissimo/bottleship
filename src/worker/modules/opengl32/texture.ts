@@ -11,7 +11,7 @@ import {
     GL_TEXTURE_PRIORITY, GL_TEXTURE_BASE_LEVEL, GL_TEXTURE_MAX_LEVEL, GL_TEXTURE_MIN_LOD, GL_TEXTURE_MAX_LOD, GL_TEXTURE_LOD_BIAS, GL_TEXTURE_WRAP_R, GL_TEXTURE_BORDER_COLOR,
     GL_CLAMP, GL_REPEAT, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_BORDER, GL_MIRRORED_REPEAT, GL_NEAREST, GL_LINEAR,
     GL_NEAREST_MIPMAP_NEAREST, GL_LINEAR_MIPMAP_NEAREST, GL_NEAREST_MIPMAP_LINEAR, GL_LINEAR_MIPMAP_LINEAR,
-    GL_TEXTURE_SWIZZLE_R, GL_TEXTURE_SWIZZLE_A, GL_TEXTURE_SWIZZLE_RGBA, GL_ZERO, GL_ONE,
+    GL_TEXTURE_SWIZZLE_R, GL_TEXTURE_SWIZZLE_A, GL_TEXTURE_SWIZZLE_RGBA, GL_ZERO, GL_ONE, GL_GENERATE_MIPMAP,
     GL_RG, GL_R8, GL_R16, GL_R16F, GL_R32F, GL_RG8, GL_RG16, GL_RG16F, GL_RG32F,
     GL_INVALID_ENUM, GL_INVALID_VALUE, GL_INVALID_OPERATION,
     GL_RED, GL_GREEN, GL_BLUE, GL_DEPTH_COMPONENT, GL_DEPTH_STENCIL, GL_STENCIL_INDEX,
@@ -32,6 +32,7 @@ import { capabilitiesOf, maxTextureSize } from "./capabilities";
 import { canConvert, decodePixels, encodePixels, packStore, pixelError, pixelLayout, unpackStore } from "./client-pixels";
 import { GL_MAX_TEXTURE_MAX_ANISOTROPY, GL_TEXTURE_MAX_ANISOTROPY } from "./extensions";
 import { detachFrom, readSource, recordCopy } from "./framebuffers";
+import { imageChanged } from "./generate-mipmap";
 import { fail } from "./objects";
 import { compressedBytes, compressedLayout, isBlocks, unpackTexels } from "./texel-layout";
 import {
@@ -242,15 +243,6 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
         return false;
     }
 
-    /** Makes RGBA8 of all images, before single texels or commands write into one of them. */
-    function unpackImages(texture: GLTextureObject): void {
-        for (const [index, image] of texture.images.entries()) {
-            if (!image?.data || !isBlocks(image.layout)) continue;
-            const data = unpackTexels(image.data, image.width, image.height, image.internalFormat);
-            ctx.commands.textureChanges.setImage(texture, index, { ...image, layout: "rgba8unorm", data });
-        }
-    }
-
     /** A proxy keeps nothing: it asks whether an image would fit, and glGetTexLevelParameter reads the answer. */
     function answerProxy(name: number, level: number, width: number, height: number, internalFormat: number): boolean {
         if (name !== GL_PROXY_TEXTURE_2D && name !== GL_PROXY_TEXTURE_CUBE_MAP) return false;
@@ -364,6 +356,7 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
             applyInternalFormatComponents(rgba, internalformat);
         }
         ctx.commands.textureChanges.setImage(texture, index, { width, height, internalFormat: internalformat, data: rgba });
+        imageChanged(ctx, texture, index);
         return 0;
     };
 
@@ -387,8 +380,9 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
         const mem = ctx.process.getCurrentMemory();
         const sub = decodePixels(mem, pixels, width, height, format, type, unpackStore(ctx));
         applyInternalFormatComponents(sub, texture.images[index]!.internalFormat);
-        unpackImages(texture);
+        ctx.commands.textureChanges.unpackBlocks(texture);
         ctx.commands.textureChanges.patch(texture, index, xoffset, yoffset, width, height, sub);
+        imageChanged(ctx, texture, index);
         ctx.frameSnapshot.texUploads++;
         if (texUploadDiagCount < 8) {
             const cX = Math.max(0, (width >> 1) - 1);
@@ -479,7 +473,7 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
         if (target === null) return fail(ctx, GL_INVALID_ENUM);
         if (value === null) return 0;
         const texture = bound(target);
-        const set = (key: Exclude<keyof GLTextureParameters, "borderColor">, value: number): void => {
+        const set = (key: Exclude<keyof GLTextureParameters, "borderColor" | "generateMipmap">, value: number): void => {
             if (texture[key] !== value) ctx.commands.textureChanges.define(texture, () => { texture[key] = value; });
         };
         const choose = (key: "wrapS" | "wrapT" | "wrapR" | "minFilter" | "magFilter", names: readonly number[]): void => {
@@ -503,6 +497,7 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
             case GL_TEXTURE_LOD_BIAS: if (capabilitiesOf(ctx.offer).version >= 14) set("lodBias", value); break;
             case GL_TEXTURE_BORDER_COLOR: return fail(ctx, GL_INVALID_ENUM);
             case GL_TEXTURE_PRIORITY: texture.priority = Math.min(1, Math.max(0, value)); break;
+            case GL_GENERATE_MIPMAP: if (capabilitiesOf(ctx.offer).version >= 14) texture.generateMipmap = value !== 0; break;
             case GL_TEXTURE_MAX_ANISOTROPY:
                 if (!(GL_MAX_TEXTURE_MAX_ANISOTROPY in capabilitiesOf(ctx.offer).limits)) break;
                 if (!(value >= 1)) return fail(ctx, GL_INVALID_VALUE);
@@ -563,6 +558,7 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
                 const data = new Uint8Array(width * height * 4);
                 applyInternalFormatComponents(data, internalFormat);
                 changes.setImage(texture, index, { width, height, internalFormat, data });
+                imageChanged(ctx, texture, index);
                 return 0;
             }
             // The copy has its own place in the command stream and can go into the same storage.
@@ -570,10 +566,11 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
             else changes.setImage(texture, index, { width, height, internalFormat, data: null });
         } else {
             if (!isInside(place, copyTo.x, copyTo.y, width, height) || !ctx.executor || ontoItself) return 0;
-            unpackImages(texture);
+            changes.unpackBlocks(texture);
             changes.leaveToRenderer(texture, index);
         }
         recordCopy(ctx, source, texture, index, replacing, x, y, width, height, replacing ? 0 : copyTo.x, replacing ? 0 : copyTo.y);
+        imageChanged(ctx, texture, index);
         return 0;
     }
     exports['glCopyTexImage2D'] = (_c, _m, args) => copyFramebuffer(
@@ -610,6 +607,7 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
         if (!brought) return 0;
         const data = isBlocks(layout) ? brought : unpackTexels(brought, width, height, internalFormat);
         changes.setImage(texture, index, { width, height, internalFormat, layout, data });
+        imageChanged(ctx, texture, index);
         ctx.frameSnapshot.texUploads++;
         return 0;
     };
@@ -625,6 +623,7 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
         // An image that glTexImage2D made for a compressed format has no blocks.
         if (!isBlocks(image.layout)) applyInternalFormatComponents(texels = unpackTexels(texels, width, height, format), image.internalFormat);
         ctx.commands.textureChanges.patch(texture, index, x, y, width, height, texels);
+        imageChanged(ctx, texture, index);
         ctx.frameSnapshot.texUploads++;
         return 0;
     };

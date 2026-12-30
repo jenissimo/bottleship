@@ -54,9 +54,20 @@ export const unit = (value: number): number => value > 0 ? Math.min(1, value) : 
 
 export class OpenGLPasses {
     private pass: GPURenderPassEncoder | null = null;
+    /** Finds the target, null for one that is always the same. */
+    private find: (() => PassTarget | null) | null = null;
+    private isFound = true;
 
-    /** `target` is null while images are missing: nothing can be drawn then. */
-    constructor(readonly encoder: GPUCommandEncoder, public target: PassTarget | null, private readonly onBegin: () => void) {}
+    constructor(readonly encoder: GPUCommandEncoder, private found: PassTarget | null, private readonly onBegin: () => void) {}
+
+    /** Null while images are missing: nothing can be drawn then. */
+    get target(): PassTarget | null {
+        if (!this.isFound) {
+            this.isFound = true;
+            this.found = this.find!();
+        }
+        return this.found;
+    }
 
     /** The encoder for commands between the draws. */
     readonly open = (): GPUCommandEncoder => {
@@ -64,9 +75,19 @@ export class OpenGLPasses {
         return this.encoder;
     };
 
-    use(target: PassTarget | null): void {
+    /** A function finds images when a command needs them: until then other commands can still make them. */
+    use(target: PassTarget | null | (() => PassTarget | null)): void {
         this.end();
-        this.target = target;
+        this.find = typeof target === "function" ? target : null;
+        this.isFound = !this.find;
+        if (typeof target !== "function") this.found = target;
+    }
+
+    /** The images of a texture can be in another GPU texture from here on. */
+    moved(id: number): void {
+        if (!this.find || !this.isFound || this.found?.images.includes(id) === false) return;
+        this.end();
+        this.isFound = false;
     }
 
     end(): void {

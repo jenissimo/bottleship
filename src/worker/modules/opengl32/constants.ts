@@ -359,6 +359,7 @@ export const GL_TEXTURE_MIN_FILTER = 0x2801;
 export const GL_TEXTURE_WRAP_R = 0x8072;
 export const GL_TEXTURE_FILTER_CONTROL = 0x8500;
 export const GL_TEXTURE_LOD_BIAS = 0x8501;
+export const GL_GENERATE_MIPMAP = 0x8191;
 export const GL_MAX_TEXTURE_LOD_BIAS = 0x84FD;
 export const GL_TEXTURE_MIN_LOD = 0x813A;
 export const GL_TEXTURE_MAX_LOD = 0x813B;

@@ -140,8 +140,9 @@ export class TextureStore {
     texture(id: number): DrawTexture | null {
         const object = this.objectOf(id);
         if (!object) return null;
-        const known = this.stored.get(id);
-        return (known?.seen === object.version ? known : this.update(object))?.bound ?? null;
+        const known = this.stored.get(id), stored = known?.seen === object.version ? known : this.update(object);
+        this.lost ||= stored?.seen === 0;
+        return stored?.bound ?? null;
     }
 
     apply(change: GLTextureDefinition | GLTexturePatch, open: OpenEncoder): void {
@@ -152,18 +153,26 @@ export class TextureStore {
     /** An image that the next commands of `open` write to, `whole` when nothing of it stays. Null when the image has no
      *  place on the GPU, because none is there at the base level. */
     target(id: number, index: number, whole: boolean, open: OpenEncoder): StoredImage | null {
-        const place = this.locate(id, index, open, whole);
+        return this.targets(id, [index], whole, open)?.[0] ?? null;
+    }
+
+    /** The same for several images. */
+    targets(id: number, indexes: readonly number[], whole: boolean, open: OpenEncoder): StoredImage[] | null {
+        const place = this.locate(id, indexes, open, whole);
         if (!place) return null;
-        const { stored, image } = place;
-        stored.versions[index - stored.chain.first * stored.chain.sides] = image.version;
-        image.data = null;
-        return this.imageAt(stored, index, image);
+        const { stored, images } = place;
+        return indexes.map((index, k) => {
+            const image = images[k];
+            stored.versions[index - stored.chain.first * stored.chain.sides] = image.version;
+            image.data = null;
+            return this.imageAt(stored, index, image);
+        });
     }
 
     /** An image as the commands before the next ones of `open` leave it. */
     source(id: number, index: number, open: OpenEncoder): StoredImage | null {
-        const place = this.locate(id, index, open, false);
-        return place && this.imageAt(place.stored, index, place.image);
+        const place = this.locate(id, [index], open, false);
+        return place && this.imageAt(place.stored, index, place.images[0]);
     }
 
     private imageAt(stored: StoredTexture, index: number, { width, height, samples }: GLTextureImage): StoredImage {
@@ -171,13 +180,17 @@ export class TextureStore {
         return { texture: stored.texture, mipLevel, side, view: this.view(stored, mipLevel, 1, side), width, height, samples };
     }
 
-    private locate(id: number, index: number, open: OpenEncoder, made: boolean): { stored: StoredTexture; image: GLTextureImage } | null {
-        const object = this.objectOf(id), stored = object && this.update(object, open, made ? index : -1), image = object?.images[index];
-        if (!stored || !image || placeInChain(stored.chain, index, image) < 0) {
-            this.lost ||= !!image;
-            return null;
+    /** `made` when commands are about to write all of these images. */
+    private locate(id: number, indexes: readonly number[], open: OpenEncoder, made: boolean): { stored: StoredTexture; images: GLTextureImage[] } | null {
+        const object = this.objectOf(id), stored = object && this.update(object, open, made ? indexes : []), images: GLTextureImage[] = [];
+        for (const index of indexes) {
+            const image = object?.images[index], at = stored ? placeInChain(stored.chain, index, image) : -1;
+            const isHere = at >= 0 && (made || stored!.versions[at] === image!.version);
+            this.lost ||= !!image && !isHere;
+            if (!image || at < 0) return null;
+            images.push(image);
         }
-        return { stored, image };
+        return stored && { stored, images };
     }
 
     /** RGBA8 of an image, or of a part of it. Null for depth and samples, and for blocks as well: nothing here ever writes those, so the front has them. */
@@ -210,8 +223,8 @@ export class TextureStore {
         return changed === undefined ? this.objects.get(id) ?? null : changed;
     }
 
-    /** Brings the GPU texture up to date. The image `made` is about to be written by commands, and those that a `fresh` texture lacks can be. */
-    private update(object: GLTextureObject, open?: OpenEncoder, made = -1, fresh = false): StoredTexture | null {
+    /** Brings the GPU texture up to date, or a `fresh` one. Commands are about to write the images `made`. While others are missing, `seen` stays 0: the next command can be the one that makes them. */
+    private update(object: GLTextureObject, open?: OpenEncoder, made: readonly number[] = [], fresh = false): StoredTexture | null {
         const chain = mipChainOf(object, this.takesBlocks), old = this.stored.get(object.id);
         if (!chain) {
             if (old) { old.seen = object.version; old.bound = null; }
@@ -221,12 +234,11 @@ export class TextureStore {
         let incomplete = false;
         for (const [index, image] of object.images.entries()) {
             const at = placeInChain(chain, index, image);
-            if (!image || at < 0 || index === made || this.settle(stored, index, image)) continue;
+            if (!image || at < 0 || made.includes(index) || this.settle(stored, index, image)) continue;
             if (image.data) this.upload(stored, index, image, image.data);
             else if (isRendererOnly(image)) this.clear(stored, index, image, open);
             else {
                 incomplete = true;
-                this.lost ||= !fresh;
                 continue;
             }
             stored.versions[at] = image.version;
@@ -307,7 +319,7 @@ export class TextureStore {
         const current = this.objectOf(id);
         if (object && image) {
             this.changed.set(id, keepTexels(object, current));
-            if (this.stored.has(id)) this.update(object, open, -1, true);
+            if (this.stored.has(id)) this.update(object, open, [], true);
         } else if (object) {
             const changed = current ? { ...current, ...parametersOf(object), version: object.version } : object;
             this.changed.set(id, changed);
@@ -334,7 +346,9 @@ export class TextureStore {
             const { layout: wanted } = holder.chain, { width: across, height: down } = copySize(wanted, width, height);
             const source = wanted === layout ? { buffer: this.patchBuffer!, offset } : { buffer: this.unpacked(patch, image.internalFormat) };
             open().copyBufferToTexture({ ...source, bytesPerRow: patchPitch(wanted, width) }, placeOf(holder, index, x, y), { width: across, height: down });
-            holder.versions[index - holder.chain.first * holder.chain.sides] = stored!.seen = version;
+            holder.versions[index - holder.chain.first * holder.chain.sides] = version;
+            // Not while other images are missing.
+            if (stored!.seen) stored!.seen = version;
         }
         if (holder?.chain.layout === layout) images[index]!.data = null;
         else if (image.data) writeRectangle(layout, image.data, image.width, x, y, width, height, texels);

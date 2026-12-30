@@ -84,6 +84,7 @@ const NAMED: Readonly<Record<string, string>> = {
     GL_ARB_texture_swizzle: "",
     GL_EXT_texture_swizzle: "",
     GL_EXT_texture_filter_anisotropic: "",
+    GL_SGIS_generate_mipmap: "",
 };
 
 /** Assembly programs work next to the fixed functions, so the core profile has none. */
@@ -161,6 +162,7 @@ describe("the extensions of a 3.2 context", () => {
         expect(names).toEqual([
             "GL_EXT_multi_draw_arrays", "GL_ARB_texture_env_crossbar", "GL_EXT_blend_color", "GL_EXT_blend_func_separate", "GL_EXT_blend_minmax", "GL_EXT_blend_subtract",
             "GL_EXT_fog_coord", "GL_EXT_secondary_color", "GL_EXT_stencil_wrap", "GL_ARB_vertex_buffer_object", "GL_ARB_texture_border_clamp", "GL_ARB_texture_mirrored_repeat",
+            "GL_SGIS_generate_mipmap",
         ]);
         expect(extensionsOfVersion(15, { [MAX_ANISOTROPY]: [2] })).toEqual(["GL_EXT_texture_filter_anisotropic", ...names]);
         expect(driverFunctionOf(15, names, "glBindBufferARB")).toBe("glBindBuffer");

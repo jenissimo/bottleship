@@ -8,6 +8,7 @@ import {
     GL_TEXTURE_CUBE_MAP_POSITIVE_X,
 } from "./constants";
 import { TEXTURE_FLAG } from "./glsl/helpers";
+import { scaleTexels } from "./mipmaps";
 import { DEPTH_LAYOUT, isBlocks, texelBytes, type TexelLayout } from "./texel-layout";
 
 /** What a texture object is, and the place of its binding in a texture unit. */
@@ -70,6 +71,8 @@ export interface GLTextureParameters {
     swizzle: number;
     /** GL_TEXTURE_PRIORITY. Every texture stays resident, so it is only kept. */
     priority: number;
+    /** GL_GENERATE_MIPMAP: calls that bring texels for the base level renew the levels behind it. */
+    generateMipmap: boolean;
 }
 
 /** Every component where it is. */
@@ -95,7 +98,7 @@ export function createTexture(id: number, target: TextureTarget | null): GLTextu
     return {
         id, target, images: [], version: nextTextureVersion(),
         wrapS: GL_REPEAT, wrapT: GL_REPEAT, wrapR: GL_REPEAT, minFilter: GL_NEAREST_MIPMAP_LINEAR, magFilter: GL_LINEAR, maxAnisotropy: 1,
-        baseLevel: 0, maxLevel: 1000, minLod: -1000, maxLod: 1000, lodBias: 0, borderColor: [0, 0, 0, 0], swizzle: RGBA_ORDER, priority: 1,
+        baseLevel: 0, maxLevel: 1000, minLod: -1000, maxLod: 1000, lodBias: 0, borderColor: [0, 0, 0, 0], swizzle: RGBA_ORDER, priority: 1, generateMipmap: false,
     };
 }
 
@@ -114,6 +117,7 @@ export function copyParameters(to: GLTextureParameters, from: GLTextureParameter
     to.borderColor = from.borderColor;
     to.swizzle = from.swizzle;
     to.priority = from.priority;
+    to.generateMipmap = from.generateMipmap;
     return to;
 }
 
@@ -122,7 +126,7 @@ export const parametersOf = (texture: GLTextureParameters): GLTextureParameters 
 export const sameParameters = (a: GLTextureParameters, b: GLTextureParameters): boolean =>
     a.wrapS === b.wrapS && a.wrapT === b.wrapT && a.wrapR === b.wrapR && a.minFilter === b.minFilter && a.magFilter === b.magFilter
     && a.maxAnisotropy === b.maxAnisotropy && a.baseLevel === b.baseLevel && a.maxLevel === b.maxLevel && a.minLod === b.minLod && a.maxLod === b.maxLod
-    && a.lodBias === b.lodBias && a.swizzle === b.swizzle && a.priority === b.priority
+    && a.lodBias === b.lodBias && a.swizzle === b.swizzle && a.priority === b.priority && a.generateMipmap === b.generateMipmap
     && (a.borderColor === b.borderColor || a.borderColor.every((value, k) => value === b.borderColor[k]));
 
 /** What the shader does with a sample, because the texture and the sampler of the GPU do not: bits of TEXTURE_FLAG. */
@@ -169,11 +173,14 @@ export function keepTexels(snapshot: GLTextureObject, known: GLTextureObject | n
     return snapshot;
 }
 
-/** The renderer lost its copies. What only it had is gone: colours become black, and depth begins anew. */
+/** The renderer lost its copies. What only it had is gone: colours become black, and depth begins anew. A level behind texels that are here was made from them. */
 export function forgetTextures(textures: Iterable<GLTextureObject>): void {
     for (const texture of textures) {
-        for (const image of texture.images) {
+        const { images } = texture, sides = sidesOf(texture.target);
+        for (const [index, image] of images.entries()) {
             if (!image) continue;
+            const larger = images[index - sides];
+            if (!image.data && larger?.data && larger.layout === "rgba8unorm" && follows(larger, image)) image.data = scaleTexels(larger.data, larger.width, larger.height, image.width, image.height);
             if (!isRendererOnly(image)) image.data ??= new Uint8Array(texelBytes(image.layout, image.width, image.height));
             image.dirty = image.data !== null;
             image.version = nextTextureVersion();
