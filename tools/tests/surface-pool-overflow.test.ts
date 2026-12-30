@@ -1,11 +1,15 @@
 import { expect, test } from "bun:test";
 import { AddressSpace } from "../../src/worker/core/memory/address-space";
+import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { MemoryManager } from "../../src/worker/core/process";
 import { Logger } from "../../src/worker/core/logger";
 import { System } from "../../src/worker/core/system";
 import { ModuleRegistry } from "../../src/worker/core/module-registry";
 import { exports as kernel32, resetHeapSlab } from "../../src/worker/modules/kernel32/memory";
 import { MEM_HEAP_HIGH_BASE, MEM_HEAP_SIZE, MEM_SURFACE_SIZE } from "../../src/worker/core/cpu/emulator-config";
+import { preserveMemBinding } from "./helpers/scoped-process-state";
+
+preserveMemBinding();
 
 test("the CPU tail guard is reserved outside the high heap", () => {
     const ramEnd = 0x40100000;
@@ -78,6 +82,7 @@ function withHighHeap(body: (memory: MemoryManager, query: (address: number) => 
     memory.refreshLayoutBuckets();
     const system = System.getInstance() as any;
     const savedProcess = system.process, savedScheduler = system.scheduler;
+    Mem.bind(() => ram);
     system.process = { addressSpace: space, memory, moduleRegistry: new ModuleRegistry(), getCurrentMemory: () => ram };
     system.scheduler = { setLastError: () => {}, findStackReservation: () => null };
     resetHeapSlab();

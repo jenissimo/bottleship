@@ -20,6 +20,8 @@ export const INVALID_ADDRESS = 487, USER_MAPPED_FILE = 1224;
 
 /** Views begin at multiples of GRANULARITY, in memory and in the section. */
 export const PAGE = 0x1000, GRANULARITY = 0x10000;
+/** Where the memory of the system begins, by the size of a pointer. */
+export const LAST_ADDRESS = { 4: 0x7fff0000, 8: 0x7fffffff0000 } as const;
 export const pageEnd = (size: number): number => Math.ceil(size / PAGE) * PAGE;
 
 const PAGE_NOACCESS = 1, PAGE_READONLY = 2, PAGE_READWRITE = 4, PAGE_WRITECOPY = 8, PAGE_EXECUTE = 0x10;
@@ -67,7 +69,7 @@ const LOAD_BYTES = 1 << 20, FLUSH_BYTES = 256 << 10;
 export interface ViewMemory {
     /**
      * Zeroed memory at `address`, or anywhere when that is 0. Returns 0 when there is no room. The program
-     * itself commits the pages of `reserved` memory with VirtualAlloc, if it has that function.
+     * itself commits the pages of `reserved` memory with VirtualAlloc.
      */
     allocate(size: number, address: number, executable: boolean, reserved: boolean): number;
     free(address: number): void;

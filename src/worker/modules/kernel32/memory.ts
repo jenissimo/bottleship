@@ -15,14 +15,20 @@ import { type RegionPerms } from '../../core/memory/address-space';
 import { Mem } from '../../core/memory/mem-accessor';
 import { ensureGuestPagesCommitted, registerGuestCommitNotifier, registerGuestMemoryResetNotifier,
     registerGuestCommittedProbe } from '../../core/memory/guest-page-commit';
-import { isValidUserAddress } from '../../core/memory/address-guard';
-import { invalidateGuestCode } from '../../core/memory/guest-code';
+import { invalidateAllGuestCode, invalidateGuestCode } from '../../core/memory/guest-code';
 import { isGuestMemoryTracked, markGuestPagesClean, markGuestPagesDirty, zeroGuestRange } from '../../core/memory/guest-page-dirty';
 import { profiler } from '../../core/profiler';
-import { guestProcessorCount, guestProcessorMask, GUEST_PROCESSOR_TYPE, GUEST_PROCESSOR_LEVEL, GUEST_PROCESSOR_REVISION } from '../../core/guest-cpu-identity';
+import { GUEST_PROCESSOR_TYPE, GUEST_PROCESSOR_LEVEL, GUEST_PROCESSOR_REVISION } from '../../core/guest-cpu-identity';
 import { hypercallDataManager } from '../../core/cpu/hypercall-data';
 import { toPlainGuestMemory } from '../../core/memory/guest-memory';
-import { Sections } from '../../winapi/kernel32/sections';
+import { exports32, Guest32 } from '../../winapi/guest32';
+import { GRANULARITY, isExecutable, isPrivate, isWritable, PAGE, pageEnd, Sections } from '../../winapi/kernel32/sections';
+import { SYSTEM_INFO_EXPORTS, type SystemGuest } from '../../winapi/kernel32/system-info';
+import {
+    MEM_COMMIT, MEM_FREE, MEM_IMAGE, MEM_PRIVATE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY,
+    PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, VIRTUAL_MEMORY_EXPORTS, type PageGuest, type PageRun, type PageStore,
+} from '../../winapi/kernel32/virtual-memory';
+import { isOwnProcess } from './process/virtual-process-manager';
 import {
     MEM_HEAP_BASE,
     MEM_THUNK_DATA_BASE,
@@ -512,6 +518,10 @@ function buildHeapWalkSnapshot(view: DataView): HeapBlock[] {
 /** Reset slab state on process cleanup. */
 // @transient(wiring set at module init)
 let resetVirtualAllocationState = (): void => { virtualAllocRegions.clear(); decommittedPages.clear(); };
+
+/** The memory behind VirtualAlloc and the views of sections. */
+// @transient(wiring set at module init)
+let pages32: PageStore;
 
 export interface Kernel32MemoryState {
     createdHeaps: number[];
@@ -1031,34 +1041,12 @@ export const exports: Record<string, ThunkImplementation> = (() => {
         }
     }
 
-    function findTrackedAllocRange(address: number, size: number): [number, number] | null {
-        const end = address + size;
-        for (const [base, regionSize] of virtualAllocRegions) {
-            if (address >= base && end <= base + regionSize) {
-                return [base, regionSize];
-            }
-        }
-        return null;
-    }
-
     // Process heap handle constant (returned by GetProcessHeap)
     const PROCESS_HEAP_HANDLE = 0x12345678;
-    const CURRENT_PROCESS = 0xFFFFFFFF;
     const ERROR_INVALID_PARAMETER = 87;
     const ERROR_INVALID_HANDLE = 6;
-    const ERROR_INVALID_ADDRESS = 487;
     const ERROR_GEN_FAILURE = 31;
     const THUNK_GENERATOR_REGION_SIZE = 1024 * 1024;
-    /** Highest user-mode address + 1 on 32-bit Windows: above it VirtualQuery fails. */
-    const USER_SPACE_LIMIT = 0x7FFF0000;
-    const PAGE_NOACCESS = 0x01;
-    const PAGE_READONLY = 0x02;
-    const PAGE_READWRITE = 0x04;
-    const PAGE_WRITECOPY = 0x08;
-    const PAGE_EXECUTE = 0x10;
-    const PAGE_EXECUTE_READ = 0x20;
-    const PAGE_EXECUTE_READWRITE = 0x40;
-    const PAGE_EXECUTE_WRITECOPY = 0x80;
 
     // Debug: Force ZeroMemory for all heap allocations (diagnostic override; the faithful
     // fresh-page zeroing now lives in MemoryManager.allocateInBucket).
@@ -1382,22 +1370,10 @@ export const exports: Record<string, ThunkImplementation> = (() => {
         return false;
     };
 
-    const mapProtectToPerms = (protect: number): RegionPerms => {
-        if (protect & PAGE_NOACCESS) {
-            return "noaccess";
-        }
-        const isWrite = Boolean(protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY));
-        const isExec = Boolean(protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY));
-        const isRead = Boolean(protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) || isExec;
-
-        let perms = "";
-        if (isRead || isExec) perms += "r";
-        if (isWrite) perms += "w";
-        if (isExec) perms += "x";
-        if (perms === "") {
-            perms = "rw";
-        }
-        return perms as RegionPerms;
+    const mapProtectToPerms = (protection: number): RegionPerms => {
+        const kind = protection & 0xff, writes = isWritable(kind) || isPrivate(kind);
+        if (kind === PAGE_NOACCESS) return "noaccess";
+        return isExecutable(kind) ? (writes ? "rwx" : "rx") : writes ? "rw" : "r";
     };
 
     const permsToProtect = (perms: RegionPerms): number =>
@@ -1484,385 +1460,131 @@ export const exports: Record<string, ThunkImplementation> = (() => {
         return { end: Math.min(end, imageEnd) || imageEnd, protect };
     }
 
-    exports['VirtualQuery'] = (ctx, mem, args) => {
+    /** All answers of `describe` are in here, because heap managers ask VirtualQuery about every pointer that they are given. */
+    const run: PageRun = { base: 0, size: 0, allocation: 0, given: 0, state: 0, protection: 0, type: 0 };
+
+    function describe(page: number): PageRun {
         ensureVirtualMemoryOwner();
-        const lpAddress = args[0] >>> 0;
-        const lpBuffer = args[1];
-        const dwLength = args[2];
+        const { scheduler, process } = System.getInstance(), space = process?.addressSpace;
+        // Memory in use is told of page by page. SmartHeap compares AllocationBase and Type with the pools that it
+        // knows, and one region for the whole heap made it refuse every pointer. Only free memory is joined.
+        let base = page, allocation = page, size = PAGE, protection = PAGE_READWRITE, type = MEM_PRIVATE, state = MEM_COMMIT;
 
-        if (lpBuffer && dwLength >= 28) { // sizeof(MEMORY_BASIC_INFORMATION) = 28
-            const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-            const system = System.getInstance();
-            const moduleRegistry = system.process?.moduleRegistry;
-
-            // MEM states / types
-            const MEM_COMMIT = 0x1000, MEM_RESERVE = 0x2000, MEM_FREE = 0x10000;
-            const MEM_PRIVATE = 0x20000, MEM_MAPPED = 0x40000, MEM_IMAGE = 0x01000000;
-            const PAGE_EXECUTE_READ_C = 0x20;
-            // FREE-coalesce ceiling = backed guest RAM. GetSystemInfo still reports
-            // 0x7FFEFFFF (Win32 userspace), but advertising MEM_FREE for the unbacked
-            // hole [mem.length .. 0x7FFF0000) made SmartHeap MemPoolPreAllocate that
-            // entire remnant (~800MB TOP_DOWN VirtualAlloc) and MessageBox OOM.
-            const memLen = mem.length >>> 0;
-            const MAX_APP_ADDR = memLen;
-
-            const pageBase = (lpAddress & ~0xFFF) >>> 0;
-            if (pageBase >= memLen) {
-                // Above backed RAM the address space still EXISTS as far as a Win32 process
-                // is concerned, and Wine describes exactly this case (fill_basic_memory_info's
-                // fake_reserved): MEM_RESERVE | PAGE_NOACCESS. Both other answers break a
-                // caller. MEM_FREE invites an allocator to take the whole remnant, which is
-                // how SmartHeap's MemPoolPreAllocate came to VirtualAlloc ~800MB it cannot
-                // have and MessageBox OOM. A hard failure gives the canonical walk
-                // (p = BaseAddress + RegionSize) no size to advance by, so it re-asks the same
-                // address for ever — Blade of Darkness spun 33.8M times on 0x60000000, the
-                // first page past 1.5GB of RAM. Only above the user-space limit does
-                // VirtualQuery fail, which is where Windows fails too.
-                if (pageBase >= USER_SPACE_LIMIT) return 0;
-                view.setUint32(lpBuffer, pageBase, true);                          // BaseAddress
-                view.setUint32(lpBuffer + 4, memLen, true);                        // AllocationBase
-                view.setUint32(lpBuffer + 8, PAGE_NOACCESS, true);                 // AllocationProtect
-                view.setUint32(lpBuffer + 12, USER_SPACE_LIMIT - pageBase, true);  // RegionSize
-                view.setUint32(lpBuffer + 16, MEM_RESERVE, true);                  // State
-                view.setUint32(lpBuffer + 20, PAGE_NOACCESS, true);                // Protect
-                view.setUint32(lpBuffer + 24, MEM_PRIVATE, true);                  // Type
-                return 28;
+        // Of the large pool for surfaces only what is below the frontier is memory with pixels.
+        const surface = space?.getLayoutBucket('SURFACE');
+        const surfaceEnd = surface ? surface.base + surface.size : MEM_SURFACE_BASE + MEM_SURFACE_SIZE;
+        const surfaceFrontier = process?.memory?.getBucketFrontier('SURFACE') ?? surfaceEnd;
+        const high = space?.getLayoutBucket('HEAP_HIGH') ?? null;
+        const spills = space && high && page + PAGE > high.base
+            ? space.findRegionsIntersecting(page, PAGE).filter(r => r.kind === 'SURFACE')
+            : [];
+        const boundBySpill = (end: number): number => {
+            if (!space || !high || end <= high.base) return end;
+            const from = Math.max(page + 1, high.base);
+            let bound = end;
+            for (const r of space.findRegionsIntersecting(from, end - from)) {
+                if (r.kind === 'SURFACE' && r.base > page && r.base < bound) bound = (r.base & ~0xFFF) >>> 0;
             }
+            return bound;
+        };
+        const isBackedInterval = (a: number): boolean =>
+            (a >= MEM_HEAP_BASE && a < MEM_THUNK_DATA_BASE + MEM_THUNK_DATA_SIZE) ||
+            (a >= MEM_ROM_BASE && a < MEM_SURFACE_BASE) ||
+            (a >= MEM_SURFACE_BASE && a < surfaceFrontier);
 
-            let baseAddress = pageBase;
-            let allocationBase = pageBase;
-            let regionSize = 0x1000;
-            let protect = PAGE_READWRITE;
-            let memType = MEM_PRIVATE;
-            let state = MEM_COMMIT;
-
-            // Committed/reserved layout intervals. A page is "backed" if it falls in one.
-            // keep committed regions page-granular (the old behaviour) — third-party
-            // heap managers (SmartHeap/Shw32 in BoD) validate a pointer by VirtualQuery-ing it
-            // and comparing AllocationBase/Type against their pool registry; coalescing the whole
-            // heap into one region with AllocationBase=HEAP_BASE makes SmartHeap reject every
-            // pointer as MEM_BAD_POINTER. We ONLY coalesce *free* gaps (see below).
-            //
-            // SURFACE is a large reserved pool (320MB) of which only the bump arena below the
-            // frontier is real pixel memory; the virgin tail must NOT report per-page COMMIT or
-            // a walker (addr = BaseAddress + RegionSize) storms every 4KB page of the pool. Only
-            // pages below the SURFACE frontier are backed — the rest fall through to the free-gap
-            // coalescing and are skipped in one MEM_FREE step (ROM stays whole-span: PE images
-            // there are already coalesced by the MEM_IMAGE branch above).
-            const addressSpace = system.process?.addressSpace;
-            const surface = addressSpace?.getLayoutBucket('SURFACE');
-            const surfaceEnd = surface ? surface.base + surface.size : MEM_SURFACE_BASE + MEM_SURFACE_SIZE;
-            const surfaceFrontier = system.process?.memory?.getBucketFrontier('SURFACE') ?? surfaceEnd;
-            const high = addressSpace?.getLayoutBucket('HEAP_HIGH') ?? null;
-            const spills = addressSpace && high && pageBase + 0x1000 > high.base
-                ? addressSpace.findRegionsIntersecting(pageBase, 0x1000).filter(r => r.kind === 'SURFACE')
-                : [];
-            const boundBySpill = (end: number): number => {
-                if (!addressSpace || !high || end <= high.base) return end;
-                const from = Math.max(pageBase + 1, high.base);
-                let bound = end;
-                for (const r of addressSpace.findRegionsIntersecting(from, end - from)) {
-                    if (r.kind === 'SURFACE' && r.base > pageBase && r.base < bound) bound = (r.base & ~0xFFF) >>> 0;
-                }
-                return bound;
-            };
-            const isBackedInterval = (a: number): boolean =>
-                (a >= MEM_HEAP_BASE && a < MEM_THUNK_DATA_BASE + MEM_THUNK_DATA_SIZE) ||
-                (a >= MEM_ROM_BASE && a < MEM_SURFACE_BASE) ||
-                (a >= MEM_SURFACE_BASE && a < surfaceFrontier);
-
-            // 1) PE module image. AllocationBase is the image base, but the REGION is the run
-            //    of pages sharing one protection — for an image that means per-SECTION, which
-            //    is what Windows reports. Handing back the whole image as one PAGE_EXECUTE_READ
-            //    span is not a harmless simplification: the query-protect-patch-restore dance
-            //    every exe patcher performs (ASI loaders, SilentPatch, packers) then restores
-            //    RX over .data and .bss too, and the game's next global write takes an access
-            //    violation far from the patcher.
-            const mapped = sections32.viewAt(pageBase);
-            const stack = system.scheduler?.findStackReservation(pageBase) ?? null;
-            const mod = stack ? null : (moduleRegistry?.getModuleContainingAddress(lpAddress) ?? null);
-            if (mapped) {
-                allocationBase = mapped.base;
-                regionSize = mapped.base + mapped.size - pageBase;
-                memType = MEM_MAPPED;
-                protect = mapped.protection;
-            } else if (stack) {
-                // 0) Thread stack. AllocationBase is the reservation, the bottom every
-                //    stack-bounds helper reads; the REGION starts at the queried page and runs
-                //    to the top of the committed stack, as for any other run of like pages.
-                //    Helpers that take the top as BaseAddress + RegionSize get the same answer
-                //    either way. One that rounds its own stack pointer down to a page and adds
-                //    RegionSize (the Boehm GC's stack-base probe) needs the region to start
-                //    there: measured from the reservation instead, the top it computes lies a
-                //    whole stack too high, inside the next thread's stack. We commit the whole
-                //    stack up front, so there is no guard page or reserved tail to describe.
-                //    This precedes the generic backed-interval branch, whose page-granular
-                //    answer stays load-bearing for SmartHeap-style validation of HEAP pointers.
-                baseAddress = pageBase;
-                allocationBase = stack.base;
-                regionSize = ((((stack.top >>> 0) + 0xFFF) & ~0xFFF) >>> 0) - pageBase;
-                memType = MEM_PRIVATE;
-                protect = PAGE_READWRITE;
-                state = MEM_COMMIT;
-            } else if (mod) {
-                allocationBase = mod.baseAddress;
-                memType = MEM_IMAGE;
-                state = MEM_COMMIT;
-                const run = imageProtectionRun(mod, pageBase);
-                protect = run.protect;
-                regionSize = run.end - pageBase;
-            } else if (lpAddress >= 0x00400000 && lpAddress < 0x00500000) {
-                // 2) Main EXE range (kept for parity with the old classifier).
-                allocationBase = 0x00400000;
-                memType = MEM_IMAGE;
-                protect = PAGE_EXECUTE_READ_C;
-                state = MEM_COMMIT;
-            } else if (pageBase >= surfaceFrontier && pageBase < surfaceEnd) {
-                // Virgin SURFACE tail: MEM_RESERVE (bucket reserved for pixels), not MEM_FREE.
-                // Advertising it as FREE let SmartHeap MemPoolPreAllocate hundreds of MB via
-                // MEM_TOP_DOWN VirtualAlloc and collide with the surface bump / OOM.
-                // BaseAddress = frontier (region start), not pageBase — Win32 walkers step
-                // Base+RegionSize; page-granular Base made TOP_DOWN walks crawl 4KB at a time.
-                baseAddress = surfaceFrontier & ~0xFFF;
-                allocationBase = MEM_SURFACE_BASE;
-                regionSize = surfaceEnd - baseAddress;
-                memType = MEM_PRIVATE;
-                protect = PAGE_NOACCESS;
-                state = MEM_RESERVE;
-            } else {
-                // 3) Generic memory. A backed page (heap/thunk/rom/surface bucket OR a tracked
-                // VirtualAlloc region) stays page-granular COMMIT.
-                // An UNBACKED page is MEM_FREE and, CRITICALLY, reports a RegionSize spanning the
-                // whole gap to the next allocation. With per-page COMMIT for free memory, guest
-                // address-space walkers (addr = BaseAddress + RegionSize) would advance 4KB at a
-                // time and never see MEM_FREE, scanning the entire 4GB one page at a time.
-                // Tracked VirtualAlloc regions: Win32 reports AllocationBase = the
-                // original VirtualAlloc base for every page in the reservation.
-                // SmartHeap/Shw32 validates interior pointers against that base; page-
-                // granular AllocationBase made every sub-page look like its own alloc.
-                const va = virtualAllocRegions.find(pageBase);
-                const free = freeVirtualPages.find(pageBase);
-
-                if (spills.length > 0) {
-                    let lowest = spills[0].base;
-                    let end = 0;
-                    for (const r of spills) {
-                        if (r.base < lowest) lowest = r.base;
-                        end = Math.max(end, r.base + r.size);
-                    }
-                    allocationBase = Math.min((lowest & ~0xFFF) >>> 0, pageBase);
-                    regionSize = Math.max(0x1000, Math.ceil(end / 0x1000) * 0x1000 - pageBase);
-                    memType = MEM_PRIVATE;
-                    protect = PAGE_READWRITE;
-                    state = MEM_COMMIT;
-                } else if (free) {
-                    allocationBase = 0;
-                    regionSize = boundBySpill(free.base + free.size) - pageBase;
-                    protect = PAGE_NOACCESS; memType = 0; state = MEM_FREE;
-                } else if (va) {
-                    allocationBase = va.base;
-                    regionSize = va.base + va.size - pageBase;
-                    memType = MEM_PRIVATE;
-                    protect = PAGE_READWRITE;
-                    state = MEM_COMMIT;
-                } else if (isBackedInterval(pageBase)) {
-                    // Page-granular COMMIT for the rest of the HEAP/thunk/rom buckets —
-                    // coalescing the whole HEAP into AllocationBase=HEAP_BASE made
-                    // SmartHeap reject every pointer as MEM_BAD_POINTER.
-                    allocationBase = pageBase;
-                    regionSize = 0x1000;
-                    memType = MEM_PRIVATE;
-                    protect = PAGE_READWRITE;
-                    state = MEM_COMMIT;
-                } else {
-                    // Truly free: coalesce to the next allocation boundary so walkers skip the gap.
-                    let nextBase = MAX_APP_ADDR;
-                    const consider = (b: number) => { if (b > pageBase && b < nextBase) nextBase = b; };
-                    consider(0x00400000);
-                    consider(MEM_HEAP_BASE);
-                    consider(MEM_ROM_BASE);
-                    consider(MEM_SURFACE_BASE);
-                    for (const [base] of virtualAllocRegions) consider(base);
-                    allocationBase = 0;
-                    nextBase = boundBySpill(nextBase);
-                    regionSize = Math.max(0x1000, nextBase - pageBase);
-                    protect = PAGE_NOACCESS;
-                    memType = 0;
-                    state = MEM_FREE;
-                }
+        const stack = scheduler?.findStackReservation(page) ?? null;
+        const mod = stack ? null : (process?.moduleRegistry?.getModuleContainingAddress(page) ?? null);
+        const reserved = virtualAllocRegions.find(page), free = freeVirtualPages.find(page);
+        if (stack) {
+            // The region begins at the page, as anywhere else, and ends with the stack. The Boehm GC looks for the
+            // end of its stack from its own stack pointer and would take one above it for that otherwise. All of
+            // the stack is committed, so there is no guard page to tell of.
+            allocation = stack.base;
+            size = ((((stack.top >>> 0) + 0xFFF) & ~0xFFF) >>> 0) - page;
+        } else if (mod) {
+            // Who patches a program asks here, changes the protection and restores it. One region for the whole
+            // image would give .data the protection of the code.
+            const { protect, end } = imageProtectionRun(mod, page);
+            allocation = mod.baseAddress;
+            type = MEM_IMAGE;
+            protection = protect;
+            size = end - page;
+        } else if (!reserved && page >= 0x00400000 && page < 0x00500000) {
+            allocation = 0x00400000;
+            type = MEM_IMAGE;
+            protection = PAGE_EXECUTE_READ;
+        } else if (page >= surfaceFrontier && page < surfaceEnd) {
+            // Reserved, not free: SmartHeap takes all free memory that it finds. The region begins at the frontier,
+            // so that a walk from the top gets past it in one step.
+            base = surfaceFrontier & ~0xFFF;
+            allocation = MEM_SURFACE_BASE;
+            size = surfaceEnd - base;
+            protection = PAGE_NOACCESS;
+            state = MEM_RESERVE;
+        } else if (spills.length > 0) {
+            let lowest = spills[0].base, end = 0;
+            for (const r of spills) {
+                if (r.base < lowest) lowest = r.base;
+                end = Math.max(end, r.base + r.size);
             }
-
-            // Current protection comes from AddressSpace's allocation fragments, the
-            // same records used to validate HLE pointer reads/writes. PE section defaults
-            // remain authoritative until an explicit protection has replaced them.
-            let allocationProtect = protect;
-            const region = system.process?.addressSpace.getRegion(pageBase);
-            const dc = decommittedPages.find(pageBase);
-            if (region && region.owner !== "Layout" && state === MEM_COMMIT) {
-                // AddressSpace also tracks sub-page allocator objects. VirtualQuery
-                // describes whole pages, so a fragment ending inside this page cannot
-                // truncate the reported run to a non-page boundary (or stall a walker).
-                if (!dc) regionSize = Math.min(regionSize, Math.ceil((region.base + region.size) / 0x1000) * 0x1000 - pageBase);
-                // The memory of a view has the protection of its section until VirtualProtect gives it another one.
-                if (region.protection !== undefined && (!mapped || region.protection !== region.allocationProtect)) {
-                    protect = region.protection;
-                    if (!mapped) allocationProtect = region.allocationProtect ??
-                        permsToProtect(region.allocationPerms ?? region.perms);
-                    baseAddress = pageBase;
-                }
+            allocation = Math.min((lowest & ~0xFFF) >>> 0, page);
+            size = Math.max(PAGE, pageEnd(end) - page);
+        } else if (free) {
+            size = boundBySpill(free.base + free.size) - page;
+            state = MEM_FREE;
+        } else if (reserved) {
+            allocation = reserved.base;
+            size = reserved.base + reserved.size - page;
+        } else if (!isBackedInterval(page) && !isInAnySlab(page)) {
+            // The upper heap has no frontier below which everything is in use, only its blocks.
+            const block = high ? process!.memory.nextLiveBlock?.(Math.max(page, high.base)) : null;
+            if (!block || block.addr >= page + PAGE) {
+                let end = process!.getCurrentMemory().length;
+                const consider = (b: number) => { if (b > page && b < end) end = b; };
+                consider(0x00400000);
+                consider(MEM_HEAP_BASE);
+                consider(MEM_ROM_BASE);
+                consider(MEM_SURFACE_BASE);
+                for (const [b] of virtualAllocRegions) consider(b);
+                for (const r of slabRanges) consider(r.base);
+                if (block) consider((block.addr & ~0xFFF) >>> 0);
+                size = Math.max(PAGE, boundBySpill(end) - page);
+                state = MEM_FREE;
             }
-            for (const [dcBase] of decommittedPages) {
-                if (dcBase > pageBase) regionSize = Math.min(regionSize, dcBase - pageBase);
+        }
+        if (state === MEM_FREE) {
+            allocation = 0;
+            protection = PAGE_NOACCESS;
+            type = 0;
+        }
+
+        // The protection of an image is that of its sections until VirtualProtect has given it another one.
+        let given = type === MEM_IMAGE ? PAGE_EXECUTE_WRITECOPY : type ? protection : 0;
+        const region = state === MEM_COMMIT ? space?.getRegion(page) : null, uncommitted = decommittedPages.find(page);
+        if (region && region.owner !== "Layout") {
+            // A region can be a part of a page, and what is told here is not.
+            if (!uncommitted) size = Math.min(size, pageEnd(region.base + region.size) - page);
+            if (region.protection !== undefined) {
+                protection = region.protection;
+                if (type !== MEM_IMAGE) given = region.allocationProtect ?? permsToProtect(region.allocationPerms ?? region.perms);
             }
-
-            // Decommitted pages within a reserved/committed region read back as MEM_RESERVE.
-            if (state === MEM_COMMIT) {
-                if (dc) {
-                    state = MEM_RESERVE;
-                    // Clip region to the decommitted run so the walker sees the boundary.
-                    regionSize = Math.min(regionSize, dc.base + dc.size - pageBase);
-                }
-            }
-
-            const reportProtect = state === MEM_RESERVE ? 0 : state === MEM_FREE ? PAGE_NOACCESS : protect;
-            view.setUint32(lpBuffer, baseAddress, true);              // BaseAddress
-            view.setUint32(lpBuffer + 4, allocationBase, true);       // AllocationBase
-            view.setUint32(lpBuffer + 8, state === MEM_FREE ? 0 : allocationProtect, true); // AllocationProtect
-            view.setUint32(lpBuffer + 12, regionSize, true);          // RegionSize
-            view.setUint32(lpBuffer + 16, state, true);               // State
-            view.setUint32(lpBuffer + 20, reportProtect, true);       // Protect
-            view.setUint32(lpBuffer + 24, memType, true);             // Type
-
-            Logger.verboseLazy(LogCategory.KERNEL32, () => {
-                const stateName = state === MEM_FREE ? 'FREE' : state === MEM_RESERVE ? 'RESERVE' : 'COMMIT';
-                return `VirtualQuery(0x${lpAddress.toString(16)}) -> base=0x${baseAddress.toString(16)} alloc=0x${allocationBase.toString(16)} size=0x${regionSize.toString(16)} state=${stateName} type=0x${memType.toString(16)}`;
-            });
-
-            return 28; // sizeof(MEMORY_BASIC_INFORMATION)
         }
-
-        return 0;
-    };
-
-    exports['VirtualQueryEx'] = (ctx, mem, args) => {
-        const hProcess = args[0] >>> 0;
-        const lpAddress = args[1] >>> 0;
-        const lpBuffer = args[2] >>> 0;
-        const dwLength = args[3] >>> 0;
-
-        if (hProcess !== CURRENT_PROCESS) {
-            System.getInstance().scheduler.setLastError(ERROR_INVALID_HANDLE);
-            Logger.warn(LogCategory.KERNEL32, `VirtualQueryEx: invalid process handle 0x${hProcess.toString(16)}`);
-            return { value: 0, stackCleanup: 16 };
+        for (const [b] of decommittedPages) {
+            if (b > page) size = Math.min(size, b - page);
         }
-
-        const result = exports['VirtualQuery']!(ctx, mem, [lpAddress, lpBuffer, dwLength]);
-        if ((result as number) === 0) {
-            System.getInstance().scheduler.setLastError(ERROR_INVALID_PARAMETER);
+        if (state === MEM_COMMIT && uncommitted) {
+            state = MEM_RESERVE;
+            size = Math.min(size, uncommitted.base + uncommitted.size - page);
         }
-        return { value: (result as number) >>> 0, stackCleanup: 16 };
-    };
-
-    exports['GetSystemInfo'] = (ctx, mem, args) => {
-        const lpSystemInfo = args[0];
-        if (!lpSystemInfo || lpSystemInfo + 36 > mem.length) {
-            return 0;
-        }
-
-        // Cap lpMaximumApplicationAddress to backed guest RAM. Reporting the full
-        // Win32 2GB userspace (0x7FFEFFFF) while VirtualQuery refuses / cannot back
-        // [mem.length..2GB) made SmartHeap (MEM_TOP_DOWN walk / MemPoolPreAllocate)
-        // VirtualAlloc a ~800MB phantom free remnant and MessageBox OOM.
-        const maxAppAddr = mem.length > 0 ? ((mem.length - 1) >>> 0) : 0x7FFEFFFF;
-
-        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        view.setUint16(lpSystemInfo + 0, 0, true); // wProcessorArchitecture (x86)
-        view.setUint16(lpSystemInfo + 2, 0, true); // wReserved
-        view.setUint32(lpSystemInfo + 4, 0x1000, true); // dwPageSize
-        view.setUint32(lpSystemInfo + 8, 0x00010000, true); // lpMinimumApplicationAddress
-        view.setUint32(lpSystemInfo + 12, maxAppAddr, true); // lpMaximumApplicationAddress
-        view.setUint32(lpSystemInfo + 16, guestProcessorMask(), true); // dwActiveProcessorMask
-        view.setUint32(lpSystemInfo + 20, guestProcessorCount(), true); // dwNumberOfProcessors
-        view.setUint32(lpSystemInfo + 24, GUEST_PROCESSOR_TYPE, true); // dwProcessorType
-        view.setUint32(lpSystemInfo + 28, 0x10000, true); // dwAllocationGranularity
-        // Both derived from the same family/model/stepping CPUID reports, the way NT derives
-        // them — a level of 5 against a CPUID family of 6 sends engines down their P5 path.
-        view.setUint16(lpSystemInfo + 32, GUEST_PROCESSOR_LEVEL, true); // wProcessorLevel
-        view.setUint16(lpSystemInfo + 34, GUEST_PROCESSOR_REVISION, true); // wProcessorRevision
-        return 0;
-    };
-
-    exports['GetNativeSystemInfo'] = (ctx, mem, args) => {
-        return exports['GetSystemInfo'](ctx, mem, args);
-    };
-
-    // BOOL GetNumaHighestNodeNumber(PULONG HighestNodeNumber)
-    exports['GetNumaHighestNodeNumber'] = (_ctx, _mem, args) => {
-        const highestNodeNumber = args[0] >>> 0;
-        if (!highestNodeNumber) {
-            System.getInstance().scheduler.setLastError(87); // ERROR_INVALID_PARAMETER
-            return 0;
-        }
-        Mem.writeUint32(highestNodeNumber, 0);
-        return 1;
-    };
-
-    // Size of the 32-bit user-mode address space. On Win32 this is an architectural constant
-    // (2GB minus the 64KB no-access boundary), NOT a function of installed RAM — a title that
-    // sizes its address-space budget from dwTotalVirtual reads a RAM figure as an address-space
-    // limit and picks its small-world code path.
-    const USER_VIRTUAL_TOTAL_BYTES = 0x7FFE0000;
-
-    exports['GlobalMemoryStatus'] = (ctx, mem, args) => {
-        const lpBuffer = args[0];
-        if (!lpBuffer || lpBuffer + 32 > mem.length) {
-            return 0;
-        }
-
-        const { total, available: avail } = guestMemoryStatus();
-        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-
-        view.setUint32(lpBuffer + 0, 32, true); // dwLength
-        view.setUint32(lpBuffer + 4, Math.floor(((total - avail) / total) * 100), true); // dwMemoryLoad
-        view.setUint32(lpBuffer + 8, total >>> 0, true); // dwTotalPhys
-        view.setUint32(lpBuffer + 12, avail >>> 0, true); // dwAvailPhys
-        view.setUint32(lpBuffer + 16, total >>> 0, true); // dwTotalPageFile
-        view.setUint32(lpBuffer + 20, avail >>> 0, true); // dwAvailPageFile
-        view.setUint32(lpBuffer + 24, USER_VIRTUAL_TOTAL_BYTES, true); // dwTotalVirtual
-        view.setUint32(lpBuffer + 28, Math.min(avail, USER_VIRTUAL_TOTAL_BYTES) >>> 0, true); // dwAvailVirtual
-
-        return 0;
-    };
-
-    exports['GlobalMemoryStatusEx'] = (ctx, mem, args) => {
-        const lpBuffer = args[0];
-        if (!lpBuffer || lpBuffer + 64 > mem.length) {
-            System.getInstance().scheduler.setLastError(ERROR_INVALID_PARAMETER);
-            return 0;
-        }
-
-        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        const length = view.getUint32(lpBuffer, true);
-        if (length !== 64) {
-            Logger.warn(LogCategory.KERNEL32, `GlobalMemoryStatusEx: unexpected length ${length}, filling anyway`);
-        }
-
-        const { total, available: avail } = guestMemoryStatus();
-        const total64 = BigInt(total >>> 0);
-        const avail64 = BigInt(avail >>> 0);
-
-        view.setUint32(lpBuffer + 0, 64, true); // dwLength
-        view.setUint32(lpBuffer + 4, Math.floor(((total - avail) / total) * 100), true); // dwMemoryLoad
-        view.setBigUint64(lpBuffer + 8, total64, true); // ullTotalPhys
-        view.setBigUint64(lpBuffer + 16, avail64, true); // ullAvailPhys
-        view.setBigUint64(lpBuffer + 24, total64, true); // ullTotalPageFile
-        view.setBigUint64(lpBuffer + 32, avail64, true); // ullAvailPageFile
-        view.setBigUint64(lpBuffer + 40, BigInt(USER_VIRTUAL_TOTAL_BYTES), true); // ullTotalVirtual
-        view.setBigUint64(lpBuffer + 48, BigInt(Math.min(avail, USER_VIRTUAL_TOTAL_BYTES) >>> 0), true); // ullAvailVirtual
-        view.setBigUint64(lpBuffer + 56, 0n, true); // ullAvailExtendedVirtual
-
-        return 1;
-    };
+        run.base = base;
+        run.size = size;
+        run.allocation = allocation;
+        run.given = given;
+        run.state = state;
+        run.protection = state === MEM_RESERVE ? 0 : protection;
+        run.type = type;
+        return run;
+    }
 
     exports['GetProcessHeap'] = (ctx, mem, args) => {
         Logger.verbose(LogCategory.KERNEL32, 'GetProcessHeap()');
@@ -2397,94 +2119,28 @@ export const exports: Record<string, ThunkImplementation> = (() => {
         return fail(ERROR_INVALID_PARAMETER);
     };
 
-    // VirtualAlloc - allocate virtual memory
-    exports['VirtualAlloc'] = (ctx, mem, args) => {
+    function reserve(base: number, size: number, protection: number, commit: boolean, topDown: boolean): number {
         ensureVirtualMemoryOwner();
-        const lpAddress = args[0];
-        const dwSize = args[1];
-        const flAllocationType = args[2];
-        const flProtect = args[3];
-
-        const fail = (why: string): 0 => {
-            Logger.warn(LogCategory.KERNEL32,
-                `VirtualAlloc FAIL ${why} (lpAddr=0x${(lpAddress >>> 0).toString(16)}, size=0x${(dwSize >>> 0).toString(16)}, type=0x${(flAllocationType >>> 0).toString(16)}, prot=0x${(flProtect >>> 0).toString(16)})`);
+        const process = System.getInstance().process!, mem = process.getCurrentMemory(), ptm = process.pageTableManager;
+        const perms = mapProtectToPerms(protection);
+        const refuse = (why: string): 0 => {
+            Logger.warn(LogCategory.KERNEL32, `No room for 0x${size.toString(16)} bytes at 0x${base.toString(16)}: ${why}`);
             return 0;
         };
-
-        Logger.verboseLazy(LogCategory.KERNEL32, () => `VirtualAlloc(lpAddr=0x${lpAddress.toString(16)}, size=${dwSize}, type=0x${flAllocationType.toString(16)}, prot=0x${flProtect.toString(16)})`);
-
-        const MEM_COMMIT = 0x1000;
-        const MEM_RESERVE = 0x2000;
-        const PAGE_SIZE = 0x1000; // 4KB page size
-        const ALLOC_GRANULARITY = 0x10000; // 64KB — Windows allocation granularity
-
-        if (!(flAllocationType & MEM_COMMIT) && !(flAllocationType & MEM_RESERVE)) {
-            return fail('invalid allocation type');
-        }
-
-        if (!dwSize || !Number.isSafeInteger(dwSize) || dwSize < 0 ||
-            lpAddress + dwSize > 0x100000000) {
-            System.getInstance().scheduler.setLastError(ERROR_INVALID_PARAMETER);
-            return fail("invalid size");
-        }
-        const alignedSize = Math.ceil((dwSize + (lpAddress % PAGE_SIZE)) / PAGE_SIZE) * PAGE_SIZE;
-        // When lpAddress is non-zero but not page-aligned, round down to page boundary (Windows-compatible behavior)
-        const effectiveAddress = lpAddress !== 0 ? (lpAddress & ~(PAGE_SIZE - 1)) : 0;
-
-        if (effectiveAddress !== 0 && overlapsThunkRegion(effectiveAddress, alignedSize)) {
-            System.getInstance().scheduler.setLastError(ERROR_INVALID_ADDRESS);
-            return fail(`address overlaps thunk regions`);
-        }
-
-        const process = System.getInstance().process;
-        if (!process) {
-            Logger.error(LogCategory.KERNEL32, 'VirtualAlloc: Process not available');
-            return 0;
-        }
-
-        const perms = mapProtectToPerms(flProtect);
-        let address = effectiveAddress;
-        const MEM_TOP_DOWN = 0x00100000;
-        const ERROR_NOT_ENOUGH_MEMORY = 8;
-
-        // An addressed commit belongs to one logical reservation, irrespective of the
-        // allocator's larger physical block. Recommit preserves bytes but updates protection.
-        const commitOnly = (flAllocationType & MEM_COMMIT) && !(flAllocationType & MEM_RESERVE) && effectiveAddress !== 0;
-        if (commitOnly) {
-            const owner = findTrackedAllocRange(effectiveAddress, alignedSize);
-            if (!owner || (typeof process.addressSpace.protect === "function" &&
-                !process.addressSpace.protect(effectiveAddress, alignedSize, perms, flProtect))) {
-                System.getInstance().scheduler.setLastError(ERROR_INVALID_ADDRESS);
-                return fail("MEM_COMMIT not within one reserved range");
-            }
-            commitPreservingCommitted(effectiveAddress, alignedSize);
-            clearDecommittedRange(effectiveAddress, alignedSize);
-            if (process.pageTableManager?.isPagingEnabled()) {
-                process.pageTableManager.setProtection(effectiveAddress, alignedSize, permsToProtect(perms));
-            }
-            if (flProtect !== PAGE_READWRITE) vaProtectionTouched.add(owner[0]);
-            return effectiveAddress;
-        }
+        if (base && overlapsThunkRegion(base, size)) return refuse('the thunks are there');
 
         // Which call shapes actually arrive — a recycler with zero hits and zero misses is
         // a recycler whose gate never ran, and only the shape census can say which clause
         // rejected them.
         {
-            const k = `${address === 0 ? 'anon' : 'fixed'}/type0x${(flAllocationType >>> 0).toString(16)}/prot0x${(flProtect >>> 0).toString(16)}`;
+            const k = `${base ? 'fixed' : 'anon'}/${commit ? 'commit' : 'reserve'}${topDown ? '/down' : ''}/prot0x${protection.toString(16)}`;
             vaCacheShapes.set(k, (vaCacheShapes.get(k) ?? 0) + 1);
         }
 
         // Recycled block? Only for the exact shape we parked (see the recycler comment):
-        // an anonymous RESERVE|COMMIT of plain read-write memory, bottom-up.
-        const vaCacheKey = Math.ceil(alignedSize / ALLOC_GRANULARITY) * ALLOC_GRANULARITY;
-        // lpAddress === 0 with MEM_COMMIT is an IMPLICIT reserve+commit on Windows, and that
-        // is the shape UE1 actually uses (MEM_RESERVE is not set) — demanding the flag here
-        // is what made the recycler park blocks it could never hand back.
-        if (vaCacheEnabled && address === 0
-            && (flAllocationType & MEM_COMMIT)
-            && !(flAllocationType & MEM_TOP_DOWN)
-            && flProtect === PAGE_READWRITE
-            && vaCacheKey <= VA_CACHE_MAX_BLOCK) {
+        // committed plain read-write memory anywhere, bottom-up.
+        const vaCacheKey = Math.ceil(size / GRANULARITY) * GRANULARITY;
+        if (vaCacheEnabled && !base && commit && !topDown && protection === PAGE_READWRITE && vaCacheKey <= VA_CACHE_MAX_BLOCK) {
             const bucket = vaFreeCache.get(vaCacheKey);
             // Only a block the CURRENT MemoryManager still owns may be handed back. The
             // cache is module state and outlives a process teardown (a game switch, a
@@ -2500,87 +2156,66 @@ export const exports: Record<string, ThunkImplementation> = (() => {
             }
             if (reuse !== undefined) {
                 vaCacheStats.hits++;
-                ensureGuestPagesCommitted(reuse, alignedSize);
-                registerVirtualAllocation(process, reuse, alignedSize, 'rw', PAGE_READWRITE);
-                virtualAllocRegions.set(reuse, alignedSize);
-                invalidateGuestCode(reuse, alignedSize);
+                ensureGuestPagesCommitted(reuse, size);
+                registerVirtualAllocation(process, reuse, size, 'rw', PAGE_READWRITE);
+                virtualAllocRegions.set(reuse, size);
+                invalidateGuestCode(reuse, size);
                 // A parked block held its previous tenant's bytes: its pages are dirty.
-                zeroGuestRange(mem, reuse, alignedSize);
-                markGuestPagesDirty(reuse, alignedSize);
-                if (vaCacheKey > alignedSize) {
-                    freeVirtualPages.addRange(reuse + alignedSize, vaCacheKey - alignedSize);
-                    if (process.pageTableManager?.isPagingEnabled()) {
-                        process.pageTableManager.decommitPages(reuse + alignedSize, vaCacheKey - alignedSize);
-                    }
+                zeroGuestRange(mem, reuse, size);
+                markGuestPagesDirty(reuse, size);
+                if (vaCacheKey > size) {
+                    freeVirtualPages.addRange(reuse + size, vaCacheKey - size);
+                    if (ptm?.isPagingEnabled()) ptm.decommitPages(reuse + size, vaCacheKey - size);
                 }
-                Logger.verboseLazy(LogCategory.KERNEL32, () => `VirtualAlloc -> 0x${reuse.toString(16)} (recycled, size=${vaCacheKey})`);
                 return reuse;
             }
             vaCacheStats.misses++;
         }
 
+        let address = base;
         profiler.start("VirtualAlloc:alloc");
         try {
-            if (address === 0) {
-                // Align to 64KB allocation granularity (not just 4KB page).
-                // Windows VirtualAlloc always returns 64KB-aligned addresses.
-                // FMallocWindows uses PoolIndirect[addr >> 16] for O(1) pool lookup.
-                // If two pools share the same >> 16 index (within same 64KB chunk),
-                // Free() decrements the WRONG pool's Taken counter → premature VirtualFree
-                // → use-after-free of GNames/other critical data.
+            if (!base) {
+                // At multiples of 64 KB, on which games rely: FMallocWindows finds its pool with
+                // PoolIndirect[addr >> 16], and two pools in one such unit free each other's memory.
                 //
                 // MEM_TOP_DOWN (SmartHeap/Shw32, FastMM, …): highest available VA — share
                 // the HEAP high frontier with the slab arena so pools stay segregated from
                 // bottom-up HeapAlloc. Ignoring it handed low addresses and SmartHeap's
                 // pool math eventually VirtualAlloc'd a multi-hundred-MB bogus size.
-                if (flAllocationType & MEM_TOP_DOWN) {
-                    address = process.memory.allocTopDown(alignedSize, ALLOC_GRANULARITY, perms);
-                } else {
-                    address = process.memory.alloc(alignedSize, 'HEAP', perms, ALLOC_GRANULARITY);
-                }
+                address = topDown ? process.memory.allocTopDown(size, GRANULARITY, perms) : process.memory.alloc(size, 'HEAP', perms, GRANULARITY);
             } else {
-                const claimEnd = address + alignedSize;
-                for (const [size, bases] of vaFreeCache) {
+                for (const [parked, bases] of vaFreeCache) {
                     for (let i = bases.length - 1; i >= 0; i--) {
-                        const base = bases[i]!;
-                        if (base >= claimEnd || base + size <= address) continue;
+                        const at = bases[i]!;
+                        if (at >= base + size || at + parked <= base) continue;
                         bases.splice(i, 1);
-                        vaCacheBytes -= size;
-                        if (process.memory.getSize(base) === size) freeHeapBlock(process, base);
+                        vaCacheBytes -= parked;
+                        if (process.memory.getSize(at) === parked) freeHeapBlock(process, at);
                     }
                 }
-                const blocker = process.memory.liveBlockOverlapping?.(address, alignedSize, (base) => {
-                    const reserved = virtualAllocRegions.get(base);
-                    return reserved !== undefined
-                        && base + Math.ceil(reserved / ALLOC_GRANULARITY) * ALLOC_GRANULARITY <= address;
+                const blocker = process.memory.liveBlockOverlapping?.(base, size, (at) => {
+                    const reserved = virtualAllocRegions.get(at);
+                    return reserved !== undefined && at + Math.ceil(reserved / GRANULARITY) * GRANULARITY <= base;
                 });
-                if (blocker) {
-                    profiler.end("VirtualAlloc:alloc");
-                    System.getInstance().scheduler.setLastError(ERROR_INVALID_ADDRESS);
-                    return fail(`range holds the heap block 0x${blocker.addr.toString(16)}+0x${blocker.size.toString(16)}`);
-                }
-                process.memory.allocAt(address, alignedSize, 'HEAP', perms);
+                if (blocker) return refuse(`the block 0x${blocker.addr.toString(16)}+0x${blocker.size.toString(16)} is there`);
+                process.memory.allocAt(base, size, 'HEAP', perms);
             }
         } catch (error) {
-            profiler.end("VirtualAlloc:alloc");
-            System.getInstance().scheduler.setLastError(ERROR_NOT_ENOUGH_MEMORY);
             const high = process.memory.getHighHeapReport?.();
-            return fail(
-                `Allocation failed: ${error}` +
-                (high ? ` high={next=0x${high.next.toString(16)} slabTop=0x${high.slabTop.toString(16)} freeMB=${high.freeHighMB}}` : ''),
-            );
+            return refuse(String(error) +
+                (high ? ` high={next=0x${high.next.toString(16)} slabTop=0x${high.slabTop.toString(16)} freeMB=${high.freeHighMB}}` : ''));
+        } finally {
+            profiler.end("VirtualAlloc:alloc");
         }
-        profiler.end("VirtualAlloc:alloc");
 
-        const capacity = process.memory.getSize(address) ?? alignedSize;
-        registerVirtualAllocation(process, address, alignedSize, perms, flProtect);
-        virtualAllocRegions.set(address, alignedSize);
-        if (flProtect !== PAGE_READWRITE) vaProtectionTouched.add(address);
-        if (capacity > alignedSize) {
-            freeVirtualPages.addRange(address + alignedSize, capacity - alignedSize);
-            if (process.pageTableManager?.isPagingEnabled()) {
-                process.pageTableManager.decommitPages(address + alignedSize, capacity - alignedSize);
-            }
+        const capacity = process.memory.getSize(address) ?? size;
+        registerVirtualAllocation(process, address, size, perms, protection);
+        virtualAllocRegions.set(address, size);
+        if (protection !== PAGE_READWRITE) vaProtectionTouched.add(address);
+        if (capacity > size) {
+            freeVirtualPages.addRange(address + size, capacity - size);
+            if (ptm?.isPagingEnabled()) ptm.decommitPages(address + size, capacity - size);
         }
 
         // A block from MemoryManager's own placement (anonymous / top-down) reads zero on
@@ -2588,251 +2223,113 @@ export const exports: Record<string, ThunkImplementation> = (() => {
         // range is not written at all. A FIXED-address allocAt keeps whatever was there, so
         // only that path still needs the commit to zero (lazily, dirty pages only).
         // Untracked memory (no dirty-page map) keeps the unconditional zero.
-        const handedOutZero = effectiveAddress === 0 && isGuestMemoryTracked(mem);
-        if (flAllocationType & MEM_COMMIT) {
-            const ptm = process.pageTableManager;
+        const handedOutZero = !base && isGuestMemoryTracked(mem);
+        if (commit) {
             if (ptm?.isPagingEnabled()) {
-                ptm.commitPages(address, alignedSize, handedOutZero);
-                if (perms !== 'rw') ptm.setProtection(address, alignedSize, permsToProtect(perms));
+                ptm.commitPages(address, size, handedOutZero);
+                if (perms !== 'rw') ptm.setProtection(address, size, permsToProtect(perms));
             } else {
-                invalidateGuestCode(address, alignedSize);
-                if (!handedOutZero) zeroGuestRange(mem, address, alignedSize);
-                markGuestPagesDirty(address, alignedSize);
+                invalidateGuestCode(address, size);
+                if (!handedOutZero) zeroGuestRange(mem, address, size);
+                markGuestPagesDirty(address, size);
             }
         } else {
-            markDecommitted(address, alignedSize);
+            markDecommitted(address, size);
             // Reserved, not committed: zero (handedOutZero) and unreachable by the guest
             // until a MEM_COMMIT, which zeroes only dirty pages — so a big reserve that is
             // committed piecemeal never writes pages nobody touched.
-            if (handedOutZero && process.pageTableManager?.isPagingEnabled()) {
-                markGuestPagesClean(mem, address, alignedSize);
-            }
+            if (handedOutZero && ptm?.isPagingEnabled()) markGuestPagesClean(mem, address, size);
         }
-        // The capacity tail past alignedSize was zeroed with the block and is decommitted.
-        if (handedOutZero && capacity > alignedSize && process.pageTableManager?.isPagingEnabled()) {
-            markGuestPagesClean(mem, address + alignedSize, capacity - alignedSize);
-        }
-
-        Logger.verboseLazy(LogCategory.KERNEL32, () => `VirtualAlloc -> 0x${address.toString(16)} (size=${alignedSize})`);
+        // The capacity tail past size was zeroed with the block and is decommitted.
+        if (handedOutZero && capacity > size && ptm?.isPagingEnabled()) markGuestPagesClean(mem, address + size, capacity - size);
         return address;
-    };
+    }
 
-    // VirtualAllocEx - ignore hProcess, delegate to VirtualAlloc (single-process emulator)
-    exports['VirtualAllocEx'] = (ctx, mem, args) => {
-        const innerArgs = [args[1], args[2], args[3], args[4]]; // skip hProcess
-        const result = exports['VirtualAlloc'](ctx, mem, innerArgs);
-        // VirtualAllocEx has 5 args = 20 bytes cleanup
-        if (typeof result === 'object') return { ...result, stackCleanup: 20 };
-        return { value: result, stackCleanup: 20 };
-    };
+    /** One logical reservation has the pages, irrespective of the allocator's larger physical block. */
+    function commit(page: number, size: number, protection: number): boolean {
+        const process = System.getInstance().process!, perms = mapProtectToPerms(protection), ptm = process.pageTableManager;
+        if (typeof process.addressSpace.protect === "function" && !process.addressSpace.protect(page, size, perms, protection)) return false;
+        commitPreservingCommitted(page, size);
+        clearDecommittedRange(page, size);
+        if (ptm?.isPagingEnabled()) ptm.setProtection(page, size, permsToProtect(perms));
+        if (protection !== PAGE_READWRITE) vaProtectionTouched.add(virtualAllocRegions.find(page)!.base);
+        return true;
+    }
 
-    // VirtualFree - free virtual memory
-    exports['VirtualFree'] = (ctx, mem, args) => {
+    function release(base: number): void {
         ensureVirtualMemoryOwner();
-        const lpAddress = args[0];
-        const dwSize = args[1];
-        const dwFreeType = args[2];
+        const process = System.getInstance().process!, size = virtualAllocRegions.get(base)!;
+        // Asked BEFORE clearDecommittedRange wipes the evidence: a block any part of
+        // which was decommitted has page state we did not put there, so it can never
+        // be recycled with its PTEs left alone.
+        const hadDecommitted = decommittedPages.intersects(base, size);
 
-        Logger.verboseLazy(LogCategory.KERNEL32, () => `VirtualFree(0x${lpAddress.toString(16)}, ${dwSize}, 0x${dwFreeType.toString(16)})`);
+        const blockSize = process.memory.getSize(base), capacity = blockSize ?? size;
+        clearDecommittedRange(base, capacity);
+        virtualAllocRegions.delete(base);
+        freeVirtualPages.addRange(base, capacity);
+        if (process.pageTableManager?.isPagingEnabled()) process.pageTableManager.decommitPages(base, capacity);
+        process.addressSpace.releaseRegion?.(base);
 
-        const MEM_RELEASE = 0x8000;
-        const MEM_DECOMMIT = 0x4000;
-        const PAGE_SIZE = 0x1000;
-
-        if (!lpAddress) {
-            System.getInstance().scheduler.setLastError(ERROR_INVALID_PARAMETER);
-            Logger.warn(LogCategory.KERNEL32, 'VirtualFree: NULL address');
-            return 0; // FALSE
-        }
-
-        if (dwFreeType !== MEM_RELEASE && dwFreeType !== MEM_DECOMMIT) {
-            System.getInstance().scheduler.setLastError(ERROR_INVALID_PARAMETER);
-            Logger.warn(LogCategory.KERNEL32, `VirtualFree: invalid dwFreeType=0x${dwFreeType.toString(16)}`);
-            return 0; // FALSE
-        }
-
-        const process = System.getInstance().process;
-        if (!process) {
-            System.getInstance().scheduler.setLastError(ERROR_INVALID_HANDLE);
-            Logger.warn(LogCategory.KERNEL32, 'VirtualFree: process not available');
-            return 0; // FALSE
-        }
-
-        // UnmapViewOfFile frees the memory of views.
-        if (sections32.owns(lpAddress)) {
-            System.getInstance().scheduler.setLastError(sections32.viewAt(lpAddress) ? ERROR_INVALID_PARAMETER : ERROR_INVALID_ADDRESS);
-            return 0;
-        }
-
-        if (dwFreeType === MEM_RELEASE) {
-            // Win32: MEM_RELEASE requires dwSize == 0 and exact base from VirtualAlloc.
-            if (dwSize !== 0) {
-                System.getInstance().scheduler.setLastError(ERROR_INVALID_PARAMETER);
-                Logger.warn(LogCategory.KERNEL32, `VirtualFree(MEM_RELEASE): dwSize must be 0, got ${dwSize}`);
-                return 0; // FALSE
+        const touched = vaProtectionTouched.delete(base);
+        if (vaCacheEnabled && blockSize !== undefined && blockSize >= size && blockSize % GRANULARITY === 0 && blockSize <= VA_CACHE_MAX_BLOCK
+            && !hadDecommitted && !touched) {
+            let bucket = vaFreeCache.get(blockSize);
+            if (!bucket) { bucket = []; vaFreeCache.set(blockSize, bucket); }
+            if (bucket.length < VA_CACHE_MAX_PER_SIZE && vaCacheBytes + blockSize <= VA_CACHE_MAX_BYTES) {
+                bucket.push(base); vaCacheBytes += blockSize; vaCacheStats.parked++;
+                return;
             }
-
-            const trackedSize = virtualAllocRegions.get(lpAddress);
-            if (trackedSize === undefined) {
-                System.getInstance().scheduler.setLastError(ERROR_INVALID_ADDRESS);
-                Logger.warn(LogCategory.KERNEL32,
-                    `VirtualFree(MEM_RELEASE): 0x${lpAddress.toString(16)} is not a tracked VirtualAlloc base`);
-                return 0; // FALSE
-            }
-
-            // Asked BEFORE clearDecommittedRange wipes the evidence: a block any part of
-            // which was decommitted has page state we did not put there, so it can never
-            // be recycled with its PTEs left alone.
-            const hadDecommitted = (() => {
-                const end = lpAddress + trackedSize;
-                for (const [dcBase, dcSize] of decommittedPages) {
-                    if (dcBase < end && dcBase + dcSize > lpAddress) return true;
-                }
-                return false;
-            })();
-
-            const blockSize = process.memory.getSize(lpAddress);
-            const capacity = blockSize ?? trackedSize;
-            clearDecommittedRange(lpAddress, capacity);
-            virtualAllocRegions.delete(lpAddress);
-            freeVirtualPages.addRange(lpAddress, capacity);
-            if (process.pageTableManager?.isPagingEnabled()) {
-                process.pageTableManager.decommitPages(lpAddress, capacity);
-            }
-            process.addressSpace.releaseRegion?.(lpAddress);
-
-            const touched = vaProtectionTouched.delete(lpAddress);
-            if (vaCacheEnabled && blockSize !== undefined && blockSize >= trackedSize && blockSize % 0x10000 === 0 && blockSize <= VA_CACHE_MAX_BLOCK
-                && !hadDecommitted && !touched) {
-                let bucket = vaFreeCache.get(blockSize);
-                if (!bucket) { bucket = []; vaFreeCache.set(blockSize, bucket); }
-                if (bucket.length < VA_CACHE_MAX_PER_SIZE && vaCacheBytes + blockSize <= VA_CACHE_MAX_BYTES) {
-                    bucket.push(lpAddress); vaCacheBytes += blockSize; vaCacheStats.parked++;
-                    return 1;
-                }
-                vaCacheStats.refusedFull++;
-            } else if (touched || hadDecommitted) {
-                vaCacheStats.refusedTouched++;
-            } else {
-                vaCacheStats.refusedShape++;
-            }
-
-            const allocSize = blockSize;
-            if (allocSize === undefined) {
-                Logger.warn(LogCategory.KERNEL32,
-                    `VirtualFree(MEM_RELEASE): 0x${lpAddress.toString(16)} missing from allocations map`);
-            } else {
-                freeHeapBlock(process, lpAddress);
-            }
-
-            Logger.verbose(LogCategory.KERNEL32, `VirtualFree: Released and freed pages at 0x${lpAddress.toString(16)}`);
-            return 1; // TRUE
+            vaCacheStats.refusedFull++;
+        } else if (touched || hadDecommitted) {
+            vaCacheStats.refusedTouched++;
+        } else {
+            vaCacheStats.refusedShape++;
         }
+        if (blockSize === undefined) Logger.warn(LogCategory.KERNEL32, `VirtualFree: 0x${base.toString(16)} is no block of the allocator`);
+        else freeHeapBlock(process, base);
+    }
 
-        // MEM_DECOMMIT path
-        // Win32: dwSize must be non-zero.
-        if (dwSize === 0) {
-            System.getInstance().scheduler.setLastError(ERROR_INVALID_PARAMETER);
-            Logger.warn(LogCategory.KERNEL32, 'VirtualFree(MEM_DECOMMIT): dwSize must be non-zero');
-            return 0; // FALSE
-        }
-
-        const alignedAddress = lpAddress & ~(PAGE_SIZE - 1);
-        const alignedSize = Math.ceil((dwSize + (lpAddress - alignedAddress)) / PAGE_SIZE) * PAGE_SIZE;
-        const trackedRange = findTrackedAllocRange(alignedAddress, alignedSize);
-        if (!trackedRange) {
-            System.getInstance().scheduler.setLastError(ERROR_INVALID_ADDRESS);
-            Logger.warn(LogCategory.KERNEL32,
-                `VirtualFree(MEM_DECOMMIT): range 0x${alignedAddress.toString(16)}..0x${(alignedAddress + alignedSize).toString(16)} is not tracked`);
-            return 0; // FALSE
-        }
-
-        markDecommitted(alignedAddress, alignedSize);
-
-        Logger.verbose(LogCategory.KERNEL32,
-            `VirtualFree: Decommitted ${alignedSize} bytes at 0x${alignedAddress.toString(16)}`);
-        return 1; // TRUE
-    };
-    // VirtualProtect probes its output before target validation. Failed requests
-    // still publish the observed old-protection value, without changing target pages.
-    exports['VirtualProtect'] = (ctx, mem, args) => {
+    function protect(page: number, size: number, protection: number): number {
         ensureVirtualMemoryOwner();
-        const lpAddress = args[0] >>> 0, dwSize = args[1] >>> 0;
-        const flNewProtect = args[2] >>> 0, lpflOldProtect = args[3] >>> 0;
-        const system = System.getInstance(), process = system.process;
-        if (!process) return 0;
-        if (!isValidUserAddress(mem, lpflOldProtect, 4, "rw")) {
-            system.scheduler.setLastError(998);
-            return 0;
+        const process = System.getInstance().process!, end = page + size;
+        const region = process.addressSpace.getRegion(page), owner = virtualAllocRegions.find(page);
+        if (!region || (owner && end > owner.base + owner.size) || decommittedPages.intersects(page, size) || freeVirtualPages.intersects(page, size)) return 0;
+        for (const [base, length] of virtualAllocRegions) {
+            if (base < end && base + length > page && base !== owner?.base) return 0;
         }
-        // Initial probe failures reject the request; later output revocation does
-        // not undo a successful protection change.
-        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        const fail = (error: number, oldProtect: number): 0 => {
-            view.setUint32(lpflOldProtect, oldProtect, true);
-            system.scheduler.setLastError(error);
-            return 0;
-        };
-        const baseProtection = flNewProtect & 0xff;
-        if (!dwSize || ![PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
-            PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY].includes(baseProtection) ||
-            (flNewProtect & ~0x7ff) !== 0) return fail(ERROR_INVALID_PARAMETER, 0);
-        const alignedAddr = Math.floor(lpAddress / 0x1000) * 0x1000;
-        const end = Math.ceil((lpAddress + dwSize) / 0x1000) * 0x1000;
-        const alignedSize = end - alignedAddr;
-        const region = process.addressSpace.getRegion(alignedAddr);
-        const owner = virtualAllocRegions.find(alignedAddr);
-        let invalid = !region || end > mem.length || end > 0x100000000 ||
-            (owner !== null && end > owner.base + owner.size) ||
-            decommittedPages.intersects(alignedAddr, alignedSize) ||
-            freeVirtualPages.intersects(alignedAddr, alignedSize);
-        for (const [base, size] of virtualAllocRegions) {
-            if (base < end && base + size > alignedAddr && base !== owner?.base) invalid = true;
-        }
-        const mapped = sections32.viewAt(alignedAddr, alignedSize);
-        if (!mapped && sections32.viewAt(alignedAddr)) invalid = true;
-        if (invalid || !region) return fail(ERROR_INVALID_ADDRESS, PAGE_NOACCESS);
-        if (mapped && !sections32.admits(alignedAddr, baseProtection)) return fail(ERROR_INVALID_PARAMETER, PAGE_NOACCESS);
-        const mod = process.moduleRegistry?.getModuleContainingAddress(alignedAddr);
-        const oldProtect = mapped && region.protection === region.allocationProtect ? mapped.protection : region.protection ?? (mod
-            ? imageProtectionRun(mod, alignedAddr).protect : permsToProtect(region.perms));
-        const newPerms = mapProtectToPerms(flNewProtect);
-        if (!process.addressSpace.protect(alignedAddr, alignedSize, newPerms, flNewProtect)) {
-            return fail(ERROR_INVALID_ADDRESS, PAGE_NOACCESS);
-        }
+        const mod = process.moduleRegistry?.getModuleContainingAddress(page);
+        const old = region.protection ?? (mod ? imageProtectionRun(mod, page).protect : permsToProtect(region.perms));
+        const perms = mapProtectToPerms(protection);
+        if (!process.addressSpace.protect(page, size, perms, protection)) return 0;
         if (owner) vaProtectionTouched.add(owner.base);
-        if (process.pageTableManager?.isPagingEnabled()) {
-            process.pageTableManager.setProtection(alignedAddr, alignedSize, permsToProtect(newPerms));
-        }
-        if (isValidUserAddress(mem, lpflOldProtect, 4, "rw")) {
-            view.setUint32(lpflOldProtect, oldProtect, true);
-        }
-        return 1;
+        if (process.pageTableManager?.isPagingEnabled()) process.pageTableManager.setProtection(page, size, permsToProtect(perms));
+        return old;
+    }
+
+    pages32 = {
+        get limit() { return System.getInstance().process!.getCurrentMemory().length; },
+        describe,
+        reservation(page) {
+            ensureVirtualMemoryOwner();
+            return virtualAllocRegions.find(page);
+        },
+        reserve, commit, decommit: markDecommitted, release, protect,
+        changed(address, size) {
+            if (size) invalidateGuestCode(address, size);
+            else invalidateAllGuestCode();
+        },
     };
 
-    // VirtualLock - Lock pages in memory to prevent paging (no-op in emulator)
-    exports['VirtualLock'] = (ctx, mem, args) => {
-        const lpAddress = args[0];
-        const dwSize = args[1];
-
-        Logger.verbose(LogCategory.KERNEL32,
-            `VirtualLock(0x${lpAddress.toString(16)}, ${dwSize}) - no-op`);
-
-        // We don't page memory, so this is always successful
-        return 1; // TRUE
-    };
-
-    // VirtualUnlock - Unlock pages in memory (no-op in emulator)
-    exports['VirtualUnlock'] = (ctx, mem, args) => {
-        const lpAddress = args[0];
-        const dwSize = args[1];
-
-        Logger.verbose(LogCategory.KERNEL32,
-            `VirtualUnlock(0x${lpAddress.toString(16)}, ${dwSize}) - no-op`);
-
-        // We don't page memory, so this is always successful
-        return 1; // TRUE
-    };
+    class PageGuest32 extends Guest32 implements PageGuest, SystemGuest {
+        readonly pages = pages32;
+        readonly handles = { isOwnProcess };
+        readonly processor = { architecture: 0, type: GUEST_PROCESSOR_TYPE, level: GUEST_PROCESSOR_LEVEL, revision: GUEST_PROCESSOR_REVISION };
+        readonly memoryStatus = guestMemoryStatus;
+        get sections() { return sections32; }
+    }
+    const guest = new PageGuest32();
+    Object.assign(exports, exports32(VIRTUAL_MEMORY_EXPORTS, guest), exports32(SYSTEM_INFO_EXPORTS, guest));
 
     // SetHandleCount - set handle count (legacy function, mostly no-op)
     exports['SetHandleCount'] = (ctx, mem, args) => {
@@ -3176,104 +2673,6 @@ export const exports: Record<string, ThunkImplementation> = (() => {
         return 0;
     };
 
-    // Helper: check if any byte in [addr, addr+size) falls in a decommitted page.
-    // On real Windows, accessing decommitted pages triggers an access violation.
-    const isInDecommittedRange = (addr: number, size: number): boolean => {
-        const end = addr + size;
-        for (const [dcBase, dcSize] of decommittedPages) {
-            const dcEnd = dcBase + dcSize;
-            if (addr < dcEnd && end > dcBase) return true;
-        }
-        return false;
-    };
-
-    /**
-     * The REGION MAP is what makes an IsBad* answerable. The address space is identity-mapped,
-     * so every linear address is inside `mem` — a bound of mem.length can only ever answer
-     * "good", which is not a check at all. A caller acts on the answer: a stack walker told
-     * every frame pointer is valid walks garbage until something else stops it, and RA3's
-     * crash reporter did exactly that for 144 million calls without terminating.
-     */
-    const rangeHasPerms = (addr: number, size: number, perms: RegionPerms): boolean => {
-        const space = System.getInstance().process?.addressSpace;
-        // No address space yet (very early boot): nothing to answer from, so do not refuse.
-        if (!space) return true;
-        return space.validateRange(addr, size, perms);
-    };
-
-    // IsBadReadPtr - test whether the calling process has read access to a memory range
-    // Returns FALSE (0) if readable, TRUE (non-zero) if not
-    exports['IsBadReadPtr'] = (ctx, mem, args) => {
-        const lp = args[0] >>> 0;
-        const ucb = args[1] >>> 0;
-
-        // NULL pointer with zero size is valid per Windows docs
-        if (ucb === 0) return 0;
-        // NULL pointer with non-zero size is bad
-        if (lp === 0) return 1;
-        if (!rangeHasPerms(lp, ucb, 'r')) return 1;
-        // Decommitted pages are inaccessible on real Windows
-        if (isInDecommittedRange(lp, ucb)) return 1;
-
-        return 0; // Readable
-    };
-
-    // IsBadWritePtr - test whether the calling process has write access to a memory range
-    exports['IsBadWritePtr'] = (ctx, mem, args) => {
-        const lp = args[0] >>> 0;
-        const ucb = args[1] >>> 0;
-
-        if (ucb === 0) return 0;
-        if (lp === 0) return 1;
-        if (!rangeHasPerms(lp, ucb, 'rw')) return 1;
-        // Decommitted pages are inaccessible on real Windows
-        if (isInDecommittedRange(lp, ucb)) return 1;
-
-        return 0; // Writable
-    };
-
-    // Obsolete 16-bit compatibility aliases — on 32-bit Windows behave like IsBadReadPtr/IsBadWritePtr.
-    exports['IsBadHugeReadPtr'] = exports['IsBadReadPtr'];
-    exports['IsBadHugeWritePtr'] = exports['IsBadWritePtr'];
-
-    // IsBadCodePtr - test whether the specified address is executable. A data pointer is a BAD
-    // code pointer: that distinction is the whole point of the call.
-    exports['IsBadCodePtr'] = (ctx, mem, args) => {
-        const lp = args[0] >>> 0;
-
-        if (lp === 0) return 1;
-        if (!rangeHasPerms(lp, 1, 'rx')) return 1;
-
-        return 0; // Valid code pointer
-    };
-
-    // IsBadStringPtrA - test whether the calling process has read access to a string
-    // Reads until null terminator or ucchMax characters
-    exports['IsBadStringPtrA'] = (ctx, mem, args) => {
-        const lpsz = args[0] >>> 0;
-        const ucchMax = args[1] >>> 0;
-
-        if (lpsz === 0) return 1; // Bad pointer
-        // Only the first byte can be checked: the read stops at the terminator, so a legal
-        // short string in a small region must not be refused for the whole ucchMax window.
-        if (!rangeHasPerms(lpsz, 1, 'r')) return 1;
-        if (ucchMax === 0) return 0;
-
-        return 0; // Valid string pointer
-    };
-
-    // IsBadStringPtrW - wide-char variant of IsBadStringPtrA (ucchMax is in WCHARs)
-    exports['IsBadStringPtrW'] = (ctx, mem, args) => {
-        const lpsz = args[0] >>> 0;
-        const ucchMax = args[1] >>> 0;
-
-        if (lpsz === 0) return 1;
-        if (!rangeHasPerms(lpsz, 2, 'r')) return 1;
-        if (ucchMax === 0) return 0;
-
-        return 0;
-    };
-
     // BOOL HeapLock(HANDLE hHeap)
     exports['HeapLock'] = (ctx, mem, args) => {
         Logger.verbose(LogCategory.KERNEL32, `HeapLock(0x${args[0].toString(16)}) -> stub`);
@@ -3413,24 +2812,13 @@ export const exports: Record<string, ThunkImplementation> = (() => {
     return exports;
 })();
 
-const MEM_COMMIT = 0x1000, MEM_RESERVE = 0x2000, MEM_RELEASE = 0x8000, PAGE_READWRITE = 4, PAGE_EXECUTE_READWRITE = 0x40;
-
-/** Calls a memory function as the program would. */
-const callAsGuest = (name: 'VirtualAlloc' | 'VirtualFree', ...args: number[]): number =>
-    exports[name]!(undefined as never, System.getInstance().process!.getCurrentMemory(), args) as number;
-
-/** The sections of an i386 program. VirtualAlloc gives them their memory, so VirtualAlloc, VirtualProtect and VirtualQuery work with views too. */
+/** The sections of an i386 program. Their memory comes from the same place as that of VirtualAlloc, so VirtualProtect and VirtualQuery work with views too. */
 // @participant(resources)
 export const sections32 = new Sections({
-    allocate(size, address, executable, reserved) {
-        const { scheduler } = System.getInstance(), error = scheduler.getLastError();
-        const base = callAsGuest('VirtualAlloc', address, size, reserved ? MEM_RESERVE : MEM_RESERVE | MEM_COMMIT,
-            executable ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE);
-        if (!base) scheduler.setLastError(error);
-        return base;
-    },
+    allocate: (size, address, executable, reserved) =>
+        pages32.reserve(address, pageEnd(size), executable ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE, !reserved, false),
     free(address) {
-        if (virtualAllocRegions.has(address)) callAsGuest('VirtualFree', address, 0, MEM_RELEASE);
+        if (virtualAllocRegions.has(address)) pages32.release(address);
         // A view of an older savestate has a block of the heap.
         else freeHeapBlock(System.getInstance().process, address);
     },
@@ -3763,7 +3151,7 @@ export function registerFastPathHeapFunctions(dispatcher: HleDispatcher): void {
 //
 // A pointer-validity probe loop asks VirtualQuery hundreds of thousands of times per
 // boot, and every one of those answers is the same shape: a committed, page-granular
-// private page inside the HEAP/THUNK_DATA span (branch 4b of exports['VirtualQuery']).
+// private page inside the HEAP/THUNK_DATA span (the last branch of `describe`).
 // Windows answers from a VAD tree; we answer that ONE branch here.
 //
 // Serving a branch means PROVING no earlier branch would have claimed the page and that
