@@ -285,7 +285,7 @@ beforeAll(async () => {
     view = new DataView(mem.buffer, mem.byteOffset);
     Mem.bind(() => mem);
     let bump = STUBS;
-    stubs = writeSyncStubs({ alloc: (n: number) => { const a = bump; bump += (n + 15) & ~15; return a; } }, () => mem, TRAPS);
+    stubs = writeSyncStubs({ alloc: (n: number) => { const a = bump; bump += (n + 15) & ~15; return a; } }, () => mem, TRAPS, 0);
     mem.set(trap(HOST_CALL, 4), HOST_STUB);
     mem.set(trap(FINISHED, 8), FINISHED_STUB);
     mem.set(trap(HEAP_ALLOC, 12), ALLOC_STUB);

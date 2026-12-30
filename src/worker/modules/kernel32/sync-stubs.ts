@@ -1,6 +1,6 @@
 // Trap-free guest x86 for the kernel32 exports that are a few instructions on Windows too:
 // the uncontended half of Enter/TryEnter/LeaveCriticalSection and of the SRW locks, the Interlocked*
-// family and the two pseudo-handle getters. The RTL_CRITICAL_SECTION fields and the SRWLOCK word are
+// family, Encode/DecodePointer and the two pseudo-handle getters. The RTL_CRITICAL_SECTION fields and the SRWLOCK word are
 // the ones the JS handlers (sync.ts, srw-lock.ts) read and write, so the tiers share one state.
 // Caller: pe-loader (first kernel32 import), via ThunkMemoryManager.stubAllocator.
 // Executed against the JS handlers in tools/tests/sync-stubs.test.ts.
@@ -16,7 +16,7 @@ export type SyncStubName =
     | 'acquireExclusiveStub' | 'tryAcquireExclusiveStub' | 'releaseExclusiveStub'
     | 'acquireSharedStub' | 'tryAcquireSharedStub' | 'releaseSharedStub'
     | 'reacquireExclusiveStub' | 'reacquireSharedStub'
-    | 'currentThreadStub' | 'currentProcessStub';
+    | 'pointerCodingStub' | 'currentThreadStub' | 'currentProcessStub';
 
 /** [regionBase, atomicEnd) holds the read-modify-write sequences a thread switch must not split. */
 export type SyncInlineStubs = Record<SyncStubName, number> & { regionBase: number; atomicEnd: number; regionEnd: number };
@@ -47,6 +47,8 @@ export const SYNC_STUB_EXPORTS: Readonly<Record<string, SyncStubName>> = {
     acquiresrwlockshared: 'acquireSharedStub',
     tryacquiresrwlockshared: 'tryAcquireSharedStub',
     releasesrwlockshared: 'releaseSharedStub',
+    encodepointer: 'pointerCodingStub',
+    decodepointer: 'pointerCodingStub',
     getcurrentthread: 'currentThreadStub',
     getcurrentprocess: 'currentProcessStub',
 };
@@ -64,7 +66,7 @@ export interface SyncStubTraps {
     releaseShared: number;
 }
 
-const REGION_SIZE = 816;
+const REGION_SIZE = 832;
 const LOCK_COUNT = 4, RECURSION = 8, OWNER = 12, LOCK_SEMAPHORE = 16;
 
 /**
@@ -72,11 +74,14 @@ const LOCK_COUNT = 4, RECURSION = 8, OWNER = 12, LOCK_SEMAPHORE = 16;
  *
  * LeaveCriticalSection answers here only while LockSemaphore is 0: the handlers put an event
  * there before they park a waiter, and take it off again on the first release without one.
+ *
+ * `pointerCookie`: what the handlers of Encode/DecodePointer XOR with, the same for the life of the process.
  */
 export function writeSyncStubs(
     allocator: StubAllocator,
     getMemory: () => Uint8Array,
     traps: SyncStubTraps,
+    pointerCookie: number,
     regionSize = REGION_SIZE,
 ): SyncInlineStubs {
     const base = allocator.alloc(regionSize, 'THUNK_CODE', 'rx');
@@ -268,6 +273,11 @@ export function writeSyncStubs(
     w(0xF0, 0x0F, 0xC1, 0x01);
     retN(8);
 
+    const pointerCodingStub = off;
+    loadArg(EAX, 0);
+    w(0x35); u32(pointerCookie);                            // xor eax, cookie
+    retN(4);
+
     const currentThreadStub = off;
     w(0xB8); u32(0xFFFFFFFE); w(0xC3);
     const currentProcessStub = off;
@@ -279,7 +289,7 @@ export function writeSyncStubs(
         incrementStub, decrementStub, exchangeStub, compareExchangeStub, exchangeAddStub,
         acquireExclusiveStub, tryAcquireExclusiveStub, releaseExclusiveStub,
         acquireSharedStub, tryAcquireSharedStub, releaseSharedStub, reacquireExclusiveStub, reacquireSharedStub,
-        currentThreadStub, currentProcessStub,
+        pointerCodingStub, currentThreadStub, currentProcessStub,
         regionBase: base, atomicEnd, regionEnd: base + regionSize,
     };
 }
