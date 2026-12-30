@@ -503,7 +503,7 @@ async function main(): Promise<void> {
     if (targets.length === 0) { printUsage(); process.exit(2); }
 
     const repoRoot = path.resolve(import.meta.dir, '..');
-    const index = ApiCoverageIndex.load(repoRoot, (await moduleExports()).handlers);
+    const index = ApiCoverageIndex.load(repoRoot, await moduleExports());
 
     const bundles = expandTargets(targets);
     const reports: BundleCensus[] = [];

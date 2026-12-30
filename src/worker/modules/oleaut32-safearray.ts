@@ -324,7 +324,6 @@ export function createSafeArrayExports(): {
         return ptrOfIndex(mem, args[0] >>> 0, args[1] >>> 0, args[2] >>> 0);
     };
     exports["SafeArrayPtrOfIndex"] = ptrOfIndexThunk;
-    exports["ord_148"] = ptrOfIndexThunk;
 
     exports["SafeArrayGetElement"] = (_ctx, mem, args) => {
         const psa = args[0] >>> 0;
@@ -371,28 +370,6 @@ export function createSafeArrayExports(): {
         mem.set(mem.subarray(pv, pv + cbElements), elemPtr);
         return S_OK;
     };
-
-    // Ordinal aliases — most callers import SafeArray* by ordinal, and a name-only
-    // table binds none of them. Numbers are the oleaut32 export table's, not derived.
-    const ORDINALS: Record<number, string> = {
-        15: "SafeArrayCreate",
-        16: "SafeArrayDestroy",
-        17: "SafeArrayGetDim",
-        18: "SafeArrayGetElemsize",
-        19: "SafeArrayGetUBound",
-        20: "SafeArrayGetLBound",
-        21: "SafeArrayLock",
-        22: "SafeArrayUnlock",
-        23: "SafeArrayAccessData",
-        24: "SafeArrayUnaccessData",
-        25: "SafeArrayGetElement",
-        26: "SafeArrayPutElement",
-        37: "SafeArrayAllocData",
-        38: "SafeArrayDestroyDescriptor",
-    };
-    for (const [ordinal, name] of Object.entries(ORDINALS)) {
-        if (exports[name]) exports[`ord_${ordinal}`] = exports[name];
-    }
 
     return {
         exports,

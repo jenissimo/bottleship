@@ -4,6 +4,7 @@
  * Loading, relocation and imports remain owned by BottleShip's PE loader.
  */
 import { parsePeImports } from "@bottleship/formats/pe";
+import { sha256Hex } from "../savestate/chunk-store";
 import { holdsCode } from "./idle-translations";
 
 /** Bounds what a damaged header can make us copy; the largest known game image is 39 MB. */
@@ -127,23 +128,66 @@ export function packMappedPe(image: Uint8Array, originalFile: Uint8Array, imageB
 
 type CodeRange = { start: number; end: number; writable: boolean };
 
-/** Whether memory still holds the code in `ranges` that `packed` was made from. Its data may have changed. */
-export function holdsPackedCode(memory: Uint8Array, packed: Uint8Array, base: number,
-    ranges: readonly { start: number; end: number }[]): boolean {
+/** The part of `packed` with the code in `range`. */
+function packedCode(packed: Uint8Array<ArrayBuffer>, base: number, { start, end }: { start: number; end: number }) {
     const view = new DataView(packed.buffer, packed.byteOffset, packed.byteLength);
     const pe = view.getUint32(0x3c, true);
     const table = pe + 24 + view.getUint16(pe + 20, true);
     const count = view.getUint16(pe + 6, true);
-    return ranges.every(({ start, end }) => {
-        for (let at = table; at < table + count * 40; at += 40) {
-            const address = base + view.getUint32(at + 12, true);
-            const length = view.getUint32(at + 16, true);
-            if (start < address || start >= address + length) continue;
-            const from = start - address + view.getUint32(at + 20, true);
-            return holdsCode(memory, { address: start, bytes: packed.subarray(from, from + Math.min(end - start, address + length - start)) });
-        }
-        return false;
+    for (let at = table; at < table + count * 40; at += 40) {
+        const address = base + view.getUint32(at + 12, true);
+        const length = view.getUint32(at + 16, true);
+        if (start < address || start >= address + length) continue;
+        const from = start - address + view.getUint32(at + 20, true);
+        return { address: start, from, bytes: packed.subarray(from, from + Math.min(end - start, address + length - start)) };
+    }
+    return undefined;
+}
+
+/** Whether memory still holds the code in `ranges` that `packed` was made from. Its data may have changed. */
+export function holdsPackedCode(memory: Uint8Array, packed: Uint8Array<ArrayBuffer>, base: number,
+    ranges: readonly { start: number; end: number }[]): boolean {
+    return ranges.every(range => {
+        const code = packedCode(packed, base, range);
+        return code !== undefined && holdsCode(memory, code);
     });
+}
+
+export type PackAgain = (memory: Uint8Array) => Promise<Uint8Array<ArrayBuffer> | undefined>;
+
+/**
+ * Makes `packed` again later. Its code is most of it and comes from memory then, so only the rest is
+ * kept until that. Undefined when the program has changed its code in the meantime.
+ */
+export function packedAgain(packed: Uint8Array<ArrayBuffer>, digest: string, base: number,
+    ranges: readonly { start: number; end: number }[]): PackAgain {
+    const code: PackedParts["code"] = [];
+    const rest: PackedParts["rest"] = [];
+    let end = 0;
+    for (const { address, from, bytes } of ranges.flatMap(range => packedCode(packed, base, range) ?? []).sort((a, b) => a.from - b.from)) {
+        code.push({ address, from, length: bytes.length });
+        if (from > end) rest.push({ from: end, bytes: packed.slice(end, from) });
+        end = Math.max(end, from + bytes.length);
+    }
+    rest.push({ from: end, bytes: packed.slice(end) });
+    return packParts({ size: packed.length, digest, code, rest });
+}
+
+interface PackedParts {
+    size: number;
+    digest: string;
+    code: { address: number; from: number; length: number }[];
+    rest: { from: number; bytes: Uint8Array }[];
+}
+
+/** Not inside of `packedAgain`: a function keeps whatever others in the same scope refer to, there the whole file. */
+function packParts({ size, digest, code, rest }: PackedParts): PackAgain {
+    return async memory => {
+        const file = new Uint8Array(size);
+        for (const { from, bytes } of rest) file.set(bytes, from);
+        for (const { address, from, length } of code) file.set(memory.subarray(address, address + length), from);
+        return await sha256Hex(file) === digest ? file : undefined;
+    };
 }
 
 /** Fast links across sections. Bound the compiler's view at a trailing writable code

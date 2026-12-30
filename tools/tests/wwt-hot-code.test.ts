@@ -55,6 +55,7 @@ async function start() {
     const machine = new BottleShipMachine(await WwtCompiler.fromBytes(artifact, "fast"), LIMIT, 0x40000, 0);
     await machine.init();
     machine.canWriteCode = () => false;
+    machine.keepsImages = true;
     const memory = new Uint8Array(machine.memory.buffer), view = new DataView(machine.memory.buffer), cpu = machine.newCpu();
     for (const [at, code] of CODE) memory.set(code, at);
     view.setUint32(POINTER, ADD_5, true);
@@ -297,6 +298,52 @@ test("the CPU counts as running translated code only while it does", async () =>
     });
 }, 60_000);
 
+test("once writes to code matter an image is linked again, also where it is not kept, but not with other code", async () => {
+    const writable = 0x120000;
+    for (const { keeps, code, linked } of [{ keeps: true, code: 7, linked: ["record"] }, { keeps: false, code: 7, linked: ["record"] }, { keeps: false, code: 9, linked: [] }]) {
+        installFakeOpfs();
+        await withStart(async ({ machine, memory, loadA, settle, call }) => {
+            const writes = () => machine.linkedPeAot().map(image => image.codeWrites);
+            machine.keepsImages = keeps;
+            await loadA();
+            expect(writes()).toEqual(["ignore"]);
+            memory[COLD + 1] = code;
+            memory[writable] = 0xc3;
+            machine.canWriteCode = address => address >= writable;
+            call(writable);
+            await settle();
+            expect(writes()).toEqual(linked);
+            expect(call(COLD)).toBe(code);
+        });
+    }
+});
+
+test("the file of an image goes after it is linked, and its packed copy stays only for a hot module", async () => {
+    const options = globalThis as { __wwtHotModule?: boolean };
+    const load = async (machine: BottleShipMachine, mem8: Uint8Array) => {
+        const file = minimalPe(0x1000), loadPeAot = machine.loadPeAot.bind(machine), seen = { file: new WeakRef(file), packed: new WeakRef(file) };
+        machine.loadPeAot = (...args) => { seen.packed = new WeakRef(args[0]); return loadPeAot(...args); };
+        const cpu: WwtCpu = Object.assign(Object.create(WwtCpu.prototype), { machine, mem8, peImages: [], peAotGeneration: 0,
+            moduleRanges: [{ start: MAIN, end: A + SIZE, writable: false }] });
+        await cpu.registerPeImage("engine.dll", A, SIZE, file);
+        return seen;
+    };
+    try {
+        for (const keeps of [false, true]) {
+            options.__wwtHotModule = keeps;
+            await withStart(async ({ machine, memory, settle }) => {
+                const seen = await load(machine, memory);
+                await settle();
+                requests.length = 0;
+                const kept = () => [seen.file, seen.packed].filter(ref => ref.deref()).length, expected = keeps ? 1 : 0;
+                for (let i = 0; i < 50 && kept() > expected; i++) { await Bun.sleep(1); Bun.gc(true); }
+                expect(machine.linkedPeAot()).toHaveLength(1);
+                expect(kept()).toBe(expected);
+            });
+        }
+    } finally { Reflect.deleteProperty(options, "__wwtHotModule"); }
+});
+
 test("strong hosts record, a switch decides for any host, and only the program itself starts it", async () => {
     const host = (processors: unknown, memoryGB?: unknown) => hostRecordsHeat({ sharedMemory: true, processors, memoryGB });
     expect([host(4), host(16, 8), host(3), host(undefined), host(8, 2), host(8, 4)]).toEqual([true, true, false, false, false, true]);
@@ -305,14 +352,14 @@ test("strong hosts record, a switch decides for any host, and only the program i
         Object.assign(navigator, { hardwareConcurrency: processors });
         options.__wwtHotModule = setting;
         const started: string[] = [];
-        const machine = { wallClock: {}, startHotCode: (program: string) => { started.push(program); }, loadPeAot: async () => {} };
+        const machine = { wallClock: {}, keepsImages: false, startHotCode: (program: string) => { started.push(program); }, loadPeAot: async () => {} };
         const cpu: WwtCpu = Object.assign(Object.create(WwtCpu.prototype), { machine, mem8: new Uint8Array(0x20000), peImages: [], peAotGeneration: 0,
             moduleRanges: [{ start: 0x11000, end: 0x13000, writable: false }] });
         await cpu.registerPeImage(name, 0x10000, SIZE, minimalPe(0x1000));
-        return started.length;
+        return [started.length, machine.keepsImages];
     };
     try {
         expect([await register("game.exe", 8), await register("game.exe", 2), await register("game.exe", 2, true), await register("game.exe", 8, false), await register("engine.DLL", 8)])
-            .toEqual([1, 0, 1, 0, 0]);
+            .toEqual([[1, true], [0, false], [1, true], [0, false], [0, true]]);
     } finally { Reflect.deleteProperty(options, "__wwtHotModule"); }
 });

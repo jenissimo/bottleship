@@ -1,7 +1,7 @@
 import type { WwtMachine, WwtModule, WwtPeImageBounds } from "./cpu-provider";
 import { WwtCompiler, WwtTranslationStackOverflow, type CodeWrites } from "./translator";
 import { sha256Hex } from "../savestate/chunk-store";
-import { holdsPackedCode } from "./pe-aot";
+import { holdsPackedCode, packedAgain, type PackAgain } from "./pe-aot";
 import { PeCallRecorder, peUsualTargets } from "./pe-call-targets";
 import { getPeAotFile, joinSeeds, joinUsualTargets, missingSeeds, missingUsualTargets, notePeAotLookup, outgrewUsualTargets, peAotCacheKey, planPeAot, readPeAot, writePeAot } from "./pe-aot-cache";
 import { PeAotCompiler } from "./pe-aot-compiler";
@@ -35,6 +35,8 @@ const FRAMES_ARE_OLD = 2;
 /** New translations in a row for a page that rewrites itself before the host interprets it instead. */
 const HOT_SMC_HITS = 16;
 type WasmFn = (...args: number[]) => number;
+/** Not in place: a function keeps whatever others in the same scope refer to. */
+const always = <T>(value: T) => () => Promise.resolve(value);
 /** Links a PE again from the bytes it was first translated from, while `current` holds. */
 type RelinkImage = (current: () => boolean) => Promise<void>;
 
@@ -135,6 +137,8 @@ export class BottleShipMachine implements WwtMachine {
     private imageRelinks: Promise<void> = Promise.resolve();
     private fullResets = 0;
     hotCode?: HotCode;
+    /** Whether `hotCode` may need the images. Those that a program imports are linked before it starts. */
+    keepsImages = false;
     private hotModule?: LinkedModule;
     /** Words that the recording of `hotCode` reads: whether this worker's CPU is in translated code, and whether to look. */
     private readonly inGuest;
@@ -932,6 +936,18 @@ export class BottleShipMachine implements WwtMachine {
         return false;
     }
 
+    /** Lives as long as the image, so what it refers to must not include the file that the image was loaded from. */
+    private relinker(again: PackAgain, name: string, image: WwtPeImageBounds, profile: number[],
+        bundle: BundlePeAot | undefined, allowCompile: boolean, inlineProfile?: Uint8Array<ArrayBuffer>, usualTargets?: Uint8Array<ArrayBuffer>): RelinkImage {
+        const ranges = image.executableRanges!;
+        const executable = (address: number) => ranges.some(({ start, end }) => start <= address && address < end);
+        return async current => {
+            const file = await again(this.bytes);
+            if (file) await this.loadPeAot(file, name, executable, () => current() && holdsPackedCode(this.bytes, file, image.base, ranges),
+                profile, image, undefined, bundle, allowCompile, undefined, inlineProfile, usualTargets);
+        };
+    }
+
     async loadPeAot(file: Uint8Array<ArrayBuffer>, name: string, executable: (address: number) => boolean,
         verifyCurrent: () => boolean, profile: number[] = [], fullImage?: WwtPeImageBounds,
         onStatus?: (status: PeAotStatus) => void, bundle?: BundlePeAot, allowCompile: boolean | "background" = true,
@@ -963,9 +979,9 @@ export class BottleShipMachine implements WwtMachine {
                 key = recording;
             }
         }
-        const relink: RelinkImage | undefined = tracked && codeWrites === "ignore" ? current => this.loadPeAot(file, name, executable,
-            () => current() && holdsPackedCode(this.bytes, file, tracked.base, tracked.executableRanges!),
-            profile, tracked, undefined, bundle, allowCompile !== false, undefined, inlineProfile, usualTargets) : undefined;
+        const forHotCode = this.keepsImages && this.compiler.supportsHotCode;
+        const relink = tracked && codeWrites === "ignore" ? this.relinker(forHotCode ? always(file) : packedAgain(file, digest, tracked.base, tracked.executableRanges!),
+            name, tracked, profile, bundle, allowCompile !== false, inlineProfile, usualTargets) : undefined;
         const cached = allowCompile ? await readPeAot(key) : null;
         const background = allowCompile && !!this.wallClock && typeof Worker !== "undefined";
         const plan = planPeAot(cached?.seeds ?? null, profile, background);
@@ -1049,7 +1065,7 @@ export class BottleShipMachine implements WwtMachine {
         const installing = performance.now();
         // Flush unchecked callers only after the candidate passed all asynchronous checks.
         if (codeWrites !== "ignore" && !this.preciseFast) this.activatePreciseFast("PE", fullImage!.base);
-        const image: HotCodeImage | undefined = tracked?.digest && codeWrites === "ignore" ? { digest: tracked.digest, base: tracked.base, end: tracked.end,
+        const image: HotCodeImage | undefined = forHotCode && tracked?.digest && codeWrites === "ignore" ? { digest: tracked.digest, base: tracked.base, end: tracked.end,
             code: tracked.executableRanges!, packed: file, packedDigest: digest, module: compiled, usualTargets: targets } : undefined;
         const module = this.installCompiledModule(compiled, name, executable, fullImage, false, undefined, codeWrites, relink, image);
         const report = { name, policy, codeWrites, seeds: profile.length, source, translateMs,
