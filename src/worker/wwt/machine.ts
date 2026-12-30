@@ -859,7 +859,7 @@ export class BottleShipMachine implements WwtMachine {
                 // Another processor can write the code meanwhile.
                 source = this.parallel ? this.bytes.slice(address, end) : this.bytes.subarray(address, end);
                 wasm = this.compiler.translate(source, address, known,
-                    this.guestLimit, this.guestMmio, this.regionOpt, codeWrites);
+                    this.guestLimit, this.guestMmio, this.regionOpt, codeWrites, this.bytes);
                 built = performance.now();
                 module = new WebAssembly.Module(wasm);
                 if (this.isWithoutFunctions(module)) {
