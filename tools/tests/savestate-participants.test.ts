@@ -578,6 +578,11 @@ describe("module coverage", () => {
             .toThrow("missing winmm, extra dsound");
     });
 
+    test("ntdll makes no difference: every process has it", () => {
+        expect(() => checkLoadedModules(["ddraw", "kernel32", "ntdll"], ["kernel32", "ddraw"])).not.toThrow();
+        expect(() => checkLoadedModules(["ddraw", "kernel32"], ["ntdll", "kernel32", "ddraw", "dsound"])).toThrow("missing none, extra dsound");
+    });
+
     test("core participants cover kernel32, user32 and gdi32; touched modules are the ones the process loaded", () => {
         registerCoreParticipants();
         const covered = savestateParticipants.coveredModules();

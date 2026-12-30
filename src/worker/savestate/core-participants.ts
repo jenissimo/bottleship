@@ -373,10 +373,11 @@ export function registerCoreParticipants(): void {
 }
 
 export function checkLoadedModules(saved: readonly string[], now: readonly string[]): void {
+    // Every process has ntdll, and it was in the list until it became one of those that the program asked for.
     const have = new Set(now);
     const want = new Set(saved);
-    const missing = saved.filter(m => !have.has(m));
-    const extra = now.filter(m => !want.has(m));
+    const missing = saved.filter(m => !have.has(m) && m !== 'ntdll');
+    const extra = now.filter(m => !want.has(m) && m !== 'ntdll');
     if (missing.length || extra.length) {
         throw new Error(`savestate: the restored session loads different modules (missing ${missing.join(', ') || 'none'}, extra ${extra.join(', ') || 'none'})`);
     }
