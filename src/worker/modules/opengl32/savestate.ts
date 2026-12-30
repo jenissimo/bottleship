@@ -28,8 +28,8 @@ import { PROGRAM_MATRICES } from "./assembly-programs";
 import { ATTRIBUTE_NAMES, PIXEL_STORE_NAMES, type GLAttributeRecord, type GLAttributeStack, type GLClientAttributeRecord } from "./attribute-stack";
 import { createGLObjects, drawBuffersOf, type GLObjects } from "./objects";
 import {
-    GL_ARRAY_POINTER_FIELDS, GL_ASSEMBLY_FIELDS, GL_ASSEMBLY_PROGRAM_FIELDS, GL_ASSEMBLY_TARGET_FIELDS, GL_ATTACHMENT_FIELDS, GL_BUFFER_FIELDS, GL_EXECUTABLE_FIELDS, GL_FRAMEBUFFER_FIELDS, GL_OBJECTS_FIELDS, GL_PROGRAM_FIELDS, GL_SHADER_FIELDS,
-    GL_VERTEX_ARRAY_FIELDS, objectsOfOldState, restoreObjects, saveObjects, withAssembly, withClientAttributes, withDrawBuffers, withEveryFixedArray, withFramebuffers,
+    GL_ARRAY_POINTER_FIELDS, GL_ASSEMBLY_FIELDS, GL_ASSEMBLY_PROGRAM_FIELDS, GL_ASSEMBLY_TARGET_FIELDS, GL_ATTACHMENT_FIELDS, GL_BUFFER_FIELDS, GL_EXECUTABLE_FIELDS, GL_FRAMEBUFFER_FIELDS, GL_OBJECTS_FIELDS, GL_PROGRAM_FIELDS, GL_QUERY_FIELDS, GL_SHADER_FIELDS,
+    GL_VERTEX_ARRAY_FIELDS, objectsOfOldState, restoreObjects, saveObjects, withAssembly, withClientAttributes, withDrawBuffers, withEveryFixedArray, withFramebuffers, withQueries,
 } from "./savestate-objects";
 
 export const OPENGL_CONTEXT_FIELDS = {
@@ -397,6 +397,7 @@ export const OPENGL32_SCHEMA = {
     objects: GL_OBJECTS_FIELDS,
     framebuffer: GL_FRAMEBUFFER_FIELDS,
     attachment: GL_ATTACHMENT_FIELDS,
+    query: GL_QUERY_FIELDS,
     buffer: GL_BUFFER_FIELDS,
     vertexArray: GL_VERTEX_ARRAY_FIELDS,
     arrayPointer: GL_ARRAY_POINTER_FIELDS,
@@ -485,7 +486,12 @@ function withKeptParameters(state: SaveValue, ...names: (keyof GLTextureParamete
 }
 
 /** Version 26 had depth in renderbuffers only. */
-export const migrateWithoutDepthTextures = (state: SaveValue): SaveValue => withKeptParameters(state, "depthMode", "compareMode", "compareFunc");
+export const migrateWithoutDepthTextures = (state: SaveValue): SaveValue => migrateWithoutQueries(withKeptParameters(state, "depthMode", "compareMode", "compareFunc"));
+
+export function migrateWithoutQueries(state: SaveValue): SaveValue {
+    const saved = state as unknown as OpenGLSavedState;
+    return { ...saved, context: { ...saved.context, objects: withQueries(saved.context.objects) } } as unknown as SaveValue;
+}
 
 /** Version 25 had no levels but those that the program brought. */
 export const migrateGivenLevels = (state: SaveValue): SaveValue => migrateWithoutDepthTextures(withKeptParameters(state, "generateMipmap"));
@@ -1052,7 +1058,8 @@ export async function prepareOpenGL(ctx: OpenGLContext | null): Promise<void> {
     const executor = ctx?.executor as ReturnType<typeof createOpenGLExecutor> | null | undefined;
     if (!executor || !ctx) return;
     try {
-        if (ctx.commands.textureChanges.list.length || ctx.frame.packet()) ctx.presenter?.flushForReadback();
+        if (ctx.commands.textureChanges.list.length || ctx.frame.packet() || ctx.objects.queryAnswers.endedCount) ctx.presenter?.flushForReadback();
+        await ctx.objects.queryAnswers.all();
         for (const texture of ctx.textures.values()) {
             for (const [index, image] of texture.images.entries()) {
                 // A renderbuffer with depth comes back as a new one, like the depth of the window, and so do samples.

@@ -262,3 +262,28 @@ test("a pipeline is made for the images that a frame buffer object has", () => {
     expect([depth.depthStencil!.format, [...depth.fragment?.targets ?? []]]).toEqual(["depth24plus-stencil8", []]);
     expect(g.call("glGetError")).toBe(0);
 });
+
+test("draws that count samples have pipelines of their own, and those without a query keep theirs", () => {
+    const g = makeRenderer(), layout = {} as GPUBindGroupLayout, targetsOf = ({ fragment }: GPURenderPipelineDescriptor): (string | undefined)[] => [...fragment!.targets].map(target => target?.format);
+    const made = (counters: number, location = 1): (string | undefined)[][] => {
+        g.made.pipelines.length = 0;
+        g.renderer.countInto(counters, location, counters ? layout : null);
+        g.draw();
+        g.frame();
+        g.next();
+        return g.made.pipelines.map(targetsOf);
+    };
+    expect([made(0), made(2), made(0), made(2), made(1)]).toEqual([[["bgra8unorm"]], [["bgra8unorm", "r32float", "r32float"]], [], [], [["bgra8unorm", "r32float"]]]);
+    expect(made(1, 3)).toEqual([["bgra8unorm", undefined, undefined, "r32float"]]);
+});
+
+test("a draw adds at most as much to a sample as it has primitives", () => {
+    const g = makeRenderer(), LINES = 1, LINE_STRIP = 3, TRIANGLE_STRIP = 5;
+    // Vertices behind the end of a buffer are not drawn.
+    g.call("glBufferData", ARRAY, 72, g.put(new Float32Array(18)), STATIC_DRAW);
+    for (const [mode, count] of [[TRIANGLES, 9], [TRIANGLES, 2], [TRIANGLE_STRIP, 9], [LINES, 9], [LINE_STRIP, 9], [0, 9]]) g.call("glDrawArrays", mode, 0, count);
+    g.call("glDrawArraysInstanced", TRIANGLES, 0, 9, 5);
+    g.frame();
+    const { commands } = g.ctx, draws = Array.from({ length: commands.count }, (_, c) => c).filter(c => commands.i32[c * CMD_I32 + CI_TYPE] === GLDrawCommandType.PROGRAM_DRAW);
+    expect(draws.map(c => g.renderer.primitivesOf(commands.i32, c))).toEqual([3, 0, 7, 4, 8, 9, 15]);
+});

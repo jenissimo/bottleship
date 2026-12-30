@@ -1,6 +1,7 @@
 /**
  * Runs one bundled page in a Chrome of its own and returns the JSON that the page posts to
- * `/result`. The page is served from a free port and the profile is thrown away afterwards.
+ * `/result`. The page is served from a free port and the profile is thrown away afterwards. A page
+ * that takes long posts what it is at to `/progress`: only silence ends the wait, not a slow machine.
  */
 
 import { spawn } from "node:child_process";
@@ -18,6 +19,7 @@ const ISOLATED = { "cross-origin-opener-policy": "same-origin", "cross-origin-em
 const REPORT_FAILURE = `for (const type of ["error", "unhandledrejection"]) addEventListener(type, ({ message, error, reason }) =>
     fetch("/result", { method: "POST", body: JSON.stringify({ error: String((error ?? reason)?.stack ?? message) }) }));`
 
+/** `timeoutMs`: the longest without a word from the page. */
 export interface PageOptions { timeoutMs?: number; headed?: boolean; title?: string }
 
 export async function runBrowserPage<T>(entrypoint: string, { timeoutMs = 90_000, headed = false, title = "page" }: PageOptions = {}): Promise<T | { error: string }> {
@@ -27,6 +29,11 @@ export async function runBrowserPage<T>(entrypoint: string, { timeoutMs = 90_000
     const script = await build.outputs[0].text();
 
     const { promise, resolve } = Promise.withResolvers<T | { error: string }>();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const wait = (last?: string): void => {
+        clearTimeout(timer);
+        timer = setTimeout(() => resolve({ error: `no answer within ${timeoutMs / 1000} s${last ? ` from "${last}"` : ""}` }), timeoutMs);
+    };
     const server = Bun.serve({
         port: 0,
         hostname: "localhost",
@@ -34,6 +41,10 @@ export async function runBrowserPage<T>(entrypoint: string, { timeoutMs = 90_000
             const { pathname } = new URL(request.url);
             if (pathname === "/result") {
                 resolve(await request.json() as T);
+                return new Response();
+            }
+            if (pathname === "/progress") {
+                wait(await request.text());
                 return new Response();
             }
             if (pathname === "/page.js") return new Response(script, { headers: { ...ISOLATED, "content-type": "text/javascript" } });
@@ -46,7 +57,7 @@ export async function runBrowserPage<T>(entrypoint: string, { timeoutMs = 90_000
         `--user-data-dir=${profile}`, ...(headed ? [] : ["--headless=new"]), "--mute-audio",
         "--no-first-run", "--no-default-browser-check", "--disable-extensions", server.url.href,
     ], { stdio: "ignore" });
-    const timer = setTimeout(() => resolve({ error: `no answer within ${timeoutMs / 1000} s` }), timeoutMs);
+    wait();
     const answer = await promise;
     clearTimeout(timer);
     const exited = new Promise(done => chrome.once("exit", done));

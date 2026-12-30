@@ -51,7 +51,6 @@
 
 import { readdirSync, readFileSync, statSync, openSync, readSync, closeSync } from "fs";
 import { join, resolve, basename, extname } from "path";
-import { pathToFileURL } from "url";
 import { spawnSync } from "child_process";
 import { parsePeImports, isPeImage } from "../packages/formats/src/pe";
 import { resolveThunkedDllAlias } from "../src/worker/core/dll-aliases";
@@ -89,138 +88,23 @@ interface Unimplemented {
 interface ArityTables {
     /** dll -> exact export names, lowercased exactly as the descriptor spells them. */
     byDll: Map<string, Set<string>>;
-    /** DLLs that have an *.api.ts descriptor — the set getArgCount's cross-module step walks. */
-    descriptorDlls: Set<string>;
     /** What the modules say themselves. The loader points an import straight at a variable. */
     runtime: ModuleExports;
 }
 
-/**
- * Local helpers that BUILD a FunctionDescriptor, found by their return annotation:
- * `const gl = (...): FunctionDescriptor => ({...})`. Every .api.ts declares its own,
- * so the set is per-file. The inner `(?!=>|const)` keeps the scan inside one
- * signature — without it a `ParameterDescriptor` helper would bind to the next
- * FunctionDescriptor helper's annotation.
- */
-const DESCRIPTOR_HELPER = /\bconst\s+([A-Za-z_$][\w$]*)\s*=\s*\((?:(?!=>|\bconst\b)[\s\S])*?\)\s*:\s*FunctionDescriptor\s*=>/g;
-
-/**
- * Every export name a descriptor declares, whichever helper spells it. Grepping one
- * helper by name (`makeFunc`) misses the rest — a `makeThiscall`/`makeCdecl`/`gl`
- * entry is just as bindable, and reporting it unbindable sends you implementing an
- * API that already exists.
- *
- * Recognised helpers are WHITELISTED, not "any call with a string first argument":
- * the parameter helpers (`u("dwFlags")`, `p("lpName")`, …) share that shape, and
- * folding a parameter name into the export set is how this tool would silently stop
- * reporting a genuinely missing export. Failing to recognise a helper only
- * over-reports, which is visible; the reverse is not.
- *
- * File-wide, not `functions:`-sliced: descriptors build that array from spreads
- * of tables declared above it (comctl32's `...imageListFuncs`), so a slice loses
- * exactly the entries a module keeps in named groups.
- *
- * `makeMethod` is excluded — those are COM vtable slots, not DLL exports, and
- * folding them in would let a missing export read as bindable. Inline literals get
- * the same exclusion by POSITION (see below), since shape alone cannot tell a method
- * literal from an export literal.
- */
-function exportNames(text: string): string[] {
-    const helpers = new Set<string>(["makeFunc"]);
-    for (const m of text.matchAll(DESCRIPTOR_HELPER)) helpers.add(m[1]);
-    helpers.delete("makeMethod");
-
-    const names: string[] = [];
-    for (const m of text.matchAll(/\b([A-Za-z_$][\w$]*)\(\s*"([^"]+)"/g)) {
-        if (helpers.has(m[1])) names.push(m[2]);
-    }
-    // Inline literals must be sliced to `functions:` even though the helper sweep above
-    // is not: a COM method written out as a literal is the same SHAPE as an export
-    // literal, so only position separates them. File-wide, this folded all 55 of d3d9's
-    // vtable slots into the export set — Present, LockRect, SetTexture — and a missing
-    // export whose name collides with a method would then read as bindable.
-    const exportArrays = bracketSpans(text, /\bfunctions\s*:\s*\[/g);
-    for (const m of text.matchAll(/\{\s*name:\s*"([^"]+)"\s*,\s*params:\s*\[/g)) {
-        const at = m.index ?? 0;
-        if (exportArrays.some(([from, to]) => at >= from && at < to)) names.push(m[1]);
-    }
-    return names;
-}
-
-/** Byte ranges of each array opened by `opener`, matched by bracket depth so nested
- *  arrays cannot end a span early. */
-function bracketSpans(text: string, opener: RegExp): Array<[number, number]> {
-    const spans: Array<[number, number]> = [];
-    for (const m of text.matchAll(opener)) {
-        const start = (m.index ?? 0) + m[0].length - 1;
-        let depth = 0;
-        let i = start;
-        for (; i < text.length; i++) {
-            const c = text[i];
-            if (c === "[") depth++;
-            else if (c === "]" && --depth === 0) break;
-        }
-        spans.push([start, i]);
-    }
-    return spans;
-}
-
 /** Names the thunk generator can size, per HLE module. */
 async function loadKnownNames(): Promise<ArityTables> {
-    const known = new Map<string, Set<string>>();
-    const descriptorDlls = new Set<string>();
+    const runtime = await moduleExports(), known = new Map<string, Set<string>>();
     const add = (mod: string, name: string) => {
         const key = mod.toLowerCase();
         let set = known.get(key);
         if (!set) known.set(key, (set = new Set()));
         set.add(name.toLowerCase());
     };
-
-    const apiDir = join(REPO, "src", "worker", "api");
-    for (const file of walk(apiDir)) {
-        if (!file.endsWith(".api.ts")) continue;
-        // Import the descriptor itself instead of approximating TypeScript with regexes.
-        // This covers direct object literals (d3d9), generated/spread ordinal tables
-        // (ws2_32/wsock32), and filename/name drift with the exact runtime values.
-        try {
-            const namespace = await import(pathToFileURL(file).href);
-            for (const value of Object.values(namespace)) {
-                const descriptor = value as { name?: unknown; functions?: unknown };
-                if (typeof descriptor?.name !== "string" || !Array.isArray(descriptor.functions)) continue;
-                const mod = descriptor.name.toLowerCase();
-                descriptorDlls.add(mod);
-                for (const fn of descriptor.functions as Array<{ name?: unknown; ordinal?: unknown }>) {
-                    if (typeof fn.name === "string") add(mod, fn.name);
-                    if (typeof fn.ordinal === "number") add(mod, `ord_${fn.ordinal}`);
-                }
-            }
-        } catch (error) {
-            // A few descriptors import runtime constants whose modules are not safe to
-            // evaluate under Bun outside Vite. Retain a conservative static fallback —
-            // announced, because it sees less than the import does and its blind spots
-            // surface later as false "unbindable" rows for exactly this module.
-            console.error(`[preflight] WARN: could not import ${basename(file)}, falling back to static scan`
-                + ` — ${error instanceof Error ? error.message : String(error)}`);
-            const text = readFileSync(file, "utf8");
-            // Anchor on the `: ModuleDescriptor = {` declaration: a bare `name:\s*"..."`
-            // search finds whichever literal comes first, and a module that declares an
-            // ordinal table above its descriptor (ws2_32's `{ name: "ord_1", ... }`) then
-            // gets filed under "ord_1" — every import of it would read as bindable.
-            const declared = /ModuleDescriptor\s*=\s*\{[^}]*?name:\s*"([^"]+)"/.exec(text)?.[1]
-                ?? basename(file).replace(/\.api\.ts$/, "");
-            descriptorDlls.add(declared.toLowerCase());
-            for (const name of exportNames(text)) add(declared, name);
-            for (const m of text.matchAll(/\{\s*name:\s*"([^"]+)"\s*,\s*ordinal:\s*\d+\s*,\s*argCount:\s*\d+\s*\}/g)) {
-                add(declared, m[1]);
-            }
-            // The import table exposes an import-by-ordinal as `ord_N`, which the descriptor
-            // path adds from `fn.ordinal`. Without the same here, every ordinal import of a
-            // module that degraded to this scan reads as unbindable — a false positive
-            // affecting only the module that silently lost its descriptor. A numeric
-            // `ordinal:` literal appears nowhere in a .api.ts but a descriptor entry (the
-            // helpers spell it `ordinal: overrides.ordinal`), so a file-wide scrape is exact.
-            for (const m of text.matchAll(/\bordinal:\s*(\d+)/g)) add(declared, `ord_${m[1]}`);
-        }
+    for (const [mod, functions] of runtime.declared) for (const fn of functions) {
+        add(mod, fn.name);
+        // The import table exposes an import by ordinal as `ord_N`.
+        if (fn.ordinal !== undefined) add(mod, `ord_${fn.ordinal}`);
     }
 
     for (const file of walk(join(REPO, "tools", "reference", "win32"))) {
@@ -232,7 +116,7 @@ async function loadKnownNames(): Promise<ArityTables> {
             add(mod, String(fn.name).replace(/^_/, "").replace(/@\d+$/, ""));
         }
     }
-    return { byDll: known, descriptorDlls, runtime: await moduleExports() };
+    return { byDll: known, runtime };
 }
 
 /**
@@ -269,7 +153,7 @@ function isBindable(tables: ArityTables, dll: string, name: string): boolean {
     }
 
     // 3. the same name under any other descriptor module (imprecise DLL names)
-    for (const other of tables.descriptorDlls) {
+    for (const other of tables.runtime.declared.keys()) {
         if (other !== dll && tables.byDll.get(other)?.has(func)) return true;
     }
 
@@ -439,7 +323,7 @@ async function main(): Promise<void> {
 
     const tables = await loadKnownNames();
     for (const [module, why] of tables.runtime.failures) console.error(`[preflight] WARN: ${module} did not start (${why}), its handlers are read from the source`);
-    const coverage = ApiCoverageIndex.load(REPO, tables.runtime.handlers);
+    const coverage = ApiCoverageIndex.load(REPO, tables.runtime);
     const findings = new Map<string, Finding>();
     const unimplemented = new Map<string, Unimplemented>();
     let scanned = 0;

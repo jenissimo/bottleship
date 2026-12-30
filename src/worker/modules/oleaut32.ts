@@ -89,11 +89,10 @@ export class Oleaut32 implements IModule {
 
         // The build identifier returned by Windows OLE Automation.
         this.exports["OaBuildVersion"] = () => 0x00321396;
-        this.exports["ord_170"] = this.exports["OaBuildVersion"];
 
         // ---- BSTR functions ----
 
-        this.exports["ord_2"] = (ctx, mem, args) => {
+        this.exports["SysAllocString"] = (ctx, mem, args) => {
             const psz = args[0] >>> 0;
             if (!psz) return 0;
 
@@ -116,7 +115,7 @@ export class Oleaut32 implements IModule {
             return block + 4;
         };
 
-        this.exports["ord_4"] = (ctx, mem, args) => {
+        this.exports["SysAllocStringLen"] = (ctx, mem, args) => {
             const psz = args[0] >>> 0;
             const len = args[1] >>> 0;
 
@@ -139,7 +138,7 @@ export class Oleaut32 implements IModule {
             return block + 4;
         };
 
-        const sysAllocStringLen = this.exports["ord_4"];
+        const sysAllocStringLen = this.exports["SysAllocStringLen"];
 
         const sysReAllocStringLen: ThunkImplementation = (_ctx, mem, args) => {
             const pbstr = args[0] >>> 0;
@@ -186,31 +185,27 @@ export class Oleaut32 implements IModule {
             view.setUint32(pbstr, newBstr, true);
             return 1;
         };
-        this.exports["ord_5"] = sysReAllocStringLen;
         this.exports["SysReAllocStringLen"] = sysReAllocStringLen;
 
-        this.exports["ord_6"] = (ctx, mem, args) => {
+        this.exports["SysFreeString"] = (ctx, mem, args) => {
             this.sysFreeString(args[0] >>> 0);
             return 0;
         };
-        this.exports["SysFreeString"] = this.exports["ord_6"];
-        this.exports["ord_7"] = (ctx, mem, args) => {
+        this.exports["SysStringLen"] = (ctx, mem, args) => {
             const bstr = args[0] >>> 0;
             if (!bstr || bstr < 4) return 0;
             const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
             return view.getUint32(bstr - 4, true) / 2;
         };
-        this.exports["SysStringLen"] = this.exports["ord_7"];
 
         // UINT SysStringByteLen(BSTR) — OLEAUT32 ordinal 149. The prefix DWORD IS the
         // byte count, so this is the raw value SysStringLen halves.
-        this.exports["ord_149"] = (ctx, mem, args) => {
+        this.exports["SysStringByteLen"] = (ctx, mem, args) => {
             const bstr = args[0] >>> 0;
             if (!bstr || bstr < 4) return 0;
             const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
             return view.getUint32(bstr - 4, true);
         };
-        this.exports["SysStringByteLen"] = this.exports["ord_149"];
 
         // BSTR SysAllocStringByteLen(LPCSTR psz, UINT len) — OLEAUT32 ordinal 150.
         // Unlike SysAllocStringLen, len is a byte count and the source may be binary
@@ -236,12 +231,11 @@ export class Oleaut32 implements IModule {
             view.setUint16(block + 4 + len, 0, true);
             return block + 4;
         };
-        this.exports["ord_150"] = sysAllocStringByteLen;
         this.exports["SysAllocStringByteLen"] = sysAllocStringByteLen;
 
         // ---- VARIANT functions ----
 
-        this.exports["ord_8"] = (ctx, mem, args) => {
+        this.exports["VariantInit"] = (ctx, mem, args) => {
             const pvarg = args[0] >>> 0;
             if (pvarg && pvarg + 16 <= mem.length) {
                 mem.fill(0, pvarg, pvarg + 16);
@@ -249,34 +243,31 @@ export class Oleaut32 implements IModule {
             return 0;
         };
 
-        this.exports["ord_9"] = (ctx, mem, args) => {
+        this.exports["VariantClear"] = (ctx, mem, args) => {
             const pvarg = args[0] >>> 0;
             if (!pvarg || pvarg + 16 > mem.length) return E_INVALIDARG;
             this.variantClear(mem, pvarg);
             return S_OK;
         };
-        this.exports["VariantClear"] = this.exports["ord_9"];
 
-        this.exports["ord_10"] = (ctx, mem, args) => {
+        this.exports["VariantCopy"] = (ctx, mem, args) => {
             const pvargDest = args[0] >>> 0;
             const pvargSrc = args[1] >>> 0;
             if (!pvargDest || !pvargSrc) return E_INVALIDARG;
             if (pvargDest + 16 > mem.length || pvargSrc + 16 > mem.length) return E_INVALIDARG;
             return this.variantCopy(mem, pvargDest, pvargSrc);
         };
-        this.exports["VariantCopy"] = this.exports["ord_10"];
 
         // HRESULT VariantCopyInd(VARIANTARG* pvargDest, const VARIANTARG* pvargSrc)
         // Same as VariantCopy except a VT_BYREF source is dereferenced first, so the
         // destination owns a value rather than a pointer into the caller's storage.
-        this.exports["ord_11"] = (ctx, mem, args) => {
+        this.exports["VariantCopyInd"] = (ctx, mem, args) => {
             const pvargDest = args[0] >>> 0;
             const pvargSrc = args[1] >>> 0;
             if (!pvargDest || !pvargSrc) return E_INVALIDARG;
             if (pvargDest + 16 > mem.length || pvargSrc + 16 > mem.length) return E_INVALIDARG;
             return this.variantCopyInd(mem, pvargDest, pvargSrc);
         };
-        this.exports["VariantCopyInd"] = this.exports["ord_11"];
 
         // VariantChangeType(pvargDest, pvargSrc, wFlags, vt) — the TARGET TYPE is the LAST
         // argument in both spellings, and wFlags sits between it and pvargSrc. Reading the
@@ -289,27 +280,23 @@ export class Oleaut32 implements IModule {
             if (pvargDest + 16 > mem.length || pvargSrc + 16 > mem.length) return E_INVALIDARG;
             return this.variantChangeType(mem, pvargDest, pvargSrc, vt & VT_TYPEMASK);
         };
-        this.exports["ord_12"] = (ctx, mem, args) => variantChangeType(mem, args[0], args[1], args[3]);
-        this.exports["VariantChangeType"] = this.exports["ord_12"];
+        this.exports["VariantChangeType"] = (ctx, mem, args) => variantChangeType(mem, args[0], args[1], args[3]);
         // VariantChangeTypeEx(pvargDest, pvargSrc, lcid, wFlags, vt) — one more argument, and
         // the LCID only matters for locale-sensitive string conversions we do not do.
         this.exports["VariantChangeTypeEx"] = (ctx, mem, args) =>
             variantChangeType(mem, args[0], args[1], args[4]);
-        this.exports["ord_147"] = this.exports["VariantChangeTypeEx"];
 
         // ---- Active Object Registration ----
 
         // HRESULT RegisterActiveObject(IUnknown*, REFCLSID, DWORD, DWORD* pdwRegister)
-        this.exports["ord_33"] = (ctx, mem, args) => {
+        this.exports["RegisterActiveObject"] = (ctx, mem, args) => {
             const pdwRegister = args[3] >>> 0;
             if (pdwRegister) Mem.writeUint32(pdwRegister, 0x2000);
             return S_OK;
         };
 
         // HRESULT RevokeActiveObject(DWORD dwRegister, void* pvReserved)
-        this.exports["ord_34"] = () => S_OK;
-        this.exports["RegisterActiveObject"] = this.exports["ord_33"];
-        this.exports["RevokeActiveObject"] = this.exports["ord_34"];
+        this.exports["RevokeActiveObject"] = () => S_OK;
 
         // ---- Type Library ----
 
@@ -322,7 +309,6 @@ export class Oleaut32 implements IModule {
             return this.typeLibRuntime.loadTypeLib(path, pptlib);
         };
 
-        this.exports["ord_161"] = loadTypeLibImpl;
         this.exports["LoadTypeLib"] = loadTypeLibImpl;
 
         this.exports["LoadTypeLibEx"] = (ctx, mem, args) => {
@@ -332,26 +318,21 @@ export class Oleaut32 implements IModule {
         // 162 is LoadRegTypeLib and 163 is RegisterTypeLib, per the export table —
         // they are adjacent and easy to transpose, and a transposed pair both calls
         // the wrong function AND cleans up the wrong number of stack bytes.
-        this.exports["ord_162"] = (ctx, mem, args) => {
+        this.exports["LoadRegTypeLib"] = (ctx, mem, args) => {
             const pptlib = args[4] >>> 0;
             if (!pptlib) return E_POINTER;
             return this.typeLibRuntime.loadRegTypeLib(args[0] >>> 0, mem, pptlib);
         };
-        this.exports["LoadRegTypeLib"] = this.exports["ord_162"];
 
-        this.exports["ord_163"] = (ctx, mem, args) => {
+        this.exports["RegisterTypeLib"] = (ctx, mem, args) => {
             const ptlib = args[0] >>> 0;
             const szFullPath = args[1] >>> 0;
             const path = szFullPath ? this.readOleString(mem, szFullPath) : "";
             return this.typeLibRuntime.registerTypeLib(ptlib, path);
         };
-        this.exports["RegisterTypeLib"] = this.exports["ord_163"];
 
         const errorInfo = errorInfoExports(process);
         Object.assign(this.exports, errorInfo);
-        this.exports["ord_200"] = errorInfo.GetErrorInfo;
-        this.exports["ord_201"] = errorInfo.SetErrorInfo;
-        this.exports["ord_202"] = errorInfo.CreateErrorInfo;
 
         Object.assign(this.exports, this.safeArray.exports);
         Object.assign(this.exports, createVariantOpExports());

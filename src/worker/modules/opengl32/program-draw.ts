@@ -16,7 +16,7 @@ import {
 import {
     boundTextureStorageId, CF_ALPHA_REF, CF_DEPTH_RANGE_FAR, CF_DEPTH_RANGE_NEAR, CF_PROGRAM_BLEND_COLOR, CI_FLAGS, CI_PROGRAM_BASE,
     CI_PROGRAM_COUNT, CI_PROGRAM_FIRST, CI_PROGRAM_INDEX_BUFFER, CI_PROGRAM_INDEX_SIZE, CI_PROGRAM_INSTANCES, CI_PROGRAM_LINKS,
-    CI_PROGRAM_DRIVER, CI_PROGRAM_TEXTURE_COUNT, CI_PROGRAM_TEXTURES,
+    CI_PROGRAM_DRIVER, CI_PROGRAM_QUERY, CI_PROGRAM_TEXTURE_COUNT, CI_PROGRAM_TEXTURES,
     CI_PROGRAM_PIPELINE, CI_PROGRAM_UNIFORMS, CI_SCISSOR_H, CI_SCISSOR_W, CI_SCISSOR_X, CI_SCISSOR_Y, CI_STENCIL_REF, CI_VP_H, CI_VP_W,
     CI_VP_X, CI_VP_Y, CMD_F32, CMD_I32, DF_ALPHA_TEST, DF_SCISSOR, DF_STENCIL_TEST, GLDrawCommandType, VERT_FLOATS, type OpenGLContext,
 } from "./context";
@@ -499,6 +499,7 @@ function record(ctx: OpenGLContext, length: number, stencilReference: number): v
     I[i + CI_PROGRAM_TEXTURE_COUNT] = ctx.frame.linkCount - draw.textures;
     I[i + CI_PROGRAM_UNIFORMS] = draw.uniforms;
     I[i + CI_PROGRAM_DRIVER] = draw.driver;
+    I[i + CI_PROGRAM_QUERY] = ctx.objects.activeQuery?.number ?? 0;
     I[i + CI_STENCIL_REF] = Math.min(255, Math.max(0, stencilReference));
     I[i + CI_SCISSOR_X] = ctx.scissorX;
     I[i + CI_SCISSOR_Y] = ctx.scissorY;

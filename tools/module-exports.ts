@@ -1,10 +1,11 @@
 /**
- * What our modules export: their variables, which have no descriptor, and the functions with a handler. Many
- * tables are put together while a module starts, where no scan of the source sees them, so this starts the
- * modules on flat memory and asks them.
+ * What our modules export: the functions they declare, those with a handler, and their variables, which have no
+ * descriptor. Many tables are put together while a module loads or starts, where no scan of the source sees
+ * them, so this starts the modules on flat memory and asks them.
  */
 import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import type { FunctionDescriptor, ModuleDescriptor } from "../src/worker/api/types";
 import type { IModule } from "../src/worker/core/module";
 import { Logger } from "../src/worker/core/logger";
 import { Mem } from "../src/worker/core/memory/mem-accessor";
@@ -15,6 +16,7 @@ import type { Msvcrt } from "../src/worker/modules/msvcrt";
 const WORKER = join(import.meta.dir, "../src/worker"), MEMORY_BYTES = 0x4000000, FIRST_ALLOCATION = 0x10000;
 
 export interface ModuleExports {
+    declared: Map<string, FunctionDescriptor[]>;
     variables: Map<string, Set<string>>;
     /** Only of the modules that started. */
     handlers: Map<string, Set<string>>;
@@ -36,6 +38,9 @@ function modulesIn(namespace: Record<string, unknown>): Startable[] {
     return values.filter((value): value is new () => Startable => typeof value === "function" && typeof value.prototype?.initialize === "function")
         .map(Module => new Module()).filter(isModule);
 }
+
+const isDescriptor = (value: unknown): value is ModuleDescriptor =>
+    typeof value === "object" && value !== null && Array.isArray((value as ModuleDescriptor).functions);
 
 function sourceOf(module: string): string | undefined {
     return [`${module}.ts`, `${module}/index.ts`].map(file => join(WORKER, "modules", file)).find(existsSync);
@@ -60,6 +65,7 @@ async function startModules(): Promise<ModuleExports> {
     const { Msvcrt } = await import("../src/worker/modules/msvcrt");
     const memory = new Uint8Array(MEMORY_BYTES), variables = new Map<string, Set<string>>();
     const handlers = new Map<string, Set<string>>(), failures = new Map<string, string>();
+    const declared = new Map<string, FunctionDescriptor[]>();
     let next = FIRST_ALLOCATION;
     const alloc = (bytes: number): number => { const at = next; next += (Math.max(bytes, 1) + 15) & ~15; return at; };
     const add = (to: Map<string, Set<string>>, module: string, names: Iterable<string>): void => {
@@ -93,8 +99,13 @@ async function startModules(): Promise<ModuleExports> {
 
     for (const file of readdirSync(join(WORKER, "api"))) {
         const name = file.replace(/\.api\.ts$/, ""), source = sourceOf(name);
-        if (name === file || name === msvcrt.name || !source) continue;
+        if (name === file) continue;
         try {
+            for (const module of Object.values(await import(join(WORKER, "api", file))).filter(isDescriptor)) {
+                const key = module.name.toLowerCase();
+                declared.set(key, [...(declared.get(key) ?? []), ...module.functions]);
+            }
+            if (name === msvcrt.name || !source) continue;
             for (const module of modulesIn(await import(source))) {
                 module.setMsvcrt?.(msvcrt);
                 await module.initialize(process);
@@ -113,5 +124,5 @@ async function startModules(): Promise<ModuleExports> {
     for (const [module, target] of Object.entries(DATA_EXPORT_DLL_FORWARDS)) {
         variables.set(module, new Set([...(variables.get(module) ?? []), ...(variables.get(target) ?? [])]));
     }
-    return { variables, handlers, failures };
+    return { declared, variables, handlers, failures };
 }

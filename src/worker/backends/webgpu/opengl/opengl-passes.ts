@@ -57,6 +57,7 @@ export class OpenGLPasses {
     /** Finds the target, null for one that is always the same. */
     private find: (() => PassTarget | null) | null = null;
     private isFound = true;
+    private onEnd: (() => void) | null = null;
 
     constructor(readonly encoder: GPUCommandEncoder, private found: PassTarget | null, private readonly onBegin: () => void) {}
 
@@ -91,8 +92,17 @@ export class OpenGLPasses {
     }
 
     end(): void {
-        this.pass?.end();
-        this.pass = null;
+        const { pass, onEnd } = this;
+        this.pass = this.onEnd = null;
+        pass?.end();
+        onEnd?.();
+    }
+
+    /** Begins a pass that has more attachments than those of the target, from `location` on, and tells when it is over. */
+    beginWith(target: PassTarget, location: number, attachments: readonly GPURenderPassColorAttachment[], onEnd: () => void): void {
+        this.end();
+        this.start(target, NOTHING, [...Array.from({ length: location - target.colors.length }, () => null), ...attachments]);
+        this.onEnd = onEnd;
     }
 
     /** The pass for the next draw to `target`, which is the present one. */
@@ -113,24 +123,24 @@ export class OpenGLPasses {
         if (this.target) this.start(this.target, values);
     }
 
-    private start(target: PassTarget, values: PassClear): GPURenderPassEncoder {
-        this.pass = this.encode(target, values);
+    private start(target: PassTarget, values: PassClear, others?: readonly (GPURenderPassColorAttachment | null)[]): GPURenderPassEncoder {
+        this.pass = this.encode(target, values, others);
         this.onBegin();
         return this.pass;
     }
 
-    private encode(target: PassTarget, { components, color, depth, stencil }: PassClear): GPURenderPassEncoder {
+    private encode(target: PassTarget, { components, color, depth, stencil }: PassClear, others: readonly (GPURenderPassColorAttachment | null)[] = []): GPURenderPassEncoder {
         const { colors, depthStencil, hasColor, hasDepthStencil } = target, last = (1 << OUTPUT_BITS) - 1;
         target.hasColor = target.hasDepthStencil = true;
         return this.encoder.beginRenderPass({
-            colorAttachments: colors.map((view, output): GPURenderPassColorAttachment | null => {
+            colorAttachments: [...colors.map((view, output): GPURenderPassColorAttachment | null => {
                 const cleared = components >>> output * OUTPUT_BITS & last;
                 return view && {
                     view, loadOp: cleared || !hasColor ? "clear" : "load", storeOp: "store",
                     // What an image does not store reads as black and opaque.
                     clearValue: { r: cleared & 1 ? color.r : 0, g: cleared & 2 ? color.g : 0, b: cleared & 4 ? color.b : 0, a: cleared & 8 ? color.a : 1 },
                 };
-            }),
+            }), ...others],
             ...(depthStencil && {
                 depthStencilAttachment: {
                     view: depthStencil,

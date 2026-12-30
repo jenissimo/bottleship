@@ -14,10 +14,11 @@ import {
     CMD_F32, CMD_I32, DF_ALPHA_TEST, DF_STENCIL_TEST, GLDrawCommandType, type GLCommandStream,
 } from "../../../modules/opengl32/context";
 import {
-    BIND_GROUP_TEXTURES, BIND_GROUP_UNIFORMS, BINDING_DEFAULT_BLOCK, BINDING_DRIVER, BINDING_FIRST_BLOCK, broadcastText, STAGE_BIT,
+    BIND_GROUP_TEXTURES, BIND_GROUP_UNIFORMS, BINDING_DEFAULT_BLOCK, BINDING_DRIVER, BINDING_FIRST_BLOCK, broadcastText, countingText, STAGE_BIT,
     vertexModuleText, type ComponentClass,
 } from "../../../modules/opengl32/glsl";
 import { TEXTURE_FLAG } from "../../../modules/opengl32/glsl/helpers";
+import { COUNTER_TARGET } from "../shared/occlusion-counters";
 import { RecentModules } from "../shared/shader-modules";
 import { mapBlendFactor, mapBlendOperation, mapCompareFunc, mapStencilOp, multisampleState } from "./gl-state-map";
 import { polygonOffsetDepthBias } from "./opengl-pipeline-factory";
@@ -47,6 +48,8 @@ interface TextureLayout {
     readonly depthSlots: number;
     readonly group: GPUBindGroupLayout;
     readonly pipeline: GPUPipelineLayout;
+    /** With the weights for counters, null before the first pipeline that has any. */
+    counting: GPUPipelineLayout | null;
 }
 interface RenderProgram {
     readonly packet: GLProgramPacket;
@@ -60,6 +63,8 @@ interface RenderPipeline {
     readonly program: RenderProgram;
     readonly textures: TextureLayout;
     pipeline: GPURenderPipeline | null;
+    /** Those that also count samples, by number and place of their counters. */
+    counting: Map<number, GPURenderPipeline> | null;
     /** What `pipeline` was built for: the slope of a polygon offset grows with the picture, and a stipple pattern lies on the window. */
     scale: number;
     /** Null for an image, which has its lowest row first. */
@@ -92,6 +97,10 @@ export class ProgramRenderer {
 
     private packet: GLFramePacket | null = null;
     private target: ProgramTarget | null = null;
+    /** Attachments of the present pass that count samples, where they begin, and the bind group for them. */
+    private counters = 0;
+    private counterLocation = 0;
+    private weightLayout: GPUBindGroupLayout | null = null;
     /** The bytes of the batch. */
     private bytes: GPUBuffer | null = null;
 
@@ -144,7 +153,7 @@ export class ProgramRenderer {
         for (const program of packet.programs) this.programs.set(program.id, this.createProgram(program));
         for (const { id, key } of packet.pipelines) {
             const program = this.programs.get(key[PipelineWord.PROGRAM]);
-            if (program) this.pipelines.set(id, { key, program, textures: this.textureLayoutOf(program, depthSlotsOf(program.packet, key)), pipeline: null, scale: 0, height: 0, format: null, constant: blendConstant(key) });
+            if (program) this.pipelines.set(id, { key, program, textures: this.textureLayoutOf(program, depthSlotsOf(program.packet, key)), pipeline: null, counting: null, scale: 0, height: 0, format: null, constant: blendConstant(key) });
         }
         this.newPass();
     }
@@ -173,6 +182,22 @@ export class ProgramRenderer {
         this.boundStreams.fill(-1);
         this.indexBuffer = this.stencilReference = -1;
         this.indexSize = 0;
+    }
+
+    /** What the draws of the next pass count samples into, see OpenGLQueries. */
+    countInto(counters: number, location: number, weightLayout: GPUBindGroupLayout | null): void {
+        this.counters = counters;
+        this.counterLocation = location;
+        this.weightLayout = weightLayout;
+    }
+
+    /** The most that a draw can add to the count of one sample. */
+    primitivesOf(I: Int32Array, command: number): number {
+        const i = command * CMD_I32, known = this.pipelines.get(I[i + CI_PROGRAM_PIPELINE]), count = I[i + CI_PROGRAM_COUNT];
+        if (!known) return 0;
+        const topology = TOPOLOGIES[known.key[PipelineWord.TOPOLOGY]];
+        const primitives = topology === "triangle-list" ? count / 3 : topology === "line-list" ? count / 2 : topology === "point-list" ? count : count - (topology === "line-strip" ? 1 : 2);
+        return Math.max(0, Math.floor(primitives)) * I[i + CI_PROGRAM_INSTANCES];
     }
 
     /** The pictures behind the texture names are others from here on. */
@@ -383,7 +408,7 @@ export class ProgramRenderer {
                     ];
                 }),
             });
-            textureLayouts.push(layout = { depthSlots, group, pipeline: device.createPipelineLayout({ bindGroupLayouts: [uniformLayout, group] }) });
+            textureLayouts.push(layout = { depthSlots, group, pipeline: device.createPipelineLayout({ bindGroupLayouts: [uniformLayout, group] }), counting: null });
         }
         return layout;
     }
@@ -391,15 +416,25 @@ export class ProgramRenderer {
     private pipelineFor(known: RenderPipeline): GPURenderPipeline {
         const { scale: windowScale, format, guestHeight } = this.target!, { key } = known, stippled = (key[PipelineWord.FLAGS] & PipelineFlag.STIPPLED) !== 0;
         const ofImage = (key[PipelineWord.FLAGS] & PipelineFlag.BOTTOM_UP) !== 0, scale = ofImage ? 1 : windowScale, height = ofImage ? null : guestHeight;
-        if (known.pipeline && known.format === format && (known.scale === scale || !(key[PipelineWord.OFFSET_FACTOR] || stippled))
-            && (known.height === height || !stippled)) return known.pipeline;
-        known.scale = scale;
-        known.height = height;
-        known.format = format;
-        return known.pipeline = this.device.createRenderPipeline(this.describe(known));
+        if (known.format !== format || (known.scale !== scale && (key[PipelineWord.OFFSET_FACTOR] || stippled)) || (known.height !== height && stippled)) {
+            known.pipeline = known.counting = null;
+            known.scale = scale;
+            known.height = height;
+            known.format = format;
+        }
+        if (!this.counters) return known.pipeline ??= this.device.createRenderPipeline(this.describe(known));
+        const variants = known.counting ??= new Map<number, GPURenderPipeline>(), variant = this.counterLocation * 8 + this.counters;
+        let pipeline = variants.get(variant);
+        if (!pipeline) variants.set(variant, pipeline = this.device.createRenderPipeline(this.describe(known)));
+        return pipeline;
     }
 
-    private describe({ key, scale, height, program: { packet }, textures: { pipeline: layout } }: RenderPipeline): GPURenderPipelineDescriptor {
+    private countingLayoutOf({ uniformLayout }: RenderProgram, textures: TextureLayout): GPUPipelineLayout {
+        return textures.counting ??= this.device.createPipelineLayout({ bindGroupLayouts: [uniformLayout, textures.group, this.weightLayout] });
+    }
+
+    private describe({ key, scale, height, program, textures }: RenderPipeline): GPURenderPipelineDescriptor {
+        const { packet } = program, { counters, counterLocation } = this;
         const flags = key[PipelineWord.FLAGS], bottomUp = (flags & PipelineFlag.BOTTOM_UP) !== 0;
         const floats = new Float32Array(key.buffer, key.byteOffset, key.length);
         let at = PipelineWord.LAYOUT as number;
@@ -440,18 +475,23 @@ export class ProgramRenderer {
             });
         }
         const stipple = flags & PipelineFlag.STIPPLED ? key.subarray(-STIPPLE_ROWS) : null;
-        const copies = packet.broadcast && targets.length > 1 ? targets.length : 1, copiesName = copies > 1 ? ` to ${copies}` : "";
-        const fragmentText = (): string => copies > 1 ? broadcastText(packet.fragment, copies) : packet.fragment.text;
+        const copies = packet.broadcast && targets.length > 1 ? targets.length : 1;
+        const outputs = `${copies > 1 ? ` to ${copies}` : ""}${counters ? ` with ${counters} counters from ${counterLocation} on` : ""}`;
+        const fragmentText = (): string => {
+            const text = copies > 1 ? broadcastText(packet.fragment, copies) : packet.fragment.text;
+            return counters ? countingText(text, counterLocation, counters) : text;
+        };
+        if (counters) targets.push(...Array.from({ length: counterLocation - targets.length }, () => null), ...Array.from({ length: counters }, () => COUNTER_TARGET));
         const topology = TOPOLOGIES[key[PipelineWord.TOPOLOGY]];
         const stripIndex = key[PipelineWord.STRIP_INDEX];
         const triangles = topology.startsWith("triangle");
         return {
-            label: `OpenGL program ${packet.id}`, layout,
+            label: `OpenGL program ${packet.id}`, layout: counters ? this.countingLayoutOf(program, textures) : textures.pipeline,
             vertex: { module: shader(`vertex ${classes.join()}`, () => vertexModuleText(packet, classes)), entryPoint: "vertexMain", constants: constants(packet.vertex.overrides), buffers },
             fragment: {
                 module: stipple
-                    ? shader(`stippled fragment${copiesName}`, () => stippledShader(fragmentText(), stipple, scale, height), stippleName(stipple, scale, height))
-                    : shader(`fragment${copiesName}`, fragmentText),
+                    ? shader(`stippled fragment${outputs}`, () => stippledShader(fragmentText(), stipple, scale, height), stippleName(stipple, scale, height))
+                    : shader(`fragment${outputs}`, fragmentText),
                 entryPoint: "fragmentMain", constants: constants(packet.fragment.overrides),
                 targets,
             },

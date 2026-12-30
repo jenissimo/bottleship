@@ -6,14 +6,14 @@ import { WwtEmulator } from "../../src/worker/wwt/emulator";
 import { installWwtHypercall } from "../../src/worker/wwt/hypercall";
 import { System } from "../../src/worker/core/system";
 import { registerCoreParticipants } from "../../src/worker/savestate/core-participants";
-import { MemoryChunkStore } from "../../src/worker/savestate/chunk-store";
+import { MemoryChunkStore, sha256Hex } from "../../src/worker/savestate/chunk-store";
 import { writeRamChunks } from "../../src/worker/savestate/ram";
 import { ParticipantRegistry, savestateParticipants } from "../../src/worker/savestate/participant";
 import { captureSession, checkSavestate, restoreSession } from "../../src/worker/savestate/session";
 import { preserveSavestateParticipants } from "./helpers/scoped-process-state";
 
 preserveSavestateParticipants();
-import { packMappedPe } from "../../src/worker/wwt/pe-aot";
+import { packedAgain, packMappedPe } from "../../src/worker/wwt/pe-aot";
 import { peAotCacheKey } from "../../src/worker/wwt/pe-aot-cache";
 import { peProfileEntries } from "../../src/worker/wwt/pe-profile";
 import { installFakeOpfs } from "./fixtures/fake-opfs";
@@ -274,6 +274,18 @@ test("packs a small mapped PE even when the original has a large file overlay", 
     const packed = packMappedPe(image, originalWithOverlay, base);
     expect(packed).toEqual(expected);
     expect(() => packMappedPe(new Uint8Array((128 << 20) + 1), file, base)).toThrow("Unsupported AOT image size or address");
+});
+
+test("a packed PE is made again from memory while its code is the same, whatever became of its data", async () => {
+    const base = 0x90000, memory = new Uint8Array(0xa0000), code = base + 0x1000, data = base + 0x2000;
+    memory.set([0xb8, 42, 0, 0, 0, 0xc3], code);
+    memory[data] = 1;
+    const packed = packMappedPe(memory.subarray(base, base + 0x3000), minimalPe(0x1000), base);
+    const again = packedAgain(packed, await sha256Hex(packed), base, [{ start: code, end: data }]);
+    memory[data] = 2;
+    expect(await again(memory)).toEqual(packed);
+    memory[code + 1] = 43;
+    expect(await again(memory)).toBeUndefined();
 });
 
 test("the flags of a comparison reach _chkesp through its import slot", async () => {

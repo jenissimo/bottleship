@@ -680,8 +680,9 @@ export class WwtCpu {
             const learnCalls = fast && hasOpfs && (options.__wwtRecordCalls ?? hostImprovesPeAot());
             this.callRecorder ??= this.machine.recordCalls?.(learnCalls);
             this.callRecorder?.watch(digest, base, base + size);
+            this.machine.keepsImages = fast && (options.__wwtHotModule ?? hostRecordsHeat());
             // Everything but the program itself is registered as a DLL.
-            if (fast && !/\.dll$/i.test(name) && (options.__wwtHotModule ?? hostRecordsHeat())) {
+            if (this.machine.keepsImages && !/\.dll$/i.test(name)) {
                 this.machine.startHotCode?.(digest, () => [this.machine.heatCpu!(this.cpu), ...this.second ? [this.second.heatCpu] : []]);
             }
             const learnOnly = selector === "learn" || (selector === "auto" && !profile.length);

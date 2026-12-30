@@ -14,11 +14,11 @@ export type { GlslLimits } from "./builtins";
 export { DEFAULT_LIMITS } from "./builtins";
 export { TEXTURE_FLAG } from "./helpers";
 export {
-    BIND_GROUP_TEXTURES, BIND_GROUP_UNIFORMS, BINDING_DEFAULT_BLOCK, BINDING_DRIVER, BINDING_FIRST_BLOCK, STAGE_BIT,
+    BIND_GROUP_COUNTERS, BIND_GROUP_TEXTURES, BIND_GROUP_UNIFORMS, BINDING_DEFAULT_BLOCK, BINDING_DRIVER, BINDING_FIRST_BLOCK, STAGE_BIT,
 } from "./interface";
 export { componentOffsets, type UniformEntry } from "./layout";
 export {
-    broadcastText, vertexModuleText, type ComponentClass, type LinkedProgram, type LinkOptions, type ProgramAttribute, type ProgramBlock,
+    broadcastText, countingText, vertexModuleText, type ComponentClass, type LinkedProgram, type LinkOptions, type ProgramAttribute, type ProgramBlock,
     type ProgramSampler, type ShaderModuleText, type TextureSlot, type VertexInput,
 } from "./link";
 export { typeName, type GlslType, type SamplerType } from "./types";

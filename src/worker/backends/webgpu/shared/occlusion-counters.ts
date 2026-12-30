@@ -1,46 +1,8 @@
-/** Sample counts for D3D9 occlusion queries: every query draw adds one to its bit field of the
+/** Sample counts for occlusion queries: every query draw adds one to its bit field of the
  *  counter attachments after the discard, depth and stencil tests, and one compute pass adds the
  *  fields to the totals of the intervals they belong to (occlusion-plan.ts lays the fields out). */
 
 import { MAX_COUNTER_FIELDS, MAX_COUNTER_TARGETS, MAX_FIELD_LINKS, type OcclusionPlan } from "./occlusion-plan";
-
-/** Bind group of a counting pipeline that holds the weights of the current draw. */
-export const COUNTER_WEIGHTS_GROUP = 1;
-
-/** The D3D9 fragment shader `wgsl` with `targets` counter outputs from `location` on. */
-export function countingFragment(wgsl: string, location: number, targets = 1): string {
-    const entry = /@fragment\s+fn fs_main\((\w+):\s*(\w+)\)\s*->\s*(?:@location\(0\)\s*)?(\w+(?:<[^>]+>)?)\s*\{/;
-    const match = entry.exec(wgsl);
-    if (!match) throw new Error("Unrecognized D3D9 fragment entry point");
-    const [, argument, inputType, outputType] = match;
-    let fields: string, assignments: string;
-    if (outputType === "vec4<f32>") {
-        fields = "@location(0) color: vec4<f32>,";
-        assignments = "out.color = value;";
-    } else {
-        const body = new RegExp("struct " + outputType + "\\s*\\{([^}]+)\\}").exec(wgsl)?.[1];
-        if (!body) throw new Error("Missing D3D9 fragment output structure");
-        fields = body;
-        const names = [...body.matchAll(/(?:@\w+\([^)]*\)\s*)+(\w+)\s*:/g)].map(m => m[1]);
-        if (!names.length) throw new Error("Empty D3D9 fragment output structure");
-        assignments = names.map(name => `out.${name} = value.${name};`).join("\n");
-    }
-    const counters = Array.from({ length: targets }, (_, t) => t);
-    const original = wgsl.replace(entry, `fn d3d9_query_fragment(${argument}: ${inputType}) -> ${outputType} {`);
-    return original + `
-@group(${COUNTER_WEIGHTS_GROUP}) @binding(0) var<uniform> d3d9QueryWeights: vec4<f32>;
-struct D3D9CountOutput {
-${fields}
-${counters.map(t => `@location(${location + t}) querySamples${t}: f32,`).join("\n")}
-}
-@fragment fn fs_main(${argument}: ${inputType}) -> D3D9CountOutput {
-let value = d3d9_query_fragment(${argument});
-var out: D3D9CountOutput;
-${assignments}
-${counters.map(t => `out.querySamples${t} = d3d9QueryWeights[${t}];`).join("\n")}
-return out;
-}`;
-}
 
 /** The compute shader that adds the texels of `targets` attachments into the totals. */
 export function counterReduction(sampleCount: number, targets: number): string {
@@ -89,8 +51,22 @@ const FIELD_WORDS = 12;
 const LINK_WORDS = FIELD_WORDS + MAX_COUNTER_FIELDS * 4;
 const PARAMS_WORDS = LINK_WORDS + MAX_FIELD_LINKS * 4;
 
+const ADD: GPUBlendComponent = { srcFactor: "one", dstFactor: "one", operation: "add" };
+/** Of every counter attachment, for the pipelines that draw into it; writes are red alone. */
+export const COUNTER_TARGET: GPUColorTargetState = { format: "r32float", writeMask: 1, blend: { color: ADD, alpha: ADD } };
+
+/** What one counted pass reads. A write to a buffer runs before everything in a submission, so each of its passes has its own. */
+interface PassBuffers {
+    readonly params: GPUBuffer;
+    weights: GPUBuffer | null;
+    weightGroup: GPUBindGroup | null;
+    /** Groups of pipelines with an implicit layout, which no other group fits, by step. */
+    ownWeightGroups: WeakMap<GPURenderPipeline, GPUBindGroup[]>;
+}
+
 interface CountingPass {
     plan: OcclusionPlan;
+    buffers: PassBuffers;
     views: GPUTextureView[];
     width: number;
     height: number;
@@ -98,6 +74,9 @@ interface CountingPass {
     /** BEGINs and ENDs so far: the weights the next draws read. */
     step: number;
 }
+
+/** Counters blend floats, which not every adapter can. */
+export const canCount = (device: GPUDevice): boolean => device.features.has("float32-blendable" as GPUFeatureName);
 
 export class OcclusionCounters {
     private readonly reductions = new Map<number, GPUComputePipeline>();
@@ -109,24 +88,22 @@ export class OcclusionCounters {
     private readonly totals: GPUBuffer;
     private readonly slots = new Map<number, number>();
     private readonly slotUsed = new Uint8Array(TOTAL_SLOTS);
-    private readonly params: GPUBuffer;
     private readonly paramWords = new Uint32Array(PARAMS_WORDS);
-    private weightBuffer: GPUBuffer | null = null;
     private weightWords = new Float32Array(0);
-    private weightGroup: GPUBindGroup | null = null;
-    /** Weights groups of pipelines with an implicit layout, which no other group fits, by step. */
-    private ownWeightGroups = new WeakMap<GPURenderPipeline, GPUBindGroup[]>();
-    private readonly weightLayout: GPUBindGroupLayout;
+    /** By place in the submission. */
+    private readonly buffers: PassBuffers[] = [];
+    private passes = 0;
+    readonly weightLayout: GPUBindGroupLayout;
     private pass: CountingPass | null = null;
+    /** What goes when the submission is out: intervals that ended in it, and attachments of another size. */
+    private readonly ended: number[] = [];
+    private readonly dropped: GPUTexture[] = [];
 
-    constructor(private readonly device: GPUDevice) {
+    /** `weightsGroup`: bind group of a counting pipeline that holds the weights of the current draw. */
+    constructor(private readonly device: GPUDevice, private readonly weightsGroup: number) {
         this.totals = device.createBuffer({
-            label: "D3D9 occlusion totals", size: TOTAL_SLOTS * TOTAL_BYTES,
+            label: "occlusion totals", size: TOTAL_SLOTS * TOTAL_BYTES,
             usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
-        });
-        this.params = device.createBuffer({
-            label: "D3D9 occlusion fields", size: PARAMS_WORDS * 4,
-            usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
         });
         this.weightLayout = device.createBindGroupLayout({
             entries: [{ binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform", hasDynamicOffset: true } }],
@@ -138,11 +115,16 @@ export class OcclusionCounters {
         return this.device.createPipelineLayout({ bindGroupLayouts: [guest, this.weightLayout] });
     }
 
+    /** Whether the total of an interval is running. */
+    has(id: number): boolean {
+        return this.slots.has(id);
+    }
+
     private takeSlot(id: number): number {
         const held = this.slots.get(id);
         if (held !== undefined) return held;
         const slot = this.slotUsed.indexOf(0);
-        if (slot < 0) throw new Error("D3D9 occlusion totals are exhausted");
+        if (slot < 0) throw new Error("occlusion totals are exhausted");
         this.slotUsed[slot] = 1;
         this.slots.set(id, slot);
         return slot;
@@ -152,8 +134,9 @@ export class OcclusionCounters {
      *  the render pass) and returns the attachments it needs. */
     open(encoder: GPUCommandEncoder, plan: OcclusionPlan, width: number, height: number, sampleCount: number): GPURenderPassColorAttachment[] {
         const fresh: number[] = [];
-        for (const { id, carried } of plan.intervals) {
-            const running = carried && this.slots.has(id);
+        for (const { id, carried, ended } of plan.intervals) {
+            if (ended) this.ended.push(id);
+            const running = carried && this.has(id);
             const slot = this.takeSlot(id);
             if (!running) fresh.push(slot);
         }
@@ -165,13 +148,15 @@ export class OcclusionCounters {
             from = to;
         }
         this.ensureTextures(plan.targets, width, height, sampleCount);
-        this.ensureWeights(plan.steps + 1);
+        const buffers = this.buffers[this.passes] ??= this.createBuffers();
+        this.passes++;
+        this.ensureWeights(buffers, plan.steps + 1);
         const used = (plan.steps * WEIGHTS_STRIDE) / 4 + MAX_COUNTER_TARGETS;
         this.weightWords.fill(0, 0, used);
         for (const field of plan.fields) this.weightWords[(field.step * WEIGHTS_STRIDE) / 4 + field.target] = 2 ** field.shift;
-        if (plan.targets > 0) this.device.queue.writeBuffer(this.weightBuffer!, 0, this.weightWords, 0, used);
+        if (plan.targets > 0) this.device.queue.writeBuffer(buffers.weights!, 0, this.weightWords, 0, used);
         const views = this.views.slice(0, plan.targets);
-        this.pass = { plan, views, width, height, sampleCount, step: 0 };
+        this.pass = { plan, buffers, views, width, height, sampleCount, step: 0 };
         return views.map((view) => ({ view, loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } }));
     }
 
@@ -180,28 +165,31 @@ export class OcclusionCounters {
         this.pass!.step++;
     }
 
+    /** Give the next draws, made with pipelines over weightLayout, their weights. */
+    bindWeights(renderPass: GPURenderPassEncoder): void {
+        const { step, buffers } = this.pass!;
+        buffers.weightGroup ??= this.device.createBindGroup({
+            layout: this.weightLayout,
+            entries: [{ binding: 0, resource: { buffer: buffers.weights!, size: MAX_COUNTER_TARGETS * 4 } }],
+        });
+        renderPass.setBindGroup(this.weightsGroup, buffers.weightGroup, [step * WEIGHTS_STRIDE]);
+    }
+
     /** Give the next draws, made with counting pipeline `pipeline`, their weights. */
     bind(renderPass: GPURenderPassEncoder, pipeline: GPURenderPipeline, implicitLayout: boolean): void {
-        const step = this.pass!.step;
-        if (!implicitLayout) {
-            this.weightGroup ??= this.device.createBindGroup({
-                layout: this.weightLayout,
-                entries: [{ binding: 0, resource: { buffer: this.weightBuffer!, size: MAX_COUNTER_TARGETS * 4 } }],
-            });
-            renderPass.setBindGroup(COUNTER_WEIGHTS_GROUP, this.weightGroup, [step * WEIGHTS_STRIDE]);
-            return;
-        }
-        let groups = this.ownWeightGroups.get(pipeline);
-        if (!groups) this.ownWeightGroups.set(pipeline, groups = []);
-        renderPass.setBindGroup(COUNTER_WEIGHTS_GROUP, groups[step] ??= this.device.createBindGroup({
-            layout: pipeline.getBindGroupLayout(COUNTER_WEIGHTS_GROUP),
-            entries: [{ binding: 0, resource: { buffer: this.weightBuffer!, offset: step * WEIGHTS_STRIDE, size: MAX_COUNTER_TARGETS * 4 } }],
+        if (!implicitLayout) { this.bindWeights(renderPass); return; }
+        const { step, buffers } = this.pass!;
+        let groups = buffers.ownWeightGroups.get(pipeline);
+        if (!groups) buffers.ownWeightGroups.set(pipeline, groups = []);
+        renderPass.setBindGroup(this.weightsGroup, groups[step] ??= this.device.createBindGroup({
+            layout: pipeline.getBindGroupLayout(this.weightsGroup),
+            entries: [{ binding: 0, resource: { buffer: buffers.weights!, offset: step * WEIGHTS_STRIDE, size: MAX_COUNTER_TARGETS * 4 } }],
         }));
     }
 
     /** After the render pass: add the attachments to the totals. */
     reduce(encoder: GPUCommandEncoder): void {
-        const { plan, views, width, height, sampleCount } = this.pass!;
+        const { plan, buffers: { params }, views, width, height, sampleCount } = this.pass!;
         if (plan.targets === 0) return;
         const words = this.paramWords;
         let links = 0;
@@ -219,7 +207,7 @@ export class OcclusionCounters {
             }
         });
         words[8] = links;
-        this.device.queue.writeBuffer(this.params, 0, words, 0, LINK_WORDS + links * 4);
+        this.device.queue.writeBuffer(params, 0, words, 0, LINK_WORDS + links * 4);
         const pipeline = this.reduction(sampleCount, plan.targets);
         const compute = encoder.beginComputePass();
         compute.setPipeline(pipeline);
@@ -227,7 +215,7 @@ export class OcclusionCounters {
             layout: pipeline.getBindGroupLayout(0),
             entries: [
                 { binding: 0, resource: { buffer: this.totals } },
-                { binding: 1, resource: { buffer: this.params } },
+                { binding: 1, resource: { buffer: params } },
                 ...views.map((view, t) => ({ binding: 2 + t, resource: view })),
             ],
         }));
@@ -244,10 +232,12 @@ export class OcclusionCounters {
         },
     };
 
-    /** The pass is submitted: the totals of the intervals that ended in it are copied. A later
+    /** The passes are submitted: the totals of the intervals that ended in them are copied. A later
      *  owner of a slot zeroes it in a later submission. */
     close(): void {
-        for (const { id, ended } of this.pass?.plan.intervals ?? []) if (ended) this.retire(id);
+        for (const id of this.ended) this.retire(id);
+        for (const texture of this.dropped) texture.destroy();
+        this.ended.length = this.dropped.length = this.passes = 0;
         this.pass = null;
     }
 
@@ -281,7 +271,7 @@ export class OcclusionCounters {
         if (have && (have.width !== width || have.height !== height || have.sampleCount !== sampleCount)) this.dropTextures();
         while (this.textures.length < targets) {
             const texture = this.device.createTexture({
-                label: "D3D9 occlusion counter", size: [width, height], format: "r32float", sampleCount,
+                label: "occlusion counter", size: [width, height], format: "r32float", sampleCount,
                 usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
             });
             this.textures.push(texture);
@@ -289,34 +279,39 @@ export class OcclusionCounters {
         }
     }
 
-    /** Earlier uses are all in submitted command buffers: destroy() waits for them. */
+    /** An earlier pass of this submission may use them. */
     private dropTextures(): void {
-        for (const texture of this.textures) texture.destroy();
+        this.dropped.push(...this.textures);
         this.textures = [];
         this.views = [];
     }
 
-    private ensureWeights(steps: number): void {
-        if (this.weightBuffer && this.weightWords.length >= steps * WEIGHTS_STRIDE / 4) return;
+    private createBuffers(): PassBuffers {
+        const params = this.device.createBuffer({ label: "occlusion fields", size: PARAMS_WORDS * 4, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+        return { params, weights: null, weightGroup: null, ownWeightGroups: new WeakMap() };
+    }
+
+    private ensureWeights(buffers: PassBuffers, steps: number): void {
         const size = 2 ** Math.ceil(Math.log2(Math.max(steps, 64))) * WEIGHTS_STRIDE;
-        this.weightBuffer?.destroy();
-        this.weightBuffer = this.device.createBuffer({
-            label: "D3D9 occlusion weights", size, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-        });
-        this.weightWords = new Float32Array(size / 4);
-        this.weightGroup = null;
-        this.ownWeightGroups = new WeakMap();
+        if (this.weightWords.length < size / 4) this.weightWords = new Float32Array(size / 4);
+        if (buffers.weights && buffers.weights.size >= size) return;
+        buffers.weights?.destroy();
+        buffers.weights = this.device.createBuffer({ label: "occlusion weights", size, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+        buffers.weightGroup = null;
+        buffers.ownWeightGroups = new WeakMap();
     }
 
     destroy(): void {
         this.dropTextures();
+        this.close();
         this.totals.destroy();
-        this.params.destroy();
-        this.weightBuffer?.destroy();
-        this.weightBuffer = null;
+        for (const { params, weights } of this.buffers) {
+            params.destroy();
+            weights?.destroy();
+        }
+        this.buffers.length = 0;
         this.weightWords = new Float32Array(0);
         this.slots.clear();
         this.slotUsed.fill(0);
-        this.pass = null;
     }
 }

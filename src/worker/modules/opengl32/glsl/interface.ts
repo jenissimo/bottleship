@@ -9,6 +9,8 @@ export const STAGE_BIT: Readonly<Record<ShaderStage, number>> = { vertex: 1, fra
 /** Bind groups and fixed bindings of every generated module. */
 export const BIND_GROUP_UNIFORMS = 0;
 export const BIND_GROUP_TEXTURES = 1;
+/** What a draw adds to the counters of occlusion queries, in pipelines that have them. */
+export const BIND_GROUP_COUNTERS = 2;
 export const BINDING_DRIVER = 0;
 export const BINDING_DEFAULT_BLOCK = 1;
 export const BINDING_FIRST_BLOCK = 2;

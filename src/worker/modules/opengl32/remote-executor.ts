@@ -4,6 +4,7 @@ import type { ReadbackRect } from "../../backends/webgpu/opengl/opengl-readback"
 import type { GLWorkExecutorAudit } from "./work-digest";
 import { CMD_I32, CMD_F32, type OpenGLContext } from "./context";
 import type { GLFramePacket } from "./frame-data";
+import { noSamples } from "./queries";
 import { isPatch } from "./texture-changes";
 import { forgetTextures, snapshotTexture, type GLTextureObject } from "./texture-object";
 import { repaintLocalOpenGLSlot, replayOpenGLPacket, type OpenGLPacket, type OpenGLFrameReply } from "./render-packets";
@@ -27,8 +28,10 @@ export function createOpenGLExecutor(ctx: OpenGLContext, backend: WebGPUBackend)
 export function connectExecutor(ctx: OpenGLContext, executor: OpenGLRemoteExecutor | OpenGLBackendExecutor): void {
     executor.onObjectsLost = () => ctx.frame.forget();
     executor.onTexturesLost = () => forgetTextures(ctx.textures.values());
+    executor.onQueryResults = samples => { if (samples) ctx.objects.queryAnswers.accept(samples); else ctx.objects.queryAnswers.lose(); };
     executor.onObjectsLost();
     executor.onTexturesLost();
+    executor.onQueryResults(null);
 }
 
 function chooseExecutor(ctx: OpenGLContext, backend: WebGPUBackend): OpenGLRemoteExecutor | OpenGLBackendExecutor {
@@ -65,6 +68,9 @@ export class OpenGLRemoteExecutor {
     /** Called when the renderer does not have what a frame counted on. */
     onObjectsLost: (() => void) | null = null;
     onTexturesLost: (() => void) | null = null;
+    onQueryResults: OpenGLBackendExecutor["onQueryResults"] = null;
+    /** They come when the GPU has counted, long after the reply to their frame. */
+    private queryAnswers: MessagePort | null = null;
     private readonly slot = nextSlot++;
     private readonly screen: PacketScreen;
     /** Versions of the textures that the renderer has. */
@@ -150,11 +156,19 @@ export class OpenGLRemoteExecutor {
                 : { ...change, object: change.object && ownImages(change.object) }),
         } : undefined;
         this.pendingPresentation = !present;
+        const { queries } = input;
+        let queryAnswers: MessagePort | undefined;
+        if (queries && !this.queryAnswers) {
+            const { port1, port2 } = new MessageChannel();
+            port1.onmessage = ({ data }) => this.onQueryResults?.(data as Uint32Array<ArrayBuffer>);
+            this.queryAnswers = port1;
+            transfer.push(queryAnswers = port2);
+        }
         const resetTextures = this.resetTextures;
         this.resetTextures = false;
         return this.enqueue({ type: "frame", width, height, present, audit: !!audit,
             count: commands.count, i32, f32, vertices, changed, removed, resetTextures,
-            textureChanges, programs: input.programs && ownPacket(input.programs, transfer) }, transfer).then(raw => {
+            textureChanges, programs: input.programs && ownPacket(input.programs, transfer), queries, queryAnswers }, transfer).then(raw => {
             const reply = raw as OpenGLFrameReply;
             this.renderSpace = reply.space;
             if (reply.objectsLost) this.onObjectsLost?.();
@@ -170,8 +184,16 @@ export class OpenGLRemoteExecutor {
             this.resetTextures = true;
             this.onTexturesLost?.();
             if (input.programs) this.onObjectsLost?.();
+            if (queries) this.onQueryResults?.(noSamples(queries));
+            // It may have been on its way with this frame.
+            if (queryAnswers) this.closeAnswers();
             throw error;
         });
+    }
+
+    private closeAnswers(): void {
+        this.queryAnswers?.close();
+        this.queryAnswers = null;
     }
 
     readTexture(id: number, index: number, part?: ReadbackRect): Promise<Uint8Array | null> {
@@ -199,6 +221,8 @@ export class OpenGLRemoteExecutor {
         this.destroyed = true;
         this.screen.destroy();
         this.textures.clear();
+        this.closeAnswers();
+        this.onQueryResults?.(null);
         void this.enqueue({ type: "drop" }).catch(error =>
             Logger.warn(LogCategory.SYSTEM, `OpenGL drop: ${String(error)}`));
     }

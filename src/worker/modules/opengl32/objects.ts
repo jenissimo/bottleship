@@ -12,6 +12,7 @@ import { WINDOW_TARGET, type GLAttachment, type GLDrawTarget } from "./draw-targ
 import type { GLExecutable } from "./uniforms";
 import type { ShaderUnit } from "./glsl";
 import type { GLBufferCopy } from "./frame-data";
+import { GLQueryAnswers, type GLQuery } from "./queries";
 import type { GLTextureObject } from "./texture-object";
 
 export interface GLBuffer {
@@ -167,6 +168,10 @@ export interface GLObjects {
     readonly assembly: GLAssembly;
     /** Nothing but names: a fence is signalled from the start. */
     readonly fences: GLNames<never>;
+    readonly queries: GLNames<GLQuery>;
+    /** Its name may be deleted by now. */
+    activeQuery: GLQuery | null;
+    readonly queryAnswers: GLQueryAnswers;
     readonly framebuffers: GLNames<GLFramebuffer>;
     readonly defaultFramebuffer: GLFramebuffer;
     drawFramebuffer: GLFramebuffer;
@@ -224,6 +229,9 @@ export function createGLObjects(): GLObjects {
         program: null,
         assembly: createGLAssembly(),
         fences: new GLNames(),
+        queries: new GLNames(),
+        activeQuery: null,
+        queryAnswers: new GLQueryAnswers(),
         framebuffers: new GLNames(),
         defaultFramebuffer,
         drawFramebuffer: defaultFramebuffer,

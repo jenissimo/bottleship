@@ -25,13 +25,14 @@ export const OPENGL_FUNCTIONS: Readonly<Record<number, Readonly<Record<string, s
         "uip": "glFogCoordPointer",
     },
     15: {
-        "uu": "glBindBuffer",
-        "ip": "glDeleteBuffers glGenBuffers",
-        "u=": "glIsBuffer glUnmapBuffer",
+        "u": "glEndQuery",
+        "uu": "glBindBuffer glBeginQuery",
+        "ip": "glDeleteBuffers glGenBuffers glDeleteQueries glGenQueries",
+        "u=": "glIsBuffer glUnmapBuffer glIsQuery",
         "uipu": "glBufferData",
         "uiip": "glBufferSubData glGetBufferSubData",
         "uu=": "glMapBuffer",
-        "uup": "glGetBufferParameteriv glGetBufferPointerv",
+        "uup": "glGetBufferParameteriv glGetBufferPointerv glGetQueryiv glGetQueryObjectiv glGetQueryObjectuiv",
     },
     20: {
         "=": "glCreateProgram",
