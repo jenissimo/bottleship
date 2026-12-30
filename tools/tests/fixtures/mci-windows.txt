@@ -1,0 +1,1167 @@
+== mpegvideo, waveaudio, sequencer
+# mp3 without open
+play song.mp3 -> 0 ""
+status song.mp3 mode -> 0 "playing"
+play song.mp3 wait from 9000
+play song.mp3 notify -> 300 ""
+sleep 300
+stop song.mp3 -> 0 ""
+close song.mp3 -> 263 ""
+play short.wav wait
+play short.wav notify -> 300 ""
+sleep 1500
+play nothing.mp3 -> 275 ""
+play text.txt -> 263 ""
+play broken.wav -> 296 ""
+play broken.mp3 -> 277 ""
+# open
+open song.mp3 alias s -> 0 "1"
+open song.mp3 alias s -> 289 ""
+open song.mp3 -> 0 "2"
+open song.mp3 -> 265 ""
+open song.mp3 alias other -> 0 "3"
+open nothing.mp3 alias n -> 275 ""
+open broken.mp3 alias n -> 277 ""
+open broken.wav alias n -> 296 ""
+open text.txt alias n -> 263 ""
+open song.mp3 type nosuch alias n -> 263 ""
+open song.mp3 type waveaudio alias n -> 296 ""
+open song.mp3 type mpegvideo alias s2 -> 0 "4"
+open song.mp3 type mpegvideo alias s2 -> 289 ""
+close s2 -> 0 ""
+close other -> 0 ""
+close song.mp3 -> 0 ""
+# status of an mp3
+status s mode -> 0 "stopped"
+status s length -> 0 "10425"
+status s position -> 0 "0"
+status s start position -> 0 "0"
+status s time format -> 0 "milliseconds"
+status s ready -> 0 "true"
+status s media present -> 0 "true"
+status s number of tracks -> 0 "1"
+status s current track -> 0 "1"
+status s volume -> 0 "1000"
+status s speed -> 0 "1000"
+status s nosuch -> 290 ""
+status s -> 273 ""
+status s length track 1 -> 0 "10425"
+set s time format ms -> 0 ""
+set s time format milliseconds -> 0 ""
+set s time format frames -> 274 ""
+status s time format -> 0 "milliseconds"
+status s length -> 0 "10425"
+set s time format tmsf -> 290 ""
+set s time format bytes -> 274 ""
+set s time format samples -> 290 ""
+set s time format ms -> 0 ""
+set s nosuch -> 259 ""
+set s -> 274 ""
+capability s device type -> 0 "digitalvideo"
+capability s has audio -> 0 "true"
+capability s has video -> 0 "true"
+capability s can play -> 0 "true"
+capability s can record -> 0 "false"
+capability s can save -> 0 "false"
+capability s can eject -> 0 "false"
+capability s uses files -> 0 "true"
+capability s compound device -> 0 "true"
+capability s nosuch -> 290 ""
+capability s -> 273 ""
+# notify
+play s notify -> 0 ""
+status s mode -> 0 "playing"
+pause s notify -> 0 "" | 2 1 | 1 1
+status s mode -> 0 "paused"
+resume s notify -> 0 "" | 1 1
+seek s to 1000 notify -> 0 "" | 1 1
+status s mode -> 0 "stopped"
+status s position -> 0 "1000"
+set s time format ms notify -> 0 "" | 1 1
+status s length notify -> 0 "10425" | 1 1
+play s from 2000 to 2300 notify -> 0 ""
+sleep 900 | 1 1
+status s mode -> 0 "stopped"
+status s position -> 0 "2300"
+play s from 1000 notify -> 0 ""
+play s notify -> 0 "" | 2 1
+play s -> 0 ""
+play s notify -> 0 "" | 2 1
+stop s notify -> 0 "" | 4 1 | 1 1
+stop s -> 0 ""
+play s from 1000 to 500 -> 0 ""
+play s from 999999 -> 282 ""
+play s to 999999 -> 282 ""
+play s from 10x -> 270 ""
+play s from -> 270 ""
+play s sideways -> 259 ""
+seek s to 999999 -> 282 ""
+seek s to start -> 0 ""
+seek s to end -> 0 ""
+status s position -> 0 "10425"
+play s notify -> 0 "" | 1 1
+sleep 200
+status s mode -> 0 "stopped"
+seek s -> 273 ""
+seek s to -> 270 ""
+setaudio s volume to 500 -> 0 ""
+status s volume
+setaudio s volume to 1001 -> 282 ""
+setaudio s off -> 0 ""
+setaudio s on -> 0 ""
+setaudio s nosuch -> 290 ""
+play s repeat from 0 to 200 notify -> 0 ""
+sleep 700
+status s mode -> 0 "playing"
+close s notify -> 0 "" | 4 1 | 1 1
+status s mode -> 263 ""
+# waveaudio
+open long.wav alias w -> 0 "1"
+status w mode -> 0 "stopped"
+status w length -> 0 "8000"
+status w position -> 0 "0"
+status w time format -> 0 "milliseconds"
+status w number of tracks -> 0 "1"
+status w current track -> 0 "1"
+status w volume -> 290 ""
+status w channels -> 0 "1"
+status w samplespersec -> 0 "22050"
+status w bitspersample -> 0 "16"
+status w bytespersec -> 0 "44100"
+status w alignment -> 0 "2"
+status w format tag -> 0 "pcm"
+status w input -> 0 "mapper"
+set w time format bytes -> 0 ""
+status w length -> 0 "352800"
+set w time format samples -> 0 ""
+status w length -> 0 "176400"
+status w position -> 0 "0"
+set w time format frames -> 290 ""
+set w time format ms -> 0 ""
+status w length -> 0 "8000"
+play w from 1000 to 1200 notify -> 0 ""
+sleep 600 | 1 1
+status w mode -> 0 "stopped"
+status w position -> 0 "1200"
+play w repeat -> 259 ""
+play w -> 0 ""
+pause w -> 0 ""
+status w mode -> 0 "paused"
+play w -> 0 ""
+resume w -> 0 ""
+status w mode -> 0 "playing"
+pause w -> 0 ""
+resume w -> 0 ""
+stop w -> 0 ""
+status w mode -> 0 "stopped"
+resume w -> 302 ""
+pause w -> 302 ""
+play w from 999999 -> 282 ""
+play w to 999999 -> 282 ""
+seek w to 999999 -> 282 ""
+setaudio w volume to 500 -> 261 ""
+set w audio all off -> 274 ""
+set w audio all on -> 274 ""
+set w audio left off -> 274 ""
+capability w device type -> 0 "waveaudio"
+capability w has video -> 0 "false"
+capability w can record -> 0 "true"
+capability w can save -> 0 "true"
+capability w inputs
+capability w outputs
+record w
+save w -> 0 ""
+close w -> 0 ""
+# sequencer
+open tune.mid alias m -> 0 "1"
+status m mode -> 0 "stopped"
+status m length
+status m position -> 0 "0"
+status m time format -> 0 "song pointer"
+status m tempo -> 0 "120"
+status m division type -> 0 "PPQN"
+status m number of tracks -> 0 "1"
+status m port -> 0 "mapper"
+status m current track -> 0 "1"
+set m time format ms -> 0 ""
+status m length
+set m time format song pointer -> 0 ""
+status m length
+set m time format frames -> 290 ""
+play m notify
+sleep 2600 | ?
+status m mode -> 0 "stopped"
+status m position
+set m tempo 100 -> 0 ""
+status m tempo -> 0 "100"
+capability m device type -> 0 "sequencer"
+capability m has video -> 0 "false"
+setaudio m volume to 5 -> 261 ""
+close m -> 0 ""
+# several and none
+close nothing -> 263 ""
+stop nothing -> 263 ""
+status nothing mode -> 263 ""
+nosuch s -> 261 ""
+nosuch -> 292 ""
+open -> 292 ""
+play -> 292 ""
+close -> 292 ""
+close all -> 0 ""
+stop all -> 0 ""
+play all -> 0 ""
+status all mode -> 279 ""
+open cdaudio -> 0 "1"
+status cdaudio mode -> 0 "open"
+open waveaudio alias bare -> 0 "2"
+status bare mode -> 274 ""
+status bare length -> 274 ""
+play bare -> 274 ""
+close bare -> 0 ""
+open new type waveaudio alias rec -> 0 "2"
+status rec mode -> 0 "stopped"
+status rec length -> 0 "0"
+close rec -> 0 ""
+open waveaudio!short.wav alias bang -> 0 "2"
+status bang length -> 0 "1000"
+close bang -> 0 ""
+open mpegvideo!song.mp3 alias bang -> 0 "2"
+status bang length -> 0 "10425"
+close bang -> 0 ""
+open sequencer!tune.mid alias bang -> 0 "2"
+status bang length
+close bang -> 0 ""
+open "song.mp3" type mpegvideo alias "q q" -> 0 "2"
+status "q q" mode -> 0 "stopped"
+play "q q -> 294 ""
+close "q q" -> 0 ""
+open song.mp3 alias s wait -> 0 "2"
+break s on 65 -> 0 ""
+break s off -> 0 ""
+info s product -> 0 "DirectShow"
+info s file -> 0 "song.mp3"
+sysinfo all quantity open -> 0 "2"
+sysinfo all quantity -> 0 "5"
+sysinfo all name 1 open -> 0 "cdaudio"
+sysinfo mpegvideo quantity open -> 287 ""
+sysinfo s installname -> 0 "MPEGVideo"
+close s -> 0 ""
+sysinfo all quantity open -> 0 "1"
+id nothing -> 0
+# twice by name
+open short.wav -> 0 "2"
+status short.wav mode -> 0 "stopped"
+id short.wav -> 2
+open short.wav -> 265 ""
+close short.wav -> 0 ""
+id short.wav -> 0
+== notifications, sequencer, avivideo
+# mpegvideo: what happens to a waiting notification
+open song.mp3 alias s -> 0 "1"
+play s from 1000 to 9000 notify -> 0 ""
+play s -> 0 "" | 4 1
+sleep 100
+stop s -> 0 ""
+play s notify -> 0 ""
+seek s to 2000 -> 0 "" | 4 1
+status s mode -> 0 "stopped"
+play s notify -> 0 ""
+pause s -> 0 ""
+status s mode -> 0 "paused"
+stop s -> 0 "" | 4 1
+play s to 2500 notify -> 0 ""
+play s from 2400 -> 0 "" | 4 1
+sleep 600
+status s mode -> 0 "playing"
+play s notify -> 0 ""
+close s -> 0 "" | 4 1
+sleep 100
+# waveaudio
+open long.wav alias w -> 0 "1"
+play w notify -> 0 ""
+pause w notify -> 0 "" | 2 1 | 1 1
+resume w notify -> 0 "" | 1 1
+sleep 100
+play w notify -> 0 ""
+play w -> 0 ""
+sleep 100
+stop w notify -> 0 "" | 4 1 | 1 1
+stop w -> 0 ""
+play w notify -> 0 ""
+seek w to 1000 notify -> 0 "" | 4 1 | 1 1
+status w position -> 0 "1000"
+status w mode -> 0 "stopped"
+play w notify -> 0 ""
+pause w -> 0 ""
+status w mode -> 0 "paused"
+stop w -> 0 "" | 4 1
+play w from 7900 notify -> 0 ""
+sleep 500 | 1 1
+status w position -> 0 "8000"
+status w mode -> 0 "stopped"
+play w notify -> 0 "" | 1 1
+sleep 100
+play w from 500 to 400 -> 282 ""
+play w from 0 to 100 wait -> 0 ""
+play w from 0 to 100 wait notify -> 0 "" | 1 1
+pause w -> 302 ""
+resume w -> 302 ""
+stop w notify -> 0 "" | 1 1
+status w length notify -> 0 "8000" | 1 1
+set w time format ms notify -> 0 "" | 1 1
+close w notify -> 0 "" | 1 1
+# sequencer
+open tune.mid alias m -> 0 "1"
+status m time format -> 0 "song pointer"
+status m length -> 0 "16"
+status m position -> 0 "0"
+set m time format ms -> 0 ""
+status m length -> 0 "2000"
+status m position -> 0 "0"
+play m from 0 to 500 notify
+sleep 900 | ?
+status m position
+play m notify
+sleep 100
+pause m notify -> 0 "" | 4 1 | 1 1
+status m mode -> 0 "paused"
+resume m -> 274 ""
+play m notify -> 0 ""
+play m -> 0 ""
+stop m -> 0 "" | 4 1
+seek m to 1000 -> 0 ""
+status m position -> 0 "1000"
+seek m to start -> 0 ""
+seek m to end -> 0 ""
+status m position -> 0 "2000"
+play m notify -> 0 "" | 1 1
+sleep 200
+status m mode -> 0 "stopped"
+play m from 99999
+set m time format song pointer -> 0 ""
+status m length -> 0 "16"
+close m -> 0 ""
+# avi
+open film.avi alias a -> 0 "1"
+window a handle 65655
+status a mode -> 0 "stopped"
+status a length -> 0 "20"
+status a position -> 0 "0"
+status a time format -> 0 "frames"
+status a number of tracks -> 0 "1"
+status a ready -> 0 "true"
+status a media present -> 0 "true"
+status a window handle -> 0 "65655"
+status a speed -> 0 "1000"
+status a volume -> 0 "1000"
+status a nominal frame rate -> 0 "10000"
+status a video -> 0 "on"
+status a audio -> 0 "off"
+where a source -> 0 "0 0 16 8"
+where a destination
+where a window
+where a -> 273 ""
+put a destination at 1 2 30 40 -> 0 ""
+where a destination -> 0 "1 2 30 40"
+put a destination
+where a destination
+put a source at 1 1 4 4 -> 0 ""
+where a source -> 0 "1 1 4 4"
+put a destination at 1 2 -> 270 ""
+put a window at 0 0 50 60 -> 0 ""
+set a time format ms -> 0 ""
+status a length -> 0 "2000"
+set a time format frames -> 0 ""
+seek a to 5 -> 0 ""
+status a position -> 0 "5"
+seek a to 99 -> 282 ""
+play a from 2 to 4 notify -> 0 ""
+sleep 600 | 1 1
+status a position -> 0 "4"
+status a mode -> 0 "stopped"
+play a notify -> 0 ""
+pause a notify | ? | ?
+status a mode
+resume a -> 0 ""
+stop a
+step a by 2 -> 0 ""
+status a position -> 0 "7"
+cue a -> 0 ""
+realize a normal -> 0 ""
+realize a background -> 0 ""
+update a hdc 0 -> 0 ""
+set a video off -> 0 ""
+set a video on -> 0 ""
+set a audio off -> 290 ""
+setaudio a volume to 500 -> 274 ""
+window a text "hello" -> 0 ""
+window a state hide -> 0 ""
+window a handle default -> 0 ""
+window a handle 65655
+info a product
+info a file
+info a version -> 0 "1.1"
+info a window text
+capability a device type -> 0 "digitalvideo"
+capability a has video -> 0 "true"
+capability a can stretch -> 0 "true"
+capability a windows -> 274 ""
+capability a uses palettes -> 0 "true"
+play a repeat -> 0 ""
+sleep 200
+stop a -> 0 ""
+play a from 10 to 5 -> 0 ""
+play a reverse -> 0 ""
+play a fullscreen test -> 0 ""
+close a -> 0 ""
+open film.avi type mpegvideo alias q
+status q time format -> 0 "frames"
+status q length -> 0 "20"
+where q source -> 0 "0 0 16 8"
+close q -> 0 ""
+open avivideo alias av -> 0 "1"
+status av mode -> 274 ""
+close av -> 0 ""
+open film.avi alias a style popup -> 0 "1"
+close a -> 0 ""
+open film.avi alias a parent 65655 style child
+status a window handle
+close a -> 0 ""
+open film.avi alias a nosuch -> 259 ""
+# numeric
+open song.mp3 alias s -> 0 "1"
+cmd s 0x814 0x100 0 -> 274 [0 0 0 0 0]
+cmd s 0x814 0 0 -> 273 [0 0 0 0 0]
+cmd s 0x814 0x100 0 -> 274 [0 0 0 0 0]
+cmd s 0x814 0x110 0 1
+cmd s 0x814 0x110 0 7 -> 284 [0 7 0 0 0]
+cmd s 0x814 0x110 0 1
+cmd s 0x80b 0x100 0 4 -> 0 [520 4 0 0 0]
+cmd s 0x80b 0x100 0 99 -> 274 [0 99 0 0 0]
+cmd s 0x80d 0x400 0 -> 0 [0 0 0 0 0]
+cmd s 0x80d 0x400 3 -> 274 [3 0 0 0 0]
+cmd s 0x80d 0x400 10 -> 274 [10 0 0 0 0]
+cmd s 0x80d 0x401 0 -> 0 [0 0 0 0 0] | 1 1
+cmd s 0x80d 0 -> 274 [0 0 0 0 0]
+cmd s 0x807 0 -> 273 [0 0 0 0 0]
+cmd s 0x807 0x300 -> 284 [0 0 0 0 0]
+cmd s 0x807 8 3000 -> 0 [3000 0 0 0 0]
+cmd s 0x807 9 3000 -> 0 [3000 0 0 0 0] | 1 1
+== structures and words
+# numeric
+open song.mp3 alias s -> 0 "1"
+cmd s 0x814 0x100 0 -> 274 [0 0 0 0 0]
+cmd s 0x814 0 0 -> 273 [0 0 0 0 0]
+cmd s 0x814 0x100 0 -> 274 [0 0 0 0 0]
+cmd s 0x814 0x110 0 1
+cmd s 0x814 0x110 0 7 -> 284 [0 7 0 0 0]
+cmd s 0x814 0x110 0 1
+cmd s 0x80b 0x100 0 4 -> 0 [520 4 0 0 0]
+cmd s 0x80b 0x100 0 99 -> 274 [0 99 0 0 0]
+cmd s 0x80d 0x400 0 -> 0 [0 0 0 0 0]
+cmd s 0x80d 0x400 3 -> 274 [3 0 0 0 0]
+cmd s 0x80d 0x400 10 -> 274 [10 0 0 0 0]
+cmd s 0x80d 0x401 0 -> 0 [0 0 0 0 0] | 1 1
+cmd s 0x80d 0 -> 274 [0 0 0 0 0]
+cmd s 0x807 0 -> 273 [0 0 0 0 0]
+cmd s 0x807 0x300 -> 284 [0 0 0 0 0]
+cmd s 0x807 8 3000 -> 0 [3000 0 0 0 0]
+cmd s 0x807 9 3000 -> 0 [3000 0 0 0 0] | 1 1
+cmd s 0x806 0 0 -> 0 [0 0 0 0 0]
+cmd s 0x808 0 0 -> 0 [0 0 0 0 0]
+cmd s 0x809 1 -> 0 [0 0 0 0 0] | 1 1
+cmd s 0x9999 0 -> 0 [0 0 0 0 0]
+cmd s 0x842 0 -> 273 [0 0 0 0 0]
+cmd s 0x80e 0 -> 274 [0 0 0 0 0]
+cmd s 0x811 0x100 65 -> 0 [65 0 0 0 0]
+cmd 777 0x806 0 -> 257 [0 0 0 0 0]
+cmd 0 0x806 0 -> 257 [0 0 0 0 0]
+cmd s 0x873 0x1800000 0x4002 300 -> 0 [16386 300 0 0 0]
+cmd s 0x814 0x100 0 -> 274 [0 0 0 0 0]
+cmd s 0x804 1 -> 0 [0 0 0 0 0] | 1 1
+open film.avi alias a -> 0 "1"
+window a handle 65655
+cmd a 0x842 0x60000 3 4 50 60 -> 284 [3 4 50 60 0]
+cmd a 0x843 0x20000 0 0 0 0 -> 0 [0 0 16 8 0]
+cmd a 0x843 0x10000 0 0 0 0 -> 273 [0 0 0 0 0]
+where a destination
+cmd a 0x814 0x100 0 -> 274 [0 0 0 0 0]
+cmd a 0x814 0x100 0 -> 274 [0 0 0 0 0]
+cmd a 0x814 0x100 0 -> 274 [0 0 0 0 0]
+cmd a 0x80b 0x100 0 4 -> 0 [520 4 0 0 0]
+cmd a 0x808 0 0 -> 0 [0 0 0 0 0]
+cmd a 0x804 0 0 -> 0 [0 0 0 0 0]
+open long.wav alias w -> 0 "1"
+cmd w 0x80d 0x400 8 -> 0 [8 0 0 0 0]
+cmd w 0x80d 0x400 9 -> 0 [9 0 0 0 0]
+cmd w 0x814 0x100 0 -> 274 [0 0 0 0 0]
+cmd w 0x80d 0x400 0 -> 0 [0 0 0 0 0]
+cmd w 0x809 0 0 -> 302 [0 0 0 0 0]
+cmd w 0x855 0 0 -> 302 [0 0 0 0 0]
+cmd w 0x808 0 0 -> 0 [0 0 0 0 0]
+cmd w 0x814 0x100 0 -> 274 [0 0 0 0 0]
+cmd w 0x814 0x100 0 -> 274 [0 0 0 0 0]
+close all# reuse -> 263 ""
+open song.mp3 alias s -> 0 "2"
+play s from 100 -> 0 ""
+sleep 100
+play s to 300 notify -> 0 ""
+sleep 600 | 1 2
+status s mode -> 0 "stopped"
+play s from 0 to 0 notify -> 0 "" | 1 2
+pause s -> 0 ""
+status s mode -> 0 "paused"
+resume s -> 0 ""
+status s mode
+play s -> 0 ""
+pause s -> 0 ""
+play s -> 0 ""
+status s mode -> 0 "playing"
+pause s -> 0 ""
+seek s to 500 -> 0 ""
+status s mode -> 0 "stopped"
+status s position -> 0 "500"
+resume s -> 0 ""
+status s mode -> 0 "playing"
+set s time format 0 -> 0 ""
+set s time format 10 -> 274 ""
+set s audio off -> 290 ""
+set s audio left on -> 0 ""
+set s audio -> 312 ""
+set s audio on -> 290 ""
+set s door open -> 274 ""
+close s -> 0 ""
+close all -> 0 ""
+open cdaudio alias cd -> 0 "1"
+status cd media present -> 0 "false"
+status cd number of tracks -> 262 ""
+status cd time format -> 0 "msf"
+status cd length -> 262 ""
+status cd mode -> 0 "open"
+status cd ready -> 0 "false"
+play cd from 1 -> 262 ""
+play cd -> 262 ""
+pause cd -> 262 ""
+stop cd -> 262 ""
+seek cd to 1 -> 262 ""
+set cd time format tmsf -> 0 ""
+set cd time format frames -> 290 ""
+set cd time format 10 -> 0 ""
+status cd time format -> 0 "tmsf"
+status cd type track 1 -> 262 ""
+status cd length track 1 -> 262 ""
+set cd door open
+capability cd device type -> 0 "cdaudio"
+capability cd has video -> 0 "false"
+capability cd uses files -> 0 "false"
+info cd product
+info cd identity -> 262 ""
+close cd -> 0 ""
+open short.wav type waveaudio -> 0 "1"
+play short.wav -> 0 ""
+status short.wav mode -> 0 "playing"
+close short.wav -> 0 ""
+open "short.wav" -> 0 "1"
+close "short.wav" -> 0 ""
+open !short.wav alias d -> 275 ""
+open waveaudio! alias d -> 263 ""
+play short.wav from 100 to 300 wait
+play short.wav nosuch -> 259 ""
+pause short.wav -> 302 ""
+seek short.wav to 5 -> 0 ""
+status short.wav length -> 0 "1000"
+status song.mp3 length -> 0 "10425"
+status tune.mid length -> 0 "16"
+status film.avi length -> 0 "20"
+play film.avi window 65655 test
+stop short.wav -> 0 ""
+close short.wav
+set short.wav time format ms -> 0 ""
+capability waveaudio has video -> 0 "false"
+capability mpegvideo has video -> 0 "true"
+capability sequencer can play -> 0 "true"
+capability cdaudio can eject -> 0 "true"
+info waveaudio product -> 0 "Sound"
+status waveaudio mode -> 274 ""
+OPEN SHORT.WAV ALIAS UP -> 0 "1"
+STATUS up MODE -> 0 "stopped"
+close UP -> 0 ""
+open short.wav alias -> 269 ""
+open short.wav type -> 269 ""
+open short.wav type waveaudio type waveaudio alias x -> 295 ""
+open short.wav alias s shareable -> 274 ""
+open short.wav alias s2 shareable -> 274 ""
+close all -> 0 ""
+open short.wav alias a wait notify -> 0 "1" | 1 1
+status a length wait -> 0 "1000"
+play a to -> 270 ""
+play a from 1 from 2 -> 295 ""
+play a from 0x10 to 0x40 -> 270 ""
+play a from -1 -> 282 ""
+play a from 99999999999 -> 270 ""
+stop a wait extra -> 259 ""
+close a now -> 259 ""
+close a -> 0 ""
+== notification over notification
+# notify over notify
+open song.mp3 alias s -> 0 "1"
+play s notify -> 0 ""
+play s from 500 notify -> 0 "" | 4 1
+play s to 5000 notify -> 0 "" | 4 1
+play s to 5000 -> 0 ""
+play s to 6000 -> 0 "" | 4 1
+play s notify -> 0 ""
+break s on 65 notify -> 0 "" | 1 1
+status s mode notify -> 0 "playing" | 2 1 | 1 1
+stop s -> 0 ""
+play s notify -> 0 ""
+set s time format ms notify -> 0 "" | 2 1 | 1 1
+stop s -> 0 ""
+play s notify -> 0 ""
+resume s notify -> 0 "" | 2 1 | 1 1
+pause s -> 0 ""
+play s -> 0 ""
+stop s -> 0 ""
+play s notify -> 0 ""
+pause s -> 0 ""
+play s notify -> 0 "" | 2 1
+pause s -> 0 ""
+resume s -> 0 ""
+stop s -> 0 "" | 4 1
+status s position track 1 -> 0 "0"
+status s start position -> 0 "0"
+status s left volume -> 0 "1000"
+status s audio -> 0 "on"
+status s video -> 0 "on"
+setaudio s left off -> 0 ""
+setaudio s volume to 300 over 100 -> 0 ""
+where s source
+put s destination at 1 2 3 4 -> 346 ""
+window s handle 65655
+status s window handle -> 274 ""
+cue s -> 0 ""
+save s -> 274 ""
+record s -> 274 ""
+step s -> 274 ""
+set s time format frames wait -> 274 ""
+close s -> 0 ""
+open long.wav alias w -> 0 "1"
+play w notify -> 0 ""
+play w from 500 notify -> 0 "" | 4 1
+play w to 5000 notify -> 0 "" | 4 1
+play w to 5000 -> 0 ""
+play w to 6000 -> 0 "" | 4 1
+play w notify -> 0 ""
+status w mode notify -> 0 "playing" | 2 1 | 1 1
+stop w -> 0 ""
+play w from 500 to 500 notify -> 0 "" | 1 1
+sleep 100
+status w position track 1 -> 0 "0"
+status w start position -> 0 "0"
+set w time format bytes -> 0 ""
+seek w to 44100 -> 0 ""
+status w position -> 0 "44100"
+play w from 0 to 100 wait -> 0 ""
+status w position -> 0 "100"
+cue w -> 0 ""
+cue w output -> 0 ""
+status w level
+status w output -> 0 "mapper"
+close w -> 0 ""
+open tune.mid alias m -> 0 "1"
+set m time format ms -> 0 ""
+play m notify -> 0 ""
+play m from 500 notify -> 0 "" | 4 1
+play m to 1500 notify -> 0 "" | 4 1
+play m to 1500 -> 0 ""
+play m notify -> 0 "" | 4 1
+status m mode notify -> 0 "playing" | 2 1 | 1 1
+stop m -> 0 ""
+play m from 1900 notify -> 0 ""
+sleep 600 | 1 1
+status m mode -> 0 "stopped"
+status m position -> 0 "2000"
+play m notify -> 0 "" | 1 1
+sleep 300
+status m mode -> 0 "stopped"
+status m position -> 0 "2000"
+pause m -> 0 ""
+status m mode -> 0 "paused"
+play m -> 0 ""
+stop m -> 0 ""
+resume m -> 274 ""
+seek m to 99999 -> 282 ""
+set m port mapper -> 0 ""
+set m port none -> 0 ""
+status m slave -> 0 "file"
+status m offset -> 0 "00:00:00:00"
+set m audio all off -> 274 ""
+close m -> 0 ""
+open smpte.mid alias t -> 0 "1"
+status t time format -> 0 "milliseconds"
+status t division type
+status t length
+status t position -> 0 "0"
+set t time format ms -> 0 ""
+status t length
+set t time format song pointer -> 336 ""
+set t time format smpte 24 -> 0 ""
+status t length -> 0 "00:00:00:09"
+seek t to 0:0:1:5 -> 282 ""
+status t position -> 0 "00:00:00:00"
+seek t to 1:2:3:4:5 -> 270 ""
+seek t to 1:2:300 -> 270 ""
+status t tempo -> 0 "0"
+close t -> 0 ""
+# avi
+open film.avi -> 0 "1"
+window film.avi handle 65655
+play film.avi from 17 notify -> 0 ""
+sleep 900 | 1 1
+status film.avi position -> 0 "20"
+status film.avi mode -> 0 "stopped"
+play film.avi notify -> 0 "" | 1 1
+sleep 200
+status film.avi position -> 0 "20"
+status film.avi mode -> 0 "stopped"
+play film.avi to 3 -> 0 ""
+sleep 200
+status film.avi position
+play film.avi from 0 notify -> 0 ""
+sleep 500
+pause film.avi -> 0 ""
+sleep 100
+status film.avi mode -> 0 "paused"
+status film.avi position
+resume film.avi -> 0 ""
+sleep 100
+status film.avi mode -> 0 "playing"
+play film.avi from 2 -> 0 "" | 4 1
+sleep 300
+status film.avi mode -> 0 "playing"
+stop film.avi -> 0 ""
+status film.avi position -> 0 "5"
+play film.avi notify -> 0 ""
+play film.avi notify -> 0 "" | 2 1
+play film.avi from 1 notify -> 0 "" | 4 1
+play film.avi to 10 notify -> 0 "" | 4 1
+close film.avi -> 0 "" | 4 1
+# names
+close song.mp3 -> 263 ""
+close short.wav -> 263 ""
+close nofile.wav -> 263 ""
+stop nofile.wav -> 275 ""
+open cdaudio -> 0 "1"
+open cdaudio -> 265 ""
+open cdaudio alias other -> 291 ""
+status cdaudio mode -> 0 "open"
+close cdaudio -> 0 ""
+open cdaudio alias cd -> 0 "1"
+status cdaudio mode -> 291 ""
+close cdaudio -> 263 ""
+status cd mode -> 0 "open"
+close cd -> 0 ""
+open cdaudio shareable -> 0 "1"
+open cdaudio shareable -> 265 ""
+close cdaudio -> 0 ""
+close cdaudio -> 263 ""
+sysinfo waveaudio quantity -> 0 "1"
+sysinfo waveaudio quantity open -> 0 "0"
+sysinfo all name 1 -> 0 "AVIVideo"
+sysinfo all name 2 -> 0 "CDAudio"
+sysinfo all name 3 -> 0 "MPEGVideo"
+sysinfo all name 4 -> 0 "Sequencer"
+sysinfo all name 5 -> 0 "WaveAudio"
+sysinfo all name 6 -> 282 ""
+sysinfo all name -> 270 ""
+sysinfo all -> 273 ""
+sysinfo waveaudio installname -> 263 ""
+sysinfo waveaudio name 1 -> 0 "WaveAudio"
+sysinfo nosuch quantity -> 287 ""
+open song.mp3 alias s -> 0 "1"
+sysinfo mpegvideo name 1 open -> 287 ""
+sysinfo s name 1 open -> 287 ""
+sysinfo s quantity -> 287 ""
+cmd 4294967295 0x804 0 -> 0 [0 0 0 0 0]
+status s mode -> 263 ""
+open song.mp3 alias all -> 289 ""
+open song.mp3 alias "a b" -> 0 "1"
+status "a b" mode -> 0 "stopped"
+status a b mode -> 263 ""
+close "a b" -> 0 ""
+play "song.mp3"x -> 305 ""
+status -> 292 ""
+status song.mp3 -> 273 ""
+play song.mp3 wait from 10300
+play song.mp3 repeat from 0 to 100 -> 0 ""
+status song.mp3 mode -> 0 "playing"
+close song.mp3 -> 0 ""
+status song.mp3 mode -> 0 "stopped"
+close all
+== opening by structure
+opn 0x2000 avivideo - - -> 0 device 1
+cmd 1 0x814 0x100 0 -> 274 [0 0 0 0 0]
+cmd 1 0x814 0x100 0 -> 274 [0 0 0 0 0]
+cmd 1 0x806 1 -> 274 [0 0 0 0 0]
+cmd 1 0x804 0 -> 0 [0 0 0 0 0]
+opn 0x2200 avivideo '' -
+opn 0x2200 avivideo nofile.avi -
+opn 0x2200 avivideo text.txt -
+opn 0x2200 avivideo film.avi - -> 0 device 1
+close all -> 0 ""
+opn 0x200 - film.avi - -> 0 device 1
+status film.avi mode -> 0 "stopped"
+close all -> 0 ""
+opn 0x200 avivideo song.mp3 - -> 0 device 1
+close all -> 0 ""
+opn 0x3000 516 - - -> 0 device 1
+opn 0x3000 516 - - -> 265 device 0
+status cdaudio mode -> 0 "open"
+close all -> 0 ""
+opn 0x2000 cdaudio song.mp3 junk -> 0 device 1
+close all -> 0 ""
+opn 0x2000 waveaudio - - -> 0 device 1
+cmd 1 0x814 0x100 0 -> 274 [0 0 0 0 0]
+cmd 1 0x806 0 -> 274 [0 0 0 0 0]
+cmd 1 0x80b 0x100 0 4 -> 0 [522 4 0 0 0]
+close all -> 0 ""
+opn 0x2200 waveaudio '' - -> 0 device 1
+opn 0x2200 waveaudio long.wav - -> 0 device 2
+opn 0x2200 waveaudio long.wav - -> 265 device 0
+close all -> 0 ""
+opn 0x2600 waveaudio long.wav me -> 0 device 1
+opn 0x2600 waveaudio long.wav me -> 289 device 0
+close all -> 0 ""
+opn 0 - - - -> 273 device 0
+opn 0x200 - - - -> 263 device 0
+opn 0x2000 - - - -> 263 device 0
+opn 0x2000 nosuch - - -> 263 device 0
+opn 0x3000 522 - - -> 0 device 1
+opn 0x2200 sequencer tune.mid - -> 0 device 2
+opn 0x2200 sequencer broken.wav -
+opn 0x2200 mpegvideo film.avi - -> 0 device 3
+cmd 2 0x814 0x100 0 -> 274 [0 0 0 0 0]
+close all -> 0 ""
+open "" type avivideo alias e -> 292 ""
+open text.txt type avivideo alias e -> 296 ""
+open nofile.avi -> 275 ""
+open avivideo -> 0 "1"
+status avivideo mode -> 274 ""
+play avivideo -> 274 ""
+close avivideo -> 0 ""
+open waveaudio -> 0 "1"
+set waveaudio time format ms -> 274 ""
+stop waveaudio -> 274 ""
+capability waveaudio can play -> 0 "true"
+close waveaudio -> 0 ""
+open sequencer -> 0 "1"
+status sequencer mode -> 274 ""
+close sequencer -> 0 ""
+open mpegvideo -> 0 "1"
+status mpegvideo mode -> 274 ""
+close mpegvideo -> 0 ""
+== structures of every type
+open film.avi alias a -> 0 "1"
+window a handle 65655
+cmd a 0x842 0x50000 3 4 50 60 -> 0 [3 4 50 60 0]
+where a destination -> 0 "3 4 50 60"
+cmd a 0x843 0x40000 0 0 0 0 -> 0 [3 4 50 60 0]
+cmd a 0x842 0x30000 1 2 5 6 -> 0 [1 2 5 6 0]
+where a source -> 0 "1 2 5 6"
+cmd a 0x843 0x20000 0 0 0 0 -> 0 [1 2 5 6 0]
+cmd a 0x842 0x10000 1 2 5 6 -> 273 [1 2 5 6 0]
+cmd a 0x842 0x40000 1 2 5 6
+cmd a 0x842 0 1 2 5 6 -> 273 [1 2 5 6 0]
+cmd a 0x843 0 0 0 0 0 -> 273 [0 0 0 0 0]
+cmd a 0x80d 0x400 10 -> 274 [10 0 0 0 0]
+cmd a 0x80d 0 -> 274 [0 0 0 0 0]
+cmd a 0x9999 0 -> 0 [0 0 0 0 0]
+cmd a 0x814 0x100 0 6 -> 0 [3 6 0 0 0]
+cmd a 0x814 0x100 0 0x4001
+cmd a 0x809 0 -> 0 [0 0 0 0 0]
+status a mode
+cmd a 0x855 0 -> 0 [0 0 0 0 0]
+status a mode -> 0 "playing"
+cmd a 0x807 0 -> 273 [0 0 0 0 0]
+cmd a 0x807 0x300 -> 284 [0 0 0 0 0]
+cmd a 0x807 0x108 5 -> 284 [5 0 0 0 0]
+cmd a 0x80e 0x20000 3 -> 0 [3 0 0 0 0]
+status a position -> 0 "4"
+cmd a 0x80e 0x30000 1 -> 0 [1 0 0 0 0]
+status a position -> 0 "3"
+cmd a 0x80e 0x20000 99 -> 282 [99 0 0 0 0]
+cmd a 0x80e 0 -> 0 [0 0 0 0 0]
+status a position -> 0 "4"
+cmd a 0x806 4 99 -> 282 [99 0 0 0 0]
+cmd a 0x806 0xc 5 3 -> 0 [5 3 0 0 0]
+sleep 300
+status a position -> 0 "3"
+capability a can freeze -> 0 "false"
+put a source -> 0 ""
+put a source destination -> 284 ""
+put a -> 273 ""
+put a destination at 1 2 -3 4 -> 0 ""
+step a -> 0 ""
+step a reverse -> 0 ""
+status a frames skipped -> 0 "0"
+status a palette handle -> 0 "0"
+status a forward -> 0 "true"
+status a bitsperpel -> 0 "24"
+status a seek exactly -> 0 "on"
+status a audio stream -> 0 "0"
+status a file format -> 274 ""
+status a left volume -> 0 "1000"
+seek a to end -> 0 ""
+play a from 0 to 20 repeat -> 0 ""
+sleep 200
+status a mode -> 0 "playing"
+stop a -> 0 ""
+seek a to 7 -> 0 ""
+play a repeat -> 0 ""
+sleep 1700
+status a position
+stop a -> 0 ""
+close a -> 0 ""
+open long.wav alias w -> 0 "1"
+cmd w 0x80d 0x400 3 -> 293 [3 0 0 0 0]
+cmd w 0x80d 0 -> 273 [0 0 0 0 0]
+cmd w 0x9999 0 -> 0 [0 0 0 0 0]
+cmd w 0x807 0 -> 273 [0 0 0 0 0]
+cmd w 0x807 0x300 -> 284 [0 0 0 0 0]
+cmd w 0x814 0x100 0 0x4001 -> 0 [1 16385 0 0 0]
+cmd w 0x814 0x100 0 0x4003 -> 0 [22050 16387 0 0 0]
+cmd w 0x814 0x110 0 1 2 -> 282 [0 1 2 0 0]
+cmd w 0x814 0x100 0 0x800000 -> 0 [65535 8388608 0 0 0]
+cmd w 0x80b 0 0 0 0 -> 273 [0 0 0 0 0]
+cmd w 0x80b 0x100 0 0 0x77
+cmd w 0x842 0x50000 3 4 50 60 -> 274 [3 4 50 60 0]
+cmd w 0x843 0x50000 3 4 50 60 -> 274 [3 4 50 60 0]
+set w -> 273 ""
+set w door open -> 274 ""
+set w video on -> 274 ""
+set w channels 2 -> 302 ""
+status w channels -> 0 "1"
+status w position track 2 -> 282 ""
+status w length track 2 -> 282 ""
+close w -> 0 ""
+open tune.mid alias m -> 0 "1"
+cmd m 0x80d 0x400 3 -> 293 [3 0 0 0 0]
+cmd m 0x80d 0 -> 273 [0 0 0 0 0]
+cmd m 0x9999 0 -> 0 [0 0 0 0 0]
+cmd m 0x807 0 -> 273 [0 0 0 0 0]
+cmd m 0x807 0x300 -> 284 [0 0 0 0 0]
+set m time format smpte 24 -> 0 ""
+set m -> 273 ""
+set m tempo 0 -> 282 ""
+set m tempo 60 -> 0 ""
+set m time format ms -> 0 ""
+status m length -> 0 "2000"
+play m -> 0 ""
+play m to 1000 -> 0 ""
+seek m to 5 -> 0 ""
+status m port -> 0 "mapper"
+status m master -> 0 "none"
+set m door open -> 274 ""
+save m -> 274 ""
+close m -> 0 ""
+open song.mp3 alias s shareable -> 0 "1"
+close s -> 0 ""
+open film.avi alias s shareable -> 274 ""
+close s -> 263 ""
+open tune.mid alias s shareable -> 274 ""
+close s -> 263 ""
+open song.mp3 alias s -> 0 "1"
+cmd s 0x842 0x50000 3 4 50 60 -> 346 [3 4 50 60 0]
+cmd s 0x843 0x50000 3 4 50 60
+cmd s 0x841 0x10000 0 -> 0 [0 0 0 0 0]
+cmd s 0x814 0x100 0 0x4001 -> 274 [0 16385 0 0 0]
+cmd s 0x814 0x100 0 0x4019 -> 0 [1000 16409 0 0 0]
+cmd s 0x80d 0x1800 0 0 -> 273 [0 0 0 0 0]
+status s bitspersample -> 274 ""
+status s channels -> 290 ""
+status s samplespersec -> 274 ""
+seek s to start end -> 259 ""
+play s from 100 from 200 -> 295 ""
+close s -> 0 ""
+open cdaudio alias cd -> 0 "1"
+cmd cd 0x80d 0x400 3 -> 293 [3 0 0 0 0]
+cmd cd 0x80d 0 -> 273 [0 0 0 0 0]
+cmd cd 0x807 0 -> 262 [0 0 0 0 0]
+cmd cd 0x9999 0 -> 0 [0 0 0 0 0]
+cmd cd 0x842 0x50000 3 4 50 60 -> 274 [3 4 50 60 0]
+set cd audio all off -> 0 ""
+set cd -> 273 ""
+status cd volume -> 290 ""
+play cd from 0 sideways -> 259 ""
+setaudio cd volume to 5 -> 261 ""
+close cd -> 0 ""
+== parsing, sysinfo, windows
+# parse
+open long.wav alias w -> 0 "1"
+status w mode junk -> 290 ""
+status w junk mode -> 290 ""
+status w mode length -> 284 ""
+status w track 1 -> 273 ""
+status w start -> 273 ""
+status w track 1 length -> 0 "8000"
+status w length track -> 270 ""
+status w length track x -> 270 ""
+status w "mode" -> 290 ""
+break w on -> 270 ""
+break w -> 273 ""
+break w on 65 off -> 284 ""
+break w on 300 -> 0 ""
+set w time format -> 312 ""
+set w time format ms time format bytes -> 284 ""
+set w time format ms on -> 274 ""
+set w time  format   bytes -> 0 ""
+status w time format -> 0 "bytes"
+set w time format ms -> 0 ""
+play w from 100 to -> 270 ""
+foo w -> 261 ""
+foo nodev -> 261 ""
+status nodev -> 263 ""
+play nodev junk -> 263 ""
+play w notify notify -> 295 ""
+play w wait notify from 7990 -> 0 "" | 1 1
+capability w -> 273 ""
+info w -> 273 ""
+info w product file -> 284 ""
+info w product -> 0 "Sound"
+info w input
+info w output
+seek w to start to end -> 284 ""
+seek w start -> 259 ""
+set w output 0 -> 0 ""
+set w any output -> 0 ""
+set w format tag pcm -> 302 ""
+play w from 1,000 -> 270 ""
+PLAY W FROM 7990 WAIT -> 0 ""
+id all -> 4294967295
+id w -> 1
+id W -> 1
+room 3
+status w length -> 268 ""
+status w mode -> 0 "st"
+room 8
+status w mode -> 0 "stopped"
+room 256
+sysinfo digitalvideo quantity -> 0 "0"
+sysinfo digitalvideo name 1 -> 282 ""
+sysinfo digitalvideo name 2 -> 282 ""
+sysinfo all name 1 open -> 0 "w"
+sysinfo all name 2 open -> 282 ""
+sysinfo all installname -> 279 ""
+sysinfo w installname -> 0 "WaveAudio"
+close w -> 0 ""
+sound SystemStart
+# types
+opn 0x3000 520 - - -> 263 device 0
+close all -> 0 ""
+opn 0x3000 519 - - -> 263 device 0
+opn 0x3200 520 film.avi - -> 263 device 0
+status film.avi mode -> 0 "stopped"
+close all
+open film.avi type digitalvideo alias f -> 263 ""
+close all
+open film.avi type animation alias f -> 263 ""
+open vcr -> 263 ""
+open x type waveaudio!y alias z -> 263 ""
+# windows
+open big.avi alias b
+where b destination -> 0 "0 0 160 120"
+where b window
+where b source -> 0 "0 0 160 120"
+window b handle 65656
+where b destination -> 0 "0 0 160 120"
+where b window
+put b destination -> 0 ""
+where b destination -> 0 "0 0 400 300"
+put b window at 10 20 300 200 -> 0 ""
+where b window
+where b destination -> 0 "0 0 400 300"
+window b handle default -> 0 ""
+where b destination -> 0 "0 0 400 300"
+close b -> 0 ""
+open big.avi alias b style child parent 65656
+where b window -> 0 "10 20 160 120"
+where b destination -> 0 "0 0 160 120"
+put b window at 10 20 300 200 -> 0 ""
+where b window -> 0 "20 40 300 200"
+where b destination -> 0 "0 0 300 200"
+put b client at 5 6 200 100 -> 273 ""
+where b window -> 0 "20 40 300 200"
+where b destination -> 0 "0 0 300 200"
+put b destination at 1 2 33 44 -> 0 ""
+put b window at 0 0 320 240 -> 0 ""
+where b destination -> 0 "0 0 320 240"
+close b -> 0 ""
+open big.avi alias b parent 65656
+where b window
+where b destination -> 0 "0 0 160 120"
+put b window -> 0 ""
+where b window
+close b -> 0 ""
+open big.avi alias b style 1140850688 parent 65656
+where b window -> 0 "10 20 160 120"
+close b -> 0 ""
+# sequencer
+open tune.mid alias m -> 0 "1"
+set m time format smpte 24 -> 0 ""
+status m length -> 0 "00:00:02:00"
+set m time format smpte 25 -> 0 ""
+status m length -> 0 "00:00:02:00"
+seek m to 0:0:1:5 -> 0 ""
+status m position
+set m time format smpte 30 -> 0 ""
+status m length -> 0 "00:00:02:00"
+set m time format smpte 30 drop -> 0 ""
+status m length -> 0 "00:00:02:00"
+status m time format -> 0 "smpte 30 drop"
+set m time format ms -> 0 ""
+status m position
+play m from 1000 to 500 notify
+sleep 100
+status m position
+seek m to 500 -> 0 ""
+set m time format song pointer -> 0 ""
+status m position -> 0 "4"
+info m product
+info m file
+status m length track 1 -> 0 "16"
+status m position track 1 -> 0 "0"
+status m length track 2 -> 282 ""
+set m tempo 240 -> 0 ""
+status m length -> 0 "16"
+set m time format ms -> 0 ""
+status m length -> 0 "2000"
+status m tempo -> 0 "240"
+play m from 0 notify -> 0 ""
+sleep 600
+status m position
+sleep 700 | ?
+status m mode -> 0 "stopped"
+close m -> 0 ""
+# volume of a movie with no sound
+open song.mp3 alias s -> 0 "1"
+status s position track 1 -> 0 "0"
+set s speed 2000 -> 0 ""
+status s speed -> 0 "2000"
+play s from 0 -> 0 ""
+sleep 500
+status s position
+set s speed 0 -> 0 ""
+stop s -> 0 ""
+setaudio s right volume to 200 -> 0 ""
+status s volume -> 0 "600"
+status s left volume -> 0 "1000"
+status s right volume
+setaudio s volume to 600 -> 0 ""
+status s volume
+setaudio s off -> 0 ""
+status s audio -> 0 "off"
+status s volume -> 0 "0"
+set s audio all off -> 0 ""
+status s audio -> 0 "off"
+play s from 10425 notify | ?
+close s

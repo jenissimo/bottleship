@@ -17,7 +17,7 @@ import { virtualCd } from "../../src/worker/core/audio/virtual-cd";
 import type { ThunkImplementation } from "../../src/worker/core/thunking/thunk-dispatcher";
 
 const MMSYSERR_NOERROR = 0;
-const MCIERR_DEVICE_OPEN = 266;
+const MCIERR_DEVICE_OPEN = 265;
 const MCIERR_DUPLICATE_ALIAS = 289;
 
 const CMD_PTR = 0x100;
@@ -25,12 +25,6 @@ const NAME_PTR = 0x800;
 
 const mem = new Uint8Array(0x10000);
 let exports: Record<string, ThunkImplementation>;
-
-function readAnsiString(ptr: number, maxLen: number): string {
-    let s = "";
-    for (let i = 0; i < maxLen && mem[ptr + i]; i++) s += String.fromCharCode(mem[ptr + i]!);
-    return s;
-}
 
 function writeAnsi(ptr: number, value: string): number {
     mem.fill(0, ptr, ptr + 512);
@@ -47,12 +41,7 @@ const deviceId = (name: string): number =>
 beforeEach(() => {
     mem.fill(0);
     virtualCd().reset();
-    const mci = new WinmmMci({
-        readAnsiString,
-        writeAnsiString: () => true,
-        readWideString: () => "",
-        writeWideString: () => true,
-    });
+    const mci = new WinmmMci();
     exports = {};
     mci.registerExports(exports);
 });

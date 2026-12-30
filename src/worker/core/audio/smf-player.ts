@@ -6,6 +6,7 @@ export class SmfPlayer {
     private anchorWall = 0;
     private anchorMs = 0;
     private toMs = 0;
+    private rate = 1;
     playing = false;
     private onEnd: (() => void) | null = null;
 
@@ -13,7 +14,14 @@ export class SmfPlayer {
 
     positionAt(now: number): number {
         if (!this.playing) return this.anchorMs;
-        return Math.min(this.song.lengthMs, this.anchorMs + (now - this.anchorWall));
+        return Math.min(this.song.lengthMs, this.anchorMs + (now - this.anchorWall) * this.rate);
+    }
+
+    /** Milliseconds of the song that pass in one of the clock. */
+    setRate(now: number, rate: number): void {
+        this.anchorMs = this.positionAt(now);
+        this.anchorWall = now;
+        this.rate = rate;
     }
 
     seek(ms: number): void {
@@ -54,12 +62,12 @@ export class SmfPlayer {
 
     tick(now: number): void {
         if (!this.playing) return;
-        const position = this.anchorMs + (now - this.anchorWall);
+        const position = this.anchorMs + (now - this.anchorWall) * this.rate;
         const limit = Math.min(position, this.toMs);
         const events = this.song.events;
         while (this.next < events.length && events[this.next]!.ms <= limit) {
             const e = events[this.next++]!;
-            const at = this.anchorWall + (e.ms - this.anchorMs);
+            const at = this.anchorWall + (e.ms - this.anchorMs) / this.rate;
             if (e.sysex) this.router.systemExclusive(e.sysex);
             else this.router.shortMessage(e.message, at);
         }
