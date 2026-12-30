@@ -231,6 +231,34 @@ describe("a split device", () => {
             await expect(capture(r)).rejects.toThrow(/the depth-stencil contents.*depth read failed/);
         });
 
+        // WebGL2 has no storage buffers, and the transfer of a depth image needs one.
+        const withoutStorageBuffers = (r: Rig): void => { priv(r.gpu.limits).maxStorageBufferBindingSize = 0; };
+
+        test(`a GPU without storage buffers saves and loads without the depth contents, ${mode}`, async () => {
+            const { r, surface } = await depthRig();
+            withoutStorageBuffers(r);
+            expect(await r.call("IDirect3DDevice9_SetDepthStencilSurface", r.devicePtr, surface)).toBe(0);
+            d3d9SplitFlush();
+            expect(drawn(r).ensureStandaloneDepthSurface(surface)).not.toBeNull();
+            const first = await capture(r);
+            expect(first.saved).toMatchObject({ devices: [{ depthContents: [] }] });
+            freshWorker(r, snapshotRam(r));
+            await restoreInto(r, first.saved, first.graph);
+            expect(d3d9SplitAudit([devices.get(r.devicePtr)!]).differences).toEqual([]);
+        });
+
+        test(`a GPU without storage buffers loads a save that has depth contents, ${mode}`, async () => {
+            const { r, surface, texture } = await depthRig();
+            drawn(r).readSavestateDepth = async () => [image("surface", surface, 33, 17, 7), image("texture", texture, 24, 24, 11)];
+            const first = await capture(r);
+            expect(first.saved).toMatchObject({ devices: [{ depthContents: [{ ptr: surface }, { ptr: texture }] }] });
+            freshWorker(r, snapshotRam(r));
+            withoutStorageBuffers(r);
+            await restoreInto(r, first.saved, first.graph);
+            const again = (await capture(r)).saved as Record<string, any>;
+            expect(again.devices[0].depthContents).toEqual([]);
+        });
+
         test(`a surface released since the readback is left out, ${mode}`, async () => {
             const { r, surface } = await depthRig();
             drawn(r).readSavestateDepth = async () => [image("surface", surface + 0x40000, 33, 17, 7)];

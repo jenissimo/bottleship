@@ -4889,6 +4889,10 @@ export class D3D9Device {
         const { imageWidth, imageHeight, format, depth, stencil } = image;
         const texels = imageWidth * imageHeight;
         if (!device || depth.length !== texels || (stencil !== null && stencil.length !== texels)) return false;
+        if (!device.limits.maxStorageBufferBindingSize) {
+            Logger.log(LogCategory.D3D9, `savestate load: this GPU cannot take the ${imageWidth}x${imageHeight} depth image back; it stays empty until the guest clears it`);
+            return true;
+        }
         // The scale of the back buffer decides the size of its depth companion.
         this.backendExecutor.ensureBackbufferTarget();
         const target = this.depthImageForSeed(image, device);
@@ -9965,6 +9969,11 @@ export class D3D9Device {
         if (sources.length === 0) return [];
         const device = this.backend.getDevice();
         if (!device) throw new Error("the GPU device is lost");
+        // The transfer needs a storage buffer, and WebGL2 has none.
+        if (!device.limits.maxStorageBufferBindingSize) {
+            Logger.log(LogCategory.D3D9, `savestate: this GPU cannot read back ${sources.length} depth image(s); the save goes without them`);
+            return [];
+        }
         const out: SplitDepthImage[] = [];
         for (const { texture, ...source } of sources) {
             const { width: imageWidth, height: imageHeight, format } = texture;
