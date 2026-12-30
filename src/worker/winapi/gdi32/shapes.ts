@@ -100,7 +100,11 @@ function drawRectangle(dc: DrawingContext, place: Place): void {
     }
     const line = pen ? 1 : 0;
     if (brush) paint(dc, [left + line, top + line, right - 1, bottom - 1], paintOf(dc, brush));
-    if (pen) drawThin(dc, [rectangle(lineOf(dc, place))], pen);
+    if (!pen) return;
+    // One row or one column gets the line there and the line back.
+    if (pen.dashes ?? DASHES[pen.style] ?? (right - left < 2 || bottom - top < 2)) return drawThin(dc, [rectangle(lineOf(dc, place))], pen);
+    dc.attributes.dashPhase = 0;
+    paint(dc, [left, top, right, top + 1, left, top + 1, left + 1, bottom - 1, right - 1, top + 1, right, bottom - 1, left, bottom - 1, right, bottom], solid(pen.color));
 }
 
 type Shape = (dc: DrawingContext, ...args: number[]) => boolean | void;

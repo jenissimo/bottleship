@@ -81,9 +81,13 @@ const column = (value: number) => Math.ceil(value / UNIT - 0.5);
 
 /**
  * A line of one pixel. It has no pixel at its end, unless it left the diamond of that one, so that
- * lines can go on from each other. `pixel` gets the pixels in order with their number.
+ * lines can go on from each other. `pixel` gets the pixels in order with their number, unless
+ * `run` can take all of them at once because they are in one row or one column.
  */
-function line(x0: number, y0: number, x1: number, y1: number, bounds: Bounds, pixel: (x: number, y: number, index: number) => void): number {
+function line(
+    x0: number, y0: number, x1: number, y1: number, bounds: Bounds,
+    pixel: (x: number, y: number, index: number) => void, run?: (left: number, top: number, right: number, bottom: number) => void,
+): number {
     const steep = Math.abs(y1 - y0) > Math.abs(x1 - x0), diagonal = Math.abs(y1 - y0) === Math.abs(x1 - x0) ? Math.sign((x1 - x0) * (y1 - y0)) : 0;
     // From here on `a` is the axis along which every pixel has a step.
     const a0 = steep ? y0 : x0, b0 = steep ? x0 : y0, a1 = steep ? y1 : x1, b1 = steep ? x1 : y1, length = a1 - a0, slope = b1 - b0;
@@ -102,6 +106,11 @@ function line(x0: number, y0: number, x1: number, y1: number, bounds: Bounds, pi
     const low = steep ? bounds.top : bounds.left, high = steep ? bounds.bottom : bounds.right;
     let index = Math.max(0, step > 0 ? low - first : first - (high - 1));
     const stop = Math.min(count, step > 0 ? high - first : first - low + 1);
+    if (!slope && run) {
+        const from = first + index * step, to = first + (stop - 1) * step, a = Math.min(from, to), b = column(b0), end = Math.max(from, to) + 1;
+        if (index < stop && b >= (steep ? bounds.left : bounds.top) && b < (steep ? bounds.right : bounds.bottom)) steep ? run(b, a, b + 1, end) : run(a, b, end, b + 1);
+        return count;
+    }
     for (; index < stop; ++index) {
         const a = first + index * step, b = Math.ceil((2 * (b0 * length + (a * UNIT - a0) * slope) * step - UNIT * length * step) / (2 * UNIT * length * step));
         const x = steep ? b : a, y = steep ? a : b;
@@ -121,10 +130,11 @@ export function outline(figures: readonly Figure[], dashes: readonly number[] | 
     for (const { points, closed } of figures) {
         if (points !== figures[0]!.points) phase = 0;
         const pixel = (x: number, y: number, index: number) => add(!period || drawn[(phase + index) % period] ? lines : gaps, x, y, x + 1);
+        const run = period ? undefined : (left: number, top: number, right: number, bottom: number) => { lines.push(left, top, right, bottom); };
         for (let i = 2; i <= points.length; i += 2) {
             if (i === points.length && !closed) break;
             const next = i % points.length;
-            phase += line(points[i - 2]!, points[i - 1]!, points[next]!, points[next + 1]!, bounds, pixel);
+            phase += line(points[i - 2]!, points[i - 1]!, points[next]!, points[next + 1]!, bounds, pixel, run);
         }
     }
     return { lines, gaps, phase: period && phase % period };
