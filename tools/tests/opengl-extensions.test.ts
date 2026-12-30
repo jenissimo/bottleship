@@ -120,6 +120,7 @@ const LEFT_OUT: readonly [name: string, probe: string, missing: string][] = [
     ["GL_ARB_fragment_shader", "", "comes with GL_ARB_shader_objects"],
     ["GL_ARB_shading_language_100", "", "comes with GL_ARB_shader_objects"],
     ["GL_EXT_draw_buffers2", "glColorMaskIndexedEXT", "the older names of glColorMaski and its like"],
+    ["GL_EXT_texture3D", "glTexImage3DEXT", "the older names of glTexImage3D and its like"],
     ["GL_EXT_stencil_two_side", "glActiveStencilFaceEXT", "a test that chooses its side"],
     ["GL_ARB_point_parameters", "glPointParameterfARB", "points with a size"],
     ["GL_ARB_window_pos", "glWindowPos2fARB", "a raster position in the window"],

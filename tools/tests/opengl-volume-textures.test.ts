@@ -5,6 +5,7 @@ import * as GL from "../../src/worker/modules/opengl32/constants";
 import { scaleTexels, scaleVolume } from "../../src/worker/modules/opengl32/mipmaps";
 import { isPatch } from "../../src/worker/modules/opengl32/texture-changes";
 import { levelsInUse, mipChainOf, TextureTarget, type GLTextureObject } from "../../src/worker/modules/opengl32/texture-object";
+import { Glu32 } from "../../src/worker/modules/glu32";
 import { openGLRig } from "./helpers/opengl-rig";
 import { preserveMemBinding } from "./helpers/scoped-process-state";
 import { useWebGpuFlags } from "./helpers/scoped-globals";
@@ -177,6 +178,18 @@ describe("a line", () => {
         expect(r.error()).toBe(GL.GL_INVALID_VALUE);
         r.call("glTexImage1D", GL_TEXTURE_2D, 0, GL_RGBA, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, DATA);
         expect(r.error()).toBe(GL.GL_INVALID_ENUM);
+    });
+
+    test("gets its levels from gluBuild1DMipmaps", () => {
+        const r = rig(), glu = new Glu32(), build = (name: string, ...args: number[]) => glu.exports[name]!(null as never, r.mem, args);
+        glu.initialize({ getCurrentMemory: () => r.mem, getModule: () => ({ getContext: () => r.ctx }) } as never);
+        r.call("glBindTexture", D1, 7);
+        r.mem.set([10, 20, 40, 60], DATA);
+        expect(build("gluBuild1DMipmaps", D1, GL.GL_LUMINANCE, 4, GL.GL_LUMINANCE, GL_UNSIGNED_BYTE, DATA)).toBe(0);
+        expect([0, 1, 2].map(level => texels(r.texture(7), level))).toEqual([[10, 20, 40, 60], [15, 50], [33]]);
+        expect(build("gluBuild1DMipmaps", D1, GL.GL_LUMINANCE, 0, GL.GL_LUMINANCE, GL_UNSIGNED_BYTE, DATA)).toBe(100901);
+        build("gluBuild2DMipmaps", D1, GL.GL_LUMINANCE, 1, 1, GL.GL_LUMINANCE, GL_UNSIGNED_BYTE, DATA);
+        expect(texels(r.texture(7))).toHaveLength(4);
     });
 });
 

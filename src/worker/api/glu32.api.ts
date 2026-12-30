@@ -30,6 +30,7 @@ export const glu32Module: ModuleDescriptor = {
         glu("gluLookAt", [d("eyeX"), d("eyeY"), d("eyeZ"), d("centerX"), d("centerY"), d("centerZ"), d("upX"), d("upY"), d("upZ")]),
 
         // Texture utilities
+        glu("gluBuild1DMipmaps", [u("target"), i("internalFormat"), i("width"), u("format"), u("type"), p("data")], "u32"),
         glu("gluBuild2DMipmaps", [u("target"), i("internalFormat"), i("width"), i("height"), u("format"), u("type"), p("data")], "u32"),
         glu("gluScaleImage", [u("format"), i("wIn"), i("hIn"), u("typeIn"), p("dataIn"), i("wOut"), i("hOut"), u("typeOut"), p("dataOut")], "u32"),
 
