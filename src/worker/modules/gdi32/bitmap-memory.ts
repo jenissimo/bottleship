@@ -3,17 +3,17 @@ import { System } from "../../core/system";
 
 export interface BitmapMemory {
     /** All of it, good until something is allocated. Undefined when there is no program. */
-    bytes(): Uint8Array | undefined;
+    allBytes(): Uint8Array | undefined;
     /** Cleared memory, or 0 when there is no room. */
     allocate(size: number): number;
     release(address: number): void;
 }
 
 const i386: BitmapMemory = {
-    bytes: () => System.getInstance().process?.getCurrentMemory(),
+    allBytes: () => System.getInstance().process?.getCurrentMemory(),
     allocate(size) {
         const address = System.getInstance().process?.memory.alloc(size, "HEAP", "rw") ?? 0;
-        if (address) this.bytes()?.fill(0, address, address + size);
+        if (address) this.allBytes()?.fill(0, address, address + size);
         return address;
     },
     release(address) { System.getInstance().process?.memory.free(address); },

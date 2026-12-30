@@ -16,7 +16,7 @@ export function installWindowGdi({ imports, memory }: Win64Machine, program: Gue
     const guest: GdiGuest = withGdi(Object.create(program) as Guest);
     let all: Uint8Array | undefined;
     useBitmapMemory({
-        bytes() {
+        allBytes() {
             const { buffer } = memory.data();
             return all?.buffer === buffer ? all : all = new Uint8Array(buffer);
         },

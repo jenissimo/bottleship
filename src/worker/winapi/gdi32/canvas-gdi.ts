@@ -40,7 +40,7 @@ export function withGdi<G extends Guest>(guest: G): G & GdiGuest {
         brush: (handle, dc) => brushOf(currentGdi(), handle, dc.attributes),
         pattern(bitmap) {
             const object = SystemResourceProvider.getInstance().getUserObject(bitmap) as { type: string; bmBpp?: number; bitsPtr?: number } | undefined | null;
-            const pixels = object?.type === "BITMAP" ? resolveBitmapRgba(bitmap, bitmapMemory().bytes()) : null;
+            const pixels = object?.type === "BITMAP" ? resolveBitmapRgba(bitmap, bitmapMemory().allBytes()) : null;
             if (!pixels) return undefined;
             const { data, width, height } = pixels, colors = new Uint32Array(new Uint8Array(data.subarray(0, 4 * width * height)).buffer);
             // The table of a DIB section has the colors even where it has two of them only.

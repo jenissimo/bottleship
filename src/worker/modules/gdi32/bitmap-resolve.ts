@@ -354,7 +354,7 @@ const onePixel = { data: new Uint8ClampedArray(4), width: 1, height: 1 };
 
 /** A pixel of a DIB section as a COLORREF, undefined for any other bitmap. The program can have changed it without a call. */
 export function dibSectionPixel(hBitmap: number, x: number, y: number): number | undefined {
-    const obj = unwrapBitmapObj(hBitmap), mem = obj?.bitsPtr ? bitmapMemory().bytes() : undefined, { data } = onePixel;
+    const obj = unwrapBitmapObj(hBitmap), mem = obj?.bitsPtr ? bitmapMemory().allBytes() : undefined, { data } = onePixel;
     return mem && dibRectRgba(obj!, mem, x, y, 1, 1, false, onePixel) ? data[0]! | data[1]! << 8 | data[2]! << 16 : undefined;
 }
 
@@ -380,7 +380,7 @@ export function refreshCanvasFromDibSectionRect(
     if (!hBitmap) return false;
     const obj = unwrapBitmapObj(hBitmap);
     if (!obj || !obj.bitsPtr || !obj.dibStride) return false;
-    const mem = bitmapMemory().bytes();
+    const mem = bitmapMemory().allBytes();
     if (!mem) return false;
     const bw = obj.width ?? 0, bh = obj.height ?? 0;
     const cx = Math.max(0, x | 0), cy = Math.max(0, y | 0);
@@ -417,7 +417,7 @@ export function writeBackDibSectionRect(
     if (!obj || !obj.bitsPtr || !obj.dibStride) return;
     const bpp = obj.dibBpp ?? 32;
     if (bpp !== 32 && bpp !== 24 && bpp !== 16 && bpp !== 8 && bpp !== 4 && bpp !== 1) return;
-    const mem = bitmapMemory().bytes();
+    const mem = bitmapMemory().allBytes();
     if (!mem) return;
     const bw = obj.width ?? 0, bh = obj.height ?? 0;
     const cx = Math.max(0, x | 0), cy = Math.max(0, y | 0);
@@ -469,7 +469,7 @@ export function fillDibSectionRect(
     if (!obj || !obj.bitsPtr || !obj.dibStride) return null;
     const bpp = obj.dibBpp ?? 32, stride = obj.dibStride, bh = obj.height ?? 0;
     if (left < 0 || top < 0 || left >= right || top >= bottom || right > (obj.width ?? 0) || bottom > bh) return null;
-    const mem = bitmapMemory().bytes();
+    const mem = bitmapMemory().allBytes();
     if (!mem || obj.bitsPtr + stride * bh > mem.length) return null;
     let value = 0, stored = (b << 16) | (g << 8) | r;
     if (bpp === 16) {

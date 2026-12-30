@@ -90,7 +90,7 @@ export class CanvasDrawing implements DrawingContext {
 
     change(box: Bounds, work: (pixels: Uint32Array) => void): void {
         const { state: { hBitmap } } = this, { left, top } = box, width = box.right - left, height = box.bottom - top, targets = this.targets();
-        const memory = hBitmap ? bitmapMemory().bytes() : undefined;
+        const memory = hBitmap ? bitmapMemory().allBytes() : undefined;
         const section = memory && resolveDibSectionRectRgba(hBitmap, memory, left, top, width, height);
         const image = section ? new ImageData(asArrayBufferView(section.data), width, height) : targets[0]!.getImageData(left, top, width, height);
         work(new Uint32Array(image.data.buffer, image.data.byteOffset, width * height));

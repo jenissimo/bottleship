@@ -1647,7 +1647,7 @@ export class GDIContext {
     refreshDibSectionCanvas(hbitmap: number): { data: Uint8ClampedArray; width: number; height: number } | null {
         const userObj = SystemResourceProvider.getInstance().getUserObject(hbitmap);
         if (!userObj || userObj.type !== 'BITMAP' || !userObj.bitsPtr || !userObj.dibStride) return null;
-        const mem = bitmapMemory().bytes();
+        const mem = bitmapMemory().allBytes();
         if (!mem) return null;
         const fresh = resolveBitmapRgba(hbitmap, mem);
         if (!fresh) return null;
@@ -1698,7 +1698,7 @@ export class GDIContext {
         // the bits would shadow every later guest write.
         let seededPixels: Uint8ClampedArray | null = null;
         if (!bitmapPixelsPopulated(userObj)) {
-            const mem = bitmapMemory().bytes();
+            const mem = bitmapMemory().allBytes();
             if (mem && userObj.bitsPtr && userObj.dibStride) {
                 seededPixels = resolveBitmapRgba(hbitmap, mem)?.data ?? null;
             }

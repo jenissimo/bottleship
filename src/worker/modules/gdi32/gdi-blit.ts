@@ -46,7 +46,7 @@ function syncDibSourceDc(
 ): void {
     const hBmp = srcState?.hBitmap;
     if (!hBmp || hBmp === DEFAULT_BITMAP_HANDLE || !srcCtx) return;
-    const mem = bitmapMemory().bytes();
+    const mem = bitmapMemory().allBytes();
     const fresh = mem ? resolveDibSectionRectRgba(hBmp, mem, xSrc, ySrc, width, height, true) : null;
     if (!fresh) {
         // Nothing was converted (a mirrored blit, a rectangle off the bitmap): a canvas

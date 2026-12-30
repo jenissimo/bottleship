@@ -96,7 +96,7 @@ function drawDib({ memory }: GdiGuest, dc: DrawingContext, dib: Dib, bits: numbe
     if (!width || !height) return true;
     const left = Math.min(columns.source[0]!, columns.source[width - 1]!), top = Math.min(rows.source[0]!, rows.source[height - 1]!);
     const across = Math.abs(columns.source[width - 1]! - columns.source[0]!) + 1, down = Math.abs(rows.source[height - 1]! - rows.source[0]!) + 1;
-    let all = bitmapMemory().bytes()!, picture: DibPixels = { ...dib, opaque: true, bitsPtr: bits };
+    let all = bitmapMemory().allBytes()!, picture: DibPixels = { ...dib, opaque: true, bitsPtr: bits };
     if (dib.runs) {
         if (!memory.readable(bits, 1)) return false;
         all = decodeDibRle(all, bits, dib.width, dib.height, dib.dibBpp === 4, dib.runs.size);
