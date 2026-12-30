@@ -2254,6 +2254,7 @@ export class GDIContext {
         if (obj.type === 'PEN') {
             previousHandle = state.hPen;
             state.hPen = hgdiobj;
+            if (state.drawing) state.drawing.dashPhase = 0;
             ctx.strokeStyle = obj.data;
             return previousHandle;
         }
@@ -2311,7 +2312,7 @@ export class GDIContext {
         const brush = color === undefined ? brushOf(this, state.hBrush, state.drawing) : undefined;
         if (brush && ('picture' in brush || brush.hatch !== undefined)) {
             const drawing = new CanvasDrawing(this).at(hdc)!;
-            paint(drawing, [left, top, right, bottom], paintOf(drawing, brush), R2_COPYPEN);
+            paint(drawing, [left, top, right, bottom], paintOf(drawing, brush, true), R2_COPYPEN);
             return true;
         }
 

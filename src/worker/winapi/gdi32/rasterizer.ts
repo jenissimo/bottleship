@@ -113,27 +113,28 @@ function line(x0: number, y0: number, x1: number, y1: number, bounds: Bounds, pi
 /** Lengths in pixels of what a dashed pen draws and leaves out in turn, by its style. */
 export const DASHES: Readonly<Record<number, readonly number[]>> = { 1: [18, 6], 2: [3, 3], 3: [9, 6, 3, 6], 4: [9, 3, 3, 3, 3, 3] };
 
-/** An outline of one pixel. With `dashes` the pixels between them come to `gaps`. */
-export function outline(figures: readonly Figure[], dashes: readonly number[] | undefined, bounds: Bounds, gaps: Area): Area {
-    const area: Area = [], period = dashes?.reduce((sum, length) => sum + length, 0) ?? 0;
+/** An outline of one pixel. `before` tells how many pixels its dashes have behind them, and so does the `phase` in the result. */
+export function outline(figures: readonly Figure[], dashes: readonly number[] | undefined, bounds: Bounds, before = 0): { lines: Area; gaps: Area; phase: number } {
+    const lines: Area = [], gaps: Area = [], period = dashes?.reduce((sum, length) => sum + length, 0) ?? 0;
     const drawn: boolean[] = dashes?.flatMap((length, i) => Array<boolean>(length).fill(!(i & 1))) ?? [];
+    let phase = before;
     for (const { points, closed } of figures) {
-        let phase = 0;
-        const pixel = (x: number, y: number, index: number) => add(!period || drawn[(phase + index) % period] ? area : gaps, x, y, x + 1);
+        if (points !== figures[0]!.points) phase = 0;
+        const pixel = (x: number, y: number, index: number) => add(!period || drawn[(phase + index) % period] ? lines : gaps, x, y, x + 1);
         for (let i = 2; i <= points.length; i += 2) {
             if (i === points.length && !closed) break;
             const next = i % points.length;
             phase += line(points[i - 2]!, points[i - 1]!, points[next]!, points[next + 1]!, bounds, pixel);
         }
     }
-    return area;
+    return { lines, gaps, phase: period && phase % period };
 }
 
 /** The pixels that a pen with this outline goes over. */
 export function stroke(figures: readonly Figure[], pen: readonly number[], bounds: Bounds): Area {
     const crossings = new Crossings(bounds), count = pen.length / 2, half = count / 2;
     // The points of the pen between which it goes are put on halves of a pixel. The others are drawn in a little where the pen stands right on a pixel.
-    const wide = pen.map(value => Math.sign(value) * Math.floor(Math.abs(value) / 8 + 0.5) * 8), small = pen.map(value => value - Math.sign(value));
+    const wide = pen.map(value => Math.sign(value) * Math.max(Math.floor(Math.abs(value) / 8 + 0.5), 1) * 8), small = pen.map(value => value - Math.sign(value));
     /** A part of the pen around the point it draws at, from one of its own points over the next ones. */
     const part = (from: number, length: number, x: number, y: number) => {
         const points = [x, y], inner = x % UNIT || y % UNIT ? pen : small;

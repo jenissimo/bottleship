@@ -11,6 +11,7 @@ import { Scheduler } from "../../../src/worker/core/scheduler/scheduler";
 import { ThreadState, type KernelThreadObject, type Thread, type V86Cpu } from "../../../src/worker/core/scheduler/types";
 import { System } from "../../../src/worker/core/system";
 import type { ThunkImplementation, ThunkResult } from "../../../src/worker/core/thunking/thunk-dispatcher";
+import { exports as errors32 } from "../../../src/worker/modules/kernel32/error";
 import { exports as files32, resetFileIoState } from "../../../src/worker/modules/kernel32/file-io";
 import { exports as heap32 } from "../../../src/worker/modules/kernel32/memory";
 import { exports as sync } from "../../../src/worker/modules/kernel32/sync";
@@ -127,7 +128,7 @@ export interface GuestRig {
 }
 
 const HANDLERS32: Record<string, ThunkImplementation> = {
-    ...heap32, ...sync, ...time32, ...files32, ...exports32(CLIPBOARD_EXPORTS, userGuest32),
+    ...errors32, ...heap32, ...sync, ...time32, ...files32, ...exports32(CLIPBOARD_EXPORTS, userGuest32),
     ...exports32({ ...METRIC_EXPORTS, ...DPI_AWARENESS_EXPORTS, ...USER_ATOM_EXPORTS, ...CHARACTER_EXPORTS }), ...new Crypt32().exports,
     ...createPaintingExports(), ...exports32(RECTANGLE_EXPORTS, gdiGuest32),
 };

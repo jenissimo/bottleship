@@ -46,6 +46,7 @@ export function draw(rig: Rig, line: string, look?: (dc: number) => void): Drawi
     const brush = () => call("GetCurrentObject", dc, OBJ_BRUSH);
     const points = (list: string[]) => data(words(...list.flatMap(point => point.split(",").map(Number))));
     for (const [name, ...args] of steps as [string, ...string[]][]) {
+        if (name !== "error") call("SetLastError", 0);
         const numbers = args.map(Number), keep = (value: number) => { results.push(value | 0); };
         if (PLAIN.has(name)) keep(call(name, dc, ...numbers));
         else if (QUIET[name]) call(QUIET[name], dc, ...numbers, ...(/^(at|org|.ext|.org)$/.test(name) ? [0] : []));

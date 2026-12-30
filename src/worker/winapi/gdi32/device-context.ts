@@ -16,10 +16,14 @@ export interface DrawingAttributes {
     /** Colors of the stock objects DC_BRUSH and DC_PEN. */
     brushColor: number;
     penColor: number;
+    /** How far the dashes of the pen are, for a line that goes on from the last one. */
+    dashPhase: number;
+    /** Where an arc has ended, in sixteenths of a pixel, while that is the current position. */
+    arcEnd?: readonly [x: number, y: number];
 }
 
 export const defaultDrawingAttributes = (): DrawingAttributes =>
-    ({ rop2: R2_COPYPEN, fillMode: 1, arcDirection: 1, brushX: 0, brushY: 0, brushColor: 0xffffff, penColor: 0 });
+    ({ rop2: R2_COPYPEN, fillMode: 1, arcDirection: 1, brushX: 0, brushY: 0, brushColor: 0xffffff, penColor: 0, dashPhase: 0 });
 
 export interface Pen {
     style: number;
@@ -51,7 +55,7 @@ export interface DrawingContext {
     readonly brush: Brush | undefined;
     readonly textColor: number;
     readonly backgroundColor: number;
-    /** Whether gaps in lines and hatches get the background color. */
+    /** Whether gaps in lines and hatches get the background color. Functions that only fill a rectangle do that anyway. */
     readonly opaque: boolean;
     /** The current position, as the program gave it. */
     readonly x: number;
@@ -79,9 +83,11 @@ export interface GdiGuest extends Guest {
 }
 
 const nearest = (value: number) => Math.floor(value + 0.5);
-/** Where a point that the program gives is, in whole pixels. */
-export const deviceX = ({ mapping: m }: DrawingContext, x: number): number => nearest((x - m.wndOrgX) * m.vportExtX / m.wndExtX + m.vportOrgX);
-export const deviceY = ({ mapping: m }: DrawingContext, y: number): number => nearest((y - m.wndOrgY) * m.vportExtY / m.wndExtY + m.vportOrgY);
+/** Where a point that the program gives is, in pixels. */
+export const exactX = ({ mapping: m }: DrawingContext, x: number): number => (x - m.wndOrgX) * m.vportExtX / m.wndExtX + m.vportOrgX;
+export const exactY = ({ mapping: m }: DrawingContext, y: number): number => (y - m.wndOrgY) * m.vportExtY / m.wndExtY + m.vportOrgY;
+export const deviceX = (dc: DrawingContext, x: number): number => nearest(exactX(dc, x));
+export const deviceY = (dc: DrawingContext, y: number): number => nearest(exactY(dc, y));
 /** The other way around, also from a place between two pixels. */
 export const logicalX = ({ mapping: m }: DrawingContext, x: number): number => nearest((x - m.vportOrgX) * m.wndExtX / m.vportExtX + m.wndOrgX);
 export const logicalY = ({ mapping: m }: DrawingContext, y: number): number => nearest((y - m.vportOrgY) * m.wndExtY / m.vportExtY + m.wndOrgY);
@@ -97,14 +103,14 @@ const HATCHES: readonly ((x: number, y: number) => boolean)[] = [
 ];
 
 /** A hatch and a black and white picture take their colors from the device context. */
-export function paintOf(dc: DrawingContext, brush: Brush): Paint {
+export function paintOf(dc: DrawingContext, brush: Brush, opaque = dc.opaque): Paint {
     if ("picture" in brush) {
         const { picture, mono } = brush;
         return mono ? { ...picture, colors: Array.from(picture.colors, bit => (bit & 0xffffff ? dc.backgroundColor : dc.textColor)) } : picture;
     }
     const lines = brush.hatch === undefined ? undefined : HATCHES[brush.hatch];
     if (!lines) return solid(brush.color);
-    const between = dc.opaque ? dc.backgroundColor : -1;
+    const between = opaque ? dc.backgroundColor : -1;
     return { width: 8, height: 8, colors: Array.from({ length: 64 }, (_, i) => (lines(i & 7, i >> 3) ? brush.color & 0xffffff : between)) };
 }
 

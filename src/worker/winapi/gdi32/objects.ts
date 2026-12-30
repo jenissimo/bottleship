@@ -4,7 +4,7 @@ import { DASHES } from "./rasterizer";
 
 const ERROR_INVALID_HANDLE = 6, ERROR_INVALID_PARAMETER = 87, CLR_INVALID = 0xffffffff;
 const BS_SOLID = 0, BS_HATCHED = 2, BS_PATTERN = 3, HATCHES = 6, HS_API_MAX = 12;
-const NULL_BRUSH = 5, NULL_PEN = 8, DC_PEN = 19;
+const NULL_BRUSH = 5, NULL_PEN = 8, NO_OBJECT = 9, DC_PEN = 19;
 const PS_STYLE_MASK = 15, PS_USERSTYLE = 7, PS_ALTERNATE = 8, PS_TYPE_MASK = 0xf0000, PS_GEOMETRIC = 0x10000;
 /** A cosmetic pen counts its dashes in these. */
 const STYLE_UNIT = 3, MOST_DASHES = 16;
@@ -24,10 +24,11 @@ function createPatternBrush(guest: GdiGuest, bitmap: number): number {
     return pattern ? guest.createBrush(pattern, bitmap) : fail(guest, ERROR_INVALID_HANDLE);
 }
 
+type Attribute = "rop2" | "fillMode" | "arcDirection" | "brushColor" | "penColor";
 /** Reads one of the attributes. */
-const get = (name: keyof DrawingAttributes, error: (guest: GdiGuest) => number): SharedExport<GdiGuest> => ["h:u", (guest, hdc) => guest.device(hdc!)?.attributes[name] ?? error(guest)];
+const get = (name: Attribute, error: (guest: GdiGuest) => number): SharedExport<GdiGuest> => ["h:u", (guest, hdc) => guest.device(hdc!)?.attributes[name] ?? error(guest)];
 /** Changes one of the attributes and returns what it was. */
-const set = (name: keyof DrawingAttributes, error: (guest: GdiGuest) => number): SharedExport<GdiGuest> => ["hu:u", (guest, hdc, value) => {
+const set = (name: Attribute, error: (guest: GdiGuest) => number): SharedExport<GdiGuest> => ["hu:u", (guest, hdc, value) => {
     const attributes = guest.device(hdc!)?.attributes;
     if (!attributes) return error(guest);
     const before = attributes[name];
@@ -37,7 +38,7 @@ const set = (name: keyof DrawingAttributes, error: (guest: GdiGuest) => number):
 const none = () => 0, invalid = (guest: GdiGuest) => fail(guest, ERROR_INVALID_PARAMETER), noColor = (guest: GdiGuest) => fail(guest, ERROR_INVALID_PARAMETER, CLR_INVALID);
 
 export const OBJECT_EXPORTS: SharedExports<GdiGuest> = {
-    GetStockObject: ["i:h", (guest, index) => (index! >= 0 && index! <= DC_PEN ? guest.stockObject(index!) : 0)],
+    GetStockObject: ["i:h", (guest, index) => (index! >= 0 && index! <= DC_PEN && index !== NO_OBJECT ? guest.stockObject(index!) : 0)],
     CreatePen: ["iiu:h", createPen],
     CreatePenIndirect: ["p:h", (guest, pen) => {
         const { memory } = guest;

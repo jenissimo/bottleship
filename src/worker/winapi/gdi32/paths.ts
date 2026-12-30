@@ -147,13 +147,13 @@ export function beziers(points: number[]): Figure {
     return figure;
 }
 
-/** Outlines of thin pens in pixels, by their width: they are drawn so that every one of them looks round. */
+/** Outlines of thin pens by their width in whole pixels: they are drawn so that every one of them looks round. */
 const THIN = [[], [], [8, -16, -8, -16, -16, 0], [8, -24, -8, -24, -24, -8, -24, 8], [8, -32, -8, -32, -24, -24, -32, -8, -32, 8, -24, 24],
     [8, -40, -8, -40, -24, -32, -32, -24, -40, -8, -40, 8, -32, 24, -24, 32], [8, -48, -8, -48, -24, -40, -40, -24, -48, -8, -48, 8, -40, 24, -24, 40]];
 
 /** The outline of a round pen around the point that it draws at, from its highest point over the left to the lowest one and on. */
 export function roundPen(width: number, height: number): number[] {
-    const thin = width !== height || width % UNIT ? undefined : THIN[width / UNIT];
+    const thin = width === height ? THIN[nearest(width / UNIT)] : undefined;
     let half: number[];
     if (thin?.length) {
         half = thin;

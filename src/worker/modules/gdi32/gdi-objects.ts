@@ -88,10 +88,10 @@ export function getStockObject(objectId: number): GDIObject | null {
         case STOCK_NULL_BRUSH:
             return { handle: objectId, type: 'BRUSH', data: 'transparent' };
         case STOCK_WHITE_PEN:
-            return { handle: objectId, type: 'PEN', data: '#FFFFFF', penStyle: PS_SOLID, penWidth: 1, penColor: 0x00FFFFFF };
+            return { handle: objectId, type: 'PEN', data: '#FFFFFF', penStyle: PS_SOLID, penWidth: 0, penColor: 0x00FFFFFF };
         case STOCK_DC_PEN:
         case STOCK_BLACK_PEN:
-            return { handle: objectId, type: 'PEN', data: '#000000', penStyle: PS_SOLID, penWidth: 1, penColor: 0 };
+            return { handle: objectId, type: 'PEN', data: '#000000', penStyle: PS_SOLID, penWidth: 0, penColor: 0 };
         case STOCK_NULL_PEN:
             return { handle: objectId, type: 'PEN', data: 'transparent', penStyle: PS_NULL, penWidth: 1, penColor: 0 };
         case STOCK_ANSI_VAR_FONT:

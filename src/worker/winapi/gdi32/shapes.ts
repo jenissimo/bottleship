@@ -1,6 +1,6 @@
 import { fail, type SharedExport, type SharedExports } from "../guest";
 import { UNIT } from "./bezier";
-import { PS_INSIDEFRAME, R2_COPYPEN, boundsOf, deviceX, deviceY, logicalX, logicalY, paint, paintOf, solid, type DrawingContext, type GdiGuest, type Pen } from "./device-context";
+import { PS_INSIDEFRAME, R2_COPYPEN, boundsOf, deviceX, deviceY, exactX, exactY, logicalX, logicalY, paint, paintOf, solid, type DrawingContext, type GdiGuest, type Pen } from "./device-context";
 import { angleArc, arc, beziers, ellipse, rectangle, roundPen, roundRectangle, type Box, type Figure } from "./paths";
 import { DASHES, fill, outline, stroke, type Area } from "./rasterizer";
 import { RGN_DIFF, combineClipRegions, makeClipRegion } from "../../modules/gdi32/dc-clip";
@@ -12,13 +12,14 @@ const nearest = (value: number) => Math.floor(value + 0.5);
 
 /** The size of a pen in sixteenths, or undefined when it draws lines of one pixel. That depends on the horizontal scale alone. */
 function sizeOf({ mapping: m }: DrawingContext, { width }: Pen): readonly [width: number, height: number] | undefined {
-    const across = width * Math.abs(m.vportExtX / m.wndExtX), down = width * Math.abs(m.vportExtY / m.wndExtY);
-    return across < 1.5 ? undefined : [nearest(across * UNIT), Math.max(nearest(down * UNIT), 1)];
+    const across = nearest(width * UNIT * Math.abs(m.vportExtX / m.wndExtX)), down = nearest(width * UNIT * Math.abs(m.vportExtY / m.wndExtY));
+    return across < 1.5 * UNIT ? undefined : [across, Math.max(down, 1)];
 }
 
 /** Draws lines of one pixel. What a dashed pen leaves out can get the background color. */
-function drawThin(dc: DrawingContext, figures: readonly Figure[], { style, color, dashes }: Pen): void {
-    const gaps: Area = [], lines = outline(figures, dashes ?? DASHES[style], boundsOf(dc), gaps);
+function drawThin(dc: DrawingContext, figures: readonly Figure[], { style, color, dashes }: Pen, before = 0): void {
+    const { lines, gaps, phase } = outline(figures, dashes ?? DASHES[style], boundsOf(dc), before);
+    dc.attributes.dashPhase = phase;
     if (dc.opaque && !dashes) paint(dc, gaps, solid(dc.backgroundColor));
     paint(dc, lines, solid(color));
 }
@@ -34,16 +35,16 @@ function drawWide(dc: DrawingContext, inside: Area, line: Area, { color }: Pen):
 }
 
 /** Draws figures with the pen of the device context, and fills them with its brush when they are closed ones. */
-function draw(dc: DrawingContext, ...figures: Figure[]): void {
+function draw(dc: DrawingContext, figures: readonly Figure[], before = 0): void {
     const { pen, brush } = dc, bounds = boundsOf(dc), filled = brush && figures[0]?.closed, size = pen && sizeOf(dc, pen);
     const inside = filled ? fill(figures, dc.attributes.fillMode === WINDING, bounds) : [];
     if (pen && size) {
-        // Windows makes lines of the curves of a figure before it fills it, and then a wide pen does not see curves any more.
-        const lines = filled ? figures.map(({ points, closed }) => ({ points, closed })) : figures;
+        // Windows makes lines of the curves of a figure before it fills it, and then a wide pen does not see curves any more. When it mixes colors, the pen is first.
+        const lines = filled && dc.attributes.rop2 === R2_COPYPEN ? figures.map(({ points, closed }) => ({ points, closed })) : figures;
         return drawWide(dc, inside, stroke(lines, roundPen(...size), bounds), pen);
     }
     if (filled) paint(dc, inside, paintOf(dc, brush));
-    if (pen) drawThin(dc, figures, pen);
+    if (pen) drawThin(dc, figures, pen, before);
 }
 
 interface Place { readonly left: number; readonly top: number; readonly right: number; readonly bottom: number }
@@ -55,10 +56,25 @@ export function placeOf(dc: DrawingContext, x0: number, y0: number, x1: number, 
         : { left: Math.min(left, right), top: Math.min(top, bottom), right: Math.max(left, right), bottom: Math.max(top, bottom) };
 }
 
+/** Whether a pen that stays inside of the shape has no room there. */
+function swallowed(dc: DrawingContext, { left, top, right, bottom }: Place): boolean {
+    const size = dc.pen?.style === PS_INSIDEFRAME ? sizeOf(dc, dc.pen) : undefined;
+    return !!size && (size[0] > (right - left) * UNIT || size[1] > (bottom - top) * UNIT);
+}
+
+const isTurned = ({ left, top, right, bottom }: Box): boolean => right < left || bottom < top;
+
+/** A closed shape, which such a pen fills. */
+function drawInside(dc: DrawingContext, place: Place, shape: (line: Box, frame: Box) => Figure): void {
+    const frame = frameOf(place), line = lineOf(dc, place);
+    if (swallowed(dc, place)) paint(dc, fill([shape(frame, frame)], false, boundsOf(dc)), solid(dc.pen!.color));
+    else if (!isTurned(line)) draw(dc, [shape(line, frame)]);
+}
+
 /** The box itself, with the right and the lower edge outside. */
 const frameOf = ({ left, top, right, bottom }: Place): Box => ({ left: left * UNIT, top: top * UNIT, right: right * UNIT, bottom: bottom * UNIT, clockwise: false });
 
-/** The box through which the middle of the pen goes. */
+/** The box through which the middle of the pen goes. Without a pen one row or one column of pixels is not enough for it, and then its edges have changed places. */
 function lineOf(dc: DrawingContext, place: Place): Box {
     const { left, top, right, bottom } = frameOf(place), { pen } = dc, clockwise = dc.attributes.arcDirection === AD_CLOCKWISE;
     // Without a pen a shape is smaller by a pixel, and by a quarter of one its edge is on the safe side of the middles.
@@ -72,8 +88,10 @@ function lineOf(dc: DrawingContext, place: Place): Box {
 function drawRectangle(dc: DrawingContext, place: Place): void {
     const { pen, brush } = dc, { left, top, right, bottom } = place, size = pen && sizeOf(dc, pen);
     if (pen && size) {
-        // The corners of a wide pen are sharp here.
-        const line = lineOf(dc, place), x = size[0] / 2, y = size[1] / 2, edge = (value: number) => Math.ceil(value / UNIT);
+        const line = lineOf(dc, place), across = line.right - line.left, down = line.bottom - line.top;
+        if (!across && !down) return paint(dc, stroke([{ points: [line.left, line.top], closed: true }], roundPen(...size), boundsOf(dc)), solid(pen.color));
+        // The corners of a wide pen are sharp here. A box without a width or a height has none.
+        const x = !down && across > 0 ? 0 : size[0] / 2, y = !across && down > 0 ? 0 : size[1] / 2, edge = (value: number) => Math.ceil(value / UNIT);
         const l = edge(line.left - x), t = edge(line.top - y), r = edge(line.right + x), b = edge(line.bottom + y);
         const innerL = edge(line.left + x), innerT = edge(line.top + y), innerR = edge(line.right - x), innerB = edge(line.bottom - y);
         return innerL < innerR && innerT < innerB
@@ -94,22 +112,38 @@ const drawing = (signature: string, shape: Shape): SharedExport<GdiGuest> => [si
 }];
 
 /** A shape in a rectangle. An empty one is a success. */
-const boxed = (signature: string, shape: (dc: DrawingContext, place: Place, ...args: number[]) => void): SharedExport<GdiGuest> =>
+const boxed = (signature: string, shape: (dc: DrawingContext, place: Place, ...args: number[]) => boolean | void): SharedExport<GdiGuest> =>
     drawing(signature, (dc, x0, y0, x1, y1, ...args) => {
         const place = placeOf(dc, x0!, y0!, x1!, y1!);
-        if (place) shape(dc, place, ...args);
+        return !place || shape(dc, place, ...args);
     });
 
 /** A shape with a part of an ellipse between the rays to two points. */
 const arched = (shape: (dc: DrawingContext, curve: Figure, line: Box) => void): SharedExport<GdiGuest> => boxed("hiiiiiiii:u", (dc, place, x0, y0, x1, y1) => {
+    if (swallowed(dc, place)) return false;
     const line = lineOf(dc, place);
-    shape(dc, arc(line, frameOf(place), deviceX(dc, x0!) * UNIT, deviceY(dc, y0!) * UNIT, deviceX(dc, x1!) * UNIT, deviceY(dc, y1!) * UNIT), line);
+    if (isTurned(line)) return true;
+    shape(dc, arc(line, frameOf(place), exactX(dc, x0!) * UNIT, exactY(dc, y0!) * UNIT, exactX(dc, x1!) * UNIT, exactY(dc, y1!) * UNIT), line);
+    return true;
 });
+
+function lineFrom(dc: DrawingContext, points: readonly number[]): Figure {
+    const { x, y, attributes: { arcEnd } } = dc;
+    dc.attributes.arcEnd = undefined;
+    // The mapping can be another one by now.
+    if (arcEnd && logicalX(dc, Math.floor(arcEnd[0] / UNIT)) === x && logicalY(dc, Math.floor(arcEnd[1] / UNIT)) === y) return { points: [...arcEnd, ...points], closed: false };
+    return { points: [deviceX(dc, x) * UNIT, deviceY(dc, y) * UNIT, ...points], closed: false };
+}
+
+/** Draws from the current position on. The dashes go on too. */
+const goOn = (dc: DrawingContext, figure: Figure): void => draw(dc, [figure], dc.attributes.dashPhase);
 
 /** Draws a line from the current position to a figure, and the figure. Then it is where the figure ends. */
 function drawTo(dc: DrawingContext, { points, curves }: Figure): void {
-    draw(dc, { points: [deviceX(dc, dc.x) * UNIT, deviceY(dc, dc.y) * UNIT, ...points], closed: false, curves: curves?.map((value, i) => (i % 6 < 2 ? value + 2 : value)) });
-    dc.moveTo(logicalX(dc, points[points.length - 2]! / UNIT), logicalY(dc, points[points.length - 1]! / UNIT));
+    goOn(dc, { ...lineFrom(dc, points), curves: curves?.map((value, i) => (i % 6 < 2 ? value + 2 : value)) });
+    const x = points[points.length - 2]!, y = points[points.length - 1]!;
+    dc.moveTo(logicalX(dc, Math.floor(x / UNIT)), logicalY(dc, Math.floor(y / UNIT)));
+    dc.attributes.arcEnd = [x, y];
 }
 
 /** Points of the program in sixteenths of a pixel. Undefined when it cannot read them itself. */
@@ -147,11 +181,9 @@ const several = (closed: boolean): SharedExport<GdiGuest> => ["hppi:u", (guest, 
         figures.push({ points, closed });
         at += 8 * size;
     }
-    draw(dc, ...figures);
+    draw(dc, figures);
     return 1;
 }];
-
-const lineFrom = (dc: DrawingContext, points: readonly number[]): Figure => ({ points: [deviceX(dc, dc.x) * UNIT, deviceY(dc, dc.y) * UNIT, ...points], closed: false });
 
 export const SHAPE_EXPORTS: SharedExports<GdiGuest> = {
     PatBlt: ["hiiiiu:u", (guest, hdc, x, y, width, height, rop) => {
@@ -161,7 +193,7 @@ export const SHAPE_EXPORTS: SharedExports<GdiGuest> = {
         const place = placeOf(dc, x!, y!, x! + width!, y! + height!);
         if (!place) return 1;
         const code = mix & 3 | mix >> 2 & 12, plain = (code >> 2) === (code & 3), { brush } = dc;
-        if (plain || brush) paint(dc, [place.left, place.top, place.right, place.bottom], plain ? solid(0) : paintOf(dc, brush!), code + 1);
+        if (plain || brush) paint(dc, [place.left, place.top, place.right, place.bottom], plain ? solid(0) : paintOf(dc, brush!, true), code + 1);
         return 1;
     }],
     MoveToEx: ["hiip:u", (guest, hdc, x, y, before) => {
@@ -172,6 +204,8 @@ export const SHAPE_EXPORTS: SharedExports<GdiGuest> = {
             memory.setU32(before + 4, dc.y >>> 0);
         }
         dc.moveTo(x!, y!);
+        dc.attributes.dashPhase = 0;
+        dc.attributes.arcEnd = undefined;
         return 1;
     }],
     GetCurrentPositionEx: ["hp:u", (guest, hdc, point) => {
@@ -185,37 +219,40 @@ export const SHAPE_EXPORTS: SharedExports<GdiGuest> = {
     LineTo: ["hii:u", (guest, hdc, x, y) => {
         const dc = guest.device(hdc!);
         if (!dc) return fail(guest, ERROR_INVALID_HANDLE);
-        draw(dc, lineFrom(dc, [deviceX(dc, x!) * UNIT, deviceY(dc, y!) * UNIT]));
+        goOn(dc, lineFrom(dc, [deviceX(dc, x!) * UNIT, deviceY(dc, y!) * UNIT]));
         dc.moveTo(x!, y!);
         return 1;
     }],
     Rectangle: boxed("hiiii:u", drawRectangle),
-    Ellipse: boxed("hiiii:u", (dc, place) => draw(dc, ellipse(lineOf(dc, place)))),
+    Ellipse: boxed("hiiii:u", (dc, place) => drawInside(dc, place, ellipse)),
     RoundRect: boxed("hiiiiii:u", (dc, place, width, height) => {
         const { mapping: m } = dc, across = Math.abs(width! * m.vportExtX / m.wndExtX), down = Math.abs(height! * m.vportExtY / m.wndExtY);
         if (!across || !down) return drawRectangle(dc, place);
-        draw(dc, roundRectangle(lineOf(dc, place), frameOf(place), nearest(across) * UNIT, nearest(down) * UNIT));
+        drawInside(dc, place, (line, frame) => roundRectangle(line, frame, nearest(across) * UNIT, nearest(down) * UNIT));
     }),
-    Arc: arched((dc, curve) => draw(dc, curve)),
+    Arc: arched((dc, curve) => draw(dc, [curve])),
     ArcTo: arched(drawTo),
-    Chord: arched((dc, { points, curves }) => draw(dc, { points, curves, closed: true })),
-    Pie: arched((dc, { points, curves }, { left, top, right, bottom }) => draw(dc, { points: [...points, (left + right) / 2, (top + bottom) / 2], curves, closed: true })),
-    AngleArc: drawing("hiiuff:u", (dc, x, y, radius, start, sweep) => {
-        if (radius! > 0x7fffffff || !Number.isFinite(start! + sweep!)) return false;
+    Chord: arched((dc, { points, curves }) => draw(dc, [{ points, curves, closed: true }])),
+    Pie: arched((dc, { points, curves }, { left, top, right, bottom }) => draw(dc, [{ points: [...points, (left + right) / 2, (top + bottom) / 2], curves, closed: true }])),
+    AngleArc: ["hiiiff:u", (guest, hdc, x, y, radius, start, sweep) => {
+        const dc = guest.device(hdc!);
+        if (!dc) return fail(guest, ERROR_INVALID_HANDLE);
+        if (radius! < 0 || !Number.isFinite(start! + sweep!)) return fail(guest, ERROR_INVALID_PARAMETER);
         // The angles are those before the mapping, which can turn the axes around.
         const { mapping: m } = dc, across = radius! * UNIT * m.vportExtX / m.wndExtX, down = radius! * UNIT * m.vportExtY / m.wndExtY;
         const from = across < 0 ? 180 - start! : start!, turned = across < 0 !== down < 0;
-        drawTo(dc, angleArc(deviceX(dc, x!) * UNIT, deviceY(dc, y!) * UNIT, Math.abs(across), Math.abs(down), down < 0 ? -from : from, turned ? -sweep! : sweep!));
-    }),
-    Polygon: pointed(count => count > 1 && count < 0x80000000, (dc, points) => draw(dc, { points, closed: true })),
-    Polyline: pointed(count => count > 1 && count < 0x80000000, (dc, points) => draw(dc, { points, closed: false })),
+        drawTo(dc, angleArc(exactX(dc, x!) * UNIT, exactY(dc, y!) * UNIT, Math.abs(across), Math.abs(down), down < 0 ? -from : from, turned ? -sweep! : sweep!));
+        return 1;
+    }],
+    Polygon: pointed(count => count > 1 && count < 0x80000000, (dc, points) => draw(dc, [{ points, closed: true }])),
+    Polyline: pointed(count => count > 1 && count < 0x80000000, (dc, points) => draw(dc, [{ points, closed: false }])),
     PolylineTo: pointed(() => true, (dc, points, end) => {
-        draw(dc, lineFrom(dc, points));
+        goOn(dc, lineFrom(dc, points));
         dc.moveTo(...end);
     }),
-    PolyBezier: pointed(count => count > 3 && count % 3 === 1, (dc, points) => draw(dc, beziers(points))),
+    PolyBezier: pointed(count => count > 3 && count % 3 === 1, (dc, points) => draw(dc, [beziers(points)])),
     PolyBezierTo: pointed(count => count > 0 && count % 3 === 0, (dc, points, end) => {
-        draw(dc, beziers(lineFrom(dc, points).points));
+        goOn(dc, beziers(lineFrom(dc, points).points));
         dc.moveTo(...end);
     }),
     PolyPolygon: several(true),

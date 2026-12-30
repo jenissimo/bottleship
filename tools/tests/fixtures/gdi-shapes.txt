@@ -1,0 +1,658 @@
+20 12 | fill 0 0 20 12 00ff00 | pen 1 1 ff0000 | brush 0000ff | bkmode 1 | Rectangle 1 1 19 11
+= 1,1 | 0,0 | a00ff00 bff0000 c0000ff | 21a18b3a16cb3a16cb3a16cb3a16cb3a16c4a16c3ab16c3ab16c3a16b23a
+20 12 | fill 0 0 20 12 00ff00 | pen 1 1 ff0000 | brush 0000ff | bkmode 2 | Rectangle 1 1 19 11
+= 1,1 | 0,0 | a00ff00 bff0000 c0000ff | 21a18b2a.16cb2a.16cb2a.16cb2a.16cb2a.16c.2a.16c.2ab16c.2ab16c.2a16b2.21a
+20 12 | fill 0 0 20 12 00ff00 | pen 2 1 ff0000 | brush 0000ff | bkmode 1 | Ellipse 1 1 19 11
+= 1,1 | 0,0 | a00ff00 bff0000 c0000ff | 31ab13a3b4c2bc8a14cb4ab14cb3ab16cb2ab16c4a15cb5a13c2b6a3b5cb2c15a2b28a
+20 12 | fill 0 0 20 12 00ff00 | pen 2 1 ff0000 | brush 0000ff | bkmode 2 | bk ffff00 | Ellipse 1 1 19 11
+= 1,1 | 0,0 | a00ff00 bffff00 cff0000 d0000ff | 28a3bc12ab3c4d2c2b7ab12dbc4ac14dc3ac16dc2ac16db3ab14dc5ab12d2c6a3cb4dc3b12a2b2c28a
+20 12 | rop 7 | pen 0 1 00ffff | nobrush | Rectangle 1 1 19 11
+= 13,1 | 0,0 | aff0000 | 21.18a2.a16.a2.a16.a2.a16.a2.a16.a2.a16.a2.a16.a2.a16.a2.a16.a2.18a21.
+20 12 | rop 7 | pen 0 1 00ffff | nobrush | Polygon 2,2 16,2 2,9 16,9
+= 13,1 | 0,0 | aff0000 | 42.a.11a.a7.2a7.2a11.2a3.2a15.a.a16.2a.2a13.2a5.2a9.2a9.2a6.15a43.
+20 12 | rop 7 | pen 0 1 00ffff | nobrush | Polyline 2,2 16,2 2,9 16,9 8,0
+= 13,1 | 0,0 | aff0000 | 29.a12.8a.4a.a14.a.2a16.a17.2a.a14.2a4.a11.2a7.a8.2a10.a6.15a43.
+20 12 | rop 7 | pen 0 1 00ffff | brush ffff00 | Ellipse 1 1 19 11
+= 13,1 | 0,0 | aff0000 b00ff00 c0000ff | 28.4a12.a3b4c3ba7.b12cba4.15cb3.a16ca2.a16ca3.15cb5.b12cba6.a3b4c3ba12.4a28.
+20 12 | rop 7 | pen 0 3 00ffff | brush ffff00 | Ellipse 1 1 19 11
+= 13,1 | 0,0 | aff0000 b0000ff | 7.5a11.14a5.16a3.7a5b6a.4a12b7a14b6a14b3a.3a12b3a2.7a5b6a3.16a5.14a10.5a8.
+20 12 | rop 7 | pen 0 1 00ffff | brush ffff00 | Rectangle 1 1 19 11
+= 13,1 | 0,0 | aff0000 b0000ff | 21.18a2.a16ba2.a16ba2.a16ba2.a16ba2.a16ba2.a16ba2.a16ba2.a16ba2.18a21.
+20 12 | rop 7 | pen 0 3 00ffff | brush ffff00 | Rectangle 2 2 18 10
+= 13,1 | 0,0 | aff0000 b0000ff | 21.18a2.18a2.18a2.3a12b3a2.3a12b3a2.3a12b3a2.3a12b3a2.18a2.18a2.18a21.
+20 12 | rop 6 | pen 0 1 00ffff | brush ffff00 | Polygon 2,2 16,2 2,9 16,9
+= 13,1 | 0,0 | a000000 | 43.a11.2a9.7a.a13.3a.a16.2a16.a.3a13.a.7a9.a.11a6.15a43.
+20 12 | mode 1 | pen 0 1 ff0000 | brush 0000ff | Polygon 1,1 17,9 1,9 17,1 9,0 5,11
+= 1,1 | 0,0 | aff0000 b0000ff | 9.5a7.2a6.a4b4a3.ab2a3.a5b2a6.a2b2a.a3b2a8.a4b2ab2a11.a3b4a12.a2b2a3b2a10.4a6b2a7.3a.a8b2a4.17a7.a19.a14.
+20 12 | mode 2 | pen 0 1 ff0000 | brush 0000ff | Polygon 1,1 17,9 1,9 17,1 9,0 5,11
+= 1,1 | 0,0 | aff0000 b0000ff | 9.5a7.2a6.a4b4a3.ab2a3.a5b2a6.a2b2a.a3b2a8.a4b2ab2a11.a3b4a12.a2b2a3b2a10.4a6b2a7.3aba8b2a4.17a7.a19.a14.
+20 12 | mode 1 | pen 0 1 ff0000 | brush 0000ff | PolyPolygon 4,4 1,1 17,1 17,10 1,10 4,3 12,3 12,8 4,8
+= 1,1 | 0,0 | aff0000 b0000ff | 21.17a3.a15ba3.a2b9a4ba3.a2ba7.a4ba3.a2ba7.a4ba3.a2ba7.a4ba3.a2ba7.a4ba3.a2b9a4ba3.a15ba3.17a22.
+20 12 | mode 2 | pen 0 1 ff0000 | brush 0000ff | PolyPolygon 4,4 1,1 17,1 17,10 1,10 4,3 12,3 12,8 4,8
+= 1,1 | 0,0 | aff0000 b0000ff | 21.17a3.a15ba3.a2b9a4ba3.a2ba7ba4ba3.a2ba7ba4ba3.a2ba7ba4ba3.a2ba7ba4ba3.a2b9a4ba3.a15ba3.17a22.
+20 12 | mode 2 | pen 0 1 ff0000 | brush 0000ff | PolyPolygon 4,4 1,1 17,1 17,10 1,10 4,3 4,8 12,8 12,3
+= 1,1 | 0,0 | aff0000 b0000ff | 21.17a3.a15ba3.a2b9a4ba3.a2ba7.a4ba3.a2ba7.a4ba3.a2ba7.a4ba3.a2ba7.a4ba3.a2b9a4ba3.a15ba3.17a22.
+20 12 | pen 6 3 ff0000 | brush 0000ff | Rectangle 1 1 19 11
+= 1 | 0,0 | aff0000 b0000ff | 21.18a2.18a2.18a2.3a12b3a2.3a12b3a2.3a12b3a2.3a12b3a2.18a2.18a2.18a21.
+20 12 | pen 6 3 ff0000 | brush 0000ff | Ellipse 1 1 19 11
+= 1 | 0,0 | aff0000 b0000ff | 30.a14.11a7.15a4.17a3.4a9b4a2.4a11b3a3.4a9b4a3.17a4.15a7.11a24.
+20 12 | pen 6 3 ff0000 | brush 0000ff | RoundRect 1 1 19 11 8 6
+= 1 | 0,0 | aff0000 b0000ff | 26.9a8.15a4.17a3.5a7b5a2.4a11b3a2.3a12b3a2.4a11b3a3.17a3.17a4.15a22.
+20 12 | pen 6 4 ff0000 | brush 0000ff | Rectangle 1 1 19 11
+= 1 | 0,0 | aff0000 b0000ff | 21.18a2.18a2.18a2.18a2.4a10b4a2.4a10b4a2.18a2.18a2.18a2.18a21.
+20 12 | pen 6 4 ff0000 | brush 0000ff | Ellipse 1 1 19 11
+= 1 | 0,0 | aff0000 b0000ff | 30.a14.11a7.15a4.17a3.17a2.5a9b4a3.17a3.17a4.15a7.11a24.
+20 12 | pen 6 3 ff0000 | brush 0000ff | Polygon 3,3 16,3 9,10
+= 1 | 0,0 | aff0000 b0000ff | 43.14a5.16a4.15a6.4a5b4a8.4a3b4a10.4ab4a12.7a14.5a16.3a18.a10.
+20 12 | pen 6 3 ff0000 | brush 0000ff | Pie 1 1 19 11 19 0 0 0
+= 1 | 0,0 | aff0000 | 30.a14.11a8.13a7.13a8.10a12.7a15.3a88.
+20 12 | pen 6 12 ff0000 | brush 0000ff | Rectangle 1 1 19 11
+= 1 | 0,0 | aff0000 | 21.18a2.18a2.18a2.18a2.18a2.18a2.18a2.18a2.18a2.18a21.
+20 12 | pen 6 12 ff0000 | brush 0000ff | Ellipse 1 1 19 11
+= 1 | 0,0 | aff0000 | 46.9a9.13a5.17a3.17a2.18a3.17a3.17a4.15a8.9a25.
+20 12 | pen 0 12 ff0000 | brush 0000ff | Rectangle 5 5 9 9
+= 1 | 0,0 | aff0000 | 14a6.14a6.14a6.14a6.14a6.14a6.14a6.14a6.14a6.14a6.14a6.14a6.
+20 12 | nopen | brush 0000ff | Rectangle 1 1 19 11
+= 1 | 0,0 | a0000ff | 21.17a3.17a3.17a3.17a3.17a3.17a3.17a3.17a3.17a42.
+20 12 | nopen | brush 0000ff | Ellipse 1 1 19 11
+= 1 | 0,0 | a0000ff | 28.3a13.11a7.15a5.15a4.17a4.15a5.15a7.11a13.3a49.
+20 12 | nopen | brush 0000ff | RoundRect 1 1 19 11 8 6
+= 1 | 0,0 | a0000ff | 24.11a7.15a4.17a3.17a3.17a3.17a3.17a4.15a7.11a45.
+20 12 | nopen | brush 0000ff | Polygon 1,1 17,1 17,9 1,9
+= 1 | 0,0 | a0000ff | 21.16a4.16a4.16a4.16a4.16a4.16a4.16a4.16a63.
+20 12 | nopen | brush 0000ff | Pie 1 1 19 11 19 0 0 0
+= 1 | 0,0 | a0000ff | 28.3a13.10a12.7a15.3a149.
+20 12 | hatch 2 ff0000 | bkmode 1 | bk 00ffff | org 0 0 | Rectangle 1 1 19 11
+= 1 | 0,0 | a000000 bff0000 | 21.18a2.ab7.b7.a2.a.b7.b6.a2.a2.b7.b5.a2.a3.b7.b4.a2.a4.b7.b3.a2.a5.b7.b2.a2.a6.b7.b.a2.a7.b7.ba2.18a21.
+20 12 | hatch 2 ff0000 | bkmode 2 | bk 00ffff | org 3 0 | Rectangle 1 1 19 11
+= 1 | 0,0 | a000000 b00ffff cff0000 | 21.18a2.a3bc7bc4ba2.a4bc7bc3ba2.a5bc7bc2ba2.a6bc7bcba2.a7bc7bca2.ac7bc7ba2.abc7bc6ba2.a2bc7bc5ba2.18a21.
+20 12 | rop 7 | hatch 2 00ffff | bkmode 2 | bk ffff00 | Rectangle 1 1 19 11
+= 13,1 | 0,0 | aff0000 b0000ff | 42.a7ba7b4.ba7ba6b4.2ba7ba5b4.3ba7ba4b4.4ba7ba3b4.5ba7ba2b4.6ba7bab4.7ba7ba42.
+20 12 | rop 7 | hatch 2 00ffff | bkmode 1 | bk ffff00 | Rectangle 1 1 19 11
+= 13,1 | 0,0 | aff0000 | 42.a7.a12.a7.a12.a7.a12.a7.a12.a7.a12.a7.a12.a7.a12.a7.a42.
+20 12 | rop 4 | hatch 2 00ffff | bkmode 1 | bk ffff00 | Rectangle 1 1 19 11
+= 13,1 | 0,0 | aff0000 | 42.a7.a12.a7.a12.a7.a12.a7.a12.a7.a12.a7.a12.a7.a12.a7.a42.
+20 12 | org -1 -2 | pattern 80c0e0f0f8fcfeff | text ff0000 | bk 0000ff | bkmode 1 | Rectangle 1 1 19 11
+= 1 | 0,0 | a000000 b0000ff cff0000 | 21.18a2.a2b3c5b3c3ba2.a3b2c6b2c3ba2.a4bc7bc3ba2.a16ba2.a5cb7cb2ca2.a5c2b6c2bca2.a5c3b5c3ba2.ab4c4b4c3ba2.18a21.
+20 12 | picture 3 2 ff0000 00ff00 0000ff ffff00 00ffff ff00ff | Rectangle 1 1 19 11
+= 1 | 0,0 | a000000 b0000ff cff0000 d00ff00 eff00ff fffff00 g00ffff | 21.18a2.abcdbcdbcdbcdbcdba2.aefgefgefgefgefgea2.abcdbcdbcdbcdbcdba2.aefgefgefgefgefgea2.abcdbcdbcdbcdbcdba2.aefgefgefgefgefgea2.abcdbcdbcdbcdbcdba2.aefgefgefgefgefgea2.18a21.
+20 12 | rop 7 | pen 2 1 00ffff | bkmode 2 | bk ffff00 | nobrush | Ellipse 1 1 19 11
+= 13,1 | 0,0 | a0000ff bff0000 c00ff00 | 28.3ab12.a3b4.2b2a7.a12.ab4.c14.b3.b16.b2.b16.a18.b5.a12.2b6.3ba4.b3a12.2a2b28.
+20 12 | rop 7 | pen 2 1 00ffff | bkmode 1 | bk ffff00 | nobrush | Ellipse 1 1 19 11
+= 13,1 | 0,0 | aff0000 | 31.a13.3a4.2a23.a4.a14.a3.a16.a2.a35.a18.2a6.3a5.a17.2a28.
+20 12 | brush 0000ff | rop 7 | FillRect 2 2 18 10
+= 13,1 | 0,0 | a0000ff | 42.16a4.16a4.16a4.16a4.16a4.16a4.16a4.16a42.
+20 12 | brush 00ffff | rop 7 | FrameRect 2 2 18 10
+= 13,1 | 0,0 | a00ffff | 42.16a4.a14.a4.a14.a4.a14.a4.a14.a4.a14.a4.a14.a4.16a42.
+20 12 | rop 1 | InvertRect 2 2 18 10
+= 13,1 | 0,0 | a000000 | 42.16a4.16a4.16a4.16a4.16a4.16a4.16a4.16a42.
+20 12 | rop 1 | DrawFocusRect 2 2 18 10
+= 13,1 | 0,0 | a000000 | 43.a.a.a.a.a.a.a.a4.a34.a4.a34.a4.a34.a4.a.a.a.a.a.a.a.a43.
+20 12 | brush 00ffff | rop 1 | PatBlt 2 2 10 6 5a0049
+= 13,1 | 0,0 | aff0000 | 42.10a10.10a10.10a10.10a10.10a10.10a88.
+20 12 | brush 00ffff | rop 1 | PatBlt 12 8 -10 -6 f00021
+= 13,1 | 0,0 | a00ffff | 42.10a10.10a10.10a10.10a10.10a10.10a88.
+20 12 | brush 00ffff | PatBlt 2 2 10 6 550009
+= 1 | 0,0 | a000000 | 42.10a10.10a10.10a10.10a10.10a10.10a88.
+20 12 | brush 00ffff | PatBlt 2 2 10 6 42
+= 1 | 0,0 | a000000 | 42.10a10.10a10.10a10.10a10.10a10.10a88.
+20 12 | brush 00ffff | PatBlt 2 2 10 6 cc0020 | error
+= 0,0 | 0,0 |  | 240.
+20 12 | brush 00ffff | PatBlt 2 2 10 6 a000c9 | error
+= 1,0 | 0,0 | a00ffff | 42.10a10.10a10.10a10.10a10.10a10.10a88.
+20 12 | brush 00ffff | PatBlt 2 2 0 6 f00021 | error
+= 1,0 | 0,0 |  | 240.
+16 10 | pen 0 1 ff0000 | brush 0000ff | Rectangle 14 8 2 2 | error
+= 1,0 | 0,0 | aff0000 b0000ff | 34.12a4.a10ba4.a10ba4.a10ba4.a10ba4.12a34.
+16 10 | pen 0 1 ff0000 | brush 0000ff | Ellipse 14 8 2 2 | error
+= 1,0 | 0,0 | aff0000 b0000ff | 37.6a8.2a6b2a5.a10ba4.a10ba5.2a6b2a8.6a37.
+16 10 | pen 0 1 ff0000 | brush 0000ff | RoundRect 14 8 2 2 4 4 | error
+= 1,0 | 0,0 | aff0000 b0000ff | 35.10a5.a10ba4.a10ba4.a10ba4.a10ba5.10a35.
+16 10 | pen 0 1 ff0000 | brush 0000ff | RoundRect 2 2 14 8 -4 -4 | error
+= 1,0 | 0,0 | aff0000 b0000ff | 35.10a5.a10ba4.a10ba4.a10ba4.a10ba5.10a35.
+16 10 | pen 0 1 ff0000 | brush 0000ff | RoundRect 2 2 14 8 0 0 | error
+= 1,0 | 0,0 | aff0000 b0000ff | 34.12a4.a10ba4.a10ba4.a10ba4.a10ba4.12a34.
+16 10 | pen 0 1 ff0000 | brush 0000ff | Rectangle 2 2 2 8 | error
+= 1,0 | 0,0 |  | 160.
+16 10 | pen 0 1 ff0000 | brush 0000ff | Rectangle 2 2 3 8 | error
+= 1,0 | 0,0 | aff0000 | 34.a15.a15.a15.a15.a15.a45.
+16 10 | pen 0 1 ff0000 | brush 0000ff | Rectangle 2 2 4 8 | error
+= 1,0 | 0,0 | aff0000 | 34.2a14.2a14.2a14.2a14.2a14.2a44.
+16 10 | pen 0 1 ff0000 | brush 0000ff | Ellipse 2 2 2 8 | error
+= 1,0 | 0,0 |  | 160.
+16 10 | pen 0 1 ff0000 | brush 0000ff | Ellipse 2 2 3 8 | error
+= 1,0 | 0,0 | aff0000 | 34.a15.a15.a15.a15.a15.a45.
+16 10 | pen 0 1 ff0000 | brush 0000ff | Ellipse 2 2 4 4 | error
+= 1,0 | 0,0 | aff0000 | 34.a15.a109.
+16 10 | pen 0 1 ff0000 | brush 0000ff | Polygon 2,2 | error
+= 0,87 | 0,0 |  | 160.
+16 10 | pen 0 1 ff0000 | brush 0000ff | Polygon 2,2 9,2 | error
+= 1,0 | 0,0 | aff0000 | 34.8a118.
+16 10 | pen 0 1 ff0000 | brush 0000ff | Polygon | error
+= 0,87 | 0,0 |  | 160.
+16 10 | pen 0 1 ff0000 | brush 0000ff | Polyline 2,2 | error
+= 0,87 | 0,0 |  | 160.
+16 10 | pen 0 1 ff0000 | brush 0000ff | Polyline | error
+= 0,87 | 0,0 |  | 160.
+16 10 | pen 0 1 ff0000 | at 1 1 | PolylineTo | error
+= 1,0 | 1,1 |  | 160.
+16 10 | pen 0 1 ff0000 | at 1 1 | PolylineTo 9,3 | error
+= 1,0 | 9,3 | aff0000 | 17.3a16.4a16.a103.
+16 10 | pen 0 1 ff0000 | brush 0000ff | PolyPolygon 1,3 1,1 1,1 7,1 7,7 | error
+= 0,87 | 0,0 |  | 160.
+16 10 | pen 0 1 ff0000 | brush 0000ff | PolyPolygon 0,3 1,1 7,1 7,7 | error
+= 0,87 | 0,0 |  | 160.
+16 10 | pen 0 1 ff0000 | brush 0000ff | PolyPolygon 2,3 1,1 9,1 1,3 7,3 7,7 | error
+= 1,0 | 0,0 | aff0000 b0000ff | 17.9a23.7a10.2a3ba12.a2ba13.3a15.a40.
+16 10 | pen 0 1 ff0000 | PolyPolyline 1,3 1,1 1,1 7,1 7,7 | error
+= 0,87 | 0,0 |  | 160.
+16 10 | pen 0 1 ff0000 | PolyPolyline 2,3 1,1 9,1 1,3 7,3 7,7 | error
+= 1,0 | 0,0 | aff0000 | 17.8a24.7a15.a15.a15.a56.
+16 10 | pen 0 1 ff0000 | PolyBezier 1,1 5,1 9,3 | error
+= 0,87 | 0,0 |  | 160.
+16 10 | pen 0 1 ff0000 | PolyBezier 1,1 5,1 9,3 9,9 1,1 | error
+= 0,87 | 0,0 |  | 160.
+16 10 | pen 0 1 ff0000 | PolyBezier 1,1 5,1 9,3 9,9 | error
+= 1,0 | 0,0 | aff0000 | 17.4a16.2a16.a15.a16.a15.a16.a15.a22.
+16 10 | pen 0 1 ff0000 | PolyBezier 1,1 | error
+= 0,87 | 0,0 |  | 160.
+16 10 | pen 0 1 ff0000 | at 1 1 | PolyBezierTo 5,1 9,3 9,9 | error
+= 1,0 | 9,9 | aff0000 | 17.4a16.2a16.a15.a16.a15.a16.a15.a22.
+16 10 | pen 0 1 ff0000 | at 1 1 | PolyBezierTo 5,1 9,3 9,9 1,1 | error
+= 0,87 | 1,1 |  | 160.
+16 10 | pen 0 1 ff0000 | at 1 1 | PolyBezierTo 5,1 | error
+= 0,87 | 1,1 |  | 160.
+16 10 | pen 0 1 ff0000 | at 3 3 | LineTo 3 3 | error
+= 1,0 | 3,3 |  | 160.
+16 10 | pen 0 3 ff0000 | at 4 4 | LineTo 4 4 | error
+= 1,0 | 4,4 | aff0000 | 52.a14.3a14.a75.
+16 10 | pen 0 1 ff0000 | Arc 2 2 14 8 9 5 9 5 | error
+= 1,0 | 0,0 | aff0000 | 37.6a8.2a6.2a5.a10.a4.a10.a5.2a6.2a8.6a37.
+16 10 | pen 0 1 ff0000 | Arc 2 2 2 8 9 5 9 5 | error
+= 1,0 | 0,0 |  | 160.
+16 10 | pen 0 1 ff0000 | at 0 0 | ArcTo 2 2 14 8 14 2 2 2 | error
+= 1,0 | 3,2 | aff0000 | 3a16.4a14.6a9.a6.a100.
+16 10 | pen 0 1 ff0000 | at 0 0 | ArcTo 2 2 2 8 9 5 9 5 | error
+= 1,0 | 0,0 |  | 160.
+16 10 | pen 0 1 ff0000 | brush 0000ff | Chord 2 2 14 8 14 2 2 2 | error
+= 1,0 | 0,0 | aff0000 | 37.6a9.8a100.
+16 10 | pen 0 1 ff0000 | brush 0000ff | Pie 2 2 14 8 14 2 2 2 | error
+= 1,0 | 0,0 | aff0000 b0000ff | 37.6a9.2a4b2a10.4a86.
+16 10 | pen 0 1 ff0000 | brush 0000ff | Pie 2 2 14 8 14 2 14 2 | error
+= 1,0 | 0,0 | aff0000 b0000ff | 37.6a8.2a5b3a5.a5b2a3ba4.a10ba5.2a6b2a8.6a37.
+16 10 | pen 0 1 ff0000 | at 0 0 | AngleArc 7 5 4 0 90 | error
+= 1,0 | 7,1 | aff0000 | 2a16.2a4.a11.2a3.2a11.2a2.a13.2a.a14.2a68.
+16 10 | pen 0 1 ff0000 | at 0 0 | AngleArc 7 5 0 0 90 | error
+= 1,0 | 7,5 | aff0000 | a16.2a16.a16.a16.2a89.
+16 10 | pen 0 1 ff0000 | at 0 0 | AngleArc 7 5 -4 0 90 | error
+= 0,87 | 0,0 |  | 160.
+16 10 | pen 0 1 ff0000 | at 0 0 | AngleArc 7 5 4 30 0 | error
+= 1,0 | 10,3 | aff0000 | 2a16.4a16.3a16.a102.
+2 2 | rop 0 | error | rop 17 | error | rop 7 | rop 13
+= 13,0,0,0,17,7 | 0,0 |  | 4.
+2 2 | mode 0 | error | mode 3 | error | mode 2 | mode 1
+= 1,0,0,0,3,2 | 0,0 |  | 4.
+2 2 | arc 0 | error | arc 3 | error | arc 2 | arc 1
+= 0,87,0,87,1,2 | 0,0 |  | 4.
+20 14 | mapmode 8 | wext 1 -1 | vext 1 1 | vorg 0 13 | pen 0 1 ff0000 | brush 0000ff | Rectangle 2 2 18 11
+= 1 | 0,0 | aff0000 b0000ff | 42.16a4.a14ba4.a14ba4.a14ba4.a14ba4.a14ba4.a14ba4.a14ba4.16a62.
+20 14 | mapmode 8 | wext 1 -1 | vext 1 1 | vorg 0 13 | pen 0 1 ff0000 | brush 0000ff | Rectangle 2 11 18 2
+= 1 | 0,0 | aff0000 b0000ff | 42.16a4.a14ba4.a14ba4.a14ba4.a14ba4.a14ba4.a14ba4.a14ba4.16a62.
+20 14 | mapmode 8 | wext 1 -1 | vext 1 1 | vorg 0 13 | pen 0 1 ff0000 | brush 0000ff | Ellipse 2 11 18 2
+= 1 | 0,0 | aff0000 b0000ff | 48.4a12.4a4b4a7.a12ba5.a14ba4.a14ba4.a14ba5.a12ba7.4a4b4a12.4a68.
+20 14 | mapmode 8 | wext 1 -1 | vext 1 1 | vorg 0 13 | nopen | brush 0000ff | Rectangle 2 11 18 2
+= 1 | 0,0 | a0000ff | 42.15a5.15a5.15a5.15a5.15a5.15a5.15a5.15a83.
+20 14 | mapmode 8 | wext 1 -1 | vext 1 1 | vorg 0 13 | nopen | brush 0000ff | Ellipse 2 11 18 2
+= 1 | 0,0 | a0000ff | 48.3a13.11a8.13a6.15a5.15a6.13a8.11a13.3a89.
+20 14 | mapmode 8 | wext 1 -1 | vext 1 1 | vorg 0 13 | pen 0 1 ff0000 | brush 0000ff | Pie 2 11 18 2 18 11 2 11
+= 1 | 0,0 | aff0000 b0000ff | 48.4a12.4a4b4a9.2a6b2a12.2a2b2a16.2a149.
+20 14 | mapmode 8 | wext 1 -1 | vext 1 1 | vorg 0 13 | pen 0 1 ff0000 | brush 0000ff | arc 2 | Pie 2 11 18 2 18 11 2 11
+= 1,1 | 0,0 | aff0000 b0000ff | 64.a10.a7.ab2a6.2aba5.a4b2a2.2a4ba4.a6b2a6ba4.a14ba5.a12ba7.4a4b4a12.4a68.
+20 14 | mapmode 8 | wext 1 -1 | vext 1 1 | vorg 0 13 | pen 0 1 ff0000 | at 0 0 | AngleArc 9 6 5 0 90
+= 1 | 9,1 | aff0000 | 153.2a16.2a.a14.2a2.a12.3a4.a10.2a5.2a9.2a6.a9.2a18.
+20 14 | mapmode 8 | wext 1 -1 | vext 1 1 | vorg 0 13 | hatch 2 ff0000 | Rectangle 2 11 18 2
+= 1 | 0,0 | a000000 bff0000 | 42.16a4.ab7.b5.a4.a.b7.b4.a4.a2.b7.b3.a4.a3.b7.b2.a4.a4.b7.b.a4.a5.b7.ba4.a6.b7.a4.16a62.
+20 14 | mapmode 8 | wext 1 -1 | vext 1 1 | vorg 0 13 | brush 0000ff | FillRect 2 11 18 2
+= 1 | 0,0 | a0000ff | 42.16a4.16a4.16a4.16a4.16a4.16a4.16a4.16a4.16a62.
+20 14 | mapmode 8 | wext 1 -1 | vext 1 1 | vorg 0 13 | brush 0000ff | FrameRect 2 11 18 2
+= 0 | 0,0 |  | 280.
+20 14 | mapmode 8 | wext 1 -1 | vext 1 1 | vorg 0 13 | brush 0000ff | FrameRect 2 2 18 11
+= 0 | 0,0 |  | 280.
+20 14 | mapmode 8 | wext 1 -1 | vext 1 1 | vorg 0 13 | InvertRect 2 11 18 2
+= 1 | 0,0 | a000000 | 42.16a4.16a4.16a4.16a4.16a4.16a4.16a4.16a4.16a62.
+20 14 | mapmode 8 | wext 1 -1 | vext 1 1 | vorg 0 13 | DrawFocusRect 2 11 18 2
+= 0 | 0,0 |  | 280.
+20 14 | mapmode 8 | wext 1 1 | vext 2 2 | pen 0 2 ff0000 | brush 0000ff | Rectangle 2 2 8 6
+= 1 | 0,0 | aff0000 b0000ff | 42.15a5.15a5.15a5.15a5.4a7b4a5.4a7b4a5.4a7b4a5.15a5.15a5.15a5.15a23.
+20 14 | mapmode 8 | wext 1 1 | vext 2 2 | pen 0 1 ff0000 | brush 0000ff | Rectangle 2 2 8 6
+= 1 | 0,0 | aff0000 b0000ff | 63.13a7.13a7.2a9b2a7.2a9b2a7.2a9b2a7.2a9b2a7.2a9b2a7.13a7.13a44.
+20 14 | mapmode 8 | wext 1 1 | vext 2 2 | pen 0 1 ff0000 | at 1 1 | LineTo 8 1 | LineTo 8 5
+= 1,1 | 8,5 | aff0000 | 23.14a5.15a18.2a18.2a18.2a18.2a18.2a18.2a18.2a18.2a63.
+20 14 | mapmode 8 | wext 1 1 | vext 2 1 | pen 0 2 ff0000 | at 1 2 | LineTo 8 2 | LineTo 8 9
+= 1,1 | 8,9 | aff0000 | 22.14a5.17a16.4a16.4a16.4a16.4a16.4a16.4a16.4a82.
+20 14 | mapmode 8 | wext 1 1 | vext 1 2 | pen 0 2 ff0000 | at 2 1 | LineTo 14 1 | LineTo 14 5
+= 1,1 | 14,5 | aff0000 | 2.12a8.13a7.13a7.13a18.2a18.2a18.2a18.2a18.2a18.2a18.2a19.a45.
+20 14 | mapmode 8 | wext 2 2 | vext 1 1 | pen 0 4 ff0000 | at 4 6 | LineTo 32 6 | LineTo 32 20
+= 1,1 | 32,20 | aff0000 | 43.14a5.15a18.2a18.2a18.2a18.2a18.2a18.2a18.2a63.
+20 14 | mapmode 8 | wext 2 2 | vext 1 1 | pen 0 1 ff0000 | at 5 7 | LineTo 31 7 | LineTo 31 19
+= 1,1 | 31,19 | aff0000 | 83.14a19.a19.a19.a19.a19.a83.
+20 14 | mapmode 8 | wext 2 2 | vext 1 1 | pen 1 1 ff0000 | at 5 7 | LineTo 31 7 | LineTo 31 19
+= 1,1 | 31,19 | aff0000 | 83.14a19.a19.a19.a19.a103.
+20 14 | mapmode 8 | wext 1 1 | vext 2 2 | pen 1 1 ff0000 | at 0 1 | LineTo 8 1 | LineTo 8 5
+= 1,1 | 8,5 | aff0000 | 21.16a3.17a18.2a18.2a18.2a18.2a18.2a18.2a18.2a18.2a63.
+20 14 | mapmode 8 | wext 1 1 | vext 2 2 | pen 0 0 ff0000 | at 0 1 | LineTo 8 1 | LineTo 8 5
+= 1,1 | 8,5 | aff0000 | 40.17a19.a19.a19.a19.a19.a19.a19.a83.
+20 14 | mapmode 8 | wext 1 1 | vext 2 2 | pen 0 1 ff0000 | brush 0000ff | RoundRect 1 1 9 6 4 4
+= 1 | 0,0 | aff0000 b0000ff | 26.8a9.14a6.4a6b4a5.2a12b2a4.2a12b2a3.2a13b2a3.2a13b2a4.2a12b2a4.2a12b2a5.14a6.14a43.
+20 14 | mapmode 8 | wext 1 1 | vext 2 2 | brush 0000ff | FrameRect 1 1 9 6
+= 1 | 0,0 | a0000ff | 42.16a4.16a4.2a12.2a4.2a12.2a4.2a12.2a4.2a12.2a4.2a12.2a4.2a12.2a4.16a4.16a42.
+20 14 | mapmode 8 | wext 1 1 | vext 2 2 | DrawFocusRect 1 1 9 6
+= 1 | 0,0 | a000000 | 43.a.a.a.a.a.a.a.a4.a.a.a.a.a.a.a.a6.a13.a4.a13.a6.a13.a4.a13.a6.a13.a4.a13.a6.a.a.a.a.a.a.a.a4.a.a.a.a.a.a.a.a43.
+20 14 | mapmode 8 | wext 1 1 | vext 2 2 | nopen | brush 0000ff | Rectangle 1 1 9 6
+= 1 | 0,0 | a0000ff | 42.15a5.15a5.15a5.15a5.15a5.15a5.15a5.15a5.15a63.
+20 14 | mapmode 8 | wext 1 1 | vext 2 2 | nopen | brush 0000ff | Ellipse 1 1 9 6
+= 1 | 0,0 | a0000ff | 48.3a13.11a8.13a7.13a6.15a6.13a7.13a8.11a13.3a69.
+24 12 | mapmode 8 | wext 100 100 | vext 125 125 | pen 0 1 ff0000 | at 2 2 | LineTo 14 2 | LineTo 14 8 | LineTo 2 5
+= 1,1,1 | 2,5 | aff0000 | 75.16a23.a23.a9.a13.a10.4a9.a14.4a5.a18.4a.a22.2a29.
+24 12 | mapmode 8 | wext 100 100 | vext 150 150 | pen 0 1 ff0000 | at 2 2 | LineTo 11 2 | LineTo 11 6 | LineTo 2 4
+= 1,1,1 | 2,4 | aff0000 | 52.14a9.15a22.2a22.2a9.6a7.2a9.10a3.2a14.10a18.6a54.
+24 12 | mapmode 8 | wext 100 100 | vext 180 180 | pen 0 1 ff0000 | at 2 2 | LineTo 11 2 | LineTo 11 6 | LineTo 2 4
+= 1,1,1 | 2,4 | aff0000 | 77.16a7.17a22.2a22.2a7.5a10.2a7.9a6.2a11.9a2.2a15.9a19.5a3.
+24 12 | mapmode 8 | wext 100 100 | vext 100 200 | pen 0 1 ff0000 | at 2 2 | LineTo 20 2 | LineTo 20 5 | LineTo 2 3
+= 1,1,1 | 2,3 | aff0000 | 98.19a23.a6.2a15.a8.4a11.a12.5a6.a17.4a2.a21.3a27.
+24 12 | mapmode 8 | wext 100 100 | vext 75 75 | pen 0 2 ff0000 | at 2 2 | LineTo 20 2 | LineTo 20 12 | LineTo 2 8
+= 1,1,1 | 2,8 | aff0000 | 27.13a10.14a22.2a22.2a22.2a10.5a7.2a10.10a2.2a14.10a19.5a56.
+24 12 | mapmode 8 | wext 100 100 | vext 50 50 | pen 0 2 ff0000 | at 2 2 | LineTo 40 2 | LineTo 40 20 | LineTo 2 18
+= 1,1,1 | 2,18 | aff0000 | 25.20a23.a23.a23.a23.a23.a23.a23.a5.9a9.a14.10a27.
+24 12 | mapmode 8 | wext 100 100 | vext 101 101 | pen 0 1 ff0000 | at 2 2 | LineTo 20 2 | LineTo 20 9 | LineTo 2 8
+= 1,1,1 | 2,8 | aff0000 | 50.19a23.a23.a23.a23.a23.a6.9a8.a15.9a51.
+24 12 | mapmode 8 | wext 100 100 | vext 101 101 | pen 1 1 ff0000 | at 2 2 | LineTo 20 2 | LineTo 20 9 | LineTo 2 8
+= 1,1,1 | 2,8 | aff0000 | 50.18a128.8a8.a15.9a51.
+24 12 | mapmode 8 | wext 100 100 | vext 150 150 | pen 1 1 ff0000 | at 2 2 | LineTo 14 2 | LineTo 14 7 | LineTo 2 6
+= 1,1,1 | 2,6 | aff0000 | 52.18a5.19a22.2a22.2a22.2a22.2a22.2a5.10a7.2a5.19a14.10a2.
+24 12 | mapmode 8 | wext 100 100 | vext 300 100 | nopen | brush 336699 | pen 6 1 ff0000 | Rectangle 1 2 6 9
+= 1 | 0,0 | aff0000 b336699 | 51.15a9.3a9b3a9.3a9b3a9.3a9b3a9.3a9b3a9.3a9b3a9.15a78.
+24 12 | mapmode 8 | wext 100 100 | vext 300 100 | pen 0 1 ff0000 | FrameRect 1 1 6 9 0000ff | DrawFocusRect 2 3 6 7
+= 1,1 | 0,0 | a000000 | 78.a.a.a.a.a.a14.a7.a.a12.a.a7.a14.a.a.a.a.a.a126.
+24 12 | mapmode 8 | wext 100 100 | vext 40 40 | FrameRect 10 10 40 25 0000ff
+= 1 | 0,0 |  | 288.
+24 12 | mapmode 8 | wext 100 100 | vext 200 200 | org 1 0 | DrawFocusRect 1 1 8 5
+= 1 | 0,0 | a000000 | 50.a.a.a.a.a.a.a12.a.a.a.a.a.a.a10.a11.a12.a11.a10.a11.a12.a11.a10.a.a.a.a.a.a.a12.a.a.a.a.a.a.a56.
+24 12 | org 1 0 | DrawFocusRect 1 1 12 8
+= 1 | 0,0 | a000000 | 25.a.a.a.a.a.a37.a9.a37.a9.a37.a.a.a.a.a.a108.
+24 12 | org 1 0 | rop 7 | hatch 4 ff0000 | PatBlt 1 1 12 8 f00021
+= 13,1 | 0,0 | aff0000 | 29.a23.a19.12a16.a23.a23.a23.a23.a90.
+24 12 | mapmode 8 | wext 100 100 | vext 100 300 | pen 0 1 ff0000 | at 2 1 | LineTo 20 1 | LineTo 20 3 | LineTo 2 2
+= 1,1,1 | 2,2 | aff0000 | 74.19a23.a23.a6.3a14.a9.6a8.a15.6a2.a21.3a51.
+24 12 | mapmode 8 | wext 100 100 | vext 100 400 | pen 0 1 ff0000 | at 2 1 | LineTo 20 1 | LineTo 20 2
+= 1,1 | 20,2 | aff0000 | 98.19a23.a23.a23.a99.
+24 12 | mapmode 8 | wext 100 100 | vext 200 100 | pen 0 1 ff0000 | at 2 1 | LineTo 10 1 | LineTo 10 9 | LineTo 2 5
+= 1,1,1 | 2,5 | aff0000 | 28.17a22.2a22.2a22.2a7.2a13.2a9.4a9.2a13.4a5.2a17.4a.2a21.3a51.
+24 12 | mapmode 8 | wext 100 100 | vext 150 100 | pen 0 1 ff0000 | at 2 1 | LineTo 10 1 | LineTo 10 9 | LineTo 2 5
+= 1,1,1 | 2,5 | aff0000 | 27.13a22.2a22.2a22.2a11.2a9.2a13.3a6.2a16.3a3.2a19.5a22.2a56.
+24 12 | mapmode 8 | wext 100 100 | vext 140 100 | pen 0 1 ff0000 | at 2 1 | LineTo 10 1 | LineTo 10 9 | LineTo 2 5
+= 1,1,1 | 2,5 | aff0000 | 27.12a23.a23.a23.a13.a9.a14.3a6.a17.2a4.a19.3a.a22.2a57.
+24 12 | mapmode 8 | wext 100 100 | vext 100 200 | pen 0 2 ff0000 | at 2 1 | LineTo 20 1 | LineTo 20 4
+= 1,1 | 20,4 | aff0000 | 2.18a6.19a5.19a5.19a22.2a22.2a22.2a22.2a22.2a23.a51.
+24 12 | mapmode 8 | wext 100 100 | vext 25 300 | pen 0 4 ff0000 | at 8 1 | LineTo 80 1 | LineTo 80 3
+= 1,1 | 80,3 | aff0000 | 74.19a23.a23.a23.a23.a23.a75.
+24 12 | mapmode 8 | wext 100 100 | vext 25 300 | pen 0 5 ff0000 | at 8 1 | LineTo 80 1 | LineTo 80 3
+= 1,1 | 80,3 | aff0000 | 74.19a23.a23.a23.a23.a23.a75.
+24 12 | mapmode 8 | wext 100 100 | vext 25 300 | pen 0 6 ff0000 | at 8 1 | LineTo 80 1 | LineTo 80 3
+= 1,1 | 80,3 | aff0000 | 2.19a5.19a5.19a5.19a5.19a5.19a5.19a5.19a5.19a5.19a5.19a5.19a3.
+24 12 | mapmode 8 | wext 100 100 | vext 300 25 | pen 0 1 ff0000 | at 1 20 | LineTo 6 20 | LineTo 6 40
+= 1,1 | 6,40 | aff0000 | 122.18a21.3a21.3a21.3a21.3a21.3a28.
+24 12 | mapmode 8 | wext 100 100 | vext 300 25 | pen 0 2 ff0000 | at 1 20 | LineTo 6 20 | LineTo 6 40
+= 1,1 | 6,40 | aff0000 | 121.20a18.6a18.6a18.6a18.6a18.6a27.
+24 12 | mapmode 8 | wext 100 100 | vext 145 145 | pen 0 1 ff0000 | at 2 2 | LineTo 14 2 | LineTo 14 7 | LineTo 2 6
+= 1,1,1 | 2,6 | aff0000 | 75.18a23.a23.a23.a23.a23.a7.8a8.a15.9a27.
+24 12 | mapmode 8 | wext 100 100 | vext 149 149 | pen 0 1 ff0000 | at 2 2 | LineTo 14 2 | LineTo 14 7 | LineTo 2 6
+= 1,1,1 | 2,6 | aff0000 | 52.18a5.19a22.2a22.2a22.2a22.2a22.2a5.19a5.19a26.
+24 12 | mapmode 8 | wext 100 100 | vext 300 100 | nopen | brush 0000ff | FrameRect 1 1 6 9 | DrawFocusRect 2 3 6 7
+= 1,1 | 0,0 | a0000ff b000000 cffff00 | 27.15a9.3a9.3a9.3ab.b.b.b.baca9.3a.b7.cac9.3ab.b6.aca9.3a.b.b.b.b.cac9.3a9.3a9.15a78.
+24 12 | mapmode 8 | wext 100 100 | vext 40 40 | brush 0000ff | FrameRect 10 10 40 25
+= 1 | 0,0 |  | 288.
+24 12 | mapmode 8 | wext 100 100 | vext 60 60 | brush 0000ff | FrameRect 10 10 40 19
+= 1 | 0,0 | a0000ff | 150.18a6.a16.a6.a16.a6.a16.a6.a16.a24.
+24 12 | mapmode 8 | wext 100 100 | vext 60 60 | brush 0000ff | PatBlt 5 5 1 1 f00021 | PatBlt 10 5 0 10 f00021 | FrameRect 20 5 21 15 | FrameRect 30 5 32 15 | FillRect 35 5 36 12
+= 1,1,1,1,1 | 0,0 | a0000ff | 75.a8.a5.a2.a14.a5.a2.a14.a5.a2.a14.a5.a2.a14.a5.a17.a5.a77.
+24 12 | brush 0000ff | rop 7 | FrameRect 1 1 2 5 | FrameRect 3 1 5 5 | FrameRect 6 1 10 2 | FrameRect 6 3 10 5 | FrameRect 12 1 12 6
+= 13,1,1,1,1,1 | 0,0 | a0000ff | 25.a.2a.4a15.a.2a6.2a12.a.2a.4a.2a12.a.2a.4a.2a179.
+20 12 | rop 7 | pen 0 3 00ffff | nobrush | Ellipse 1 1 19 11
+= 13,1 | 0,0 | aff0000 | 7.5a11.14a5.16a3.7a5.6a.4a12.7a14.6a14.3a.3a12.3a2.7a5.6a3.16a5.14a10.5a8.
+12 12 | brush 0000ff | FrameRect 3 3 3 8
+= 1 | 0,0 | a0000ff | 50.2a10.2a10.2a68.
+12 12 | brush 0000ff | FrameRect 3 3 8 3
+= 1 | 0,0 | a0000ff | 27.5a7.5a100.
+12 12 | brush 0000ff | FrameRect 3 3 3 3
+= 1 | 0,0 | a0000ff | 26.2a10.2a104.
+12 12 | brush 0000ff | FrameRect 3 3 4 8
+= 1 | 0,0 | a0000ff | 39.a11.a11.a11.a11.a56.
+12 12 | brush 0000ff | FrameRect 3 3 8 4
+= 1 | 0,0 | a0000ff | 39.5a100.
+12 12 | brush 0000ff | FrameRect 3 3 5 8
+= 1 | 0,0 | a0000ff | 39.2a10.2a10.2a10.2a10.2a55.
+12 12 | brush 0000ff | FrameRect 3 3 8 5
+= 1 | 0,0 | a0000ff | 39.5a7.5a88.
+12 12 | brush 0000ff | FrameRect 3 3 5 5
+= 1 | 0,0 | a0000ff | 39.2a10.2a91.
+24 20 | mapmode 8 | wext 100 100 | vext 250 250 | brush 0000ff | FrameRect 3 3 3 8
+= 1 | 0,0 | a0000ff | 245.5a19.5a19.5a19.5a19.5a19.5a19.5a19.5a62.
+24 20 | mapmode 8 | wext 100 100 | vext 250 250 | brush 0000ff | FrameRect 3 3 8 3
+= 1 | 0,0 | a0000ff | 128.12a12.12a12.12a12.12a12.12a244.
+24 20 | mapmode 8 | wext 100 100 | vext 250 250 | brush 0000ff | FrameRect 3 3 5 6
+= 1 | 0,0 | a0000ff | 200.5a19.5a19.5a19.5a19.5a19.5a19.5a131.
+24 20 | mapmode 8 | wext 100 100 | vext 250 250 | brush 0000ff | FrameRect 3 3 4 4
+= 1 | 0,0 | a0000ff | 200.2a22.2a254.
+24 20 | mapmode 8 | wext 100 100 | vext 250 250 | brush 0000ff | FrameRect 2 2 7 6
+= 1 | 0,0 | a0000ff | 125.13a11.13a11.13a11.3a7.3a11.3a7.3a11.3a7.3a11.3a7.3a11.3a7.3a11.13a11.13a126.
+30 10 | pen 1 1 ff0000 | bk 0000ff | at 1 1 | LineTo 11 1 | LineTo 20 1 | LineTo 29 1
+= 1,1,1 | 29,1 | aff0000 b0000ff | 31.18a6b4a241.
+30 10 | pen 1 1 ff0000 | bk 0000ff | at 1 1 | LineTo 11 1 | at 11 1 | LineTo 29 1
+= 1,1 | 29,1 | aff0000 | 31.28a241.
+30 10 | pen 1 1 ff0000 | bk 0000ff | at 1 1 | LineTo 11 1 | nobrush | LineTo 29 1
+= 1,1 | 29,1 | aff0000 b0000ff | 31.18a6b4a241.
+30 10 | pen 1 1 ff0000 | bk 0000ff | at 1 1 | LineTo 11 1 | pen 1 1 00ff00 | LineTo 29 1
+= 1,1 | 29,1 | aff0000 b00ff00 | 31.10a18b241.
+30 10 | pen 1 1 ff0000 | bk 0000ff | at 1 1 | LineTo 11 1 | Polyline 1,3 28,3 | LineTo 29 1
+= 1,1,1 | 29,1 | aff0000 b0000ff | 31.25a3b32.18a6b3a182.
+30 10 | pen 1 1 ff0000 | bk 0000ff | at 1 1 | LineTo 11 1 | PolylineTo 20,1 29,1
+= 1,1 | 29,1 | aff0000 b0000ff | 31.18a6b4a241.
+30 10 | pen 1 1 ff0000 | bk 0000ff | at 1 1 | PolylineTo 5,1 11,1 | LineTo 29 1
+= 1,1 | 29,1 | aff0000 b0000ff | 31.18a6b4a241.
+30 10 | pen 1 1 ff0000 | bk 0000ff | at 1 1 | LineTo 11 1 | PolyBezierTo 15,1 20,1 29,1
+= 1,1 | 29,1 | aff0000 b0000ff | 31.18a6b4a241.
+30 10 | pen 1 1 ff0000 | bk 0000ff | at 1 1 | PolyBezierTo 4,1 7,1 11,1 | LineTo 29 1
+= 1,1 | 29,1 | aff0000 b0000ff | 31.18a6b4a241.
+30 10 | pen 1 1 ff0000 | bk 0000ff | at 1 1 | LineTo 11 1 | Rectangle 1 3 28 8 | LineTo 29 1
+= 1,1,1 | 29,1 | aff0000 b0000ff | 31.16a6b6a32.3a6b18a3.a25.a3.a25.a3.a25.a3.12a6b9a62.
+30 10 | pen 1 1 ff0000 | bk 0000ff | at 1 1 | LineTo 11 1 | rop 7 | LineTo 29 1
+= 1,13,1 | 29,1 | aff0000 b00ffff cffff00 | 31.10a8b6c4b241.
+30 10 | pen 1 1 ff0000 | bk 0000ff | at 1 1 | LineTo 11 1 | clip 0 0 25 10 | LineTo 29 1
+= 1,1 | 29,1 | aff0000 b0000ff | 31.18a6b245.
+30 10 | pen 1 1 ff0000 | bk 0000ff | at 1 1 | LineTo 11 1 | nopen | LineTo 20 1 | pen 1 1 00ff00 | LineTo 29 1
+= 1,1,1 | 29,1 | aff0000 b00ff00 | 31.10a9.9b241.
+30 10 | pen 1 1 ff0000 | bk 0000ff | at 1 1 | LineTo 11 1 | bkmode 1 | LineTo 29 1
+= 1,1 | 29,1 | aff0000 | 31.18a6.4a241.
+30 10 | pen 1 1 ff0000 | bk 0000ff | at 1 1 | LineTo 11 1 | pen 0 1 00ff00 | LineTo 15 1 | pen 1 1 ff0000 | LineTo 29 1
+= 1,1,1 | 29,1 | aff0000 b00ff00 | 31.10a4b14a241.
+30 10 | pen 1 1 ff0000 | bk 0000ff | at 1 1 | LineTo 11 1 | ArcTo 11 1 29 9 29 1 29 9 | LineTo 20 9
+= 1,1,1 | 20,9 | aff0000 b0000ff | 31.22a20.4a2.4b3a16.a28.a29.a30.a30.a3b6.3a21.3b5a26.a8.
+30 10 | pen 1 1 ff0000 | bk 0000ff | at 1 1 | LineTo 11 1 | AngleArc 15 5 3 0 90 | LineTo 29 9
+= 1,1,1 | 29,9 | aff0000 b0000ff | 31.11a30.2a.2b27.2a.ba27.2ab2a27.a2.2a30.2a30.2a30.2a31.
+30 10 | pen 1 1 ff0000 | bk 0000ff | at 1 1 | Polyline 1,1 11,1 | LineTo 29 1
+= 1,1 | 29,1 | aff0000 b0000ff | 31.8a6b14a241.
+30 10 | pen 1 1 ff0000 | bk 0000ff | at 1 1 | LineTo 11 1 | org 3 3 | LineTo 29 1
+= 1,1 | 29,1 | aff0000 b0000ff | 31.18a6b4a241.
+30 10 | pen 1 1 ff0000 | bk 0000ff | at 1 1 | LineTo 11 1 | mapmode 8 | LineTo 29 1
+= 1,1 | 29,1 | aff0000 b0000ff | 31.18a6b4a241.
+30 10 | pen 1 1 ff0000 | bk 0000ff | at 1 1 | LineTo 11 1 | FillRect 0 5 3 7 | LineTo 29 1
+= 1,1,1 | 29,1 | aff0000 b0000ff | 31.18a6b4a241.
+30 10 | pen 1 1 ff0000 | bk 0000ff | at 1 1 | LineTo 11 1 | arc 2 | mode 2 | LineTo 29 1
+= 1,1,1,1 | 29,1 | aff0000 b0000ff | 31.18a6b4a241.
+20 12 | pen 6 9 ff0000 | brush 0000ff | Ellipse 1 1 19 11
+= 1 | 0,0 | aff0000 | 45.11a7.15a4.17a3.17a2.18a3.17a3.17a4.15a7.11a24.
+20 12 | pen 6 9 ff0000 | brush 0000ff | Chord 1 1 19 11 0 0 19 3
+= 1 | 0,0 | aff0000 | 45.11a7.15a4.17a3.17a2.18a3.17a3.17a4.15a7.11a24.
+20 12 | pen 6 9 ff0000 | brush 0000ff | Ellipse 3 1 12 11
+= 1 | 0,0 | aff0000 | 46.4a15.6a13.8a12.8a11.9a12.8a12.8a13.6a15.4a30.
+20 12 | pen 6 10 ff0000 | brush 0000ff | Rectangle 1 1 19 11
+= 1 | 0,0 | aff0000 | 26.8a12.8a12.8a12.8a12.8a12.8a12.8a12.8a12.8a12.8a26.
+20 12 | pen 6 10 ff0000 | brush 0000ff | Pie 1 1 19 11 0 0 19 3
+= 1 | 0,0 | aff0000 | 26.8a10.13a6.15a4.17a3.17a3.17a3.17a3.17a4.15a6.13a23.
+20 12 | pen 6 10 ff0000 | brush 0000ff | Rectangle 3 1 12 11
+= 1 | 0,0 | aff0000 | 23.9a11.9a11.9a11.9a11.9a11.9a11.9a11.9a11.9a11.9a28.
+20 12 | pen 6 11 ff0000 | brush 0000ff | RoundRect 1 1 19 11 6 4
+= 1 | 0,0 | aff0000 | 24.12a6.17a2.18a2.18a2.18a2.18a2.18a2.18a2.18a3.17a21.
+20 12 | pen 6 11 ff0000 | brush 0000ff | Arc 1 1 19 11 0 0 19 3
+= 0 | 0,0 |  | 240.
+20 12 | pen 6 12 ff0000 | brush 0000ff | Chord 1 1 19 11 0 0 19 3
+= 0 | 0,0 |  | 240.
+20 12 | pen 6 12 ff0000 | brush 0000ff | Ellipse 3 1 12 11
+= 1 | 0,0 | aff0000 | 46.4a15.6a13.8a12.8a11.9a12.8a12.8a13.6a15.4a30.
+20 12 | pen 6 14 ff0000 | brush 0000ff | Rectangle 1 1 19 11
+= 1 | 0,0 | aff0000 | 21.18a2.18a2.18a2.18a2.18a2.18a2.18a2.18a2.18a2.18a21.
+20 12 | pen 6 14 ff0000 | brush 0000ff | Pie 1 1 19 11 0 0 19 3
+= 0 | 0,0 |  | 240.
+20 12 | pen 6 14 ff0000 | brush 0000ff | Rectangle 3 1 12 11
+= 1 | 0,0 | aff0000 | 23.9a11.9a11.9a11.9a11.9a11.9a11.9a11.9a11.9a11.9a28.
+20 12 | pen 6 12 ff0000 | nobrush | Ellipse 1 1 19 11
+= 1 | 0,0 | aff0000 | 46.9a9.13a5.17a3.17a2.18a3.17a3.17a4.15a8.9a25.
+20 12 | mapmode 8 | wext 2 2 | vext 1 1 | pen 6 20 ff0000 | brush 0000ff | Ellipse 2 2 38 22
+= 1 | 0,0 | aff0000 | 26.8a10.13a6.15a4.17a3.17a3.17a3.17a3.17a4.15a6.13a23.
+20 12 | mapmode 8 | wext 2 2 | vext 1 1 | pen 6 22 ff0000 | brush 0000ff | Rectangle 2 2 38 22
+= 1 | 0,0 | aff0000 | 21.18a2.18a2.18a2.18a2.18a2.18a2.18a2.18a2.18a2.18a21.
+20 14 | pen 6 10 ff0000 | brush 0000ff | Rectangle 1 1 11 11
+= 1 | 0,0 | aff0000 | 44.5a14.7a12.9a11.9a11.9a11.9a11.9a12.7a14.5a71.
+20 14 | pen 6 10 ff0000 | brush 0000ff | Rectangle 1 1 12 11
+= 1 | 0,0 | aff0000 | 26.a19.a19.a19.a19.a19.a19.a19.a19.a19.a73.
+20 14 | pen 0 2 ff0000 | brush 0000ff | Rectangle 4 3 5 4
+= 1 | 0,0 | aff0000 | 64.a215.
+20 14 | pen 0 2 ff0000 | brush 0000ff | Rectangle 4 3 11 10
+= 1 | 0,0 | aff0000 b0000ff | 43.8a12.8a12.2a4b2a12.2a4b2a12.2a4b2a12.2a4b2a12.8a12.8a89.
+20 14 | pen 0 3 ff0000 | brush 0000ff | Rectangle 4 3 5 4
+= 1 | 0,0 | aff0000 | 44.a18.3a18.a195.
+20 14 | pen 0 3 ff0000 | brush 0000ff | Rectangle 4 3 11 10
+= 1 | 0,0 | aff0000 b0000ff | 43.9a11.9a11.9a11.3a3b3a11.3a3b3a11.3a3b3a11.9a11.9a11.9a68.
+20 14 | pen 0 4 ff0000 | brush 0000ff | Rectangle 4 3 5 4
+= 1 | 0,0 | aff0000 | 43.3a17.3a17.3a194.
+20 14 | pen 0 4 ff0000 | brush 0000ff | Rectangle 4 3 11 10
+= 1 | 0,0 | aff0000 b0000ff | 22.10a10.10a10.10a10.10a10.4a2b4a10.4a2b4a10.10a10.10a10.10a10.10a68.
+20 14 | pen 0 5 ff0000 | brush 0000ff | Rectangle 4 3 5 4
+= 1 | 0,0 | aff0000 | 23.3a16.5a15.5a15.5a16.3a174.
+20 14 | pen 0 5 ff0000 | brush 0000ff | Rectangle 4 3 11 10
+= 1 | 0,0 | aff0000 b0000ff | 22.11a9.11a9.11a9.11a9.11a9.5ab5a9.11a9.11a9.11a9.11a9.11a47.
+20 14 | pen 0 6 ff0000 | brush 0000ff | Rectangle 4 3 5 4
+= 1 | 0,0 | aff0000 | 23.3a16.5a15.5a15.5a16.3a174.
+20 14 | pen 0 6 ff0000 | brush 0000ff | Rectangle 4 3 11 10
+= 1 | 0,0 | aff0000 | .12a8.12a8.12a8.12a8.12a8.12a8.12a8.12a8.12a8.12a8.12a8.12a47.
+20 12 | fill 0 0 8 12 ffff00 | bk 00ff00 | bkmode 1 | nopen | hatch 1 ff0000 | FillRect 1 1 15 11
+= 1,1 | 0,0 | affff00 b00ff00 cff0000 | 8a12.a3bc7bc2b5.a3bc7bc2b5.a3bc7bc2b5.a3bc7bc2b5.a3bc7bc2b5.a3bc7bc2b5.a3bc7bc2b5.a3bc7bc2b5.a3bc7bc2b5.a3bc7bc2b5.8a12.
+20 12 | fill 0 0 8 12 ffff00 | bk 00ff00 | bkmode 1 | nopen | hatch 1 ff0000 | PatBlt 1 1 14 10 f00021
+= 1,1 | 0,0 | affff00 b00ff00 cff0000 | 8a12.a3bc7bc2b5.a3bc7bc2b5.a3bc7bc2b5.a3bc7bc2b5.a3bc7bc2b5.a3bc7bc2b5.a3bc7bc2b5.a3bc7bc2b5.a3bc7bc2b5.a3bc7bc2b5.8a12.
+20 12 | fill 0 0 8 12 ffff00 | bk 00ff00 | bkmode 1 | nopen | hatch 1 ff0000 | PatBlt 1 1 14 10 5a0049
+= 1,1 | 0,0 | affff00 bff0000 c00ff00 dff00ff e00ffff | 8a12.a3bc3b4de2d5.a3bc3b4de2d5.a3bc3b4de2d5.a3bc3b4de2d5.a3bc3b4de2d5.a3bc3b4de2d5.a3bc3b4de2d5.a3bc3b4de2d5.a3bc3b4de2d5.a3bc3b4de2d5.8a12.
+20 12 | fill 0 0 8 12 ffff00 | bk 00ff00 | bkmode 1 | nopen | hatch 1 ff0000 | Rectangle 1 1 15 11
+= 1,1 | 0,0 | affff00 bff0000 | 8a12.4ab3a4.b7.4ab3a4.b7.4ab3a4.b7.4ab3a4.b7.4ab3a4.b7.4ab3a4.b7.4ab3a4.b7.4ab3a4.b7.4ab3a4.b7.8a12.8a12.
+20 12 | fill 0 0 8 12 ffff00 | bk 00ff00 | bkmode 1 | nopen | hatch 1 ff0000 | Ellipse 1 1 15 11
+= 1,1 | 0,0 | affff00 bff0000 | 8a12.8a12.4ab3a12.4ab3a4.b7.4ab3a4.b7.4ab3a4.b7.4ab3a4.b7.4ab3a4.b7.4ab3a12.8a12.8a12.8a12.
+20 12 | fill 0 0 8 12 ffff00 | bk 00ff00 | bkmode 1 | nopen | hatch 1 ff0000 | FrameRect 1 1 15 11
+= 1,1 | 0,0 | affff00 b00ff00 cff0000 | 8a12.a3bc7bc2b5.ab6a6.b5.ab6a6.b5.ab6a6.b5.ab6a6.b5.ab6a6.b5.ab6a6.b5.ab6a6.b5.ab6a6.b5.a3bc7bc2b5.8a12.
+20 12 | fill 0 0 8 12 ffff00 | bk 00ff00 | bkmode 2 | nopen | hatch 1 ff0000 | FillRect 1 1 15 11
+= 1,1 | 0,0 | affff00 b00ff00 cff0000 | 8a12.a3bc7bc2b5.a3bc7bc2b5.a3bc7bc2b5.a3bc7bc2b5.a3bc7bc2b5.a3bc7bc2b5.a3bc7bc2b5.a3bc7bc2b5.a3bc7bc2b5.a3bc7bc2b5.8a12.
+20 12 | fill 0 0 8 12 ffff00 | bk 00ff00 | bkmode 2 | nopen | hatch 1 ff0000 | PatBlt 1 1 14 10 f00021
+= 1,1 | 0,0 | affff00 b00ff00 cff0000 | 8a12.a3bc7bc2b5.a3bc7bc2b5.a3bc7bc2b5.a3bc7bc2b5.a3bc7bc2b5.a3bc7bc2b5.a3bc7bc2b5.a3bc7bc2b5.a3bc7bc2b5.a3bc7bc2b5.8a12.
+20 12 | fill 0 0 8 12 ffff00 | bk 00ff00 | bkmode 2 | nopen | hatch 1 ff0000 | PatBlt 1 1 14 10 5a0049
+= 1,1 | 0,0 | affff00 bff0000 c00ff00 dff00ff e00ffff | 8a12.a3bc3b4de2d5.a3bc3b4de2d5.a3bc3b4de2d5.a3bc3b4de2d5.a3bc3b4de2d5.a3bc3b4de2d5.a3bc3b4de2d5.a3bc3b4de2d5.a3bc3b4de2d5.a3bc3b4de2d5.8a12.
+20 12 | fill 0 0 8 12 ffff00 | bk 00ff00 | bkmode 2 | nopen | hatch 1 ff0000 | Rectangle 1 1 15 11
+= 1,1 | 0,0 | affff00 b00ff00 cff0000 | 8a12.a3bc7bcb6.a3bc7bcb6.a3bc7bcb6.a3bc7bcb6.a3bc7bcb6.a3bc7bcb6.a3bc7bcb6.a3bc7bcb6.a3bc7bcb6.8a12.8a12.
+20 12 | fill 0 0 8 12 ffff00 | bk 00ff00 | bkmode 2 | nopen | hatch 1 ff0000 | Ellipse 1 1 15 11
+= 1,1 | 0,0 | affff00 b00ff00 cff0000 | 8a12.7ab12.3abc7b8.2a2bc7bc7.2a2bc7bc7.a3bc7bcb6.2a2bc7bc7.2a2bc7bc7.3abc7b8.7ab12.8a12.8a12.
+20 12 | fill 0 0 8 12 ffff00 | bk 00ff00 | bkmode 2 | nopen | hatch 1 ff0000 | FrameRect 1 1 15 11
+= 1,1 | 0,0 | affff00 b00ff00 cff0000 | 8a12.a3bc7bc2b5.ab6a6.b5.ab6a6.b5.ab6a6.b5.ab6a6.b5.ab6a6.b5.ab6a6.b5.ab6a6.b5.ab6a6.b5.a3bc7bc2b5.8a12.
+20 12 | fill 0 0 8 12 ffff00 | text ff0000 | bk 00ff00 | bkmode 1 | nopen | pattern 0102040810204080 | FillRect 1 1 15 11
+= 1,1 | 0,0 | affff00 bff0000 c00ff00 | 8a12.a5bc7bc5.a4bc7bcb5.a3bc7bc2b5.a2bc7bc3b5.abc7bc4b5.ac7bc5b5.a7bc6b5.a6bc7b5.a5bc7bc5.a4bc7bcb5.8a12.
+20 12 | fill 0 0 8 12 ffff00 | text ff0000 | bk 00ff00 | bkmode 2 | nopen | pattern 0102040810204080 | FillRect 1 1 15 11
+= 1,1 | 0,0 | affff00 bff0000 c00ff00 | 8a12.a5bc7bc5.a4bc7bcb5.a3bc7bc2b5.a2bc7bc3b5.abc7bc4b5.ac7bc5b5.a7bc6b5.a6bc7b5.a5bc7bc5.a4bc7bcb5.8a12.
+20 12 | bk ff0000 | text 00ff00 | DrawFocusRect 1 1 9 9
+= 1 | 0,0 | aff00ff b00ffff | 21.abababab12.b6.a12.a6.b12.b6.a12.a6.b12.b6.a12.a6.b12.babababa71.
+20 12 | text 00ff00 | bkmode 1 | DrawFocusRect 1 1 9 9
+= 1 | 0,0 | aff00ff b000000 | 21.abababab12.b6.a12.a6.b12.b6.a12.a6.b12.b6.a12.a6.b12.babababa71.
+20 12 | org 1 0 | bk 0000ff | DrawFocusRect 1 1 9 9
+= 1 | 0,0 | affff00 | 21.a.a.a.a20.a12.a26.a12.a26.a12.a20.a.a.a.a71.
+20 12 | bk 0000ff | text 00ff00 | InvertRect 1 1 9 9
+= 1 | 0,0 | a000000 | 21.8a12.8a12.8a12.8a12.8a12.8a12.8a12.8a71.
+24 6 | mapmode 8 | wext 1000 1000 | vext 3000 1400 | pen 0 1 ff0000 | at 1 2 | LineTo 5 2
+= 1 | 5,2 | aff0000 | 74.15a55.
+24 6 | mapmode 8 | wext 1000 1000 | vext 3000 1600 | pen 0 1 ff0000 | at 1 2 | LineTo 5 2
+= 1 | 5,2 | aff0000 | 51.12a11.15a55.
+24 6 | mapmode 8 | wext 1000 1000 | vext 3000 500 | pen 0 1 ff0000 | at 1 2 | LineTo 5 2
+= 1 | 5,2 | aff0000 | 26.15a103.
+24 6 | mapmode 8 | wext 1000 1000 | vext 3000 100 | pen 0 1 ff0000 | at 1 2 | LineTo 5 2
+= 1 | 5,2 | aff0000 | 2.15a127.
+20 14 | mapmode 8 | wext 1 1 | vext 1 1 | brush 0000ff | FrameRect 3 2 9 8
+= 1 | 0,0 | a0000ff | 43.6a14.a4.a14.a4.a14.a4.a14.a4.a14.6a131.
+20 14 | mapmode 8 | wext 1 1 | vext 1 1 | brush 0000ff | FrameRect 9 8 3 2
+= 0 | 0,0 |  | 280.
+20 14 | mapmode 8 | wext -1 1 | vext 1 1 | vorg 20 0 | brush 0000ff | FrameRect 3 8 9 2
+= 0 | 0,0 |  | 280.
+20 14 | mapmode 8 | wext 1 1 | vext -1 1 | vorg 20 0 | brush 0000ff | FrameRect 9 2 3 8
+= 1 | 0,0 | a0000ff | 51.6a14.a4.a14.a4.a14.a4.a14.a4.a14.6a123.
+20 14 | mapmode 8 | wext 1 -1 | vext 1 1 | vorg 0 14 | brush 0000ff | FrameRect 3 2 9 8
+= 0 | 0,0 |  | 280.
+20 14 | mapmode 8 | wext 1 -1 | vext 1 1 | vorg 0 14 | brush 0000ff | FrameRect 9 8 3 2
+= 0 | 0,0 |  | 280.
+20 14 | mapmode 8 | wext 1 1 | vext 1 -1 | vorg 0 14 | brush 0000ff | FrameRect 3 8 9 2
+= 0 | 0,0 |  | 280.
+20 14 | mapmode 8 | wext -1 -1 | vext 1 1 | vorg 20 14 | brush 0000ff | FrameRect 9 2 3 8
+= 0 | 0,0 |  | 280.
+20 14 | mapmode 8 | wext 1 1 | vext -1 -1 | vorg 20 14 | brush 0000ff | FrameRect 3 2 9 8
+= 0 | 0,0 |  | 280.
+20 14 | mapmode 8 | wext 1 1 | vext -1 -1 | vorg 20 14 | brush 0000ff | FrameRect 9 8 3 2
+= 0 | 0,0 |  | 280.
+20 14 | mapmode 8 | wext 2 2 | vext -1 1 | vorg 10 0 | brush 0000ff | FrameRect 3 8 9 2
+= 0 | 0,0 |  | 280.
+20 14 | fill 0 0 17 19 0000ff | rop 8 | dcpen 00ff00 | picture 2 4 00ff00 00ff00 0000ff ff00ff 0000ff 00ff00 0000ff ff0000 | Arc -1 7 2 11 2 12 19 -2 | pen 0 0 123456 | pattern 1bdf953116603a29 | FillRect 12 8 15 14
+= 1,13,0,1,1 | 0,0 | a0000ff b000000 | 17a3.17a3.17a3.17a3.17a3.17a3.17a3.17a3.12a.b.2a3.a.10a3.2a3.12ab.b2a3.12a3b2a3.12ab2.2a3.12a3b2a3.
+20 14 | fill 0 0 29 23 00ff00 | rop 15 | nopen | pattern e6d252df4ca77e16 | PatBlt -2 -4 3 5 500325
+= 1,13,1 | 0,0 | aff00ff b00ff00 | a279b
+20 14 | fill 0 0 23 10 00ffff | pen 0 0 ff00ff | dcbrush 00ffff | Pie 3 -1 12 3 -4 -2 -1 8 | pen 0 1 123456 | picture 4 1 ffff00 ff0000 808080 00ffff | FillRect 11 0 14 12
+= 1,16777215,1,1 | 0,0 | a00ffff bff00ff cffff00 dff0000 | 3a5b4acd9a2bab5acd11ab6acd18acd18acd18acd18acd18acd18acd18acd6a11.acd17.acd46.
+20 14 | fill 0 0 28 15 00ff00 | bkmode 1 | dcpen ff0000 | picture 4 3 0000ff ffff00 00ffff 000000 ff0000 00ff00 00ffff ffff00 808080 0000ff 808080 ffff00 | PolyBezierTo 24,18 -2,-1 11,17 4,8 9,14 0,16 | pen 2 0 000000 | pattern c85e095a909328c3 | Chord 12 2 21 12 8 6 -3 1
+= 1,0,1,1 | 0,16 | aff0000 b00ff00 c000000 | a20b2a20ba11b3c6ba9b.2c.c6ba7b3c.2c.6b2a4b2c3.3c8ba3b6c.c9ba2b2c4.2c9b2a2b3c2.2c8baba2b2.2c.c.7ba6bc.3c9ba7b2c10ba17b3a11b
+20 14 | fill 0 0 29 24 123456 | nopen | pattern 105a6abac29615bb | AngleArc 1 13 4 -177 -261 | pen 6 2 808080 | pattern 7bd879a0bba41080 | PolyPolyline 2,3 -1,-1 -1,-3 4,18 3,7 2,1
+= 1,1,1 | 1,16 | a123456 b808080 | 21a2b19a2b18a2b18a2b18a2b18a2b18a2b19a2b18a2b18a2b18a2b18a2b18a2b15a
+20 14 | fill 0 0 22 15 00ffff | org 8 -8 | dcpen 123456 | hatch 5 00ffff | at 15 7 | LineTo 2 5 | LineTo -4 12
+= 1,0,1,1 | -4,12 | a00ffff b123456 | 102a4b15ab4a6b8ab11a4b124a
+20 14 | fill 0 0 15 22 ffff00 | pen 0 0 123456 | hatch 2 000000 | InvertRect 10 2 15 10
+= 1,1 | 0,0 | affff00 b0000ff | 15a5.15a5.10a5b5.10a5b5.10a5b5.10a5b5.10a5b5.10a5b5.10a5b5.10a5b5.15a5.15a5.15a5.15a5.
+20 14 | fill 0 0 20 19 000000 | mode 1 | pen 0 0 ffff00 | dcbrush ffff00 | DrawFocusRect 3 3 5 12 | pen 0 1 000000 | nobrush | ArcTo 10 -3 16 -1 10 10 11 0
+= 1,1,16777215,1,1 | 11,-2 | a000000 | 64a.18a.20a.18a.20a.18a.20a.18a.20a.55a
+20 14 | fill 0 0 23 17 ffff00 | pen 2 1 123456 | pattern f8e98aaddd81ac3f | Pie 1 -3 6 5 -1 12 11 -3
+= 1,1 | 0,0 | affff00 b123456 c000000 | 3a2b.17ab2.16a.c2.16abcb18ab196a
+20 14 | fill 0 0 17 15 ff0000 | bk ff00ff | nopen | brush 0000ff | Rectangle 1 1 8 8
+= 1,1 | 0,0 | aff0000 b0000ff | 17a3.a6b10a3.a6b10a3.a6b10a3.a6b10a3.a6b10a3.a6b10a3.17a3.17a3.17a3.17a3.17a3.17a3.17a3.
+20 14 | fill 0 0 24 16 00ffff | pen 0 0 000000 | nobrush | PatBlt 8 17 12 -3 a000c9
+= 1,1 | 0,0 | a00ffff | 280a
+20 14 | fill 0 0 25 13 123456 | arc 1 | dcpen 0000ff | nobrush | DrawFocusRect 11 0 19 9
+= 1,1,0,1 | 0,0 | a123456 bedcba9 | 11abababab20ab12ab26ab12ab26ab12ab26ab12abababab82a20.
+20 14 | fill 0 0 29 10 00ffff | bk 000000 | pen 0 1 00ffff | brush 808080 | PolyPolygon 2,4 5,-2 13,14 -2,17 5,11 14,18 3,3 | pen 6 6 00ff00 | hatch 1 123456 | PolyPolygon 2,2 -4,18 -2,8 21,-1 5,5
+= 1,1,1 | 0,0 | a00ffff b00ff00 c808080 | 10a10b8a12b5a15b4a15b4a14b6a11b9a8b9ab2ac5b11aba5c13aba5c13ab7ca2.a8.b4ca3ca.a8.b3ca.a3ca.a7.b2ca3.2aca.a7.
+20 14 | fill 0 0 19 7 00ff00 | pen 1 0 00ffff | pattern 1a7a62a0f28d76ad | FrameRect 9 4 15 14
+= 1,1 | 0,0 | a00ff00 b000000 | 19a.19a.19a.19a.9a3.2b.4a.9ab4ab4a.9a.4a.4a10.b4.b14.b59.b4.b34.3b2.b5.
+20 14 | fill 0 0 9 16 000000 | nopen | pattern 72a395745bdf8280 | RoundRect 1 0 2 9 8 12 | pen 0 1 00ffff | pattern 93df39f74ce98872 | PolyPolygon 3,2 6,18 19,8 8,14 20,4 15,-2
+= 1,1,1 | 0,0 | a000000 b00ffff | 9a8.b2.9a8.b2.9a9.b.9a10.b9a11.9a11.9a11.9a11.9a10.b9a8.2b.9a6.3b2.9a4.3b4.9a2.2b.b5.9a2ba2b6.
+20 14 | fill 0 0 16 19 ff0000 | nopen | pattern 8b5228d54fc8bce6 | FillRect 8 7 17 12 | nopen | pattern dcf590487417222f | Arc 4 8 13 20 24 -4 6 -2
+= 1,1,1 | 0,0 | aff0000 b000000 | 16a4.16a4.16a4.16a4.16a4.16a4.16a4.8a3.2b2.b4.8a.3b.b6.8ab.b.2b.2b3.8a2b.b.4b3.8a2.b.b.b5.16a4.16a4.
+20 14 | fill 0 0 11 17 00ff00 | bkmode 2 | dcpen ff00ff | pattern 7957320cc6fbf1dd | ArcTo 12 5 21 6 7 -3 16 -4 | pen 0 1 00ff00 | pattern 85167e0f26bc67b8 | DrawFocusRect 11 4 22 7
+= 1,0,1,1 | 16,5 | aff00ff b00ff00 c000000 | 2a9b9.2b3a6b9.5b3a3b9.8b3a9.12bab.c.c.c11b.8a11bc.c.c.c.c11b9.11b9.11b9.11b9.11b9.11b9.11b9.
+20 14 | fill 0 0 25 12 808080 | bkmode 1 | pen 2 1 ffff00 | dcbrush 00ffff | Rectangle 12 7 23 19 | pen 4 0 808080 | hatch 2 808080 | Polygon 22,8 18,13 8,-3 8,4 3,14 -2,13
+= 1,16777215,1,1 | 0,0 | a808080 bffff00 c00ffff | 154a3b16a7c12ab2c3a2c12ab3cacac12ab4caca3.3a7.4caca3.a9.5cac
+20 14 | fill 0 0 29 23 808080 | bk 000000 | nopen | pattern 6d70e19027eee907 | Ellipse 1 -2 10 5 | pen 0 7 00ffff | brush ffff00 | Pie 0 5 3 11 -2 15 -4 1
+= 1,1,1 | 0,0 | a808080 b000000 c00ffff | 2a6b14a6b12a3c5b12a4c2b14a5c15a5c15a6c14a6c14a6c14a6c14a5c15a5c15a4c16a3c17a
+20 14 | fill 0 0 16 16 ff00ff | rop 16 | nopen | picture 1 3 00ffff 808080 ff00ff | FrameRect 7 -3 8 9
+= 1,13,1 | 0,0 | aff00ff b00ffff c808080 | 7ab8a4.7ac8a4.16a4.7ab8a4.7ac8a4.16a4.7ab8a4.7ac8a4.16a4.16a4.16a4.16a4.16a4.16a4.
+20 14 | fill 0 0 29 23 ff0000 | bkmode 1 | pen 2 0 000000 | picture 1 1 123456 | PolyPolyline 4,2 21,8 13,8 7,8 1,10 16,11 -3,6
+= 1,1 | 0,0 | aff0000 b000000 | 142ab20a2b2a3b3a3b3ab3ab4a3b11ab11ab20a2b43a
+20 14 | fill 0 0 27 8 00ff00 | dcpen 123456 | pattern dda1316ddecf6083 | Rectangle 0 3 3 5 | pen 2 0 00ff00 | hatch 2 00ff00 | Pie -2 7 9 7 10 7 1 2
+= 1,0,1,1 | 0,0 | a00ff00 b123456 | 60a3b17a3b77a120.
+20 14 | fill 0 0 25 8 00ff00 | nopen | brush 808080 | DrawFocusRect 2 4 12 13
+= 1,1 | 0,0 | a00ff00 bff00ff c000000 | 83ababababab10ab28ab10ab17a11.c10.c28.c10.c20.c.c.c.c.c28.
+20 14 | fill 0 0 22 8 ff0000 | mode 1 | dcpen ffff00 | hatch 3 000000 | Polygon 19,17 0,-4 24,1 21,4 7,8 14,-2 | pen 4 0 ffff00 | nobrush | Chord 0 -2 7 9 14 -3 18 17
+= 1,1,0,1,1 | 0,0 | aff0000 bffff00 c000000 | ab2a2b.c5.bab.4b4a2b5.b2ab5.4ab5.b3ab5.5a4.b4ab5.5a.b2.b5ab2.cb5aba2b6a4bab3ab2a2b3a4b4ab.2ab2a5b3.b3a7.2b2.b3.c.b14.b.c2.b15.b3.b16.b2.b16.b3.b16.b2.b.
+20 14 | fill 0 0 8 17 ffff00 | pen 1 1 ffff00 | brush 808080 | FillRect 4 -1 13 13
+= 1,1 | 0,0 | affff00 b808080 | 4a9b7.4a9b7.4a9b7.4a9b7.4a9b7.4a9b7.4a9b7.4a9b7.4a9b7.4a9b7.4a9b7.4a9b7.4a9b7.8a12.
+20 14 | fill 0 0 28 12 00ffff | dcpen ffff00 | dcbrush ff0000 | at 15 3 | LineTo 16 9 | LineTo 3 -4
+= 1,0,16777215,1,1 | 3,-4 | a00ffff bffff00 | 7ab20ab20ab20ab4ab15ab3ab16ab2ab17abab18abab18a2b19ab43a40.
+20 14 | fill 0 0 7 22 ff00ff | bk 00ff00 | exclude 22 13 27 21 | nopen | pattern 3d8980ae6ac8a792 | Polygon 11,-3 12,0 0,4 2,18 17,14 | pen 0 1 ff0000 | picture 2 4 0000ff ff0000 808080 123456 123456 0000ff ff0000 000000 | Polyline 12,12 18,-4 19,-2 13,-1
+= 1,1,1 | 0,0 | aff00ff b00ff00 cff0000 d000000 | 7a5.b3.c3.7a2.3db3.c3.6a2db4d3.c3.3ad3bdbdbd2b.c4.d2bdbdb2d2bdbd.c4.ab2db3d2b2dbd.c4.adb2d4bdb2dbc5.a2db2dbdb2db2dc5.ad4bdb2d3bcd5.a3db2d2b3dbcdb4.a7db4dc2d4.adbd3bdbdbdc2bd4.2abdbdb2d2bdcdb2d3.2a2db3d2b2db3db3.
+20 14 | fill 0 0 7 18 000000 | pen 3 0 00ff00 | dcbrush ffff00 | PolyPolygon 3,3 5,17 14,3 4,5 9,6 -1,-4 16,6 | pen 1 1 808080 | pattern 1e653f0d1d598514 | InvertRect 0 1 11 9
+= 1,16777215,1,1 | 0,0 | a000000 b00ff00 cffff00 dff00ff e0000ff | 3abc2b17.d2e4a14.d3e2a15.d4e.2b13.d3ab.b10.d2aed2a3.2b8.d4eda6b7.d6e13.d6e9.4ab5cb9.4ab4cb10.4ab4cb10.5ab2cb11.5ab2cb11.
+20 14 | fill 0 0 12 15 808080 | mode 2 | bk 00ff00 | bkmode 1 | pen 1 0 0000ff | brush 0000ff | Polyline 13,13 7,-1 17,8 -1,12
+= 1,1,1 | 0,0 | a808080 b0000ff | 7a2b3a8.8a2b2a8.8ababa8.9ab2a8.9ab2a8.10aba8.10aba8.10aba8.11ab3.3b2.11a4b5.6a5bab7.2a4b6ab7.2b10a.b6.12a.b6.
+20 14 | fill 0 0 29 6 0000ff | pen 3 0 123456 | dcbrush ff0000 | PatBlt 6 11 3 -4 500325 | pen 0 1 ffff00 | brush ff0000 | RoundRect 0 4 13 12 3 0
+= 1,16777215,1,1 | 0,0 | a0000ff bffff00 cff0000 | 80a13b7ab11cb7ab11cb7.b11cb7.b11cb7.b11cb7.b11cb7.13b47.
+20 14 | fill 0 0 15 9 00ffff | rop 8 | text 123456 | mode 1 | mapmode 8 | wext 1 1 | vext 1 9 | pen 0 9 808080 | pattern 9550709a3293a725 | DrawFocusRect 10 5 12 7
+= 1,13,1,1 | 0,0 | a00ffff | 15a5.15a5.15a5.15a5.15a5.15a5.15a5.15a5.15a105.
+20 14 | fill 0 0 6 24 00ffff | mode 2 | bk 00ffff | nopen | nobrush | PolyBezierTo 16,10 -1,6 14,16 -2,3 3,16 24,17
+= 1,1,1 | 24,17 | a00ffff | 6a14.6a14.6a14.6a14.6a14.6a14.6a14.6a14.6a14.6a14.6a14.6a14.6a14.6a14.
+20 14 | fill 0 0 30 22 ffff00 | text ffff00 | exclude 14 8 17 16 | rop 7 | bk 808080 | nopen | picture 2 2 808080 123456 ffff00 00ff00 | PatBlt 5 15 8 2 5a0049 | nopen | dcbrush 000000 | Chord 7 1 16 11 -3 18 4 4
+= 1,13,1,16777215,1 | 0,0 | affff00 | 280a
+20 14 | fill 0 0 20 9 ff00ff | org -5 -1 | dcpen 00ffff | hatch 2 808080 | Rectangle -2 6 11 9
+= 1,0,1 | 0,0 | aff00ff b00ffff c808080 | 120a11b9a3.c6.b9a11b9a100.
+20 14 | fill 0 0 29 23 0000ff | pen 4 0 0000ff | pattern dfacb042864a2c62 | PolyPolygon 2,3 -1,17 19,18 20,1 -3,16 9,9 | pen 3 1 000000 | brush 00ff00 | Chord -3 0 -2 4 16 4 13 2
+= 1,1,1 | 0,0 | a0000ff | 115a.35a.17a.19a.17a2.15a.55a
+20 14 | fill 0 0 28 8 ff00ff | bk 808080 | bk 808080 | mapmode 8 | wext 640 480 | vext 1024 768 | pen 0 1 ff0000 | nobrush | Ellipse 11 4 19 7
+= 1,1 | 0,0 | aff00ff bff0000 | 139ab19ab17.2b20.b19.b60.
+20 14 | fill 0 0 17 23 0000ff | mode 1 | clip 12 7 36 16 | mode 1 | mode 1 | dcpen 0000ff | dcbrush 0000ff | DrawFocusRect 12 -3 18 9
+= 1,1,1,1,0,16777215,1 | 0,0 | a0000ff bffff00 c000000 | 17a3.17a3.17a3.17a3.17a3.17a3.17a3.12ab4a3.13ababac2.17a3.17a3.17a3.17a3.17a3.
+20 14 | fill 0 0 19 15 ff0000 | exclude 19 8 28 14 | mode 2 | bk 00ff00 | pen 0 3 ff0000 | hatch 2 ffff00 | PolyBezier 20,11 6,8 0,6 6,17
+= 1,1,1 | 0,0 | aff0000 | 19a.19a.19a.19a.19a.19a.19a.19a.19a.19a.19a.19a.19a.19a.
+20 14 | fill 0 0 19 7 0000ff | bk ff00ff | pen 0 1 0000ff | dcbrush ffff00 | Rectangle 2 -1 6 1 | nopen | picture 2 2 00ff00 808080 ff0000 ff00ff | PolyBezier 17,3 17,13 10,8 3,18
+= 1,16777215,1,1 | 0,0 | a0000ff | 19a.19a.19a.19a.19a.19a.19a141.
+20 14 | fill 0 0 25 11 ff0000 | arc 2 | rop 9 | bk 00ffff | clip 1 4 12 24 | pen 0 1 000000 | brush 0000ff | at 1 8 | LineTo 18 14 | LineTo 15 15
+= 1,1,13,1,1 | 15,15 | aff0000 b000000 | 161a2b20a3b20a3b11a9.2b20.b28.
+20 14 | fill 0 0 24 24 00ff00 | pen 0 0 808080 | dcbrush 808080 | PolyPolyline 3,3 5,10 3,6 9,5 17,-3 -3,15 -4,2
+= 1,16777215,1 | 0,0 | a00ff00 b808080 | 14ab17a2b17ab18ab18ab16a3b14a3bab15ab2ab17a2b18ab17a2bab15ab18ab39a
+20 14 | fill 0 0 14 20 00ff00 | text 808080 | bk ff00ff | pen 0 1 808080 | brush 123456 | RoundRect 4 2 7 10 1 0 | nopen | hatch 5 00ff00 | PolyPolygon 4,3 -2,8 8,1 11,-3 16,6 23,-4 22,11 13,-2
+= 1,1,1 | 0,0 | a00ff00 bff00ff c808080 d123456 | 9a4ba.2a3b8aba4b2.ba2b4a3c3ba2ba2.2bab4acd5b2a2b2.2b6a6b2a2b3.b4a2ba4ba2ba2b2.ab2a4ba2ba4bab3.ba6b7a6.4acdc7a6.4a3c7a6.14a6.14a6.14a6.14a6.
+20 14 | fill 0 0 6 18 ff00ff | clip 0 -1 10 10 | bkmode 1 | pen 0 0 ff0000 | dcbrush 00ffff | PolyPolygon 2,3 13,17 24,9 1,0 24,10 5,18 | nopen | nobrush | at 23 6 | LineTo 23 -1 | LineTo 15 4
+= 1,16777215,1,1,1 | 15,4 | aff00ff bff0000 c00ffff | a2b3a14.abc2ba14.ab3c2b13.2ab4c3b10.2ab7c10.2ab7c10.2ab7c10.3ab6c10.3ab6c10.3ab6c10.6a14.6a14.6a14.6a14.
+20 14 | fill 0 0 7 21 123456 | bkmode 2 | exclude 18 19 22 21 | arc 2 | pen 0 1 ff00ff | hatch 4 00ffff | PolyPolyline 3,4 11,1 10,7 23,2 -1,-2 10,-1 2,3 14,13
+= 1,1,1 | 0,0 | a123456 bff00ff | 7a2b11.5a2b4.b8.3a2b2a4.b8.2ab4a4.b8.3ab3a3.b6.3b4a2ba3.b3.3b3.6ab3.b.2b6.7ab2.2b8.7a.b11.7a2.b10.7a3.2b8.7a5.b7.7a6.b6.7a13.
+20 14 | fill 0 0 9 6 ff00ff | pen 0 3 00ffff | nobrush | PatBlt 18 -3 18 1 ff0062
+= 1,1 | 0,0 | aff00ff | 9a11.9a11.9a11.9a11.9a11.9a171.
+20 14 | fill 0 0 7 23 123456 | arc 1 | bkmode 1 | clip 2 -2 26 6 | pen 0 4 0000ff | brush 00ff00 | PolyBezierTo 24,-3 22,-4 0,10 -1,7 9,14 8,11 | dcpen ffff00 | picture 4 3 000000 808080 00ff00 ff0000 ffff00 ffff00 ff0000 ff00ff 0000ff 00ffff 00ff00 0000ff | InvertRect 1 -2 4 7
+= 1,1,1,0,1 | 8,11 | a123456 bffff00 c0000ff dedcba9 | 2a2b15c.2a2b5c2.7c2.2a2d3a2.8c3.2a2d3a.8c4.2a2d2a8c6.2a2da7c8.7a13.7a13.7a13.7a13.7a13.7a13.7a13.7a13.
+20 14 | fill 0 0 23 15 123456 | exclude 21 12 30 16 | arc 2 | dcpen 00ffff | dcbrush 0000ff | Rectangle 10 5 13 11 | pen 2 0 0000ff | hatch 0 00ff00 | DrawFocusRect 11 -3 17 11
+= 1,1,0,16777215,1,1 | 0,0 | a123456 bedcba9 c00ffff dffff00 e0000ff fff0000 | 11ab24ab14ab24ab14ab18a3c3ab13acdc17acec3ab13acdc17acec3ab13acfcbab64a
+20 14 | fill 0 0 22 7 ffff00 | mode 2 | text ffff00 | mode 1 | clip 10 8 29 25 | dcpen ffff00 | dcbrush 00ffff | at 17 -1 | LineTo -1 18 | LineTo 19 11 | pen 0 0 ffff00 | picture 4 1 ff00ff 808080 0000ff ffff00 | Arc 0 6 1 17 13 9 14 4
+= 1,1,2,0,16777215,1,1,1 | 19,11 | affff00 | 140a98.a16.3a14.3a5.
+20 14 | fill 0 0 14 8 ffff00 | text 00ff00 | arc 1 | text ff0000 | mapmode 8 | wext 2 2 | vext 1 1 | dcpen 0000ff | hatch 5 00ff00 | Ellipse 11 0 18 11
+= 1,1,0,1 | 0,0 | affff00 b0000ff | 7ab6a6.6ab.b5a6.6ab.b5a6.6ab.b5a6.6ab.b5a6.7ab6a6.14a6.14a126.
+20 14 | fill 0 0 19 7 00ff00 | clip 5 8 20 12 | bkmode 1 | mode 2 | mapmode 8 | wext 1 1 | vext 1 -1 | vorg 12 19 | nopen | pattern 83136f668440ae8d | Ellipse 5 -2 16 -6 | nopen | dcbrush 00ffff | PatBlt 10 -3 15 9 a000c9
+= 1,1,1,16777215,1 | 0,0 | a00ff00 | 19a.19a.19a.19a.19a.19a.19a141.
+20 14 | fill 0 0 21 6 000000 | mapmode 8 | wext 1 1 | vext 3 3 | nopen | dcbrush 808080 | at 19 -2 | LineTo 22 5 | LineTo 4 -1 | nopen | picture 2 3 00ffff 0000ff 00ff00 ffff00 00ffff ff0000 | Ellipse -1 0 11 6
+= 1,16777215,1,1,1 | 4,-1 | a000000 b00ffff c0000ff d00ff00 effff00 fff0000 | 12abcbcb9adedededededede3afbfbfbfbfbfbfbfbfacbcbcbcbcbcbcbcbcbcdedededededededededebfbfbfbfbfbfbfbfbfbfbcbcbcbcbcbcbcbcbcbcdedededededededededebfbfbfbfbfbfbfbfbfbfbcbcbcbcbcbcbcbcbcbcdedededededededededebfbfbfbfbfbfbfbfbfbfbcbcbcbcbcbcbcbcbcbc.ededededededededede
+20 14 | fill 0 0 15 11 00ff00 | org 0 -4 | mode 2 | mapmode 8 | wext 640 480 | vext 1024 768 | pen 1 1 ffff00 | hatch 5 ff00ff | FrameRect 4 1 6 9
+= 1,1,1 | 0,0 | a00ff00 bff00ff | 15a5.15a5.6ab2.b5a5.6a.2b.5a5.6a.2b.5a5.6ab2.b5a5.6a4.5a5.6a4.5a5.6a4.5a5.6a4.5a5.6ab2.b5a12.2b18.2b17.b2.b10.
+20 14 | fill 0 0 8 18 000000 | bkmode 2 | arc 1 | bk 123456 | worg 5 8 | vorg -2 -3 | pen 0 0 0000ff | hatch 1 00ff00 | FillRect -3 -1 -1 7
+= 1,1,1 | 0,0 | a000000 | 8a12.8a12.8a12.8a12.8a12.8a12.8a12.8a12.8a12.8a12.8a12.8a12.8a12.8a12.
+20 14 | fill 0 0 14 20 ff00ff | text 000000 | mapmode 8 | wext 1 1 | vext 3 3 | nopen | nobrush | Polyline 16,5 -4,14 11,14 | pen 1 0 ff0000 | pattern d59a8c585392f415 | Polyline -2,9 15,5 16,-2 8,10 4,8
+= 1,1,1 | 0,0 | aff00ff | 14a6.14a6.14a6.14a6.14a6.14a6.14a6.14a6.14a6.14a6.14a6.14a6.14a6.14a6.
+20 14 | fill 0 0 7 22 00ff00 | mapmode 8 | wext 1 1 | vext 2 2 | pen 6 9 00ff00 | dcbrush 808080 | AngleArc 12 -1 2 266 -56
+= 1,16777215,1 | 10,0 | a00ff00 | 207a5.15a13.7a13.7a13.
+20 14 | fill 0 0 16 21 00ffff | worg 0 -6 | vorg -4 -6 | nopen | hatch 3 ff00ff | DrawFocusRect 6 -1 18 4 | nopen | hatch 1 123456 | PolyPolyline 4,3 11,0 12,9 0,1 23,-3 4,6 10,4 18,12
+= 1,1,1 | 0,0 | a00ffff bff0000 | 13ab2a4.2ab13a4.13ab2a4.2abababababab3a4.16a4.16a4.16a4.16a4.16a4.16a4.16a4.16a4.16a4.16a4.
+20 14 | fill 0 0 15 21 00ffff | text 808080 | text 0000ff | org -2 -6 | text 808080 | mapmode 8 | wext 7 2 | vext 4 6 | pen 0 4 ff00ff | dcbrush ff0000 | RoundRect 3 6 17 14 12 11
+= 1,16777215,1 | 0,0 | a00ffff bff00ff | 15a5.15a5.15a5.15a5.15a5.15a5.15a5.15a5.15a5.15a5.15a5.15a5.5ab9a5.4a4b7a5. ~1
+20 14 | fill 0 0 29 21 ff0000 | mapmode 8 | wext 6 9 | vext 9 7 | nopen | brush 00ff00 | PolyPolyline 4,3 12,4 1,16 -1,-1 16,-2 1,2 24,1 -1,18 | nopen | picture 1 1 ffff00 | Pie 5 -1 9 11 -2 -1 13 1
+= 1,1,1 | 0,0 | aff0000 bffff00 | 68a5b15a5b16a3b17a3b18ab129a
+20 14 | fill 0 0 15 24 00ffff | rop 2 | text 00ffff | arc 1 | mapmode 8 | wext 2 3 | vext 8 3 | dcpen 000000 | brush ff00ff | Ellipse -1 1 12 9
+= 1,13,1,0,1 | 0,0 | a00ffff bff0000 c000000 | 15a5.10a5b5c2a3b5.10c2.58c2.18c2a3b5.10c10a5b5c15a5.15a5.15a5.15a5.15a5.
+20 14 | fill 0 0 18 19 ff0000 | mapmode 8 | wext 1 1 | vext -1 -1 | vorg 15 15 | dcpen 000000 | pattern 2a95090106fbde2d | FillRect 10 -2 12 2
+= 1,0,1 | 0,0 | aff0000 | 18a2.18a2.18a2.18a2.18a2.18a2.18a2.18a2.18a2.18a2.18a2.18a2.18a2.3a2.13a2.
+20 14 | fill 0 0 18 18 000000 | rop 9 | text 0000ff | mapmode 8 | wext 640 480 | vext 1024 768 | pen 0 0 00ff00 | brush ff00ff | Ellipse -2 1 5 -6
+= 1,13,1 | 0,0 | a000000 | 18a2.18a2.18a2.18a2.18a2.18a2.18a2.18a2.18a2.18a2.18a2.18a2.18a2.18a2.
+20 14 | fill 0 0 8 23 00ffff | mode 1 | arc 2 | clip 4 4 19 20 | text 00ff00 | mapmode 8 | wext 4 4 | vext 1 1 | dcpen ff0000 | picture 1 2 ff00ff 00ffff | Ellipse -3 -1 -1 0
+= 1,1,1,0,1 | 0,0 | a00ffff | 8a12.8a12.8a12.8a12.8a12.8a12.8a12.8a12.8a12.8a12.8a12.8a12.8a12.8a12.
+20 14 | fill 0 0 21 7 00ff00 | arc 2 | mapmode 8 | wext 640 480 | vext 1024 768 | nopen | pattern c7a03c32121a2303 | PolyPolyline 2,4 18,9 23,4 17,11 18,-3 23,13 4,4 | pen 4 0 00ffff | hatch 4 0000ff | Rectangle -1 5 12 3
+= 1,1,1,1 | 0,0 | a00ff00 b00ffff c0000ff | 100a9b3.3b3.ba4.c7.c5.bab3.3b3.9b121.
+20 14 | fill 0 0 9 13 ff0000 | org 1 8 | mapmode 8 | wext 4 4 | vext 1 1 | pen 3 0 ffff00 | hatch 5 00ffff | DrawFocusRect 3 -2 13 12
+= 1,1 | 0,0 | aff0000 | 9a11.9a11.9a11.9a11.9a11.9a11.9a11.9a11.9a11.9a11.9a11.9a11.9a31.
+20 14 | fill 0 0 24 24 123456 | exclude 15 3 17 10 | bk 808080 | exclude 18 12 23 16 | mapmode 8 | wext 4 4 | vext 1 1 | pen 0 0 ffff00 | picture 4 3 123456 000000 123456 000000 ff0000 000000 123456 ffff00 123456 123456 123456 0000ff | FillRect 12 4 18 17 | pen 3 0 123456 | nobrush | Polygon -4,-4 21,13 4,17
+= 1,1,1 | 0,0 | a123456 b808080 cffff00 dff0000 | 20ab2acd15ab20ab19a2b197a
+20 14 | fill 0 0 14 13 000000 | mapmode 8 | wext 3 3 | vext 1 1 | pen 0 5 ff00ff | dcbrush ff0000 | Chord 4 -2 12 8 -2 18 8 14
+= 1,16777215,1 | 0,0 | a000000 bff00ff | 14a6.a2b11a6.a2b11a6.14a6.14a6.14a6.14a6.14a6.14a6.14a6.14a6.14a6.14a26. ~1
+20 14 | fill 0 0 30 22 00ff00 | text ff0000 | bkmode 1 | clip 5 10 15 15 | clip 14 0 23 14 | worg -4 0 | vorg -3 1 | dcpen 00ff00 | hatch 5 00ff00 | Rectangle -2 2 4 9 | pen 4 0 ffff00 | hatch 1 123456 | PolyPolyline 4,2 3,4 -2,6 24,10 7,0 8,-2 24,5
+= 1,0,1,1 | 0,0 | a00ff00 | 280a
+20 14 | fill 0 0 17 19 123456 | mapmode 8 | wext 1 1 | vext -1 -1 | vorg 8 9 | pen 4 0 123456 | hatch 3 808080 | InvertRect 6 0 -1 12 | pen 0 1 0000ff | hatch 5 00ff00 | Rectangle 6 0 19 9
+= 1,1,1 | 0,0 | a0000ff bedcba9 c123456 d00ff00 | 2a7b8c4.a7b8c4.a7b8c4.a7b8c4.a7b8c4.a7b8c4.a7b8c3.da7b8c3.2a7b8c3.17c3.17c3.17c3.17c3.17c3.
+20 14 | fill 0 0 9 11 123456 | bkmode 2 | bkmode 1 | text 808080 | mapmode 8 | wext 1 1 | vext -1 -1 | vorg 16 10 | pen 2 0 000000 | hatch 1 0000ff | AngleArc 23 0 7 54 67 | nopen | pattern 5ab2436af0abfc32 | Polyline 0,-3 8,-1
+= 1,1,1 | 20,-6 | a123456 b000000 | 9a11.9a11.9a11.9a11.9a11.9a11.9a11.9a11.9a11.9a11.9a5.3b12.2b17.b13.3b15.
+20 14 | fill 0 0 12 8 808080 | text 123456 | arc 2 | mode 2 | text 123456 | worg -3 2 | vorg -7 -6 | nopen | brush ff0000 | Pie 2 0 16 11 11 10 -2 -2
+= 1,1,1,1 | 0,0 | aff0000 b808080 | 6a6b8.4b3a5b8.12b8.12b8.12b8.12b8.12b8.12b128.
+20 14 | fill 0 0 11 11 123456 | exclude 9 2 14 11 | arc 2 | text 808080 | mapmode 8 | wext 2 2 | vext 1 1 | pen 6 9 000000 | pattern b425d46b222d4b28 | Pie 8 3 20 5 14 -4 7 5 | pen 0 1 ff0000 | brush ff00ff | FrameRect 12 -2 18 2
+= 1,1,0,1 | 0,0 | a123456 bff00ff | 6ab4a9.11a9.11a9.11a9.11a9.11a9.11a9.11a9.11a9.11a9.11a69.
+20 14 | fill 0 0 19 13 ff0000 | text 808080 | bk 00ff00 | mapmode 8 | wext 1 1 | vext -1 -1 | vorg 27 8 | pen 0 0 0000ff | pattern b1037a988958aaf0 | RoundRect 5 -3 7 -10 3 5
+= 1,1 | 0,0 | aff0000 | 19a.19a.19a.19a.19a.19a.19a.19a.19a.19a.19a.19a.19a21.
