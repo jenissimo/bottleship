@@ -3,7 +3,7 @@
 
 import { expect, test } from "bun:test";
 import { D3D9Device } from "../../src/worker/backends/webgpu/d3d9/d3d9-device";
-import { OcclusionPlanner } from "../../src/worker/backends/webgpu/d3d9/occlusion-plan";
+import { OcclusionPlanner } from "../../src/worker/backends/webgpu/shared/occlusion-plan";
 
 type Any = any; // eslint-disable-line @typescript-eslint/no-explicit-any
 

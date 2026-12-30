@@ -53,6 +53,10 @@ const EXTENSIONS: Readonly<Record<string, Extension>> = {
     GL_ARB_depth_texture: { version: 14 },
     GL_ARB_shadow: { version: 14 },
     GL_EXT_shadow_funcs: { version: 15 },
+    GL_ARB_occlusion_query: {
+        version: 15, suffix: "ARB",
+        functions: "glGenQueries glDeleteQueries glIsQuery glBeginQuery glEndQuery glGetQueryiv glGetQueryObjectiv glGetQueryObjectuiv",
+    },
     GL_ARB_draw_buffers: { version: 20, functions: "glDrawBuffers", suffix: "ARB", limit: GL_MAX_DRAW_BUFFERS },
     GL_ARB_texture_non_power_of_two: { version: 20 },
     GL_ARB_texture_swizzle: { version: 21 },

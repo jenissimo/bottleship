@@ -20,6 +20,7 @@ import {
     type GLVertexArray,
 } from "./objects";
 import { compile, compileUnit, createProgram, link } from "./programs";
+import { beginQuery, createQuery, type GLQuery } from "./queries";
 import { createTexture, TextureTarget, type GLTextureObject } from "./texture-object";
 import { restoreUniforms, savedUniforms, type GLExecutable } from "./uniforms";
 
@@ -38,6 +39,9 @@ export const GL_OBJECTS_FIELDS = {
     program: "save",
     assembly: "save",
     fences: "save",
+    queries: "save",
+    activeQuery: "save",
+    queryAnswers: "transient",
     framebuffers: "save",
     defaultFramebuffer: "save",
     drawFramebuffer: "save",
@@ -45,6 +49,15 @@ export const GL_OBJECTS_FIELDS = {
     renderbuffers: "save",
     renderbuffer: "save",
 } as const satisfies Record<keyof GLObjects, FieldPolicy>;
+
+export const GL_QUERY_FIELDS = {
+    name: "save",
+    number: "transient",
+    samples: "save",
+    isAvailable: "derive",
+    askedIn: "transient",
+    asked: "transient",
+} as const satisfies Record<keyof GLQuery, FieldPolicy>;
 
 export const GL_FRAMEBUFFER_FIELDS = {
     name: "save",
@@ -236,10 +249,13 @@ interface SavedObjects {
     /** Their images are saved with the textures. */
     renderbuffers: number[];
     renderbuffer: number;
+    queries: [name: number, samples: number][];
+    /** 0 for none. */
+    activeQuery: number;
 }
 
-const namesOf = ({ buffers, vertexArrays, shaders, fences, assembly, framebuffers, renderbuffers }: GLObjects) =>
-    [buffers, vertexArrays, shaders, fences, assembly.programs, framebuffers, renderbuffers] as GLNames<unknown>[];
+const namesOf = ({ buffers, vertexArrays, shaders, fences, assembly, framebuffers, renderbuffers, queries }: GLObjects) =>
+    [buffers, vertexArrays, shaders, fences, assembly.programs, framebuffers, renderbuffers, queries] as GLNames<unknown>[];
 
 const targetsOf = ({ vertex, fragment }: GLAssembly): GLAssemblyTarget[] => [vertex, fragment];
 
@@ -324,6 +340,8 @@ export function saveObjects(objects: GLObjects, textures: Textures): SaveValue {
         readFramebuffer: objects.readFramebuffer.name,
         renderbuffers: [...objects.renderbuffers].map(({ id }) => -id),
         renderbuffer: objects.renderbuffer ? -objects.renderbuffer.id : 0,
+        queries: [...objects.queries].map(({ name, samples }) => [name, samples]),
+        activeQuery: objects.activeQuery?.name ?? 0,
     };
     return saved as unknown as SaveValue;
 }
@@ -417,6 +435,9 @@ export function restoreObjects(ctx: OpenGLContext, value: SaveValue): void {
     }
     objects.drawFramebuffer = framebuffers.get(saved.drawFramebuffer) ?? defaultFramebuffer;
     objects.readFramebuffer = framebuffers.get(saved.readFramebuffer) ?? defaultFramebuffer;
+    for (const [name, samples] of saved.queries) objects.queries.set(name, createQuery(name, samples));
+    // What it had counted is gone with the renderer.
+    if (saved.activeQuery) beginQuery(ctx, objects.queries.get(saved.activeQuery) ?? createQuery(saved.activeQuery));
     namesOf(objects).forEach((names, i) => { for (const name of saved.reserved[i]) names.reserve(name); });
 }
 
@@ -441,6 +462,12 @@ export function withFramebuffers(value: SaveValue, drawBuffer = GL_BACK, readBuf
         ...saved, reserved: [...saved.reserved, [], []], framebuffers: [{ ...window, drawBuffer, readBuffer }],
         drawFramebuffer: 0, readFramebuffer: 0, renderbuffers: [], renderbuffer: 0,
     } as unknown as SaveValue;
+}
+
+/** Gives a save from before version 28 no queries. */
+export function withQueries(value: SaveValue): SaveValue {
+    const saved = value as unknown as SavedObjects;
+    return { ...saved, reserved: [...saved.reserved, []], queries: [], activeQuery: 0 } as unknown as SaveValue;
 }
 
 /** Gives a save from before version 25 a buffer for each output of its frame buffer objects. */

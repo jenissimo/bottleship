@@ -9,6 +9,7 @@ import { DEPTH_TEXTURES } from "./depth-textures";
 import { DRAW_BUFFERS } from "./draw-buffers";
 import { FRAMEBUFFERS, intoImages } from "./framebuffers";
 import { MIPMAPS } from "./mipmaps";
+import { OCCLUSION_QUERIES } from "./occlusion-queries";
 import { guestGL, referenceGL, SIZE, type ExecutorKind } from "./guest-gl";
 import { SCENES, type Scene } from "./scenes";
 import { TEXTURE_CHANGES } from "./texture-changes";
@@ -87,8 +88,9 @@ async function run(): Promise<unknown> {
     if (!adapter) throw new Error("no WebGPU adapter");
     const compression = "texture-compression-bc", hasBlocks = adapter.features.has(compression);
     // Eight targets of eight bytes for each sample.
-    const bytes = Math.min(adapter.limits.maxColorAttachmentBytesPerSample, 64);
-    const device = await adapter.requestDevice({ requiredFeatures: hasBlocks ? [compression] : [], requiredLimits: { maxColorAttachmentBytesPerSample: bytes } });
+    const bytes = Math.min(adapter.limits.maxColorAttachmentBytesPerSample, 64), counters = "float32-blendable" as GPUFeatureName;
+    const requiredFeatures = ([compression, counters] as const).filter(name => adapter.features.has(name));
+    const device = await adapter.requestDevice({ requiredFeatures, requiredLimits: { maxColorAttachmentBytesPerSample: bytes } });
     const context = new OffscreenCanvas(SIZE, SIZE).getContext("webgpu")!;
     context.configure({ device, format: FORMAT });
     const backendWith = (supportsBC: boolean): WebGPUBackend => ({
@@ -96,8 +98,9 @@ async function run(): Promise<unknown> {
         getMaxTextureSize: () => device.limits.maxTextureDimension2D, getMaxDrawBuffers: () => bytes / 8,
     }) as unknown as WebGPUBackend;
     const results: { name: string; problems: string[] }[] = [];
-    for (const scene of [...SCENES, ...TEXTURE_CHANGES, ...TEXTURE_LEVELS, ...TEXTURE_FORMATS, ...ASSEMBLY_PROGRAMS, ...FIXED_FUNCTIONS, ...WINDOW_PIXELS, ...FRAMEBUFFERS, ...BLITS, ...DRAW_BUFFERS, ...CLEARS, ...MIPMAPS, ...DEPTH_TEXTURES, ...INTO_IMAGES, ...IN_PLAIN_CONTEXTS, ...OTHER_WAYS]) {
+    for (const scene of [...SCENES, ...TEXTURE_CHANGES, ...TEXTURE_LEVELS, ...TEXTURE_FORMATS, ...ASSEMBLY_PROGRAMS, ...FIXED_FUNCTIONS, ...WINDOW_PIXELS, ...FRAMEBUFFERS, ...BLITS, ...DRAW_BUFFERS, ...CLEARS, ...MIPMAPS, ...DEPTH_TEXTURES, ...(device.features.has(counters) ? OCCLUSION_QUERIES : []), ...INTO_IMAGES, ...IN_PLAIN_CONTEXTS, ...OTHER_WAYS]) {
         const problems: string[] = [];
+        void fetch("/progress", { method: "POST", body: scene.name });
         try {
             const want = reference(scene);
             for (const kind of ["direct", "packet", "scaled"] as const) {

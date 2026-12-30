@@ -1,6 +1,6 @@
 import { PROG_BIND } from "./d3d9/shader";
 import { FFP_MAX_STAGES } from "./d3d9/ffp-lighting";
-import type { OcclusionPlan } from "./d3d9/occlusion-plan";
+import type { OcclusionPlan } from "./shared/occlusion-plan";
 import { ALL_BANK_PAGES, BANK_PAGE_COUNT, BANK_PAGE_WORDS } from "./d3d9/shader/passes/pack-constants";
 
 /** Stage slots a pooled FfpDrawState carries — the FFP cap (d3d9 advertises 8 blend stages). */

@@ -2,10 +2,11 @@
  *  counter attachments. The fields have to hold every count exactly, whatever the overdraw. */
 
 import { describe, expect, test } from "bun:test";
-import { countingFragment, counterReduction, OcclusionCounters } from "../../src/worker/backends/webgpu/d3d9/occlusion-counters";
+import { countingFragment, COUNTER_WEIGHTS_GROUP } from "../../src/worker/backends/webgpu/d3d9/counting-fragment";
+import { counterReduction, OcclusionCounters } from "../../src/worker/backends/webgpu/shared/occlusion-counters";
 import {
     counterTargetsBeside, MAX_FRAME_INTERVALS, OcclusionPlanner, type OcclusionPlan,
-} from "../../src/worker/backends/webgpu/d3d9/occlusion-plan";
+} from "../../src/worker/backends/webgpu/shared/occlusion-plan";
 import { probeOfflineWgslValidator, validateWgslOffline } from "../d3d9-parity/wgsl-validator";
 import { useProcessTestTimeout } from "./helpers/process-test-timeout";
 import { useWebGpuFlags } from "./helpers/scoped-globals";
@@ -191,6 +192,7 @@ describe("the counters of a pass", () => {
         const writes: Array<{ label: string; bytes: ArrayBuffer }> = [];
         const cleared: Array<[number, number]> = [];
         const dispatches: Array<[number, number]> = [];
+        const destroyed: number[] = [];
         const device = {
             queue: {
                 writeBuffer: (buffer: { label: string }, _at: number, data: Float32Array | Uint32Array, from: number, length: number) => {
@@ -199,7 +201,7 @@ describe("the counters of a pass", () => {
             },
             createBuffer: (d: object) => ({ ...d, destroy() {} }),
             createTexture: (d: { size: number[]; sampleCount: number }) => ({
-                width: d.size[0], height: d.size[1], sampleCount: d.sampleCount, createView: () => ({}), destroy() {},
+                width: d.size[0], height: d.size[1], sampleCount: d.sampleCount, createView: () => ({}), destroy() { destroyed.push(d.size[0]!); },
             }),
             createBindGroupLayout: () => ({}), createPipelineLayout: () => ({}), createShaderModule: () => ({}),
             createBindGroup: (d: object) => d, createComputePipeline: () => ({ getBindGroupLayout: () => ({}) }),
@@ -210,7 +212,7 @@ describe("the counters of a pass", () => {
                 setPipeline() {}, setBindGroup() {}, end() {}, dispatchWorkgroups: (x: number, y: number) => { dispatches.push([x, y]); },
             }),
         };
-        return { counters: new OcclusionCounters(device as never), encoder: encoder as never, writes, cleared, dispatches };
+        return { counters: new OcclusionCounters(device as never, COUNTER_WEIGHTS_GROUP), destroyed, encoder: encoder as never, writes, cleared, dispatches };
     }
 
     test("one reduction serves every interval, and each draw reads the weights of its own", () => {
@@ -233,9 +235,9 @@ describe("the counters of a pass", () => {
         s.counters.reduce(s.encoder);
         expect(s.cleared).toEqual([[0, 16]]);
         expect(s.dispatches).toEqual([[8, 4]]);
-        const weights = new Float32Array(s.writes.find((w) => w.label === "D3D9 occlusion weights")!.bytes);
+        const weights = new Float32Array(s.writes.find((w) => w.label === "occlusion weights")!.bytes);
         expect(offsets.map((o) => weights[o / 4])).toEqual([1, 16]);
-        const fields = new Uint32Array(s.writes.find((w) => w.label === "D3D9 occlusion fields")!.bytes);
+        const fields = new Uint32Array(s.writes.find((w) => w.label === "occlusion fields")!.bytes);
         expect([...fields.slice(0, 20)]).toEqual([0, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 0, 15, 0, 0, 4, 15, 0, 0]);
         expect([...fields.slice(-8)]).toEqual([0, 0, 0, 0, 1, 1, 0, 0]);
         expect([10, 20].map((id) => s.counters.results.offsetOf(id))).toEqual([0, 8]);
@@ -265,5 +267,28 @@ describe("the counters of a pass", () => {
         third.end(20);
         s.counters.open(s.encoder, third.finish(), 8, 8, 1);
         expect(s.cleared).toEqual([[0, 8]]);
+    });
+
+    test("two passes of one submission: each has its own weights, and the attachments of the first stay until both are submitted", () => {
+        const s = setup();
+        const groups: unknown[] = [];
+        const renderPass = { setBindGroup: (_g: number, group: unknown) => { groups.push(group); } } as never;
+        for (const [id, size] of [[10, 8], [20, 16]] as const) {
+            const planner = new OcclusionPlanner();
+            planner.begin(id);
+            planner.add(1);
+            planner.end(id);
+            s.counters.open(s.encoder, planner.finish(), size, size, 1);
+            s.counters.boundary();
+            s.counters.bindWeights(renderPass);
+            s.counters.reduce(s.encoder);
+        }
+        const buffers = (groups as { entries: { resource: { buffer: unknown } }[] }[]).map(({ entries }) => entries[0]!.resource.buffer);
+        expect(buffers[0]).not.toBe(buffers[1]);
+        expect(s.destroyed).toEqual([]);
+        expect([10, 20].map(id => s.counters.results.offsetOf(id))).toEqual([0, 8]);
+        s.counters.close();
+        expect(s.destroyed).toEqual([8]);
+        expect([10, 20].map(id => s.counters.has(id))).toEqual([false, false]);
     });
 });

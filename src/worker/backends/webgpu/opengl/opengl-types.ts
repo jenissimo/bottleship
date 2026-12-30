@@ -11,4 +11,6 @@ export interface OpenGLFrameInput {
     textures: Map<number, GLTextureObject>;
     /** What the PROGRAM_DRAW records point at. */
     programs?: GLFramePacket | null;
+    /** The occlusion queries that have ended (GLQuery.number), undefined for none. */
+    queries?: readonly number[];
 }

@@ -36,6 +36,7 @@ import { createSyncExports } from "./sync";
 import { createFramebufferExports } from "./framebuffers";
 import { createBlitExports } from "./blit-framebuffer";
 import { createGenerateMipmapExports } from "./generate-mipmap";
+import { createQueryObjectExports } from "./queries";
 import { registerWriteBufferGLStateFunctions } from "./wbuf-state";
 import { GL_COMPILE } from "./constants";
 import { resetImmediateMaterials } from "./lighting";
@@ -44,7 +45,7 @@ import { savestateParticipants, savestatesEnabled } from "../../savestate/partic
 import type { SaveValue } from "../../savestate/value-codec";
 import {
     OPENGL32_SCHEMA, captureOpenGL, createRestoreDebt, migrateBakedLists, migrateBorderless, migrateDepthFog, migrateGivenLevels, migrateOneByteOrder, migrateWithoutDepthTextures, migrateSharedGeneration, migrateSharedSides, migrateSingleImages, migrateSingleOutput, migrateSingleSamples, migrateSingleTarget, migrateTwoCoordinateSets,
-    migrateUndrawnQuadrics, migrateUnswizzled, migrateWithoutAssembly, migrateWithoutFramebuffers, migrateWithoutObjects, migrateWithoutOffers, migrateWithoutStacks, prepareOpenGL, restoreOpenGL, settleRestoreDebt,
+    migrateUndrawnQuadrics, migrateUnswizzled, migrateWithoutAssembly, migrateWithoutFramebuffers, migrateWithoutObjects, migrateWithoutOffers, migrateWithoutQueries, migrateWithoutStacks, prepareOpenGL, restoreOpenGL, settleRestoreDebt,
     type OpenGLSavedState,
 } from "./savestate";
 
@@ -58,7 +59,7 @@ export class OpenGL32 implements IModule {
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'opengl32', version: 27, order: 59, covers: ['opengl32', 'glu32'], schema: OPENGL32_SCHEMA as unknown as SaveValue,
+            id: 'opengl32', version: 28, order: 59, covers: ['opengl32', 'glu32'], schema: OPENGL32_SCHEMA as unknown as SaveValue,
             migrations: {
                 4: { schemaHash: 'd6f14fb250731270', migrate: migrateWithoutOffers },
                 5: { schemaHash: '2ca1f5508ce65350', migrate: migrateWithoutOffers },
@@ -85,6 +86,7 @@ export class OpenGL32 implements IModule {
                 24: { schemaHash: '7bc07d053f00243f', migrate: migrateSingleOutput },
                 25: { schemaHash: 'c79f0c1c492be300', migrate: migrateGivenLevels },
                 26: { schemaHash: '11d448b67e5a87c0', migrate: migrateWithoutDepthTextures },
+                27: { schemaHash: '136a7a9e275d0d6c', migrate: migrateWithoutQueries },
             },
             prepare: () => prepareOpenGL(this.context),
             capture: (io) => {
@@ -133,12 +135,13 @@ export class OpenGL32 implements IModule {
             ...createBufferExports(this.context), ...createVertexArrayExports(this.context), ...createProgramExports(this.context),
             ...createAssemblyExports(this.context), ...createSyncExports(this.context),
             ...createFramebufferExports(this.context), ...createBlitExports(this.context), ...createGenerateMipmapExports(this.context),
+            ...createQueryObjectExports(this.context),
         };
         Object.assign(this.exports, objectExports);
 
         // While glNewList is active, a call goes into the list; only GL_COMPILE keeps it from running too.
-        // Of the object calls a list takes only the ones that draw or feed a program.
-        const runsAtOnce = (name: string): boolean => name in objectExports && !/^gl(UseProgram|Uniform(Matrix)?\d|VertexAttribI?\d|BindProgram|Program(String|Env|Local))/.test(name);
+        // Of the object calls a list takes only the ones that draw, feed a program or count samples.
+        const runsAtOnce = (name: string): boolean => name in objectExports && !/^gl(UseProgram|(Begin|End)Query|Uniform(Matrix)?\d|VertexAttribI?\d|BindProgram|Program(String|Env|Local))/.test(name);
         for (const [name, impl] of Object.entries(this.exports)) {
             const record = runsAtOnce(name) ? null : listRecorder(name, this.exports);
             if (!record) continue;

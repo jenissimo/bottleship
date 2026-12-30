@@ -100,6 +100,8 @@ export interface Guest {
     store(data: Data): number;
     /** The same for the next call alone. */
     lend(data: Data): number;
+    /** Dwords of client memory. */
+    words(address: number, count: number): Uint32Array;
     /** The renderer loses every object, as after a lost device. `told` false: the front learns it only from a failed frame. */
     lose(told: boolean): void;
     /** Bytes that the batch so far takes along. */
@@ -136,10 +138,12 @@ export function guestGL(backend: WebGPUBackend, kind: ExecutorKind, context?: "p
         executor.setDrawableSize(SIZE, SIZE);
         executor.onObjectsLost = () => { lost++; ctx.frame.forget(); };
         executor.onTexturesLost = () => { lostTextures++; forgetTextures(ctx.textures.values()); };
+        executor.onQueryResults = samples => { if (samples) ctx.objects.queryAnswers.accept(samples); else ctx.objects.queryAnswers.lose(); };
         ctx.executor = executor;
         return executor;
     };
     let executor = createExecutor();
+    ctx.backend = backend;
 
     const bytesOf = (data: Data): Uint8Array => new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
     const put = (data: Data, at = SCRATCH): number => { mem.set(bytesOf(data), at); return at; };
@@ -159,13 +163,13 @@ export function guestGL(backend: WebGPUBackend, kind: ExecutorKind, context?: "p
         call(name, location, values.length / components, +transpose, put(Float32Array.from(values)));
 
     const submit = (): void => {
-        const { commands, vertArena, textures, frame } = ctx;
+        const { commands, vertArena, textures, frame, objects } = ctx;
         for (let c = 0; c < commands.count; c++) {
             const type = commands.i32[c * CMD_I32 + CI_TYPE];
             if (type === GLDrawCommandType.PROGRAM_DRAW || type === GLDrawCommandType.DRAW) draws++;
         }
         const own = { ...audit };
-        const submitted = executor.executeFrame({ commands, vertArena: vertArena.data, usedVertices: vertArena.used, textures, programs: frame.packet() }, own, false);
+        const submitted = executor.executeFrame({ commands, vertArena: vertArena.data, usedVertices: vertArena.used, textures, programs: frame.packet(), queries: objects.queryAnswers.take() }, own, false);
         pending.push(Promise.resolve(submitted).then(() => { encoded += own.encodedDraws; }));
         commands.reset();
         vertArena.reset();
@@ -266,7 +270,7 @@ export function guestGL(backend: WebGPUBackend, kind: ExecutorKind, context?: "p
     };
 
     return {
-        gl, call, store, later, lend: data => put(data),
+        gl, call, store, later, lend: data => put(data), words: (address, count) => new Uint32Array(mem.slice(address, address + count * 4).buffer),
         lose(told) {
             executor.destroy();
             executor = createExecutor();

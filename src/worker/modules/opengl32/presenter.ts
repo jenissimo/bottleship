@@ -23,8 +23,8 @@ export class OpenGLPresenter implements RenderActive {
 
     /** Everything drawn since the last submit. */
     private batch(): OpenGLFrameInput {
-        const { commands, vertArena, textures, frame } = this.ctx;
-        return { commands, vertArena: vertArena.data, usedVertices: vertArena.used, textures, programs: frame.packet() };
+        const { commands, vertArena, textures, frame, objects } = this.ctx;
+        return { commands, vertArena: vertArena.data, usedVertices: vertArena.used, textures, programs: frame.packet(), queries: objects.queryAnswers.take() };
     }
 
     /** Commands and the memory they point into are reused: nothing may keep them past this. */
@@ -38,7 +38,7 @@ export class OpenGLPresenter implements RenderActive {
     flushForReadback(): void {
         const ctx = this.ctx;
         const executor = ctx.executor;
-        if (!executor || ctx.commands.count === 0) return;
+        if (!executor || (ctx.commands.count === 0 && !ctx.objects.queryAnswers.endedCount)) return;
         const size = guestDrawableSize(ctx.drawableDC);
         executor.setDrawableSize(size.width, size.height);
         const submitted = executor.executeFrame(this.batch(), undefined, false);
@@ -86,7 +86,7 @@ export class OpenGLPresenter implements RenderActive {
                 `OpenGL present: cmds=${ctx.commands.count} texs=${ctx.textures.size} frame=${ctx.frameId}`);
         }
 
-        if (ctx.executor && (ctx.commands.count > 0 || ctx.textures.size > 0 || ctx.executor.hasPendingPresentation())) {
+        if (ctx.executor && (ctx.commands.count > 0 || ctx.textures.size > 0 || ctx.objects.queryAnswers.endedCount || ctx.executor.hasPendingPresentation())) {
             // The module owns the DC→window mapping, so the drawable is resolved here and
             // handed to the executor; the executor may not read user32, and must not fall
             // back to the canvas (a different space) once a context is current.
