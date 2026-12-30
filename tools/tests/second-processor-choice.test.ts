@@ -63,6 +63,20 @@ describe("the thread for the second processor", () => {
         expect(play(choice, { ...halfLife, [GAME]: { ms: 60, calls: 3000 } }, all, 1, 6 * WINDOW, GAME)).toEqual([0]);
     });
 
+    test("a thread that waits there for the main worker is not tried again because it does more at home", () => {
+        // Served that often it runs for 40 ms of the 180 that it has at home.
+        const choice = new SecondProcessorChoice(), chosen: string[] = [];
+        for (let i = 0, current: number[] = []; i < 480; i++) {
+            const loads = all.map(load => load.id === RENDERER && current.includes(RENDERER) ? { ...load, ms: 40 } : load);
+            current = playAll(choice, halfLife, loads, 1, i * WINDOW, current)[0]!;
+            chosen.push(current.join());
+        }
+        const changes = chosen.filter((ids, i) => i && ids !== chosen[i - 1]).length;
+        // Two minutes with a try of the two others every thirty seconds.
+        expect(changes).toBeLessThanOrEqual(3 + 4 * 3);
+        expect(chosen.filter(ids => ids === String(GAME)).length).toBeGreaterThan(460);
+    });
+
     test("one busy thread stays with the main CPU", () => {
         const alone = [{ id: GAME, ms: 240 }, { id: RENDERER, ms: 2 }];
         expect(play(new SecondProcessorChoice(), halfLife, alone, 5)).toEqual([0, 0, 0, 0, 0]);

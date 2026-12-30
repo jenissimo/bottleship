@@ -101,9 +101,15 @@ export class SecondProcessorChoice implements ThreadChoice {
     private readonly trials = new Map<number, { gain: number; at: number; ms: number }>();
     /** What a helper did on the second processor since then, or since when it may not go there. */
     private readonly helpers = new Map<number, AwayLoad & { since: number; refused: boolean }>();
+    /** How long each thread on the main CPU ran in the last window. */
+    private atHome = new Map<number, number>();
     private sharing = false;
 
     choose(loads: readonly ThreadLoad[], windowMs: number, now: number, current: readonly number[], away: ReadonlyMap<number, AwayLoad>): number[] {
+        const { atHome } = this;
+        this.atHome = new Map(loads.filter(({ id }) => !current.includes(id)).map(({ id, ms }) => [id, ms]));
+        // A thread that is served often waits for most of its first window there, and nobody counts that. It has no less work than before.
+        loads = loads.map(load => ({ ...load, ms: Math.max(load.ms, this.atHome.has(load.id) ? 0 : atHome.get(load.id) ?? 0) }));
         const busy = loads.filter(load => load.ms >= windowMs * BUSY_SHARE).sort((a, b) => b.ms - a.ms);
         // An idle main CPU has nothing to give away.
         if (busy.length === 0) return [];
