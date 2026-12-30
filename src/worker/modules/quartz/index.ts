@@ -53,6 +53,7 @@ import {
     FilterState,
     VFW_E_WRONG_STATE,
 } from "./constants";
+import { AUDIO_MIME_TYPES } from "@bottleship/formats/audio";
 import { reportSoundFailure } from "../../core/audio/host-audio";
 
 /**
@@ -69,8 +70,7 @@ export function detectRenderFileAudio(fileBytes: Uint8Array, path: string): Enco
     // Header unreadable: the extension still names the decoder to hand it to, and
     // DirectShow answers "duration unknown" (0) rather than refusing to build a graph.
     const ext = path.split("?")[0].split(".").pop()?.toLowerCase();
-    if (ext === "mp3") return { mimeType: "audio/mpeg", sampleRate: 44100, duration: 0 };
-    if (ext === "ogg") return { mimeType: "audio/ogg", sampleRate: 44100, duration: 0 };
+    if (ext === "mp3" || ext === "ogg") return { mimeType: AUDIO_MIME_TYPES[ext], sampleRate: 44100, duration: 0 };
     return null;
 }
 
@@ -247,7 +247,7 @@ export class Quartz implements IModule {
             if (midi) {
                 const wave = await renderMidiWave(midi, { cancelled: () => !fg.stillRendering(version) });
                 if (!wave || !fg.stillRendering(version) || this.getFilterGraph(mem, thisPtr) !== fg) return E_FAIL;
-                fg.prepareAudio(wave.bytes, "audio/wav", wave.sampleRate, midi.lengthMs / 1000, vfsPath);
+                fg.prepareAudio(wave.bytes, AUDIO_MIME_TYPES.wav, wave.sampleRate, midi.lengthMs / 1000, vfsPath);
                 fg.midiSource = fileBytes;
                 Logger.log(LogCategory.COM, `[Quartz] RenderFile: prepared MIDI "${vfsPath}" (${midi.events.length} events, ${midi.lengthMs} ms)`);
                 return S_OK;

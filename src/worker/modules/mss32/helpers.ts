@@ -823,7 +823,7 @@ export function inspectEncodedAudio(data: Uint8Array, format?: "mp3" | "ogg"): E
 }
 
 // AILFILETYPE_* — Miles Sound System file sniffing (see tools/reference/mss32/mss.h).
-// Deliberately NOT the shared probe: AIL_file_type classifies MIDI/XMIDI/DLS/VOC/BinkA
+// Only MPEG is left to the shared probe: AIL_file_type classifies MIDI/XMIDI/DLS/VOC/BinkA
 // too, and must name a WAV variant from the format tag alone, for an image the decode
 // paths cannot take.
 export const AILFILETYPE_UNKNOWN = 0;
@@ -920,39 +920,6 @@ function detectVocType(data: Uint8Array): boolean {
     return true;
 }
 
-function skipId3v2(data: Uint8Array): number {
-    if (data.length < 10) return 0;
-    if (data[0] !== 0x49 || data[1] !== 0x44 || data[2] !== 0x33) return 0;
-    const size = ((data[6] & 0x7f) << 21) | ((data[7] & 0x7f) << 14) | ((data[8] & 0x7f) << 7) | (data[9] & 0x7f);
-    return Math.min(data.length, 10 + size);
-}
-
-function detectMpegAudioType(data: Uint8Array): number {
-    let offset = skipId3v2(data);
-    while (offset + 4 <= data.length) {
-        if (data[offset] !== 0xff || (data[offset + 1] & 0xe0) !== 0xe0) {
-            offset++;
-            continue;
-        }
-        const b1 = data[offset + 1];
-        const b2 = data[offset + 2];
-        const version = (b1 >> 3) & 0x03;
-        const layer = (b1 >> 1) & 0x03;
-        const bitrateIdx = (b2 >> 4) & 0x0f;
-        const sampleIdx = (b2 >> 2) & 0x03;
-        if (version === 1 || layer === 0 || bitrateIdx === 0 || bitrateIdx === 0x0f || sampleIdx === 3) {
-            offset++;
-            continue;
-        }
-        // layer: 1=L3, 2=L2, 3=L1
-        if (layer === 1) return AILFILETYPE_MPEG_L3_AUDIO;
-        if (layer === 2) return AILFILETYPE_MPEG_L2_AUDIO;
-        if (layer === 3) return AILFILETYPE_MPEG_L1_AUDIO;
-        break;
-    }
-    return AILFILETYPE_UNKNOWN;
-}
-
 /**
  * Identify a Miles audio blob from its header bytes.
  * Mirrors MSS32 AIL_file_type(data, size).
@@ -970,8 +937,8 @@ export function detectAilFileType(data: Uint8Array): number {
     if (detectVocType(data)) return AILFILETYPE_VOC;
     if (isOgg(data)) return AILFILETYPE_OGG_VORBIS;
 
-    const mpegType = detectMpegAudioType(data);
-    if (mpegType !== AILFILETYPE_UNKNOWN) return mpegType;
+    const layer = probeAudio(new BufferSource(data))?.mpegLayer;
+    if (layer) return AILFILETYPE_MPEG_L1_AUDIO + layer - 1;
 
     // Bink Audio standalone header ("2BDA")
     if (readFourCC(data, 0) === "2BDA") return AILFILETYPE_BINKA;
@@ -990,14 +957,8 @@ export function detectAilFileTypeFromMemory(mem: Uint8Array, dataPtr: number, si
 }
 
 /** Returns true for formats that must be decoded on the main thread (MP3, OGG, etc.) */
-export function isEncodedFormat(format: string | undefined): boolean {
+export function isEncodedFormat(format: string | undefined): format is "mp3" | "ogg" {
     return format === "mp3" || format === "ogg";
-}
-
-/** Get the MIME type for an encoded audio format */
-export function encodedMimeType(format: string | undefined): string {
-    if (format === "ogg") return "audio/ogg";
-    return "audio/mpeg";
 }
 
 // ==================== VFS handle helpers ====================

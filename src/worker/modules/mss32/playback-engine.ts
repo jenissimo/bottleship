@@ -1,3 +1,4 @@
+import { AUDIO_MIME_TYPES } from "@bottleship/formats/audio";
 import { Logger, LogCategory, LogLevel } from "../../core/logger";
 import { MSSContext, SMP_DONE, SMP_PLAYING } from "./context";
 import { MSSSample, MSSStream } from "./types";
@@ -5,7 +6,7 @@ import {
     getBytesPerSecond, getPlaybackLengthBytes,
     finishSamplePlayback, setSampleStatus, writeSamplePosition,
     setStreamStatus, writeStreamPosition,
-    isEncodedFormat, encodedMimeType,
+    isEncodedFormat,
     getDigitalMasterVolume, getMemory,
 } from "./helpers";
 import { scanWavChunks, sourceBytesToFrames } from "./audio-decode";
@@ -462,7 +463,7 @@ export function playSample(ctx: MSSContext, sample: MSSSample): void {
             playHostEncoded({
                 id: sample.id,
                 data: payloadData,
-                mimeType: encodedMimeType(sample.fileFormat),
+                mimeType: AUDIO_MIME_TYPES[sample.fileFormat],
                 playbackRate: sample.playbackRate,
                 // Positions come back in the unit we declare — the sample's own rate,
                 // which is the timebase its bytes-per-second conversion assumes.
@@ -795,7 +796,7 @@ export function playStream(ctx: MSSContext, stream: MSSStream): void {
             playHostEncoded({
                 id: stream.id,
                 data: payloadData,
-                mimeType: encodedMimeType(stream.fileFormat),
+                mimeType: AUDIO_MIME_TYPES[stream.fileFormat],
                 playbackRate: stream.playbackRate,
                 // The host decodes this container itself and reports element time
                 // scaled by whatever rate we declare. Undeclared, it substitutes the

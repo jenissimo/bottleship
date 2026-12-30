@@ -11,11 +11,12 @@
  * convention and its variants). File number == CD track number, so a game's own
  * track remap table indexes exactly what it would on real hardware.
  */
-import { probeAudio } from "@bottleship/formats/audio";
+import { AUDIO_MIME_TYPES, probeAudio, type AudioContainer } from "@bottleship/formats/audio";
 import { Logger, LogCategory } from "../logger";
 import { System } from "../system";
 import { VfsAudioSource } from "./vfs-audio-source";
-import { playHostEncoded, reportSoundFailure } from "./host-audio";
+import { describeEncodedAudio, EncodedAudioSession } from "./encoded-audio-session";
+import { reportSoundFailure, type SoundOrigin } from "./host-audio";
 
 const GENERIC_READ = 0x80000000;
 const OPEN_EXISTING = 3;
@@ -45,20 +46,6 @@ const SYNC_PROBE_BUDGET_MS = 12;
  *  every status poll into another async re-probe. */
 const MAX_REFINE_PASSES = 3;
 
-/** How far past a segment's expected end the drive waits for the host's audio_ended
- *  before completing on its own clock. A container the browser accepts but cannot
- *  decode produces neither `ended` nor a play() rejection. */
-const COMPLETION_BACKSTOP_GRACE_MS = 2000;
-
-/** Host/transport position disagreement worth acting on. Below it the reports are
- *  element-timer noise; above it on the FIRST report the element refused the mid-track
- *  seek and is playing from somewhere else entirely. */
-const POSITION_SYNC_TOLERANCE_MS = 500;
-
-/** audio_position for a CD segment is reported in milliseconds, not sample frames —
- *  the host multiplies element.currentTime by the rate the payload declares. */
-const CD_POSITION_RATE_HZ = 1000;
-
 /** Hand the worker thread back to the guest CPU. A microtask is not enough: microtasks
  *  drain before v86 gets its next slice. */
 function yieldToWorkerTurn(): Promise<void> {
@@ -68,13 +55,8 @@ function yieldToWorkerTurn(): Promise<void> {
 /** Directories a ripped disc's tracks conventionally live in (matched case-insensitively). */
 const MUSIC_DIR_NAMES = new Set(["music", "audio", "cdaudio", "tracks"]);
 
-/** Container extensions we can hand to the host audio stack, best first. */
-const TRACK_EXTENSIONS: ReadonlyArray<{ ext: string; mimeType: string }> = [
-    { ext: "ogg", mimeType: "audio/ogg" },
-    { ext: "mp3", mimeType: "audio/mpeg" },
-    { ext: "flac", mimeType: "audio/flac" },
-    { ext: "wav", mimeType: "audio/wav" },
-];
+/** Containers a track can come in, best first. The extension of the file is the name of its container. */
+const TRACK_CONTAINERS: readonly AudioContainer[] = ["ogg", "mp3", "flac", "wav"];
 
 /** `TrackNN` / `track_NN` / `Track NN`, and inside a music directory a bare `NN`. */
 const NAMED_TRACK_RE = /^track[ _-]?(\d{1,3})$/i;
@@ -109,14 +91,6 @@ interface CdCandidate {
     rank: number;
 }
 
-interface LoadedCdSegment {
-    track: CdTrack;
-    data: Uint8Array;
-    startOffsetMs: number;
-    endOffsetMs: number;
-    audioId: number;
-}
-
 export class VirtualCdAudio {
     private static instance: VirtualCdAudio | null = null;
 
@@ -133,30 +107,20 @@ export class VirtualCdAudio {
     private volume = 1;
 
     private nextToken = 1;
-    private nextAudioId = 0x00CD0001;
     private token = 0;
-    private audioId = 0;
-    /** Disc-relative end of the active request; segments chain up to it. */
-    private playToMs = 0;
-    /** Track currently feeding the host, 0 when idle. */
-    private segTrack = 0;
-    private segStartDiscMs = 0;
-    private segEndDiscMs = 0;
-    /** performance.now() anchor for segStartDiscMs; wall clock is the transport clock. */
-    private segAnchorMs = 0;
-    private pausedPositionMs = 0;
-    /** Guards against a stale async track load posting after stop/supersede. */
+    /** Where the request ends: this far into this track. One past the last track is the end of the disc. */
+    private playTo = { track: 0, offsetMs: 0 };
+    /** Track under the play head, 0 when there is none. */
+    private headTrack = 0;
+    /** The play head in it while `file` does not have that track. */
+    private headMs = 0;
+    /** The track's file on its way to the host, in `fileTrack` once it is read. */
+    private readonly file = new EncodedAudioSession();
+    private fileTrack: CdTrack | null = null;
+    /** The track ended while the drive was paused. */
+    private trackOver = false;
+    /** Guards against a track that is read after a stop or another play. */
     private loadGeneration = 0;
-    /** Loaded while paused before a host source existed; posted on Resume. */
-    private pendingSegment: LoadedCdSegment | null = null;
-    /** Whether audio_play_encoded for the current audioId reached the host. */
-    private hostAudioPosted = false;
-    /** Whether the host finished creating and starting the current audio source. */
-    private hostAudioStarted = false;
-    /** Whether a host position report has been reconciled with the current segment. */
-    private segPositionSynced = false;
-    /** Fires when the host owes an audio_ended it never sent — see armCompletionBackstop. */
-    private backstopTimer: ReturnType<typeof setTimeout> | null = null;
 
     private listeners = new Set<CdCompletionListener>();
 
@@ -285,17 +249,13 @@ export class VirtualCdAudio {
 
     /** Disc-relative playback position, ms. */
     positionMs(): number {
-        if (this.mode === "paused") return this.pausedPositionMs;
-        if (this.mode !== "playing") return this.segStartDiscMs;
-        const elapsed = performance.now() - this.segAnchorMs;
-        return Math.min(this.segEndDiscMs, this.segStartDiscMs + Math.max(0, elapsed));
+        const start = this.trackTable[this.headTrack - 1]?.startMs ?? 0;
+        return start + (this.fileTrack ? this.file.position * 1000 : this.headMs);
     }
 
     /** Track number under the play head, 0 when idle. */
     currentTrackNumber(): number {
-        if (this.segTrack > 0) return this.segTrack;
-        const t = this.trackAt(this.positionMs());
-        return t ? t.number : 0;
+        return this.headTrack || (this.trackAt(this.positionMs())?.number ?? 0);
     }
 
     addCompletionListener(listener: CdCompletionListener): void {
@@ -329,10 +289,10 @@ export class VirtualCdAudio {
         this.finishActive("superseded");
 
         this.token = this.nextToken++;
-        this.playToMs = to;
+        this.playTo = this.placeAt(to) ?? { track: this.trackTable.length + 1, offsetMs: 0 };
         Logger.log(LogCategory.SYSTEM,
             `VirtualCd: play token=${this.token} ${from}..${to}ms (track ${startTrack.number})`);
-        this.startSegment(startTrack, from);
+        this.startTrack(startTrack, from - startTrack.startMs);
         return this.token;
     }
 
@@ -346,39 +306,26 @@ export class VirtualCdAudio {
 
     pause(): void {
         if (this.mode !== "playing") return;
-        this.pausedPositionMs = this.hostAudioStarted ? this.positionMs() : this.segStartDiscMs;
         this.mode = "paused";
-        this.clearCompletionBackstop();
-        if (this.hostAudioStarted) {
-            self.postMessage({ type: "audio_pause", payload: { id: this.audioId } });
-        }
-        Logger.log(LogCategory.SYSTEM, `VirtualCd: paused at ${this.pausedPositionMs | 0}ms`);
+        this.file.pause();
+        Logger.log(LogCategory.SYSTEM, `VirtualCd: paused at ${this.positionMs() | 0}ms`);
     }
 
     resume(): void {
         if (this.mode !== "paused") return;
         this.mode = "playing";
-        this.segAnchorMs = performance.now() - (this.pausedPositionMs - this.segStartDiscMs);
-        const pending = this.pendingSegment;
-        if (pending && pending.audioId === this.audioId) {
-            this.pendingSegment = null;
-            this.postLoadedSegment(pending);
-        } else if (this.hostAudioStarted) {
-            self.postMessage({ type: "audio_resume", payload: { id: this.audioId } });
-        }
-        if (this.hostAudioPosted) this.armCompletionBackstop();
-        Logger.log(LogCategory.SYSTEM, `VirtualCd: resumed at ${this.pausedPositionMs | 0}ms`);
+        Logger.log(LogCategory.SYSTEM, `VirtualCd: resumed at ${this.positionMs() | 0}ms`);
+        if (this.trackOver) this.nextTrack();
+        else this.playFile();
     }
 
     /** Move the play head while stopped (MCI_SEEK). */
     seek(discMs: number): void {
         this.stop();
         const clamped = Math.max(0, Math.min(discMs, this.discLengthMs()));
-        this.segStartDiscMs = clamped;
-        this.segEndDiscMs = clamped;
-        this.pausedPositionMs = clamped;
-        const t = this.trackAt(clamped);
-        this.segTrack = t ? t.number : 0;
+        const place = this.placeAt(clamped);
+        this.headTrack = place?.track ?? 0;
+        this.headMs = place?.offsetMs ?? clamped;
     }
 
     getVolume(): number {
@@ -387,69 +334,27 @@ export class VirtualCdAudio {
 
     setVolume(volume: number): void {
         this.volume = Math.max(0, Math.min(1, volume));
-        if (this.audioId && (this.mode === "playing" || this.mode === "paused")) {
-            self.postMessage({ type: "audio_update", payload: { id: this.audioId, volume: this.volume } });
-        }
+        this.file.update({ volume: this.volume });
     }
 
-    /** Host playback-finished notification; ignores ids the drive does not own. */
+    /** The host's events. Each answers whether the sound is the drive's. */
     handleAudioEnded(id: number): boolean {
-        if (!this.audioId || id !== this.audioId) return false;
-        if (this.mode !== "playing") return true;
-
-        const next = this.nextAudioTrackAfter(this.segTrack);
-        if (next && next.startMs < this.playToMs) {
-            this.startSegment(next, next.startMs);
-            return true;
-        }
-        this.finishActive("finished");
+        if (!this.file.handleEnded(id)) return false;
+        if (this.mode === "paused") this.trackOver = true;
+        else this.nextTrack();
         return true;
     }
 
-    /** Host source-ready notification; applies a pause that arrived during async setup. */
     handleAudioStarted(id: number): boolean {
-        if (!this.audioId || id !== this.audioId) return false;
-        this.hostAudioStarted = true;
-        if (this.mode === "paused") {
-            self.postMessage({ type: "audio_pause", payload: { id } });
-        } else if (this.mode === "playing") {
-            this.segAnchorMs = performance.now();
-        }
-        return true;
+        return this.file.handleStarted(id);
     }
 
-    /**
-     * Host playback position for the active segment, in disc-relative milliseconds.
-     * The element's clock is the ground truth: a mid-track start offset is best-effort
-     * on the host (the seek may land before a seekable range exists), so the FIRST
-     * report is what tells the drive where playback really began.
-     */
-    handleAudioPosition(id: number, positionMs: number): boolean {
-        if (!this.audioId || id !== this.audioId) return false;
-        if (this.mode !== "playing" || this.segTrack === 0) return true;
-        const track = this.trackTable[this.segTrack - 1];
-        if (!track) return true;
-
-        const discMs = track.startMs + Math.max(0, positionMs);
-        const drift = discMs - this.positionMs();
-        if (!this.segPositionSynced && Math.abs(drift) > POSITION_SYNC_TOLERANCE_MS) {
-            Logger.warn(LogCategory.SYSTEM,
-                `VirtualCd: host started track ${track.number} at ${discMs | 0}ms, not ` +
-                `${this.segStartDiscMs | 0}ms — retiming the transport onto the audio`);
-            this.segStartDiscMs = discMs;
-            this.pausedPositionMs = discMs;
-            this.segAnchorMs = performance.now();
-            this.armCompletionBackstop();
-        } else if (Math.abs(drift) > POSITION_SYNC_TOLERANCE_MS) {
-            this.segAnchorMs = performance.now() - Math.max(0, discMs - this.segStartDiscMs);
-        }
-        this.segPositionSynced = true;
-        return true;
+    handleAudioPosition(id: number, frames: number): boolean {
+        return this.file.handlePosition(id, frames);
     }
 
-    /** Host decode/playback failure; ignores ids owned by another audio module. */
     handleAudioError(id: number, error = "Unknown error"): boolean {
-        if (!this.audioId || id !== this.audioId) return false;
+        if (!this.file.handleError(id)) return false;
         Logger.warn(LogCategory.SYSTEM, `VirtualCd: host playback failed for id=${id}: ${error}`);
         this.finishActive("aborted");
         return true;
@@ -460,149 +365,70 @@ export class VirtualCdAudio {
         this.listeners.clear();
         this.invalidateDisc();
         this.mode = "stopped";
-        this.volume = 1;
-        this.segTrack = 0;
-        this.segStartDiscMs = 0;
-        this.segEndDiscMs = 0;
-        this.pausedPositionMs = 0;
+        this.setVolume(1);
+        this.headTrack = 0;
+        this.headMs = 0;
     }
 
     /** Diagnostic snapshot for paint-time guest-state logging. */
     formatDiagnosticSnapshot(): string {
         if (!this.scanned) return "cd=unscanned";
         if (this.trackTable.length === 0) return "cd=no-media";
-        return `cd=[tracks=${this.trackTable.length} mode=${this.mode} track=${this.segTrack} ` +
+        return `cd=[tracks=${this.trackTable.length} mode=${this.mode} track=${this.headTrack} ` +
             `pos=${this.positionMs() | 0}ms vol=${this.volume.toFixed(2)}]`;
     }
 
     // ==================== Private ====================
 
-    private nextAudioTrackAfter(trackNumber: number): CdTrack | null {
-        for (const t of this.trackTable) {
-            if (t.number > trackNumber && t.isAudio) return t;
-        }
-        return null;
+    private placeAt(discMs: number): { track: number; offsetMs: number } | null {
+        const track = this.trackAt(discMs);
+        return track && { track: track.number, offsetMs: discMs - track.startMs };
     }
 
-    private startSegment(track: CdTrack, fromDiscMs: number): void {
-        const trackEnd = track.startMs + track.lengthMs;
-        this.segTrack = track.number;
-        this.segStartDiscMs = fromDiscMs;
-        this.segEndDiscMs = Math.min(trackEnd, this.playToMs > fromDiscMs ? this.playToMs : trackEnd);
-        this.segAnchorMs = performance.now();
-        this.pausedPositionMs = fromDiscMs;
+    private startTrack(track: CdTrack, offsetMs: number): void {
+        this.headTrack = track.number;
+        this.headMs = offsetMs;
+        this.fileTrack = null;
+        this.trackOver = false;
         this.mode = "playing";
-        this.audioId = this.nextAudioId++;
-        this.pendingSegment = null;
-        this.hostAudioPosted = false;
-        this.hostAudioStarted = false;
-        this.segPositionSynced = false;
-        this.clearCompletionBackstop();
-        void this.loadAndPost(track, fromDiscMs - track.startMs, this.segEndDiscMs - track.startMs,
-            this.audioId, ++this.loadGeneration);
+        void this.loadTrack(track, ++this.loadGeneration);
     }
 
-    /**
-     * Complete the request on the transport clock when the host never reports back.
-     * finishActive("finished") is otherwise reachable only from audio_ended, so a track
-     * the browser accepts into a Blob but cannot decode leaves the drive PLAYING forever
-     * and MCI_NOTIFY never fires.
-     */
-    private armCompletionBackstop(): void {
-        this.clearCompletionBackstop();
-        const remaining = Math.max(0, this.segEndDiscMs - this.positionMs());
-        this.backstopTimer = setTimeout(() => {
-            this.backstopTimer = null;
-            this.runCompletionBackstop();
-        }, remaining + COMPLETION_BACKSTOP_GRACE_MS);
+    /** The next audio track, or the end of the request. */
+    private nextTrack(): void {
+        const next = this.trackTable.find((t) => t.number > this.headTrack && t.isAudio);
+        const { track, offsetMs } = this.playTo;
+        if (next && (next.number < track || (next.number === track && offsetMs > 0))) this.startTrack(next, 0);
+        else this.finishActive("finished");
     }
 
-    private clearCompletionBackstop(): void {
-        if (this.backstopTimer === null) return;
-        clearTimeout(this.backstopTimer);
-        this.backstopTimer = null;
-    }
-
-    private runCompletionBackstop(): void {
-        if (this.mode !== "playing" || !this.audioId) return;
-        const left = this.segEndDiscMs - this.positionMs();
-        if (left > 0) {
-            this.armCompletionBackstop();
-            return;
-        }
-        Logger.warn(LogCategory.SYSTEM,
-            `VirtualCd: no audio_ended for id=${this.audioId} (track ${this.segTrack}) — ` +
-            `completing on the transport clock`);
-        this.handleAudioEnded(this.audioId);
-    }
-
-    private async loadAndPost(
-        track: CdTrack,
-        startOffsetMs: number,
-        endOffsetMs: number,
-        audioId: number,
-        generation: number,
-    ): Promise<void> {
+    private async loadTrack(track: CdTrack, generation: number): Promise<void> {
         const data = await this.readTrackBytes(track, generation);
-        if (generation !== this.loadGeneration || this.audioId !== audioId) return;
+        if (generation !== this.loadGeneration) return;
+        const origin: SoundOrigin = { api: "CD audio", name: track.file };
         if (!data || data.length === 0) {
             Logger.warn(LogCategory.SYSTEM, `VirtualCd: no data for track ${track.number} ("${track.file}")`);
-            reportSoundFailure({ api: "CD audio", name: track.file }, "no data");
+            reportSoundFailure(origin, "no data");
             this.finishActive("aborted");
             return;
         }
-
-        const loaded: LoadedCdSegment = {
-            track,
-            data,
-            startOffsetMs,
-            endOffsetMs,
-            audioId,
-        };
-        if (this.mode === "paused") {
-            this.pendingSegment = loaded;
-            return;
-        }
-        this.postLoadedSegment(loaded);
+        this.file.open(data, describeEncodedAudio(data) ?? { mimeType: track.mimeType, sampleRate: 0, duration: 0 }, origin);
+        this.file.seek(this.headMs / 1000);
+        this.fileTrack = track;
+        if (this.mode === "playing") this.playFile();
     }
 
-    private postLoadedSegment(segment: LoadedCdSegment): void {
-        const { track, data, startOffsetMs, endOffsetMs, audioId } = segment;
-        if (this.audioId !== audioId || this.mode !== "playing") return;
-
-        // The buffer is ours (allocated in readTrackBytes), so it can be transferred
-        // outright unless a short read left it oversized.
-        const payloadData = data.byteLength === data.buffer.byteLength ? data : data.slice();
-        // Read before the post: transferring the buffer detaches it (length 0 afterwards).
-        const byteLength = payloadData.byteLength;
-        playHostEncoded({
-            id: audioId,
-            data: payloadData,
-            mimeType: track.mimeType,
-            playbackRate: 1.0,
-            volume: this.volume,
-            pan: 0,
-            loopCount: 1,
-            startOffsetMs,
-            endOffsetMs: endOffsetMs > startOffsetMs ? endOffsetMs : undefined,
-            // A CD track is tens of MB decoded; keep it on the host's streaming
-            // path instead of decoding it into a PCM buffer.
-            stream: true,
-            // Report audio_position in ms rather than sample frames — the drive's
-            // whole currency is milliseconds and it has no way to learn the host's
-            // decoded sample rate.
-            positionRateHz: CD_POSITION_RATE_HZ,
-            origin: { api: "CD audio", name: track.file },
-        });
-        this.hostAudioPosted = true;
-
-        // Re-anchor on the post so the transport clock starts with the audio, not
-        // with the (potentially async) file read.
-        this.segAnchorMs = performance.now();
-        this.armCompletionBackstop();
+    /** Hands the track to the host, or lets it go on after a pause. */
+    private playFile(): void {
+        const track = this.fileTrack;
+        if (!track) return;
+        // A track that is played to its end stops where the file does: the length in the table can be
+        // a guess, and it is rounded.
+        const end = this.playTo.track === track.number ? this.playTo.offsetMs / 1000 : undefined;
+        // A track is tens of MB. The host streams it instead of decoding it whole, and gets the bytes themselves.
+        this.file.play({ stream: true, end, handOver: true });
         Logger.log(LogCategory.SYSTEM,
-            `VirtualCd: streaming track ${track.number} "${track.file}" ` +
-            `(id=${audioId}, ${startOffsetMs | 0}..${endOffsetMs | 0}ms, ${byteLength} bytes)`);
+            `VirtualCd: track ${track.number} "${track.file}" from ${this.file.position.toFixed(3)}s to ${end?.toFixed(3) ?? "its end"}`);
     }
 
     /**
@@ -640,23 +466,14 @@ export class VirtualCdAudio {
     }
 
     private finishActive(reason: CdStopReason): void {
-        const token = this.token;
-        const hadAudio = this.audioId;
-        const hadHostAudio = this.hostAudioPosted;
+        const token = this.token, track = this.trackTable[this.headTrack - 1];
+        this.headMs = this.positionMs() - (track?.startMs ?? 0);
+        this.fileTrack = null;
+        this.trackOver = false;
         this.token = 0;
-        this.audioId = 0;
         this.loadGeneration++;
-        this.pendingSegment = null;
-        this.hostAudioPosted = false;
-        this.hostAudioStarted = false;
-        this.segPositionSynced = false;
-        this.clearCompletionBackstop();
-        this.pausedPositionMs = this.positionMs();
-        this.segStartDiscMs = this.pausedPositionMs;
+        this.file.close();
         this.mode = this.trackTable.length > 0 ? "stopped" : "notReady";
-        if (hadAudio && hadHostAudio) {
-            self.postMessage({ type: "audio_stop", payload: { id: hadAudio } });
-        }
         if (!token) return;
         for (const listener of Array.from(this.listeners)) {
             try {
@@ -774,8 +591,8 @@ export class VirtualCdAudio {
         const dot = name.lastIndexOf(".");
         if (dot <= 0) return;
         const ext = name.slice(dot + 1).toLowerCase();
-        const extIndex = TRACK_EXTENSIONS.findIndex((e) => e.ext === ext);
-        if (extIndex < 0) return;
+        const container = TRACK_CONTAINERS.find((name) => name === ext);
+        if (!container) return;
 
         const stem = name.slice(0, dot);
         const named = NAMED_TRACK_RE.exec(stem);
@@ -786,10 +603,10 @@ export class VirtualCdAudio {
         const number = parseInt(digits, 10);
         if (!Number.isFinite(number) || number < 1 || number > 99) return;
 
-        const rank = (inMusicDir ? 0 : 100) + extIndex;
+        const rank = (inMusicDir ? 0 : 100) + TRACK_CONTAINERS.indexOf(container);
         const existing = out.get(number);
         if (existing && existing.rank <= rank) return;
-        out.set(number, { file: path, mimeType: TRACK_EXTENSIONS[extIndex].mimeType, rank });
+        out.set(number, { file: path, mimeType: AUDIO_MIME_TYPES[container], rank });
     }
 
     private probeDuration(file: string): number {
@@ -813,10 +630,6 @@ export class VirtualCdAudio {
         if (this.refining) return;
         this.refining = true;
         this.refinePasses++;
-        const active = this.segTrack > 0 ? this.trackTable[this.segTrack - 1] : undefined;
-        const activeStart = active ? active.startMs : 0;
-        const activeEnd = active ? active.startMs + active.lengthMs : 0;
-        const discEnd = this.tocEndMs();
         try {
             let changed = false;
             for (const t of this.trackTable) {
@@ -833,7 +646,6 @@ export class VirtualCdAudio {
             }
             if (!changed) return;
             this.recomputeStarts();
-            if (active) this.retimeActiveSegment(active, activeStart, activeEnd, discEnd);
             Logger.log(LogCategory.SYSTEM,
                 `VirtualCd: durations refined — disc length ${this.tocEndMs() | 0}ms`);
         } finally {
@@ -841,27 +653,7 @@ export class VirtualCdAudio {
         }
     }
 
-    /**
-     * Translate the running transport onto the recomputed timeline. Start times ARE the
-     * disc timeline every adapter's position/seek arithmetic indexes, so they cannot be
-     * left stale while lengths grow — the track ranges would overlap and trackAt() would
-     * resolve a track's own start to its predecessor. Shifting by the active track's own
-     * delta keeps the guest-visible position continuous across the recompute.
-     */
-    private retimeActiveSegment(track: CdTrack, oldStart: number, oldEnd: number, oldDiscEnd: number): void {
-        const delta = track.startMs - oldStart;
-        const newEnd = track.startMs + track.lengthMs;
-        this.segStartDiscMs += delta;
-        this.pausedPositionMs += delta;
-        this.playToMs = this.playToMs >= oldDiscEnd ? this.discLengthMs() : this.playToMs + delta;
-        // A segment that ran to the track's end still does; one with an explicit MCI_TO
-        // keeps its own boundary.
-        this.segEndDiscMs = this.segEndDiscMs >= oldEnd
-            ? Math.min(newEnd, this.playToMs > this.segStartDiscMs ? this.playToMs : newEnd)
-            : this.segEndDiscMs + delta;
-        if (this.mode === "playing") this.armCompletionBackstop();
-    }
-
+    /** The transport counts from the start of its track, so new starts move it along. */
     private recomputeStarts(): void {
         let startMs = 0;
         for (const t of this.trackTable) {

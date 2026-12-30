@@ -27,6 +27,14 @@ export { buildPcmWavImage } from "./wav";
 
 export type AudioContainer = "ogg" | "mp3" | "flac" | "wav";
 
+/** How a browser is told what it gets. */
+export const AUDIO_MIME_TYPES: Readonly<Record<AudioContainer, string>> = {
+    ogg: "audio/ogg",
+    mp3: "audio/mpeg",
+    flac: "audio/flac",
+    wav: "audio/wav",
+};
+
 export interface AudioProbe {
     format: AudioContainer;
     sampleRate: number;
