@@ -7,18 +7,17 @@
  * with the owner, which forwards the host's audio_* events and acts on a `true` answer.
  */
 import { BufferSource } from "@bottleship/formats/unpack/source";
-import { buildPcmWavImage, probeAudio, type AudioContainer } from "@bottleship/formats/audio";
+import { AUDIO_MIME_TYPES, buildPcmWavImage, probeAudio } from "@bottleship/formats/audio";
 import { decodeWave } from "./directmusic/wave";
 import { playHostEncoded, type SoundOrigin } from "./host-audio";
 
-const MIME_BY_CONTAINER: Record<AudioContainer, string> = {
-    wav: "audio/wav",
-    mp3: "audio/mpeg",
-    ogg: "audio/ogg",
-    flac: "audio/flac",
-};
-
 const DEFAULT_SAMPLE_RATE = 44100;
+
+/**
+ * A host report that is this close to our own clock changes nothing: it waited for the worker's
+ * turn, and following it would move the position back.
+ */
+const POSITION_TOLERANCE_SEC = 0.5;
 
 const WAVE_FORMAT_ADPCM = 0x0002;
 const WAVE_FORMAT_IMA_ADPCM = 0x0011;
@@ -39,7 +38,7 @@ export function describeEncodedAudio(bytes: Uint8Array): EncodedAudioInfo | null
     const probe = probeAudio(new BufferSource(bytes));
     if (!probe || (probe.format === "wav" && probe.sampleRate <= 0)) return null;
     return {
-        mimeType: MIME_BY_CONTAINER[probe.format],
+        mimeType: AUDIO_MIME_TYPES[probe.format],
         sampleRate: probe.sampleRate,
         duration: probe.durationMs / 1000,
     };
@@ -67,6 +66,8 @@ export interface EncodedPlayOptions {
     end?: number;
     /** Repeat until stopped, restarting at this position in seconds. */
     loopFrom?: number;
+    /** The host gets the bytes instead of a copy, so this file cannot be played a second time. */
+    handOver?: boolean;
 }
 
 export class EncodedAudioSession {
@@ -91,6 +92,8 @@ export class EncodedAudioSession {
     /** performance.now() at which positionSec was exact. */
     private anchorMs = 0;
     private seekOnStart = false;
+    /** The host has said where this request really began. */
+    private placed = false;
     private options: EncodedPlayOptions = {};
 
     open(bytes: Uint8Array, info: EncodedAudioInfo, origin: SoundOrigin): void {
@@ -124,7 +127,6 @@ export class EncodedAudioSession {
 
     /** Starts at the current position, or resumes what pause() holds. */
     play(options: EncodedPlayOptions = {}): void {
-        if (!this.bytes) return;
         if (this.sourceId) {
             if (this.running) return;
             this.running = true;
@@ -132,6 +134,7 @@ export class EncodedAudioSession {
             this.post("audio_resume", { id: this.sourceId });
             return;
         }
+        if (!this.bytes) return;
         this.options = options;
         this.start();
     }
@@ -157,6 +160,7 @@ export class EncodedAudioSession {
     seek(seconds: number): void {
         this.positionSec = this.clamp(Number.isFinite(seconds) ? seconds : 0);
         this.anchorMs = performance.now();
+        this.placed = false;
         if (!this.sourceId) return;
         this.postSeek();
     }
@@ -202,10 +206,16 @@ export class EncodedAudioSession {
         return true;
     }
 
-    handlePosition(id: number, frames: number): void {
-        if (!this.owns(id)) return;
-        this.positionSec = this.clamp(frames / this.sampleRate);
-        this.anchorMs = performance.now();
+    /** The first report counts in any case: the host may not have reached the place it was to start at. */
+    handlePosition(id: number, frames: number): boolean {
+        if (!this.owns(id)) return false;
+        const reported = this.clamp(frames / this.sampleRate);
+        if (!this.placed || Math.abs(reported - this.position) > POSITION_TOLERANCE_SEC) {
+            this.positionSec = reported;
+            this.anchorMs = performance.now();
+        }
+        this.placed = true;
+        return true;
     }
 
     private owns(id: number): boolean {
@@ -227,13 +237,15 @@ export class EncodedAudioSession {
     }
 
     private start(): void {
-        const { stream = false, end, loopFrom } = this.options;
+        const { stream = false, end, loopFrom, handOver } = this.options;
         // The guest can play the same file again, so the buffer that gets transferred is a copy.
-        const data = this.bytes!.slice();
+        const data = handOver ? this.bytes! : this.bytes!.slice();
+        if (handOver) this.bytes = null;
         // The host's own endless loop always restarts at 0 and ignores an end offset.
         const hostLoops = loopFrom === 0 && !end;
         this.sourceId = EncodedAudioSession.nextSourceId++;
         this.running = true;
+        this.placed = false;
         this.anchorMs = performance.now();
         this.seekOnStart = !stream && this.positionSec > 0;
         playHostEncoded({

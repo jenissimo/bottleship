@@ -19,7 +19,7 @@ import { isValidAddress } from '../../../core/memory/address-guard';
 import { ThreadState } from '../../../core/scheduler/types';
 import { isValidThreadPriority } from '../../../core/scheduler/thread-priority';
 import { Mem } from '../../../core/memory/mem-accessor';
-import { invalidateGuestCode, invalidateAllGuestCode } from '../../../core/memory/guest-code';
+import { invalidateGuestCode } from '../../../core/memory/guest-code';
 import { Marshaler } from '../../../core/memory/marshaler';
 import { SystemResourceProvider } from '../../../core/resources/system-resource-provider';
 import { exports as fileIo } from '../file-io';
@@ -2033,19 +2033,6 @@ export const exports: Record<string, ThunkImplementation> = {
     },
 
     ...versionVerifyExports,
-
-    // BOOL FlushInstructionCache(HANDLE hProcess, LPCVOID lpBaseAddress, SIZE_T dwSize)
-    // A no-op on real x86 (the pipeline is coherent), but here it is the guest telling us
-    // exactly which bytes it just rewrote — and v86's block cache is not coherent with a
-    // write it did not see (a JS-side patch, or a store through an alias). Honour it.
-    // dwSize 0 / NULL base means "the whole process" per the SDK.
-    'FlushInstructionCache': (ctx, mem, args) => {
-        const lpBaseAddress = args[1] >>> 0;
-        const dwSize = args[2] >>> 0;
-        if (lpBaseAddress && dwSize) invalidateGuestCode(lpBaseAddress, dwSize);
-        else invalidateAllGuestCode();
-        return 1; // TRUE
-    },
 
     'GetSystemDirectoryA': (ctx, mem, args) => {
         const lpBuffer = args[0];

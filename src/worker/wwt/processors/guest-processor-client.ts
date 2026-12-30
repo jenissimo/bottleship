@@ -7,6 +7,7 @@ import type { AwayLoad, SecondProcessor } from "../../core/scheduler/second-proc
 import { TEB_OFFSETS } from "../../core/teb-manager";
 import { TimeService } from "../../runtime/time";
 import { allocateHandlerConfig, type WwtHypercall } from "../hypercall";
+import type { HeatCpu } from "../heat-sampler";
 import type { BottleShipMachine, LinkedCode } from "../machine";
 import * as P from "./protocol";
 import { processorWaker, StubLock } from "./stub-lock";
@@ -169,6 +170,12 @@ export class GuestProcessorClient implements SecondProcessor {
     /** Whether a guest thread is there, so that the guest's clock has to go on without the main CPU. */
     get busy(): boolean { return this.occupied; }
 
+    get heatCpu(): HeatCpu {
+        const word = (index: number) => (this.control + index) * 4, { GPR, EIP } = this.machine.abi.cpu;
+        return { esp: this.cpu + GPR + 16, eip: this.cpu + EIP,
+            runs: [[word(P.IN_GUEST), 1], [word(P.STATE), P.RUNNING], [word(2 * P.ASLEEP_SINCE), 0], [word(2 * P.ASLEEP_SINCE + 1), 0]] };
+    }
+
     clearRanges(): void { this.lockedRanges.length = this.homeRanges.length = 0; }
     addLockedRange(start: number, end: number): void { this.lockedRanges.push({ start, end }); }
     addHomeRange(start: number, end: number): void { this.homeRanges.push({ start, end }); }
@@ -295,7 +302,7 @@ export class GuestProcessorClient implements SecondProcessor {
             }
             case P.CALL_PREEMPT: return this.moved(machine.remotePreempt(cpu, a), a);
             case P.CALL_TRAP: {
-                const fault = this.trapFault(a, b);
+                const fault = this.trapFault(a, b, ints[control + P.ARG_C]);
                 ints[(cpu + machine.abi.cpu.EIP) >>> 2] = fault.eip;
                 return this.moved(machine.remoteFault(cpu, fault.code, fault.eip, fault.address), fault.eip);
             }
@@ -342,7 +349,7 @@ export class GuestProcessorClient implements SecondProcessor {
         this.machine.remotePreempt(this.cpu, a);
         switch (ints[control + P.KIND]) {
             case P.CALL_FAULT: return b;
-            case P.CALL_TRAP: return this.trapFault(a, b).eip;
+            case P.CALL_TRAP: return this.trapFault(a, b, ints[control + P.ARG_C]).eip;
             case P.CALL_FAILED: throw new Error(`Second guest processor: ${this.message()}`);
             default: return a;
         }
@@ -518,8 +525,8 @@ export class GuestProcessorClient implements SecondProcessor {
         bytes.copyWithin(page + TLS_ALLOCATED, main + TLS_ALLOCATED, main + TLS_ALLOCATED + TLS_SLOTS);
     }
 
-    private trapFault(entry: number, offset: number) {
-        const fault = this.machine.trapFault(this.cpu, entry, offset);
+    private trapFault(entry: number, offset: number, index: number) {
+        const fault = this.machine.trapFault(this.cpu, { entry, offset, index });
         if (!fault) throw new Error(`Second guest processor: unknown trap in x86_${entry.toString(16)} at 0x${offset.toString(16)}`);
         return fault;
     }

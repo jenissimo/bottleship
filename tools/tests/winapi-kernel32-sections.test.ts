@@ -8,8 +8,9 @@ import { preemptionManager } from "../../src/worker/core/cpu/preemption-manager"
 import { setFileApisAnsi } from "../../src/worker/modules/kernel32/file-io-strings";
 import { Kernel32 } from "../../src/worker/modules/kernel32";
 import type { VirtualFileSystem } from "../../src/worker/runtime/filesystem/vfs";
+import { Win64Machine } from "../../src/worker/wwt/win64/machine";
 import { installFakeOpfs } from "./fixtures/fake-opfs";
-import { guestRigs, type GuestRig } from "./helpers/both-abis";
+import { guestRigs, queryMemory, type GuestRig } from "./helpers/both-abis";
 import { contents, mountShipped } from "./helpers/shipped-files";
 
 const MEMORY = -1, NONE = 0xffffffff, SAME_PROCESS = -1;
@@ -425,13 +426,8 @@ describe("file mappings", () => {
             expect((await contents(files, "a.dat"))!.slice(0, 3)).toEqual([1, 2, SMALL[2]!]);
         });
 
-        // An AMD64 program has no VirtualQuery and VirtualAlloc yet, and its code comes from images only.
-        if (abi === "i386") {
-            const query = (address: number) => {
-                const info = rig.data(28);
-                expect(rig.call("VirtualQuery", address, info, 28)).toBe(28);
-                return Array.from({ length: 7 }, (_, i) => rig.memory.u32(info + 4 * i));
-            };
+        describe("in memory", () => {
+            const query = (address: number) => queryMemory(rig, address);
             const protect = (address: number, size: number, protection: number): [error: number, old: number] => {
                 const old = rig.data(4), error = errorOf("VirtualProtect", address, size, protection, old);
                 return [error, rig.memory.u32(old)];
@@ -485,17 +481,23 @@ describe("file mappings", () => {
                     return count;
                 });
                 manager.wasmExports = { jit_dirty_cache: (from: number, to: number) => { dirty.push([from, to]); } };
+                const written = spyOn(Win64Machine.prototype, "codeWritten").mockImplementation((address, size) => { dirty.push([address, address + size]); });
                 try {
                     const view = await mapFile(handle, WRITE | EXECUTE);
                     expect([covers(view), covers(view + 0x2fff)]).toEqual([true, true]);
                     dirty.length = 0;
                     await writeFile(file, 0x1000, 0xc3);
                     expect([covers(view + 0x1000), rig.memory.u8(view + 0x1000)]).toEqual([true, 0xc3]);
+                    const code = rig.pointer("VirtualAlloc", 0, PAGE, COMMIT, 0x40);
+                    seek(file, 0);
+                    expect(await rig.finish("ReadFile", file, code, 4, rig.data(4), 0)).toEqual({ result: 1, error: 0 });
+                    expect([covers(code), bytes(code, 4)]).toEqual([true, SMALL.slice(0, 4)]);
                 } finally {
                     reads.mockRestore();
+                    written.mockRestore();
                     manager.wasmExports = saved;
                 }
             });
-        }
+        });
     });
 });

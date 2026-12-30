@@ -2,14 +2,16 @@ import type { WwtMachine, WwtModule, WwtPeImageBounds } from "./cpu-provider";
 import { WwtCompiler, WwtTranslationStackOverflow, type CodeWrites } from "./translator";
 import { sha256Hex } from "../savestate/chunk-store";
 import { holdsPackedCode } from "./pe-aot";
-import { PeCallRecorder } from "./pe-call-targets";
+import { PeCallRecorder, peUsualTargets } from "./pe-call-targets";
 import { getPeAotFile, joinSeeds, joinUsualTargets, missingSeeds, missingUsualTargets, notePeAotLookup, outgrewUsualTargets, peAotCacheKey, planPeAot, readPeAot, writePeAot } from "./pe-aot-cache";
 import { PeAotCompiler } from "./pe-aot-compiler";
 import { hostImprovesPeAot } from "./pe-aot-thread-count";
 import type { PeAotStatus } from "./pe-aot-progress";
 import type { BundlePeAot } from "./pe-aot-layer";
 import { WwtWallClock } from "./wall-clock";
-import { locateTrap, trapAddress, WwtTrapMap } from "./traps";
+import { HotCode, type HotCodeImage } from "./hot-code";
+import type { HeatCpu } from "./heat-sampler";
+import { locateTrap, trapAddress, WwtTrapMap, type Trap, type TrapSites } from "./traps";
 import { holdsCode, IdleTranslations, type CodeSnapshot } from "./idle-translations";
 import { x87Math } from "./x87-math";
 
@@ -44,12 +46,18 @@ interface LinkedModule {
     readonly relink?: RelinkImage;
     readonly root?: number;
     readonly wasmBytes: number;
-    readonly traps?: Uint32Array;
+    readonly traps?: TrapSites;
     readonly entries: Uint32Array;
+    /** Set for a PE. */
+    readonly image?: HotCodeImage;
+    /** Set for a module of hot functions: the images that they come from, and what its entries led to before. */
+    readonly hotOf?: readonly HotCodeImage[];
+    readonly replaced?: ReadonlyMap<number, { module: LinkedModule; slot: number }>;
     sourcePages: Uint32Array;
     entryPages: Set<number>;
     firstSlot: number;
     slotCount: number;
+    linked?: boolean;
 }
 
 /** A translation as another processor needs it, for a function table and an instance of its own. */
@@ -126,8 +134,17 @@ export class BottleShipMachine implements WwtMachine {
     private peAotWrites: Promise<unknown>[] = [];
     private imageRelinks: Promise<void> = Promise.resolve();
     private fullResets = 0;
+    hotCode?: HotCode;
+    private hotModule?: LinkedModule;
+    /** Words that the recording of `hotCode` reads: whether this worker's CPU is in translated code, and whether to look. */
+    private readonly inGuest;
+    private readonly heatWanted;
 
-    endProgram(): void { this.peCompiler.endProgram(); }
+    endProgram(): void {
+        this.peCompiler.endProgram();
+        this.hotCode?.end();
+        this.hotCode = undefined;
+    }
 
     settlePeAotWrites(): Promise<unknown[]> {
         const pending = this.peAotWrites;
@@ -170,6 +187,8 @@ export class BottleShipMachine implements WwtMachine {
         this.cursor = this.storeMap + PAGE_COUNT;
         this.tickAddr = this.nativeAlloc(4);
         this.tscLast = this.nativeAlloc(8);
+        this.inGuest = this.nativeAlloc(4) >>> 2;
+        this.heatWanted = this.nativeAlloc(4);
         if (this.abi.version === 11) {
             this.wallClock = new WwtWallClock(this.memory, this.tickAddr);
             if (compiler.memTraps) this.traps = new WwtTrapMap();
@@ -183,7 +202,12 @@ export class BottleShipMachine implements WwtMachine {
         this.kernelModule = new WebAssembly.Module(this.compiler.kernel());
         const kernel = new WebAssembly.Instance(this.kernelModule, {env: {
             memory: this.memory, table: this.table, lookup_l1: this.lookupL1,
-            thunk_base: 0, thunk_size: 0, miss: (cpu: number, address: number) => this.onMiss(cpu, address),
+            thunk_base: 0, thunk_size: 0, miss: (cpu: number, address: number) => {
+                this.words[this.inGuest] = 0;
+                const slot = this.onMiss(cpu, address);
+                this.words[this.inGuest] = 1;
+                return slot;
+            },
             host_call: () => { throw new Error("WWT host call outside BottleShip thunk dispatch"); },
         }});
         this.table.set(0, kernel.exports.miss_entry as WasmFn);
@@ -241,7 +265,7 @@ export class BottleShipMachine implements WwtMachine {
             for (const m of modules) {
                 if (m.root !== undefined || m.sourcePages[0] !== page) continue;
                 images.push({ firstEntry: m.entries[0], entries: m.entries.length, sourcePages: m.sourcePages.length,
-                    codeWrites: m.codeWrites });
+                    codeWrites: m.codeWrites, ...(m.hotOf && { hot: true }) });
             }
         }
         return images;
@@ -528,6 +552,8 @@ export class BottleShipMachine implements WwtMachine {
 
     /** Take a module out of every lookup. Its table slots stay until `releaseSlots`. */
     private unlinkModule(module: LinkedModule): void {
+        if (module.image && this.hotModule?.hotOf!.includes(module.image)) this.setAside(this.hotModule);
+        module.linked = false;
         this.onUnlink?.();
         this.askProcessors(FRAMES_ARE_OLD);
         for (const page of module.sourcePages) {
@@ -544,6 +570,11 @@ export class BottleShipMachine implements WwtMachine {
                 const index = l2 / 4 + (pc & (PAGE - 1));
                 const slot = this.words[index];
                 if (slot < module.firstSlot || slot >= module.firstSlot + module.slotCount) continue;
+                const before = module.replaced?.get(pc);
+                if (before?.module.linked) {
+                    this.words[index] = before.slot;
+                    continue;
+                }
                 this.words[index] = 0;
                 entries.delete(pc);
             }
@@ -555,7 +586,10 @@ export class BottleShipMachine implements WwtMachine {
         if (this.wallClock) for (const page of module.sourcePages) {
             if (!this.linkedBySource.has(page) && this.l1At(page) === this.zeroL2) this.unmarkCodePage(page);
         }
-        if (module.traps) this.traps?.remove(module.entries, module.traps);
+        if (module.traps) this.traps?.remove(module.traps);
+        if (module !== this.hotModule) return;
+        this.hotModule = undefined;
+        this.hotCode?.dropped();
     }
 
     invalidateTranslationPages(first: number, end: number, startByte = first * PAGE, endByte = end * PAGE): boolean {
@@ -1015,13 +1049,16 @@ export class BottleShipMachine implements WwtMachine {
         const installing = performance.now();
         // Flush unchecked callers only after the candidate passed all asynchronous checks.
         if (codeWrites !== "ignore" && !this.preciseFast) this.activatePreciseFast("PE", fullImage!.base);
-        const module = this.installCompiledModule(compiled, name, executable, fullImage, false, undefined, codeWrites, relink);
+        const image: HotCodeImage | undefined = tracked?.digest && codeWrites === "ignore" ? { digest: tracked.digest, base: tracked.base, end: tracked.end,
+            code: tracked.executableRanges!, packed: file, packedDigest: digest, module: compiled, usualTargets: targets } : undefined;
+        const module = this.installCompiledModule(compiled, name, executable, fullImage, false, undefined, codeWrites, relink, image);
         const report = { name, policy, codeWrites, seeds: profile.length, source, translateMs,
             lookupAndStoreMs: compiling - started - translateMs, compileModuleMs: installing - compiling,
             installMs: performance.now() - installing,
             wasmBytes: bytes.length, entries: module.entries, ...(layerModule ? { baked: true } : {}) };
         console.info("[WWT AOT] " + JSON.stringify(report));
         onStatus?.({ phase: "ready", source });
+        this.hotCode?.imageLinked();
     }
 
     loadModuleSync(bytes: Uint8Array, name: string, canInstall?: (address: number) => boolean,
@@ -1032,11 +1069,8 @@ export class BottleShipMachine implements WwtMachine {
     private installCompiledModule(module: WebAssembly.Module, name: string, canInstall?: (address: number) => boolean,
         fullImage?: WwtPeImageBounds, keepExisting = false,
         demand?: { root: number; source: Uint8Array; ranges: Uint32Array; wasm: Uint8Array<ArrayBuffer> }, codeWrites: CodeWrites = "ignore",
-        relink?: RelinkImage): WwtModule & { entries: number } {
-        const [section] = WebAssembly.Module.customSections(module, this.abi.funcs_section);
-        if (!section) throw new Error(`Missing i386 function map in ${name}`);
-        const map = new Uint32Array(section);
-        if (map[0] !== map.length - 1) throw new Error(`Invalid i386 function map in ${name}`);
+        relink?: RelinkImage, image?: HotCodeImage): WwtModule & { entries: number } {
+        const map = this.functionMap(module, name);
         if (canInstall && map.subarray(1).some(pc => !canInstall(pc))) {
             throw new Error(`AOT address outside executable sections in ${name}`);
         }
@@ -1093,13 +1127,40 @@ export class BottleShipMachine implements WwtMachine {
             }
             sourcePages = Uint32Array.from(pages);
         }
+        const { instance, ...linked } = this.instantiate(module, map, demand);
+        this.linkModule({ code, codeWrites, relink, image, root: demand?.root, wasmBytes: demand?.wasm.byteLength ?? 0,
+            sourcePages: sourcePages ?? new Uint32Array(), ...linked }, keepExisting);
+        return {instance, entries: map[0]};
+    }
+
+    /** The number of its functions, then their addresses. */
+    private functionMap(module: WebAssembly.Module, name: string): Uint32Array {
+        const [section] = WebAssembly.Module.customSections(module, this.abi.funcs_section);
+        if (!section) throw new Error(`Missing i386 function map in ${name}`);
+        const map = new Uint32Array(section);
+        if (map[0] !== map.length - 1) throw new Error(`Invalid i386 function map in ${name}`);
+        return map;
+    }
+
+    /** Puts the functions of a module into the table, for `linkModule`. */
+    private instantiate(module: WebAssembly.Module, map: Uint32Array, demand?: { ranges: Uint32Array; wasm: Uint8Array<ArrayBuffer> }) {
         const base = this.wallClock ? this.reserveUpstreamTableSlots(map[0]) : this.table.grow(map[0]);
         const instance = new WebAssembly.Instance(module, {env: {
             memory: this.memory, table: this.table, table_base: base, lookup_l1: this.lookupL1,
             store_map: this.storeMap, zero_l2: this.zeroL2, tick: this.tickAddr,
             guest_limit: this.accessLimit,
-            fault: (cpu: number, code: number, pc: number, info: number) => this.resumeFault(cpu, code, pc, info),
-            preempt: (cpu: number, pc: number) => this.resumePreempt(cpu, pc >>> 0),
+            fault: (cpu: number, code: number, pc: number, info: number) => {
+                this.words[this.inGuest] = 0;
+                const next = this.resumeFault(cpu, code, pc, info);
+                this.words[this.inGuest] = 1;
+                return next;
+            },
+            preempt: (cpu: number, pc: number) => {
+                this.words[this.inGuest] = 0;
+                const stop = this.resumePreempt(cpu, pc >>> 0);
+                this.words[this.inGuest] = 1;
+                return stop;
+            },
             math: x87Math, sin: Math.sin, cos: Math.cos,
             mmio: (cpu: number, address: number, size: number, write: number) => this.onMmio?.(cpu, address >>> 0, size, !!write) ?? address,
             hle_out32: () => 0, hle_out32_config: 0, ...this.natives,
@@ -1108,17 +1169,81 @@ export class BottleShipMachine implements WwtMachine {
         this.onLink?.({ module, wasm: demand?.wasm, ranges: demand?.ranges, firstSlot: base, slotCount: map[0] });
         const entries = map.subarray(1);
         const trapSection = this.abi.traps_section && WebAssembly.Module.customSections(module, this.abi.traps_section)[0];
-        const traps = this.traps && trapSection ? WwtTrapMap.parse(trapSection) : undefined;
-        this.linkModule({ code, codeWrites, relink, root: demand?.root, wasmBytes: demand?.wasm.byteLength ?? 0, traps, entries,
-            sourcePages: sourcePages ?? new Uint32Array(), firstSlot: base, slotCount: map[0],
-            entryPages: new Set(entries.map(pc => pc >>> 12)) }, keepExisting);
-        return {instance, entries: map[0]};
+        // The name of a WebAssembly function in JavaScript is its number.
+        const traps = this.traps && trapSection && entries.length ? { entries, words: WwtTrapMap.parse(trapSection),
+            first: Number(this.table.get(base)!.name) } : undefined;
+        return { instance, entries, traps, firstSlot: base, slotCount: map[0], entryPages: new Set(entries.map(pc => pc >>> 12)) };
+    }
+
+    /**
+     * From now on `hotCode` finds out what the program spends its time in. `program`: SHA-256 of the
+     * file that it was started from. `cpus`: where its registers are.
+     */
+    startHotCode(program: string, cpus: () => HeatCpu[]): void {
+        const { wallClock, compiler } = this;
+        if (!wallClock || !compiler.supportsHotCode) return;
+        this.hotCode?.end();
+        this.hotCode = new HotCode({
+            compiler, guestLimit: this.guestLimit, queue: this.peCompiler, cpus, wanted: this.heatWanted,
+            memory: this.memory.buffer as unknown as SharedArrayBuffer,
+            images: () => this.linkedImages(),
+            usualTargets: async ({ digest, base, end, code, usualTargets }) => joinUsualTargets(usualTargets,
+                await peUsualTargets(digest, base, end - base, pc => code.some(range => pc >= range.start && pc < range.end))),
+            link: (module, images) => this.linkHotModule(module, images),
+            record: (source, found) => wallClock.recordHeat(source, found),
+            keep: task => this.peAotWrites.push(task),
+        }, program);
+        this.hotCode.imageLinked();
+    }
+
+    /** What the recording of `hotCode` reads of the CPU that this worker runs. */
+    heatCpu(cpu: number): HeatCpu {
+        const { GPR, EIP } = this.abi.cpu;
+        return { runs: [[this.inGuest * 4, 1]], esp: cpu + GPR + 16, eip: cpu + EIP };
+    }
+
+    private linkedImages(): HotCodeImage[] {
+        const images = new Set<HotCodeImage>();
+        for (const modules of this.linkedBySource.values()) for (const { image } of modules) if (image) images.add(image);
+        return [...images];
+    }
+
+    /**
+     * The module's functions do the same as those of the images. Their entries lead to it from now on, and
+     * back to the old ones when it goes. Frames that are in an old function finish there.
+     */
+    private linkHotModule(module: WebAssembly.Module, images: readonly HotCodeImage[]): Uint32Array {
+        const map = this.functionMap(module, "hot functions"), entries = map.subarray(1);
+        const [pages] = WebAssembly.Module.customSections(module, "wwt.smc_pages");
+        const sourcePages = new Uint32Array(pages ?? new ArrayBuffer(0)), declared = new Set(sourcePages);
+        const isCode = (pc: number) => images.some(({ code }) => code.some(({ start, end }) => pc >= start && pc < end));
+        if (!entries.length || entries.some(pc => !isCode(pc) || !declared.has(pc >>> 12)) ||
+            sourcePages.some(page => this.isWritableCodePage(page) || !images.some(({ base, end }) => page >= base >>> 12 && page * PAGE < end))) {
+            throw new Error("The hot functions do not fit their images");
+        }
+        const older = this.hotModule;
+        this.hotModule = undefined;
+        if (older) this.setAside(older);
+        const replaced = new Map<number, { module: LinkedModule; slot: number }>();
+        for (const pc of entries) {
+            const slot = this.lookup(pc);
+            for (const module of slot > 1 ? this.linkedBySource.get(pc >>> 12) ?? [] : []) {
+                if (slot >= module.firstSlot && slot < module.firstSlot + module.slotCount) replaced.set(pc, { module, slot });
+            }
+        }
+        const { instance: _, ...linked } = this.instantiate(module, map);
+        this.hotModule = { ...linked, codeWrites: "ignore", wasmBytes: 0, sourcePages, hotOf: images, replaced };
+        // Jumps that took the old slot of their target find the new one at their next miss.
+        for (const page of linked.entryPages) this.dropAliasesTargeting(page);
+        this.linkModule(this.hotModule, false);
+        return entries;
     }
 
     private linkModule(module: LinkedModule, keepExisting: boolean): void {
         const { code, entries, firstSlot, traps } = module;
         if (code) this.recheckPages(code);
-        if (traps) this.traps?.add(entries, traps);
+        if (traps) this.traps?.add(traps);
+        module.linked = true;
         for (let i = 0; i < entries.length; i++) {
             if (!keepExisting || !this.lookup(entries[i])) this.installEntry(entries[i], firstSlot + i);
         }
@@ -1243,8 +1368,8 @@ export class BottleShipMachine implements WwtMachine {
     }
 
     /** The access that a trap in translated code stands for. */
-    trapFault(cpu: number, entry: number, offset: number): { code: number; eip: number; address: number } | undefined {
-        const site = this.traps?.at(entry, offset);
+    trapFault(cpu: number, trap: Trap): { code: number; eip: number; address: number } | undefined {
+        const site = this.traps?.at(trap);
         return site && { eip: site.eip, address: trapAddress(this.words, this.abi, cpu, site),
             code: (site.flags & this.abi.trap!.WRITE) ? this.abi.fault.ACCESS_VIOLATION_WRITE : this.abi.fault.ACCESS_VIOLATION };
     }
@@ -1297,11 +1422,13 @@ export class BottleShipMachine implements WwtMachine {
                     eip = pc;
                 }
                 let result: number;
+                this.words[this.inGuest] = 1;
                 try {
                     result = this.kernelRun(cpu, eip) >>> 0;
                 } catch (error) {
+                    this.words[this.inGuest] = 0;
                     const trap = locateTrap(error);
-                    const fault = trap && this.trapFault(cpu, trap.entry, trap.offset);
+                    const fault = trap && this.trapFault(cpu, trap);
                     if (!fault) throw error;
                     if (savedDepth !== undefined) this.words[depthWord] = savedDepth;
                     this.words[(cpu + this.abi.cpu.EIP) >>> 2] = fault.eip;
@@ -1309,6 +1436,7 @@ export class BottleShipMachine implements WwtMachine {
                     if (eip === this.stopAddress || eip === this.yieldAddress) return eip;
                     continue;
                 } finally {
+                    this.words[this.inGuest] = 0;
                     this.flushSmc(cpu);
                 }
                 const resume = this.restartAfterSmc;

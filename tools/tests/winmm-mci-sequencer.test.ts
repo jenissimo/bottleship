@@ -1,13 +1,8 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { resetGmBankForTests } from "../../src/worker/core/audio/gm-bank";
 import { MidiRouter } from "../../src/worker/core/audio/midi-router";
-import { parseSmfSong } from "../../src/worker/core/audio/smf-events";
+import { parseSmfSong, smfMsAt, smfTickAt } from "../../src/worker/core/audio/smf-events";
 import { SmfPlayer } from "../../src/worker/core/audio/smf-player";
-import { System } from "../../src/worker/core/system";
-import type { ThunkResult } from "../../src/worker/core/thunking/thunk-dispatcher";
-import { TimeService } from "../../src/worker/runtime/time";
-import { WinmmMci } from "../../src/worker/modules/winmm-mci";
-import { MidiSynthOutput } from "../../src/worker/modules/winmm-midi-synth";
+import { MCI_WINDOW, MciRig } from "./helpers/mci-rig";
 
 function vlq(n: number): number[] {
     const out = [n & 0x7f];
@@ -39,6 +34,12 @@ describe("Standard MIDI files as timed events", () => {
         ]);
         expect([...song.events[5]!.sysex!]).toEqual([0xf0, 0x7e, 0x7f, 0x09, 0x01, 0xf7]);
         expect(song.lengthMs).toBe(750);
+    });
+
+    test("ticks and milliseconds follow the tempo", () => {
+        const song = parseSmfSong(SONG)!;
+        expect([48, 96, 144, 192].map(tick => smfMsAt(song, tick))).toEqual([250, 500, 625, 750]);
+        expect([250, 500, 625, 750].map(ms => smfTickAt(song, ms))).toEqual([48, 96, 144, 192]);
     });
 
     test("an RMID wrapper is unwrapped; anything else is not a song", () => {
@@ -76,140 +77,89 @@ describe("the SMF player", () => {
 });
 
 describe("MCI sequencer device", () => {
-    const restore: Array<() => void> = [];
-    const mem = new Uint8Array(0x10000);
-    let exports: Record<string, (...a: never[]) => unknown>;
-    let ticker: ((now: number) => void) | null;
-    let released: number;
-    let now = 5000;
-    let returned = "";
+    let rig: MciRig;
+    beforeEach(() => { rig = new MciRig({ "song.mid": SONG, "noise.mid": new Uint8Array(64) }); });
+    afterEach(() => rig.dispose());
 
-    const send = (command: string): number | Promise<ThunkResult> => {
-        mem.fill(0, 0x100, 0x400);
-        for (let i = 0; i < command.length; i++) mem[0x100 + i] = command.charCodeAt(i);
-        return (exports["mciSendStringA"] as unknown as (c: unknown, m: Uint8Array, a: number[]) => number | Promise<ThunkResult>)({}, mem, [0x100, 0x800, 128, 0x10077]);
+    const ask = async (line: string): Promise<string> => {
+        const { error, value } = await rig.text(line);
+        expect(error).toBe(0);
+        return value;
     };
 
-    beforeEach(() => {
-        ticker = null;
-        released = 0;
-        returned = "";
-        const router = new MidiRouter(22050, 8);
-        const output = {
-            router,
-            addTicker: (t: (now: number) => void) => { ticker = t; return () => { ticker = null; }; },
-            release: () => { released++; },
-        };
-        const acquire = spyOn(MidiSynthOutput, "acquire").mockImplementation(() => output as unknown as MidiSynthOutput);
-        const nowSpy = spyOn(TimeService.getInstance(), "nowMs").mockImplementation(() => now);
-        const posted: number[][] = [];
-        const system = System.getInstance() as unknown as Record<string, unknown>;
-        const saved = { process: system.process, fileSystem: system.fileSystem, windowManager: system.windowManager, scheduler: system.scheduler };
-        system.process = {};
-        system.fileSystem = {
-            getFileSize: (p: string) => (p.toUpperCase().endsWith("GM.DLS") ? 100 : p.toUpperCase().endsWith("SONG.MID") ? SONG.length : -1),
-            resolveRomMediaPath: () => null,
-            resolvePath: (p: string) => "C:\\" + p,
-            openSync: () => ({}),
-            readSync: () => SONG,
-        };
-        system.windowManager = { postMessage: (...a: number[]) => posted.push(a) };
-        system.scheduler = { wakeMessageWaiters: () => undefined };
-        (globalThis as unknown as { __posted: number[][] }).__posted = posted;
-        resetGmBankForTests();
-        const mci = new WinmmMci({
-            readAnsiString: (ptr: number, max: number) => {
-                let s = "";
-                for (let i = 0; i < max && mem[ptr + i]; i++) s += String.fromCharCode(mem[ptr + i]!);
-                return s;
-            },
-            writeAnsiString: (_p: number, _c: number, v: string) => { returned = v; return true; },
-            readWideString: () => "",
-            writeWideString: () => true,
-        });
-        exports = {};
-        mci.registerExports(exports as never);
-        restore.push(() => {
-            acquire.mockRestore();
-            nowSpy.mockRestore();
-            Object.assign(system, saved);
-            resetGmBankForTests();
-        });
-    });
-    afterEach(() => { while (restore.length) restore.pop()!(); });
-
-    test("open, status, play with notify, end, close", () => {
-        const posted = (globalThis as unknown as { __posted: number[][] }).__posted;
-        expect(send("open song.mid type sequencer alias music")).toBe(0);
-        expect(send("status music length")).toBe(0);
-        expect(returned).toBe("750");
-        expect(send("status music mode")).toBe(0);
-        expect(returned).toBe("stopped");
-        expect(send("play music from 0 notify")).toBe(0);
-        expect(send("status music mode")).toBe(0);
-        expect(returned).toBe("playing");
-        now += 300;
-        ticker!(now);
-        expect(send("status music position")).toBe(0);
-        expect(returned).toBe("300");
-        now += 600;
-        ticker!(now);
-        expect(posted).toEqual([[0x10077, 0x3b9, 1, expect.any(Number) as unknown as number]]);
-        expect(send("status music mode")).toBe(0);
-        expect(returned).toBe("stopped");
-        expect(send("close music")).toBe(0);
-        expect(released).toBe(1);
-        expect(ticker).toBeNull();
-        expect(send("status music mode")).toBe(263);
+    test("open, status, play with notify, end, close", async () => {
+        await ask("open song.mid type sequencer alias music");
+        // A quarter note is four song pointers, whatever its tempo.
+        expect(await ask("status music length")).toBe("8");
+        expect(await ask("status music tempo")).toBe("120");
+        await ask("seek music to 6");
+        expect(await ask("status music tempo")).toBe("240");
+        await ask("set music time format ms");
+        expect(await ask("status music position")).toBe("625");
+        expect(await ask("status music length")).toBe("750");
+        expect(await ask("status music mode")).toBe("stopped");
+        await ask("play music from 0 notify");
+        expect(await ask("status music mode")).toBe("playing");
+        await rig.run(300);
+        expect(await ask("status music position")).toBe("300");
+        expect(rig.notes).toEqual([]);
+        await rig.run(600);
+        expect(rig.notes).toEqual([[MCI_WINDOW, 1, 1]]);
+        expect(await ask("status music mode")).toBe("stopped");
+        await ask("close music");
+        expect(rig.synthesizers).toBe(0);
+        expect((await rig.text("status music mode")).error).toBe(263);
     });
 
-    test("open waits for an existing overlay MIDI when the synchronous reader cannot read it", async () => {
-        const vfs = System.getInstance().fileSystem;
-        vfs.readSync = () => null;
-        vfs.open = async () => ({}) as never;
-        vfs.read = async () => SONG;
-
-        const pending = send("open C:\\WINDOWS\\song.mid alias music");
-        expect(pending).toBeInstanceOf(Promise);
-        const result = await pending as ThunkResult;
-        expect(ticker).toBeNull();
-        expect(result.resumeOnOwner?.({ esp: 0, returnAddr: 0, mem })).toMatchObject({ value: 0 });
-        expect(send("play music")).toBe(0);
-        expect(send("status music mode")).toBe(0);
-        expect(returned).toBe("playing");
-        expect(send("close music")).toBe(0);
-        expect(released).toBe(1);
+    test("a tempo of the program changes the speed and not the length", async () => {
+        await ask("open song.mid alias music");
+        await ask("set music time format ms");
+        await ask("set music tempo 60");
+        expect(await ask("status music length")).toBe("750");
+        await ask("play music notify");
+        await rig.run(1000);
+        expect(await ask("status music position")).toBe("500");
+        await rig.run(400);
+        expect(rig.notes).toEqual([]);
+        await rig.run(200);
+        expect(rig.notes).toEqual([[MCI_WINDOW, 1, 1]]);
     });
 
-    test("the asynchronous command interface publishes its device ID on the owner", async () => {
-        const vfs = System.getInstance().fileSystem;
-        vfs.readSync = () => null;
-        vfs.open = async () => ({}) as never;
-        vfs.read = async () => SONG;
-        const view = new DataView(mem.buffer);
-        const parameters = 0x900;
-        mem.set(new TextEncoder().encode("song.mid\0"), 0xb00);
-        view.setUint32(parameters + 12, 0xb00, true);
-        view.setUint32(parameters + 4, 0xfeed, true);
-
-        const open = exports["mciSendCommandA"] as unknown as (
-            context: unknown, memory: Uint8Array, args: number[]
-        ) => Promise<ThunkResult>;
-        const pending = open({}, mem, [0, 0x0803, 0x0200, parameters]);
-        expect(pending).toBeInstanceOf(Promise);
-        const result = await pending;
-        expect(view.getUint32(parameters + 4, true)).toBe(0xfeed);
-        const complete = result.resumeOnOwner?.({ esp: 0, returnAddr: 0, mem });
-        expect(complete).toMatchObject({
-            value: 0, deferredWrites: [{ address: parameters + 4, size: 4, value: expect.any(Number) }],
-        });
-        expect(send("status sequencer mode")).toBe(0);
-        expect(returned).toBe("stopped");
-        expect(send("close sequencer")).toBe(0);
+    test("a pause ends the notification, and a play goes on from there", async () => {
+        await ask("open song.mid alias music");
+        await ask("set music time format ms");
+        await ask("play music notify");
+        await rig.run(200);
+        await ask("pause music");
+        expect(rig.notes.splice(0)).toEqual([[MCI_WINDOW, 4, 1]]);
+        await rig.run(1000);
+        expect(await ask("status music position")).toBe("200");
+        expect((await rig.text("resume music")).error).toBe(274);
+        await ask("play music wait");
+        expect(await ask("status music position")).toBe("750");
     });
 
-    test("a missing file or a non-MIDI file fails the open and leaves no device", () => {
-        expect(send("open nothere.mid alias x")).toBe(275);
-        expect(send("status x mode")).toBe(263);
+    test("a file that has to be waited for opens when the call is made again", async () => {
+        rig.readsAtOnce = false;
+        expect(await ask("open C:\\WINDOWS\\song.mid alias music")).toBe("1");
+        const { error, block } = await rig.command(0, 0x803, 0x200, [0xfeed, 0, "song.mid", 0]);
+        expect([error, block[0]]).toEqual([0, 2]);
+        expect(await ask("status song.mid mode")).toBe("stopped");
+        await ask("close all");
+        expect(rig.synthesizers).toBe(0);
+    });
+
+    test("modules of ours do not wait: the file is missing for them", () => {
+        rig.readsAtOnce = false;
+        expect(rig.mci.executeString("open song.mid alias music")).toEqual({ error: 275, value: "" });
+        rig.readsAtOnce = true;
+        expect(rig.mci.executeString("open song.mid alias music")).toEqual({ error: 0, value: "1" });
+    });
+
+    test("a missing file or a non-MIDI file fails the open and leaves no device", async () => {
+        expect((await rig.text("open nothere.mid alias x")).error).toBe(275);
+        expect((await rig.text("open noise.mid alias x")).error).toBe(296);
+        expect((await rig.text("status x mode")).error).toBe(263);
+        expect(rig.synthesizers).toBe(0);
     });
 });

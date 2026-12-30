@@ -1,11 +1,15 @@
 import { expect, test } from "bun:test";
 import { AddressSpace } from "../../src/worker/core/memory/address-space";
+import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { MemoryManager } from "../../src/worker/core/process";
 import { Logger } from "../../src/worker/core/logger";
 import { System } from "../../src/worker/core/system";
 import { ModuleRegistry } from "../../src/worker/core/module-registry";
 import { exports as kernel32, resetHeapSlab } from "../../src/worker/modules/kernel32/memory";
 import { MEM_HEAP_HIGH_BASE, MEM_HEAP_SIZE, MEM_SURFACE_SIZE } from "../../src/worker/core/cpu/emulator-config";
+import { preserveMemBinding } from "./helpers/scoped-process-state";
+
+preserveMemBinding();
 
 test("the CPU tail guard is reserved outside the high heap", () => {
     const ramEnd = 0x40100000;
@@ -78,6 +82,7 @@ function withHighHeap(body: (memory: MemoryManager, query: (address: number) => 
     memory.refreshLayoutBuckets();
     const system = System.getInstance() as any;
     const savedProcess = system.process, savedScheduler = system.scheduler;
+    Mem.bind(() => ram);
     system.process = { addressSpace: space, memory, moduleRegistry: new ModuleRegistry(), getCurrentMemory: () => ram };
     system.scheduler = { setLastError: () => {}, findStackReservation: () => null };
     resetHeapSlab();
@@ -164,6 +169,18 @@ test("VirtualQuery keeps a spill that starts inside a page committed after the s
             expect(freed.state).toBe(MEM_FREE);
             expect(freed.regionSize).toBeGreaterThanOrEqual(PAGE);
         }
+    });
+});
+
+test("VirtualQuery reports a heap block above the surfaces as committed and ends the free range before it", () => {
+    withHighHeap((memory, query) => {
+        memory.alloc(MEM_HEAP_SIZE);
+        const upper = memory.allocTopDown(3 * PAGE, PAGE), lower = memory.allocTopDown(PAGE, PAGE);
+        expect(lower).toBeGreaterThanOrEqual(MEM_HEAP_HIGH_BASE);
+        expect(query(upper + PAGE + 5)).toMatchObject({ base: upper + PAGE, allocationBase: upper + PAGE, regionSize: PAGE, state: MEM_COMMIT });
+        expect(query(lower)).toMatchObject({ regionSize: PAGE, state: MEM_COMMIT });
+        const gap = query(MEM_HEAP_HIGH_BASE);
+        expect([gap.state, gap.base + gap.regionSize]).toEqual([MEM_FREE, lower]);
     });
 });
 

@@ -6,10 +6,22 @@ export interface SmfEvent {
     sysex: Uint8Array | null;
 }
 
+export interface SmfTempo {
+    tick: number;
+    ms: number;
+    usPerQuarter: number;
+}
+
 export interface SmfSong {
     events: SmfEvent[];
     lengthMs: number;
     tracks: number;
+    /** Ticks in a quarter note; 0 when the file counts in SMPTE frames. */
+    ticksPerQuarter: number;
+    /** Frames in a second of a file that counts in them, else 0. 29 stands for 30 with drops. */
+    framesPerSecond: number;
+    /** From the first tick on, in order. */
+    tempos: SmfTempo[];
 }
 
 interface RawEvent { tick: number; order: number; message: number; sysex: Uint8Array | null; tempo: number }
@@ -35,6 +47,26 @@ function riffMidi(bytes: Uint8Array): Uint8Array {
         o += 8 + size + (size & 1);
     }
     return bytes;
+}
+
+/** The tempo in force at a time, or at a tick, of the song. */
+export function smfTempoAt({ tempos }: SmfSong, unit: "ms" | "tick", value: number): SmfTempo {
+    let at = tempos.length - 1;
+    while (at > 0 && tempos[at]![unit] > value) at--;
+    return tempos[at]!;
+}
+
+export function smfTickAt(song: SmfSong, ms: number): number {
+    if (!song.ticksPerQuarter) return 0;
+    const from = smfTempoAt(song, "ms", ms);
+    // The time of a tick is a fraction, so one that was asked for by its own time must not be missed.
+    return Math.floor(from.tick + ((ms - from.ms) * 1000 * song.ticksPerQuarter) / from.usPerQuarter + 1e-6);
+}
+
+export function smfMsAt(song: SmfSong, tick: number): number {
+    if (!song.ticksPerQuarter) return 0;
+    const from = smfTempoAt(song, "tick", tick);
+    return from.ms + ((tick - from.tick) * from.usPerQuarter) / song.ticksPerQuarter / 1000;
 }
 
 export function parseSmfSong(input: Uint8Array): SmfSong | null {
@@ -109,13 +141,21 @@ export function parseSmfSong(input: Uint8Array): SmfSong | null {
     let usPerQuarter = 500000;
     let lastTick = 0;
     let ms = 0;
+    const tempos: SmfTempo[] = [{ tick: 0, ms: 0, usPerQuarter }];
     for (const e of raw) {
         const delta = e.tick - lastTick;
         ms += smpte ? (delta * 1000) / ticksPerSecond : (delta * usPerQuarter) / ppq / 1000;
         lastTick = e.tick;
-        if (e.tempo) { usPerQuarter = e.tempo; continue; }
+        if (e.tempo) {
+            usPerQuarter = e.tempo;
+            if (e.tick === tempos.at(-1)!.tick) tempos.pop();
+            tempos.push({ tick: e.tick, ms, usPerQuarter });
+            continue;
+        }
         if (e.message < 0) continue;
         events.push({ ms, message: e.message, sysex: e.sysex });
     }
-    return { events, lengthMs: Math.ceil(ms), tracks };
+    return {
+        events, lengthMs: Math.ceil(ms), tracks, ticksPerQuarter: ppq, framesPerSecond: smpte ? 256 - (division >> 8) : 0, tempos,
+    };
 }

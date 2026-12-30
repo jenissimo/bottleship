@@ -5,7 +5,7 @@ import { closeDirectoryHandle } from "../../modules/kernel32/file-io-change";
 import { isConsoleDeviceHandle } from "../../modules/kernel32/file-io-console";
 import { cancelFileReadEx } from "../../modules/kernel32/file-io-ex";
 import { namedObjects } from "../../modules/kernel32/named-objects";
-import { getVirtualProcessManager, VIRTUAL_CURRENT_PROCESS_ID } from "../../modules/kernel32/process/virtual-process-manager";
+import { getVirtualProcessManager, isOwnProcess, VIRTUAL_CURRENT_PROCESS_ID } from "../../modules/kernel32/process/virtual-process-manager";
 import { getWsaNativeSocketTable } from "../../modules/wsa-stub-shared";
 import { socketFile, type CompletionPort, type PortFile } from "./completion-ports";
 import { ports32 } from "./completion-ports32";
@@ -59,11 +59,7 @@ export class Handles32 implements FileHandles {
 
     setAttributes(handle: number, attributes: HandleAttributes): void { this.table.setHandleAttributes(handle, attributes); }
 
-    isOwnProcess(handle: number): boolean | undefined {
-        if (handle === CURRENT_PROCESS) return true;
-        const id = getVirtualProcessManager().getProcessIdByHandle(handle);
-        return id === null ? undefined : id === VIRTUAL_CURRENT_PROCESS_ID;
-    }
+    isOwnProcess(handle: number): boolean | undefined { return isOwnProcess(handle); }
 
     duplicate(handle: number): number {
         const { table } = this, { scheduler } = System.getInstance();

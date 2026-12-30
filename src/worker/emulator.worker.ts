@@ -3353,6 +3353,8 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
         if (cpu) {
           preemptionManager.initialize(cpu);
           const jitExports = cpu.wm?.exports;
+          const readPresents = () => System.getInstance().services?.render?.getGuestPresentSerial();
+          if (wwt) cpu.readPresents = readPresents;
           execHealth.attach({
             wwt,
             // ABI 11 only counts preemption checks and emulated exits. ABI 12
@@ -3361,7 +3363,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
             readInTickMs: () => workerTime.inTickTotalMs,
             readSabWaitMs: () => (globalThis as { __wgbSabIo?: SabIoSource }).__wgbSabIo?.waitMsTotal ?? 0,
             readHleCalls: () => System.getInstance().process?.dispatcher?.getHleCallCount?.(),
-            readPresents: () => System.getInstance().services?.render?.getGuestPresentSerial(),
+            readPresents,
             getJitConfig: typeof jitExports?.get_jit_config === "function" ? (i: number) => jitExports.get_jit_config(i) : undefined,
           });
         }

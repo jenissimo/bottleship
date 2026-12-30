@@ -234,20 +234,20 @@ test("equal hashes do not make other code come back", () => {
 test("a module's trap sites leave and return without touching another module's", () => {
     const traps = new WwtTrapMap();
     const entries = Uint32Array.of(0x1000);
-    const sites = (offset: number, eip: number) => WwtTrapMap.parse(Uint32Array.of(1, offset, eip, 0, 0).buffer);
+    const sites = (offset: number, eip: number) => ({ entries, first: 3, words: WwtTrapMap.parse(Uint32Array.of(1, offset, eip, 0, 0).buffer) });
     const eipAt = (offset: number) => {
         const error = new WebAssembly.RuntimeError("memory access out of bounds");
         Object.defineProperty(error, "stack",
             { value: `RuntimeError\n    at x86_1000 (wasm://wasm/1:wasm-function[3]:0x${offset.toString(16)})` });
         const trap = locateTrap(error)!;
-        return traps.at(trap.entry, trap.offset)?.eip;
+        return traps.at(trap)?.eip;
     };
     const first = sites(0x20, 0x1004), second = sites(0x30, 0x1008);
-    traps.add(entries, first);
-    traps.add(entries, second);
-    traps.remove(entries, first);
+    traps.add(first);
+    traps.add(second);
+    traps.remove(first);
     expect([eipAt(0x20), eipAt(0x30)]).toEqual([undefined, 0x1008]);
-    traps.add(entries, first);
+    traps.add(first);
     expect([eipAt(0x20), eipAt(0x30)]).toEqual([0x1004, 0x1008]);
 });
 test("an address that keeps getting code of a new shape stays bounded", () => {

@@ -4,6 +4,8 @@
  * https://learn.microsoft.com/en-us/windows/win32/fileio/creating-and-opening-files
  */
 import { afterAll, beforeEach, describe, expect, test } from "bun:test";
+// The modules of the i386 guest need each other, and this one has to be the first.
+import "../../src/worker/modules/kernel32/file-io";
 import { setFileApisAnsi } from "../../src/worker/modules/kernel32/file-io-strings";
 import type { VirtualFileSystem } from "../../src/worker/runtime/filesystem/vfs";
 import { fileGuest32 } from "../../src/worker/winapi/kernel32/file-guest32";

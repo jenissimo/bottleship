@@ -2,6 +2,7 @@ import { expect, jest, test } from "bun:test";
 import { peAotCacheKey, planPeAot, readPeAot, writePeAot, peAotCacheStats } from "../../src/worker/wwt/pe-aot-cache";
 import { PeAotCompiler, PeAotCompileTimeoutError, type PeAotCompileRequest, type PeAotCompileMessage } from "../../src/worker/wwt/pe-aot-compiler";
 import type { PeAotRefreshPace } from "../../src/worker/wwt/pe-aot-thread-count";
+import type { HotCodeInput } from "../../src/worker/wwt/translator";
 import { FakeFileHandle, installFakeOpfs, type FakeDirHandle } from "./fixtures/fake-opfs";
 
 async function withFakeOpfs(run: (root: FakeDirHandle) => Promise<void>): Promise<void> {
@@ -164,6 +165,14 @@ test("few processors: a start translates little again, once no more files come, 
             RefreshWorker.all[1]!.done();
             await Promise.all(tasks);
             expect(published).toEqual(["b", "d"]);
+            // Hot functions help this start, and come after the last file as well.
+            const hot = compiler.refresh({ module: {} as WebAssembly.Module, cacheId: "c", guestLimit: 0, hot: {} as HotCodeInput }, "hot", async () => { published.push("hot"); }, Infinity);
+            await refresh("e", 9);
+            jest.advanceTimersByTime(1000);
+            expect(RefreshWorker.all).toHaveLength(3);
+            RefreshWorker.all.pop()!.done();
+            await hot;
+            expect(published).toEqual(["b", "d", "hot"]);
 
             compiler.endProgram();
             const next = refresh("a", 1);

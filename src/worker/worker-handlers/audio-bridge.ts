@@ -124,7 +124,6 @@ export function handleAudioBridgeMessage(message: any): boolean {
       st.lastFrames = frames;
       st.lastAtMs = performance.now();
     }
-    // CD segments declare positionRateHz=1000, so their "frames" arrive as milliseconds.
     if (id && Number.isFinite(frames) && virtualCd().handleAudioPosition(id, frames)) return true;
     if (id && Number.isFinite(frames) && mss32?.handleAudioPosition) {
       mss32.handleAudioPosition(id, frames, message.remainingPasses, message.generation);

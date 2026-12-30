@@ -122,6 +122,19 @@ export class AllocTable<B> {
         return null;
     }
 
+    /** Looks at every block. */
+    lowestEndingAbove(from: number): { addr: number; size: number } | null {
+        let lowest = Infinity, end = 0;
+        for (let i = 0; i < this.keys.length; i++) {
+            if (this.used[i] === 0 || this.hasSize[i] === 0 || this.buckets[i] === 0) continue;
+            const start = this.keys[i] - this.fronts[i], stop = this.keys[i] + this.sizes[i];
+            if (stop <= from || start >= lowest) continue;
+            lowest = start;
+            end = stop;
+        }
+        return end ? { addr: lowest, size: end - lowest } : null;
+    }
+
     clear(): void {
         this.used.fill(0);
         this.hasSize.fill(0);

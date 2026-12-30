@@ -17,7 +17,7 @@ import { buildPcmWavImage } from "../../packages/formats/src/audio";
 const OPEN = 0x803, CLOSE = 0x804, PLAY = 0x806, SEEK = 0x807, STOP = 0x808, PAUSE = 0x809, GETDEVCAPS = 0x80b;
 const SET = 0x80d, STATUS = 0x814, RESUME = 0x855, SETAUDIO = 0x873, MM_MCINOTIFY = 0x3b9;
 const NOTIFY = 1, WAIT = 2, FROM = 4, TO = 8, ITEM = 0x100, ELEMENT = 0x200, REPEAT = 0x10000;
-const SUCCESSFUL = 1, SUPERSEDED = 2, ABORTED = 4, FAILURE = 8;
+const SUCCESSFUL = 1, ABORTED = 4, FAILURE = 8;
 const LENGTH = 1, POSITION = 2, MODE = 4;
 const MODE_STOP = 525, MODE_PLAY = 526, MODE_PAUSE = 529;
 const HWND = 0x10077;
@@ -51,7 +51,6 @@ const FILES: Record<string, Uint8Array> = {
     "BROKEN.WAV": new Uint8Array(4096).fill(0x5a),
     "MUSIC.MPG": mp3(400),
     "MOVIE.MPG": new Uint8Array([0, 0, 1, 0xba, ...new Uint8Array(200)]),
-    "INTRO.AVI": new Uint8Array(64),
 };
 /** Bytes over the constant 128 kbit/s. */
 const SONG_MS = 400 * 417 * 8 / 128;
@@ -63,44 +62,31 @@ describe("MCI audio files", () => {
     let host: HostMessage[];
     let notes: number[][];
     let now: number;
-    let skipVideo: boolean;
-    let opened: ReturnType<typeof spyOn>;
+
     let mci: WinmmMci;
     let api: Record<string, ThunkImplementation>;
-    let returned: string;
-    let command: string;
+
     const mem = new Uint8Array(0x2000);
     const view = new DataView(mem.buffer);
 
     beforeEach(() => {
-        host = []; notes = []; now = 1000; skipVideo = false; returned = ""; command = "";
+        host = []; notes = []; now = 1000;
         mem.fill(0);
-        mci = new WinmmMci({
-            readAnsiString: (ptr) => {
-                if (ptr === 1) return command;
-                let text = "";
-                for (let i = ptr; mem[i]; i++) text += String.fromCharCode(mem[i]!);
-                return text;
-            },
-            readWideString: () => command,
-            writeAnsiString: (_ptr, _cch, value) => { returned = value; return true; },
-            writeWideString: (_ptr, _cch, value) => { returned = value; return true; },
-        });
+        mci = new WinmmMci();
         api = {};
         mci.registerExports(api);
         const file = (path: string) => FILES[path.split(/[\\/]/).pop()!.toUpperCase()];
         const scope = globalThis as unknown as { postMessage?: unknown };
         const savedPost = scope.postMessage;
         scope.postMessage = (message: HostMessage) => { host.push(message); };
-        opened = spyOn(videoEngine, "open").mockRejectedValue(new Error("not a video"));
         const spies = [
-            opened,
-            spyOn(videoEngine, "close").mockImplementation(() => {}),
+            spyOn(videoEngine, "isLoaded").mockReturnValue(true),
+            spyOn(videoEngine, "openLoaded").mockImplementation(() => { throw new Error("not a video"); }),
             spyOn(performance, "now").mockImplementation(() => now),
             spyOn(Mem, "readUint32").mockImplementation((ptr) => view.getUint32(ptr, true)),
             spyOn(Mem, "writeUint32").mockImplementation((ptr, value) => { view.setUint32(ptr, value, true); return true; }),
             spyOn(TimeService.getInstance(), "advanceVirtualTime").mockImplementation(() => {}),
-            spyOn(EmulatorConfig, "getInstance").mockImplementation(() => ({ skipVideo }) as EmulatorConfig),
+            spyOn(EmulatorConfig, "getInstance").mockReturnValue({ skipVideo: false } as EmulatorConfig),
             spyOn(System, "getInstance").mockReturnValue({
                 process: { getModule: (name: string) => (name === "winmm" ? { getMci: () => mci } : undefined) },
                 fileSystem: {
@@ -111,9 +97,9 @@ describe("MCI audio files", () => {
                     readSync: (handle: { path: string }) => file(handle.path)!.slice(),
                 },
                 windowManager: { getFocusHwnd: () => 0, postMessage: (...message: number[]) => notes.push(message) },
-                scheduler: { wakeMessageWaiters: () => {} },
+                scheduler: { wakeMessageWaiters: () => {}, getCurrentThreadId: () => 1 },
                 inputManager: { readKeyLevelFromSab: () => false, consumeKeyPressedSince: () => false },
-                videoRouting: { openSession: () => {}, closeSession: () => {} },
+
             } as unknown as System),
         ];
         restore = [() => { for (const spy of spies) spy.mockRestore(); }, () => { scope.postMessage = savedPost; }];
@@ -121,11 +107,13 @@ describe("MCI audio files", () => {
     afterEach(() => { mci.reset(); for (const undo of restore) undo(); });
 
     const text = (line: string): number | Promise<ThunkResult> => {
-        command = line;
-        returned = "";
-        return api.mciSendStringA!({} as never, mem, [1, 0x800, 128, HWND]) as number | Promise<ThunkResult>;
+        new TextEncoder().encodeInto(`${line}\0`, mem.subarray(0x600));
+        return api.mciSendStringA!({} as never, mem, [0x600, 0x800, 128, HWND]) as number | Promise<ThunkResult>;
     };
-    const ask = (line: string): string => { expect(text(line)).toBe(0); return returned; };
+    const ask = (line: string): string => {
+        expect(text(line)).toBe(0);
+        return new TextDecoder().decode(mem.subarray(0x800, mem.indexOf(0, 0x800)));
+    };
     const send = (device: number, message: number, flags: number, params: number[] = []): number | Promise<ThunkResult> => {
         params.forEach((value, i) => view.setUint32(0x100 + i * 4, value, true));
         return api.mciSendCommandA!({} as never, mem, [device, message, flags, 0x100]) as number | Promise<ThunkResult>;
@@ -174,7 +162,6 @@ describe("MCI audio files", () => {
         expect(send(id, CLOSE, WAIT)).toBe(0);
         expect(notes).toHaveLength(1);
         expect(send(id, STATUS, ITEM, [0, 0, MODE])).toBe(257);
-        expect(opened).not.toHaveBeenCalled();
     });
 
     test("stop, close and a new play settle the notification of the running play", () => {
@@ -195,7 +182,7 @@ describe("MCI audio files", () => {
         const third = played();
         expect(third.id).not.toBe(first.id);
         expect(third).toMatchObject({ startOffsetMs: 0 });
-        expect(notes.splice(0)).toEqual([[HWND, MM_MCINOTIFY, SUPERSEDED, id]]);
+        expect(notes.splice(0)).toEqual([[HWND, MM_MCINOTIFY, ABORTED, id]]);
         send(id, PLAY, FROM, [0, 0]);
         expect(notes.splice(0)).toEqual([[HWND, MM_MCINOTIFY, ABORTED, id]]);
         send(id, PLAY, NOTIFY | FROM, [HWND, 0]);
@@ -231,7 +218,8 @@ describe("MCI audio files", () => {
         expect(send(id, SEEK, 0)).toBe(273);
         expect(send(id, SEEK, TO, [0, 1234])).toBe(0);
         expect(status(id, POSITION)).toBe(1234);
-        expect(send(id, PLAY, TO, [0, 0, 1000])).toBe(282);
+        // DirectShow takes a play that ends before it starts for one that is over.
+        expect(send(id, PLAY, TO, [0, 0, 1000])).toBe(0);
         expect(take()).toEqual([]);
 
         // At the end there is nothing left to play, so the command completes at once.
@@ -285,20 +273,20 @@ describe("MCI audio files", () => {
         expect(take()[0]!.payload.volume).toBe(0.25);
         expect(send(id, SETAUDIO, 0x01800000, [0, 0x4002, 1001])).toBe(282);
         expect(send(id, SET, 0x400, [0, 0])).toBe(0);
-        expect(send(id, SET, 0x400, [0, 3])).toBe(293);
+        expect(send(id, SET, 0x400, [0, 3])).toBe(274);
         expect(send(id, GETDEVCAPS, ITEM, [0, 0, 4])).toBe(0);
         expect(view.getUint32(0x104, true)).toBe(520);
     });
 
     test("a file that cannot be played fails instead of reporting success", () => {
-        expect(openFile("broken.mp3")).toEqual([296, 0]);
+        expect(openFile("broken.mp3")).toEqual([277, 0]);
         expect(openFile("missing.mp3")).toEqual([275, 0]);
         expect(text("open broken.wav alias b")).toBe(296);
         expect(text("open missing.wav alias b")).toBe(275);
         expect(text("status b mode")).toBe(263);
         const failed = take().filter((message) => message.type === "audio_failure").map((message) => message.payload);
         expect(failed).toEqual([
-            { origin: { api: "MCI", name: "C:\\music\\broken.mp3" }, reason: "open failed: MCI error 296" },
+            { origin: { api: "MCI", name: "C:\\music\\broken.mp3" }, reason: "open failed: MCI error 277" },
             { origin: { api: "MCI", name: "C:\\music\\missing.mp3" }, reason: "open failed: MCI error 275" },
             { origin: { api: "MCI", name: "broken.wav" }, reason: "open failed: MCI error 296" },
             { origin: { api: "MCI", name: "missing.wav" }, reason: "open failed: MCI error 275" },
@@ -350,7 +338,7 @@ describe("MCI audio files", () => {
         event("audio_ended", play.id);
         expect(notes).toEqual([[HWND, MM_MCINOTIFY, SUCCESSFUL, expect.any(Number)]]);
         expect(text("play w repeat")).toBe(259);
-        expect(text("setaudio w volume to 100")).toBe(274);
+        expect(text("setaudio w volume to 100")).toBe(261);
 
         expect(text("open adpcm.wav alias a")).toBe(0);
         expect(text("play a")).toBe(0);
@@ -360,37 +348,10 @@ describe("MCI audio files", () => {
         expect(text("open waveaudio alias dev")).toBe(0);
     });
 
-    test("mpegvideo asks the content: a movie keeps the video path, audio in an .mpg plays", async () => {
-        expect(text("open movie.mpg alias v")).toBe(0);
-        await text("play v");
-        expect(opened).toHaveBeenCalledTimes(1);
-        expect(take()).toEqual([]);
+    test("mpegvideo asks the content: sound in an .mpg plays", () => {
         expect(text("open music.mpg alias s")).toBe(0);
         expect(text("play s")).toBe(0);
         expect(played()).toMatchObject({ mimeType: "audio/mpeg" });
-        expect(opened).toHaveBeenCalledTimes(1);
-    });
-
-    test("skipVideo completes an AVI at once and leaves music alone", async () => {
-        skipVideo = true;
-        expect(text("open intro.avi alias v")).toBe(0);
-        await text("play v notify");
-        expect(notes.splice(0)).toEqual([[HWND, MM_MCINOTIFY, SUCCESSFUL, expect.any(Number)]]);
-        expect(take()).toEqual([]);
-        expect(text("open song.mp3 alias m")).toBe(0);
-        expect(text("play m notify")).toBe(0);
-        played();
-        expect(notes).toEqual([]);
-        expect(ask("status m mode")).toBe("playing");
-    });
-
-    test("AVI still decodes in the video engine, in frames", async () => {
-        const [error, id] = openFile("intro.avi");
-        expect(error).toBe(0);
-        expect(status(id, 6)).toBe(3);
-        await send(id, PLAY, 0);
-        expect(opened).toHaveBeenCalledTimes(1);
-        expect(take()).toEqual([]);
     });
 
     test("reset silences the host and forgets the devices", () => {

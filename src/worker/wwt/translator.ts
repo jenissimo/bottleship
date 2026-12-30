@@ -61,6 +61,9 @@ interface TranslatorExports {
         optLevel: number, flags: number, edges: number, edgeCount: number, progress: number): number;
     wwt_translate_pe_with_call_profile?(file: number, length: number, profile: number, profileCount: number,
         optLevel: number, flags: number, edges: number, edgeCount: number, targets: number, targetCount: number, progress: number): number;
+    wwt_hot_image?(file: number, length: number, functions: number, facts: number, functionCount: number): number;
+    wwt_translate_hot?(places: number, placeCount: number, targets: number, targetCount: number, mostInstructions: number,
+        optLevel: number, flags: number, progress: number): number;
     wwt_translate(code: number, length: number, base: bigint, entries: number, entryCount: number,
         known: number, knownCount: number, optLevel: number, flags: number): number;
     // Only the threaded compiler has these.
@@ -83,6 +86,17 @@ export type WwtTarget = "fast" | "protected" | "protected-flat";
  * page, because writable code has the host look at the marked pages before it runs.
  */
 export type CodeWrites = "ignore" | "record" | "leave";
+
+/** What one module of the hot functions of several images is made from. */
+export interface HotCodeInput {
+    /** Packed PE files with the functions and facts of their modules (`wwt.funcs`, `wwt.facts`). */
+    readonly images: readonly { file: Uint8Array<ArrayBuffer>; functions: Uint32Array; facts: Uint8Array }[];
+    /** Addresses in the functions, the most important first. */
+    readonly places: Uint32Array;
+    /** Pairs of the return address of an indirect call and its usual target. */
+    readonly targets: Uint32Array;
+    readonly mostInstructions: number;
+}
 
 /** Owns the allocations returned by the CPU compiler's C API. Its heap is separate from guest RAM. */
 export class WwtCompiler {
@@ -176,14 +190,16 @@ export class WwtCompiler {
         return this.translateRegion(memory, address, known, optLevel, flags);
     }
 
-    translateX64(memory: Uint8Array, address: bigint, memory64: boolean): Uint8Array<ArrayBuffer> {
+    /** `entry` is where the first function begins, when that is not the first byte. */
+    translateX64(memory: Uint8Array, address: bigint, memory64: boolean, entry = address): Uint8Array<ArrayBuffer> {
         if (address < 0n || address + BigInt(memory.length) > (memory64 ? 1n << 64n : 1n << 32n)) {
             throw new RangeError("x64 region exceeds its address space");
         }
-        return this.translateRegion(memory, address, [], 1, this.x64Flags(memory64));
+        return this.translateRegion(memory, address, [], 1, this.x64Flags(memory64), entry);
     }
 
-    private translateRegion(memory: Uint8Array, address: number | bigint, known: number[], optLevel: number, flags: number): Uint8Array<ArrayBuffer> {
+    private translateRegion(memory: Uint8Array, address: number | bigint, known: number[], optLevel: number, flags: number,
+        entry = address): Uint8Array<ArrayBuffer> {
         const ex = this.wasm;
         // Wasm exposes wasm32 pointers as signed JS i32 values.
         const code = ex.wwt_alloc(memory.length) >>> 0;
@@ -192,7 +208,7 @@ export class WwtCompiler {
         try {
             new Uint8Array(ex.memory.buffer, code, memory.length).set(memory);
             const args = new DataView(ex.memory.buffer, entries, count * 8);
-            args.setBigUint64(0, BigInt(address), true);
+            args.setBigUint64(0, BigInt(entry), true);
             known.forEach((value, index) => args.setBigUint64((index + 1) * 8, BigInt(value), true));
             const output = this.invokeTranslation(() => ex.wwt_translate(code, memory.length, BigInt(address), entries, 1,
                 entries + 8, known.length, optLevel, flags));
@@ -258,6 +274,34 @@ export class WwtCompiler {
                 ex.wwt_free(input, file.length);
             }
         }
+    }
+
+    get supportsHotCode(): boolean {
+        return this.target === "fast" && typeof this.wasm.wwt_translate_hot === "function";
+    }
+
+    /** One module of the hot functions of images whose code ignores code writes. */
+    translateHot({ images, places, targets, mostInstructions }: HotCodeInput, guestLimit: number): Uint8Array<ArrayBuffer> {
+        const ex = this.wasm, held: Array<[address: number, length: number]> = [];
+        const lend = (data: Uint8Array | Uint32Array) => {
+            const address = ex.wwt_alloc(data.byteLength) >>> 0;
+            held.push([address, data.byteLength]);
+            new Uint8Array(ex.memory.buffer, address, data.byteLength).set(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+            return address;
+        };
+        const release = () => {
+            for (const [address, length] of held.splice(0)) if (ex === this.wasm) ex.wwt_free(address, length);
+        };
+        try {
+            for (const { file, functions, facts } of images) {
+                ex.wwt_hot_image!(lend(file), file.length, lend(functions), lend(facts), functions.length);
+                release();
+            }
+            const wasm = this.invokeTranslation(() => ex.wwt_translate_hot!(lend(places), places.length, lend(targets), targets.length / 2,
+                mostInstructions, 1, this.flags(guestLimit), Number(!!this.peProgress)), true);
+            if (wasm.length === 0) throw new WwtPeRefused("WWT could not translate the hot functions");
+            return wasm;
+        } finally { release(); }
     }
 
     private checkHeapLimit(): void {

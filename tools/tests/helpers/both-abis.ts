@@ -57,6 +57,7 @@ import { WRITE } from "../../../src/worker/wwt/win64/memory";
 import { Win64Handles } from "../../../src/worker/wwt/win64/handles";
 import { installWin64Kernel } from "../../../src/worker/wwt/win64/kernel";
 import { Win64Machine } from "../../../src/worker/wwt/win64/machine";
+import { installWin64Memory } from "../../../src/worker/wwt/win64/pages";
 import { Win64Threads } from "../../../src/worker/wwt/win64/threads";
 import { installWin64Winsock } from "../../../src/worker/wwt/win64/winsock";
 import { DIR, OPT, TEXT, fixture } from "../fixtures/amd64-pe";
@@ -229,7 +230,7 @@ function i386(files?: VirtualFileSystem): GuestRig {
     };
     const addressSpace = new AddressSpace(() => mem);
     addressSpace.registerRegion({ base: PAGES, size: mem.length - PAGES, kind: "HEAP", perms: "rw", owner: "Layout" });
-    const pages = new MemoryManager(addressSpace);
+    const pages = new MemoryManager(addressSpace), validate = addressSpace.validateRange.bind(addressSpace);
     pages.refreshLayoutBuckets();
     const memory = {
         alloc: (bytes: number, ...rest: [RegionKind?, RegionPerms?, number?]) => rest[2] ? pages.alloc(bytes, ...rest) : alloc(bytes),
@@ -259,7 +260,10 @@ function i386(files?: VirtualFileSystem): GuestRig {
     const dispatcher = { callbackManager, getCurrentThunkStubAddress: () => stub, thunkGenerator, register: () => {} };
     system.process = {
         getCurrentMemory: () => mem, getMemory: () => mem, memory, v86: { cpu, mem8: mem }, dispatcher, thunkGenerator, getModule: () => undefined, environment: new Map(),
-        addressSpace: Object.assign(addressSpace, { validateRange: (at: number, size: number) => at + size <= mem.length }),
+        addressSpace: Object.assign(addressSpace, {
+            // Below, no region tells what the rig has put there.
+            validateRange: (at: number, size: number, perms: RegionPerms) => at + size <= PAGES || validate(at, size, perms),
+        }),
         resetGeneration: 0, enqueueCompletion: Process.prototype.enqueueCompletion,
     };
     const { windowManager: windows } = Object.assign(system, desktop(() => (sched as any).currentThreadId));
@@ -448,7 +452,8 @@ function amd64(files?: VirtualFileSystem): GuestRig {
     if (files) screen.fileSystem = files;
     const user = installWin64Desktop(machine, screen, threads.guest, heap);
     threads.onExit = user.endThread;
-    const disk = files && installWin64Files(machine, { fileSystem: files }, handles, threads.guest);
+    const sections = installWin64Memory(machine, threads.guest);
+    const disk = files && installWin64Files(machine, { fileSystem: files }, handles, threads.guest, sections);
     const sockets = handles.sockets = new WsaSocketTable(new LanNetwork());
     const network = installWin64Winsock(machine, { fileSystem: files! }, threads.guest, handles, heap);
     installWin64Crypt32(machine, System.getInstance(), threads.guest, heap);
@@ -566,6 +571,19 @@ function amd64(files?: VirtualFileSystem): GuestRig {
             threads.dispose();
         },
     };
+}
+
+/** Where VirtualQuery answers. A new place for each question would change the answers. */
+const answers = new WeakMap<GuestRig, number>();
+
+/** What VirtualQuery tells of an address: base, allocation, its protection, size, state, protection and type. */
+export function queryMemory(rig: GuestRig, address: number): number[] {
+    const { memory } = rig, wide = memory.pointerSize === 8, size = wide ? 48 : 28, info = answers.get(rig) ?? rig.data(size);
+    answers.set(rig, info);
+    if (rig.call("VirtualQuery", address, info, size) !== size) throw new Error(`VirtualQuery: ${rig.lastError()}`);
+    const number = (at: number) => wide ? memory.pointer(info + at) : memory.u32(info + at);
+    return wide ? [number(0), number(8), memory.u32(info + 16), number(24), ...[32, 36, 40].map(at => memory.u32(info + at))]
+        : Array.from({ length: 7 }, (_, i) => number(4 * i));
 }
 
 /** Call inside describe(): the i386 guest replaces singletons of the emulator. A guest lives until its test is over. One given a file system can use the file functions. */

@@ -36,11 +36,10 @@
  *                   the stub pops what the import's own `@N` says, and a handler for
  *                   another `@N` never answers it, because `@N` is the argument list.
  *
- * Question 2 is answered by ApiCoverageIndex — the same scan `validate-signatures` and
- * the api-census use — so this tool cannot drift from the repo's own idea of what is
- * implemented. Where that scan could not follow a module's export-table merge it says
- * so, and the affected verdicts are printed as UNCERTAIN rather than as fact. The C and C++
- * runtime modules are started and asked instead (crt-module-exports.ts).
+ * Question 2 is answered by the modules themselves, which are started for it (module-exports.ts).
+ * For one that does not start, the scan of ApiCoverageIndex answers. Where that could not follow
+ * a module's export-table merge it says so, and the affected verdicts are printed as UNCERTAIN
+ * rather than as fact.
  *
  * Usage:
  *   bun tools/preflight-imports.ts <bundle.wgb | directory> [--json] [--dll kernel32]
@@ -58,8 +57,7 @@ import { parsePeImports, isPeImage } from "../packages/formats/src/pe";
 import { resolveThunkedDllAlias } from "../src/worker/core/dll-aliases";
 import { trapsUnknownImport } from "../src/worker/core/pe-import-binding";
 import { ApiCoverageIndex } from "../src/worker/tools/api-coverage";
-import { LogCategory, Logger, LogLevel } from "../src/worker/core/logger";
-import type { CrtModuleExports } from "./crt-module-exports";
+import { moduleExports, type ModuleExports } from "./module-exports";
 import { deriveStackCleanupFromMangledName } from "../src/worker/core/thunking/msvc-mangling";
 
 const REPO = resolve(import.meta.dir, "..");
@@ -93,8 +91,8 @@ interface ArityTables {
     byDll: Map<string, Set<string>>;
     /** DLLs that have an *.api.ts descriptor — the set getArgCount's cross-module step walks. */
     descriptorDlls: Set<string>;
-    /** What the C and C++ runtime modules say themselves. The loader points an import straight at a variable. */
-    runtime: CrtModuleExports;
+    /** What the modules say themselves. The loader points an import straight at a variable. */
+    runtime: ModuleExports;
 }
 
 /**
@@ -225,10 +223,6 @@ async function loadKnownNames(): Promise<ArityTables> {
         }
     }
 
-    // The modules write to the log while they load, and stdout is the report.
-    Logger.setCategoryLevel(LogCategory.SYSTEM, LogLevel.WARN);
-    const { crtModuleExports } = await import("./crt-module-exports");
-
     for (const file of walk(join(REPO, "tools", "reference", "win32"))) {
         if (!file.endsWith(".json")) continue;
         const doc = JSON.parse(readFileSync(file, "utf8"));
@@ -238,7 +232,7 @@ async function loadKnownNames(): Promise<ArityTables> {
             add(mod, String(fn.name).replace(/^_/, "").replace(/@\d+$/, ""));
         }
     }
-    return { byDll: known, descriptorDlls, runtime: crtModuleExports() };
+    return { byDll: known, descriptorDlls, runtime: await moduleExports() };
 }
 
 /**
@@ -444,8 +438,8 @@ async function main(): Promise<void> {
     const asJson = args.includes("--json");
 
     const tables = await loadKnownNames();
-    // The repo's own answer to "is there a handler", not a second opinion about it.
-    const coverage = ApiCoverageIndex.load(REPO);
+    for (const [module, why] of tables.runtime.failures) console.error(`[preflight] WARN: ${module} did not start (${why}), its handlers are read from the source`);
+    const coverage = ApiCoverageIndex.load(REPO, tables.runtime.handlers);
     const findings = new Map<string, Finding>();
     const unimplemented = new Map<string, Unimplemented>();
     let scanned = 0;
@@ -496,7 +490,6 @@ async function main(): Promise<void> {
                 const func = entry.name ?? (entry.ordinal === undefined ? undefined : `ord_${entry.ordinal}`);
                 if (!func || tables.runtime.variables.get(mod)?.has(func)) continue;
                 if (isBindable(tables, mod, func)) {
-                    if (tables.runtime.handlers.get(mod)?.has(func)) continue;
                     // Without a descriptor the name binds through the win32 reference alone:
                     // there is no HLE module at all, so the loader synthesizes a stub and
                     // nothing answers it (xinput imported by ordinal).

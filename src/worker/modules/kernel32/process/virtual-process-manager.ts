@@ -12,6 +12,8 @@ interface ChildRuntime {
     holdStartup?(): void;
 }
 
+/** What GetCurrentProcess returns. */
+const CURRENT_PROCESS = 0xffffffff;
 const STILL_ACTIVE = 259;
 const CREATE_SUSPENDED = 0x00000004;
 const AUTO_EXIT_DELAY_MS = 1;
@@ -24,6 +26,13 @@ const baseName = (path: string): string => {
 
 import { currentProcessId as VIRTUAL_CURRENT_PROCESS_ID, allocateProcessId, getProcessIdentity } from '../../../core/process-identity';
 export { currentProcessId as VIRTUAL_CURRENT_PROCESS_ID } from '../../../core/process-identity';
+
+/** Whether `handle` names the process of the caller. Undefined when it names no process. */
+export function isOwnProcess(handle: number): boolean | undefined {
+    if (handle === CURRENT_PROCESS) return true;
+    const id = getVirtualProcessManager().getProcessIdByHandle(handle);
+    return id === null ? undefined : id === VIRTUAL_CURRENT_PROCESS_ID;
+}
 
 export interface VirtualProcessInfo {
     processHandle: number;

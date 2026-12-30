@@ -24,7 +24,16 @@ staging texture and captures just before Present. Only a successful call emits a
 
 Use trusted executables. The flat fast kernel
 checks guest bounds. HLE accessors additionally check region permissions, which the
-kernel cannot enforce as Windows page tables. Writable executable sections are declined.
+kernel cannot enforce as Windows page tables. So a program gets no fault from its own access
+to reserved, protected or guard pages.
+
+The [address space](../src/worker/wwt/win64/memory.ts) keeps the protection of each page.
+VirtualAlloc and the views of file mappings reserve ranges of it without touching the memory.
+The machine translates the whole image before the start. It translates other code page by page
+when it runs: code in memory from VirtualAlloc, and the image if the program has executable
+sections that are writable or changes the protection of its code. A store into such a page
+removes its functions from the lookup table, and the next call compares the page with what was
+translated.
 
 ## Thread dispatch and time
 

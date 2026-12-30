@@ -17,6 +17,7 @@ import {
     writeGuestCode,
 } from "../../src/worker/core/memory/guest-code";
 import { preemptionManager } from "../../src/worker/core/cpu/preemption-manager";
+import { exports as memory } from "../../src/worker/modules/kernel32/memory";
 import { ThunkGenerator } from "../../src/worker/core/thunking/thunk-generator";
 
 type Range = [number, number];
@@ -121,8 +122,8 @@ describe("invalidateAllGuestCode", () => {
  * execute. WriteProcessMemory into our own process is how allocator interposers and detour
  * libraries patch live code (SmartHeap's shi_PatchMallocs is one); FlushInstructionCache is
  * the guest telling us which bytes it just rewrote. Both are JS-side writes/declarations that
- * v86 cannot observe, so both must route through guest-code.ts. Structural, like the
- * ownership gate: the handlers pull in System/Mem and are not unit-instantiable.
+ * v86 cannot observe, so both must route through guest-code.ts. For WriteProcessMemory the test
+ * is structural, like the ownership gate: the handler is not unit-instantiable.
  */
 describe("kernel32 code-publication entry points route through guest-code", () => {
     const src = readFileSync(
@@ -142,9 +143,13 @@ describe("kernel32 code-publication entry points route through guest-code", () =
     });
 
     test("FlushInstructionCache honours the guest's declared range", () => {
-        const body = bodyOf("FlushInstructionCache");
-        expect(body).toContain("invalidateGuestCode(lpBaseAddress, dwSize)");
-        expect(body).toContain("invalidateAllGuestCode()");
+        const flush = (address: number, size: number) => (memory.FlushInstructionCache as any)({}, undefined, [0xffffffff, address, size]);
+        expect(flush(0x3000, 16)).toBe(1);
+        expect(dirtied).toEqual([[0x3000, 0x3010]]);
+        expect(cleared).toBe(0);
+        expect(flush(0, 16)).toBe(1);
+        expect(flush(0x3000, 0)).toBe(1);
+        expect(cleared).toBe(2);
     });
 });
 
