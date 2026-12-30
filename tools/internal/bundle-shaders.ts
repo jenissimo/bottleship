@@ -2,22 +2,14 @@
  * The shader list of a bundle: what the pipeline library remembers of a title, in the title's own
  * terms, so that a player's first start builds it during menus and loading instead of in the frame.
  */
-import { ZipArchive } from "@bottleship/formats/zip";
-import { MAX_WGB_SHADERS_BYTES, WGB_SHADERS_ENTRY, WGB_ZIP_OPTIONS } from "@bottleship/formats/wgb/limits";
+import { MAX_WGB_SHADERS_BYTES, WGB_SHADERS_ENTRY } from "@bottleship/formats/wgb/limits";
 import { bundleLog, parseLibrary } from "../../src/worker/backends/webgpu/shared/pipeline-library-file";
-import { FileSource } from "./file-source";
+import { withBundle } from "./bundle-entry";
 
-async function bundledList(bundle: string): Promise<Uint8Array | null> {
-    const file = new FileSource(bundle);
-    try {
-        const archive = new ZipArchive({ size: file.size, readRange: async (start, end) => file.readRangeSync(start, end) }, WGB_ZIP_OPTIONS);
-        await archive.init();
-        const entry = archive.getEntry(WGB_SHADERS_ENTRY);
-        return entry ? await archive.readEntry(entry, MAX_WGB_SHADERS_BYTES) : null;
-    } finally {
-        file.close();
-    }
-}
+const bundledList = (bundle: string) => withBundle(bundle, async (archive) => {
+    const entry = archive.getEntry(WGB_SHADERS_ENTRY);
+    return entry ? await archive.readEntry(entry, MAX_WGB_SHADERS_BYTES) : null;
+});
 
 export interface ShaderList {
     log: Uint8Array;

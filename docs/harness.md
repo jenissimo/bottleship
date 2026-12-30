@@ -301,6 +301,11 @@ far too much log output to grep. So the harness gives you structured views inste
   side before the pass that needs them is encoded; `d3d9Split()` counts them
   (`pipelineBuildsSideBySide`, `pipelineBuildWaitMs`, and `pipelineBuildsOnTheSpot` for the rest),
   and `setWorkerFlag('__noAsyncPipelines', true)` builds each at its draw instead.
+- **Hot code.** The functions that a 32-bit program spends its time in are translated once more into
+  one module (`[WWT HOT]` in the console). `bun tools/harness.ts hot-code` writes the list for the
+  program's bundle ([bundles](bundles.md#hot-code-found-ahead)). For an A/B,
+  `setWorkerFlag('__wwtHotModule', false)` before the load leaves the module out, and `true` records
+  on any machine.
 
 ## Memory footprint
 

@@ -8,19 +8,23 @@ import { System } from '../../core/system';
 import { Marshaler } from '../../core/memory/marshaler';
 import { decodeAnsi, withoutHalf } from '../../core/memory/ansi-text';
 import { loadBitmapFromPeResource } from '../kernel32/bitmap-extractor';
-import { loadIconFromPeResource } from '../kernel32/icon-extractor';
 import { resolveBitmapRgba, resolveIconRgba, resolveDib32RawAlphaRgba } from '../gdi32/bitmap-resolve';
 import { desktopBackground } from '../../runtime/desktop-background';
 import { getSystemColorBrush } from './system';
 import { asArrayBufferView } from '../../../dom-buffer';
+import { exports32 } from '../../winapi/guest32';
+import { iconGuest32 } from '../../winapi/user32/icon-guest32';
+import { getIconInfo, IMAGE_BITMAP, LOAD_EXPORTS } from '../../winapi/user32/icons';
 import { composeIconFromBits, iconBitsLength } from './icon-bits';
+import { gdiGuest32 } from '../../winapi/gdi32/gdi-guest32';
+import { RECTANGLE_EXPORTS } from '../../winapi/user32/rectangles';
 
 const DT_CALCRECT = 0x00000400;
 /** cbSize, iTabLength, iLeftMargin, iRightMargin, uiLengthDrawn. */
 const DRAWTEXTPARAMS_SIZE = 20;
 
 /** Highest COLOR_* index; bounds the sys-color-plus-one pseudo-brush encoding. */
-const COLOR_ENDCOLORS = 24;
+const COLOR_ENDCOLORS = 30;
 
 /**
  * Shared body of DrawTextA/W and DrawTextEx*: read the RECT, lay the text out, and give
@@ -201,6 +205,8 @@ export function eraseWindowBackgroundWithClassBrush(
 }
 
 export function registerWindowDrawingExports(exports: Record<string, ThunkImplementation>): void {
+    Object.assign(exports, exports32(RECTANGLE_EXPORTS, gdiGuest32));
+
     let desktopBrush = 0;
     let desktopBrushColorRef = 0;
 
@@ -237,14 +243,6 @@ export function registerWindowDrawingExports(exports: Record<string, ThunkImplem
         return inside;
     };
 
-    exports['FrameRect'] = (ctx, mem, args) => {
-        const hdc = args[0];
-        const lprc = args[1];
-        const hbr = args[2];
-        Logger.verbose(LogCategory.USER32, `FrameRect(0x${hdc.toString(16)}, 0x${lprc.toString(16)}, 0x${hbr.toString(16)})`);
-        return 1; // TRUE
-    };
-
     exports['InflateRect'] = (ctx, mem, args) => {
         const lprc = args[0];
         const dx = args[1] | 0; // Sign-extend
@@ -260,13 +258,6 @@ export function registerWindowDrawingExports(exports: Record<string, ThunkImplem
         view.setInt32(lprc + 8, right + dx, true);
         view.setInt32(lprc + 12, bottom + dy, true);
         Logger.verbose(LogCategory.USER32, `InflateRect(0x${lprc.toString(16)}, ${dx}, ${dy})`);
-        return 1; // TRUE
-    };
-
-    exports['DrawFocusRect'] = (ctx, mem, args) => {
-        const hdc = args[0];
-        const lprc = args[1];
-        Logger.verbose(LogCategory.USER32, `DrawFocusRect(0x${hdc.toString(16)}, 0x${lprc.toString(16)})`);
         return 1; // TRUE
     };
 
@@ -556,77 +547,8 @@ export function registerWindowDrawingExports(exports: Record<string, ThunkImplem
         return drawTextCommon(hdc, text, mem, lpRect, uFormat);
     };
 
-    exports['FillRect'] = (ctx, mem, args) => {
-        const hdc = args[0];
-        const lprc = args[1];
-        const hbr = args[2]; // Brush to fill with
-
-        if (!lprc || lprc + 16 > mem.length) {
-            Logger.warn(LogCategory.USER32, `FillRect: Invalid RECT pointer 0x${lprc.toString(16)}`);
-            return 0;
-        }
-
-        const gdiContext = System.getInstance().gdiContext;
-        if (!gdiContext.getDC(hdc)) {
-            Logger.warn(LogCategory.USER32, `FillRect: Invalid HDC 0x${hdc.toString(16)}`);
-            return 0;
-        }
-
-        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        const left = view.getInt32(lprc, true);
-        const top = view.getInt32(lprc + 4, true);
-        const right = view.getInt32(lprc + 8, true);
-        const bottom = view.getInt32(lprc + 12, true);
-
-        // Select brush temporarily and restore previous selection to avoid mutating DC state.
-        const resolvedBrush = resolveBrushHandle(hbr);
-        let previousBrush = 0;
-        if (resolvedBrush) {
-            previousBrush = gdiContext.selectObject(hdc, resolvedBrush);
-        }
-
-        const res = gdiContext.fillRect(hdc, left, top, right, bottom);
-
-        if (previousBrush) {
-            gdiContext.selectObject(hdc, previousBrush);
-        }
-
-        Logger.verbose(LogCategory.USER32, `FillRect: (${left},${top}) - (${right},${bottom})`);
-        return res ? 1 : 0;
-    };
-
-    // HANDLE CopyImage(HANDLE h, UINT type, int cx, int cy, UINT flags). An icon or cursor
-    // copy is a NEW handle — DestroyIcon on either must leave the other alive. Bitmaps
-    // still alias their source.
-    exports['CopyImage'] = (ctx, mem, args) => {
-        const LR_COPYRETURNORG = 0x4;
-        const LR_COPYDELETEORG = 0x8;
-        const hImage = args[0] >>> 0;
-        const cx = args[2] | 0;
-        const cy = args[3] | 0;
-        const flags = args[4] >>> 0;
-        const provider = System.getInstance().resourceProvider;
-        const src = hImage ? provider.getUserObject(hImage) : null;
-        if (!src || (src.type !== 'ICON' && src.type !== 'CURSOR')) return hImage;
-        const sameSize = (cx === 0 || cx === src.width) && (cy === 0 || cy === src.height);
-        if ((flags & LR_COPYRETURNORG) && sameSize) return hImage;
-        const { shared: _shared, systemCursorId: _systemCursorId, ...rest } = src;
-        const copy = provider.registerUserObject({ ...rest });
-        if ((flags & LR_COPYDELETEORG) && !src.shared && src.systemCursorId === undefined) {
-            provider.unregisterUserObject(hImage);
-        }
-        return copy;
-    };
-    exports['GetIconInfo'] = (ctx, mem, args) => {
-        const piconinfo = args[1] >>> 0;
-        if (piconinfo && piconinfo + 20 <= mem.length) {
-            const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-            view.setUint32(piconinfo + 0, 0, true); // fIcon = FALSE
-            view.setUint32(piconinfo + 4, 0, true); // xHotspot
-            view.setUint32(piconinfo + 8, 0, true); // yHotspot
-            view.setUint32(piconinfo + 12, 0, true); // hbmMask
-            view.setUint32(piconinfo + 16, 0, true); // hbmColor
-        }
-        return 1;
-    };
+    // Bitmaps still alias their source.
+    const copyIcon = exports32(LOAD_EXPORTS, iconGuest32).CopyImage!;
+    exports['CopyImage'] = (ctx, mem, args) => args[1] === IMAGE_BITMAP ? args[0]! : copyIcon(ctx, mem, args);
+    exports['GetIconInfo'] = exports32({ GetIconInfo: ['hp:u', getIconInfo] }, iconGuest32).GetIconInfo!;
 }

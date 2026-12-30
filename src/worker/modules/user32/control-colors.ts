@@ -135,7 +135,7 @@ export function presetCtlColorDC(child: WindowInfo, hdc: number, ctlColorMsg: nu
     const fieldBk = ctlColorMsg === WM_CTLCOLOREDIT || ctlColorMsg === WM_CTLCOLORLISTBOX;
     gdi.setTextColor(hdc, COLORREF_BLACK);
     gdi.setBkColor(hdc, fieldBk ? COLORREF_WHITE : btnFaceColorRef());
-    // OPAQUE is the Win32 DC default; our memory DCs start TRANSPARENT, and the guest's
+    // OPAQUE is the Win32 DC default; a DC here starts without a mode, and the guest's
     // own SetBkMode is only readable as a CHANGE from a known starting point.
     gdi.setBkMode(hdc, BKMODE_OPAQUE);
 }

@@ -35,6 +35,8 @@ import { ffpDirectVertexStats } from "../../backends/webgpu/ddraw/direct-vertex-
 import { ffpEncoderSubmitStats, type DDrawWebGPUExecutor } from "../../backends/webgpu/ddraw/ddraw-backend-executor";
 import { lockCostProfiler } from "../../modules/ddraw/lock-cost-profiler";
 import { getBufferUploadCensus, resetBufferUploadCensus } from "../../backends/webgpu/buffer-upload";
+import { encodeHotLists } from "../../wwt/hot-list";
+import { bytesToBase64 } from "./screen";
 import { cpu, sys, symbolize, proc } from "../serialize";
 import { HarnessError, HarnessErrorCode } from "../rpc";
 import { type FrameTail } from "../../core/frame-time-distribution";
@@ -1466,6 +1468,15 @@ export function registerPerfCommands(svc: HarnessService): void {
     });
 
     svc.register("wwtJitStats", () => cpu()?.getTranslationStats?.() ?? null);
+
+    /**
+     * hotCode() — the program that runs now (SHA-256 of its file) and what it is known to spend its
+     * time in (base64). `bun tools/harness.ts hot-code` writes it for the program's bundle.
+     */
+    svc.register("hotCode", async () => {
+        const found = cpu()?.machine?.hotCode, list = await found?.known();
+        return { program: found?.program ?? null, list: list ? bytesToBase64(encodeHotLists(new Map([[found.program, list]]))) : null };
+    });
 
     svc.register("frameReport", (args) => {
         const opts = (args[0] ?? {}) as FrameWindowOptions & { reset?: boolean };

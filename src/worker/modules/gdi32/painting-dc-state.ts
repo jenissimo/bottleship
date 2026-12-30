@@ -126,7 +126,7 @@ function mappingFor(hdc: number): DcMapping {
  * one entry per bogus handle with no teardown to ever remove it.
  */
 const READONLY_DEFAULT_MAPPING: Readonly<DcMapping> = Object.freeze(defaultDcMapping());
-function readMapping(hdc: number): Readonly<DcMapping> {
+export function readMapping(hdc: number): Readonly<DcMapping> {
     return _dcMapping.get(hdc) ?? READONLY_DEFAULT_MAPPING;
 }
 

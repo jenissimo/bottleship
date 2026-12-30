@@ -1,81 +1,44 @@
 /**
- * PatBlt's BLACKNESS, WHITENESS and DSTINVERT paint without a brush. An app that clears a
- * DIB section with PatBlt(BLACKNESS) before drawing each string into it, then reads the
- * bits back, otherwise gets every earlier string under the new one.
+ * PatBlt with BLACKNESS, WHITENESS and DSTINVERT, which need no brush, into a DIB section of 16 bits. An app that clears
+ * one with BLACKNESS before it draws a string into it, and then reads the bits, otherwise gets the strings before too.
  */
-import { afterEach, expect, test } from "bun:test";
-import { SystemResourceProvider } from "../../src/worker/core/resources/system-resource-provider";
-import { System } from "../../src/worker/core/system";
-import { GDIContext } from "../../src/worker/modules/gdi32/context";
-import { patBlt } from "../../src/worker/modules/gdi32/gdi-blit";
+import { expect, test } from "bun:test";
+import { guestRigs, type GuestRig } from "./helpers/both-abis";
+import { useRasterCanvas } from "./helpers/raster-canvas";
 
-const W = 4, H = 2, BITS_PTR = 0x800, STRIDE = W * 2;
-const BLACKNESS = 0x42, WHITENESS = 0xff0062, DSTINVERT = 0x550009;
+useRasterCanvas();
 
-/** A raster 2D context: enough of the API for fills, inversion and write-back reads. */
-function rasterCtx() {
-    const pixels = new Uint8ClampedArray(W * H * 4).fill(0x80);
-    let fillStyle = "";
-    const region = (x: number, y: number, w: number, h: number, fn: (o: number) => void) => {
-        for (let row = y; row < y + h; row++) for (let col = x; col < x + w; col++) fn((row * W + col) * 4);
-    };
+const WIDTH = 4, HEIGHT = 2, BLACKNESS = 0x42, WHITENESS = 0xff0062, DSTINVERT = 0x550009, BI_BITFIELDS = 3;
+
+/** The PatBlt of a DC with a section full of 0x5555, and the pixels of the section. */
+function setup(rig: GuestRig) {
+    const header = [40, WIDTH, -HEIGHT, 1 | 16 << 16, BI_BITFIELDS, 0, 0, 0, 0, 0, 0xf800, 0x07e0, 0x001f], out = rig.data(8);
+    const bitmap = rig.call("CreateDIBSection", 0, rig.data(new Uint8Array(new Int32Array(header).buffer)), 0, out, 0, 0);
+    const dc = rig.call("CreateCompatibleDC", 0), bits = rig.memory.pointer(out);
+    for (let i = 0; i < WIDTH * HEIGHT; ++i) rig.memory.data().setUint16(bits + 2 * i, 0x5555, true);
+    rig.call("SelectObject", dc, bitmap);
     return {
-        pixels,
-        canvas: { width: W, height: H },
-        get fillStyle() { return fillStyle; },
-        set fillStyle(v: string) { fillStyle = v; },
-        save() {}, restore() {},
-        fillRect(x: number, y: number, w: number, h: number) {
-            const v = fillStyle.toLowerCase() === "#ffffff" ? 255 : 0;
-            region(x, y, w, h, o => { pixels[o] = pixels[o + 1] = pixels[o + 2] = v; pixels[o + 3] = 255; });
-        },
-        getImageData(x: number, y: number, w: number, h: number) {
-            const data = new Uint8ClampedArray(w * h * 4);
-            let i = 0;
-            region(x, y, w, h, o => { data.set(pixels.subarray(o, o + 4), i); i += 4; });
-            return { data, width: w, height: h };
-        },
-        putImageData(image: { data: Uint8ClampedArray; width: number; height: number }, x: number, y: number) {
-            let i = 0;
-            region(x, y, image.width, image.height, o => { pixels.set(image.data.subarray(i, i + 4), o); i += 4; });
-        },
+        patBlt: (...args: number[]) => rig.call("PatBlt", dc, ...args),
+        rows: () => Array.from({ length: HEIGHT }, (_, y) => Array.from({ length: WIDTH }, (_, x) => rig.memory.u16(bits + 2 * (y * WIDTH + x)))),
     };
 }
 
-function setup() {
-    const mem = new Uint8Array(BITS_PTR + STRIDE * H).fill(0x55);
-    (System as unknown as { instance: unknown }).instance = { process: { getCurrentMemory: () => mem } };
-    const hBitmap = SystemResourceProvider.getInstance().registerUserObject({
-        type: "BITMAP", width: W, height: H, bitsPtr: BITS_PTR, dibBpp: 16, dibStride: STRIDE, dibTopDown: true,
-        dibMasks: [0xf800, 0x07e0, 0x001f],
-    } as never);
-    const gdi = new GDIContext();
-    const ctx = rasterCtx();
-    const hdc = 0x1234;
-    gdi.contexts.set(hdc, ctx as never);
-    gdi.hdcStates.set(hdc, { hBitmap, dirty: false, dirtyRect: null, imageDataDirty: true } as never);
-    const word = (x: number, y: number) => mem[BITS_PTR + y * STRIDE + x * 2]! | (mem[BITS_PTR + y * STRIDE + x * 2 + 1]! << 8);
-    return { gdi, ctx, hdc, word };
-}
+const KEPT = 0x5555;
 
-afterEach(() => { (System as unknown as { instance: unknown }).instance = undefined; });
-
-test("BLACKNESS clears the rect in the DIB section bits", () => {
-    const { gdi, hdc, word } = setup();
-    expect(patBlt(gdi, hdc, 0, 0, 2, 2, BLACKNESS)).toBe(true);
-    expect([word(0, 0), word(1, 1)]).toEqual([0, 0]);
-    expect(word(2, 0)).toBe(0x5555);
+test.each(guestRigs().slice(0, 1))("BLACKNESS clears its rectangle, %s", (_, create) => {
+    const { patBlt, rows } = setup(create());
+    expect(patBlt(0, 0, 2, 2, BLACKNESS)).toBe(1);
+    expect(rows()).toEqual([[0, 0, KEPT, KEPT], [0, 0, KEPT, KEPT]]);
 });
 
-test("WHITENESS fills white; a negative extent reaches left of the origin", () => {
-    const { gdi, hdc, word } = setup();
-    patBlt(gdi, hdc, 4, 0, -2, 1, WHITENESS);
-    expect([word(2, 0), word(3, 0)]).toEqual([0xffff, 0xffff]);
-    expect(word(1, 0)).toBe(0x5555);
+test.each(guestRigs().slice(0, 1))("WHITENESS with a negative width goes to the left, %s", (_, create) => {
+    const { patBlt, rows } = setup(create());
+    expect(patBlt(4, 0, -2, 1, WHITENESS)).toBe(1);
+    expect(rows()).toEqual([[KEPT, KEPT, 0xffff, 0xffff], [KEPT, KEPT, KEPT, KEPT]]);
 });
 
-test("DSTINVERT inverts what is there", () => {
-    const { gdi, ctx, hdc } = setup();
-    patBlt(gdi, hdc, 0, 0, 1, 1, DSTINVERT);
-    expect([...ctx.pixels.subarray(0, 3)]).toEqual([0x7f, 0x7f, 0x7f]);
+test.each(guestRigs().slice(0, 1))("DSTINVERT inverts what is there, %s", (_, create) => {
+    const { patBlt, rows } = setup(create());
+    expect(patBlt(1, 1, 1, 1, DSTINVERT)).toBe(1);
+    expect(rows()).toEqual([[KEPT, KEPT, KEPT, KEPT], [KEPT, 0xaaaa, KEPT, KEPT]]);
 });

@@ -6,7 +6,9 @@ import { Logger } from "../../src/worker/core/logger";
 import { System } from "../../src/worker/core/system";
 import { ModuleRegistry } from "../../src/worker/core/module-registry";
 import { exports as kernel32, resetHeapSlab } from "../../src/worker/modules/kernel32/memory";
-import { MEM_HEAP_HIGH_BASE, MEM_HEAP_SIZE, MEM_SURFACE_SIZE } from "../../src/worker/core/cpu/emulator-config";
+import {
+    MEM_HEAP_BASE, MEM_HEAP_HIGH_BASE, MEM_HEAP_SIZE, MEM_ROM_BASE, MEM_SURFACE_BASE, MEM_SURFACE_SIZE, MEM_THUNK_DATA_BASE, MEM_THUNK_DATA_SIZE,
+} from "../../src/worker/core/cpu/emulator-config";
 import { preserveMemBinding } from "./helpers/scoped-process-state";
 
 preserveMemBinding();
@@ -182,6 +184,43 @@ test("VirtualQuery reports a heap block above the surfaces as committed and ends
         const gap = query(MEM_HEAP_HIGH_BASE);
         expect([gap.state, gap.base + gap.regionSize]).toEqual([MEM_FREE, lower]);
     });
+});
+
+test("VirtualAlloc can reserve everything that VirtualQuery calls free", () => {
+    const UNIT = 0x10000, MB = 0x100000, NOACCESS = 1, RELEASE = 0x8000;
+    withHighHeap((memory, query, space) => {
+        const ram = System.getInstance().process!.getCurrentMemory();
+        const call = (name: string, ...args: number[]) => (kernel32[name] as any)({}, ram, args) >>> 0;
+        const reserve = (address: number, size: number) => call("VirtualAlloc", address, size, MEM_RESERVE, NOACCESS);
+        const block = memory.allocTopDown(UNIT, UNIT);
+        expect(block).toBeLessThan(MEM_HEAP_HIGH_BASE);
+        const heldAbove = reserve(MEM_HEAP_HIGH_BASE + 2 * MB, UNIT);
+        expect(heldAbove).toBe(MEM_HEAP_HIGH_BASE + 2 * MB);
+
+        const free: number[] = [];
+        for (let address = UNIT; address < ram.length;) {
+            const { base, regionSize, state } = query(address);
+            if (state === MEM_FREE) {
+                free.push(base);
+                expect(reserve(base, regionSize)).toBe(base);
+                expect(query(base).state).toBe(MEM_RESERVE);
+                expect(call("VirtualFree", base, 0, RELEASE)).toBe(1);
+                expect(query(base)).toMatchObject({ base, state: MEM_FREE });
+            }
+            // One step over what is in use below the upper heap, page by page as it is.
+            address = base + regionSize === MEM_HEAP_BASE ? MEM_THUNK_DATA_BASE + MEM_THUNK_DATA_SIZE : base + regionSize;
+            if (address === MEM_ROM_BASE) address = MEM_SURFACE_BASE + MEM_SURFACE_SIZE;
+        }
+        expect(free).toEqual([MEM_HEAP_HIGH_BASE, heldAbove + UNIT]);
+
+        // What the claim skipped is still there for everybody else.
+        memory.alloc(MEM_HEAP_SIZE - 2 * UNIT);
+        const other = memory.alloc(MB);
+        expect(other >= MEM_HEAP_HIGH_BASE && other + MB <= heldAbove).toBe(true);
+        expect(reserve(other, UNIT)).toBe(0);
+        space.registerRegion({ base: heldAbove + MB, size: UNIT, kind: "ROM", perms: "rx", owner: "PELoader", tag: "a.dll" });
+        expect(reserve(heldAbove + MB, UNIT)).toBe(0);
+    }, MEM_HEAP_HIGH_BASE + 8 * MB, 0);
 });
 
 test("surface backing falls back to the process heap when no upper RAM exists", () => {

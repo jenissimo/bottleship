@@ -16,14 +16,17 @@ import { EmulatorConfig } from '../../core/emulator-config-manager';
 import { ansiUnitSizes } from '../../core/memory/ansi-text';
 import { SystemResourceProvider } from '../../core/resources/system-resource-provider';
 import { toPlainGuestMemory } from '../../core/memory/guest-memory';
-import { LOGPEN_OFFSETS, LOGPEN_SIZE, STOCK_NULL_BRUSH, colorToCss, getStockObject, isStockObject } from './gdi-objects';
+import { colorToCss, getStockObject, isStockObject } from './gdi-objects';
 import { writeBackDibSectionRect, readDibSectionRgbaGeneric } from './bitmap-resolve';
-import { patBlt } from './gdi-blit';
 import { extTextOut } from './ext-text-out';
 import { fontCellHeight, measureTextMetricsCached, measureWholeTextCached, prefixWidths, type TextMeasurer } from './text-extent-cache';
 import { correctionTotal, exactTextWidth, installedAdvanceCorrections } from './installed-text';
 import { Mem } from '../../core/memory/mem-accessor';
 import { isValidAddress } from '../../core/memory/address-guard';
+import { exports32 } from '../../winapi/guest32';
+import { gdiGuest32 } from '../../winapi/gdi32/gdi-guest32';
+import { OBJECT_EXPORTS } from '../../winapi/gdi32/objects';
+import { SHAPE_EXPORTS } from '../../winapi/gdi32/shapes';
 // Track GetPixel HDC usage for profiling
 // @transient(diagnostics)
 const getPixelHdcStats = new Map<number, { count: number; maxX: number; maxY: number }>();
@@ -714,10 +717,7 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
     const exports: Record<string, ThunkImplementation> = {};
     registerGlyphOutlineExports(exports);
 
-    exports['GetStockObject'] = (ctx, mem, args): number => {
-        const objectId = args[0];
-        return 0x80000000 | objectId;
-    };
+    Object.assign(exports, exports32({ ...OBJECT_EXPORTS, ...SHAPE_EXPORTS }, gdiGuest32));
 
     exports['GdiSetBatchLimit'] = (ctx, mem, args): number => {
         const limit = args[0];
@@ -829,30 +829,6 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
         return 1;
     };
 
-    exports['CreateSolidBrush'] = (ctx, mem, args): number => {
-        const color = args[0]; // 0x00BBGGRR
-        Logger.verbose(LogCategory.GDI32, `CreateSolidBrush color=0x${color.toString(16)}`);
-        return System.getInstance().gdiContext.createSolidBrush(color);
-    };
-
-    // LOGBRUSH is { UINT lbStyle; COLORREF lbColor; ULONG_PTR lbHatch } on Win32.
-    exports['CreateBrushIndirect'] = (_ctx, mem, args): number => {
-        const ptr = args[0] >>> 0;
-        if (!ptr || ptr + 12 > mem.length || !isValidAddress(mem, ptr, 12, 'r')) return 0;
-        const style = Mem.readUint32(ptr);
-        const gdi = System.getInstance().gdiContext;
-        if (style === 0) return gdi.createSolidBrush(Mem.readUint32(ptr + 4) ?? 0);
-        if (style === 1) return (0x80000000 | STOCK_NULL_BRUSH) >>> 0;
-        if (style === 3) return gdi.createPatternBrush(Mem.readUint32(ptr + 8) ?? 0);
-        return 0;
-    };
-
-    exports['CreatePatternBrush'] = (ctx, mem, args): number => {
-        const hBitmap = args[0] >>> 0;
-        Logger.verbose(LogCategory.GDI32, `CreatePatternBrush(hBitmap=0x${hBitmap.toString(16)})`);
-        return System.getInstance().gdiContext.createPatternBrush(hBitmap);
-    };
-
     exports['SelectObject'] = (ctx, mem, args): number => {
         const hdc = args[0];
         const hgdiobj = args[1];
@@ -867,30 +843,6 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
     exports['DeleteObject'] = (ctx, mem, args): number => {
         const hgdiobj = args[0];
         return System.getInstance().gdiContext.deleteObject(hgdiobj) ? 1 : 0;
-    };
-
-    exports['Rectangle'] = (ctx, mem, args): number => {
-        const hdc = args[0];
-        // Note: Coordinates are SIGNED int32 in Win32!
-        // args[] contains unsigned values, so -50 becomes 0xFFFFFFCE (4294967246)
-        // Use | 0 to reinterpret as signed
-        const left = args[1] | 0;
-        const top = args[2] | 0;
-        const right = args[3] | 0;
-        const bottom = args[4] | 0;
-
-        Logger.verbose(LogCategory.GDI32, `Rectangle: (${left},${top}) - (${right},${bottom})`);
-        // Border with the PEN, interior with the BRUSH. GDI's right/bottom are exclusive:
-        // the outline runs along left..right-1 / top..bottom-1 and the brush fills what is
-        // left inside it, so filling the whole rect and then stroking the outline on top
-        // gives the identical footprint for a 1px pen (dibdrv_Rectangle).
-        const gdi = System.getInstance().gdiContext;
-        const filled = gdi.fillRect(hdc, left, top, right, bottom);
-        if (right - left >= 1 && bottom - top >= 1) {
-            const r = right - 1, b = bottom - 1;
-            gdi.strokePolyline(hdc, [left, top, r, top, r, b, left, b], true);
-        }
-        return filled ? 1 : 0;
     };
 
     exports['TextOutA'] = (ctx, mem, args): number => {
@@ -1623,18 +1575,6 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
         Logger.verbose(LogCategory.GDI32, `SetStretchBltMode(hdc=0x${hdc.toString(16)}, mode=${mode})`);
         // Return previous mode (stub: return BLACKONWHITE=1)
         return 1;
-    };
-
-    // PatBlt - pattern block transfer
-    exports['PatBlt'] = (ctx, mem, args): number => {
-        const hdc = args[0];
-        const x = args[1] | 0; // signed
-        const y = args[2] | 0; // signed
-        const w = args[3] | 0; // signed
-        const h = args[4] | 0; // signed
-        const rop = args[5];
-        Logger.verbose(LogCategory.GDI32, `PatBlt(hdc=0x${hdc.toString(16)}, x=${x}, y=${y}, w=${w}, h=${h}, rop=0x${rop.toString(16)})`);
-        return patBlt(System.getInstance().gdiContext, hdc, x, y, w, h, rop) ? 1 : 0;
     };
 
     // --- Palette management ---
@@ -2620,117 +2560,6 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
         Logger.verbose(LogCategory.GDI32,
             `GetCurrentObject(hdc=0x${hdc.toString(16)}, type=${type}) -> 0x${h.toString(16)}`);
         return h >>> 0;
-    };
-
-    // BOOL MoveToEx(HDC hdc, int x, int y, LPPOINT lpPoint)
-    exports['MoveToEx'] = (ctx, mem, args): number => {
-        const hdc = args[0] >>> 0;
-        const x = args[1] | 0;
-        const y = args[2] | 0;
-        const lpPoint = args[3] >>> 0;
-        const gdi = System.getInstance().gdiContext;
-        if (!gdi.getMeasureContext(hdc)) return 0;
-        const old = gdi.setCurrentPosition(hdc, x, y);
-        if (lpPoint && lpPoint + 8 <= mem.length) {
-            const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-            view.setInt32(lpPoint, old.x, true);
-            view.setInt32(lpPoint + 4, old.y, true);
-        }
-        return 1;
-    };
-
-    // BOOL GetCurrentPositionEx(HDC hdc, LPPOINT lpPoint)
-    exports['GetCurrentPositionEx'] = (ctx, mem, args): number => {
-        const hdc = args[0] >>> 0;
-        const lpPoint = args[1] >>> 0;
-        if (!lpPoint || lpPoint + 8 > mem.length) return 0;
-        const gdi = System.getInstance().gdiContext;
-        if (!gdi.getMeasureContext(hdc)) return 0;
-        const pos = gdi.getCurrentPosition(hdc);
-        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        view.setInt32(lpPoint, pos.x, true);
-        view.setInt32(lpPoint + 4, pos.y, true);
-        return 1;
-    };
-
-    // HPEN CreatePen(int iStyle, int cWidth, COLORREF color)
-    exports['CreatePen'] = (ctx, mem, args): number => {
-        const style = args[0] | 0;
-        const width = args[1] | 0;
-        const color = args[2] >>> 0;
-        return System.getInstance().gdiContext.createPen(style, width, color) >>> 0;
-    };
-
-    // HPEN CreatePenIndirect(const LOGPEN *plpen)
-    exports['CreatePenIndirect'] = (ctx, mem, args): number => {
-        const plpen = args[0] >>> 0;
-        if (!plpen || plpen + LOGPEN_SIZE > mem.length) return 0;
-        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        return System.getInstance().gdiContext.createPen(
-            view.getInt32(plpen + LOGPEN_OFFSETS.lopnStyle, true),
-            view.getInt32(plpen + LOGPEN_OFFSETS.lopnWidth_x, true),
-            view.getUint32(plpen + LOGPEN_OFFSETS.lopnColor, true),
-        ) >>> 0;
-    };
-
-    // BOOL LineTo(HDC hdc, int x, int y)
-    exports['LineTo'] = (ctx, mem, args): number => {
-        const hdc = args[0] >>> 0;
-        return System.getInstance().gdiContext.lineTo(hdc, args[1] | 0, args[2] | 0) ? 1 : 0;
-    };
-
-    /** Read cPoints POINTs (2 signed LONGs each) into a flat x,y,... list. */
-    const readPoints = (mem: Uint8Array, apt: number, cPoints: number): number[] | null => {
-        if (!apt || cPoints <= 0 || apt + cPoints * 8 > mem.length) return null;
-        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        const pts = new Array<number>(cPoints * 2);
-        for (let i = 0; i < cPoints; i++) {
-            pts[i * 2] = view.getInt32(apt + i * 8, true);
-            pts[i * 2 + 1] = view.getInt32(apt + i * 8 + 4, true);
-        }
-        return pts;
-    };
-
-    // BOOL Polyline(HDC hdc, const POINT *apt, int cpt) — does NOT use or move the
-    // current position; PolylineTo starts at it and leaves it at the last point.
-    exports['Polyline'] = (ctx, mem, args): number => {
-        const hdc = args[0] >>> 0;
-        const pts = readPoints(mem, args[1] >>> 0, args[2] | 0);
-        if (!pts || pts.length < 4) return 0;
-        return System.getInstance().gdiContext.strokePolyline(hdc, pts) ? 1 : 0;
-    };
-
-    exports['PolylineTo'] = (ctx, mem, args): number => {
-        const hdc = args[0] >>> 0;
-        const gdi = System.getInstance().gdiContext;
-        const pts = readPoints(mem, args[1] >>> 0, args[2] | 0);
-        if (!pts || pts.length < 2) return 0;
-        const from = gdi.getCurrentPosition(hdc);
-        const ok = gdi.strokePolyline(hdc, [from.x, from.y, ...pts]);
-        gdi.setCurrentPosition(hdc, pts[pts.length - 2], pts[pts.length - 1]);
-        return ok ? 1 : 0;
-    };
-
-    // BOOL PolyPolyline(HDC hdc, const POINT *apt, const DWORD *asz, DWORD csz) —
-    // csz independent polylines laid end to end in apt.
-    exports['PolyPolyline'] = (ctx, mem, args): number => {
-        const hdc = args[0] >>> 0;
-        const apt = args[1] >>> 0;
-        const asz = args[2] >>> 0;
-        const csz = args[3] >>> 0;
-        if (!apt || !asz || !csz || asz + csz * 4 > mem.length) return 0;
-        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        const gdi = System.getInstance().gdiContext;
-        let offset = apt;
-        let ok = true;
-        for (let i = 0; i < csz; i++) {
-            const count = view.getUint32(asz + i * 4, true);
-            const pts = readPoints(mem, offset, count);
-            if (!pts) return 0;
-            if (pts.length >= 4) ok = gdi.strokePolyline(hdc, pts) && ok;
-            offset += count * 8;
-        }
-        return ok ? 1 : 0;
     };
 
     registerPaintingDcStateExports(exports);

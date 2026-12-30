@@ -227,6 +227,27 @@ BottleShip. Several lists add up, so record one per level or per quality setting
 that was recorded with the bundle holds what the bundle had; `--replace` in front of it leaves out
 the entries that turned out to need no pipeline of their own. The harness names what a run found ready: `pipelineLibrary()` in [the harness guide](harness.md).
 
+### Hot code found ahead
+
+A PC with four or more processors finds out during play which functions a 32-bit program spends its
+time in, and translates them once more into one module, where they call each other directly. In
+Half-Life 2 that takes about a fifth off the time of the game's code. Smaller machines cannot spare
+the processor for finding out, so a bundle can bring the list:
+
+```sh
+# play for a few minutes on a PC with four or more processors, longer when the game hardly loads it,
+# then with the game still running:
+bun tools/harness.ts hot-code hot.bin
+bun tools/wgb.ts hot-code game.wgb hot.bin   # add it; without a list, say what the bundle has
+```
+
+A small machine with at least 4 GB of memory builds the module once, in the background after the first
+start has loaded, and keeps it. With less memory it only takes the module that a translation in the
+bundle brings ready. A PC that records uses the list until it has its own. The list belongs to exactly these program files:
+after a patch of the game, record it again. Several lists of the same program add up, and `--replace`
+in front of them leaves out what the bundle had. A wrong list costs some time at the first start and
+nothing else.
+
 ## Bringing your own game
 
 `manifest.emulator.graphicsAdapter` selects the virtual adapter identity exposed by
