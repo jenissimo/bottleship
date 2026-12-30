@@ -4,7 +4,7 @@ import { Marshaler } from "../../core/memory/marshaler";
 import { MemoryGuard } from "../../core/memory/mem-guard";
 import { isValidAddress } from "../../core/memory/address-guard";
 import { MSSContext, SMP_PLAYING } from "./context";
-import { ensureDriverHandle, startHeartbeat, stopHeartbeat, freeDriverResources, getBytesPerSecond, getPlaybackLengthBytes, getDigitalMasterVolume, setDigitalMasterVolume } from "./helpers";
+import { ensureDriverHandle, startHeartbeat, stopHeartbeat, freeDriverResources, getBytesPerSecond, getPlaybackLengthBytes, getDigitalMasterVolume, setDigitalMasterVolume, getMemory } from "./helpers";
 import { updateEmulatorState, stopRingBuffer, updateSamplePlayback, updateStreamPlayback } from "./playback-engine";
 import { clampLevel, f32Arg } from "./volume-levels";
 import { fpuPush } from "../../core/fpu-helper";
@@ -21,6 +21,8 @@ const PROVIDERS_3D: ReadonlyArray<{ name: string; handle: number }> = [
 /** 3D voices we advertise. Miles' own software providers report 32; engines size their
  *  voice pools from this and treat a small number as "provider not worth keeping". */
 const MAX_3D_SAMPLES = 32;
+
+const LAST_ERROR_BYTES = 256;
 
 export function createCoreExports(ctx: MSSContext): Record<string, ThunkImplementation> {
     const exports: Record<string, ThunkImplementation> = {};
@@ -176,13 +178,10 @@ export function createCoreExports(ctx: MSSContext): Record<string, ThunkImplemen
     // _AIL_last_error@0
     exports["_AIL_last_error@0"] = (ctxThunk, mem, args) => {
         Logger.verbose(LogCategory.SYSTEM, 'MSS32: _AIL_last_error@0 called');
-        if (!ctx.lastErrorPtr) {
-            ctx.lastErrorPtr = ctx.process.memory.alloc(256);
-            const defaultError = "No error\0";
-            for (let i = 0; i < defaultError.length; i++) {
-                mem[ctx.lastErrorPtr + i] = defaultError.charCodeAt(i);
-            }
-        }
+        ctx.lastErrorPtr ||= ctx.process.memory.alloc(LAST_ERROR_BYTES);
+        if (!ctx.lastErrorPtr) return 0;
+        const text = (ctx.lastErrorStr || "No error").slice(0, LAST_ERROR_BYTES - 1);
+        MemoryGuard.writeBytes(getMemory(ctx), ctx.lastErrorPtr, Uint8Array.from(`${text}\0`, letter => letter.charCodeAt(0)), "MSS32:last_error");
         return ctx.lastErrorPtr;
     };
 
