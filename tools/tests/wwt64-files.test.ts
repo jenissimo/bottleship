@@ -7,6 +7,7 @@ import { WwtCompiler } from "../../src/worker/wwt/translator";
 import { installWin64Files } from "../../src/worker/wwt/win64/files";
 import { Win64Handles } from "../../src/worker/wwt/win64/handles";
 import { Win64Machine } from "../../src/worker/wwt/win64/machine";
+import { installWin64Memory } from "../../src/worker/wwt/win64/pages";
 import { Win64Threads } from "../../src/worker/wwt/win64/threads";
 import { installFakeOpfs } from "./fixtures/fake-opfs";
 
@@ -28,7 +29,7 @@ async function harness(existing?: string) {
     const { memory, imports, call } = machine;
     const handles = new Win64Handles();
     const threads = new Win64Threads(machine, handles, () => {});
-    const files = installWin64Files(machine, { fileSystem: fs }, handles, threads.guest);
+    const files = installWin64Files(machine, { fileSystem: fs }, handles, threads.guest, installWin64Memory(machine, threads.guest));
     const stack = memory.allocate(65536) + 65536n;
     const teb = memory.allocate(4096);
     call.setGs(teb);

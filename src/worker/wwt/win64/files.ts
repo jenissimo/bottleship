@@ -16,7 +16,7 @@ import { FILE_MOVE_EXPORTS } from "../../winapi/kernel32/moves";
 import { FILE_NAME_EXPORTS } from "../../winapi/kernel32/names";
 import { OPEN_FILE_EXPORTS } from "../../winapi/kernel32/open-files";
 import { OVERLAPPED_RESULT_EXPORTS } from "../../winapi/kernel32/overlapped";
-import { Sections, type ViewMemory } from "../../winapi/kernel32/sections";
+import type { Sections } from "../../winapi/kernel32/sections";
 import { TRANSFER_EXPORTS } from "../../winapi/kernel32/transfers";
 import type { Win64Call, Win64Handler, Win64Imports } from "./abi";
 import type { Win64Handles } from "./handles";
@@ -43,21 +43,9 @@ const OUTPUT: Device = {
     },
 };
 
-/** Views hold data only: code of this process comes from images, and nothing translates it anew. */
-const viewMemory = (memory: Win64Memory): ViewMemory => ({
-    allocate(size, address) {
-        try {
-            return Number(address ? memory.allocateAt(BigInt(address), size) : memory.allocate(size));
-        } catch (error) {
-            if (error instanceof RangeError) return 0;
-            throw error;
-        }
-    },
-    free(address) { memory.free(BigInt(address)); },
-    blockBytes: (address, size) => memory.bytes(address, size),
-});
-
-export function installWin64Files(machine: Win64Machine, system: Pick<System, "fileSystem">, handles: Win64Handles, caller: HandleGuest) {
+export function installWin64Files(
+    machine: Win64Machine, system: Pick<System, "fileSystem">, handles: Win64Handles, caller: HandleGuest, sections: Sections,
+) {
     const { memory } = machine;
     const fs = system.fileSystem, generation = fs.mountGeneration;
     const mounted = () => fs.mountGeneration === generation;
@@ -89,10 +77,10 @@ export function installWin64Files(machine: Win64Machine, system: Pick<System, "f
         });
     }
 
-    const sections = new Sections(viewMemory(memory));
     const guest: FileGuest = {
         ...caller, files: fs, sharing: new FileSharing(), sections,
         handles, device: handle => isStandardOutput(handle) ? OUTPUT : undefined,
+        filled: (address, size) => machine.codeWritten(address, size),
         park(work) {
             machine.suspendAsync(track(work));
             return PARKED;

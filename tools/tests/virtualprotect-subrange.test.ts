@@ -1,11 +1,15 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { AddressSpace } from "../../src/worker/core/memory/address-space";
+import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { MemoryManager } from "../../src/worker/core/process";
 import { System } from "../../src/worker/core/system";
 import { ModuleRegistry } from "../../src/worker/core/module-registry";
 import { exports as api, resetHeapSlab, __virtualQueryFastPathForTests } from "../../src/worker/modules/kernel32/memory";
 import { MEM_HEAP_BASE, MEM_PAGETABLE_BASE, MEM_PAGETABLE_SIZE } from "../../src/worker/core/cpu/emulator-config";
 import { PageTableManager } from "../../src/worker/core/memory/page-table-manager";
+import { preserveMemBinding } from "./helpers/scoped-process-state";
+
+preserveMemBinding();
 
 const PAGE = 0x1000, RW = 4, RO = 2, NONE = 1, RWX = 0x40;
 const OUT = 0x10000, QUERY = 0x10100;
@@ -34,6 +38,7 @@ describe("VirtualProtect page subranges", () => {
         memory = new MemoryManager(space);
         memory.refreshLayoutBuckets();
         error = 0;
+        Mem.bind(() => mem);
         system.process = { addressSpace: space, memory, moduleRegistry: new ModuleRegistry(), getCurrentMemory: () => mem };
         system.scheduler = { setLastError: (value: number) => { error = value; }, findStackReservation: () => null };
     });

@@ -176,14 +176,16 @@ export class WwtCompiler {
         return this.translateRegion(memory, address, known, optLevel, flags);
     }
 
-    translateX64(memory: Uint8Array, address: bigint, memory64: boolean): Uint8Array<ArrayBuffer> {
+    /** `entry` is where the first function begins, when that is not the first byte. */
+    translateX64(memory: Uint8Array, address: bigint, memory64: boolean, entry = address): Uint8Array<ArrayBuffer> {
         if (address < 0n || address + BigInt(memory.length) > (memory64 ? 1n << 64n : 1n << 32n)) {
             throw new RangeError("x64 region exceeds its address space");
         }
-        return this.translateRegion(memory, address, [], 1, this.x64Flags(memory64));
+        return this.translateRegion(memory, address, [], 1, this.x64Flags(memory64), entry);
     }
 
-    private translateRegion(memory: Uint8Array, address: number | bigint, known: number[], optLevel: number, flags: number): Uint8Array<ArrayBuffer> {
+    private translateRegion(memory: Uint8Array, address: number | bigint, known: number[], optLevel: number, flags: number,
+        entry = address): Uint8Array<ArrayBuffer> {
         const ex = this.wasm;
         // Wasm exposes wasm32 pointers as signed JS i32 values.
         const code = ex.wwt_alloc(memory.length) >>> 0;
@@ -192,7 +194,7 @@ export class WwtCompiler {
         try {
             new Uint8Array(ex.memory.buffer, code, memory.length).set(memory);
             const args = new DataView(ex.memory.buffer, entries, count * 8);
-            args.setBigUint64(0, BigInt(address), true);
+            args.setBigUint64(0, BigInt(entry), true);
             known.forEach((value, index) => args.setBigUint64((index + 1) * 8, BigInt(value), true));
             const output = this.invokeTranslation(() => ex.wwt_translate(code, memory.length, BigInt(address), entries, 1,
                 entries + 8, known.length, optLevel, flags));

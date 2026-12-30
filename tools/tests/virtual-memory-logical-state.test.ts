@@ -1,11 +1,15 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { AddressSpace } from "../../src/worker/core/memory/address-space";
 import { isValidUserAddress } from "../../src/worker/core/memory/address-guard";
+import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { MemoryManager } from "../../src/worker/core/process";
 import { ModuleRegistry } from "../../src/worker/core/module-registry";
 import { System } from "../../src/worker/core/system";
 import { exports as api, resetHeapSlab, __virtualQueryFastPathForTests } from "../../src/worker/modules/kernel32/memory";
 import { MEM_HEAP_BASE } from "../../src/worker/core/cpu/emulator-config";
+import { preserveMemBinding } from "./helpers/scoped-process-state";
+
+preserveMemBinding();
 
 const PAGE = 0x1000, GRANULARITY = 0x10000, RW = 4, RO = 2, NONE = 1;
 const COMMIT = 0x1000, RESERVE = 0x2000, DECOMMIT = 0x4000, RELEASE = 0x8000, FREE = 0x10000;
@@ -33,6 +37,7 @@ describe("Win32 logical virtual memory lifetime", () => {
         space = new AddressSpace(() => mem); space.initializeLayout(mem.length);
         memory = new MemoryManager(space); memory.refreshLayoutBuckets();
         error = 0;
+        Mem.bind(() => mem);
         system.process = { addressSpace: space, memory, moduleRegistry: new ModuleRegistry(), getCurrentMemory: () => mem };
         system.scheduler = { setLastError: (value: number) => { error = value; }, findStackReservation: () => null };
     });

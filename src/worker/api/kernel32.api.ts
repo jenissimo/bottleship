@@ -62,6 +62,7 @@ export const kernel32Module: ModuleDescriptor = {
         makeFunc("GetCurrentThread", 0),
         makeFunc("GetSystemInfo", 1),
         makeFunc("GetNativeSystemInfo", 1),
+        makeFunc("GetLargePageMinimum", 0),
         makeFunc("GetNumaHighestNodeNumber", 1),
         makeFunc("GlobalMemoryStatus", 1),
         makeFunc("GlobalMemoryStatusEx", 1),
