@@ -1,7 +1,15 @@
 import type { PeAotWork } from "./pe-aot-progress";
 import { peAotHost, peAotRefreshPace, peAotThreadCounts } from "./pe-aot-thread-count";
 import type { PeAotHelperRequest, PeAotThreadError } from "./pe-aot-thread-protocol";
-import type { CodeWrites } from "./translator";
+import type { CodeWrites, HotCodeInput } from "./translator";
+
+interface HotTranslation {
+    module: WebAssembly.Module;
+    cacheId: string;
+    hot: HotCodeInput;
+    guestLimit: number;
+    atomics?: boolean;
+}
 
 interface PeAotTranslation {
     module: WebAssembly.Module;
@@ -23,7 +31,14 @@ export interface PeAotCompileRequest extends PeAotTranslation {
     loadThreaded?: () => Promise<WebAssembly.Module | undefined>;
 }
 
-export interface PeAotWorkerRequest extends PeAotTranslation {
+/** Always on one thread: it takes a second, and the program runs meanwhile. */
+export interface HotCompileRequest extends HotTranslation {
+    loadThreaded?: undefined;
+}
+
+export type PeAotWorkerRequest = HotTranslation | PeAotImageRequest;
+
+export interface PeAotImageRequest extends PeAotTranslation {
     /** A port to each helping thread. */
     threads?: { module: WebAssembly.Module; ports: MessagePort[] };
 }
@@ -86,7 +101,7 @@ interface Helpers {
 }
 
 /** One attempt at a translation, with workers of its own. */
-function startWorkers(translation: PeAotTranslation, helpers: Helpers | undefined,
+function startWorkers(translation: PeAotTranslation | HotTranslation, helpers: Helpers | undefined,
     onProgress: (update: PeAotCompileUpdate) => void): Omit<CompileJob, "yieldToGuest"> {
     const worker = new Worker(new URL("./pe-aot-compiler.worker.ts", import.meta.url), { type: "module" });
     const workers = [worker];
@@ -141,15 +156,16 @@ function startWorkers(translation: PeAotTranslation, helpers: Helpers | undefine
     return { result, stop };
 }
 
-function startCompile({ loadThreaded, ...translation }: PeAotCompileRequest, waiting: boolean,
+function startCompile({ loadThreaded, ...translation }: PeAotCompileRequest | HotCompileRequest, waiting: boolean,
     onProgress: ((update: PeAotCompileUpdate) => void) | undefined, onThreadsFailed: () => void): CompileJob {
     const forced = (globalThis as { __wwtPeAotThreads?: number }).__wwtPeAotThreads;
-    const counts = forced ? { waiting: forced, running: forced } : peAotThreadCounts(peAotHost(), translation.file.length);
+    const fileBytes = "hot" in translation ? 0 : translation.file.length;
+    const counts = forced ? { waiting: forced, running: forced } : peAotThreadCounts(peAotHost(), fileBytes);
     const count = waiting ? counts.waiting : counts.running;
     const report = (update: PeAotCompileUpdate) => onProgress?.(update);
     let helpers: Helpers | undefined;
     if (loadThreaded && count > 1) {
-        const late = new Promise<undefined>(resolve => { setTimeout(resolve, translation.file.length / 2 ** 20 * LOAD_BUDGET_MS_PER_MB); });
+        const late = new Promise<undefined>(resolve => { setTimeout(resolve, fileBytes / 2 ** 20 * LOAD_BUDGET_MS_PER_MB); });
         helpers = {
             allowed: new Int32Array(new SharedArrayBuffer(4)).fill(count - 1),
             module: Promise.race([loadThreaded(), late]).catch(() => undefined),
@@ -181,6 +197,8 @@ function startCompile({ loadThreaded, ...translation }: PeAotCompileRequest, wai
 interface QueuedRefresh {
     /** What the next start gains by it, for comparison only. */
     gain: number;
+    /** One of those that `PeAotRefreshPace.most` counts. */
+    counted: boolean;
     start: () => void;
     drop: () => void;
 }
@@ -196,7 +214,7 @@ export class PeAotCompiler {
 
     constructor(private readonly pace = peAotRefreshPace(peAotHost())) {}
 
-    private start(request: PeAotCompileRequest, waiting: boolean, onProgress?: (update: PeAotCompileUpdate) => void): CompileJob {
+    private start(request: PeAotCompileRequest | HotCompileRequest, waiting: boolean, onProgress?: (update: PeAotCompileUpdate) => void): CompileJob {
         const allowed = this.threadsFailed ? { ...request, loadThreaded: undefined } : request;
         return startCompile(allowed, waiting, onProgress, () => { this.threadsFailed = true; });
     }
@@ -207,7 +225,7 @@ export class PeAotCompiler {
         const timer = setTimeout(job.stop, budgetMs);
         return job.result.then(
             async wasm => { clearTimeout(timer); await publish(wasm); },
-            () => { clearTimeout(timer); },
+            error => { clearTimeout(timer); console.warn(`[WWT AOT] no translation in the background: ${String(error)}`); },
         ).finally(() => {
             this.active.delete(key);
             this.backgroundKey = undefined;
@@ -264,9 +282,10 @@ export class PeAotCompiler {
 
     /**
      * Translates a file again while the program runs, for the next start. One at a time, the largest
-     * gain first. Resolves once it is stored or this start will not get to it.
+     * gain first. Resolves once it is stored or this start will not get to it. This start already gains
+     * by its hot functions, so they come on top of the files.
      */
-    refresh(request: PeAotCompileRequest, key: string, publish: NonNullable<CompileOptions["publish"]>,
+    refresh(request: PeAotCompileRequest | HotCompileRequest, key: string, publish: NonNullable<CompileOptions["publish"]>,
         gain = 0, budgetMs = BACKGROUND_COMPILE_BUDGET_MS): Promise<void> | undefined {
         if (this.active.has(key) || this.queued.has(key)) return;
         return new Promise(resolve => {
@@ -277,9 +296,9 @@ export class PeAotCompiler {
                 this.active.set(key, defer);
                 resolve(this.keepInBackground(job, key, publish, budgetMs));
             };
-            this.queued.set(key, { gain, start, drop: resolve });
+            this.queued.set(key, { gain, counted: !("hot" in request), start, drop: resolve });
             // A waiting one holds its whole file in memory.
-            if (this.queued.size > this.pace.most - this.refreshes) this.dropLeast();
+            if (this.countedInQueue().length > this.pace.most - this.refreshes) this.dropLeast();
             clearTimeout(this.quietTimer);
             this.quietTimer = undefined;
             if (!this.pace.quietMs) return this.startQueued();
@@ -294,12 +313,16 @@ export class PeAotCompiler {
         if (this.backgroundKey !== undefined || !this.queued.size) return;
         const [key, next] = [...this.queued].reduce((best, entry) => entry[1].gain > best[1].gain ? entry : best);
         this.queued.delete(key);
-        this.refreshes++;
+        if (next.counted) this.refreshes++;
         next.start();
     }
 
+    private countedInQueue(): [string, QueuedRefresh][] {
+        return [...this.queued].filter(([, { counted }]) => counted);
+    }
+
     private dropLeast(): void {
-        const [key, { drop }] = [...this.queued].reduce((least, entry) => entry[1].gain < least[1].gain ? entry : least);
+        const [key, { drop }] = this.countedInQueue().reduce((least, entry) => entry[1].gain < least[1].gain ? entry : least);
         this.queued.delete(key);
         drop();
     }

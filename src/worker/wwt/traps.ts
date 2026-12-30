@@ -2,21 +2,37 @@ import type { WwtAbi } from "./cpu-provider";
 
 interface Site { eip: number; flags: number; displacement: number }
 
-/** Where translated code trapped: the guest address its function is for, and the offset in its module. */
-export function locateTrap(error: unknown): { entry: number; offset: number } | undefined {
+/** Where translated code trapped. */
+export interface Trap {
+    /** The guest address that its function is for. */
+    entry: number;
+    /** The offset in its module. */
+    offset: number;
+    /** The number of its function in the module, imported ones included. */
+    index: number;
+}
+
+export function locateTrap(error: unknown): Trap | undefined {
     if (!(error instanceof WebAssembly.RuntimeError)) return undefined;
     const frame = error.stack?.split("\n").find(line => line.includes("wasm-function["));
-    const offset = frame && /wasm-function\[\d+\]:0x([0-9a-f]+)/i.exec(frame);
+    const offset = frame && /wasm-function\[(\d+)\]:0x([0-9a-f]+)/i.exec(frame);
     if (!frame || !offset) return undefined;
     const label = /^\s*at (\S+) \(/.exec(frame)?.[1] ?? /^(.*?)@[a-z-]+:/.exec(frame)?.[1];
     const entry = label && /(?:@|^x86_)([0-9a-f]+)$/i.exec(label);
-    return entry ? { entry: Number.parseInt(entry[1], 16), offset: Number.parseInt(offset[1], 16) } : undefined;
+    return entry ? { entry: Number.parseInt(entry[1], 16), offset: Number.parseInt(offset[2], 16), index: Number(offset[1]) } : undefined;
+}
+
+/** The trap sites of a module. The functions of its entries follow each other, from the number `first` on. */
+export interface TrapSites {
+    readonly entries: Uint32Array;
+    readonly first: number;
+    readonly words: Uint32Array;
 }
 
 export class WwtTrapMap {
-    private readonly modules = new Map<number, Set<Uint32Array>>();
+    private readonly modules = new Map<number, Set<TrapSites>>();
 
-    /** Checks a module's trap section and returns its sites for `add` and `remove`. */
+    /** Checks a module's trap section and returns its sites. */
     static parse(section: ArrayBuffer): Uint32Array {
         if (section.byteLength < 4 || section.byteLength % 16 !== 4) {
             throw new Error("Invalid WWT trap map");
@@ -31,28 +47,30 @@ export class WwtTrapMap {
         return words;
     }
 
-    add(entries: Uint32Array, words: Uint32Array): void {
-        for (const pc of entries) {
+    add(module: TrapSites): void {
+        for (const pc of module.entries) {
             let modules = this.modules.get(pc);
             if (!modules) this.modules.set(pc, modules = new Set());
-            modules.add(words);
+            modules.add(module);
         }
     }
 
     /** Modules can share a function address, so only the module's own sites go. */
-    remove(entries: Uint32Array, words: Uint32Array): void {
-        for (const pc of entries) {
+    remove(module: TrapSites): void {
+        for (const pc of module.entries) {
             const modules = this.modules.get(pc);
-            if (modules?.delete(words) && !modules.size) this.modules.delete(pc);
+            if (modules?.delete(module) && !modules.size) this.modules.delete(pc);
         }
     }
 
     removeAll(pc: number): void { this.modules.delete(pc); }
     clear(): void { this.modules.clear(); }
 
-    at(entry: number, target: number): Site | undefined {
+    at({ entry, offset: target, index: number }: Trap): Site | undefined {
         let result: Site | undefined;
-        for (const words of this.modules.get(entry) ?? []) {
+        // The offset alone can be one of another function in the other module.
+        for (const { entries, first, words } of this.modules.get(entry) ?? []) {
+            if (entries[number - first] !== entry) continue;
             let lo = 0, hi = words[0];
             while (lo < hi) {
                 const mid = (lo + hi) >>> 1;

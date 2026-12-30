@@ -5,6 +5,8 @@ import type { BundlePeAot } from "./pe-aot-layer";
 import { WwtCompiler, type CodeWrites } from "./translator";
 import type { WwtMode } from "./mode";
 import type { WwtWallClock } from "./wall-clock";
+import type { HotCode } from "./hot-code";
+import type { HeatCpu } from "./heat-sampler";
 import { sha256Hex } from "../savestate/chunk-store";
 
 export const WWT_ABI11_SHA256 = "237826ea4025716121b8b89d7e976d3d847e9825caff7bccfe78c28415b6f113";
@@ -29,6 +31,8 @@ export interface WwtAbi {
 }
 
 export interface WwtPeImageBounds {
+    /** SHA-256 of the file. */
+    digest?: string;
     base: number;
     end: number;
     executableRanges?: readonly { start: number; end: number }[];
@@ -45,7 +49,7 @@ export interface WwtMachine {
     table: WebAssembly.Table;
     natives: WebAssembly.ModuleImports;
     readonly translationStats?: Readonly<{ compiled: number; relinked: number; compilerMs: number; installMs: number; wasmBytes: number; runtimePeDemand?: number }>;
-    linkedPeAot?(): { firstEntry: number; entries: number; sourcePages: number; codeWrites: CodeWrites }[];
+    linkedPeAot?(): { firstEntry: number; entries: number; sourcePages: number; codeWrites: CodeWrites; hot?: boolean }[];
     guestLimit: number;
     stopAddress: number;
     yieldAddress: number;
@@ -84,6 +88,9 @@ export interface WwtMachine {
         onStatus?: (status: PeAotStatus) => void, bundle?: BundlePeAot, allowCompile?: boolean | "background",
         skipSignal?: AbortSignal, inlineProfile?: Uint8Array<ArrayBuffer>, usualTargets?: Uint8Array<ArrayBuffer>): Promise<void>;
     recordCalls?(on: boolean): PeCallRecorder | undefined;
+    readonly hotCode?: HotCode;
+    startHotCode?(program: string, cpus: () => HeatCpu[]): void;
+    heatCpu?(cpu: number): HeatCpu;
     eflags(cpu: number): number;
     run(cpu: number, eip: number): number;
 }

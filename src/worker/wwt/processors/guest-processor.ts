@@ -64,6 +64,12 @@ export class GuestProcessor {
 
     /** Runs the thread that the main worker put into the CPU state, until it takes the processor back. */
     run(entry: number): void {
+        this.ints[this.control + P.IN_GUEST] = 1;
+        this.runFrom(entry);
+        this.ints[this.control + P.IN_GUEST] = 0;
+    }
+
+    private runFrom(entry: number): void {
         const { cpu, cpuFields, yieldAddress } = this.start;
         this.takeAnswer();
         const depthWord = (cpu + cpuFields.CALL_DEPTH) >>> 2, depth = this.words[depthWord];
@@ -75,7 +81,7 @@ export class GuestProcessor {
                 const trap = locateTrap(error);
                 if (!trap) return this.fail(error);
                 this.words[depthWord] = depth;
-                next = this.call(P.CALL_TRAP, trap.entry, trap.offset, 0) >>> 0;
+                next = this.call(P.CALL_TRAP, trap.entry, trap.offset, trap.index) >>> 0;
             }
             eip = next === yieldAddress ? this.words[this.control + P.NEXT] : next;
         }

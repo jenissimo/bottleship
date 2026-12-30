@@ -1,0 +1,318 @@
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import type { Heat, HeatSource } from "../../src/worker/wwt/heat-sampler";
+import { readHotList } from "../../src/worker/wwt/hot-list";
+import { BottleShipMachine } from "../../src/worker/wwt/machine";
+import { packMappedPe } from "../../src/worker/wwt/pe-aot";
+import type { PeAotCompileMessage, PeAotWorkerRequest } from "../../src/worker/wwt/pe-aot-compiler";
+import { hostRecordsHeat } from "../../src/worker/wwt/pe-aot-thread-count";
+import { WwtCompiler } from "../../src/worker/wwt/translator";
+import { WwtCpu } from "../../src/worker/wwt/cpu";
+import { installFakeOpfs } from "./fixtures/fake-opfs";
+import { minimalPe } from "./fixtures/minimal-pe";
+
+const artifact = await Bun.file(process.env.BS_WWT_TEST_COMPILER ?? new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url)).arrayBuffer();
+const translator = await WwtCompiler.fromBytes(artifact, "fast");
+const PROGRAM = "e".repeat(64), LIMIT = 4 << 20, STACK = 0x18000, POINTER = 0x20000, SIZE = 0x3000;
+const A = 0x100000, B = 0x110000, MAIN = A + 0x1000, ADD_3 = A + 0x1100, LOAD = A + 0x1200, COLD = A + 0x2000, ADD_5 = B + 0x1000;
+const dword = (value: number) => [value & 255, value >>> 8 & 255, value >>> 16 & 255, value >>> 24];
+/** EAX = 10 * (3 + 5), one of them from another image. */
+const LOOP = MAIN + 8, AFTER_ADD_3 = LOOP + 5, AFTER_ADD_5 = AFTER_ADD_3 + 6;
+const main = [0x56, 0xbe, ...dword(10), 0x31, 0xc0, 0xe8, ...dword(ADD_3 - AFTER_ADD_3), 0xff, 0x15, ...dword(POINTER), 0x4e, 0x75, LOOP - AFTER_ADD_5 - 3, 0x5e, 0xc3];
+const CODE: [number, number[]][] = [[MAIN, main], [ADD_3, [0x83, 0xc0, 3, 0xc3]], [LOAD, [0x8b, 0x01, 0xc3]], [COLD, [0xb8, ...dword(7), 0xc3]], [ADD_5, [0x83, 0xc0, 5, 0xc3]]];
+
+const requests: PeAotWorkerRequest[] = [];
+class TranslateHere {
+    onmessage: ((event: { data: PeAotCompileMessage }) => void) | null = null;
+    postMessage(request: PeAotWorkerRequest): void {
+        requests.push(request);
+        const wasm = "hot" in request ? translator.translateHot(request.hot, request.guestLimit)
+            : translator.translatePe(request.file, request.profile, request.guestLimit, false, false, request.codeWrites);
+        queueMicrotask(() => this.onmessage?.({ data: { type: "done", wasm } }));
+    }
+    terminate(): void {}
+}
+const builds = () => requests.splice(0).filter(request => "hot" in request).length;
+
+const navigatorBefore = Object.getOwnPropertyDescriptor(globalThis, "navigator"), workerBefore = globalThis.Worker;
+beforeEach(() => {
+    installFakeOpfs();
+    globalThis.Worker = TranslateHere as unknown as typeof Worker;
+    requests.length = 0;
+});
+afterEach(() => {
+    globalThis.Worker = workerBefore;
+    if (navigatorBefore) Object.defineProperty(globalThis, "navigator", navigatorBefore);
+    else Reflect.deleteProperty(globalThis, "navigator");
+});
+
+/** One start of the program: its image A, and B, which A calls through a pointer. */
+async function withStart(run: (program: Awaited<ReturnType<typeof start>>) => void | Promise<void>): Promise<void> {
+    const program = await start();
+    try { await run(program); } finally { program.machine.dispose(); }
+}
+
+async function start() {
+    const machine = new BottleShipMachine(await WwtCompiler.fromBytes(artifact, "fast"), LIMIT, 0x40000, 0);
+    await machine.init();
+    machine.canWriteCode = () => false;
+    const memory = new Uint8Array(machine.memory.buffer), view = new DataView(machine.memory.buffer), cpu = machine.newCpu();
+    for (const [at, code] of CODE) memory.set(code, at);
+    view.setUint32(POINTER, ADD_5, true);
+    const { GPR, PREEMPT_AT } = machine.abi.cpu;
+    const recording: { source?: HeatSource; found?: (heat: Heat) => void } = {};
+    machine.wallClock!.recordHeat = (source, found) => { Object.assign(recording, { source, found }); };
+    const settle = async () => { for (let i = 0; i < 5; i++) await machine.settlePeAotWrites(); };
+    const load = async (base: number, digest: string, entries: number[]) => {
+        await machine.loadPeAot(packMappedPe(memory.subarray(base, base + SIZE), minimalPe(0x1000), base), "image", pc => pc >= base + 0x1000 && pc < base + SIZE,
+            () => true, entries, { digest: digest.repeat(64), base, end: base + SIZE, executableRanges: [{ start: base + 0x1000, end: base + SIZE }] });
+        await settle();
+    };
+    let now = performance.now(), presents = 0;
+    return {
+        machine, memory, cpu, view, recording, settle,
+        loadA: () => load(A, "a", [MAIN, ADD_3, LOAD, COLD]),
+        loadB: () => load(B, "b", [ADD_5]),
+        startHotCode: () => machine.startHotCode(PROGRAM, () => [machine.heatCpu(cpu)]),
+        /** The program shows frames for some time. */
+        play(ms: number, frames = 10) {
+            for (let i = 0; i <= ms; i += 1000) machine.hotCode!.poll(now += 1000, presents += frames);
+        },
+        async find(rows: Partial<Record<keyof Heat, number[]>> = {}) {
+            const list = (values: number[] = []) => Uint32Array.from(values);
+            recording.found!({ looks: 100, running: list(rows.running ?? [MAIN, 20, ADD_3, 40, ADD_5, 40]), callers: list(rows.callers), stacked: list(rows.stacked ?? [AFTER_ADD_3, 40, AFTER_ADD_5, 40]),
+                resumed: list(rows.resumed), calls: list(rows.calls ?? [AFTER_ADD_5, ADD_5, 40]) });
+            await settle();
+        },
+        call(address: number, ecx = 0): number {
+            view.setUint32(STACK, machine.stopAddress, true);
+            view.setUint32(cpu + GPR + 4, ecx, true);
+            view.setUint32(cpu + GPR + 16, STACK, true);
+            view.setUint32(cpu + PREEMPT_AT, 0x70000000, true);
+            expect(machine.run(cpu, address)).toBe(machine.stopAddress);
+            return view.getUint32(cpu + GPR, true);
+        },
+        isHot: () => machine.linkedPeAot().some(module => module.hot),
+    };
+}
+
+test("the functions that a recording found run in one module, now and at the next start", async () => {
+    await withStart(async program => {
+        const { machine, recording } = program;
+        program.startHotCode();
+        await program.loadA();
+        await program.loadB();
+        const before = machine.lookup(MAIN), cold = machine.lookup(COLD);
+        expect(program.call(MAIN)).toBe(80);
+        // Still loading, or nothing to see.
+        program.play(10_000);
+        program.play(30_000, 0);
+        expect(recording.source).toBeUndefined();
+        program.play(5_000);
+        expect(recording.source!.code).toEqual([{ start: A + 0x1000, end: A + SIZE }, { start: B + 0x1000, end: B + SIZE }]);
+        const wanted = new Int32Array(machine.memory.buffer, recording.source!.wanted, 1);
+        expect(wanted[0]).toBe(1);
+        program.play(1000, 0);
+        expect(wanted[0]).toBe(0);
+        expect(builds()).toBe(0);
+        await program.find();
+        expect(builds()).toBe(1);
+        expect(program.isHot()).toBe(true);
+        for (const entry of [MAIN, ADD_3, ADD_5]) expect(machine.lookup(entry)).toBeGreaterThan(Math.max(before, cold));
+        expect(machine.lookup(COLD)).toBe(cold);
+        expect([program.call(MAIN), program.call(COLD), program.call(ADD_5)]).toEqual([80, 7, 12]);
+        // The next one comes later, and the one after it later still.
+        for (const [quiet, rest] of [[280_000, 40_000], [560_000, 80_000]] as const) {
+            Object.assign(recording, { source: undefined });
+            program.play(quiet);
+            expect(recording.source).toBeUndefined();
+            program.play(rest);
+            expect(recording.source).toBeDefined();
+            await program.find();
+            expect(builds()).toBe(0);
+        }
+    });
+    await withStart(async program => {
+        program.startHotCode();
+        await program.loadA();
+        expect(program.isHot()).toBe(false);
+        await program.loadB();
+        expect([program.isHot(), builds()]).toEqual([true, 0]);
+        expect(program.call(MAIN)).toBe(80);
+        // The same functions again, with other shares: nothing to gain.
+        program.play(30_000);
+        await program.find({ running: [MAIN, 50, ADD_3, 10, ADD_5, 40] });
+        expect(builds()).toBe(0);
+        expect(program.call(MAIN)).toBe(80);
+    });
+    const options = globalThis as { __wwtPeUsualTargets?: unknown };
+    try {
+        // Meanwhile this call mostly went to another function.
+        options.__wwtPeUsualTargets = { images: { ["a".repeat(64)]: [[AFTER_ADD_5 - A, COLD - A]] } };
+        await withStart(async program => {
+            program.startHotCode();
+            await program.loadA();
+            await program.loadB();
+            const slot = program.machine.lookup(MAIN);
+            program.play(30_000);
+            await program.find();
+            expect(builds()).toBe(1);
+            expect(program.machine.lookup(MAIN)).toBeGreaterThan(slot);
+            expect(program.call(MAIN)).toBe(80);
+        });
+    } finally { Reflect.deleteProperty(options, "__wwtPeUsualTargets"); }
+    await withStart(async program => {
+        program.startHotCode();
+        await program.loadA();
+        await program.loadB();
+        // Another part of the game.
+        program.play(30_000);
+        const slot = program.machine.lookup(MAIN);
+        await program.find({ running: [COLD, 90, MAIN, 10] });
+        expect([program.isHot(), builds()]).toEqual([true, 1]);
+        expect(program.machine.lookup(MAIN)).toBeGreaterThan(slot);
+        expect([program.call(MAIN), program.call(COLD)]).toEqual([80, 7]);
+        expect(program.machine.linkedPeAot().filter(module => module.hot).length).toBe(1);
+        expect((await readHotList(PROGRAM))!.functions.length / 3).toBe(4);
+    });
+}, 60_000);
+
+test("an image that did not come this time is left out, until it comes", async () => {
+    await withStart(async program => {
+        program.startHotCode();
+        await program.loadA();
+        await program.loadB();
+        program.play(30_000);
+        await program.find();
+        expect(builds()).toBe(1);
+    });
+    await withStart(async program => {
+        const { machine } = program;
+        program.startHotCode();
+        await program.loadA();
+        expect(program.isHot()).toBe(false);
+        program.play(30_000);
+        await program.settle();
+        expect([program.isHot(), builds()]).toEqual([true, 1]);
+        const partly = machine.lookup(MAIN);
+        await program.loadB();
+        expect([program.isHot(), builds()]).toEqual([true, 0]);
+        expect(machine.lookup(MAIN)).toBeGreaterThan(partly);
+        expect(program.call(MAIN)).toBe(80);
+    });
+}, 60_000);
+
+test("an image that changes takes the module with it, and the other images are as before", async () => {
+    await withStart(async program => {
+        const { machine, memory } = program;
+        program.startHotCode();
+        await program.loadA();
+        await program.loadB();
+        const slots = [MAIN, ADD_3, ADD_5].map(entry => machine.lookup(entry));
+        program.play(30_000);
+        await program.find();
+        expect(program.isHot()).toBe(true);
+        // A page of B that no hot function is on.
+        machine.invalidateTranslationPages((B + 0x2000) >>> 12, (B + 0x2000 >>> 12) + 1);
+        memory[ADD_5 + 2] = 6;
+        expect(program.isHot()).toBe(false);
+        expect([MAIN, ADD_3].map(entry => machine.lookup(entry))).toEqual(slots.slice(0, 2));
+        expect(machine.lookup(ADD_5)).toBe(0);
+        expect(program.call(MAIN)).toBe(90);
+
+        // The image comes back with its old code, and the module with it.
+        memory[ADD_5 + 2] = 5;
+        machine.invalidateTranslationPages(B >>> 12, (B + SIZE) >>> 12);
+        await program.loadB();
+        expect([program.isHot(), builds()]).toEqual([true, 1]);
+        expect(program.call(MAIN)).toBe(80);
+        // Everything goes: no entry may lead to a module that is gone.
+        machine.invalidateTranslationPages(0, LIMIT >>> 12);
+        expect([MAIN, ADD_3, ADD_5].map(entry => machine.lookup(entry))).toEqual([0, 0, 0]);
+        expect(program.call(MAIN)).toBe(80);
+    });
+}, 60_000);
+
+test("a trap is looked up in the module that it happened in", async () => {
+    await withStart(async program => {
+        const { machine, cpu } = program, modules: { module: WebAssembly.Module; firstSlot: number; slotCount: number }[] = [];
+        if (!machine.compiler.memTraps) return;
+        machine.onLink = code => { modules.push(code); };
+        program.startHotCode();
+        await program.loadA();
+        await program.loadB();
+        const slots = [machine.lookup(LOAD)];
+        program.play(30_000);
+        await program.find({ running: [LOAD, 100] });
+        slots.push(machine.lookup(LOAD));
+        const traps = slots.map(slot => {
+            const { module } = modules.find(({ firstSlot, slotCount }) => slot >= firstSlot && slot < firstSlot + slotCount)!;
+            const words = new Uint32Array(WebAssembly.Module.customSections(module, machine.abi.traps_section!)[0]!);
+            const at = words.findIndex((word, i) => i % 4 === 2 && word === LOAD);
+            return { entry: LOAD, offset: words[at - 1]!, index: Number(machine.table.get(slot)!.name) };
+        });
+        program.view.setUint32(cpu + machine.abi.cpu.GPR + 4, 0xfffff000, true);
+        const fault = { code: machine.abi.fault.ACCESS_VIOLATION, eip: LOAD, address: 0xfffff000 };
+        for (const trap of traps) expect(machine.trapFault(cpu, trap)).toEqual(fault);
+        expect(machine.trapFault(cpu, { ...traps[1]!, offset: traps[0]!.offset })).toBeUndefined();
+        // The other image is not in the module.
+        machine.invalidateTranslationPages(B >>> 12, (B >>> 12) + 3);
+        expect(program.isHot()).toBe(true);
+    });
+}, 60_000);
+
+test("a recording that new code interrupts starts again, and one that the program outlives is dropped", async () => {
+    await withStart(async program => {
+        const { recording, machine } = program;
+        program.startHotCode();
+        await program.loadA();
+        program.play(30_000);
+        expect(recording.source!.code.length).toBe(1);
+        await program.loadB();
+        expect(recording.source).toBeUndefined();
+        program.play(30_000);
+        expect(recording.source!.code.length).toBe(2);
+        machine.endProgram();
+        expect(recording.source).toBeUndefined();
+        expect(machine.hotCode).toBeUndefined();
+    });
+}, 60_000);
+
+test("the CPU counts as running translated code only while it does", async () => {
+    await withStart(async program => {
+        const { machine, memory, cpu, view } = program, elsewhere = 0x30000;
+        await program.loadA();
+        const [[address, value]] = machine.heatCpu(cpu).runs, running = () => view.getUint32(address!, true) === value;
+        const seen: [string, boolean][] = [], translate = machine.onMiss;
+        machine.onMiss = (at, pc) => { seen.push(["miss", running()]); return translate.call(machine, at, pc); };
+        machine.onFault = () => { seen.push(["fault", running()]); return elsewhere + 1; };
+        expect(running()).toBe(false);
+        // int3; ret
+        memory.set([0xcc, 0xc3], elsewhere);
+        view.setUint32(POINTER, elsewhere, true);
+        expect(program.call(MAIN)).toBe(30);
+        expect(seen.filter(([what]) => what === "fault").length).toBe(10);
+        expect(seen.filter(([what]) => what === "miss").length).toBeGreaterThan(0);
+        expect(seen.filter(([, ran]) => ran)).toEqual([]);
+        expect(running()).toBe(false);
+    });
+}, 60_000);
+
+test("strong hosts record, a switch decides for any host, and only the program itself starts it", async () => {
+    const host = (processors: unknown, memoryGB?: unknown) => hostRecordsHeat({ sharedMemory: true, processors, memoryGB });
+    expect([host(4), host(16, 8), host(3), host(undefined), host(8, 2), host(8, 4)]).toEqual([true, true, false, false, false, true]);
+    const options = globalThis as { __wwtHotModule?: boolean };
+    const register = async (name: string, processors: number, setting?: boolean) => {
+        Object.assign(navigator, { hardwareConcurrency: processors });
+        options.__wwtHotModule = setting;
+        const started: string[] = [];
+        const machine = { wallClock: {}, startHotCode: (program: string) => { started.push(program); }, loadPeAot: async () => {} };
+        const cpu: WwtCpu = Object.assign(Object.create(WwtCpu.prototype), { machine, mem8: new Uint8Array(0x20000), peImages: [], peAotGeneration: 0,
+            moduleRanges: [{ start: 0x11000, end: 0x13000, writable: false }] });
+        await cpu.registerPeImage(name, 0x10000, SIZE, minimalPe(0x1000));
+        return started.length;
+    };
+    try {
+        expect([await register("game.exe", 8), await register("game.exe", 2), await register("game.exe", 2, true), await register("game.exe", 8, false), await register("engine.DLL", 8)])
+            .toEqual([1, 0, 1, 0, 0]);
+    } finally { Reflect.deleteProperty(options, "__wwtHotModule"); }
+});
