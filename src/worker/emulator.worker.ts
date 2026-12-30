@@ -83,6 +83,7 @@ execHealth.setSinks((hint) => self.postMessage(hint), (snapshot) => {
 });
 setChildBootContext(() => ({
   jitMode: hostJitMode,
+  appleMobile: onAppleMobile(),
   jitReason: execHealth.getPolicyReason(),
   cpuBackend,
   wwtMode: activeWwtMode,
@@ -215,6 +216,7 @@ import { layerSavesId, nameList } from "@bottleship/formats/wgb/content-layers";
 import { MAX_WGB_ENTRYPOINT_BYTES } from "@bottleship/formats/wgb/limits";
 import { WgbLoader, buildRomIndex, readBundleHotCode, readBundleShaders, readEntrypointBytes, type WgbManifest, type WgbWriteFileSpec } from "./runtime/filesystem/wgb-loader";
 import { parseWwtMode, resolveWwtMode, type WwtMode } from "./wwt/mode";
+import { noteAppleMobile, onAppleMobile } from "./wwt/pe-aot-thread-count";
 import { processorsAreLeftToHost, resolveWwtProcessors } from "./wwt/processors/processor-count";
 import { noteProcessorCrash } from "./wwt/processors/processor-crashes";
 import { WgbCache } from "./runtime/filesystem/wgb-cache";
@@ -3923,6 +3925,7 @@ const handleWorkerMessage = (event: MessageEvent): void => {
     self.requestAnimationFrame = childFrameClock.request;
     self.cancelAnimationFrame = childFrameClock.cancel;
     if (isHostJitMode(childBoot.jitMode)) hostJitMode = childBoot.jitMode;
+    noteAppleMobile(childBoot.appleMobile === true);
     if (import.meta.env.VITE_WWT_EXPERIMENT === "1" && childBoot.cpuBackend === "wwt") cpuBackend = "wwt";
     execHealth.setPolicy(hostJitMode, childBoot.jitReason ?? "default");
     if (childBoot.config) EmulatorConfig.getInstance().restoreForChild(childBoot.config);
@@ -4000,6 +4003,11 @@ const handleWorkerMessage = (event: MessageEvent): void => {
       requestedWwtMemory = message.memory ?? requestedWwtMemory;
       requestedWwtLinkage = message.linkage;
     }
+    return;
+  }
+
+  if (message?.type === "set_apple_mobile") {
+    noteAppleMobile(message.told === true);
     return;
   }
 

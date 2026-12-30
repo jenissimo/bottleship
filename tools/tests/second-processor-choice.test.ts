@@ -143,9 +143,9 @@ describe("the number of processors", () => {
     });
 
     test("is one on a small host, unless the bundle asks for two", async () => {
-        const hosts = [1, 4, 5, 6, undefined].map(hostProcessors => ({ ...large, hostProcessors }));
-        expect(await Promise.all(hosts.map(host => resolve(undefined, host)))).toEqual([1, 1, 1, 2, 1]);
-        expect(await Promise.all(hosts.map(host => resolve(2, host)))).toEqual([2, 2, 2, 2, 2]);
+        const hosts = [1, 2, 4, 5, 6, undefined].map(hostProcessors => ({ ...large, hostProcessors }));
+        expect(await Promise.all(hosts.map(host => resolve(undefined, host)))).toEqual([1, 1, 1, 1, 2, 1]);
+        expect(await Promise.all(hosts.map(host => resolve(2, host)))).toEqual([2, 2, 2, 2, 2, 2]);
     });
 
     test("is one for a game that crashed with two, unless the bundle asks for two", async () => {

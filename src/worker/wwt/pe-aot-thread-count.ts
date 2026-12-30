@@ -1,3 +1,5 @@
+import { isAppleMobile } from "../../utils/apple-mobile";
+
 export interface PeAotHost {
     /** Several workers can use one WebAssembly memory. */
     sharedMemory: boolean;
@@ -28,7 +30,13 @@ const FEWEST_TO_IMPROVE = 4;
 const processorCount = (reported: unknown) => Number.isInteger(reported) ? reported as number : 1;
 const hasLittleMemory = (reported: unknown) => typeof reported === "number" && reported < FEWEST_GB;
 
-type HostNavigator = { hardwareConcurrency?: unknown; deviceMemory?: unknown; userAgent?: string };
+type HostNavigator = { hardwareConcurrency?: unknown; deviceMemory?: unknown; userAgent?: string; maxTouchPoints?: number };
+
+// @transient(what the page says about the device, applies to every session in this worker by design)
+let pageIsOnAppleMobile = false;
+/** The page knows an iPad, this worker does not (see isAppleMobile). */
+export function noteAppleMobile(told: boolean): void { pageIsOnAppleMobile = told; }
+export const onAppleMobile = () => pageIsOnAppleMobile;
 
 /** How much of the processor the translations get that only make the next start faster. */
 export interface PeAotRefreshPace {
@@ -39,12 +47,12 @@ export interface PeAotRefreshPace {
 }
 
 export function peAotHost(navigator: HostNavigator = globalThis.navigator ?? {}): PeAotHost {
-    const { hardwareConcurrency, deviceMemory, userAgent = "" } = navigator;
+    const { hardwareConcurrency, deviceMemory } = navigator;
     return {
         sharedMemory: typeof SharedArrayBuffer !== "undefined" && globalThis.crossOriginIsolated !== false,
         processors: hardwareConcurrency,
         // Safari does not report it, and iOS closes a page that takes too much.
-        memoryGB: deviceMemory ?? (/iPhone|iPad|iPod/.test(userAgent) ? 1 : undefined),
+        memoryGB: deviceMemory ?? (pageIsOnAppleMobile || isAppleMobile(navigator) ? 1 : undefined),
     };
 }
 
