@@ -210,7 +210,8 @@ function drawState(ctx: Parameters<ThunkImplementation>[0], mem: Uint8Array, arg
         gdi.bitBlt(work, 0, 0, width, height, hdc, x, y, SRCCOPY);
         gdi.setTextColor(work, gdi.getTextColor(hdc));
         gdi.setBkColor(work, gdi.getBkColor(hdc));
-        gdi.setBkMode(work, gdi.getBkMode(hdc));
+        // Zero, which GetBkMode does not tell, leaves text without a background.
+        gdi.setBkMode(work, gdi.hdcStates.get(hdc)!.bkMode);
     }
     return callImageProc(ctx, proc, [work, lData, wData, width, height], 40, 'DrawState', finish, () => gdi.releaseDC(work));
 }

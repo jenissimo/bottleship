@@ -6,7 +6,7 @@ import { SystemResourceProvider } from "../../core/resources/system-resource-pro
 import { System } from "../../core/system";
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { gammaService } from "../../core/gamma-service";
-import { resolveBitmapRgba, bitmapPixelsPopulated, writeBackDibSectionRect, writeDibSectionPixel } from './bitmap-resolve';
+import { resolveBitmapRgba, bitmapPixelsPopulated, writeBackDibSectionRect, fillDibSectionRect } from './bitmap-resolve';
 import { asArrayBufferView } from '../../../dom-buffer';
 import { pickDefined, type FieldPolicy } from '../../savestate/participant';
 // Sibling GDI modules take this GDIContext as their `gdi` host and operate on
@@ -22,8 +22,10 @@ import {
     cssToColor as cssToColorImpl,
     getObject as getObjectImpl,
     deleteObject as deleteObjectImpl,
+    letGoOfObject,
+    letGoOfObjects,
     createSolidBrush as createSolidBrushImpl,
-    createPatternBrush as createPatternBrushImpl,
+    createBrush as createBrushImpl,
     createCompatibleBitmap as createCompatibleBitmapImpl,
     createPen as createPenImpl,
     getSelectedFontFace as getSelectedFontFaceImpl,
@@ -31,7 +33,8 @@ import {
     getSelectedFontCharset as getSelectedFontCharsetImpl,
     getFontCss as getFontCssImpl,
 } from './gdi-objects';
-import { strokePolyline as strokePolylineImpl, lineTo as lineToImpl } from './gdi-lines';
+import { CanvasDrawing, brushOf } from './drawing-context';
+import { R2_COPYPEN, paint, paintOf, type Brush, type DrawingAttributes } from '../../winapi/gdi32/device-context';
 import { textOut as textOutImpl, drawText as drawTextImpl, type DrawTextLayout } from './gdi-text';
 import { bitBlt as bitBltImpl, stretchBlt as stretchBltImpl } from './gdi-blit';
 import {
@@ -47,6 +50,7 @@ import {
     forEachClipRect,
     intersectClipRegionRect,
     makeClipRegion,
+    normalizeClipRegion,
     offsetClipRegion,
 } from './dc-clip';
 // A paint DC's clip IS the window's update region (Win32: BeginPaint hands back a DC
@@ -54,10 +58,14 @@ import {
 // so it is read from there rather than duplicated here.
 import { getWindowUpdateQuads } from '../user32/paint-region';
 
+const BKMODE_OPAQUE = 2;
+
 export interface GDIObject {
     handle: number;
     type: 'BRUSH' | 'PEN' | 'BITMAP' | 'FONT';
     data: any; // Context-dependent data (e.g. CSS color string or font string)
+    /** By DeleteObject, while a DC still has it. */
+    deleted?: boolean;
     escapement?: number; // For FONT: rotation angle in tenths of degrees
     fontSize?: number; // For FONT: cached font size to avoid regex parsing
     // For PEN: LOGPEN fields. `data` stays the CSS colour (SelectObject copies it into
@@ -65,6 +73,7 @@ export interface GDIObject {
     penStyle?: number;
     penWidth?: number;
     penColor?: number;
+    penDashes?: readonly number[];
     // For FONT: raw LOGFONT fields preserved so GetObjectA/W can round-trip them.
     lfHeight?: number;
     lfWidth?: number;
@@ -133,12 +142,14 @@ interface SavedDcState {
     textAlign: number;
     posX: number;
     posY: number;
+    drawing?: DrawingAttributes;
 }
 
 export interface DcState {
     brushColor: string;
     textColor: string;
     textColorValue: number;
+    /** 0 before the first SetBkMode, which is OPAQUE for everything but text: that has no background until it is asked for. */
     bkMode: number;
     bkColor: string;
     font: string;
@@ -176,12 +187,14 @@ export interface DcState {
     clip?: DcClipState;
     /** SaveDC levels, innermost last (see saveDcState). */
     saved?: SavedDcState[];
+    /** Absent while they are the defaults. */
+    drawing?: DrawingAttributes;
 }
 
 export const GDI_OBJECT_FIELDS = {
     handle: 'save', type: 'save', data: 'save', escapement: 'save', fontSize: 'save', penStyle: 'save', penWidth: 'save',
     penColor: 'save', lfHeight: 'save', lfWidth: 'save', lfWeight: 'save', lfItalic: 'save', lfQuality: 'save',
-    lfCharSet: 'save', faceName: 'save',
+    lfCharSet: 'save', faceName: 'save', penDashes: 'save', deleted: 'save',
 } as const satisfies Record<keyof GDIObject, FieldPolicy>;
 
 export const DC_STATE_FIELDS = {
@@ -190,12 +203,13 @@ export const DC_STATE_FIELDS = {
     appliedFillStyle: 'derive', hBrush: 'save', hPen: 'save', hFont: 'save', hBitmap: 'save', cachedImageData: 'derive',
     cachedPixels32: 'derive', imageDataDirty: 'derive', dirty: 'save', dirtyRect: 'save', windowBlit: 'save', hwnd: 'save',
     pristine: 'save', surfaceSeeded: 'save', skipOverlayFlush: 'save', paintDc: 'save', clip: 'save', saved: 'save',
+    drawing: 'save',
 } as const satisfies Record<keyof DcState, FieldPolicy>;
 
 export const SAVED_DC_FIELDS = {
     clip: 'save', hBrush: 'save', hPen: 'save', hFont: 'save', hBitmap: 'save', brushColor: 'save', textColor: 'save',
     textColorValue: 'save', bkMode: 'save', bkColor: 'save', font: 'save', fontSize: 'save', fontQuality: 'save',
-    textEscapement: 'save', textAlign: 'save', posX: 'save', posY: 'save',
+    textEscapement: 'save', textAlign: 'save', posX: 'save', posY: 'save', drawing: 'save',
 } as const satisfies Record<keyof SavedDcState, FieldPolicy>;
 
 export interface SavedCanvas { width: number; height: number; pixels: Uint8Array }
@@ -234,6 +248,7 @@ function savedDcState(st: DcState) {
         ...(st.dirtyRect ? { dirtyRect: { ...st.dirtyRect } } : {}),
         ...(st.windowBlit ? { windowBlit: { ...st.windowBlit } } : {}),
         ...(st.clip ? { clip: copyClip(st.clip) } : {}),
+        ...(st.drawing ? { drawing: { ...st.drawing } } : {}),
         ...(st.saved ? { saved: st.saved.map(l => ({ ...pickDefined(l, SAVED_DC_FIELDS), clip: l.clip ? { ...l.clip, rects: [...l.clip.rects] } : null })) } : {}),
     };
 }
@@ -877,7 +892,7 @@ export class GDIContext {
             brushColor: '#FFFFFF',
             textColor: '#000000',
             textColorValue: 0,
-            bkMode: 1, // TRANSPARENT for overlay, OPAQUE for screen
+            bkMode: 0,
             bkColor: '#FFFFFF',
             font: '16px sans-serif',
             fontSize: 16,
@@ -923,7 +938,7 @@ export class GDIContext {
             brushColor: '#FFFFFF',
             textColor: '#000000',
             textColorValue: 0,
-            bkMode: 1, // TRANSPARENT (1) for overlay
+            bkMode: 0,
             bkColor: '#FFFFFF',
             font: '16px sans-serif',
             fontSize: 16,
@@ -974,7 +989,7 @@ export class GDIContext {
             brushColor: '#FFFFFF',
             textColor: '#000000',
             textColorValue: 0,
-            bkMode: 1, // TRANSPARENT
+            bkMode: 0,
             bkColor: '#FFFFFF',
             font: '16px sans-serif',
             fontSize: 16,
@@ -997,9 +1012,18 @@ export class GDIContext {
     }
 
     releaseDC(hdc: number): boolean {
-        this.hdcStates.delete(hdc);
+        this.dropState(hdc);
         dcTeardownHooks.forEach((fn) => fn(hdc));
         return this.contexts.delete(hdc);
+    }
+
+    /** The DC ends, and with it the objects that were deleted while it had them. */
+    private dropState(hdc: number): void {
+        const state = this.hdcStates.get(hdc);
+        if (!state) return;
+        this.hdcStates.delete(hdc);
+        letGoOfObjects(this, state);
+        state.saved?.forEach(level => letGoOfObjects(this, level));
     }
 
     /** Memory DC sized for HWND client-area painting (BeginPaint / GetDC). */
@@ -1027,7 +1051,7 @@ export class GDIContext {
             brushColor: '#FFFFFF',
             textColor: '#000000',
             textColorValue: 0,
-            bkMode: 1,
+            bkMode: 0,
             bkColor: '#FFFFFF',
             font: '16px sans-serif',
             fontSize: 16,
@@ -1103,7 +1127,8 @@ export class GDIContext {
         // No update region is our own artifact (a directly posted WM_PAINT); it means
         // "repaint everything", which is an unbounded clip, not an empty one.
         if (quads.length === 0) return;
-        this.setClipRegion(hdc, makeClipRegion(quads));
+        // What two rectangles share must not be drawn twice, which would undo an XOR.
+        this.setClipRegion(hdc, normalizeClipRegion(makeClipRegion(quads)));
     }
 
     // --- Clip region (see dc-clip.ts) -------------------------------------------------
@@ -1171,6 +1196,7 @@ export class GDIContext {
             font: state.font, fontSize: state.fontSize, fontQuality: state.fontQuality,
             textEscapement: state.textEscapement, textAlign: state.textAlign,
             posX: pos.x, posY: pos.y,
+            drawing: state.drawing && { ...state.drawing },
         });
         return stack.length;
     }
@@ -1190,8 +1216,7 @@ export class GDIContext {
         if (!state || !stack || stack.length === 0) return false;
         const target = level < 0 ? stack.length + level : level - 1;
         if (target < 0 || target >= stack.length) return false;
-        const saved = stack[target];
-        stack.length = target;
+        const saved = stack[target], left = stack.splice(target);
 
         if (state.clip) state.clip.region = saved.clip;
         else if (saved.clip) state.clip = { region: saved.clip };
@@ -1211,11 +1236,13 @@ export class GDIContext {
         state.fontQuality = saved.fontQuality;
         state.textEscapement = saved.textEscapement;
         state.textAlign = saved.textAlign;
+        state.drawing = saved.drawing;
         // The canvas still carries the font/fill of the state being discarded; clearing the
         // "already applied" markers is what makes the next primitive re-apply these.
         state.appliedFont = '';
         state.appliedFillStyle = '';
         this.setCurrentPosition(hdc, saved.posX, saved.posY);
+        for (const level of left) letGoOfObjects(this, level);
         return true;
     }
 
@@ -1494,9 +1521,8 @@ export class GDIContext {
         return !!this.hdcStates.get(hdc)?.windowBlit;
     }
 
-    /** True while some DC has this bitmap selected. Win32 FAILS DeleteObject on such a
-     *  bitmap and keeps it alive; the cached bitmap DC itself does not count (its own
-     *  hBitmap stays 0) or nothing would ever be deletable. */
+    /** True while some DC has this bitmap selected. The cached bitmap DC itself does not
+     *  count: its own hBitmap stays 0. */
     isBitmapSelected(hbitmap: number): boolean {
         for (const state of this.hdcStates.values()) {
             if (state.hBitmap === hbitmap) return true;
@@ -1805,7 +1831,7 @@ export class GDIContext {
             brushColor: '#FFFFFF',
             textColor: '#000000',
             textColorValue: 0,
-            bkMode: 1, // TRANSPARENT
+            bkMode: 0,
             bkColor: '#FFFFFF',
             font: '16px sans-serif',
             fontSize: 16,
@@ -1852,7 +1878,7 @@ export class GDIContext {
         const isMemoryDC = ctx.canvas !== this.screenCanvas && ctx.canvas !== this.overlayCanvas;
 
         if (isMemoryDC) {
-            this.hdcStates.delete(hdc);
+            this.dropState(hdc);
             this.hdcCurrentPos.delete(hdc);
             this.contexts.delete(hdc);
             dcTeardownHooks.forEach((fn) => fn(hdc));
@@ -1994,7 +2020,7 @@ export class GDIContext {
         }
 
         const requested = color & 0x00FFFFFF;
-        const stored = writeDibSectionPixel(state.hBitmap, x, y, requested & 0xFF, (requested >>> 8) & 0xFF, requested >>> 16);
+        const stored = fillDibSectionRect(state.hBitmap, x, y, x + 1, y + 1, requested & 0xFF, (requested >>> 8) & 0xFF, requested >>> 16);
         const set = stored ?? requested;
 
         if (ctx === this.overlayCtx) this.setOverlayDirty(true);
@@ -2084,8 +2110,8 @@ export class GDIContext {
         return createSolidBrushImpl(this, color);
     }
 
-    createPatternBrush(hBitmap: number): number {
-        return createPatternBrushImpl(this, hBitmap);
+    createBrush(brush: Brush, sourceBitmap: number): number {
+        return createBrushImpl(this, brush, sourceBitmap);
     }
 
     createCompatibleBitmap(hdc: number, cx: number, cy: number): number {
@@ -2093,6 +2119,11 @@ export class GDIContext {
     }
 
     selectObject(hdc: number, hgdiobj: number): number {
+        const previous = this.replaceObject(hdc, hgdiobj);
+        return previous === hgdiobj ? previous : letGoOfObject(this, previous);
+    }
+
+    private replaceObject(hdc: number, hgdiobj: number): number {
         // Selecting an object needs the DC, not its pixels.
         const ctx = this.contexts.peek(hdc);
         if (!ctx) {
@@ -2241,6 +2272,7 @@ export class GDIContext {
         if (obj.type === 'PEN') {
             previousHandle = state.hPen;
             state.hPen = hgdiobj;
+            if (state.drawing) state.drawing.dashPhase = 0;
             ctx.strokeStyle = obj.data;
             return previousHandle;
         }
@@ -2264,17 +2296,8 @@ export class GDIContext {
         return 0;
     }
 
-    createPen(style: number, width: number, color: number): number {
-        return createPenImpl(this, style, width, color);
-    }
-
-    /** Stroke a flat x,y,... point list with hdc's pen (LineTo/Polyline/Rectangle border). */
-    strokePolyline(hdc: number, pts: readonly number[], closed = false): boolean {
-        return strokePolylineImpl(this, hdc, pts, closed);
-    }
-
-    lineTo(hdc: number, x: number, y: number): boolean {
-        return lineToImpl(this, hdc, x, y);
+    createPen(style: number, width: number, color: number, dashes?: readonly number[]): number {
+        return createPenImpl(this, style, width, color, dashes);
     }
 
     /** Realised charset of the font selected into hdc (GetTextCharsetInfo). */
@@ -2304,6 +2327,13 @@ export class GDIContext {
             return false;
         }
 
+        const brush = color === undefined ? brushOf(this, state.hBrush, state.drawing) : undefined;
+        if (brush && ('picture' in brush || brush.hatch !== undefined)) {
+            const drawing = new CanvasDrawing(this).at(hdc)!;
+            paint(drawing, [left, top, right, bottom], paintOf(drawing, brush, true), R2_COPYPEN);
+            return true;
+        }
+
         // Mark overlay as dirty if we're drawing to it
         const isOverlay = ctx === this.overlayCtx;
         if (isOverlay) {
@@ -2311,25 +2341,10 @@ export class GDIContext {
             Logger.verbose(LogCategory.GDI32, `fillRect: Drawing to overlay canvas, marked dirty. Rect: (${left}, ${top}) ${right-left}x${bottom-top}`);
         }
 
-        // Resolve current brush style (solid or bitmap pattern).
-        let fillStyle: string | CanvasPattern = color ?? state.brushColor;
-        let patternTile: OffscreenCanvas | null = null;
-        const brushObj = this.isStockObject(state.hBrush)
-            ? this.getStockObject(state.hBrush)
-            : (this.objects.get(state.hBrush) ?? null);
-        if (color === undefined && brushObj && brushObj.type === 'BRUSH') {
-            if (typeof brushObj.data === 'string') {
-                fillStyle = brushObj.data;
-            } else if (brushObj.data && brushObj.data.kind === 'pattern' && brushObj.data.tileCanvas) {
-                patternTile = brushObj.data.tileCanvas as OffscreenCanvas;
-                const pattern = ctx.createPattern(patternTile, 'repeat');
-                if (pattern) {
-                    fillStyle = pattern;
-                }
-            }
-        }
+        // The null brush, and what is no brush, leave the color of the last one, which can be "transparent".
+        const fillStyle = color ?? (brush ? this.colorToCss(brush.color) : state.brushColor);
         ctx.fillStyle = fillStyle;
-        state.appliedFillStyle = typeof fillStyle === 'string' ? fillStyle : '__pattern__';
+        state.appliedFillStyle = fillStyle;
 
         const w = right - left;
         const h = bottom - top;
@@ -2355,12 +2370,7 @@ export class GDIContext {
         if (linkedBitmap) {
             const bitmapCtx = linkedBitmap.getContext('2d');
             if (bitmapCtx) {
-                if (patternTile) {
-                    const bitmapPattern = bitmapCtx.createPattern(patternTile, 'repeat');
-                    bitmapCtx.fillStyle = bitmapPattern ?? '#000000';
-                } else {
-                    bitmapCtx.fillStyle = fillStyle as string;
-                }
+                bitmapCtx.fillStyle = fillStyle;
                 const mirrorClipped = this.beginClipOn(hdc, bitmapCtx);
                 bitmapCtx.fillRect(left, top, w, h);
                 if (mirrorClipped) bitmapCtx.restore();
@@ -2417,7 +2427,7 @@ export class GDIContext {
 
     setBkMode(hdc: number, mode: number): number {
         const state = this.ensureState(hdc);
-        const previous = state.bkMode;
+        const previous = state.bkMode || BKMODE_OPAQUE;
         state.bkMode = mode;
         return previous;
     }
@@ -2442,7 +2452,7 @@ export class GDIContext {
 
     getBkMode(hdc: number): number {
         if (!this.contexts.has(hdc)) return 0;
-        return this.ensureState(hdc).bkMode;
+        return this.ensureState(hdc).bkMode || BKMODE_OPAQUE;
     }
 
     textOut(hdc: number, x: number, y: number, text: string): boolean {
@@ -2457,31 +2467,7 @@ export class GDIContext {
         return getGlyphOutlineImpl(this, hdc, char, uFormat, scale);
     }
 
-    private ensureState(hdc: number): {
-        brushColor: string;
-        textColor: string;
-        textColorValue: number;
-        bkMode: number;
-        bkColor: string;
-        font: string;
-        fontSize: number;
-        fontQuality: number;
-        textEscapement: number;
-        textAlign: number;
-        appliedFont: string;
-        appliedFillStyle: string;
-        hBrush: number;
-        hPen: number;
-        hFont: number;
-        hBitmap: number;
-        cachedImageData?: ImageData;
-        imageDataDirty: boolean;
-        dirty: boolean;
-        dirtyRect: { x1: number, y1: number, x2: number, y2: number } | null;
-        windowBlit?: { absX: number; absY: number; width: number; height: number };
-        pristine?: boolean;
-        skipOverlayFlush?: boolean;
-    } {
+    private ensureState(hdc: number): DcState {
         let state = this.hdcStates.get(hdc);
         if (!state) {
             // Default stock objects: WHITE_BRUSH, BLACK_PEN, SYSTEM_FONT
@@ -2493,7 +2479,7 @@ export class GDIContext {
                 brushColor: '#FFFFFF',
                 textColor: '#000000',
                 textColorValue: 0,
-                bkMode: 1,
+                bkMode: 0,
                 bkColor: '#FFFFFF',
                 font: '16px sans-serif',
                 fontSize: 16,
@@ -2704,8 +2690,7 @@ export class GDIContext {
         // of the image: settle every deferred mirror first.
         for (const hdc of [...this.contexts.stale.keys()]) this.materializeDibSection(hdc);
         const objects = [...this.objects.values()].map(o => {
-            const data = o.data as { tileCanvas?: unknown } | null;
-            if (data && typeof data === 'object' && 'tileCanvas' in data) throw new Error('gdi32: pattern brushes are not part of a v1 savestate');
+            if ((o.data as { kind?: string } | null)?.kind === 'pattern') throw new Error('gdi32: pattern brushes are not part of a v1 savestate');
             return pickDefined(o, GDI_OBJECT_FIELDS) as GDIObject;
         });
         const dcs: SavedDc[] = [];
@@ -2763,6 +2748,8 @@ export class GDIContext {
             st.appliedFont = '';
             st.appliedFillStyle = '';
             st.imageDataDirty = true;
+            // A state of version 2 has the default bitmap as a negative number.
+            st.hBitmap >>>= 0;
             this.hdcStates.set(dc.hdc, st);
         }
         this.hdcCurrentPos = new Map(s.currentPos.map(([h, x, y]) => [h, { x, y }]));

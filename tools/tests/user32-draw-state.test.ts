@@ -11,7 +11,7 @@ const DST_COMPLEX = 0, DST_TEXT = 1, DST_BITMAP = 4, DSS_UNION = 0x10, DSS_DISAB
 const WHITE = 0xffffff, BLACK = 0, RED = 0x0000ff, GREY = 0xc0c0c0;
 const HDC = 1, TEXT = 0x100, W = 8, H = 4;
 
-interface Surface { w: number; h: number; px: Uint32Array; textColor: number; bkColor: number; brush: number; bitmap: number }
+interface Surface { w: number; h: number; px: Uint32Array; textColor: number; bkColor: number; bkMode: number; brush: number; bitmap: number }
 let surfaces: Map<number, Surface>;
 let nextHandle: number;
 let callback: { args: number[]; done: (answer: number) => number } | null;
@@ -22,12 +22,13 @@ const brushes = new Map<number, number>([[0x80000004, BLACK]]);
 const exports: Record<string, (ctx: never, mem: Uint8Array, args: number[]) => any> = {};
 
 const surface = (w: number, h: number, colour: number): Surface =>
-    ({ w, h, px: new Uint32Array(w * h).fill(colour), textColor: BLACK, bkColor: WHITE, brush: 0, bitmap: 0 });
+    ({ w, h, px: new Uint32Array(w * h).fill(colour), textColor: BLACK, bkColor: WHITE, bkMode: 0, brush: 0, bitmap: 0 });
 const add = (s: Surface): number => { surfaces.set(nextHandle, s); return nextHandle++; };
 const at = (x: number, y: number): number => surfaces.get(HDC)!.px[y * W + x]!;
 
 /** COLORREF pixels; text is a solid 2x2 block per character. */
 const gdi = {
+    hdcStates: { get: (dc: number) => surfaces.get(dc) },
     getDC(dc: number) {
         const s = surfaces.get(dc);
         return s && {
@@ -78,8 +79,7 @@ const gdi = {
     setTextColor: (dc: number, colour: number) => { surfaces.get(dc)!.textColor = colour; },
     getBkColor: (dc: number) => surfaces.get(dc)!.bkColor,
     setBkColor: (dc: number, colour: number) => { surfaces.get(dc)!.bkColor = colour; },
-    getBkMode: () => 1,
-    setBkMode() {},
+    setBkMode: (dc: number, mode: number) => { surfaces.get(dc)!.bkMode = mode; },
     invalidateImageDataCache() {},
 };
 
@@ -144,10 +144,12 @@ test("disabled is the shape in the shadow colour over its highlight, one pixel o
 });
 
 test("a complex image is what the callback paints over the window, and its answer is returned", () => {
+    surfaces.get(HDC)!.bkMode = 2;
     expect(draw(0x55, 1, 1, DST_COMPLEX)).toBe(0);
     expect(draw(0x55, 1, 1, DST_COMPLEX, 0, 0x401000, 2, 2, 9)).toMatchObject({ callbackId: 5, suspendedForCallback: true, stackCleanup: 40 });
     const [dc, ...rest] = callback!.args;
     expect(rest).toEqual([0x55, 9, 2, 2]);
+    expect(surfaces.get(dc!)!.bkMode).toBe(2);
     surfaces.get(dc!)!.px[3] = RED;
     expect(callback!.done(1)).toBe(1);
     expect([at(1, 1), at(2, 2)]).toEqual([GREY, RED]);
