@@ -1,14 +1,29 @@
 import { expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { crtModuleExports } from "../crt-module-exports";
+import { ApiCoverageIndex } from "../../src/worker/tools/api-coverage";
+import { moduleExports } from "../module-exports";
 import { preserveMemBinding } from "./helpers/scoped-process-state";
 
 preserveMemBinding();
 const MODULES = join(import.meta.dir, "../../src/worker/modules");
 
+const { variables, handlers, failures } = await moduleExports();
+
+test("every module starts, so none of them has to be read from the source", () => {
+    expect([...failures]).toEqual([]);
+});
+
+test("tables that a module puts together while it starts count as implemented, and look-alikes in the source do not", () => {
+    const index = ApiCoverageIndex.load(join(import.meta.dir, "../.."), handlers);
+    const status = (names: string[]) => names.map(name => index.lookup(name.split(":")[0]!, name.split(":")[1]!)?.status ?? "none");
+    expect(status(["kernel32:CloseHandle", "kernel32:CreateFileA", "user32:MessageBoxA", "ws2_32:socket", "crypt32:CertOpenStore", "psapi:EnumProcesses", "crtdll:sqrt"]))
+        .toEqual(Array(7).fill("implemented"));
+    expect(status(["user32:wndproc", "oleaut32:captureState"])).toEqual(["none", "none"]);
+    expect(index.getModule("kernel32")!.unresolvedMerges).toEqual([]);
+});
+
 test("the runtime modules name their variables, those of a loop too, and their handlers", () => {
-    const { variables, handlers } = crtModuleExports();
     const lacking = ([["msvcrt", "_fmode"], ["msvcr90", "_fmode"], ["msvcr90", "qsort"], ["msvcp80", "_FInf"], ["msvcrt", "??_7bad_cast@std@@6B@"], ["crtdll", "_adjust_fdiv"], ["msvcp90", "_FInf"],
         ["msvcp60", "??_7out_of_range@std@@6B@"], ["msvcp140", "?_BADOFF@std@@3_JB"], ["msvcp140", "?cout@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A"]] as const)
         .filter(([module, name]) => !variables.get(module)?.has(name));

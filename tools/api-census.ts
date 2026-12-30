@@ -37,6 +37,7 @@ import {
     detectPacker, importsLookHidden,
 } from '@bottleship/formats/pe';
 import { ApiCoverageIndex } from '../src/worker/tools/api-coverage';
+import { moduleExports } from './module-exports';
 import { buildCensus, rankQueue, type BundleCensus, type ImportRef, type ShippedDll } from '../src/worker/tools/import-census';
 
 const PE_EXTENSIONS = new Set(['.exe', '.dll', '.ocx', '.ax', '.drv', '.flt', '.asi', '.dle']);
@@ -502,7 +503,7 @@ async function main(): Promise<void> {
     if (targets.length === 0) { printUsage(); process.exit(2); }
 
     const repoRoot = path.resolve(import.meta.dir, '..');
-    const index = ApiCoverageIndex.load(repoRoot);
+    const index = ApiCoverageIndex.load(repoRoot, (await moduleExports()).handlers);
 
     const bundles = expandTargets(targets);
     const reports: BundleCensus[] = [];

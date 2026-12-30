@@ -2256,6 +2256,9 @@ export class HypercallDataManager {
     }
 }
 
+/** The functions that have a Wasm handler, as "module.name" in lower case. */
+export const hypercallNames = (): string[] => Object.keys(HANDLER_MAP);
+
 /** handler_id → the WinAPI/CRT names bound to it (several names share one handler). */
 let handlerIdNames: Map<number, string[]> | null = null;
 function namesForHandlerId(id: number): string[] {
