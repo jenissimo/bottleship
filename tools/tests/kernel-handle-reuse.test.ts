@@ -6,6 +6,7 @@
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { SystemResourceProvider } from "../../src/worker/core/resources/system-resource-provider";
+import { eventSlotForKernelHandle } from "../../src/worker/core/cpu/hypercall-event-mirror";
 
 const rp = SystemResourceProvider.getInstance();
 const inKernelRange = (h: number) => h >= 0x30000 && h < 0x40000 && (h & 3) === 0;
@@ -25,6 +26,22 @@ describe("kernel handle values", () => {
             rp.unregisterKernelObject(h);
         }
         expect((rp.getKernelObject(open) as { id: string }).id).toBe("kept");
+    });
+
+    test("events and mutexes have a place in the event table after thousands of other handles", () => {
+        const values = new Set<number>();
+        for (let i = 0; i < 40000; i++) {
+            const file = rp.registerKernelObject({ kind: "file", id: i });
+            if (i % 100 === 0) {
+                const event = rp.registerKernelObject({ kind: i % 200 ? "mutex" : "event", id: i });
+                expect(eventSlotForKernelHandle(event)).not.toBeNull();
+                expect(event).not.toBe(file);
+                expect(values.has(event)).toBe(false);
+                values.add(event);
+            }
+            rp.unregisterKernelObject(file);
+        }
+        expect(values.size).toBe(400);
     });
 
     test("an open handle's value is never handed out again; a full table refuses with 0", () => {
