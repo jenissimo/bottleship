@@ -1283,10 +1283,30 @@ describe("opengl32 savestate participant", () => {
         expect(read(old)).toEqual([[], undefined]);
     });
 
-    test("the schema is version 29 with a pinned hash", () => {
+    test("volumes survive with the answer of their proxy, and every image of a version 29 save is flat", () => {
+        const D3 = 0x806F, r = programRig(), old = makeRig(), read = ({ ctx }: Rig): unknown[] =>
+            [...[3, 4].map(id => ctx.textures.get(id)!.images.map(image => image && [image.depth, image.data?.length])), ctx.proxyTextureDepth];
+        r.call("glBindTexture", GL_TEXTURE_2D, 3);
+        r.call("glTexImage2D", GL_TEXTURE_2D, 0, GL_RGBA, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, PIX);
+        r.call("glBindTexture", D3, 4);
+        r.call("glTexImage3D", D3, 0, GL_RGBA, 2, 2, 3, 0, GL_RGBA, GL_UNSIGNED_BYTE, PIX);
+        r.call("glTexImage3D", 0x8070, 0, GL_RGBA, 2, 2, 5, 0, GL_RGBA, GL_UNSIGNED_BYTE, 0);
+        const { saved, graph } = capture(r), restored = makeRig(r.mem);
+        restoreInto(restored, saved, graph);
+        expect(read(restored)).toEqual([[[1, 16]], [[3, 48]], 5]);
+        expect(bytes(capture(restored).saved)).toBe(bytes(saved));
+        const before = structuredClone(saved) as unknown as { context: Record<string, SaveValue> & { textures: [number, { images: Record<string, SaveValue>[] }][] } };
+        before.context.textures = before.context.textures.filter(([id]) => id !== 4);
+        for (const [, { images }] of before.context.textures) for (const image of images) delete image.depth;
+        delete before.context.proxyTextureDepth;
+        restoreInto(old, savestateParticipants.migrationFor("opengl32", { version: 29, schemaHash: "52b11e1caaa20ada" })!.migrate(before as unknown as SaveValue), graph);
+        expect([old.ctx.textures.get(3)!.images[0]!.depth, old.ctx.proxyTextureDepth]).toEqual([1, 1]);
+    });
+
+    test("the schema is version 30 with a pinned hash", () => {
         const r = makeRig();
-        expect(r.participant.version).toBe(29);
-        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 29, schemaHash: "52b11e1caaa20ada" });
+        expect(r.participant.version).toBe(30);
+        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 30, schemaHash: "f73cf801cd4d4375" });
     });
 });
 

@@ -12,7 +12,7 @@ import { hasAssemblyPrograms } from "./capabilities";
 import {
     attributesWithoutArray, gatherVertices, guestViews, lastIndexMax, lastIndexMin, sequentialIndices, validateClientArrayRange,
 } from "./client-arrays";
-import { numberSize, pixelError, pixelLayout, pixelSize, unpackStore } from "./client-pixels";
+import { NO_SLICES, numberSize, pixelError, pixelLayout, pixelSize, sliceLayout, unpackSlices, unpackStore } from "./client-pixels";
 import { GL_BITMAP, GL_COLOR, GL_COLOR_INDEX, GL_INVALID_OPERATION, GL_TEXTURE0 } from "./constants";
 import { VERT_FLOATS, type GLListCommand, type OpenGLContext } from "./context";
 import { canKeep } from "./depth-pixels";
@@ -167,15 +167,18 @@ export const IMAGES: Readonly<Record<string, readonly number[]>> = {
 const PROXY_TARGETS: ReadonlySet<number> = new Set([0x8063, 0x8064, 0x8070, 0x851B]);
 
 /** Copies an image without the gaps that the unpack state describes, and with the byte order of the PC. */
-function packedImage(ctx: OpenGLContext, address: number, format: number, type: number, width: number, rows: number): Uint8Array | null {
-    if (!address || width <= 0 || rows <= 0) return null;
-    if (type === GL_BITMAP) return readBits(ctx, address, width, rows);
+function packedImage(ctx: OpenGLContext, address: number, format: number, type: number, width: number, height: number, depth: number, isVolume: boolean): Uint8Array | null {
+    if (!address || width <= 0 || height <= 0 || depth <= 0) return null;
+    if (type === GL_BITMAP) return readBits(ctx, address, width, height * depth);
     if (pixelError(ctx, format, type) || !canKeep(format, type)) return null;
     const memory = ctx.process.getCurrentMemory(), store = unpackStore(ctx);
-    const { start, stride, end } = pixelLayout(width, rows, format, type, store), first = address + start;
-    if (!readable(memory, first, end - start)) return null;
-    const row = width * pixelSize(format, type), image = new Uint8Array(row * rows);
-    for (let y = 0; y < rows; y++) image.set(memory.subarray(first + y * stride, first + y * stride + row), y * row);
+    const { start, stride } = pixelLayout(width, height, format, type, store), slices = sliceLayout(width, height, depth, format, type, store, isVolume ? unpackSlices(ctx) : NO_SLICES);
+    const first = address + slices.start + start;
+    if (!readable(memory, first, slices.end - slices.start - start)) return null;
+    const row = width * pixelSize(format, type), image = new Uint8Array(row * height * depth);
+    for (let z = 0, to = 0; z < depth; z++) {
+        for (let y = 0, from = first + z * slices.stride; y < height; y++, from += stride, to += row) image.set(memory.subarray(from, from + row), to);
+    }
     if (store.swapBytes) swapNumbers(image, numberSize(type));
     return image;
 }
@@ -190,8 +193,8 @@ function swapNumbers(bytes: Uint8Array, size: number): void {
     }
 }
 
-function recordImage(ctx: OpenGLContext, fn: string, args: number[], pointer: number, format: number, type: number, width: number, rows: number): void {
-    const data = packedImage(ctx, args[pointer] >>> 0, format, type, width, rows);
+function recordImage(ctx: OpenGLContext, fn: string, args: number[], pointer: number, format: number, type: number, width: number, height: number, depth?: number): void {
+    const data = packedImage(ctx, args[pointer] >>> 0, format, type, width, height, depth ?? 1, depth !== undefined);
     ctx.compilingCommands.push(data ? { fn, args: [...args], data, pointers: [pointer, 0], packed: true } : { fn, args: [...args] });
 }
 
@@ -260,7 +263,7 @@ export function listRecorder(name: string, exports: Record<string, ThunkImplemen
     if (image) {
         const [pointer, format, type, width, height, depth] = image;
         return (ctx, args) => recordImage(
-            ctx, name, args, pointer, args[format] >>> 0, args[type] >>> 0, args[width] | 0, (args[height] ?? 1) * (args[depth] ?? 1));
+            ctx, name, args, pointer, args[format] >>> 0, args[type] >>> 0, args[width] | 0, args[height] ?? 1, args[depth]);
     }
     const vector = ATTRIBUTE_VECTOR.exec(name), scalar = name.replace(/v(ARB)?$/, "$1");
     if (vector && exports[scalar]) return recordAttribute(name, vector, scalar);

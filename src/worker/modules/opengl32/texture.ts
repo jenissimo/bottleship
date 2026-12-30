@@ -6,7 +6,7 @@ import {
 } from "./context";
 import {
     GL_RGBA, GL_RGBA4, GL_RGB5_A1, GL_RGBA8,
-    GL_PROXY_TEXTURE_2D, GL_PROXY_TEXTURE_CUBE_MAP,
+    GL_PROXY_TEXTURE_1D, GL_PROXY_TEXTURE_2D, GL_PROXY_TEXTURE_3D, GL_PROXY_TEXTURE_CUBE_MAP,
     GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_TEXTURE_MAG_FILTER, GL_TEXTURE_MIN_FILTER,
     GL_TEXTURE_PRIORITY, GL_TEXTURE_BASE_LEVEL, GL_TEXTURE_MAX_LEVEL, GL_TEXTURE_MIN_LOD, GL_TEXTURE_MAX_LOD, GL_TEXTURE_LOD_BIAS, GL_TEXTURE_WRAP_R, GL_TEXTURE_BORDER_COLOR,
     GL_CLAMP, GL_REPEAT, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_BORDER, GL_MIRRORED_REPEAT, GL_NEAREST, GL_LINEAR,
@@ -29,8 +29,8 @@ import {
     GL_COMPRESSED_RED_RGTC1, GL_COMPRESSED_SIGNED_RED_RGTC1, GL_COMPRESSED_RG_RGTC2, GL_COMPRESSED_SIGNED_RG_RGTC2,
 } from "./constants";
 import { bitsToF32 } from "./by-value";
-import { capabilitiesOf, GL_CONTEXT_CORE_PROFILE_BIT, maxTextureSize } from "./capabilities";
-import { canConvert, decodePixels, encodePixels, packStore, pixelError, pixelLayout, unpackStore } from "./client-pixels";
+import { capabilitiesOf, GL_CONTEXT_CORE_PROFILE_BIT, maxTextureSize, maxVolumeSize } from "./capabilities";
+import { canConvert, decodePixels, decodeVolume, encodePixels, NO_SLICES, packSlices, packStore, pixelError, sliceLayout, unpackSlices, unpackStore } from "./client-pixels";
 import { decodeDepth, DEPTH, depthStencilOf, encodeDepth, isDepthFormat, STENCIL } from "./depth-pixels";
 import { GL_MAX_TEXTURE_MAX_ANISOTROPY, GL_TEXTURE_MAX_ANISOTROPY } from "./extensions";
 import { detachFrom, readDepthSource, readSource, recordCopy } from "./framebuffers";
@@ -38,7 +38,7 @@ import { imageChanged } from "./generate-mipmap";
 import { fail } from "./objects";
 import { compressedBytes, compressedLayout, DEPTH_LAYOUT, isBlocks, unpackTexels } from "./texel-layout";
 import {
-    createTexture, imageTargetOf, sidesOf, TextureTarget, textureTargetOf, type GLTextureObject, type GLTextureParameters,
+    createTexture, dimensionsOf, imageTargetOf, sidesOf, TextureTarget, textureTargetOf, type GLTextureObject, type GLTextureParameters,
 } from "./texture-object";
 import { Logger, LogCategory } from "../../core/logger";
 import { isOpenGLCompressedTextureFormat } from "../../backends/webgpu/shared/texture-formats";
@@ -229,6 +229,11 @@ export function textureObject(ctx: OpenGLContext, id: number, target: TextureTar
 /** An image of a texture object. */
 interface ImagePlace { readonly texture: GLTextureObject; readonly index: number }
 
+/** The proxy targets, and which call takes each of them. */
+export const PROXY_DIMENSIONS: Readonly<Record<number, number>> = {
+    [GL_PROXY_TEXTURE_1D]: 1, [GL_PROXY_TEXTURE_2D]: 2, [GL_PROXY_TEXTURE_CUBE_MAP]: 2, [GL_PROXY_TEXTURE_3D]: 3,
+};
+
 export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkImplementation> {
     const exports: Record<string, ThunkImplementation> = {};
     /** @transient(diagnostic counter that limits log output) */
@@ -239,37 +244,38 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
 
     /** Depth textures came with version 1.4. Before that the pixels of a depth format are grey. */
     const hasDepthTextures = (): boolean => capabilitiesOf(ctx.offer).version >= 14;
-    const isLevel = (level: number): boolean => level >= 0 && 2 ** level <= maxTextureSize(ctx);
-    const isTooLarge = (width: number, height: number): boolean => Math.max(width, height) > maxTextureSize(ctx);
+    const largestSize = (dimensions: number): number => dimensions === 3 ? maxVolumeSize(ctx) : maxTextureSize(ctx);
+    const isLevel = (level: number, dimensions: number): boolean => level >= 0 && 2 ** level <= largestSize(dimensions);
 
-    /** The image that a target and a level name, defined or not; null after an error. */
-    function placeOf(name: number, level: number): ImagePlace | null {
-        const named = imageTargetOf(name);
-        if (named && isLevel(level)) return { texture: bound(named.target), index: level * sidesOf(named.target) + named.side };
-        fail(ctx, named ? GL_INVALID_VALUE : GL_INVALID_ENUM);
+    /** The image that a target and a level name, defined or not; null after an error. `dimensions` are those in the name of the call, 0 for one without. */
+    function placeOf(name: number, level: number, dimensions = 0): ImagePlace | null {
+        const named = imageTargetOf(name), own = named ? dimensionsOf(named.target) : -1, isTarget = named && (!dimensions || own === dimensions);
+        if (isTarget && isLevel(level, own)) return { texture: bound(named.target), index: level * sidesOf(named.target) + named.side };
+        fail(ctx, isTarget ? GL_INVALID_VALUE : GL_INVALID_ENUM);
         return null;
     }
 
-    const canHaveSize = ({ texture }: ImagePlace, width: number, height: number): boolean =>
-        width >= 0 && height >= 0 && !isTooLarge(width, height) && (texture.target !== TextureTarget.CUBE || width === height);
+    const canHaveSize = ({ texture }: ImagePlace, width: number, height: number, depth = 1): boolean =>
+        Math.min(width, height, depth) >= 0 && Math.max(width, height, depth) <= largestSize(dimensionsOf(texture.target!)) && (texture.target !== TextureTarget.CUBE || width === height);
 
     /** Whether the rectangle has texels and all of them are inside the image. An image of blocks changes by whole blocks. */
-    function isInside({ texture, index }: ImagePlace, x: number, y: number, width: number, height: number, ofBlocks = false): boolean {
+    function isInside({ texture, index }: ImagePlace, x: number, y: number, width: number, height: number, ofBlocks = false, z = 0, depth = 1): boolean {
         const image = texture.images[index];
         if (!image) fail(ctx, GL_INVALID_OPERATION);
-        else if (width < 0 || height < 0 || x < 0 || y < 0 || x + width > image.width || y + height > image.height) fail(ctx, GL_INVALID_VALUE);
+        else if (Math.min(width, height, depth, x, y, z) < 0 || x + width > image.width || y + height > image.height || z + depth > image.depth) fail(ctx, GL_INVALID_VALUE);
         else if ((ofBlocks || isBlocks(image.layout)) && ((x | y) & 3 || (width & 3 && x + width < image.width) || (height & 3 && y + height < image.height))) {
             fail(ctx, GL_INVALID_OPERATION);
-        } else return width > 0 && height > 0;
+        } else return width > 0 && height > 0 && depth > 0;
         return false;
     }
 
     /** A proxy keeps nothing: it asks whether an image would fit, and glGetTexLevelParameter reads the answer. */
-    function answerProxy(name: number, level: number, width: number, height: number, internalFormat: number): boolean {
-        if (name !== GL_PROXY_TEXTURE_2D && name !== GL_PROXY_TEXTURE_CUBE_MAP) return false;
-        const fits = level >= 0 && width > 0 && height > 0 && !isTooLarge(width, height) && (name === GL_PROXY_TEXTURE_2D || width === height);
+    function answerProxy(dimensions: number, name: number, level: number, width: number, height: number, depth: number, internalFormat: number): boolean {
+        if (PROXY_DIMENSIONS[name] !== dimensions) return false;
+        const fits = level >= 0 && Math.min(width, height, depth) > 0 && Math.max(width, height, depth) <= largestSize(dimensions) && (name !== GL_PROXY_TEXTURE_CUBE_MAP || width === height);
         ctx.proxyTextureWidth = fits ? width : 0;
         ctx.proxyTextureHeight = fits ? height : 0;
+        ctx.proxyTextureDepth = fits ? depth : 0;
         ctx.proxyTextureInternalFormat = fits ? internalFormat : 0;
         return true;
     }
@@ -325,34 +331,36 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
     /** No texture has a stencil alone. */
     const imageError = (format: number, type: number): number => format === GL_STENCIL_INDEX ? GL_INVALID_ENUM : pixelError(ctx, format, type);
 
-    exports['glTexImage2D'] = (_c, _m, args): number => {
+    /** glTexImage with this number of dimensions. The sizes of the other ones are 1. */
+    const defineImage = (dimensions: number, args: readonly number[]): number => {
         const target = args[0] >>> 0;
         const level = args[1] | 0;
         const internalformat = resolveTexImage2DInternalFormat(args[2] | 0);
-        const border = args[5] | 0;
-        const width = (args[3] | 0) - border * 2;
-        const height = (args[4] | 0) - border * 2;
-        const format = args[6] >>> 0;
-        const type = args[7] >>> 0;
-        const pixels = args[8] >>> 0;
+        const border = args[3 + dimensions] | 0, edges = border * 2;
+        const width = (args[3] | 0) - edges;
+        const height = dimensions > 1 ? (args[4] | 0) - edges : 1;
+        const depth = dimensions > 2 ? (args[5] | 0) - edges : 1;
+        const format = args[4 + dimensions] >>> 0;
+        const type = args[5 + dimensions] >>> 0;
+        const pixels = args[6 + dimensions] >>> 0;
 
-        if (answerProxy(target, level, width, height, internalformat)) return 0;
-        const place = placeOf(target, level);
+        if (answerProxy(dimensions, target, level, width, height, depth, internalformat)) return 0;
+        const place = placeOf(target, level, dimensions);
         if (!place) return 0;
-        if (border < 0 || border > 1 || (args[3] | 0) < 0 || (args[4] | 0) < 0 || !canHaveSize(place, Math.max(0, width), Math.max(0, height))) {
+        if (border < 0 || border > 1 || Math.min(width, height, depth) + edges < 0 || !canHaveSize(place, Math.max(0, width), Math.max(0, height), Math.max(0, depth))) {
             return fail(ctx, GL_INVALID_VALUE);
         }
         const isDepth = hasDepthTextures() && (depthStencilOf(internalformat) & DEPTH) !== 0;
-        const error = imageError(format, type) || (hasDepthTextures() && isDepth !== isDepthFormat(format) ? GL_INVALID_OPERATION : 0);
+        const error = imageError(format, type) || (hasDepthTextures() && (isDepth !== isDepthFormat(format) || (isDepth && dimensions > 2)) ? GL_INVALID_OPERATION : 0);
         if (error) return fail(ctx, error);
         const { texture, index } = place;
-        if (width <= 0 || height <= 0) {
+        if (width <= 0 || height <= 0 || depth <= 0) {
             ctx.commands.textureChanges.setImage(texture, index, null);
             return 0;
         }
         const given = unpackStore(ctx);
         // The border is left out: no sampler here reads it.
-        const store = border ? { ...given, rowLength: given.rowLength || width + 2, skipPixels: given.skipPixels + 1, skipRows: given.skipRows + 1 } : given;
+        const store = border ? { ...given, rowLength: given.rowLength || width + 2, skipPixels: given.skipPixels + 1, skipRows: given.skipRows + (dimensions > 1 ? 1 : 0) } : given;
         if (isDepth) {
             const data = pixels ? decodeDepth(ctx.process.getCurrentMemory(), pixels, width, height, format, type, store) : null;
             ctx.commands.textureChanges.setImage(texture, index, { width, height, internalFormat: internalformat, layout: DEPTH_LAYOUT, data });
@@ -362,7 +370,9 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
         }
         let rgba: Uint8Array;
         if (canConvert(format, type) && pixels !== 0) {
-            rgba = decodePixels(ctx.process.getCurrentMemory(), pixels, width, height, format, type, store);
+            const mem = ctx.process.getCurrentMemory(), { imageHeight, skipImages } = unpackSlices(ctx);
+            rgba = dimensions < 3 ? decodePixels(mem, pixels, width, height, format, type, store)
+                : decodeVolume(mem, pixels, width, height, depth, format, type, store, { imageHeight: imageHeight || height + edges, skipImages: skipImages + border });
             applyInternalFormatComponents(rgba, internalformat);
             ctx.frameSnapshot.texUploads++;
             if (texUploadDiagCount < 8) {
@@ -372,7 +382,7 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
                 const pc = (cY * width + cX) * 4;
                 Logger.log(
                     LogCategory.SYSTEM,
-                    `glTexImage2D tex=${texture.id} ${width}x${height} fmt=0x${format.toString(16)} type=0x${type.toString(16)} ` +
+                    `glTexImage${dimensions}D tex=${texture.id} ${width}x${height}x${depth} fmt=0x${format.toString(16)} type=0x${type.toString(16)} ` +
                     `ptr=0x${pixels.toString(16)} unpack(al=${ctx.unpackAlignment},row=${ctx.unpackRowLength},sx=${ctx.unpackSkipPixels},sy=${ctx.unpackSkipRows}) ` +
                     `rgba0=[${rgba[p0]},${rgba[p0 + 1]},${rgba[p0 + 2]},${rgba[p0 + 3]}] ` +
                     `center=[${rgba[pc]},${rgba[pc + 1]},${rgba[pc + 2]},${rgba[pc + 3]}]`
@@ -380,27 +390,30 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
                 texUploadDiagCount++;
             }
         } else {
-            rgba = new Uint8Array(width * height * 4);
+            rgba = new Uint8Array(width * height * depth * 4);
             applyInternalFormatComponents(rgba, internalformat);
         }
-        ctx.commands.textureChanges.setImage(texture, index, { width, height, internalFormat: internalformat, data: rgba });
+        ctx.commands.textureChanges.setImage(texture, index, { width, height, depth, internalFormat: internalformat, data: rgba });
         imageChanged(ctx, texture, index);
         return 0;
     };
 
-    exports['glTexSubImage2D'] = (_c, _m, args): number => {
+    /** glTexSubImage with this number of dimensions. */
+    const changeImage = (dimensions: number, args: readonly number[]): number => {
         const target = args[0] >>> 0;
         const level = args[1] | 0;
         const xoffset = args[2] | 0;
-        const yoffset = args[3] | 0;
-        const width = args[4] | 0;
-        const height = args[5] | 0;
-        const format = args[6] >>> 0;
-        const type = args[7] >>> 0;
-        const pixels = args[8] >>> 0;
+        const yoffset = dimensions > 1 ? args[3] | 0 : 0;
+        const zoffset = dimensions > 2 ? args[4] | 0 : 0;
+        const width = args[2 + dimensions] | 0;
+        const height = dimensions > 1 ? args[3 + dimensions] | 0 : 1;
+        const depth = dimensions > 2 ? args[4 + dimensions] | 0 : 1;
+        const format = args[2 + dimensions * 2] >>> 0;
+        const type = args[3 + dimensions * 2] >>> 0;
+        const pixels = args[4 + dimensions * 2] >>> 0;
 
-        const place = placeOf(target, level);
-        if (!place || !isInside(place, xoffset, yoffset, width, height) || pixels === 0) return 0;
+        const place = placeOf(target, level, dimensions);
+        if (!place || !isInside(place, xoffset, yoffset, width, height, false, zoffset, depth) || pixels === 0) return 0;
         const { texture, index } = place, isDepth = texture.images[index]!.layout === DEPTH_LAYOUT;
         const error = imageError(format, type) || (hasDepthTextures() && isDepth !== isDepthFormat(format) ? GL_INVALID_OPERATION : 0);
         if (error) return fail(ctx, error);
@@ -412,10 +425,11 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
             return 0;
         }
         if (!canConvert(format, type)) return 0;
-        const sub = decodePixels(mem, pixels, width, height, format, type, unpackStore(ctx));
+        const sub = dimensions < 3 ? decodePixels(mem, pixels, width, height, format, type, unpackStore(ctx))
+            : decodeVolume(mem, pixels, width, height, depth, format, type, unpackStore(ctx), unpackSlices(ctx));
         applyInternalFormatComponents(sub, texture.images[index]!.internalFormat);
         ctx.commands.textureChanges.unpackBlocks(texture);
-        ctx.commands.textureChanges.patch(texture, index, xoffset, yoffset, width, height, sub);
+        ctx.commands.textureChanges.patch(texture, index, xoffset, yoffset, width, height, sub, zoffset, depth);
         imageChanged(ctx, texture, index);
         ctx.frameSnapshot.texUploads++;
         if (texUploadDiagCount < 8) {
@@ -427,7 +441,7 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
             const rawBytes = `raw=[${mem[pixels]},${mem[pixels+1]},${mem[pixels+2]},${mem[pixels+3]}]`;
             Logger.log(
                 LogCategory.SYSTEM,
-                `glTexSubImage2D tex=${texture.id} off=(${xoffset},${yoffset}) ${width}x${height} fmt=0x${format.toString(16)} type=0x${type.toString(16)} ` +
+                `glTexSubImage${dimensions}D tex=${texture.id} off=(${xoffset},${yoffset},${zoffset}) ${width}x${height}x${depth} fmt=0x${format.toString(16)} type=0x${type.toString(16)} ` +
                 `ptr=0x${pixels.toString(16)} ${rawBytes} unpack(al=${ctx.unpackAlignment},row=${ctx.unpackRowLength},sx=${ctx.unpackSkipPixels},sy=${ctx.unpackSkipRows}) ` +
                 `rgba0=[${sub[p0]},${sub[p0 + 1]},${sub[p0 + 2]},${sub[p0 + 3]}] center=[${sub[pc]},${sub[pc + 1]},${sub[pc + 2]},${sub[pc + 3]}]`
             );
@@ -435,6 +449,11 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
         }
         return 0;
     };
+
+    for (const dimensions of [1, 2, 3]) {
+        exports[`glTexImage${dimensions}D`] = (_c, _m, args): number => defineImage(dimensions, args);
+        exports[`glTexSubImage${dimensions}D`] = (_c, _m, args): number => changeImage(dimensions, args);
+    }
 
     /** Read the stored image, not the framebuffer or a guest upload pointer. Engines
      * use this to preserve an atlas before replacing a small region in it.
@@ -454,13 +473,13 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
         if (!canRead) return fail(ctx, GL_INVALID_OPERATION);
         // An undefined level has no texels, so the destination stays as it is.
         if (!image || !(isDepth || canConvert(format, type))) return 0;
-        const { texture, index } = place, { width, height, version, internalFormat } = image, store = packStore(ctx);
+        const { texture, index } = place, { width, height, depth, version, internalFormat } = image, store = packStore(ctx);
         if (!image.data) {
             if (!ctx.executor?.readTexture) return fail(ctx, GL_INVALID_OPERATION);
             ctx.presenter?.flushForReadback();
             const { batch } = ctx.frame;
             return ctx.executor.readTexture(texture.id, index).then((data: Uint8Array | null) => {
-                if (data?.length !== width * height * 4) return fail(ctx, GL_INVALID_OPERATION);
+                if (data?.length !== width * height * depth * 4) return fail(ctx, GL_INVALID_OPERATION);
                 // With a pixel buffer the program goes on, and may have changed the image since.
                 if (texture.images[index] === image && image.version === version && ctx.frame.batch === batch && !ctx.commands.count) image.data = data;
                 return pack(data);
@@ -469,11 +488,13 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
         return pack(isBlocks(image.layout) ? unpackTexels(image.data, width, height, internalFormat) : image.data);
 
         function pack(texels: Uint8Array): number {
-            const { end } = pixelLayout(width, height, format, type, store);
+            const { start, stride, end } = sliceLayout(width, height, depth, format, type, store, texture.target === TextureTarget.D3 ? packSlices(ctx) : NO_SLICES);
             const mem = ctx.process.getCurrentMemory();
             if (!dst || !Number.isSafeInteger(end) || dst + end > mem.length || !isValidAddress(mem, dst, end, "rw")) return fail(ctx, GL_INVALID_OPERATION);
-            if (isDepth) encodeDepth(texels, mem, dst, width, height, format, type, store);
-            else encodePixels(storedComponents(texels, baseInternalFormat(internalFormat)), mem, dst, width, height, format, type, store);
+            const shown = isDepth ? texels : storedComponents(texels, baseInternalFormat(internalFormat)), slice = width * height * 4;
+            for (let z = 0; z < depth; z++) {
+                (isDepth ? encodeDepth : encodePixels)(shown.subarray(z * slice, (z + 1) * slice), mem, dst + start + z * stride, width, height, format, type, store);
+            }
             return 0;
         }
     };
@@ -559,25 +580,21 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
     exports['glTexParameterfv'] = (_c, _m, args): number =>
         setTextureParameters(args[0] >>> 0, args[1] >>> 0, args[2] >>> 0, address => Mem.readFloat32(address), 1);
 
-    exports['glTexImage1D'] = (): number => 0;
-    exports['glTexSubImage1D'] = (): number => 0;
-    exports['glCopyTexImage1D'] = (): number => 0;
-    exports['glCopyTexSubImage1D'] = (): number => 0;
-
     function copyFramebuffer(
+        dimensions: number,
         target: number,
         level: number,
         x: number,
         y: number,
         width: number,
         height: number,
-        copyTo: { format: number; border: number } | { x: number; y: number },
+        copyTo: { format: number; border: number } | { x: number; y: number; z: number },
     ): number {
         if (ctx.immediateMode) {
             ctx.error = GL_INVALID_OPERATION;
             return 0;
         }
-        const place = placeOf(target, level);
+        const place = placeOf(target, level, dimensions);
         if (!place) return 0;
         const { texture, index } = place, changes = ctx.commands.textureChanges;
         const replacing = "format" in copyTo, parts = hasDepthTextures() ? depthStencilOf(replacing ? copyTo.format : texture.images[index]?.internalFormat ?? 0) : 0;
@@ -607,27 +624,35 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
             if (isSame) changes.leaveToRenderer(texture, index);
             else changes.setImage(texture, index, { width, height, internalFormat, layout, data: null });
         } else {
-            if (!isInside(place, copyTo.x, copyTo.y, width, height) || !ctx.executor || ontoItself) return 0;
+            if (!isInside(place, copyTo.x, copyTo.y, width, height, false, copyTo.z) || !ctx.executor || ontoItself) return 0;
             changes.unpackBlocks(texture);
             changes.leaveToRenderer(texture, index);
         }
-        recordCopy(ctx, source, texture, index, replacing, x, y, width, height, replacing ? 0 : copyTo.x, replacing ? 0 : copyTo.y);
+        const { x: toX, y: toY, z: toZ } = replacing ? { x: 0, y: 0, z: 0 } : copyTo;
+        recordCopy(ctx, source, texture, index, replacing, x, y, width, height, toX, toY, toZ);
         imageChanged(ctx, texture, index);
         return 0;
     }
+    exports['glCopyTexImage1D'] = (_c, _m, args) => copyFramebuffer(
+        1, args[0] >>> 0, args[1] | 0, args[3] | 0, args[4] | 0, args[5] | 0, 1,
+        { format: args[2] >>> 0, border: args[6] | 0 },
+    );
+    exports['glCopyTexSubImage1D'] = (_c, _m, args) => copyFramebuffer(
+        1, args[0] >>> 0, args[1] | 0, args[3] | 0, args[4] | 0, args[5] | 0, 1,
+        { x: args[2] | 0, y: 0, z: 0 },
+    );
     exports['glCopyTexImage2D'] = (_c, _m, args) => copyFramebuffer(
-        args[0] >>> 0, args[1] | 0, args[3] | 0, args[4] | 0, args[5] | 0, args[6] | 0,
+        2, args[0] >>> 0, args[1] | 0, args[3] | 0, args[4] | 0, args[5] | 0, args[6] | 0,
         { format: args[2] >>> 0, border: args[7] | 0 },
     );
     exports['glCopyTexSubImage2D'] = (_c, _m, args) => copyFramebuffer(
-        args[0] >>> 0, args[1] | 0, args[4] | 0, args[5] | 0, args[6] | 0, args[7] | 0,
-        { x: args[2] | 0, y: args[3] | 0 },
+        2, args[0] >>> 0, args[1] | 0, args[4] | 0, args[5] | 0, args[6] | 0, args[7] | 0,
+        { x: args[2] | 0, y: args[3] | 0, z: 0 },
     );
-
-    // GL 1.2
-    exports['glTexImage3D'] = (): number => 0;
-    exports['glTexSubImage3D'] = (): number => 0;
-    exports['glCopyTexSubImage3D'] = (): number => 0;
+    exports['glCopyTexSubImage3D'] = (_c, _m, args) => copyFramebuffer(
+        3, args[0] >>> 0, args[1] | 0, args[5] | 0, args[6] | 0, args[7] | 0, args[8] | 0,
+        { x: args[2] | 0, y: args[3] | 0, z: args[4] | 0 },
+    );
 
     // GL 1.3 compressed: every format that we have is made of flat blocks.
     for (const name of ['glCompressedTexImage1D', 'glCompressedTexImage3D', 'glCompressedTexSubImage1D', 'glCompressedTexSubImage3D']) {
@@ -636,8 +661,8 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
     exports['glCompressedTexImage2D'] = (_c, _m, args): number => {
         const target = args[0] >>> 0, level = args[1] | 0, internalFormat = args[2] >>> 0, width = args[3] | 0, height = args[4] | 0;
         if (!isOpenGLCompressedTextureFormat(internalFormat)) return fail(ctx, GL_INVALID_ENUM);
-        if (answerProxy(target, level, width, height, internalFormat)) return 0;
-        const place = placeOf(target, level);
+        if (answerProxy(2, target, level, width, height, 1, internalFormat)) return 0;
+        const place = placeOf(target, level, 2);
         if (!place) return 0;
         if (args[5] !== 0 || !canHaveSize(place, width, height)) return fail(ctx, GL_INVALID_VALUE);
         const { texture, index } = place, changes = ctx.commands.textureChanges;
@@ -656,7 +681,7 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
     exports['glCompressedTexSubImage2D'] = (_c, _m, args): number => {
         const x = args[2] | 0, y = args[3] | 0, width = args[4] | 0, height = args[5] | 0, format = args[6] >>> 0, address = args[8] >>> 0;
         if (!isOpenGLCompressedTextureFormat(format)) return fail(ctx, GL_INVALID_ENUM);
-        const place = placeOf(args[0] >>> 0, args[1] | 0);
+        const place = placeOf(args[0] >>> 0, args[1] | 0, 2);
         if (!place || !isInside(place, x, y, width, height, true) || !address) return 0;
         const { texture, index } = place, image = texture.images[index]!;
         if (image.layout === DEPTH_LAYOUT || (isBlocks(image.layout) && image.internalFormat !== format)) return fail(ctx, GL_INVALID_OPERATION);

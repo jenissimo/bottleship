@@ -6,6 +6,15 @@ import {
 import { DEPTH_LAYOUT } from "../../../modules/opengl32/texel-layout";
 import type { StoredImage, TextureStore } from "./texture-store";
 
+const PARTS = /* wgsl */`
+// The parts of three texels, from twice the place on.
+fn parts(place: u32, size: u32) -> vec3f {
+    if (size == 1u) { return vec3f(1.0, 0.0, 0.0); }
+    let count = f32(size / 2u);
+    let rest = f32(size & 1u) / count;
+    return vec3f(1.0 - f32(place) * rest, 1.0, f32(place + 1u) * rest) * count / f32(size);
+}`;
+
 /** The same filter as scaleTexels. A linear sampler would leave out a part of the texels where their number is odd. */
 export const mipmapShader = (isDepth: boolean): string => /* wgsl */`
 @group(0) @binding(0) var larger: ${isDepth ? "texture_depth_2d" : "texture_2d<f32>"};
@@ -13,14 +22,7 @@ export const mipmapShader = (isDepth: boolean): string => /* wgsl */`
 @vertex fn vertexMain(@builtin(vertex_index) corner: u32) -> @builtin(position) vec4f {
     return vec4f(f32(corner & 1u) * 4.0 - 1.0, f32(corner >> 1u) * 4.0 - 1.0, 0.0, 1.0);
 }
-
-// The parts of three texels, from twice the place on.
-fn parts(place: u32, size: u32) -> vec3f {
-    if (size == 1u) { return vec3f(1.0, 0.0, 0.0); }
-    let count = f32(size / 2u);
-    let rest = f32(size & 1u) / count;
-    return vec3f(1.0 - f32(place) * rest, 1.0, f32(place + 1u) * rest) * count / f32(size);
-}
+${PARTS}
 
 @fragment fn fragmentMain(@builtin(position) position: vec4f) -> ${isDepth ? "@builtin(frag_depth) f32" : "@location(0) vec4f"} {
     let place = vec2u(position.xy);
@@ -37,15 +39,48 @@ fn parts(place: u32, size: u32) -> vec3f {
     return sum;
 }`;
 
+/** The same for a volume. The instance is the slice of the smaller level that the pass writes to. */
+export const VOLUME_MIPMAP_SHADER = /* wgsl */`
+@group(0) @binding(0) var larger: texture_3d<f32>;
+
+struct Corner {
+    @builtin(position) position: vec4f,
+    @location(0) @interpolate(flat, either) slice: u32,
+}
+
+@vertex fn vertexMain(@builtin(vertex_index) corner: u32, @builtin(instance_index) slice: u32) -> Corner {
+    return Corner(vec4f(f32(corner & 1u) * 4.0 - 1.0, f32(corner >> 1u) * 4.0 - 1.0, 0.0, 1.0), slice);
+}
+${PARTS}
+
+@fragment fn fragmentMain(corner: Corner) -> @location(0) vec4f {
+    let place = vec3u(vec2u(corner.position.xy), corner.slice);
+    let size = textureDimensions(larger);
+    let across = parts(place.x, size.x);
+    let up = parts(place.y, size.y);
+    let back = parts(place.z, size.z);
+    var sum = vec4f(0.0);
+    for (var z = 0u; z < 3u; z++) {
+        for (var y = 0u; y < 3u; y++) {
+            for (var x = 0u; x < 3u; x++) {
+                let part = across[x] * up[y] * back[z];
+                if (part > 0.0) { sum += part * textureLoad(larger, place * 2u + vec3u(x, y, z), 0); }
+            }
+        }
+    }
+    return sum;
+}`;
+
 export class OpenGLMipmaps {
     private colorPipeline: GPURenderPipeline | null = null;
     private depthPipeline: GPURenderPipeline | null = null;
+    private volumePipeline: GPURenderPipeline | null = null;
     private readonly groups = new WeakMap<GPUTextureView, GPUBindGroup>();
 
     constructor(readonly device: GPUDevice) {}
 
-    private createPipeline(isDepth: boolean): GPURenderPipeline {
-        const module = this.device.createShaderModule({ label: "OpenGL mipmaps", code: mipmapShader(isDepth) });
+    private createPipeline(isDepth: boolean, code = mipmapShader(isDepth)): GPURenderPipeline {
+        const module = this.device.createShaderModule({ label: "OpenGL mipmaps", code });
         return this.device.createRenderPipeline({
             label: "OpenGL mipmaps", layout: "auto", vertex: { module, entryPoint: "vertexMain" },
             fragment: { module, entryPoint: "fragmentMain", targets: isDepth ? [] : [{ format: "rgba8unorm" }] },
@@ -69,9 +104,18 @@ export class OpenGLMipmaps {
         }
         images.push(...made);
         const isDepth = images[0].texture.format === DEPTH_LAYOUT;
-        const pipeline = isDepth ? this.depthPipeline ??= this.createPipeline(true) : this.colorPipeline ??= this.createPipeline(false);
+        const pipeline = isDepth ? this.depthPipeline ??= this.createPipeline(true)
+            : images[0].depth ? this.volumePipeline ??= this.createPipeline(false, VOLUME_MIPMAP_SHADER) : this.colorPipeline ??= this.createPipeline(false);
         for (let k = 0; k < made.length; k++) {
-            const { view } = made[k];
+            const { view, depth } = made[k];
+            for (let slice = 0; slice < depth; slice++) {
+                const pass = encoder.beginRenderPass({ colorAttachments: [{ view, depthSlice: slice, loadOp: "clear", storeOp: "store" }] });
+                pass.setPipeline(pipeline);
+                pass.setBindGroup(0, this.groupOf(pipeline, images[k], false));
+                pass.draw(3, 1, 0, slice);
+                pass.end();
+            }
+            if (depth) continue;
             const pass = encoder.beginRenderPass(isDepth ? {
                 colorAttachments: [],
                 depthStencilAttachment: { view, depthLoadOp: "clear", depthStoreOp: "store", depthClearValue: 1, stencilLoadOp: "clear", stencilStoreOp: "store" },

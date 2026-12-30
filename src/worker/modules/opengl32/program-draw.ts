@@ -36,7 +36,7 @@ import { inputs, inputsOf, layOutStreams, layOutVertices, MAX_ARRAY_STREAMS, str
 
 const GL_VERTEX_PROGRAM_TWO_SIDE = 0x8643;
 
-const TARGETS: Readonly<Record<string, TextureTarget | undefined>> = { "2d": TextureTarget.D2, cube: TextureTarget.CUBE };
+const TARGETS: Readonly<Record<string, TextureTarget | undefined>> = { "1d": TextureTarget.D1, "2d": TextureTarget.D2, "3d": TextureTarget.D3, cube: TextureTarget.CUBE };
 
 /** What every draw with a linked program asks for. */
 export interface ProgramFeed {

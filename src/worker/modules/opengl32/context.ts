@@ -156,6 +156,8 @@ export const CI_COPY_TEX_IMAGE = 10;
 /** The image to copy from, with COPY_FROM_IMAGE. */
 export const CI_COPY_TEX_SOURCE_ID = 11;
 export const CI_COPY_TEX_SOURCE_IMAGE = 12;
+/** The slice of a volume to copy to. */
+export const CI_COPY_TEX_DST_Z = 13;
 
 /** Nothing of the image stays but what is copied. */
 export const COPY_REPLACING = 1;
@@ -802,10 +804,11 @@ export interface OpenGLContext {
     feedbackBufferSize: number;
     feedbackBufferType: number;
 
-    /** GL_PROXY_TEXTURE_2D result of the last proxy glTexImage2D. All zero means the
-     *  request would NOT fit — that is the only way glGetTexLevelParameter can say no. */
+    /** What the last glTexImage for a proxy target asked for. All zero means that it
+     *  would NOT fit — that is the only way glGetTexLevelParameter can say no. */
     proxyTextureWidth: number;
     proxyTextureHeight: number;
+    proxyTextureDepth: number;
     proxyTextureInternalFormat: number;
 
     // Immediate mode
@@ -1162,6 +1165,7 @@ export function createOpenGLContext(process: Process): OpenGLContext {
         feedbackBufferType: 0x0600, // GL_2D
         proxyTextureWidth: 0,
         proxyTextureHeight: 0,
+        proxyTextureDepth: 0,
         proxyTextureInternalFormat: 0,
 
         immediateMode: false,

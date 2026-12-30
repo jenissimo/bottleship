@@ -451,6 +451,8 @@ export const GL_ALL_ATTRIB_BITS = 0x000FFFFF;
 // OpenGL 1.1
 export const GL_PROXY_TEXTURE_1D = 0x8063;
 export const GL_PROXY_TEXTURE_2D = 0x8064;
+export const GL_PROXY_TEXTURE_3D = 0x8070;
+export const GL_MAX_3D_TEXTURE_SIZE = 0x8073;
 
 export const GL_TEXTURE_PRIORITY = 0x8066;
 export const GL_TEXTURE_BINDING_1D = 0x8068;

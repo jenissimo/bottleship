@@ -12,15 +12,15 @@ import { sidesOf, TextureTarget, textureTargetOf, type GLTextureObject } from ".
 /** Makes the levels behind the base level, up to `lastLevel`, for the sides from `firstSide` to the one before `endSide`. */
 function generateLevels(commands: GLCommandStream, texture: GLTextureObject, firstSide: number, endSide: number, lastLevel: number): void {
     const { textureChanges: changes } = commands, { id, baseLevel, images, target } = texture, sides = sidesOf(target), first = baseLevel * sides, base = images[first + firstSide];
-    const last = base ? Math.min(lastLevel, baseLevel + Math.floor(Math.log2(Math.max(base.width, base.height)))) : 0;
+    const last = base ? Math.min(lastLevel, baseLevel + Math.floor(Math.log2(Math.max(base.width, base.height, base.depth)))) : 0;
     if (!base || last <= baseLevel) return;
     changes.unpackBlocks(texture);
     for (let level = baseLevel + 1; level <= last; level++) {
-        const width = Math.max(1, base.width >> level - baseLevel), height = Math.max(1, base.height >> level - baseLevel);
+        const width = Math.max(1, base.width >> level - baseLevel), height = Math.max(1, base.height >> level - baseLevel), depth = Math.max(1, base.depth >> level - baseLevel);
         for (let side = firstSide; side < endSide; side++) {
             const index = level * sides + side, image = images[index], { internalFormat, layout } = images[first + side]!;
-            if (image?.width === width && image.height === height && image.internalFormat === internalFormat) changes.leaveToRenderer(texture, index);
-            else changes.setImage(texture, index, { width, height, internalFormat, layout, data: null });
+            if (image?.width === width && image.height === height && image.depth === depth && image.internalFormat === internalFormat) changes.leaveToRenderer(texture, index);
+            else changes.setImage(texture, index, { width, height, depth, internalFormat, layout, data: null });
         }
     }
     const before = changes.newestUse(id) * CMD_I32, i = commands.alloc(GLDrawCommandType.MIPMAPS) * CMD_I32, I = commands.i32;

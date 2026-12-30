@@ -1,8 +1,8 @@
 /**
  * GLU32 — OpenGL Utility Library
  *
- * Implements gluPerspective, gluOrtho2D, gluLookAt, gluBuild2DMipmaps,
- * gluScaleImage, gluProject, gluUnProject and quadrics.
+ * Implements gluPerspective, gluOrtho2D, gluLookAt, gluBuild1DMipmaps,
+ * gluBuild2DMipmaps, gluScaleImage, gluProject, gluUnProject and quadrics.
  *
  * All matrix functions operate on the opengl32 context's current matrix stack.
  */
@@ -26,7 +26,7 @@ import { GLU_INVALID_ENUM, GLU_INVALID_VALUE, scaleImage } from "./opengl32/glu-
 import { halveTexels, scaleTexels } from "./opengl32/mipmaps";
 import { fail } from "./opengl32/objects";
 import { applyInternalFormatComponents, resolveTexImage2DInternalFormat, textureObject } from "./opengl32/texture";
-import { imageTargetOf, sidesOf } from "./opengl32/texture-object";
+import { dimensionsOf, imageTargetOf, sidesOf } from "./opengl32/texture-object";
 
 // ---- f64 argument reader (each double = 2 DWORD slots in stdcall) ----
 
@@ -287,19 +287,19 @@ export class Glu32 implements IModule {
             return 0;
         };
 
-        // ==================== gluBuild2DMipmaps ====================
+        // ==================== gluBuild1DMipmaps, gluBuild2DMipmaps ====================
         // int gluBuild2DMipmaps(GLenum target, GLint internalFormat, GLsizei width, GLsizei height,
-        //                       GLenum format, GLenum type, const void* data)
-        this.exports["gluBuild2DMipmaps"] = (_ctx, _mem, args) => {
+        //                       GLenum format, GLenum type, const void* data); the other one has no height
+        const buildMipmaps = (dimensions: 1 | 2, args: readonly number[]): number => {
             const place = imageTargetOf(args[0] >>> 0);
             const internalFormat = resolveTexImage2DInternalFormat(args[1] | 0);
             const width = args[2] | 0;
-            const height = args[3] | 0;
-            const format = args[4] >>> 0;
-            const type = args[5] >>> 0;
-            const dataPtr = args[6] >>> 0;
+            const height = dimensions > 1 ? args[3] | 0 : 1;
+            const format = args[2 + dimensions] >>> 0;
+            const type = args[3 + dimensions] >>> 0;
+            const dataPtr = args[4 + dimensions] >>> 0;
 
-            if (!place || dataPtr === 0) return 0;
+            if (!place || dimensionsOf(place.target) !== dimensions || dataPtr === 0) return 0;
             if (width < 1 || height < 1) return GLU_INVALID_VALUE;
             const gl32 = process.getModule("opengl32") as OpenGL32 | undefined;
             const ctx = gl32?.getContext();
@@ -326,6 +326,8 @@ export class Glu32 implements IModule {
             ctx.frameSnapshot.texUploads++;
             return 0;
         };
+        this.exports["gluBuild1DMipmaps"] = (_ctx, _mem, args) => buildMipmaps(1, args);
+        this.exports["gluBuild2DMipmaps"] = (_ctx, _mem, args) => buildMipmaps(2, args);
         // ==================== gluScaleImage ====================
         this.exports["gluScaleImage"] = (_ctx, _mem, args) => {
             const ctx = (process.getModule("opengl32") as OpenGL32 | undefined)?.getContext();

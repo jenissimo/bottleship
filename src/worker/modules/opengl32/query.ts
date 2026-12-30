@@ -1,4 +1,4 @@
-import { baseInternalFormat, BaseFormat, internalFormatHasAlpha, SWIZZLE_VALUES } from "./texture";
+import { baseInternalFormat, BaseFormat, internalFormatHasAlpha, PROXY_DIMENSIONS, SWIZZLE_VALUES } from "./texture";
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { Mem } from "../../core/memory/mem-accessor";
 import { OpenGLContext, boundTextureStorageId } from "./context";
@@ -35,7 +35,6 @@ import {
     GL_COMPRESSED_LUMINANCE_ALPHA_LATC2_EXT, GL_COMPRESSED_SIGNED_LUMINANCE_ALPHA_LATC2_EXT,
     GL_SAMPLE_BUFFERS, GL_SAMPLES,
     GL_TEXTURE0, GL_TRUE, GL_FALSE,
-    GL_PROXY_TEXTURE_2D,
     GL_TEXTURE_ENV_MODE, GL_TEXTURE_ENV_COLOR,
     GL_COMBINE_RGB, GL_COMBINE_ALPHA, GL_RGB_SCALE, GL_ALPHA_SCALE,
     GL_SOURCE0_RGB, GL_SOURCE1_RGB, GL_SOURCE2_RGB,
@@ -49,7 +48,7 @@ import {
     GL_TEXTURE_WIDTH, GL_TEXTURE_HEIGHT, GL_TEXTURE_DEPTH, GL_TEXTURE_INTERNAL_FORMAT,
     GL_TEXTURE_BORDER, GL_TEXTURE_RED_SIZE, GL_TEXTURE_GREEN_SIZE, GL_TEXTURE_BLUE_SIZE,
     GL_TEXTURE_ALPHA_SIZE, GL_TEXTURE_LUMINANCE_SIZE, GL_TEXTURE_INTENSITY_SIZE,
-    GL_TEXTURE_BINDING_1D, GL_TEXTURE_BINDING_3D, GL_TEXTURE_BINDING_CUBE_MAP, GL_PROXY_TEXTURE_CUBE_MAP,
+    GL_TEXTURE_BINDING_1D, GL_TEXTURE_BINDING_3D, GL_TEXTURE_BINDING_CUBE_MAP,
     GL_TEXTURE_COMPRESSED, GL_TEXTURE_COMPRESSED_IMAGE_SIZE,
     GL_VERTEX_PROGRAM, GL_FRAGMENT_PROGRAM,
 } from "./constants";
@@ -518,22 +517,23 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
     };
     /**
      * glGetTexLevelParameter — for a proxy target this is the OTHER half of the
-     * "will this texture fit?" probe: the proxy glTexImage2D records the verdict and
+     * "will this texture fit?" probe: the proxy glTexImage records the verdict and
      * this reads it back. Answering 0 without writing left the verdict as whatever was
      * on the caller's stack, so a format probe was nondeterministic.
      */
     function texLevelValue(target: number, level: number, pname: number): number | null {
-        let width: number, height: number, internalFormat: number, layout: TexelLayout = "rgba8unorm";
-        if (target === GL_PROXY_TEXTURE_2D || target === GL_PROXY_TEXTURE_CUBE_MAP) {
+        let width: number, height: number, depth: number, internalFormat: number, layout: TexelLayout = "rgba8unorm";
+        if (target in PROXY_DIMENSIONS) {
             width = ctx.proxyTextureWidth;
             height = ctx.proxyTextureHeight;
+            depth = ctx.proxyTextureDepth;
             internalFormat = ctx.proxyTextureInternalFormat;
         } else {
             const named = imageTargetOf(target);
             if (!named) { fail(ctx, GL_INVALID_ENUM); return null; }
             const image = boundTexture(named.target)?.images[level * sidesOf(named.target) + named.side];
             // What a level without an image has: one component is the first internal format of all.
-            ({ width, height, internalFormat, layout } = image ?? { width: 0, height: 0, internalFormat: 1, layout });
+            ({ width, height, depth, internalFormat, layout } = image ?? { width: 0, height: 0, depth: 0, internalFormat: 1, layout });
         }
         const { version } = capabilitiesOf(ctx.offer), parts = version >= 14 && width > 0 ? depthStencilOf(internalFormat) : 0;
         const present = width > 0 && height > 0, base = baseInternalFormat(internalFormat);
@@ -544,7 +544,7 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
             case GL_TEXTURE_DEPTH_TYPE: return version < 30 ? null : parts & DEPTH ? 0x8C17 : 0; // GL_UNSIGNED_NORMALIZED
             case GL_TEXTURE_WIDTH: return width;
             case GL_TEXTURE_HEIGHT: return height;
-            case GL_TEXTURE_DEPTH: return present ? 1 : 0;
+            case GL_TEXTURE_DEPTH: return depth;
             case GL_TEXTURE_INTERNAL_FORMAT: return internalFormat;
             case GL_TEXTURE_BORDER: return 0;
             // What a program samples, of blocks as well.

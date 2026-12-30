@@ -51,7 +51,7 @@ export function referenceGL(): SceneGL {
             const program = gl.createProgram()!;
             for (const [type, text] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]] as const) {
                 const shader = gl.createShader(type)!;
-                gl.shaderSource(shader, `#version 300 es\nprecision highp float; precision highp int;\n${text ?? NOTHING}`);
+                gl.shaderSource(shader, `#version 300 es\nprecision highp float; precision highp int; precision highp sampler3D;\n${text ?? NOTHING}`);
                 gl.compileShader(shader);
                 if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(`WebGL2: ${gl.getShaderInfoLog(shader)}`);
                 gl.attachShader(program, shader);
@@ -237,6 +237,14 @@ export function guestGL(backend: WebGPUBackend, kind: ExecutorKind, context?: "p
             call("glTexImage2D", target, level, internal, width, height, border, format, type, typeof data === "number" ? data : data ? store(data) : 0),
         texSubImage2D: (target: number, level: number, x: number, y: number, width: number, height: number, format: number, type: number, data: Data | number) =>
             call("glTexSubImage2D", target, level, x, y, width, height, format, type, typeof data === "number" ? data : put(data)),
+        texImage3D: (target: number, level: number, internal: number, width: number, height: number, depth: number, border: number, format: number, type: number, data: Data | number | null) =>
+            call("glTexImage3D", target, level, internal, width, height, depth, border, format, type, typeof data === "number" ? data : data ? store(data) : 0),
+        texSubImage3D: (target: number, level: number, x: number, y: number, z: number, width: number, height: number, depth: number, format: number, type: number, data: Data | number) =>
+            call("glTexSubImage3D", target, level, x, y, z, width, height, depth, format, type, typeof data === "number" ? data : put(data)),
+        // Only our side has these two.
+        texImage1D: (target: number, level: number, internal: number, width: number, border: number, format: number, type: number, data: Data) =>
+            call("glTexImage1D", target, level, internal, width, border, format, type, store(data)),
+        texSubImage1D: (target: number, level: number, x: number, width: number, format: number, type: number, data: Data) => call("glTexSubImage1D", target, level, x, width, format, type, put(data)),
         texParameterfv: (target: number, name: number, values: Float32Array) => call("glTexParameterfv", target, name, put(values)),
         compressedTexImage2D: (target: number, level: number, format: number, width: number, height: number, border: number, data: Data | number, offset = 0) =>
             call("glCompressedTexImage2D", target, level, format, width, height, border, ...typeof data === "number" ? [data, offset] : [data.byteLength, put(data)]),

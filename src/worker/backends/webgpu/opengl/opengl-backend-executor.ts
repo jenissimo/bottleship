@@ -40,7 +40,7 @@ import {
     CI_SCISSOR_X, CI_SCISSOR_Y, CI_SCISSOR_W, CI_SCISSOR_H, CI_VP_X, CI_VP_Y, CI_VP_W, CI_VP_H,
     CI_PROGRAM_COUNT, CI_PROGRAM_INSTANCES, CI_PROGRAM_QUERY,
     CI_COPY_TEX_ID, CI_COPY_TEX_FLAGS, CI_COPY_TEX_FORMAT, CI_COPY_TEX_X, CI_COPY_TEX_Y,
-    CI_COPY_TEX_W, CI_COPY_TEX_H, CI_COPY_TEX_DST_X, CI_COPY_TEX_DST_Y, CI_COPY_TEX_IMAGE,
+    CI_COPY_TEX_W, CI_COPY_TEX_H, CI_COPY_TEX_DST_X, CI_COPY_TEX_DST_Y, CI_COPY_TEX_DST_Z, CI_COPY_TEX_IMAGE,
     CI_COPY_TEX_SOURCE_ID, CI_COPY_TEX_SOURCE_IMAGE, COPY_DEPTH, COPY_FROM_IMAGE, COPY_REPLACING, CI_BLIT_FROM, CI_BLIT_MASK, CI_BLIT_TO,
     CI_TARGET_WIDTH, CI_TARGET_HEIGHT, CI_TARGET_DEPTH_ID, CI_TARGET_DEPTH_IMAGE, CI_TARGET_COMPONENTS, CI_TARGET_OUTPUT_COUNT, CI_TARGET_OUTPUTS,
     CI_BLIT_FLAGS, CI_BLIT_COLOR_ID, CI_BLIT_COLOR_IMAGE, CI_BLIT_DEPTH_ID, CI_BLIT_DEPTH_IMAGE, BLIT_FROM_WINDOW, BLIT_ZOOM, CF_BLIT_TO, CI_MIPMAPS_ID,
@@ -1172,8 +1172,8 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         const height = I[i + CI_COPY_TEX_H] | 0;
         const dstX = I[i + CI_COPY_TEX_DST_X] | 0;
         const dstY = I[i + CI_COPY_TEX_DST_Y] | 0;
-        const view = textures.target(I[i + CI_COPY_TEX_ID], I[i + CI_COPY_TEX_IMAGE], replacing, open)?.view;
-        if (!view) return;
+        const image = textures.target(I[i + CI_COPY_TEX_ID], I[i + CI_COPY_TEX_IMAGE], replacing, open);
+        if (!image) return;
         const fromImage = (flags & COPY_FROM_IMAGE) !== 0;
         const source = fromImage ? textures.source(I[i + CI_COPY_TEX_SOURCE_ID], I[i + CI_COPY_TEX_SOURCE_IMAGE], open)
             : window.hasColor ? { view: window.colors[0]!, width: window.guestW, height: window.guestH } : null;
@@ -1186,7 +1186,8 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
 
         const pass = open().beginRenderPass({
             colorAttachments: [{
-                view,
+                view: image.view,
+                ...(image.depth && { depthSlice: I[i + CI_COPY_TEX_DST_Z] }),
                 loadOp: replacing ? "clear" : "load",
                 clearValue: { r: 0, g: 0, b: 0, a: internalFormatHasAlpha(internalFormat) ? 0 : 1 },
                 storeOp: "store",

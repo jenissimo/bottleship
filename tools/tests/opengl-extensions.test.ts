@@ -120,6 +120,7 @@ const LEFT_OUT: readonly [name: string, probe: string, missing: string][] = [
     ["GL_ARB_fragment_shader", "", "comes with GL_ARB_shader_objects"],
     ["GL_ARB_shading_language_100", "", "comes with GL_ARB_shader_objects"],
     ["GL_EXT_draw_buffers2", "glColorMaskIndexedEXT", "the older names of glColorMaski and its like"],
+    ["GL_EXT_texture3D", "glTexImage3DEXT", "the older names of glTexImage3D and its like"],
     ["GL_EXT_stencil_two_side", "glActiveStencilFaceEXT", "a test that chooses its side"],
     ["GL_ARB_point_parameters", "glPointParameterfARB", "points with a size"],
     ["GL_ARB_window_pos", "glWindowPos2fARB", "a raster position in the window"],
@@ -576,7 +577,7 @@ describe("texture parameters", () => {
 
         test("are bits below those of the base format", () => {
             const object = createTexture(7, TextureTarget.D2);
-            object.images = [{ width: 4, height: 4, internalFormat: 4, layout: "rgba8unorm", samples: 0, data: null, dirty: false, version: 1 }];
+            object.images = [{ width: 4, height: 4, depth: 1, internalFormat: 4, layout: "rgba8unorm", samples: 0, data: null, dirty: false, version: 1 }];
             object.wrapT = CLAMP_TO_BORDER;
             expect(samplingFlags(object)).toBe(2);
             Object.assign(object, { wrapS: CLAMP_TO_BORDER, wrapR: CLAMP_TO_BORDER, magFilter: 0x2600, lodBias: 1, swizzle: 5 | 5 << 3 | 5 << 6 | 5 << 9 });
@@ -596,7 +597,7 @@ describe("texture parameters", () => {
 
     test("anisotropy reaches the sampler as far as WebGPU allows it", () => {
         const gpu = textureGpu(), store = newStore(gpu), texture = createTexture(7, TextureTarget.D2);
-        texture.images = [4, 2, 1].map(size => ({ width: size, height: size, internalFormat: 4, layout: "rgba8unorm", samples: 0, data: new Uint8Array(size * size * 4), dirty: true, version: nextTextureVersion() }));
+        texture.images = [4, 2, 1].map(size => ({ width: size, height: size, depth: 1, internalFormat: 4, layout: "rgba8unorm", samples: 0, data: new Uint8Array(size * size * 4), dirty: true, version: nextTextureVersion() }));
         const sampler = (minFilter: number, maxAnisotropy: number) => {
             Object.assign(texture, { minFilter, maxAnisotropy, version: nextTextureVersion() });
             store.begin(new Map([[7, texture]]), new GLTextureChanges(new GLCommandStream()));
