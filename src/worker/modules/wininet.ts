@@ -111,10 +111,6 @@ export class Wininet implements IModule {
     name = "wininet";
     exports: Record<string, ThunkImplementation> = {};
 
-    /** Stored per-session extended error info written by InternetGetLastResponseInfoA. */
-    private lastErrorCode = 0;
-    private lastErrorText = "";
-
     initialize(_process: Process): void {
 
         // ── Existing stubs ──────────────────────────────────────────────────
@@ -359,9 +355,9 @@ export class Wininet implements IModule {
             const lpszBuffer  = args[1] >>> 0;
             const lpdwBufLen  = args[2] >>> 0;
 
-            if (lpdwError)  Mem.writeUint32(lpdwError, this.lastErrorCode);
+            if (lpdwError)  Mem.writeUint32(lpdwError, 0);
 
-            const text   = this.lastErrorText;
+            const text   = "";
             const needed = text.length + 1;
 
             if (!lpdwBufLen) {
@@ -381,7 +377,7 @@ export class Wininet implements IModule {
 
             Logger.verbose(
                 LogCategory.SYSTEM,
-                `wininet:InternetGetLastResponseInfoA -> code=${this.lastErrorCode}, text="${text}"`
+                "wininet:InternetGetLastResponseInfoA -> no server response"
             );
             return { value: TRUE, stackCleanup: 12 };
         };
@@ -551,11 +547,6 @@ export class Wininet implements IModule {
             );
             return { value: TRUE, stackCleanup: 16 };
         };
-    }
-
-    reset(): void {
-        this.lastErrorCode = 0;
-        this.lastErrorText = "";
     }
 
     private setLastError(code: number): void {
