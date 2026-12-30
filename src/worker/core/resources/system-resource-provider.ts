@@ -8,6 +8,7 @@
  * - one AddRef/Release mechanism
  */
 
+import { EVENT_TABLE_SLOTS, KERNEL_EVENT_HANDLE_BASE } from "../cpu/hypercall-event-mirror";
 import { ResourceTable } from '../resource-table';
 import { BaseComObject } from '../com/base-com-object';
 import { Logger, LogCategory } from '../logger';
@@ -80,7 +81,7 @@ export function describeComObject(obj: unknown): string {
     return vtable ? `[${comVtableLabel(vtable)} of ${comVtableOwner(vtable)}, iid ${iid}]` : `[iid ${iid}]`;
 }
 
-const KERNEL_HANDLE_BASE = 0x30000;
+const KERNEL_HANDLE_BASE = KERNEL_EVENT_HANDLE_BASE;
 const KERNEL_HANDLE_END = 0x40000;
 const KERNEL_HANDLE_SLOTS = (KERNEL_HANDLE_END - KERNEL_HANDLE_BASE) >> 2;
 
@@ -401,7 +402,8 @@ export class SystemResourceProvider {
         // come back round, as on NT: the range holds 16384 live handles, and a title that
         // opens and closes one per frame or per file walks past its end in minutes. Past
         // 0x3FFFF a value lands in the USER range and every later lookup of it fails.
-        const handle = this.nextFreeKernelHandle();
+        const cursor = this.nextKernelHandle, inTable = obj?.kind === 'event' || obj?.kind === 'mutex' ? this.nextFreeEventHandle() : 0;
+        const handle = inTable || this.nextFreeKernelHandle();
         if (handle === 0) {
             Logger.error(LogCategory.RESOURCE, `Kernel handle table full: ${KERNEL_HANDLE_SLOTS} handles open`);
             return 0;
@@ -413,10 +415,24 @@ export class SystemResourceProvider {
         if (obj !== null && (typeof obj === 'object' || typeof obj === 'function')) {
             this.kernelObjectReferences.set(obj, (this.kernelObjectReferences.get(obj) ?? 0) + 1);
         }
-        this.nextKernelHandle = handle + 4;
+        const next = (inTable ? Math.max(cursor, handle) : handle) + 4;
+        this.nextKernelHandle = next < KERNEL_HANDLE_END ? next : KERNEL_HANDLE_BASE;
 
         Logger.verbose(LogCategory.RESOURCE, `Registered kernel object handle=0x${handle.toString(16)}`);
         return handle;
+    }
+
+    /**
+     * The same among the values that have a place in the event table. Guest code and the second
+     * processor know an event or a mutex only from there, so one with a larger value is slower.
+     */
+    private nextFreeEventHandle(): number {
+        const first = (this.nextKernelHandle - KERNEL_HANDLE_BASE) >>> 2;
+        for (let n = 0; n < EVENT_TABLE_SLOTS; n++) {
+            const handle = KERNEL_HANDLE_BASE + (first + n) % EVENT_TABLE_SLOTS * 4;
+            if (this.kernelObjects.getByHandle(handle) === null) return handle;
+        }
+        return 0;
     }
 
     /** The next unused kernel handle value at or after the cursor, wrapping once; 0 = all in use. */
