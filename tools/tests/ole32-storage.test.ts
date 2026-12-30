@@ -27,7 +27,7 @@ test('compound files round-trip empty, mini FAT, FAT and extended DIFAT chains',
     expect(() => writeCompoundStreams(new Map([['Stream', new Uint8Array()], ['STREAM', new Uint8Array()]]))).toThrow();
 });
 
-test('direct structured storage writes, commits, and reopens a Win32 compound save in fresh OPFS', async () => {
+function storageHarness() {
     const opfs = installFakeOpfs();
     const system = System.getInstance();
     const previous = system.fileSystem;
@@ -62,6 +62,11 @@ test('direct structured storage writes, commits, and reopens a Win32 compound sa
         await vfs.ensureOverlayIndex();
         return vfs;
     };
+    return {opfs, system, previous, mem, view, writeWide, alloc, process, call, fromDisk};
+}
+
+test('direct structured storage writes, commits, and reopens a Win32 compound save in fresh OPFS', async () => {
+    const {opfs, system, previous, mem, view, writeWide, alloc, process, call, fromDisk} = storageHarness();
 
     try {
         system.fileSystem = await fromDisk();
@@ -145,6 +150,143 @@ test('direct structured storage writes, commits, and reopens a Win32 compound sa
         await call('ole32-istorage', 'Release', view.getUint32(0x90224, true));
         expect(reopened.hasOpenObjects).toBe(false);
     } finally {
+        system.fileSystem = previous;
+    }
+});
+
+function saveHarness() {
+    const harness = storageHarness(), {mem, view, writeWide, alloc, process, call, fromDisk} = harness;
+    const save = async (storage: StructuredStorage, value: number, between = async () => {}, finish = true) => {
+        expect(await storage.open(mem, [0x90000, 0x1012, 0, 0x90200], true)).toBe(0);
+        const root = view.getUint32(0x90200, true);
+        await between();
+        for (const name of ['Description', 'Contents']) {
+            writeWide(0x90100, name);
+            expect(call('ole32-istorage', 'CreateStream', root, 0x90100, 0x1012, 0, 0, 0x90204)).toBe(0);
+            const stream = view.getUint32(0x90204, true);
+            mem.fill(value, 0x91000, 0x92000);
+            expect(call('ole32-istream', 'Write', stream, 0x91000, 0x1000, 0)).toBe(0);
+            expect(await call('ole32-istream', 'Commit', stream, 0)).toBe(0);
+            await call('ole32-istream', 'Release', stream);
+            expect(await call('ole32-istorage', 'Commit', root, 0)).toBe(0);
+            await between();
+        }
+        if (finish) await call('ole32-istorage', 'Release', root);
+        return root;
+    };
+    const streams = async () => {
+        const vfs = await fromDisk();
+        const file = await vfs.open('C:\\slot.sav', 0x80000000, 3);
+        const data = readCompoundStreams(await vfs.read(file!, vfs.getFileSize('C:\\slot.sav')), true);
+        return new Map(Array.from(data, ([name, bytes]) => [name, bytes[0]]));
+    };
+    const whole = (value: number) => new Map([['Description', value], ['Contents', value]]);
+    return {...harness, save, streams, whole, storage: () => new StructuredStorage(process, alloc)};
+}
+
+test('a compound save over an existing one reaches the disk as a whole', async () => {
+    const {system, previous, call, fromDisk, save, streams, whole, storage: create} = saveHarness();
+    const timers = spyOn(globalThis, 'setTimeout');
+
+    try {
+        system.fileSystem = await fromDisk();
+        const storage = create();
+        await save(storage, 1);
+        expect(await streams()).toEqual(whole(1));
+
+        await save(storage, 2, async () => { expect(await streams()).toEqual(whole(1)); });
+        expect(await streams()).toEqual(whole(2));
+
+        // A document the game keeps open is written once it has been left alone for a while.
+        timers.mockClear();
+        const root = await save(storage, 3, undefined, false);
+        expect(await streams()).toEqual(whole(2));
+        const idle = timers.mock.calls.filter(([, delay]) => delay === 15_000);
+        expect(idle).toHaveLength(4);
+        (idle.at(-1)![0] as () => void)();
+        await Bun.sleep(20);
+        expect(await streams()).toEqual(whole(3));
+        await call('ole32-istorage', 'Release', root);
+
+        // A process that ends without releasing its document has saved it all the same.
+        const kept = await save(storage, 5, undefined, false);
+        expect(await streams()).toEqual(whole(3));
+        await storage.finish();
+        expect(await streams()).toEqual(whole(5));
+        await call('ole32-istorage', 'Release', kept);
+
+        // One that is dropped leaves the old save alone.
+        const dropped = await save(storage, 6, undefined, false);
+        storage.discard();
+        await storage.finish();
+        expect(await streams()).toEqual(whole(5));
+        await call('ole32-istorage', 'Release', dropped);
+        expect(await streams()).toEqual(whole(6));
+
+        expect(storage.hasOpenObjects).toBe(false);
+    } finally {
+        timers.mockRestore();
+        system.fileSystem = previous;
+    }
+});
+
+test.each(['is released', 'stays open', 'belongs to a process that ends'])('a full disk keeps the old compound save until there is room for the new one: the document %s', async (how) => {
+    const {system, previous, mem, view, save, streams, whole, call, fromDisk, storage: create} = saveHarness();
+    const timers = spyOn(globalThis, 'setTimeout');
+    const {createSyncAccessHandle, createWritable} = FakeFileHandle.prototype;
+    let full = false;
+    // Room for a small file, not for a save of 8 KB.
+    const check = (end: number) => { if (full && end > 4096) throw Object.assign(new Error('no room'), {name: 'QuotaExceededError'}); };
+    FakeFileHandle.prototype.createSyncAccessHandle = async function () {
+        const handle = await createSyncAccessHandle.call(this), write = handle.write.bind(handle), truncate = handle.truncate.bind(handle);
+        handle.write = (bytes, options) => { check(options.at + bytes.length); return write(bytes, options); };
+        handle.truncate = size => { check(size); truncate(size); };
+        return handle;
+    };
+    FakeFileHandle.prototype.createWritable = async function (options) {
+        const writable = await createWritable.call(this, options), write = writable.write.bind(writable);
+        writable.write = async chunk => { check(typeof chunk === 'string' ? chunk.length : chunk.byteLength); await write(chunk); };
+        return writable;
+    };
+
+    try {
+        system.fileSystem = await fromDisk();
+        (system.fileSystem as any).overlay.RETRY_MS = 50;
+        const storage = create();
+        await save(storage, 1);
+        full = true;
+        timers.mockClear();
+        const root = await save(storage, 2, undefined, how === 'is released');
+        if (how === 'stays open') (timers.mock.calls.filter(([, delay]) => delay === 15_000).at(-1)![0] as () => void)();
+        if (how === 'belongs to a process that ends') await storage.finish();
+        await Bun.sleep(200);
+        expect(await streams()).toEqual(whole(1));
+        expect(system.fileSystem.unsavedOverlayFiles()).toEqual(['C:\\slot.sav']);
+
+        // Another file that does fit is no reason to call the save safe.
+        const other = await system.fileSystem.open('C:\\other.cfg', 0x40000000, 2);
+        await system.fileSystem.write(other!, new Uint8Array(100));
+        await system.fileSystem.flushFile('C:\\other.cfg');
+        await Bun.sleep(200);
+        expect(system.fileSystem.unsavedOverlayFiles()).toEqual(['C:\\slot.sav']);
+
+        // The game itself goes on with the new save.
+        if (how !== 'is released') await call('ole32-istorage', 'Release', root);
+        expect(await storage.open(mem, [0x90000, 0, 0x20, 0, 0, 0x90200], false)).toBe(0);
+        expect(call('ole32-istorage', 'OpenStream', view.getUint32(0x90200, true), 0x90100, 0, 0x10, 0, 0x90204)).toBe(0);
+        expect(call('ole32-istream', 'Read', view.getUint32(0x90204, true), 0x90300, 1, 0)).toBe(0);
+        expect(mem[0x90300]).toBe(2);
+        await call('ole32-istream', 'Release', view.getUint32(0x90204, true));
+        await call('ole32-istorage', 'Release', view.getUint32(0x90200, true));
+
+        full = false;
+        for (let i = 0; i < 100 && system.fileSystem.unsavedOverlayFiles().length > 0; i++) await Bun.sleep(30);
+        expect(await streams()).toEqual(whole(2));
+        expect(system.fileSystem.unsavedOverlayFiles()).toEqual([]);
+    } finally {
+        Object.assign(FakeFileHandle.prototype, {createSyncAccessHandle, createWritable});
+        timers.mockRestore();
+        await system.fileSystem.flushAll();
         system.fileSystem = previous;
     }
 });

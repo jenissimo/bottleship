@@ -28,8 +28,11 @@ const STG_E_REVERTED = 0x80030102;
 
 const STGM_CREATE = 0x1000;
 const STGM_DELETEONRELEASE = 0x04000000;
+/** How long a document that replaces a file waits for its next change before it is written anyway. */
+const REPLACE_IDLE_MS = 15_000;
 const STGM_SHARE_EXCLUSIVE = 0x10;
 const STGM_SHARE_DENY_WRITE = 0x20;
+const CREATE_ALWAYS = 2;
 const OPEN_EXISTING = 3;
 const READ_WRITE = 0xc0000000;
 const MAX_STREAM_SIZE = 0x7fffffff;
@@ -65,6 +68,15 @@ interface DocumentData {
     writing: Promise<number>;
     deleteOnRelease: boolean;
     closed: boolean;
+    /**
+     * The document was created over an existing file. A game writes a save stream by stream and
+     * commits after each, so until it releases the document the disk keeps the old file: a page
+     * closed in between would otherwise leave a save with a few of its streams. By then the game
+     * has been told that the save went well, so it is written like any file the game has closed:
+     * if the disk refuses it, the overlay repeats it until it is there.
+     */
+    replaces: boolean;
+    idleTimer?: ReturnType<typeof setTimeout>;
 }
 
 interface StorageHandle {
@@ -107,6 +119,8 @@ export class StructuredStorage {
     private readonly storage = new Map<number, StorageHandle>();
     private readonly streams = new Map<number, StreamHandle>();
     private readonly openPaths = new Map<string, { sharedRead: boolean; count: number }>();
+    /** Documents that replace a file and were committed since they were last written. */
+    private readonly waiting = new Set<DocumentData>();
     private readonly storageVtable: number;
     private readonly streamVtable: number;
 
@@ -205,13 +219,18 @@ export class StructuredStorage {
         try {
             const doc: DocumentData = {
                 path: full, key, streams: new Map(), revision: 0, committed: 0,
-                writing: Promise.resolve(S_OK), deleteOnRelease, closed: false,
+                writing: Promise.resolve(S_OK), deleteOnRelease, closed: false, replaces: false,
             };
             if (create) {
                 const overwrite = !temporary && (mode & STGM_CREATE) !== 0;
                 if (!overwrite && vfs.resolveStoredFile(full)) return STG_E_FILEALREADYEXISTS;
-                status = await this.writeDocument(doc, overwrite);
-                if (status !== S_OK) return status;
+                if (overwrite && !deleteOnRelease && vfs.resolveStoredFile(full)) {
+                    doc.replaces = true;
+                    doc.committed = -1;
+                } else {
+                    status = await this.writeDocument(doc, overwrite);
+                    if (status !== S_OK) return status;
+                }
                 createdTemporary = temporary;
             } else {
                 const file = await vfs.open(full, mode & 3 ? READ_WRITE : 0x80000000, OPEN_EXISTING);
@@ -254,6 +273,13 @@ export class StructuredStorage {
         try {
             const streams = new Map(Array.from(doc.streams.values(), item => [item.name, item.data.subarray(0, item.size)]));
             const bytes = writeCompoundStreams(streams);
+            if (doc.replaces) {
+                const file = await vfs.open(doc.path, 0x40000000, CREATE_ALWAYS);
+                if (!file) return STG_E_ACCESSDENIED;
+                if (await vfs.write(file, bytes) !== bytes.length) return STG_E_WRITEFAULT;
+                await vfs.flushFile(file.path);
+                return S_OK;
+            }
             if (await vfs.replaceFile(doc.path, bytes, overwrite)) return S_OK;
             if (!overwrite && vfs.resolveStoredFile(doc.path)) return STG_E_FILEALREADYEXISTS;
             return STG_E_ACCESSDENIED;
@@ -276,6 +302,7 @@ export class StructuredStorage {
 
     private async releaseDocument(doc: DocumentData): Promise<number> {
         doc.closed = true;
+        this.forgetWaiting(doc);
         try {
             if (doc.deleteOnRelease) {
                 await doc.writing;
@@ -291,7 +318,32 @@ export class StructuredStorage {
 
     private commitHandle(handle?: StorageHandle): number | Promise<number> {
         if (!handle || handle.doc.closed) return STG_E_REVERTED;
-        return this.commitDocument(handle.doc);
+        const doc = handle.doc;
+        if (!doc.replaces) return this.commitDocument(doc);
+        clearTimeout(doc.idleTimer);
+        doc.idleTimer = setTimeout(() => { void this.writeWaiting(doc); }, REPLACE_IDLE_MS);
+        this.waiting.add(doc);
+        return S_OK;
+    }
+
+    private async writeWaiting(doc: DocumentData): Promise<void> {
+        this.forgetWaiting(doc);
+        if (!doc.closed) await this.commitDocument(doc);
+    }
+
+    private forgetWaiting(doc: DocumentData): void {
+        clearTimeout(doc.idleTimer);
+        this.waiting.delete(doc);
+    }
+
+    /** The process ends: what it committed but never released has to reach the disk now. */
+    async finish(): Promise<void> {
+        await Promise.all(Array.from(this.waiting, doc => this.writeWaiting(doc)));
+    }
+
+    /** The process is gone or replaced by a savestate; its documents must not be written any more. */
+    discard(): void {
+        for (const doc of [...this.waiting]) this.forgetWaiting(doc);
     }
 
     private openStream(mem: Uint8Array, args: number[], create: boolean): number {
