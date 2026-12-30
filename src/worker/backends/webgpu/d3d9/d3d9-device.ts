@@ -327,6 +327,9 @@ const VERTICES_PER_POINT = 6;
 /** The arena cache is a secondary alias index; keep its long-lived readable keys bounded. */
 const ARENA_PIPELINE_CACHE_MAX_ENTRIES = 1024;
 const PROG_PIPELINE_CACHE_MAX_ENTRIES = 1024;
+/** Above what one frame of a fixed-function title draws with: LRU order misses on EVERY draw of a
+ *  frame that cycles through one pipeline more than the cache holds. */
+const FFP_PIPELINE_CACHE_MAX_ENTRIES = 1024;
 /** Several variants can name one pipeline (another stride of an unused stream, say). */
 const PIPELINE_VARIANTS_MAX_ENTRIES = 8192;
 const PIPELINE_STATE_IDS_MAX_ENTRIES = 4096;
@@ -931,7 +934,7 @@ export class D3D9Device {
     readonly texturePalettes = new TexturePaletteStore();
 
     private pipelineCache: LruCache<string, number>;
-    private pipelineCacheMaxSize = 128;
+    private pipelineCacheMaxSize = FFP_PIPELINE_CACHE_MAX_ENTRIES;
     private currentPipelineKey: string | null = null;
     private currentPipelineId: number | null = null;
 
