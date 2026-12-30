@@ -282,7 +282,7 @@ export class WwtCpu {
         this.fpu_status_word = new Uint16Array(buffer, cpuStateBase + FPU_STATUS, 1);
         this.independentMmxRegisters = new Uint8Array(buffer, cpuStateBase + FPU_ST_OFFSET + 8 * F80_SIZE, 8 * 8);
         this.cpu = this.newCpu();
-        if (machine.wallClock) this.pictureBell = 
+        if (machine.wallClock) this.pictureBell =
             new PictureBell(buffer as unknown as SharedArrayBuffer, this.cpu + machine.abi.cpu.PREEMPT_AT);
         const budgetAddress = machine.nativeAlloc(4, 4);
         this.cycleBudget = new Uint32Array(buffer, budgetAddress, 1);
