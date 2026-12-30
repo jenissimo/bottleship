@@ -5,7 +5,10 @@
  * with different VTable layouts, all mapping to the same FilterGraphObject handle.
  */
 
-import { BaseComObject } from "../../core/com/base-com-object";
+import { parseSmfSong } from "../../core/audio/smf-events";
+import { BaseComObject, type ComBaseState } from "../../core/com/base-com-object";
+import { CaptureRefusal, objectCodecs } from "../../savestate/object-codecs";
+import { renderMidiWave } from "./midi-wave";
 import { SystemResourceProvider } from "../../core/resources/system-resource-provider";
 import { allocateComObject } from "../../core/com/com-memory";
 import { Logger, LogCategory } from "../../core/logger";
@@ -38,6 +41,34 @@ import {
 
 /** One entry of the graph's event queue (IMediaEvent::GetEvent out-params). */
 export type MediaEvent = { code: number; param1: number; param2: number };
+
+interface FilterGraphState {
+    base: ComBaseState;
+    state: FilterState;
+    video: [width: number, height: number, fps: number, frameCount: number];
+    audio: {
+        bytes: string | null;
+        /** The MIDI file; the wave rendered from it is rendered again instead of being saved. */
+        midi?: string;
+        name?: string;
+        mime: string;
+        sampleRate: number;
+        duration: number;
+        position: number;
+        stop: number;
+        preroll: number;
+        rate: number;
+        volume: number;
+        balance: number;
+    };
+    seekFormat: string;
+    interfaces: Array<[iid: string, address: number]>;
+    notify: [hwnd: number, message: number, instanceData: number];
+    owner: number;
+    notified: boolean;
+    complete: boolean;
+    events: MediaEvent[];
+}
 
 setTimerHandler(TimerKind.QUARTZ_VIDEO, (handle, _arg, wheelId) => {
     const graph = SystemResourceProvider.getInstance().getComObject(handle);
@@ -97,6 +128,78 @@ export class FilterGraphObject extends BaseComObject {
 
     constructor(vtableAddress: number) {
         super(IID_IGraphBuilder, vtableAddress);
+    }
+
+    static registerSavestateCodec(): void {
+        objectCodecs.add<FilterGraphObject>({
+            tag: "quartz-filter-graph-v1",
+            matches: (value): value is FilterGraphObject => value instanceof FilterGraphObject,
+            capture: (graph, _ref, blob): FilterGraphState => {
+                if (graph.completionResolvers.length > 0) throw new CaptureRefusal("quartz: a thread waits for the end of the media");
+                // A finished movie is only its length and its events; its decoder is not needed again.
+                if (graph.playbackTimer !== 0 || (graph.engineHandle > 0 && graph.state !== FilterState.COMPLETED)) {
+                    throw new CaptureRefusal("quartz: a movie is open");
+                }
+                const audio = graph.audio.capture();
+                return {
+                    base: BaseComObject.captureComBase(graph),
+                    state: graph.state,
+                    video: [graph.videoWidth, graph.videoHeight, graph.videoFps, graph.videoFrameCount],
+                    audio: {
+                        bytes: audio.bytes && !graph.midiSource ? blob(audio.bytes.slice()) : null,
+                        ...(graph.midiSource && { midi: blob(graph.midiSource.slice()) }),
+                        ...(audio.name !== undefined && { name: audio.name }),
+                        mime: audio.mimeType, sampleRate: audio.sampleRate, duration: audio.duration, position: audio.position,
+                        stop: graph.audioStopTime, preroll: graph.audioPrerollTime, rate: audio.rate,
+                        volume: graph.audioVolume, balance: graph.audioBalance,
+                    },
+                    seekFormat: graph.seekTimeFormat,
+                    interfaces: [...graph.subObjects],
+                    notify: [graph.notifyHwnd, graph.notifyMsg, graph.notifyInstanceData],
+                    owner: graph.videoOwnerHwnd,
+                    notified: graph.completionNotified,
+                    complete: graph.completionEventRaised,
+                    events: graph.eventQueue.map(event => ({ ...event })),
+                };
+            },
+            restore: (saved: FilterGraphState, io) => {
+                const graph = BaseComObject.restoreComBase(() => new FilterGraphObject(saved.base.vtable), saved.base);
+                const { audio } = saved;
+                graph.state = saved.state;
+                [graph.videoWidth, graph.videoHeight, graph.videoFps, graph.videoFrameCount] = saved.video;
+                graph.audio.restore({
+                    bytes: audio.bytes === null ? null : io.blob(audio.bytes),
+                    mimeType: audio.mime, sampleRate: audio.sampleRate, duration: audio.duration,
+                    position: audio.position, rate: audio.rate,
+                    volume: graph.centibelToLinear(audio.volume), pan: audio.balance / 10000,
+                }, { api: "DirectShow", name: audio.name });
+                graph.midiSource = audio.midi === undefined ? null : io.blob(audio.midi);
+                graph.audioStopTime = audio.stop;
+                graph.audioPrerollTime = audio.preroll;
+                graph.audioVolume = audio.volume;
+                graph.audioBalance = audio.balance;
+                graph.seekTimeFormat = saved.seekFormat;
+                graph.subObjects = new Map(saved.interfaces);
+                [graph.notifyHwnd, graph.notifyMsg, graph.notifyInstanceData] = saved.notify;
+                graph.videoOwnerHwnd = saved.owner;
+                graph.completionNotified = saved.notified;
+                graph.completionEventRaised = saved.complete;
+                graph.eventQueue = saved.events.map(event => ({ ...event }));
+                return graph;
+            },
+        });
+    }
+
+    /** The part of a restore that needs the host: renders a MIDI file again and goes on playing. */
+    async resumeAfterRestore(): Promise<void> {
+        if (this.midiSource) {
+            const song = parseSmfSong(this.midiSource);
+            const wave = song && await renderMidiWave(song);
+            if (!wave) throw new Error("quartz: the MIDI file of the save could not be rendered");
+            this.audio.bytes = wave.bytes;
+            this.audio.sampleRate = wave.sampleRate;
+        }
+        if (this.audioBytes && this.state === FilterState.RUNNING) this.startPlayback();
     }
 
     get audioBytes(): Uint8Array | null {
