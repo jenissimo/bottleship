@@ -18,6 +18,7 @@ import { toPlainGuestMemory } from '../../core/memory/guest-memory';
 import type { DcState } from './context';
 import { getStockObject, isStockObject } from './gdi-objects';
 import { isDibSection, writeBackDibSectionRect, readDibSectionRgbaGeneric } from './bitmap-resolve';
+import { getDib } from '../../winapi/gdi32/bitmap-bits';
 import { decodeDibRle } from './dib-rle';
 import { extTextOut } from './ext-text-out';
 import { fontCellHeight, measureTextMetricsCached, measureWholeTextCached, prefixWidths, type TextMeasurer } from './text-extent-cache';
@@ -957,245 +958,52 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
         return getPixel(gdiGuest32, hdc, x, y);
     };
 
-    // GetDIBits - retrieve bitmap bits in DIB format
+    // int GetDIBits(HDC, HBITMAP, UINT start, UINT cLines, LPVOID lpvBits, LPBITMAPINFO lpbmi, UINT usage)
     exports['GetDIBits'] = (ctx, mem, args): number => {
-        const hdc = args[0];
-        const hbm = args[1]; // Bitmap handle
-        const start = args[2]; // First scan line
-        const cLines = args[3]; // Number of scan lines
-        const lpvBits = args[4]; // Output buffer for bits (can be NULL)
-        const lpbmi = args[5]; // BITMAPINFO structure
-        const usage = args[6]; // DIB_RGB_COLORS (0) or DIB_PAL_COLORS (1)
-
-        Logger.verbose(LogCategory.GDI32, `GetDIBits called: hdc=0x${hdc.toString(16)}, hbm=0x${hbm.toString(16)}, start=${start}, cLines=${cLines}, lpvBits=0x${lpvBits.toString(16)}, lpbmi=0x${lpbmi.toString(16)}, usage=${usage}`);
-
-        if (!lpbmi) {
-            Logger.warn(LogCategory.GDI32, 'GetDIBits: NULL lpbmi pointer');
+        const [hdc, hbm, start, lines, bits, header, usage] = args.map(arg => arg >>> 0) as [number, number, number, number, number, number, number];
+        const gdi = System.getInstance().gdiContext;
+        let bitmap = SystemResourceProvider.getInstance().getUserObject(hbm) as any;
+        // A window's DC that has the default bitmap draws on its own canvas: an owner-draw button
+        // reads the background that its parent has painted there.
+        if (hbm === gdi.getDCSelectedBitmap(hdc) && gdi.hasWindowBlit(hdc)) {
+            const surface = gdi.getDCSurfacePixels(hdc);
+            if (surface) bitmap = { type: 'BITMAP', width: surface.width, height: surface.height, pixels: surface.data };
+        }
+        if (bitmap?.type !== 'BITMAP' || !(bitmap.width > 0) || !(bitmap.height > 0)) {
+            Logger.warn(LogCategory.GDI32, `GetDIBits: no bitmap 0x${hbm.toString(16)}`);
             return 0;
         }
-
-        // Get bitmap from SystemResourceProvider
-        const gdiCtx = System.getInstance().gdiContext;
-        let userObj = SystemResourceProvider.getInstance().getUserObject(hbm) as any;
-
-        // Self-surface read: when the caller reads a SEEDED window/client memory DC's own
-        // drawing surface (its selected bitmap is the DC's implicit/default handle), the truth
-        // is the DC's canvas, not the stock default bitmap (which getUserObject resolves to a
-        // black object). This is how an owner-draw parent reads the just-painted background
-        // (the splash we seeded into the drawitem child DC) for its transparent
-        // max(face,background) composite — without it the dest read is black and the buttons
-        // render as opaque black blocks over the splash. Gated on hasWindowBlit so it only
-        // affects our seeded window DCs, not ordinary CreateCompatibleDC face bitmaps.
-        if (hbm === gdiCtx.getDCSelectedBitmap(hdc) && gdiCtx.hasWindowBlit(hdc)) {
-            const surface = gdiCtx.getDCSurfacePixels(hdc);
-            if (surface) {
-                Logger.verbose(LogCategory.GDI32,
-                    `GetDIBits: self-surface read hdc=0x${hdc.toString(16)} hbm=0x${hbm.toString(16)} ${surface.width}x${surface.height}`);
-                userObj = { type: 'BITMAP', width: surface.width, height: surface.height, pixels: surface.data };
+        const { width, height, dibBpp, dibStride, bitsPtr, dibPalette, dibMasks } = bitmap, topDown = !!bitmap.dibTopDown;
+        const isSection = bitsPtr && dibStride > 0, bpp: number = isSection ? dibBpp ?? 32 : bitmap.bmBpp ?? 32, memory = gdiGuest32.memory;
+        const bytes = toPlainGuestMemory(mem);
+        const rgba = (): ArrayLike<number> | null => {
+            if (isSection) {
+                const pixels = readDibSectionRgbaGeneric(bytes, bitsPtr, width, height, dibStride, topDown, bpp, dibPalette, dibMasks, 0, height);
+                // Only 32 bits have a fourth byte.
+                if (pixels && bpp !== 32) for (let i = 3; i < pixels.length; i += 4) pixels[i] = 0;
+                return pixels;
             }
-        }
-
-        if (!userObj || userObj.type !== 'BITMAP') {
-            Logger.warn(LogCategory.GDI32, `GetDIBits: Invalid bitmap handle 0x${hbm.toString(16)}`);
-            return 0;
-        }
-
-        const width = userObj.width || 0;
-        const height = userObj.height || 0;
-        if (width <= 0 || height <= 0) {
-            Logger.warn(LogCategory.GDI32, `GetDIBits: Invalid bitmap dimensions ${width}x${height}`);
-            return 0;
-        }
-
-        // Leaf hot loop: the RGBA→DIB write-back below stores 3-4 bytes per pixel through
-        // `mem`, which the dispatcher hands us as v86's always-live Proxy. Nothing between
-        // here and the loop re-enters the guest, so a plain view cannot go stale.
-        mem = toPlainGuestMemory(mem);
-        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-
-        // Read requested biHeight from caller's BITMAPINFO
-        // If biHeight is negative, caller wants top-down DIB (no Y flip)
-        // If biHeight is positive or zero, caller wants bottom-up DIB (Y flip needed)
-        const requestedBiHeight = view.getInt32(lpbmi + 8, true);
-        const wantsTopDown = requestedBiHeight < 0;
-
-        // Honor the caller's requested colour depth. Apps that build their own BITMAPINFO with
-        // biBitCount=24 (HL's owner-draw button compositor FUN_0041a360 / FUN_00431850) size the
-        // destination buffer at a 24bpp (3-byte, DWORD-padded) stride; writing 32bpp into it
-        // misaligns every pixel and the app's subsequent blend renders as multicolour confetti.
-        // Default to 32bpp for any other request (preserves prior behaviour for 32bpp callers).
-        const requestedBiBitCount = view.getUint16(lpbmi + 14, true);
-        const outBpp = requestedBiBitCount === 24 ? 24 : 32;
-        const outBytesPerPixel = outBpp === 24 ? 3 : 4;
-        const outStride = outBpp === 24 ? (((width * 3) + 3) & ~3) : (width * 4);
-
-        // Fill BITMAPINFOHEADER structure (40 bytes)
-        // biSize
-        view.setUint32(lpbmi, 40, true);
-        // biWidth
-        view.setInt32(lpbmi + 4, width, true);
-        // biHeight - preserve sign from caller's request
-        view.setInt32(lpbmi + 8, wantsTopDown ? -height : height, true);
-        // biPlanes
-        view.setUint16(lpbmi + 12, 1, true);
-        // biBitCount - honor the requested depth (24 or 32)
-        view.setUint16(lpbmi + 14, outBpp, true);
-        // biCompression (BI_RGB = 0)
-        view.setUint32(lpbmi + 16, 0, true);
-        // biSizeImage (stride * height)
-        const imageSize = outStride * height;
-        view.setUint32(lpbmi + 20, imageSize, true);
-        // biXPelsPerMeter
-        view.setInt32(lpbmi + 24, 0, true);
-        // biYPelsPerMeter
-        view.setInt32(lpbmi + 28, 0, true);
-        // biClrUsed
-        view.setUint32(lpbmi + 32, 0, true);
-        // biClrImportant
-        view.setUint32(lpbmi + 36, 0, true);
-
-        Logger.verbose(LogCategory.GDI32, `GetDIBits: requestedBiHeight=${requestedBiHeight} wantsTopDown=${wantsTopDown}`);
-
-        // If lpvBits is NULL, just fill BITMAPINFO and return
-        if (!lpvBits) {
-            Logger.verbose(LogCategory.GDI32, `GetDIBits: lpvBits is NULL, filled BITMAPINFO only`);
-            return cLines > 0 ? cLines : height; // Return number of lines
-        }
-
-        // DIBSection path: prefer the real section memory over shadow RGBA cache.
-        const dibBitsPtr = (userObj as any).bitsPtr as number | undefined;
-        const dibBpp = (userObj as any).dibBpp as number | undefined;
-        const dibStride = (userObj as any).dibStride as number | undefined;
-        const dibTopDown = !!(userObj as any).dibTopDown;
-        if (dibBitsPtr && dibBpp === 32 && outBpp === 32 && dibStride && dibStride > 0) {
-            const actualStart = Math.max(0, start);
-            const actualEnd = Math.min(height, actualStart + (cLines > 0 ? cLines : height));
-            const linesToCopy = actualEnd - actualStart;
-            if (linesToCopy <= 0) return 0;
-
-            const bytesPerLine = width * 4;
-            const copyBytes = Math.min(bytesPerLine, dibStride);
-            for (let i = 0; i < linesToCopy; i++) {
-                const logicalSrcLine = actualStart + i; // top-down logical space
-                const srcPhysicalLine = dibTopDown ? logicalSrcLine : (height - 1 - logicalSrcLine);
-                const dstLine = wantsTopDown ? i : (linesToCopy - 1 - i);
-                const srcOff = dibBitsPtr + srcPhysicalLine * dibStride;
-                const dstOff = lpvBits + dstLine * bytesPerLine;
-                mem.set(mem.subarray(srcOff, srcOff + copyBytes), dstOff);
-                if (copyBytes < bytesPerLine) {
-                    mem.fill(0, dstOff + copyBytes, dstOff + bytesPerLine);
-                }
-            }
-            Logger.verbose(LogCategory.GDI32, `GetDIBits: copied ${linesToCopy} lines from DIBSection bits=0x${dibBitsPtr.toString(16)}`);
-            return linesToCopy;
-        }
-
-        // Calculate actual lines to copy
-        const actualStart = Math.max(0, start);
-        const actualEnd = Math.min(height, actualStart + (cLines > 0 ? cLines : height));
-        const linesToCopy = actualEnd - actualStart;
-
-        const dibRgba = dibBitsPtr && dibStride && dibStride > 0 && linesToCopy > 0
-            ? readDibSectionRgbaGeneric(mem, dibBitsPtr, width, height, dibStride, dibTopDown, dibBpp ?? 32,
-                (userObj as any).dibPalette, (userObj as any).dibMasks, actualStart, linesToCopy)
-            : null;
-        const dibRowBase = dibRgba ? actualStart : 0;
-        const zeroReserved = !!dibRgba && (dibBpp ?? 32) !== 32;
-
-        // Copy pixel data to output buffer
-        if (!dibRgba && !userObj.pixels) {
-            Logger.warn(LogCategory.GDI32, 'GetDIBits: Bitmap has no pixel data');
-            return 0;
-        }
-
-        if (linesToCopy <= 0) {
-            Logger.verbose(LogCategory.GDI32, 'GetDIBits: No lines to copy');
-            return 0;
-        }
-
-        // Get source pixels (RGBA format, top-down).
-        // For a compatible bitmap the raw `pixels` buffer is just the creation-time fill;
-        // the real content lives in its backing canvas (kept current by BitBlt writeback).
-        // HL builds its owner-draw button faces by compositing btns_main tiles into a
-        // compatible bitmap then GetDIBits-ing it back, so we must read the canvas here —
-        // reading `pixels` returned the init colour (the buttons rendered as solid blocks).
-        let sourcePixels: Uint8Array | Uint8ClampedArray;
-        const renderedPixels = (userObj as any).compatibleBitmap
-            ? System.getInstance().gdiContext.getBitmapRenderedPixels(hbm)
-            : null;
-        if (dibRgba) {
-            sourcePixels = dibRgba;
-        } else if (renderedPixels) {
-            sourcePixels = renderedPixels;
-        } else if (userObj.pixels instanceof Uint8ClampedArray || userObj.pixels instanceof Uint8Array) {
-            sourcePixels = userObj.pixels;
-        } else if (userObj.pixels instanceof ArrayBuffer) {
-            sourcePixels = new Uint8Array(userObj.pixels);
-        } else {
-            Logger.warn(LogCategory.GDI32, 'GetDIBits: Unsupported pixel format');
-            return 0;
-        }
-
-        // DEBUG (opt-in): set `(globalThis as any).__gdibDumpName` to a prefix to dump the next
-        // GetDIBits source bitmap to logs/debug/<prefix>.png (see dumpRgbaToPng). Off by default.
+            // The canvas has what was drawn on a bitmap, its pixels are those that it began with.
+            const { pixels } = bitmap, drawn = bitmap.compatibleBitmap ? gdi.getBitmapRenderedPixels(hbm) : null;
+            return drawn ?? (pixels instanceof ArrayBuffer ? new Uint8Array(pixels) : pixels ?? null);
+        };
         const dumpName = (globalThis as any).__gdibDumpName;
         if (dumpName) {
             (globalThis as any).__gdibDumpName = undefined;
-            dumpRgbaToPng(`${dumpName}_${width}x${height}_hbm${hbm.toString(16)}`, sourcePixels, width, height);
+            const pixels = rgba();
+            if (pixels) dumpRgbaToPng(`${dumpName}_${width}x${height}_hbm${hbm.toString(16)}`, pixels as Uint8Array, width, height);
         }
-
-        // DIB format depends on biHeight sign:
-        // - Positive biHeight = bottom-up DIB (need to flip Y)
-        // - Negative biHeight = top-down DIB (no flip needed)
-        // Source canvas pixels are always RGBA (4-byte) top-down; the destination stride/depth
-        // is whatever the caller asked for (outStride/outBytesPerPixel, 24 or 32bpp).
-        const srcStride = width * 4;
-
-        for (let i = 0; i < linesToCopy; i++) {
-            const srcLine = actualStart + i; // Source line (top-down, 0 = top)
-            // Destination line depends on requested format
-            const dstLine = wantsTopDown ? i : (linesToCopy - 1 - i);
-
-            // Source: top-down RGBA; Destination: caller's stride/depth (BGR or BGRA)
-            const srcOffset = (srcLine - dibRowBase) * srcStride;
-            const dstOffset = dstLine * outStride;
-
-            for (let x = 0; x < width; x++) {
-                const srcPixel = srcOffset + (x * 4);
-                const dstPixel = dstOffset + (x * outBytesPerPixel);
-
-                // Windows DIB uses BGR(A) byte order; canvas uses RGBA
-                const r = sourcePixels[srcPixel];
-                const g = sourcePixels[srcPixel + 1];
-                const b = sourcePixels[srcPixel + 2];
-
-                mem[lpvBits + dstPixel] = b;     // Blue
-                mem[lpvBits + dstPixel + 1] = g; // Green
-                mem[lpvBits + dstPixel + 2] = r; // Red
-                if (outBytesPerPixel === 4) {
-                    mem[lpvBits + dstPixel + 3] = zeroReserved ? 0 : sourcePixels[srcPixel + 3]; // Alpha
-                }
-            }
-        }
-
-        Logger.verbose(LogCategory.GDI32, `GetDIBits: Copied ${linesToCopy} lines (${width}x${height} bitmap) ${outBpp}bpp wantsTopDown=${wantsTopDown}`);
-
-        // Debug: Sample some pixels from the output buffer to verify data was written
-        if (linesToCopy > 0 && lpvBits) {
-            const firstPixel = [mem[lpvBits], mem[lpvBits + 1], mem[lpvBits + 2], mem[lpvBits + 3]];
-            const midOffset = Math.floor(linesToCopy / 2) * outStride + Math.floor(width / 2) * outBytesPerPixel;
-            const midPixel = [mem[lpvBits + midOffset], mem[lpvBits + midOffset + 1], mem[lpvBits + midOffset + 2], mem[lpvBits + midOffset + 3]];
-            const anyNonZero = firstPixel.some(v => v !== 0) || midPixel.some(v => v !== 0);
-            Logger.verbose(LogCategory.GDI32, `GetDIBits DIAGNOSTIC: lpvBits=0x${lpvBits.toString(16)} firstPixel=[${firstPixel.join(',')}] midPixel=[${midPixel.join(',')}] anyNonZero=${anyNonZero}`);
-        }
-
-        // Store buffer address for potential texture loading workaround
-        if (linesToCopy > 0 && lpvBits) {
-            lastGetDIBitsBuffer = { address: lpvBits, width, height };
-        }
-        
-        
-        return linesToCopy;
+        const copied = getDib(memory, {
+            width, height, bpp, rgba,
+            colors: bpp > 8 ? undefined : isSection ? dibPalette && Array.from(dibPalette as Uint32Array, color => color & 0xffffff) : bpp === 1 ? [0, 0xffffff] : undefined,
+            rows: isSection && !(bpp === 16 && dibMasks) && !(bpp === 32 && dibMasks && dibMasks[0] !== 0xff0000) ? { bytes, offset: bitsPtr, stride: dibStride, topDown } : undefined,
+        }, start | 0, lines, bits, header, usage, () => {
+            const entries = defaultColorTable8();
+            return Array.from({ length: 256 }, (_, i) => entries[4 * i]! << 16 | entries[4 * i + 1]! << 8 | entries[4 * i + 2]!);
+        });
+        if (bits && copied) lastGetDIBitsBuffer = { address: bits, width, height };
+        Logger.verbose(LogCategory.GDI32, `GetDIBits(hdc=0x${hdc.toString(16)}, hbm=0x${hbm.toString(16)}, start=${start}, lines=${lines}, bits=0x${bits.toString(16)}) -> ${copied}`);
+        return copied;
     };
 
     // GetDIBColorTable - get DIB color table
