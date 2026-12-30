@@ -559,50 +559,6 @@ export function createBrush(gdi: GDIContext, brush: Brush, sourceBitmap: number)
     return handle;
 }
 
-/**
- * Create a compatible bitmap with the specified dimensions
- * Creates a bitmap object compatible with the device context
- */
-export function createCompatibleBitmap(gdi: GDIContext, hdc: number, cx: number, cy: number): number {
-    if (cx <= 0 || cy <= 0) {
-        Logger.warn(LogCategory.GDI32, `createCompatibleBitmap: Invalid dimensions ${cx}x${cy}`);
-        return 0;
-    }
-
-    // Get DC to determine color depth (for now, assume 32-bit RGBA)
-    const ctx = gdi.contexts.get(hdc);
-    const bitsPerPixel = 32; // RGBA = 32 bits per pixel
-    const bytesPerPixel = 4;
-    const widthBytes = cx * bytesPerPixel;
-    const pixelDataSize = widthBytes * cy;
-
-    // Create empty pixel buffer. Real Windows leaves contents undefined; zero-filled
-    // opaque black matches typical GDI DDB behaviour on Win9x.
-    const pixels = new Uint8Array(pixelDataSize);
-    for (let i = 3; i < pixelDataSize; i += 4) pixels[i] = 0xFF;
-
-    // Create bitmap object through SystemResourceProvider
-    const resourceData: any = {
-        type: 'BITMAP',
-        name: 0, // No resource name
-        width: cx,
-        height: cy,
-        loading: false,
-        pixels: pixels,
-        // A DDB's rendered canvas remains authoritative after the first draw.
-        compatibleBitmap: true,
-        compatibleEmpty: true,
-    };
-
-    const handle = SystemResourceProvider.getInstance().registerUserObject(resourceData);
-    if (cx >= 640 || cy >= 480) {
-        Logger.log(LogCategory.GDI32, `createCompatibleBitmap(hdc=0x${hdc.toString(16)}, ${cx}x${cy}) -> 0x${handle.toString(16)}`);
-    } else {
-        Logger.verbose(LogCategory.GDI32, `createCompatibleBitmap(hdc=0x${hdc.toString(16)}, ${cx}x${cy}) -> 0x${handle.toString(16)}`);
-    }
-    return handle;
-}
-
 /** A pen as CreatePen makes it, or with `dashes` one of ExtCreatePen (see Pen). Its width can be 0, which GetObject tells. */
 export function createPen(gdi: GDIContext, penStyle: number, penWidth: number, penColor: number, penDashes?: readonly number[]): number {
     const handle = gdi.nextHgdiobj++;

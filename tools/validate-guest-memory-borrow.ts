@@ -62,7 +62,6 @@ const LEGACY = new Map<string, number>([
     ["core/cpu/hypercall-data.ts", 1],
     ["core/debug/dbg-commands.ts", 2],
     ["core/thunking/thunk-utils.ts", 1],
-    ["modules/gdi32/context.ts", 4],
     ["modules/kernel32/module/module.ts", 1],
     ["modules/mss32/file-io.ts", 2],
     ["modules/user32/controls.ts", 2],

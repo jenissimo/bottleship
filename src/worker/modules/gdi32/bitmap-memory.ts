@@ -1,5 +1,4 @@
 /** Where the bits of DIB sections are: the memory of the program, whatever ABI it has. */
-import { toPlainGuestMemory } from "../../core/memory/guest-memory";
 import { System } from "../../core/system";
 
 export interface BitmapMemory {
@@ -11,11 +10,7 @@ export interface BitmapMemory {
 }
 
 const i386: BitmapMemory = {
-    bytes() {
-        const process = System.getInstance().process;
-        const memory = process?.getCurrentMemory?.() ?? process?.v86?.mem8 ?? process?.v86?.v86?.cpu?.mem8;
-        return memory && toPlainGuestMemory(memory);
-    },
+    bytes: () => System.getInstance().process?.getCurrentMemory(),
     allocate(size) {
         const address = System.getInstance().process?.memory.alloc(size, "HEAP", "rw") ?? 0;
         if (address) this.bytes()?.fill(0, address, address + size);

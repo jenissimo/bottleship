@@ -27,7 +27,6 @@ import {
     letGoOfObjects,
     createSolidBrush as createSolidBrushImpl,
     createBrush as createBrushImpl,
-    createCompatibleBitmap as createCompatibleBitmapImpl,
     createPen as createPenImpl,
     getSelectedFontFace as getSelectedFontFaceImpl,
     createFont as createFontImpl,
@@ -2118,10 +2117,6 @@ export class GDIContext {
 
     createBrush(brush: Brush, sourceBitmap: number): number {
         return createBrushImpl(this, brush, sourceBitmap);
-    }
-
-    createCompatibleBitmap(hdc: number, cx: number, cy: number): number {
-        return createCompatibleBitmapImpl(this, hdc, cx, cy);
     }
 
     selectObject(hdc: number, hgdiobj: number): number {
