@@ -8,19 +8,31 @@ import { preserveMemBinding } from "./helpers/scoped-process-state";
 preserveMemBinding();
 const MODULES = join(import.meta.dir, "../../src/worker/modules");
 
-const { variables, handlers, failures } = await moduleExports();
+const loaded = await moduleExports(), { variables, handlers, failures } = loaded;
+const index = ApiCoverageIndex.load(join(import.meta.dir, "../.."), loaded);
+const status = (names: string[]) => names.map(name => index.lookup(name.split(":")[0]!, name.split(":")[1]!)?.status ?? "none");
 
 test("every module starts, so none of them has to be read from the source", () => {
     expect([...failures]).toEqual([]);
 });
 
 test("tables that a module puts together while it starts count as implemented, and look-alikes in the source do not", () => {
-    const index = ApiCoverageIndex.load(join(import.meta.dir, "../.."), handlers);
-    const status = (names: string[]) => names.map(name => index.lookup(name.split(":")[0]!, name.split(":")[1]!)?.status ?? "none");
     expect(status(["kernel32:CloseHandle", "kernel32:CreateFileA", "user32:MessageBoxA", "ws2_32:socket", "crypt32:CertOpenStore", "psapi:EnumProcesses", "crtdll:sqrt"]))
         .toEqual(Array(7).fill("implemented"));
     expect(status(["user32:wndproc", "oleaut32:captureState"])).toEqual(["none", "none"]);
     expect(index.getModule("kernel32")!.unresolvedMerges).toEqual([]);
+});
+
+test("names from groups of a descriptor, with an underscore or with only an ordinal are found too", () => {
+    expect(status(["msvcrt:memcpy_s", "msvcr90:mbstowcs_s", "msvcr71:??0bad_cast@@QAE@PBD@Z"])).toEqual(Array(3).fill("implemented"));
+    expect(["dsound:1", "oleaut32:6", "oleaut32:148", "ws2_32:23", "wsock32:52"].map(id => index.lookupOrdinal(id.split(":")[0]!, Number(id.split(":")[1]))?.status))
+        .toEqual(Array(5).fill("implemented"));
+});
+
+test("a function of oleaut32 answers by its name as well as by its ordinal", () => {
+    const functions = loaded.declared.get("oleaut32")!, handled = handlers.get("oleaut32")!;
+    expect(functions.filter(fn => fn.ordinal === undefined || fn.name.startsWith("ord_"))).toEqual([]);
+    expect(["SysAllocString", "SysAllocStringLen", "VariantInit", "SafeArrayLock"].filter(name => !handled.has(name))).toEqual([]);
 });
 
 test("the runtime modules name their variables, those of a loop too, and their handlers", () => {

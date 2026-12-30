@@ -35,18 +35,16 @@ function createOleaut32ForBstrTests(): Oleaut32 {
 
 describe("OLEAUT32 ordinal 150", () => {
     test("describes the SysAllocStringByteLen ABI", () => {
-        const ordinal = oleaut32Module.functions.find(fn => fn.name === "ord_150");
-        expect(ordinal?.ordinal).toBe(150);
+        const ordinal = oleaut32Module.functions.find(fn => fn.ordinal === 150);
+        expect(ordinal?.name).toBe("SysAllocStringByteLen");
         expect(ordinal?.params.length).toBe(2);
-        expect(oleaut32Module.functions.some(fn => fn.name === "SysAllocStringByteLen")).toBe(true);
     });
 
-    test("allocates a byte-counted BSTR and aliases the named export", () => {
+    test("allocates a byte-counted BSTR", () => {
         const oleaut = createOleaut32ForBstrTests();
         mem.set([0x41, 0x00, 0x42, 0xff], 0x1000);
 
-        expect(oleaut.exports["ord_150"]).toBe(oleaut.exports["SysAllocStringByteLen"]);
-        const bstr = oleaut.exports["ord_150"]!({} as any, mem, [0x1000, 4]) as number;
+        const bstr = oleaut.exports["SysAllocStringByteLen"]!({} as any, mem, [0x1000, 4]) as number;
 
         expect(bstr).toBe(0x3004);
         expect(view.getUint32(bstr - 4, true)).toBe(4);
@@ -65,9 +63,8 @@ describe("OLEAUT32 ordinal 150", () => {
 
 test("OLEAUT32 exposes OaBuildVersion by name and by ordinal 170", () => {
     const ordinal = oleaut32Module.functions.find(fn => fn.ordinal === 170);
-    expect(ordinal?.name).toBe("ord_170");
+    expect(ordinal?.name).toBe("OaBuildVersion");
     expect(ordinal?.params).toHaveLength(0);
     const oleaut = createOleaut32ForBstrTests();
-    expect(oleaut.exports["ord_170"]).toBe(oleaut.exports["OaBuildVersion"]);
     expect(oleaut.exports["OaBuildVersion"]!({} as any, mem, [])).toBe(0x00321396);
 });

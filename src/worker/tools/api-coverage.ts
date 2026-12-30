@@ -31,6 +31,7 @@ import * as ts from 'typescript';
 import { SignatureValidator } from './signature-validator';
 import { SILENT_STUBS } from '../core/diagnostics/api-census';
 import { REFERENCE_ARG_COUNTS } from '../reference-argcounts.generated';
+import type { FunctionDescriptor } from '../api/types';
 import { resolveThunkedDllAlias } from '../core/dll-aliases';
 import { EMU_NATIVE_VIDEO_DLLS, VIDEO_DLL_NAMES } from '../core/cpu/emulator-config';
 import { deriveStackCleanupFromMangledName } from '../core/thunking/msvc-mangling';
@@ -733,6 +734,12 @@ function scanExtraExports(filePath: string, graph: SourceGraph): ImplRecord[] {
  */
 export type AbiSource = 'descriptor' | 'cross-module' | 'reference' | 'decoration' | 'mangled' | null;
 
+/** By module, what tools/module-exports.ts found out by loading and starting it. */
+export interface LoadedModules {
+    declared: ReadonlyMap<string, readonly FunctionDescriptor[]>;
+    handlers: ReadonlyMap<string, ReadonlySet<string>>;
+}
+
 export class ApiCoverageIndex {
     private modules = new Map<string, ModuleCoverage>();
     /** Undecorated lowercase export name → argCount, pooled across EVERY module. */
@@ -741,11 +748,11 @@ export class ApiCoverageIndex {
     private constructor(private readonly repoRoot: string) { }
 
     /**
-     * Scan `src/worker/api` + `src/worker/modules` once. `handlers` is what started modules say they answer, by
-     * module (tools/module-exports.ts). It settles for them what the scan can only guess, in both directions:
-     * tables put together at run time, and object keys that only look like exports.
+     * Scan `src/worker/api` + `src/worker/modules` once. `loaded` is what the modules themselves declare and
+     * answer. It settles for them what the scan can only guess, in both directions: tables put together at run
+     * time, and object keys that only look like exports.
      */
-    static load(repoRoot: string, handlers?: ReadonlyMap<string, ReadonlySet<string>>): ApiCoverageIndex {
+    static load(repoRoot: string, loaded?: LoadedModules): ApiCoverageIndex {
         const index = new ApiCoverageIndex(repoRoot);
         const apiDir = path.join(repoRoot, 'src/worker/api');
         const modulesDir = path.join(repoRoot, 'src/worker/modules');
@@ -761,8 +768,12 @@ export class ApiCoverageIndex {
             const moduleName = file.replace(/\.api\.ts$/, '').toLowerCase();
             const apiFile = path.join(apiDir, file);
             const apiContent = fs.readFileSync(apiFile, 'utf-8');
-            const declared = validator.extractApiFunctions(apiFile, apiContent, { modulesOnly: true });
-            const ordinals = scanOrdinals(apiFile, apiContent);
+            const functions = loaded?.declared.get(moduleName);
+            const declared = functions ? Object.fromEntries(functions.map(fn => [fn.name, fn.params.length]))
+                : validator.extractApiFunctions(apiFile, apiContent, { modulesOnly: true });
+            const ordinals = functions
+                ? new Map(functions.flatMap(fn => fn.ordinal === undefined ? [] : [[fn.ordinal, fn.name.toLowerCase()] as const]))
+                : scanOrdinals(apiFile, apiContent);
 
             const implFiles = collectImplFiles(modulesDir, moduleName, apiModuleNames);
             const implemented = new Map<string, ImplRecord>();
@@ -798,7 +809,7 @@ export class ApiCoverageIndex {
                 } catch { /* an unparseable file must not sink the whole census */ }
             }
 
-            const answered = handlers?.get(moduleName);
+            const answered = loaded?.handlers.get(moduleName);
             if (answered) {
                 const known = new Set<string>();
                 for (const name of answered) {
