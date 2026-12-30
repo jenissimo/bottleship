@@ -741,7 +741,7 @@ export class PELoader {
         const importDirRVA = peView.getUint32(optHeaderPtr + 104, true);
         this.sideBySide.reset();
         const exePath = system.executablePath || `C:\\${system.executableName}`;
-        this.bindManifest(readManifestFromModule(this.memory, baseAddress)
+        await this.bindManifest(readManifestFromModule(this.memory, baseAddress)
             ?? (this.vfs && await readManifestBeside(this.vfs, exePath)), exePath);
         // One C runtime for the whole process, decided before the first import is bound.
         await this.planProcessCrtBinding(system.executableName || 'exe', peData);
@@ -1079,7 +1079,7 @@ export class PELoader {
             // Process DLL's own imports (recursive)
             // Native DLLs importing thunked modules (kernel32, user32, dinput, etc.)
             // get HLE thunk stubs patched into their IAT.
-            this.bindManifest(readManifestFromModule(this.memory, baseAddress), dllPath);
+            await this.bindManifest(readManifestFromModule(this.memory, baseAddress), dllPath);
             const importDirRVA = peView.getUint32(optHeaderPtr + 104, true);
             if (importDirRVA !== 0) {
                 Logger.warn(LogCategory.SYSTEM,
@@ -1483,9 +1483,11 @@ export class PELoader {
     }
 
     /** Side-by-side DLLs of one image, bound before its imports are. */
-    private bindManifest(manifestXml: string | null | undefined, imagePath: string): void {
+    private async bindManifest(manifestXml: string | null | undefined, imagePath: string): Promise<void> {
         if (!manifestXml || !this.vfs) return;
-        this.sideBySide.add(manifestXml, imagePath.slice(0, imagePath.lastIndexOf('\\') + 1), this.vfs);
+        const imageDir = imagePath.slice(0, imagePath.lastIndexOf('\\') + 1);
+        await this.sideBySide.installLooseRuntimes(manifestXml, imageDir, this.vfs);
+        this.sideBySide.add(manifestXml, imageDir, this.vfs);
     }
 
     /** Every DLL of the installed assembly a bound manifest names. */

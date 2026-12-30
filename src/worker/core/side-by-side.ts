@@ -20,6 +20,7 @@ import type { VirtualFileSystem } from '../runtime/filesystem/vfs';
 const RT_MANIFEST = 24;
 const CREATEPROCESS_MANIFEST_RESOURCE_ID = 1;
 const ISOLATIONAWARE_MANIFEST_RESOURCE_ID = 2;
+const OPEN_EXISTING = 3, CREATE_ALWAYS = 2;
 const WINSXS_DIR = 'C:\\WINDOWS\\WinSxS';
 
 export interface AssemblyIdentity {
@@ -144,6 +145,40 @@ export class SideBySideAssemblies {
                 if (entry.kind === 'file' && /\.dll$/i.test(entry.name)) this.files.set(entry.name.toLowerCase(), entry.path);
             }
             Logger.log(LogCategory.SYSTEM, `[SxS] ${asm.name} ${asm.version} -> ${dir}`);
+        }
+    }
+
+    /**
+     * Install the Visual C++ runtimes that a manifest names and that lie loose beside the image.
+     * A game's setup runs Microsoft's redistributable, which puts them into WinSxS; a bundle
+     * made from the game's folder has only the loose copy, and that one stops with R6034.
+     */
+    async installLooseRuntimes(
+        manifestXml: string,
+        imageDir: string,
+        vfs: Pick<VirtualFileSystem, 'listDirectory' | 'statEntry' | 'open' | 'getFileSize' | 'read' | 'write' | 'ensureDirTreeSync'>,
+    ): Promise<void> {
+        const base = imageDir.endsWith('\\') ? imageDir : `${imageDir}\\`;
+        for (const asm of parseManifestDependencies(manifestXml)) {
+            const release = /^microsoft\.vc(80|90)\.crt$/i.exec(asm.name)?.[1];
+            if (!release || !asm.version || this.assemblies.has(asm.name.toLowerCase())) continue;
+            // With its manifest beside it the loose copy is a private assembly and content where it is.
+            if (vfs.statEntry(`${base}${asm.name}.manifest`)?.kind === 'file') continue;
+            if (this.findInstalled(asm, vfs) || this.findPrivate(asm, imageDir, vfs)) continue;
+            const loose = ['msvcr', 'msvcp', 'msvcm']
+                .map((name) => `${name}${release}.dll`)
+                .filter((name) => vfs.statEntry(`${base}${name}`)?.kind === 'file');
+            if (!loose.includes(`msvcr${release}.dll`)) continue;
+            const identity = `${asm.processorArchitecture || 'x86'}_${asm.name}_${asm.publicKeyToken}_${asm.version}`;
+            const dir = `${WINSXS_DIR}\\${identity}_x-ww_0`;
+            vfs.ensureDirTreeSync(dir);
+            for (const name of loose) {
+                const from = await vfs.open(`${base}${name}`, 0x80000000, OPEN_EXISTING);
+                const to = from && await vfs.open(`${dir}\\${name}`, 0x40000000, CREATE_ALWAYS);
+                if (from && to) await vfs.write(to, await vfs.read(from, vfs.getFileSize(`${base}${name}`)));
+            }
+            this.installed = null;
+            Logger.log(LogCategory.SYSTEM, `[SxS] installed ${loose.join(', ')} from ${base} as ${dir}`);
         }
     }
 
