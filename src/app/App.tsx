@@ -4,7 +4,7 @@ import { PerformanceHud } from "./PerformanceHud";
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { SessionWorker } from './session-worker';
 import { LaunchOverlay } from "./LaunchOverlay";
-import { Win64FileDialog, type Win64FileDialogRequest } from "./Win64FileDialog";
+import { FileDialog, type FileDialogRequest } from "./FileDialog";
 import { updatePeAotLoadingStatus } from "./pe-aot-loading";
 import type { LaunchProgress } from "./launch-progress";
 import type { PeAotProgress } from "../worker/wwt/pe-aot-progress";
@@ -416,8 +416,7 @@ export default function App() {
   const [refusedLayers, setRefusedLayers] = useState<RefusedLayers | null>(null);
   const [fpuStrictEnabled, setFpuStrictEnabled] = useState(false);
   const [messageBox, setMessageBox] = useState<MessageBoxRequest | null>(null);
-  const fileDialogSerial = useRef(0);
-  const [fileDialogs, setFileDialogs] = useState<(Win64FileDialogRequest & { id: number })[]>([]);
+  const [fileDialogs, setFileDialogs] = useState<FileDialogRequest[]>([]);
   const fileDialog = fileDialogs[0] ?? null;
 
   // Publish a dismisser for the prompt that is on screen. The harness's auto-answer is
@@ -1637,6 +1636,9 @@ export default function App() {
       }
       if (event.data?.type === 'child_session_reset') {
         childSurface.clear();
+        // Only the parent of a child that has ended can still ask for something.
+        setFileDialogs(queue => event.data.freshLaunch || !(worker instanceof SessionWorker) ? []
+          : queue.filter(dialog => dialog.worker === worker.replyTarget(event)));
         if (event.data.freshLaunch) {
           consentHandlersRef.current.handleFreshLaunch();
           setLoadingProgress(prev => prev?.peAot ? { ...prev, peAot: undefined } : prev);
@@ -2087,9 +2089,23 @@ export default function App() {
           ? null
           : { x: Number(x) | 0, y: Number(event.data.y) | 0 };
       }
-      if (event.data?.type === "win64_file_dialog") {
-        const request = { ...event.data, id: ++fileDialogSerial.current };
-        setFileDialogs(queue => [...queue, request]);
+      if (event.data?.type === "show_file_dialog") {
+        const { id, text, caption } = event.data;
+        const targetWorker = worker instanceof SessionWorker ? worker.replyTarget(event) : event.target as Worker;
+        const choose: FileDialogRequest["choose"] = choice => targetWorker.postMessage({ type: "file_dialog_answer", id, choice });
+        const harness = (window as any).__BS__?.harness;
+        // Whatever button the harness presses, the dialog is cancelled.
+        if (typeof harness?.autoModalReply?.({ text, caption }) === "number") choose(null);
+        else {
+          harness?.setLiveModal?.(() => choose(null), { text, caption }, choose);
+          setFileDialogs(queue => [...queue, { ...event.data, worker: targetWorker, choose, state: {}, directory: "", entries: [] }]);
+        }
+      }
+      if (event.data?.type === "file_dialog_state") {
+        const { id, state } = event.data;
+        const targetWorker = worker instanceof SessionWorker ? worker.replyTarget(event) : event.target as Worker;
+        setFileDialogs(queue => queue.map(dialog => dialog.id === id && dialog.worker === targetWorker
+          ? { ...dialog, state, directory: state.directory ?? dialog.directory, entries: state.entries ?? dialog.entries } : dialog));
       }
       if (event.data?.type === "message_box_shown") {
         // The box is a window of the program. Only the harness has something to do with it here.
@@ -2104,6 +2120,8 @@ export default function App() {
       if (event.data?.type === "message_box_closed") {
         (window as any).__BS__?.harness?.setLiveModal?.(null);
         setMessageBox(box => box?.id === event.data.id ? null : box);
+        const targetWorker = worker instanceof SessionWorker ? worker.replyTarget(event) : event.target as Worker;
+        setFileDialogs(queue => queue.filter(dialog => dialog.id !== event.data.id || dialog.worker !== targetWorker));
       }
       // A 64-bit program has no dialogs of its own yet, so the page draws its message boxes.
       if (event.data?.type === "show_message_box") {
@@ -3827,8 +3845,7 @@ export default function App() {
         <MessageBoxModal messageBox={messageBox} onClose={() => setMessageBox(null)} />
       )}
       {fileDialog && (
-        <Win64FileDialog key={fileDialog.id} request={fileDialog}
-          onClose={() => setFileDialogs(queue => queue.filter(item => item.id !== fileDialog.id))} />
+        <FileDialog key={fileDialog.id} {...fileDialog} />
       )}
 
       {networkDialogOpen && (

@@ -40,10 +40,12 @@ import { SOUND_LEDGER_KEY, type SoundRecord } from "../audio/sound-ledger";
 
 /** Verbs handled page-side (browser-only) rather than forwarded to the worker. */
 const BROWSER_ONLY = new Set([
-    "openWgb", "loadPe", "audioGesture", "waitForEvent", "onModal", "dismissModal", "inputSab",
+    "openWgb", "loadPe", "audioGesture", "waitForEvent", "onModal", "dismissModal", "chooseFile", "inputSab",
     "report", "hostModals", "setHostModal", "storageReport",
     "hostRecord", "hostRecordStop", "hostReplay", "networkConsent", "soundLedger",
 ]);
+
+type ChooseFile = (choice: { name: string; index: number; replace: boolean }) => void;
 
 export interface HarnessFacade {
     /** Low-level: invoke any worker command, await the {ok,result|error} reply. */
@@ -82,10 +84,12 @@ export interface HarnessFacade {
     clearModalAnswers(): void;
     /** Resolver App.tsx consults for a prompt; buttonId to auto-answer, null to defer. */
     autoModalReply(box: { text?: string; caption?: string }): number | null;
-    /** App.tsx publishes a dismisser while a MessageBox is on screen (null on close). */
-    setLiveModal(dismiss: ((button: number) => void) | null, box?: { text?: string; caption?: string }): void;
+    /** App.tsx publishes a dismisser while a MessageBox or a file dialog is on screen (null on close). */
+    setLiveModal(dismiss: ((button: number) => void) | null, box?: { text?: string; caption?: string }, choose?: ChooseFile): void;
     /** Answer the modal that is ALREADY on screen. onMessageBox only pre-arms. */
     dismissModal(button?: number | string, required?: boolean): { dismissed: boolean; text?: string };
+    /** Give the file dialog on screen a name, as the user types it. A name it does not take leaves it open. */
+    chooseFile(name: string, options?: { filter?: number; replace?: boolean }): { caption?: string };
     // Generic worker verbs (state, click, breakOn, ...) reachable via the Proxy.
     [cmd: string]: unknown;
 }
@@ -186,10 +190,10 @@ export function installHarnessFacade(worker: Worker, getInputView?: () => Int32A
      * stays parked in MessageBoxA forever. A run that wants the prompt as a pause point
      * — arm logging, then continue — needs this instead.
      */
-    let liveModal: { dismiss: (button: number) => void; box: { text?: string; caption?: string } } | null = null;
+    let liveModal: { dismiss: (button: number) => void; box: { text?: string; caption?: string }; choose?: ChooseFile } | null = null;
 
-    function setLiveModal(dismiss: ((button: number) => void) | null, box: { text?: string; caption?: string } = {}): void {
-        liveModal = dismiss ? { dismiss, box } : null;
+    function setLiveModal(dismiss: ((button: number) => void) | null, box: { text?: string; caption?: string } = {}, choose?: ChooseFile): void {
+        liveModal = dismiss ? { dismiss, box, choose } : null;
     }
 
     /**
@@ -253,6 +257,12 @@ export function installHarnessFacade(worker: Worker, getInputView?: () => Int32A
         liveModal.dismiss(id);
         liveModal = null;
         return { dismissed: true, text };
+    }
+
+    function chooseFile(name: string, { filter = 1, replace = false }: { filter?: number; replace?: boolean } = {}): { caption?: string } {
+        if (!liveModal?.choose) throw new HarnessError("no file dialog is on screen", HarnessErrorCode.NOT_FOUND);
+        liveModal.choose({ name, index: filter, replace });
+        return { caption: liveModal.box.caption };
     }
 
     /** The network permission prompt App.tsx shows (it publishes `__bsNetworkConsent`). */
@@ -690,6 +700,7 @@ export function installHarnessFacade(worker: Worker, getInputView?: () => Int32A
         if (step.cmd === "onModal") { onMessageBox((step.args[0] as string) ?? ".*", (step.args[1] as string | number) ?? "ok"); return { armed: true, pattern: step.args[0] ?? ".*" }; }
         if (step.cmd === "clearModals") { clearModalAnswers(); return { cleared: true }; }
         if (step.cmd === "dismissModal") return dismissModal((step.args[0] as number | string) ?? "ok", (step.args[1] as boolean) ?? true);
+        if (step.cmd === "chooseFile") return chooseFile(step.args[0] as string, step.args[1] as { filter?: number; replace?: boolean } | undefined);
         if (step.cmd === "networkConsent") return networkConsent((step.args[0] as string) ?? "state", step.args[1] as string | undefined, step.args[2] as string | undefined);
         if (step.cmd === "report") return reportWithHost(step.args, step.opts);
         if (step.cmd === "hostModals") return { modals: hostModalCensus() };
@@ -753,6 +764,7 @@ export function installHarnessFacade(worker: Worker, getInputView?: () => Int32A
         autoModalReply,
         setLiveModal,
         dismissModal,
+        chooseFile,
         networkConsent,
         setHostModal,
         hostModals: () => ({ modals: hostModalCensus() }),

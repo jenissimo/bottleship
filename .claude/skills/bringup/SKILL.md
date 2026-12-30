@@ -193,7 +193,8 @@ CLI invocation reconnects without it.
 - A guest blocked on a **MessageBox** looks exactly like a freeze: the host draws it as DOM,
   so no canvas capture shows it and the one string naming the problem is invisible.
   `report().pendingModals` lists them (text, caption, how long it has waited);
-  `dismissModal()` / `onModal()` answer them.
+  `dismissModal()` / `onModal()` answer them. A file dialog is in the same list: `chooseFile(name)`
+  gives it a file, the other two cancel it.
 
 ## 5. Hypothesis from DATA, not reasoning
 

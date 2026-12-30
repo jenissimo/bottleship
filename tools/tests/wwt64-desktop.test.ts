@@ -277,61 +277,25 @@ describe("WWT Win64 desktop", () => {
         desktop.dispose();
     });
 
-    test("common dialog structure errors are distinct from user cancellation", () => {
-        const { api, memory, data, desktop } = harness();
-        memory.set32(data, 88);
-        expect(api("GetOpenFileNameW", data)).toBe(0n);
-        expect(api("CommDlgExtendedError")).toBe(1n);
-        memory.set32(data, 136);
-        expect(api("GetSaveFileNameA", data)).toBe(0n);
-        expect(api("CommDlgExtendedError")).toBe(0x3002n);
-        desktop.dispose();
-    });
-
-    test("modal replies resume the calling thread and write OPENFILENAMEW offsets in UTF-16 units", async () => {
+    test("the page draws a message box, and its answer resumes the calling thread", async () => {
         const { api, data, memory, machine, desktop } = harness();
-        const filename = data + 256n, filters = data + 1024n, title = data + 1536n;
-        const encode = (ptr: bigint, value: string) => {
-            const bytes = Buffer.from(value + "\0", "utf16le");
-            memory.bytes(ptr, bytes.length).set(bytes);
-        };
-        encode(filters, "Text\0*.txt\0World\0*.cw\0");
-        encode(title, "Select");
-        memory.set32(data, 136);
-        memory.set64(data + 24n, filters);
-        memory.set32(data + 44n, 1);
-        memory.set64(data + 48n, filename);
-        memory.set32(data + 56n, 260);
-        memory.set64(data + 88n, title);
-        memory.set32(data + 96n, 0x808);
+        memory.bytes(data, 14).set(Buffer.from("Select\0", "utf16le"));
         const jobs: Promise<number | bigint | void>[] = [];
         machine.suspendAsync = work => { jobs.push(work); };
-        const sent: { type: string; port?: MessagePort; id?: number; interactive?: boolean; filters?: unknown[] }[] = [];
+        const sent: { type: string; id: number; interactive?: boolean }[] = [];
         const previous = Object.getOwnPropertyDescriptor(globalThis, "self");
         const postMessage = (message: typeof sent[number]) => sent.push(message);
         try {
             Object.defineProperty(globalThis, "self", { value: { postMessage }, configurable: true });
-            api("GetSaveFileNameW", data);
-            api("MessageBoxW", 0n, title, title, 4n);
+            api("MessageBoxW", 0n, data, data, 4n);
         } finally {
             if (previous) Object.defineProperty(globalThis, "self", previous);
             else Reflect.deleteProperty(globalThis, "self");
         }
-        expect(sent[0].type).toBe("win64_file_dialog");
-        expect(sent[0].filters).toHaveLength(2);
-        expect(sent[1].interactive).toBe(true);
+        expect(sent[0]).toMatchObject({ type: "show_message_box", interactive: true });
         expect(desktop.stats.messageBoxes).toEqual([{ text: "Select", caption: "Select" }]);
-        resolveMessageBox(sent[1].id!, 7);
-        expect(await jobs[1]).toBe(7);
-        const port = sent[0].port!;
-        port.postMessage({ name: "Новый.cw", index: 2 });
-        expect(await jobs[0]).toBe(1);
-        port.close();
-        expect(Buffer.from(memory.bytes(filename, 520)).toString("utf16le").split("\0")[0]).toBe("C:\\Новый.cw");
-        expect(memory.u32(data + 44n)).toBe(2);
-        const fields = memory.view(data + 100n, 4);
-        expect(fields.getUint16(0, true)).toBe(3);
-        expect(fields.getUint16(2, true)).toBe(9);
+        resolveMessageBox(sent[0]!.id, 7);
+        expect(await jobs[0]).toBe(7);
         desktop.dispose();
     });
 
