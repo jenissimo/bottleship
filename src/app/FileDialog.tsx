@@ -3,6 +3,8 @@ import type { FileDialogChoice, FileDialogState, FileDialogView } from "../worke
 
 export interface FileDialogRequest extends FileDialogView {
   id: number;
+  /** For a script, which sees no title. */
+  text: string;
   worker: Worker | MessagePort;
   directory: string;
   entries: NonNullable<FileDialogState["entries"]>;
@@ -41,7 +43,12 @@ export function FileDialog({ choose, initial, caption, filters, save, multiple, 
     element.showModal();
     field.current!.focus();
     field.current!.select();
-    return () => element.close();
+    // Any button that the harness presses cancels.
+    const closed = (window as any).__BS__?.harness?.addLiveModal?.({
+      box: { text: request.text, caption }, dismiss: () => choose(null),
+      choose: (value: string, filter = request.index, replace = false) => choose({ name: value, index: filter, replace }),
+    });
+    return () => { closed?.(); element.close(); };
   }, []);
 
   const type = (value: string) => { setName(value); setAnswer({}); };

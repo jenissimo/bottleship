@@ -45,7 +45,13 @@ const BROWSER_ONLY = new Set([
     "hostRecord", "hostRecordStop", "hostReplay", "networkConsent", "soundLedger",
 ]);
 
-type ChooseFile = (name: string, filter?: number, replace?: boolean) => void;
+/** A MessageBox or a file dialog on screen. */
+interface LiveModal {
+    box: { text?: string; caption?: string };
+    dismiss(button: number): void;
+    /** Of a file dialog: gives it a name. */
+    choose?(name: string, filter?: number, replace?: boolean): void;
+}
 
 export interface HarnessFacade {
     /** Low-level: invoke any worker command, await the {ok,result|error} reply. */
@@ -84,8 +90,8 @@ export interface HarnessFacade {
     clearModalAnswers(): void;
     /** Resolver App.tsx consults for a prompt; buttonId to auto-answer, null to defer. */
     autoModalReply(box: { text?: string; caption?: string }): number | null;
-    /** App.tsx publishes a dismisser while a MessageBox or a file dialog is on screen (null on close). */
-    setLiveModal(dismiss: ((button: number) => void) | null, box?: { text?: string; caption?: string }, choose?: ChooseFile): void;
+    /** The page publishes each MessageBox and file dialog that is on screen, and calls the result when it is closed. */
+    addLiveModal(modal: LiveModal): () => void;
     /** Answer the modal that is ALREADY on screen. onMessageBox only pre-arms. */
     dismissModal(button?: number | string, required?: boolean): { dismissed: boolean; text?: string };
     /** Give the file dialog on screen a name, as the user types it. A name it does not take leaves it open. */
@@ -184,16 +190,20 @@ export function installHarnessFacade(worker: Worker, getInputView?: () => Int32A
     }
 
     /**
-     * The modal currently on screen, published by App.tsx while it is mounted.
+     * The modals on screen, the newest one last, published by the page while they are there.
      * onMessageBox can only PRE-arm: App.tsx consults the resolver once, before
      * rendering, so arming after a prompt is up answers nothing and the guest thread
      * stays parked in MessageBoxA forever. A run that wants the prompt as a pause point
      * — arm logging, then continue — needs this instead.
      */
-    let liveModal: { dismiss: (button: number) => void; box: { text?: string; caption?: string }; choose?: ChooseFile } | null = null;
+    const liveModals: LiveModal[] = [];
 
-    function setLiveModal(dismiss: ((button: number) => void) | null, box: { text?: string; caption?: string } = {}, choose?: ChooseFile): void {
-        liveModal = dismiss ? { dismiss, box, choose } : null;
+    function addLiveModal(modal: LiveModal): () => void {
+        liveModals.push(modal);
+        return () => {
+            const at = liveModals.indexOf(modal);
+            if (at >= 0) liveModals.splice(at, 1);
+        };
     }
 
     /**
@@ -248,21 +258,21 @@ export function installHarnessFacade(worker: Worker, getInputView?: () => Int32A
      * success reads as "the prompt was dismissed" when the prompt never appeared.
      */
     function dismissModal(button: number | string = "ok", required = true): { dismissed: boolean; text?: string } {
-        if (!liveModal) {
+        const modal = liveModals.pop();
+        if (!modal) {
             if (required) throw new HarnessError("no modal is on screen to dismiss", HarnessErrorCode.NOT_FOUND);
             return { dismissed: false };
         }
         const id = typeof button === "number" ? button : (BUTTON_IDS[button.toLowerCase()] ?? 1);
-        const text = liveModal.box.text;
-        liveModal.dismiss(id);
-        liveModal = null;
-        return { dismissed: true, text };
+        modal.dismiss(id);
+        return { dismissed: true, text: modal.box.text };
     }
 
     function chooseFile(name: string, { filter, replace }: { filter?: number; replace?: boolean } = {}): { caption?: string } {
-        if (!liveModal?.choose) throw new HarnessError("no file dialog is on screen", HarnessErrorCode.NOT_FOUND);
-        liveModal.choose(name, filter, replace);
-        return { caption: liveModal.box.caption };
+        const dialog = [...liveModals].reverse().find(modal => modal.choose);
+        if (!dialog) throw new HarnessError("no file dialog is on screen", HarnessErrorCode.NOT_FOUND);
+        dialog.choose!(name, filter, replace);
+        return { caption: dialog.box.caption };
     }
 
     /** The network permission prompt App.tsx shows (it publishes `__bsNetworkConsent`). */
@@ -762,7 +772,7 @@ export function installHarnessFacade(worker: Worker, getInputView?: () => Int32A
         onMessageBox,
         clearModalAnswers,
         autoModalReply,
-        setLiveModal,
+        addLiveModal,
         dismissModal,
         chooseFile,
         networkConsent,

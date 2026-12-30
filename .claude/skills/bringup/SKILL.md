@@ -108,8 +108,7 @@ CLI invocation reconnects without it.
   it reads exactly like a hang.
   `report().awaitingInput` names that case after the fact: non-null means a UI thread is
   blocked on its message queue in front of a window with enabled controls (listed) - a
-  launcher or setup dialog waiting for a click, not a stall at the last present serial - or
-  that a file dialog is open (`fileDialogs`), which the page draws and `chooseFile` answers.
+  launcher or setup dialog waiting for a click, not a stall at the last present serial.
 - A guest that EXITS CLEANLY while a wait is parked (tickFrames, stepFrames, sleep, waitUntil,
   waitForControl, waitForEvent) ends that wait with `{guestExited:{exitCode, presentSerial,
   lastOutput, lastOutputLine, report}}` instead of an error, and `run()` carries it as
@@ -194,8 +193,7 @@ CLI invocation reconnects without it.
 - A guest blocked on a **MessageBox** looks exactly like a freeze: the host draws it as DOM,
   so no canvas capture shows it and the one string naming the problem is invisible.
   `report().pendingModals` lists them (text, caption, how long it has waited);
-  `dismissModal()` / `onModal()` answer them. A file dialog is in the same list: `chooseFile(name)`
-  gives it a file, the other two cancel it.
+  `dismissModal()` / `onModal()` answer them.
 
 ## 5. Hypothesis from DATA, not reasoning
 

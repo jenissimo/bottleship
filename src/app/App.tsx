@@ -2,6 +2,7 @@ import { ArrowRight } from "@phosphor-icons/react";
 import { EmulatorInfo, EmulatorToolbar, type Engine } from "./EmulatorBar";
 import { PerformanceHud } from "./PerformanceHud";
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { SessionWorker } from './session-worker';
 import { LaunchOverlay } from "./LaunchOverlay";
 import { FileDialog, type FileDialogRequest } from "./FileDialog";
@@ -424,17 +425,17 @@ export default function App() {
   // (stop here, arm logging, continue) has nothing to answer it with afterwards.
   useEffect(() => {
     const harness = (window as any).__BS__?.harness;
-    if (!harness?.setLiveModal) return;
-    if (!messageBox) { harness.setLiveModal(null); return; }
-    harness.setLiveModal(
-      (result: number) => {
+    if (!messageBox) return;
+    return harness?.addLiveModal?.({
+      box: { text: messageBox.text, caption: messageBox.caption },
+      dismiss: (result: number) => {
         messageBox.worker.postMessage({ type: "message_box_result", id: messageBox.id, result });
         setMessageBox(null);
       },
-      { text: messageBox.text, caption: messageBox.caption },
-    );
-    return () => harness.setLiveModal(null);
+    });
   }, [messageBox]);
+  /** For each message box that the program draws itself: tells the harness that it is closed. */
+  const guestBoxesRef = useRef(new Map<number, () => void>());
   const [isPaused, setIsPaused] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [uiSettings, setUiSettings] = useState<UiSettings>(() => loadUiSettings());
@@ -993,6 +994,20 @@ export default function App() {
     window.removeEventListener("pointerdown", handler, true);
   };
 
+  /** Gives the pointer back to the page at once. */
+  const releasePointerLock = () => {
+    if (pointerLockReleaseTimerRef.current) {
+      clearTimeout(pointerLockReleaseTimerRef.current);
+      pointerLockReleaseTimerRef.current = null;
+    }
+    if (document.pointerLockElement) {
+      pointerLockCooldownRef.current = true;
+      document.exitPointerLock();
+      setTimeout(() => { pointerLockCooldownRef.current = false; }, 32);
+    }
+    disarmPointerLockGesture();
+  };
+
   // Pointer Lock is the MOUSE transport for relative intent. Engaging always requires a
   // user gesture, so when not yet locked we only attempt an opportunistic acquire
   // (succeeds inside a gesture, otherwise armed for the next click via handlePointerDown).
@@ -1018,11 +1033,7 @@ export default function App() {
       if (!pointerLockReleaseTimerRef.current) {
         pointerLockReleaseTimerRef.current = setTimeout(() => {
           pointerLockReleaseTimerRef.current = null;
-          if (relativeIntent.get() || !document.pointerLockElement) return;
-          pointerLockCooldownRef.current = true;
-          document.exitPointerLock();
-          setTimeout(() => { pointerLockCooldownRef.current = false; }, 32);
-          disarmPointerLockGesture();
+          if (!relativeIntent.get() && document.pointerLockElement) releasePointerLock();
         }, POINTER_LOCK_RELEASE_SUSTAIN_MS);
       }
     } else {
@@ -1031,16 +1042,20 @@ export default function App() {
   };
 
   // The dialog is answered with the real pointer, so the guest's relative-mouse claim
-  // (and with it Pointer Lock) waits while one is up. updatePointerLockIntent reads only
-  // refs and the store, so whichever render's copy runs here does the same thing.
+  // (and with it Pointer Lock) waits while one is up. A file dialog gets a new state with every
+  // folder, and dropping the hold for a moment would let the guest take the pointer back.
+  // updatePointerLockIntent reads only refs and the store, so whichever render's copy runs here
+  // does the same thing.
+  const pageDialog = messageBox !== null || fileDialog !== null;
   useEffect(() => {
-    relativeIntent.setHostHold(messageBox !== null || fileDialog !== null);
-    updatePointerLockIntent();
+    if (!pageDialog) return;
+    relativeIntent.setHostHold(true);
+    releasePointerLock();
     return () => {
       relativeIntent.setHostHold(false);
       updatePointerLockIntent();
     };
-  }, [messageBox, fileDialog]);
+  }, [pageDialog]);
 
   const sabAvailable = typeof SharedArrayBuffer !== "undefined";
   const isolated = typeof crossOriginIsolated !== "undefined" && crossOriginIsolated === true;
@@ -1640,6 +1655,8 @@ export default function App() {
         setFileDialogs(queue => event.data.freshLaunch || !(worker instanceof SessionWorker) ? []
           : queue.filter(dialog => dialog.worker === worker.replyTarget(event)));
         if (event.data.freshLaunch) {
+          for (const closed of guestBoxesRef.current.values()) closed();
+          guestBoxesRef.current.clear();
           consentHandlersRef.current.handleFreshLaunch();
           setLoadingProgress(prev => prev?.peAot ? { ...prev, peAot: undefined } : prev);
         }
@@ -2090,17 +2107,13 @@ export default function App() {
           : { x: Number(x) | 0, y: Number(event.data.y) | 0 };
       }
       if (event.data?.type === "show_file_dialog") {
-        const { id, text, caption, index } = event.data;
+        const { id, text, caption } = event.data;
         const targetWorker = worker instanceof SessionWorker ? worker.replyTarget(event) : event.target as Worker;
         const choose: FileDialogRequest["choose"] = choice => targetWorker.postMessage({ type: "file_dialog_answer", id, choice });
-        const harness = (window as any).__BS__?.harness;
         // Whatever button the harness presses, the dialog is cancelled.
-        if (typeof harness?.autoModalReply?.({ text, caption }) === "number") choose(null);
-        else {
-          harness?.setLiveModal?.(() => choose(null), { text, caption },
-            (name: string, filter = index, replace = false) => choose({ name, index: filter, replace }));
-          setFileDialogs(queue => [...queue, { ...event.data, worker: targetWorker, choose, state: {}, directory: "", entries: [] }]);
-        }
+        if (typeof (window as any).__BS__?.harness?.autoModalReply?.({ text, caption }) === "number") choose(null);
+        // At once: a script that has heard of the dialog from the worker answers it next.
+        else flushSync(() => setFileDialogs(queue => [...queue, { ...event.data, worker: targetWorker, choose, state: {}, directory: "", entries: [] }]));
       }
       if (event.data?.type === "file_dialog_state") {
         const { id, state } = event.data;
@@ -2116,10 +2129,11 @@ export default function App() {
         const harness = (window as any).__BS__?.harness;
         const autoReply = harness?.autoModalReply?.({ text, caption });
         if (typeof autoReply === "number") press(autoReply);
-        else harness?.setLiveModal?.(press, { text, caption });
+        else if (harness?.addLiveModal) guestBoxesRef.current.set(id, harness.addLiveModal({ box: { text, caption }, dismiss: press }));
       }
       if (event.data?.type === "message_box_closed") {
-        (window as any).__BS__?.harness?.setLiveModal?.(null);
+        guestBoxesRef.current.get(event.data.id)?.();
+        guestBoxesRef.current.delete(event.data.id);
         setMessageBox(box => box?.id === event.data.id ? null : box);
         const targetWorker = worker instanceof SessionWorker ? worker.replyTarget(event) : event.target as Worker;
         setFileDialogs(queue => queue.filter(dialog => dialog.id !== event.data.id || dialog.worker !== targetWorker));
