@@ -19,6 +19,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { readdirSync } from "node:fs";
+import { SystemResourceProvider } from "../../src/worker/core/resources/system-resource-provider";
 import { System } from "../../src/worker/core/system";
 import { describePointerPolicy, resetPointerPolicy } from "../../src/worker/core/pointer-policy";
 import { serializeWindows } from "../../src/worker/harness/serialize";
@@ -129,6 +130,21 @@ describe("built-in classes carry the cursor the OS registered them with", () => 
             expect(getWindowClassByName(name)?.hCursor).toBe(arrow);
         }
         expect(getWindowClassByName("Edit")?.hCursor).toBe(ibeam);
+    });
+
+    test("a remembered handle that names another cursor by now is not handed out", () => {
+        const system = System.getInstance(), tables = [new SystemResourceProvider(), new SystemResourceProvider()];
+        const saved = system.resourceProvider;
+        try {
+            system.resourceProvider = tables[0]!;
+            const ibeam = getSystemCursorHandle(IDC_IBEAM);
+            system.resourceProvider = tables[1]!;
+            const arrow = getSystemCursorHandle(IDC_ARROW);
+            expect(arrow).toBe(ibeam); // the first handle of either table
+            expect(getSystemCursorHandle(IDC_IBEAM)).not.toBe(arrow);
+        } finally {
+            system.resourceProvider = saved;
+        }
     });
 
     test("#32770 is a real pre-registered class, not an unknown name", () => {
