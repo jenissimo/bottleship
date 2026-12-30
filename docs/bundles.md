@@ -241,8 +241,9 @@ bun tools/harness.ts hot-code hot.bin
 bun tools/wgb.ts hot-code game.wgb hot.bin   # add it; without a list, say what the bundle has
 ```
 
-A small machine builds the module once, in the background after the first start has loaded, and keeps
-it. A larger one uses the list until it has its own. The list belongs to exactly these program files:
+A small machine with at least 4 GB of memory builds the module once, in the background after the first
+start has loaded, and keeps it. With less memory it only takes the module that a translation in the
+bundle brings ready. A PC that records uses the list until it has its own. The list belongs to exactly these program files:
 after a patch of the game, record it again. Several lists of the same program add up, and `--replace`
 in front of them leaves out what the bundle had. A wrong list costs some time at the first start and
 nothing else.

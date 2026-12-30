@@ -1195,12 +1195,12 @@ export class BottleShipMachine implements WwtMachine {
      * From now on `hotCode` finds out what the program spends its time in, or takes it from its bundle.
      * `program`: SHA-256 of the file that it was started from. `cpus`: where its registers are.
      */
-    startHotCode(program: string, { records, bundled, bundle, cpus }: HotCodeStart): void {
+    startHotCode(program: string, { records, builds, bundled, bundle, cpus }: HotCodeStart): void {
         const { wallClock, compiler } = this;
         if (!wallClock || !compiler.supportsHotCode || (!records && !bundled)) return;
         this.hotCode?.end();
         this.hotCode = new HotCode({
-            compiler, guestLimit: this.guestLimit, queue: this.peCompiler, records, bundle, cpus, wanted: this.heatWanted,
+            compiler, guestLimit: this.guestLimit, queue: this.peCompiler, records, builds, bundle, cpus, wanted: this.heatWanted,
             memory: this.memory.buffer as unknown as SharedArrayBuffer,
             images: () => this.linkedImages(),
             usualTargets: async ({ digest, base, end, code, usualTargets }) => joinUsualTargets(usualTargets,

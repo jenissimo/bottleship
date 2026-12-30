@@ -5,7 +5,7 @@ import { readHotList, writeHotList, type HotList } from "../../src/worker/wwt/ho
 import { BottleShipMachine } from "../../src/worker/wwt/machine";
 import { packMappedPe } from "../../src/worker/wwt/pe-aot";
 import type { PeAotCompileMessage, PeAotWorkerRequest } from "../../src/worker/wwt/pe-aot-compiler";
-import { hostRecordsHeat } from "../../src/worker/wwt/pe-aot-thread-count";
+import { hostBuildsHotCode, hostRecordsHeat, peAotHost } from "../../src/worker/wwt/pe-aot-thread-count";
 import { WwtCompiler } from "../../src/worker/wwt/translator";
 import { WwtCpu } from "../../src/worker/wwt/cpu";
 import { installFakeOpfs } from "./fixtures/fake-opfs";
@@ -75,7 +75,7 @@ async function start() {
         machine, memory, cpu, view, recording, settle,
         loadA: () => load(A, "a", [MAIN, ADD_3, LOAD, COLD]),
         loadB: () => load(B, "b", [ADD_5]),
-        startHotCode: (start: Partial<HotCodeStart> = {}) => machine.startHotCode(PROGRAM, { records: true, cpus: () => [machine.heatCpu(cpu)], ...start }),
+        startHotCode: (start: Partial<HotCodeStart> = {}) => machine.startHotCode(PROGRAM, { records: true, builds: true, cpus: () => [machine.heatCpu(cpu)], ...start }),
         /** The program shows frames for some time. */
         play(ms: number, frames = 10) {
             for (let i = 0; i <= ms; i += 1000) machine.hotCode!.poll(now += 1000, presents += frames);
@@ -260,6 +260,29 @@ test("a weak host builds the module once from the list of the bundle and records
         program.startHotCode({ records: false });
         expect(program.machine.hotCode).toBeUndefined();
     });
+}, 60_000);
+
+test("a host that is short of memory takes a module that is ready and builds none", async () => {
+    let baked: Uint8Array<ArrayBuffer> | undefined;
+    const bundle = { read: async () => baked && { bytes: baked, seeds: [] }, record: async () => {} };
+    const play = (start: Partial<HotCodeStart>, expected: [hot: boolean, builds: number]) => withStart(async program => {
+        program.machine.keepsImages = false;
+        program.startHotCode({ records: false, bundled: RECORDED, bundle, ...start });
+        await program.loadA();
+        await program.loadB();
+        program.play(30_000);
+        await program.settle();
+        expect([program.isHot(), builds()]).toEqual(expected);
+        expect(program.call(MAIN)).toBe(80);
+    });
+    await play({ builds: false }, [false, 0]);
+    // Refusing leaves nothing behind that would keep a later start from building.
+    const translate = translator.translateHot;
+    translator.translateHot = (...args) => baked = translate.apply(translator, args);
+    try { await play({ builds: true, bundle: undefined }, [true, 1]); } finally { translator.translateHot = translate; }
+    await play({ builds: false, bundle: undefined }, [true, 0]);
+    installFakeOpfs();
+    await play({ builds: false }, [true, 0]);
 }, 60_000);
 
 test("a module that cannot be built is not tried at every start", async () => {
@@ -458,13 +481,15 @@ test("the file of an image goes after it is linked, and its packed copy stays on
 test("strong hosts record, a switch decides for any host, and only the program itself starts it", async () => {
     const host = (processors: unknown, memoryGB?: unknown) => hostRecordsHeat({ sharedMemory: true, processors, memoryGB });
     expect([host(4), host(16, 8), host(3), host(undefined), host(8, 2), host(8, 4)]).toEqual([true, true, false, false, false, true]);
-    const options = globalThis as { __wwtHotModule?: boolean };
+    const mayBuild = (processors: unknown, memoryGB?: unknown) => hostBuildsHotCode({ sharedMemory: true, processors, memoryGB });
+    expect([mayBuild(2, 4), mayBuild(2), mayBuild(2, 2), hostBuildsHotCode(peAotHost({ hardwareConcurrency: 6, userAgent: "iPhone" }))]).toEqual([true, true, false, false]);
+    const options = globalThis as { __wwtHotModule?: boolean }, mayBuildAt: boolean[] = [];
     const register = async (name: string, processors: number, setting?: boolean, bundled?: string) => {
         Object.assign(navigator, { hardwareConcurrency: processors });
         options.__wwtHotModule = setting;
         const started: string[] = [];
         const machine = { wallClock: {}, keepsImages: false, loadPeAot: async () => {},
-            startHotCode: (program: string, { records, bundled }: HotCodeStart) => { if (records || bundled) started.push(program); } };
+            startHotCode: (program: string, { records, builds, bundled }: HotCodeStart) => { if (records || bundled) { started.push(program); mayBuildAt.push(builds); } } };
         const cpu: WwtCpu = Object.assign(Object.create(WwtCpu.prototype), { machine, mem8: new Uint8Array(0x20000), peImages: [], peAotGeneration: 0,
             moduleRanges: [{ start: 0x11000, end: 0x13000, writable: false }], bundleHotCode: bundled ? new Map([[bundled, ONLY_COLD]]) : undefined });
         await cpu.registerPeImage(name, 0x10000, SIZE, minimalPe(0x1000));
@@ -476,5 +501,10 @@ test("strong hosts record, a switch decides for any host, and only the program i
         const own = await sha256Hex(minimalPe(0x1000)), other = "c".repeat(64);
         expect([await register("game.exe", 2, undefined, own), await register("game.exe", 2, false, own), await register("engine.dll", 2, undefined, own), await register("game.exe", 2, undefined, other)])
             .toEqual([[1, false], [0, false], [0, false], [0, false]]);
+        mayBuildAt.length = 0;
+        Object.assign(navigator, { deviceMemory: 2 });
+        await register("game.exe", 2, undefined, own);
+        await register("game.exe", 2, true, own);
+        expect(mayBuildAt).toEqual([false, true]);
     } finally { Reflect.deleteProperty(options, "__wwtHotModule"); }
 });

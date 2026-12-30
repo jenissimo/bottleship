@@ -14,7 +14,7 @@ import type { PeAotStatus } from "./pe-aot-progress";
 import type { BundlePeAot } from "./pe-aot-layer";
 import { peUsualTargets, type PeCallRecorder } from "./pe-call-targets";
 import type { HotList } from "./hot-list";
-import { hostImprovesPeAot, hostRecordsHeat } from "./pe-aot-thread-count";
+import { hostBuildsHotCode, hostImprovesPeAot, hostRecordsHeat } from "./pe-aot-thread-count";
 import { PeProfileRecorder, peProfileEntries, peInlineProfile } from "./pe-profile";
 import { peAotCacheStats } from "./pe-aot-cache";
 import { sha256Hex } from "../savestate/chunk-store";
@@ -688,7 +688,7 @@ export class WwtCpu {
             this.machine.keepsImages = records;
             // Everything but the program itself is registered as a DLL.
             if (fast && options.__wwtHotModule !== false && !/\.dll$/i.test(name)) {
-                this.machine.startHotCode?.(digest, { records, bundled: this.bundleHotCode?.get(digest), bundle, cpus: this.heatCpus });
+                this.machine.startHotCode?.(digest, { records, builds: records || hostBuildsHotCode(), bundled: this.bundleHotCode?.get(digest), bundle, cpus: this.heatCpus });
             }
             const learnOnly = selector === "learn" || (selector === "auto" && !profile.length);
             if (!learnOnly && fast && options.__wwtPeAotLinkage === "page-local") return;

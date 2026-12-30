@@ -49,6 +49,8 @@ export interface HotCodeHost {
     readonly wanted: number;
     /** Whether this host finds out what the program spends its time in. Others know only what its bundle brings. */
     readonly records: boolean;
+    /** Whether it builds a module. Others only take one that is ready. */
+    readonly builds: boolean;
     /** The bundle's own translations. */
     readonly bundle?: Pick<BundlePeAot, "read" | "record">;
     images(): HotCodeImage[];
@@ -62,7 +64,7 @@ export interface HotCodeHost {
     keep(task: Promise<unknown>): void;
 }
 
-export interface HotCodeStart extends Pick<HotCodeHost, "records" | "bundle" | "cpus"> {
+export interface HotCodeStart extends Pick<HotCodeHost, "records" | "builds" | "bundle" | "cpus"> {
     /** The list that the program's bundle brings. */
     readonly bundled?: HotList;
 }
@@ -188,6 +190,7 @@ export class HotCode {
             if (!baked) remember();
             return this.link(stored.bytes, key, used, baked ? "bundle" : "cache");
         }
+        if (!host.builds) return;
         const memory = new Uint8Array(host.memory), hot: HotCodeInput["images"][number][] = [];
         for (const image of used) {
             const described = describe(image), file = described && await image.packed(memory);

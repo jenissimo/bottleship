@@ -58,6 +58,11 @@ export function hostRecordsHeat(host: PeAotHost = peAotHost()): boolean {
     return hostImprovesPeAot(host) && !hasLittleMemory(host.memoryGB);
 }
 
+/** Whether this host may build the module of hot functions from a list that it was given. That takes about 200 MB while the program runs. */
+export function hostBuildsHotCode({ memoryGB }: PeAotHost = peAotHost()): boolean {
+    return !hasLittleMemory(memoryGB);
+}
+
 /** The recording keeps one processor busy for 25 ms at a time. */
 export function heatPauseMs({ processors }: PeAotHost = peAotHost()): number {
     return processorCount(processors) > FEW_PROCESSORS ? 200 : 800;
