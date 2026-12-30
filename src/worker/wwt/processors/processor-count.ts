@@ -55,8 +55,9 @@ export interface ProcessorGame {
  * How many processors the guest gets: two, unless the bundle says one, the host is too small for them,
  * the program is older than PCs with two or the game crashed with them. Nobody could try an older one
  * with two, and races between its threads that hardly ever happened on one processor do there. A bundle
- * that asks for two gets them all the same, on a small host as well. The worker flag overrides
- * everything but the mode.
+ * that asks for two gets them all the same, on a small host as well: a game with two busy threads gains
+ * from them with four processors, also if those are two cores. The worker flag overrides everything but
+ * the mode.
  */
 export async function resolveWwtProcessors(mode: WwtMode, manifest: unknown, { id, program }: ProcessorGame = {}, conditions = conditionsHere()): Promise<number> {
     const flag = flagged();

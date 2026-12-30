@@ -202,7 +202,8 @@ bun tools/wgb.ts patch-manifest game.wgb emulator.processors 1
 After a crash with two processors the emulator tries one at the next start by itself. It goes back to
 two if the game crashes with one as well, and with every new version. `2` in the bundle asks for two
 on smaller PCs too, for older programs, and after a crash. Half-Life 2 is an old game that gains from
-it: compare as above, and play for a while before you write `2` into the bundle of another one.
+it, on a PC with four processors as well; with two we saw no clear difference. Compare as above, and
+play for a while before you write `2` into the bundle of another one.
 
 [Performance measurement](performance.md#a-second-guest-processor) has the details, and what to do
 if the game breaks. In the browser the same setting is **Processors** in the import wizard and in
