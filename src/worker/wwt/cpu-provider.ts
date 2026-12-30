@@ -89,6 +89,7 @@ export interface WwtMachine {
         skipSignal?: AbortSignal, inlineProfile?: Uint8Array<ArrayBuffer>, usualTargets?: Uint8Array<ArrayBuffer>): Promise<void>;
     recordCalls?(on: boolean): PeCallRecorder | undefined;
     readonly hotCode?: HotCode;
+    keepsImages?: boolean;
     startHotCode?(program: string, cpus: () => HeatCpu[]): void;
     heatCpu?(cpu: number): HeatCpu;
     eflags(cpu: number): number;
