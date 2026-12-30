@@ -10,6 +10,7 @@ import { AddressSpace, RegionKind, RegionPerms } from './memory/address-space';
 import { Mem } from './memory/mem-accessor';
 import { MAX_ALLOC_BYTES, MEM_LOWMEM_SIZE, MEM_HEAP_BASE } from './cpu/emulator-config';
 import { EmulatorConfig, VER_PLATFORM_WIN32_NT } from './emulator-config-manager';
+import { CSIDL_APPDATA, CSIDL_LOCAL_APPDATA, CSIDL_PROGRAM_FILES, specialFolderPath } from "../runtime/filesystem/special-folders";
 import { Logger, LogCategory } from './logger';
 import { GUEST_COMPUTER_NAME } from './guest-identity';
 import {
@@ -1388,8 +1389,14 @@ export class Process {
     applyOsEnvironment(): void {
         if (EmulatorConfig.getInstance().osVersion.platformId === VER_PLATFORM_WIN32_NT) {
             this.environment.set("OS", "Windows_NT");
+            this.environment.set("SYSTEMDRIVE", "C:");
+            this.environment.set("PROGRAMFILES", specialFolderPath(CSIDL_PROGRAM_FILES)!);
+            // Programs that build the path of their settings from it have no other way when it is missing.
+            this.environment.set("APPDATA", specialFolderPath(CSIDL_APPDATA)!);
+            if (EmulatorConfig.getInstance().osVersion.major >= 6) this.environment.set("LOCALAPPDATA", specialFolderPath(CSIDL_LOCAL_APPDATA)!);
+            else this.environment.delete("LOCALAPPDATA");
         } else {
-            this.environment.delete("OS");
+            for (const name of ["OS", "SYSTEMDRIVE", "PROGRAMFILES", "APPDATA", "LOCALAPPDATA"]) this.environment.delete(name);
         }
     }
 
