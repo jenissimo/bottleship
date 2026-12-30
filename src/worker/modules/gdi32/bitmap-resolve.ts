@@ -285,7 +285,8 @@ export function dibRectRgba(
         if (reuse) obj.rectScratch = out;
     }
     const outW = into ? into.width : w;
-    if (convertDibRectFast(obj, mem, out, outW, x, y, w, h, bw, bh, bpp)) return { data: out, x, y, width: w, height: h };
+    // Its table for eight bits is too much work for a single pixel.
+    if (w * h > 1 && convertDibRectFast(obj, mem, out, outW, x, y, w, h, bw, bh, bpp)) return { data: out, x, y, width: w, height: h };
     const outStride = outW * 4;
     const palette = obj.dibPalette;
     const decoder16 = bpp === 16 ? new Dib16Decoder(dibColorMasks(16, obj.dibMasks)) : null;
@@ -341,6 +342,17 @@ export function dibRectRgba(
         }
     }
     return { data: out, x, y, width: w, height: h };
+}
+
+export const isDibSection = (hBitmap: number): boolean => !!unwrapBitmapObj(hBitmap)?.bitsPtr;
+
+// @transient(a host pixel, filled before every use)
+const onePixel = { data: new Uint8ClampedArray(4), width: 1, height: 1 };
+
+/** A pixel of a DIB section as a COLORREF, undefined for any other bitmap. The program can have changed it without a call. */
+export function dibSectionPixel(hBitmap: number, x: number, y: number): number | undefined {
+    const obj = unwrapBitmapObj(hBitmap), mem = obj?.bitsPtr ? bitmapMemory().bytes() : undefined, { data } = onePixel;
+    return mem && dibRectRgba(obj!, mem, x, y, 1, 1, false, onePixel) ? data[0]! | data[1]! << 8 | data[2]! << 16 : undefined;
 }
 
 // @transient(host scratch pixels, refilled before every use)

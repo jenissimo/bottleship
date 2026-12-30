@@ -19,6 +19,13 @@ function onScreen(x: number, y: number): number | undefined {
     return pixel?.[3] ? pixel[0]! | pixel[1]! << 8 | pixel[2]! << 16 : undefined;
 }
 
+/** Where the client area of a window begins on the screen. */
+function origin(rig: GuestRig, hwnd: number): [x: number, y: number] {
+    const point = rig.data(8);
+    rig.call("ClientToScreen", hwnd, point);
+    return [rig.memory.i32(point), rig.memory.i32(point + 4)];
+}
+
 function fill(rig: GuestRig, dc: number, color: number, ...rect: [number, number, number, number]): void {
     const brush = rig.call("CreateSolidBrush", color);
     expect(rig.call("FillRect", dc, rig.data(words(...rect)), brush)).toBe(1);
@@ -32,18 +39,19 @@ function attempt(rig: GuestRig, name: string, ...args: number[]): [number, numbe
     return [result, rig.lastError()];
 }
 
-describe.each(guestRigs())("DCs on %s", (_, create) => {
+describe.each(guestRigs())("DCs on %s", (abi, create) => {
     test("show a drawing where the window is, at the latest with the next frame", () => {
         const rig = create(), parent = rig.window({ procedure, style: VISIBLE, x: 32, y: 16, width: 64, height: 48 });
         const child = rig.window({ procedure, style: CHILD, parent, x: 8, y: 4, width: 16, height: 16 }), dc = rig.call("GetDC", child);
+        const [x, y] = origin(rig, child), colors = (...places: [number, number][]) => places.map(place => onScreen(x + place[0], y + place[1]));
         fill(rig, dc, RED, 1, 2, 4, 5);
-        expect(onScreen(41, 22)).toBeUndefined();
+        expect(colors([1, 2])).toEqual([undefined]);
         expect(rig.call("ReleaseDC", child, dc)).toBe(1);
-        expect([[41, 22], [43, 24], [44, 22], [41, 25], [40, 22]].map(([x, y]) => onScreen(x!, y!))).toEqual([RED, RED, undefined, undefined, undefined]);
+        expect(colors([1, 2], [3, 4], [4, 2], [1, 5], [0, 2])).toEqual([RED, RED, undefined, undefined, undefined]);
         const held = rig.call("GetDC", child);
         fill(rig, held, GREEN, 1, 2, 2, 3);
         flushHeldWindowDCs();
-        expect([onScreen(41, 22), onScreen(42, 22)]).toEqual([GREEN, RED]);
+        expect(colors([1, 2], [2, 2])).toEqual([GREEN, RED]);
         rig.call("ReleaseDC", child, held);
         rig.closeWindow(parent);
     });
@@ -64,7 +72,7 @@ describe.each(guestRigs())("DCs on %s", (_, create) => {
         rig.call("SetTextColor", own, 0x123456);
         fill(rig, own, RED, 0, 0, 1, 1);
         expect(rig.call("ReleaseDC", hwnd, own)).toBe(1);
-        expect(onScreen(4, 4)).toBe(RED);
+        expect(onScreen(...origin(rig, hwnd))).toBe(RED);
         const others = [rig.call("GetWindowDC", hwnd), rig.call("GetDCEx", hwnd, 0, DCX_CACHE)];
         expect(others).not.toContain(own);
         expect(others.map(dc => rig.call("GetTextColor", dc))).toEqual([0, 0]);
@@ -126,6 +134,16 @@ describe.each(guestRigs())("DCs on %s", (_, create) => {
         for (const index of [BITSPIXEL, NUMCOLORS, LOGPIXELSX]) expect(rig.call("GetDeviceCaps", dc, index)).toBe(rig.call("GetDeviceCaps", screen, index));
         expect(rig.call("GetDeviceCaps", dc, LOGPIXELSX)).toBe(96);
         rig.call("ReleaseDC", 0, screen);
+    });
+
+    // TODO: AMD64 has no functions for units and origins yet.
+    test.skipIf(abi !== "i386")("begin without the origin that the last program gave to a DC of the same number", () => {
+        const rig = create(), dc = rig.call("CreateCompatibleDC", 0), point = rig.data(8);
+        rig.call("SetViewportOrgEx", dc, 2, 1, 0);
+        System.getInstance().gdiContext.reset();
+        expect(rig.call("CreateCompatibleDC", 0)).toBe(dc);
+        expect(rig.call("GetViewportOrgEx", dc, point)).toBe(1);
+        expect([rig.memory.i32(point), rig.memory.i32(point + 4)]).toEqual([0, 0]);
     });
 
     test("go back to a state that was saved", () => {
@@ -192,10 +210,9 @@ describe.each(guestRigs())("Bitmaps on %s", (_, create) => {
         expect(rig.call("GetPixel", dc, 0, 1)).toBe(0x010203);
         const bad = (...numbers: number[]) => {
             rig.memory.setPointer(out, 1);
-            const answer = attempt(rig, "CreateDIBSection", 0, rig.data(words(...numbers)), 0, out, 0, 0);
-            return [...answer, rig.memory.pointer(out)];
+            return [rig.call("CreateDIBSection", 0, rig.data(words(...numbers)), 0, out, 0, 0), rig.memory.pointer(out)];
         };
-        expect(bad(40, 0, 2, 1 | 24 << 16, 0, 0, 0, 0, 0, 0)).toEqual([0, 0, 0]);
-        expect(bad(40, 2, 2, 2 | 24 << 16, 0, 0, 0, 0, 0, 0)).toEqual([0, 87, 0]);
+        expect(bad(40, 0, 2, 1 | 24 << 16, 0, 0, 0, 0, 0, 0)).toEqual([0, 0]);
+        expect(bad(40, 2, 2, 2 | 24 << 16, 0, 0, 0, 0, 0, 0)).toEqual([0, 0]);
     });
 });

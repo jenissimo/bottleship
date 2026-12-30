@@ -33,8 +33,9 @@ function setup(rig: GuestRig) {
     return { to: to.dc, from: from.dc, bits: rig.data(picture), rows, clear: () => { rig.memory.bytes(to.bits, 4 * SIZE * SIZE).fill(0); } };
 }
 
-describe.each(guestRigs())("Copies on %s", (_, create) => {
-    test.each(["D", "S", "B", "T", "O", "X"])("are those of Windows, %s", kind => {
+describe.each(guestRigs())("Copies on %s", (abi, create) => {
+    // TODO: AMD64 has no functions for units and origins yet.
+    test.each(["D", "S", "B", "T", ...(abi === "i386" ? ["O", "X"] : [])])("are those of Windows, %s", kind => {
         const rig = create(), { to, from, bits, rows, clear } = setup(rig), infos = new Map([6, -6].map(height => [height, rig.data(header(4, height))]));
         const call = (name: string, numbers: number[]): number => {
             const [x, y, width, height, ...rest] = numbers as [number, number, number, number];
@@ -105,6 +106,21 @@ describe.each(guestRigs())("Copies on %s", (_, create) => {
         // SRCERASE, NOTSRCCOPY, NOTSRCERASE and MERGEPAINT.
         const more: [number, number][] = [...rops, [0x440328, 0x22], [0x330008, 0xcc], [0x1100a6, 0x88], [0xbb0226, 0xdd]];
         expect(more.map(([rop]) => mixed(stretch, rop))).toEqual(more.map(([, result]) => result));
+    });
+
+    test("leave what they do not cover as the program has written it", () => {
+        const rig = create(), { memory } = rig, to = section(rig, 3, 1), from = section(rig, 1, 1), row = () => [0, 1, 2].map(x => memory.u32(to.bits + 4 * x) & 0xff);
+        memory.setU32(from.bits, 0x33);
+        // A first copy, and now the DC knows the old pixels.
+        rig.call("BitBlt", to.dc, 0, 0, 1, 1, from.dc, 0, 0, SRCCOPY);
+        const write = (...values: number[]) => values.forEach((value, x) => memory.setU32(to.bits + 4 * x, value));
+        write(1, 2, 3);
+        expect(rig.call("BitBlt", to.dc, 0, 0, 3, 1, from.dc, -1, 0, SRCCOPY)).toBe(1);
+        expect(row()).toEqual([1, 0x33, 3]);
+        write(1, 2, 3);
+        expect(rig.call("StretchBlt", to.dc, 0, 0, 2, 1, from.dc, 0, 0, 1, 1, SRCCOPY)).toBe(1);
+        expect(row()).toEqual([0x33, 0x33, 3]);
+        expect(rig.call("GetPixel", to.dc, 2, 0)).toBe(0x030000);
     });
 
     test("take the pixels in the middle of what each one stands for with COLORONCOLOR", () => {

@@ -221,7 +221,6 @@ interface Runner {
 function i386(files?: VirtualFileSystem): GuestRig {
     const mem = new Uint8Array(0x600000), system = System.getInstance() as any;
     if (files) system.fileSystem = files;
-    system.gdiContext = new GDIContext();
     const view = new DataView(mem.buffer);
     Mem.bind(() => mem);
     const sched = system.scheduler = new Scheduler();
@@ -460,7 +459,7 @@ function amd64(files?: VirtualFileSystem): GuestRig {
     const heap = installWin64Kernel(machine, {} as System, handles);
     const threads = new Win64Threads(machine, handles, () => {});
     // The pointer belongs to the emulator, whatever ABI the program has.
-    const screen = Object.assign(System.getInstance() as any, desktop(() => machine.activeContext.tid), { gdiContext: new GDIContext() }), windows: WindowManager = screen.windowManager;
+    const screen = Object.assign(System.getInstance() as any, desktop(() => machine.activeContext.tid)), windows: WindowManager = screen.windowManager;
     if (files) screen.fileSystem = files;
     const user = installWin64Desktop(machine, screen, threads.guest, heap);
     threads.onExit = user.endThread;
@@ -544,7 +543,7 @@ function amd64(files?: VirtualFileSystem): GuestRig {
         enter(address, ...args) { return Number(BigInt.asUintN(32, invoke(BigInt(address), args.map(word)))); },
         lastError: () => memory.u32(machine.call.teb + 0x68n),
         data(bytes) {
-            const at = memory.allocate(typeof bytes === "number" ? bytes : bytes.length);
+            const at = memory.allocate((typeof bytes === "number" ? bytes : bytes.length) || 1);
             if (typeof bytes !== "number") memory.bytes(at, bytes.length, WRITE).set(bytes);
             return Number(at);
         },
@@ -609,8 +608,10 @@ export function guestRigs(): readonly (readonly [string, (files?: VirtualFileSys
     preserveMemBinding();
     const system = System.getInstance() as any, { scheduler, process, fileSystem, windowManager, inputManager, gdiContext, hostViewSelector, hostViewRect } = system;
     const live: GuestRig[] = [];
+    let gdi: GDIContext | undefined;
     afterEach(() => { for (const rig of live.splice(0)) rig.dispose(); });
     afterAll(() => {
+        gdi?.reset();
         Object.assign(system, { scheduler, process, fileSystem, windowManager, inputManager, gdiContext, hostViewSelector, hostViewRect });
     });
     return ([["i386", i386], ["AMD64", amd64]] as const).map(([name, create]) => [name, files => {
@@ -625,6 +626,9 @@ export function guestRigs(): readonly (readonly [string, (files?: VirtualFileSys
         resetDpiAwareness();
         resetFileIoState();
         cryptGuest32.forget();
+        // The units of a DC are kept by its number, and the next GDI begins to count again.
+        gdi?.reset();
+        system.gdiContext = gdi = new GDIContext();
         const rig = create(files);
         live.push(rig);
         return rig;

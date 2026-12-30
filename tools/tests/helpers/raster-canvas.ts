@@ -49,8 +49,8 @@ class RasterContext {
             : [0, 0, width, height, places[0]!, places[1]!, places[2] ?? width, places[3] ?? height] as const;
         const from = source.getContext().pixels.slice();
         this.change([x, y, w, h], (column, row) => {
-            const at = 4 * ((sy + Math.floor((row - y) * sh / h)) * width + sx + Math.floor((column - x) * sw / w));
-            return from.subarray(at, at + 4);
+            const left = sx + Math.floor((column - x) * sw / w), top = sy + Math.floor((row - y) * sh / h), at = 4 * (top * width + left);
+            return left < 0 || top < 0 || left >= width || top >= height ? undefined : from.subarray(at, at + 4);
         });
     }
     getImageData(...[x, y, width, height]: Rect): RasterImage {
@@ -72,11 +72,14 @@ class RasterContext {
         this.clips = clips;
     }
 
-    private change([x, y, width, height]: Rect, color: (x: number, y: number) => ArrayLike<number>): void {
+    /** A pixel without a color stays as it is. */
+    private change([x, y, width, height]: Rect, color: (x: number, y: number) => ArrayLike<number> | undefined): void {
         const inside = (column: number, row: number) => this.clips.every(path => path.some(([l, t, w, h]) => column >= l && row >= t && column < l + w && row < t + h));
         for (let row = Math.max(y, 0); row < Math.min(y + height, this.canvas.height); ++row)
-            for (let column = Math.max(x, 0); column < Math.min(x + width, this.canvas.width); ++column)
-                if (inside(column, row)) this.pixels.set(color(column, row), 4 * (row * this.canvas.width + column));
+            for (let column = Math.max(x, 0); column < Math.min(x + width, this.canvas.width); ++column) {
+                const pixel = inside(column, row) ? color(column, row) : undefined;
+                if (pixel) this.pixels.set(pixel, 4 * (row * this.canvas.width + column));
+            }
     }
 }
 

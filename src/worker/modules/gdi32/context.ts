@@ -7,7 +7,7 @@ import { System } from "../../core/system";
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { gammaService } from "../../core/gamma-service";
 import { bitmapMemory } from './bitmap-memory';
-import { resolveBitmapRgba, bitmapPixelsPopulated, writeBackDibSectionRect, fillDibSectionRect } from './bitmap-resolve';
+import { resolveBitmapRgba, bitmapPixelsPopulated, writeBackDibSectionRect, dibSectionPixel, fillDibSectionRect } from './bitmap-resolve';
 import { asArrayBufferView } from '../../../dom-buffer';
 import { pickDefined, type FieldPolicy } from '../../savestate/participant';
 // Sibling GDI modules take this GDIContext as their `gdi` host and operate on
@@ -1972,6 +1972,9 @@ export class GDIContext {
             return 0xFFFFFFFF; // CLR_INVALID
         }
 
+        const bits = dibSectionPixel(state.hBitmap, x, y);
+        if (bits !== undefined) return bits;
+
         // If cache is dirty or missing, read ENTIRE canvas and create Uint32 view
         // For high-frequency GetPixel calls (1.1M+), this is MUCH faster
         if (state.imageDataDirty || !state.cachedImageData) {
@@ -2775,6 +2778,7 @@ export class GDIContext {
     }
 
     reset(): void {
+        for (const hdc of this.hdcStates.keys()) dcTeardownHooks.forEach((fn) => fn(hdc));
         this.contexts.clear();
         this.objects.clear();
         this.hdcStates.clear();

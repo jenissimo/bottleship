@@ -17,7 +17,7 @@ import { SystemResourceProvider } from '../../core/resources/system-resource-pro
 import { toPlainGuestMemory } from '../../core/memory/guest-memory';
 import type { DcState } from './context';
 import { getStockObject, isStockObject } from './gdi-objects';
-import { writeBackDibSectionRect, readDibSectionRgbaGeneric } from './bitmap-resolve';
+import { isDibSection, writeBackDibSectionRect, readDibSectionRgbaGeneric } from './bitmap-resolve';
 import { decodeDibRle } from './dib-rle';
 import { extTextOut } from './ext-text-out';
 import { fontCellHeight, measureTextMetricsCached, measureWholeTextCached, prefixWidths, type TextMeasurer } from './text-extent-cache';
@@ -2113,6 +2113,10 @@ export function registerFastPathGdiFunctions(dispatcher: HleDispatcher): void {
                 cachedGdiContext = System.getInstance().gdiContext;
             }
             lastState = cachedGdiContext.hdcStates.get(hdc);
+            if (lastState && isDibSection(lastState.hBitmap)) {
+                lastPixels32 = null;
+                return cachedGdiContext.getPixel(hdc, x | 0, y | 0);
+            }
 
             // Get pixel buffer and cache it
             const result = cachedGdiContext.getPixelBuffer(hdc);
