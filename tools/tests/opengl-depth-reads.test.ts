@@ -1,14 +1,13 @@
 /** Depth and stencil values for glReadPixels. Where the renderer takes them from is in tools/opengl-scenes/depth-textures.ts. */
 
-import { afterEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import * as GL from "../../src/worker/modules/opengl32/constants";
 import { guestDrawableSize } from "../../src/worker/modules/opengl32/drawable";
-import { newerContext, resetNewerContexts, RGBA, UNSIGNED_BYTE } from "./helpers/opengl-objects-rig";
+import { newerContext, RGBA, UNSIGNED_BYTE } from "./helpers/opengl-objects-rig";
 import { openGLRig } from "./helpers/opengl-rig";
 import { preserveMemBinding } from "./helpers/scoped-process-state";
 
 preserveMemBinding();
-afterEach(resetNewerContexts);
 
 const { GL_DEPTH_COMPONENT: DEPTH, GL_DEPTH_STENCIL: BOTH, GL_STENCIL_INDEX: STENCIL, GL_FLOAT: FLOAT, GL_HALF_FLOAT: HALF, GL_BYTE: BYTE, GL_SHORT: SHORT, GL_UNSIGNED_INT: UINT, GL_UNSIGNED_SHORT: USHORT } = GL;
 const { GL_INVALID_ENUM: INVALID_ENUM, GL_INVALID_VALUE: INVALID_VALUE, GL_INVALID_OPERATION: INVALID_OPERATION } = GL;
