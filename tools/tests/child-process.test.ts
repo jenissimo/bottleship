@@ -362,7 +362,7 @@ describe('helper or session', () => {
         expect(pendingChildHandoff()?.needsSession).toContain('Warcraft III');
     });
 
-    test.each(['message_box_shown', 'show_message_box'])('a message box is the same claim on the screen as a titled window: %s', async type => {
+    test.each(['message_box_shown', 'show_message_box', 'show_file_dialog'])('a message box is the same claim on the screen as a titled window: %s', async type => {
         stopChildProcesses();
         const ports: MessagePort[] = [];
         setChildSessionPublisher(port => { ports.push(port); });

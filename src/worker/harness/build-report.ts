@@ -330,7 +330,8 @@ function moduleAtEip(eip: number): string | null {
 
 function buildAwaitingInput(threads: ReturnType<typeof serializeThreads>): AwaitingInputVerdict | null {
     const list = (threads as { threads?: AwaitingInputThread[] } | null)?.threads ?? [];
-    return assessAwaitingInput(list, [...sys().windowManager?.messageWaiterThreadIds() ?? [], ...modalPumpThreadIds()], windows);
+    return assessAwaitingInput(list, [...sys().windowManager?.messageWaiterThreadIds() ?? [], ...modalPumpThreadIds()], windows,
+        pendingMessageBoxes().filter(({ fileDialog }) => fileDialog).map(({ caption }) => caption));
 }
 
 /** Build the harness-grade incident report while guest state is still live. */

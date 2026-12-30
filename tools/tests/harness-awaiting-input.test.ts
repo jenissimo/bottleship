@@ -69,6 +69,13 @@ describe("assessAwaitingInput", () => {
         expect(assessAwaitingInput(guiParked, [0], launcher())).toBeNull();
     });
 
+    test("a file dialog waits for the user without a window and a queue", () => {
+        const v = assessAwaitingInput(guiParked, [], launcher(), ["Load game"]);
+        expect(v).toMatchObject({ messageWaiters: [], windows: [], fileDialogs: ["Load game"] });
+        expect(v!.note).toContain("chooseFile");
+        expect(assessAwaitingInput(guiParked, [1], launcher(), ["Load game"])).toMatchObject({ windows: [{ title: "Launcher" }], fileDialogs: ["Load game"] });
+    });
+
     test("threads still able to run are surfaced next to the verdict", () => {
         const threads: AwaitingInputThread[] = [
             ...guiParked,

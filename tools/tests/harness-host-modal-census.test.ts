@@ -87,6 +87,24 @@ test("hostModals() is also answerable on its own", () => {
     } finally { harness.setHostModal("manifestEditor", null); }
 });
 
+test("a script answers the newest modal, and closing one leaves the others", () => {
+    const answers: string[] = [];
+    const add = (caption: string, chooses: boolean): () => void => harness.addLiveModal({
+        box: { text: caption, caption }, dismiss: (button: number) => { answers.push(`${caption} ${button}`); },
+        ...(chooses ? { choose: (name: string) => { answers.push(`${caption} ${name}`); } } : {}),
+    });
+    expect(() => harness.chooseFile("a.txt")).toThrow("no file dialog");
+    const file = add("Open", true), first = add("First", false), second = add("Second", false);
+    expect(harness.chooseFile("a.txt")).toEqual({ caption: "Open" });
+    first();
+    expect(harness.dismissModal("yes")).toEqual({ dismissed: true, text: "Second" });
+    second();
+    expect(harness.dismissModal("cancel")).toEqual({ dismissed: true, text: "Open" });
+    file();
+    expect(() => harness.dismissModal()).toThrow("no modal");
+    expect(answers).toEqual(["Open a.txt", "Second 6", "Open 2"]);
+});
+
 test("openWgb REFUSES behind a host modal instead of stalling on it", async () => {
     harness.setHostModal("wgbWizard", { caption: "Add a game" });
     try {

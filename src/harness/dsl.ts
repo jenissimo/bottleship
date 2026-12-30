@@ -118,6 +118,8 @@ export class HarnessChain {
     clearModals(): this { return this.push("clearModals", []); }
     /** Answer the MessageBox already on screen (onModal only pre-arms). */
     dismissModal(button: number | string = "ok", required = true): this { return this.push("dismissModal", [button, required]); }
+    /** Give the file dialog on screen a name, as the user types it. onModal and dismissModal cancel it. */
+    chooseFile(name: string, options?: { filter?: number; replace?: boolean }): this { return this.push("chooseFile", [name, options]); }
     /** The network permission: "state" reads it; "create" / "join" (room, server) connect, with
      *  or without an open prompt; "offline" is "Not now" for every prompt of this tab.
      *  `?lanConsent=auto` answers it unattended. */

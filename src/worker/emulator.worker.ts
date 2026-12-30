@@ -231,7 +231,7 @@ import { PathPolicy } from "./runtime/filesystem/path-policy";
 import { readChangedImage } from "./runtime/filesystem/boot-image";
 import { buildStagedBundle, inspectBundle, finalizeBundle, readStagedEntry, stagedProcessorAdvice, type BuildSource, type FinalizeDestination } from "./runtime/filesystem/wgb-build";
 import { TimeService } from "./runtime/time";
-import { resolveMessageBox } from "./runtime/dialog-bridge";
+import { answerFileDialog, resolveMessageBox } from "./runtime/dialog-bridge";
 import { Logger, LogLevel, LogCategory } from "./core/logger";
 import { createTickYield } from "./core/host-task";
 import { recordGpuError, resetGpuErrors } from "./core/gpu-error-log";
@@ -4436,6 +4436,9 @@ const handleWorkerMessage = (event: MessageEvent): void => {
 
   if (message?.type === "message_box_result") {
     resolveMessageBox(Number(message.id) || 0, Number(message.result) ?? 1);
+  }
+  if (message?.type === "file_dialog_answer") {
+    answerFileDialog(message.id, message.choice);
   }
 
   if (message?.type === "time_mode") {

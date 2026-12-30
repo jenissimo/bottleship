@@ -18,7 +18,7 @@ the child (`kernel32 handOffToChild`):
 
 - **The child claimed a titled top-level window** (`window_title`), or put up a
   **`MessageBox`** (`message_box_shown`, and `show_message_box` for a 64-bit program, whose
-  box the page draws). There is one screen; the notification that names the tab for the
+  box the page draws) or a file dialog (`show_file_dialog`). There is one screen; the notification that names the tab for the
   session's image is the child saying it wants it. A box can have an owner or no caption, so
   it does not go through `window_title`.
   `Landgen` can reach neither — it has no user32 import at all. This fires while the parent

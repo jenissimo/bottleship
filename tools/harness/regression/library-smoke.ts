@@ -3,8 +3,8 @@
  * lost against earlier runs. Each game gets a new browser profile, the same key presses and
  * the same time after its first frame, so that two runs reach about the same scenes. What ends
  * before its time leaves a picture and a record, because a rare crash may not come back.
- * A message box leaves its text and a picture, and Enter answers it. A licence or a launcher
- * gets the button that goes on.
+ * A message box leaves its text and a picture, and Enter answers it. So does a file dialog, but
+ * Escape cancels it. A licence or a launcher gets the button that goes on.
  */
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -144,10 +144,10 @@ async function play(bundle: string, game: string): Promise<SmokeRun> {
             run.movedThreads = [...new Set([...run.movedThreads, ...(state.guest?.secondRuns ?? [])])];
             if (state.message && JSON.stringify(state.message) !== answered) {
                 answered = JSON.stringify(state.message);
-                const { caption, text } = state.message;
+                const { caption, text, fileDialog } = state.message;
                 run.messages.push({ caption, text, ms: Date.now() - start });
                 await savePicture(page, join(out!, `${game}-message${run.messages.length}.png`));
-                await hostKey(page, "Enter", 120);
+                await hostKey(page, fileDialog ? "Escape" : "Enter", 120);
             }
             if (run.firstFrameMs === null) {
                 if (state.frames > 0) run.firstFrameMs = Date.now() - start;

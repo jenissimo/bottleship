@@ -9,7 +9,7 @@ import { windows as views, type WindowInfo } from "../../modules/user32/shared-s
 import { resetDpiAwareness } from "../../modules/user32/dpi-awareness";
 import type { QuitSource } from "../../runtime/windowing/message-queue";
 import type { WindowObject } from "../../runtime/windowing/window-manager";
-import type { Guest } from "../../winapi/guest";
+import type { HandleGuest } from "../../winapi/kernel32/handles";
 import { ACTIVATION_EXPORTS } from "../../winapi/user32/activation";
 import { CLASS_EXPORTS, classNameAt } from "../../winapi/user32/classes";
 import { CHARACTER_EXPORTS } from "../../winapi/user32/characters";
@@ -53,7 +53,7 @@ export type Desktop = Pick<System, "windowManager" | "inputManager"> &
 type Procedure = (result: bigint) => Win64Result;
 
 /** The window manager owns handles, input routing and the queue. Guest procedure addresses stay 64-bit. */
-export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, program: Guest, heap: { freeGlobal(handle: bigint): boolean }) {
+export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, program: HandleGuest, heap: { freeGlobal(handle: bigint): boolean }) {
     const { imports, memory } = machine;
     const { windowManager: windows, inputManager: input } = desktop;
     const handles = new Set<number>();
@@ -68,7 +68,7 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, pro
     const forwardingCursor = new Set<number>();
     const raw = installWindowInput(machine, desktop);
     const gdi = installWindowGdi(machine, desktop);
-    const dialogs = installWindowDialogs(machine, desktop, readText);
+    const dialogs = installWindowDialogs(machine, desktop, program, readText);
     const resources = installWindowResources(machine, desktop);
     const state = installWindowState(machine, desktop);
     const stats = { messages: 0, keyDowns: 0, keyUps: 0, mouseDowns: 0, mouseUps: 0,
@@ -205,7 +205,7 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, pro
         refresh: () => desktop.refreshHostView?.(),
     };
     const defaultProcedureAt = (wide: boolean) => Number(imports.resolve("user32.dll", wide ? "DefWindowProcW" : "DefWindowProcA"));
-    const guest: WindowGuest = Object.assign(Object.create(program) as Guest, {
+    const guest: WindowGuest = Object.assign(Object.create(program) as HandleGuest, {
         windows, input, screen,
         freeGlobal: (handle: number) => { heap.freeGlobal(BigInt(handle)); },
         receives,
