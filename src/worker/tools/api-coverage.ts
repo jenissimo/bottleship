@@ -740,8 +740,12 @@ export class ApiCoverageIndex {
 
     private constructor(private readonly repoRoot: string) { }
 
-    /** Scan `src/worker/api` + `src/worker/modules` once. */
-    static load(repoRoot: string): ApiCoverageIndex {
+    /**
+     * Scan `src/worker/api` + `src/worker/modules` once. `handlers` is what started modules say they answer, by
+     * module (tools/module-exports.ts). It settles for them what the scan can only guess, in both directions:
+     * tables put together at run time, and object keys that only look like exports.
+     */
+    static load(repoRoot: string, handlers?: ReadonlyMap<string, ReadonlySet<string>>): ApiCoverageIndex {
         const index = new ApiCoverageIndex(repoRoot);
         const apiDir = path.join(repoRoot, 'src/worker/api');
         const modulesDir = path.join(repoRoot, 'src/worker/modules');
@@ -792,6 +796,18 @@ export class ApiCoverageIndex {
                     mergeSites += merged.sites;
                     unresolvedMerges.push(...merged.unresolved.map(u => ({ ...u, file: toPosix(path.relative(repoRoot, u.file)) })));
                 } catch { /* an unparseable file must not sink the whole census */ }
+            }
+
+            const answered = handlers?.get(moduleName);
+            if (answered) {
+                const known = new Set<string>();
+                for (const name of answered) {
+                    const key = undecorate(name).toLowerCase();
+                    known.add(key);
+                    if (!implemented.has(key)) implemented.set(key, { name, arity: -1, file: implFiles[0] ?? apiFile, line: 0 });
+                }
+                for (const key of [...implemented.keys()]) if (!known.has(key)) implemented.delete(key);
+                unresolvedMerges.length = 0;
             }
 
             const exports = new Map<string, ExportCoverage>();
