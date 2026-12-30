@@ -157,14 +157,14 @@ function recordAttribute(name: string, [, indexed, count, type]: RegExpExecArray
 
 
 /** Where an image call has its pointer, format, type, width, height and depth. */
-const IMAGES: Readonly<Record<string, readonly number[]>> = {
+export const IMAGES: Readonly<Record<string, readonly number[]>> = {
     glTexImage1D: [7, 5, 6, 3], glTexImage2D: [8, 6, 7, 3, 4], glTexImage3D: [9, 7, 8, 3, 4, 5],
     glTexSubImage1D: [6, 4, 5, 3], glTexSubImage2D: [8, 6, 7, 4, 5], glTexSubImage3D: [10, 8, 9, 5, 6, 7],
     glDrawPixels: [4, 2, 3, 0, 1],
 };
-/** The proxies of GL_TEXTURE_1D, 2D and 3D.
+/** The proxies of GL_TEXTURE_1D, 2D, 3D and GL_TEXTURE_CUBE_MAP.
  *  @transient(constant) */
-const PROXY_TARGETS: ReadonlySet<number> = new Set([0x8063, 0x8064, 0x8070]);
+const PROXY_TARGETS: ReadonlySet<number> = new Set([0x8063, 0x8064, 0x8070, 0x851B]);
 
 /** Copies an image without the gaps that the unpack state describes, and with the byte order of the PC. */
 function packedImage(ctx: OpenGLContext, address: number, format: number, type: number, width: number, rows: number): Uint8Array | null {

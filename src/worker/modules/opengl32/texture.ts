@@ -454,22 +454,22 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
         if (!canRead) return fail(ctx, GL_INVALID_OPERATION);
         // An undefined level has no texels, so the destination stays as it is.
         if (!image || !(isDepth || canConvert(format, type))) return 0;
-        const { texture, index } = place, { width, height, version, internalFormat } = image;
+        const { texture, index } = place, { width, height, version, internalFormat } = image, store = packStore(ctx);
         if (!image.data) {
             if (!ctx.executor?.readTexture) return fail(ctx, GL_INVALID_OPERATION);
             ctx.presenter?.flushForReadback();
+            const { batch } = ctx.frame;
             return ctx.executor.readTexture(texture.id, index).then((data: Uint8Array | null) => {
-                if (data?.length !== width * height * 4 || bound(texture.target!) !== texture || texture.images[index] !== image || image.version !== version) {
-                    return fail(ctx, GL_INVALID_OPERATION);
-                }
-                image.data = data;
+                if (data?.length !== width * height * 4) return fail(ctx, GL_INVALID_OPERATION);
+                // With a pixel buffer the program goes on, and may have changed the image since.
+                if (texture.images[index] === image && image.version === version && ctx.frame.batch === batch && !ctx.commands.count) image.data = data;
                 return pack(data);
             });
         }
         return pack(isBlocks(image.layout) ? unpackTexels(image.data, width, height, internalFormat) : image.data);
 
         function pack(texels: Uint8Array): number {
-            const store = packStore(ctx), { end } = pixelLayout(width, height, format, type, store);
+            const { end } = pixelLayout(width, height, format, type, store);
             const mem = ctx.process.getCurrentMemory();
             if (!dst || !Number.isSafeInteger(end) || dst + end > mem.length || !isValidAddress(mem, dst, end, "rw")) return fail(ctx, GL_INVALID_OPERATION);
             if (isDepth) encodeDepth(texels, mem, dst, width, height, format, type, store);

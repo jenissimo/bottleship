@@ -20,7 +20,7 @@ const GL_ZOOM_X = 0x0D16;
 const GL_ZOOM_Y = 0x0D17;
 const GL_DEPTH_BIAS = 0x0D1F;
 /** The first of the ten names of pixel maps, and of those of their sizes. */
-const GL_PIXEL_MAP_I_TO_I = 0x0C70;
+export const GL_PIXEL_MAP_I_TO_I = 0x0C70;
 const GL_PIXEL_MAP_I_TO_I_SIZE = 0x0CB0;
 /** Maps that give an index and not a component: from indices and from stencil values. */
 const INDEX_MAPS = 2;

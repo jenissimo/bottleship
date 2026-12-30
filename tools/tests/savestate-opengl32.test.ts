@@ -1291,10 +1291,10 @@ describe("opengl32 savestate participant", () => {
         expect(read(old)).toEqual([[], undefined]);
     });
 
-    test("the schema is version 28 with a pinned hash", () => {
+    test("the schema is version 29 with a pinned hash", () => {
         const r = makeRig();
-        expect(r.participant.version).toBe(28);
-        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 28, schemaHash: "121d3943d2344dd3" });
+        expect(r.participant.version).toBe(29);
+        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 29, schemaHash: "52b11e1caaa20ada" });
     });
 });
 

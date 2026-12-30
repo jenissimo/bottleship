@@ -10,7 +10,7 @@ const GL_GENERATE_MIPMAP = 0x8191, DXT1 = 0x83F1;
 const ROUNDING = 3;
 
 /** Bytes that do not repeat, and a slope, of which every filter keeps the middle. */
-const noise = (count: number, seed = 1): Uint8Array => Uint8Array.from({ length: count }, (_, i) => (i * 167 + seed * 91 + (i >> 3) * 59) & 255);
+export const noise = (count: number, seed = 1): Uint8Array => Uint8Array.from({ length: count }, (_, i) => (i * 167 + seed * 91 + (i >> 3) * 59) & 255);
 const slope = (width: number, height: number): Uint8Array => Uint8Array.from({ length: width * height * 4 }, (_, i) => {
     const x = (i >> 2) % width / width, y = Math.floor((i >> 2) / width) / height;
     return [160 * x, 160 * y, 80 * (x + y), 255][i & 3];

@@ -60,6 +60,8 @@ const NAMED: Readonly<Record<string, string>> = {
     GL_ARB_uniform_buffer_object: "glGetUniformIndices glGetActiveUniformsiv glGetActiveUniformName glGetUniformBlockIndex glGetActiveUniformBlockiv"
         + " glGetActiveUniformBlockName glBindBufferRange glBindBufferBase glGetIntegeri_v glUniformBlockBinding",
     GL_ARB_copy_buffer: "glCopyBufferSubData",
+    GL_ARB_pixel_buffer_object: "",
+    GL_EXT_pixel_buffer_object: "",
     GL_ARB_draw_buffers: "glDrawBuffersARB",
     GL_ARB_draw_instanced: "glDrawArraysInstancedARB glDrawElementsInstancedARB",
     GL_ARB_sync: "glFenceSync glIsSync glDeleteSync glClientWaitSync glWaitSync glGetInteger64v glGetSynciv",
@@ -114,7 +116,6 @@ const LEFT_OUT: readonly [name: string, probe: string, missing: string][] = [
     ["GL_ARB_seamless_cube_map", "", "WebGPU always filters across the edges of a cube"],
     ["GL_ARB_framebuffer_sRGB", "", "a frame buffer that converts to sRGB"],
     ["GL_ARB_depth_buffer_float", "", "depth values with more than 24 bits"],
-    ["GL_ARB_pixel_buffer_object", "", "uploads and readbacks through a buffer"],
     ["GL_ARB_shader_objects", "glCreateShaderObjectARB", "the older names and handles of shaders and programs"],
     ["GL_ARB_vertex_shader", "glBindAttribLocationARB", "comes with GL_ARB_shader_objects"],
     ["GL_ARB_fragment_shader", "", "comes with GL_ARB_shader_objects"],

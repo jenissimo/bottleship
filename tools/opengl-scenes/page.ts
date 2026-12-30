@@ -10,6 +10,7 @@ import { DRAW_BUFFERS } from "./draw-buffers";
 import { FRAMEBUFFERS, intoImages } from "./framebuffers";
 import { MIPMAPS } from "./mipmaps";
 import { OCCLUSION_QUERIES } from "./occlusion-queries";
+import { PIXEL_BUFFERS } from "./pixel-buffers";
 import { guestGL, referenceGL, SIZE, type ExecutorKind } from "./guest-gl";
 import { SCENES, type Scene } from "./scenes";
 import { TEXTURE_CHANGES } from "./texture-changes";
@@ -98,7 +99,7 @@ async function run(): Promise<unknown> {
         getMaxTextureSize: () => device.limits.maxTextureDimension2D, getMaxDrawBuffers: () => bytes / 8,
     }) as unknown as WebGPUBackend;
     const results: { name: string; problems: string[] }[] = [];
-    for (const scene of [...SCENES, ...TEXTURE_CHANGES, ...TEXTURE_LEVELS, ...TEXTURE_FORMATS, ...ASSEMBLY_PROGRAMS, ...FIXED_FUNCTIONS, ...WINDOW_PIXELS, ...FRAMEBUFFERS, ...BLITS, ...DRAW_BUFFERS, ...CLEARS, ...MIPMAPS, ...DEPTH_TEXTURES, ...(device.features.has(counters) ? OCCLUSION_QUERIES : []), ...INTO_IMAGES, ...IN_PLAIN_CONTEXTS, ...OTHER_WAYS]) {
+    for (const scene of [...SCENES, ...TEXTURE_CHANGES, ...TEXTURE_LEVELS, ...TEXTURE_FORMATS, ...ASSEMBLY_PROGRAMS, ...FIXED_FUNCTIONS, ...WINDOW_PIXELS, ...FRAMEBUFFERS, ...BLITS, ...DRAW_BUFFERS, ...CLEARS, ...MIPMAPS, ...DEPTH_TEXTURES, ...PIXEL_BUFFERS, ...(device.features.has(counters) ? OCCLUSION_QUERIES : []), ...INTO_IMAGES, ...IN_PLAIN_CONTEXTS, ...OTHER_WAYS]) {
         const problems: string[] = [];
         void fetch("/progress", { method: "POST", body: scene.name });
         try {
