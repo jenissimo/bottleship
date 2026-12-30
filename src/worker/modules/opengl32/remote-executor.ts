@@ -141,14 +141,17 @@ export class OpenGLRemoteExecutor {
         const ownImages = (texture: GLTextureObject): GLTextureObject => ({
             ...texture, images: texture.images.map(image => image?.data ? { ...image, data: own(texture.id, image.data) } : image),
         });
-        for (const id of this.textures.keys()) {
-            if (!input.textures.has(id)) { this.textures.delete(id); removed.push(id); }
-        }
         for (const [id, tex] of input.textures) {
             if (this.textures.get(id) === tex.version) continue;
             this.textures.set(id, tex.version);
             changed.push(ownImages(snapshotTexture(tex)));
             for (const image of tex.images) if (image) image.dirty = false;
+        }
+        // The renderer has every live texture by now, so more than those means that some are gone.
+        if (this.textures.size !== input.textures.size) {
+            for (const id of this.textures.keys()) {
+                if (!input.textures.has(id)) { this.textures.delete(id); removed.push(id); }
+            }
         }
         const textureChanges = bases.size ? {
             bases: new Map([...bases].map(([id, base]) => [id, ownImages(base)])),

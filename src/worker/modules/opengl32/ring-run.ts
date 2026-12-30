@@ -24,6 +24,10 @@ export class ImmediateRun implements WriteBufRunConsumer {
 
     run(_mem8: Uint8Array, words: Uint32Array, base: number, offset: number, head: number, tables: WriteBufRunTables): number {
         const { ctx } = this, { owners, ops } = tables;
+        let { floats } = this;
+        if (floats.buffer !== words.buffer || floats.byteOffset !== words.byteOffset || floats.length !== words.length) {
+            floats = this.floats = new Float32Array(words.buffer as ArrayBuffer, words.byteOffset, words.length);
+        }
         // Nothing in a run changes the state of a draw, so primitives in a row share a record.
         let same = -1;
         // A list records its calls one by one, and a program has vertices of its own shape.
@@ -31,25 +35,22 @@ export class ImmediateRun implements WriteBufRunConsumer {
             const at = (base + offset) >> 2, id = words[at];
             if (id >= owners.length || owners[id] !== this) break;
             if (ops[id] === RunOp.BEGIN) {
-                beginPrimitive(ctx, words[at + 1]);
+                beginPrimitive(ctx, words[at + 1], same >= 0);
                 offset += 8;
             } else if (ops[id] === RunOp.END) {
                 same = endPrimitive(ctx, same);
                 offset += 8;
-            } else offset = this.attributes(words, base, offset, head, tables);
+            } else offset = this.attributes(words, floats, base, offset, head, tables);
         }
         return offset;
     }
 
-    private attributes(words: Uint32Array, base: number, offset: number, head: number, { owners, ops }: WriteBufRunTables): number {
+    private attributes(words: Uint32Array, floats: Float32Array, base: number, offset: number, head: number, { owners, ops }: WriteBufRunTables): number {
         const { ctx } = this;
-        let { floats } = this;
-        if (floats.buffer !== words.buffer || floats.byteOffset !== words.byteOffset || floats.length !== words.length) {
-            floats = this.floats = new Float32Array(words.buffer as ArrayBuffer, words.byteOffset, words.length);
-        }
-        const { currentColor: color, currentNormal: normal } = ctx, [unit0, unit1] = ctx.currentTexCoord;
+        // Taking an array apart with a pattern would run its iterator, for every primitive.
+        const { currentColor: color, currentNormal: normal, currentTexCoord } = ctx, unit0 = currentTexCoord[0], unit1 = currentTexCoord[1];
         const material = immediateMaterialIndex(ctx), s1 = unit1[0], t1 = unit1[1];
-        let [r, g, b, a] = color, [nx, ny, nz] = normal, s = unit0[0], t = unit0[1];
+        let r = color[0], g = color[1], b = color[2], a = color[3], nx = normal[0], ny = normal[1], nz = normal[2], s = unit0[0], t = unit0[1];
         let coloured = false, textured = false;
         let target = ctx.immediateFlatBuf, at = ctx.immediateFlatCount * VERT_FLOATS;
         const first = (base + offset) >> 2, end = (base + head) >> 2;

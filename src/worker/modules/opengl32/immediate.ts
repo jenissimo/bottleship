@@ -93,12 +93,16 @@ function feedInUse(ctx: OpenGLContext): ProgramFeed | null | undefined {
     return immediateMaterialIndex(ctx) === 0 || hasOwnProgram(ctx) ? feedOf(executable) : null;
 }
 
-export function beginPrimitive(ctx: OpenGLContext, mode: number): void {
+/** `sameState`: since a primitive of the fixed functions ended, only values of vertices changed. */
+export function beginPrimitive(ctx: OpenGLContext, mode: number, sameState = false): void {
     if (ctx.immediateMode) { fail(ctx, GL_INVALID_OPERATION); return; }
     if (mode > GL_POLYGON) { fail(ctx, GL_INVALID_ENUM); return; }
-    resetImmediateMaterials(ctx);
-    const feed = feedInUse(ctx);
-    if (feed === undefined) return;
+    let feed: ProgramFeed | null | undefined = null;
+    if (!sameState) {
+        resetImmediateMaterials(ctx);
+        feed = feedInUse(ctx);
+        if (feed === undefined) return;
+    }
     ctx.immediateMode = true;
     ctx.immediateProgram = feed;
     ctx.immediatePrimMode = mode;
@@ -273,7 +277,8 @@ export function transformFlatVerts(ctx: OpenGLContext, buf: Float32Array, offset
 
     const fog = ctx.enableFlags.has(GL_FOG);
     // The compiler cannot keep the elements of the matrices itself: the vertices may lie in the same memory.
-    const [m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15] = m;
+    const m0 = m[0], m1 = m[1], m2 = m[2], m3 = m[3], m4 = m[4], m5 = m[5], m6 = m[6], m7 = m[7];
+    const m8 = m[8], m9 = m[9], m10 = m[10], m11 = m[11], m12 = m[12], m13 = m[13], m14 = m[14], m15 = m[15];
     const f0 = mv[2], f1 = mv[6], f2 = mv[10], f3 = mv[14];
     // Output clip-space coordinates directly — GPU handles perspective divide,
     // near/far plane clipping, and viewport transform via setViewport().
