@@ -1,6 +1,6 @@
 /** Occlusion queries of OpenGL: what the calls answer, what a batch takes along, and how the renderer lays out its counting. */
 
-import { afterEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { openglIcdModule } from "../../src/worker/api/openglicd.api";
 import { OpenGLPasses, type PassTarget } from "../../src/worker/backends/webgpu/opengl/opengl-passes";
 import { OpenGLQueries } from "../../src/worker/backends/webgpu/opengl/opengl-queries";
@@ -18,8 +18,6 @@ useProcessTestTimeout();
 useWebGpuFlags("GPUBufferUsage", "GPUTextureUsage", "GPUShaderStage", "GPUMapMode");
 
 const validator = probeOfflineWgslValidator();
-const flags = globalThis as { __gl32Contexts?: boolean };
-afterEach(() => { delete flags.__gl32Contexts; });
 
 const SAMPLES_PASSED = 0x8914, COUNTER_BITS = 0x8864, CURRENT_QUERY = 0x8865, RESULT = 0x8866, AVAILABLE = 0x8867, ANY_SAMPLES_PASSED = 0x8C2F;
 const INVALID_ENUM = 0x500, INVALID_VALUE = 0x501, INVALID_OPERATION = 0x502;
@@ -27,7 +25,6 @@ const OUT = 0x300, NAMES = 0x340, ATTRIBUTES = 0x380, COMPATIBILITY = 2, CORE = 
 
 function setup({ profile = COMPATIBILITY, counters = true } = {}) {
     const rig = openGLRig(openglIcdModule.functions.map(({ name }) => name)), { call, view, mem } = rig;
-    flags.__gl32Contexts = true;
     rig.makeCurrent(call("wglCreateContext", 0xdc));
     mem.set(new Uint8Array(Uint32Array.of(0x2091, 3, 0x2092, 2, 0x9126, profile, 0).buffer), ATTRIBUTES);
     rig.makeCurrent(call("wglCreateContextAttribsARB", 0xdc, 0, ATTRIBUTES));

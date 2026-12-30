@@ -6,8 +6,8 @@ import { PacketReader, type ProgramDraw } from "./helpers/program-draws";
 import { preserveMemBinding } from "./helpers/scoped-process-state";
 
 preserveMemBinding();
-const flags = globalThis as { __gl32Contexts?: boolean; __glPlainPrograms?: boolean };
-afterEach(() => { delete flags.__gl32Contexts; delete flags.__glPlainPrograms; });
+const flags = globalThis as { __glPlainPrograms?: boolean };
+afterEach(() => { delete flags.__glPlainPrograms; });
 
 const VERTEX = 0x8620, FRAGMENT = 0x8804, ASCII = 0x8875, COMPILE = 0x1300, FLOAT = 0x1406, LIGHTING = 0x0B50, LIGHT0 = 0x4000, LINE = 0x1B01, SELECT = 0x1C02;
 const POINTS = 0, TRIANGLES = 4, TRIANGLE_STRIP = 5, QUADS = 7, POLYGON = 9;
@@ -23,7 +23,6 @@ MOV result.texcoord[2], vertex.attrib[6]; END`;
 function makeRig(isPlain = false) {
     const r = openGLRig(openglIcdModule.functions.map(({ name }) => name)), { call, view } = r, reader = new PacketReader();
     if (!isPlain) {
-        flags.__gl32Contexts = true;
         [0x2091, 3, 0x2092, 2, 0x9126, 2, 0].forEach((value, i) => view.setInt32(SCRATCH + i * 4, value, true));
         r.makeCurrent(call("wglCreateContext", 0xdc));
         expect(r.makeCurrent(call("wglCreateContextAttribsARB", 0xdc, 0, SCRATCH))).toBe(1);

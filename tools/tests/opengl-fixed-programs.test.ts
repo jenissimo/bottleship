@@ -13,8 +13,8 @@ import { PacketReader } from "./helpers/program-draws";
 import { preserveMemBinding } from "./helpers/scoped-process-state";
 
 preserveMemBinding();
-const flags = globalThis as { __gl32Contexts?: boolean; __glPlainPrograms?: boolean };
-afterEach(() => { delete flags.__gl32Contexts; delete flags.__glPlainPrograms; });
+const flags = globalThis as { __glPlainPrograms?: boolean };
+afterEach(() => { delete flags.__glPlainPrograms; });
 
 const SETS = 8, UNITS = 4;
 
@@ -102,7 +102,6 @@ const bits = (value: number): number => new Uint32Array(Float32Array.of(value).b
 function makeRig(hasShaders = true) {
     const r = openGLRig(openglIcdModule.functions.map(({ name }) => name)), { call, view } = r;
     if (hasShaders) {
-        flags.__gl32Contexts = true;
         [0x2091, 3, 0x2092, 2, 0x9126, 2, 0].forEach((value, i) => view.setInt32(SCRATCH + i * 4, value, true));
         r.makeCurrent(call("wglCreateContext", 0xdc));
         expect(r.makeCurrent(call("wglCreateContextAttribsARB", 0xdc, 0, SCRATCH))).toBe(1);

@@ -1,6 +1,6 @@
 /** Pixels in buffer objects: which calls take them, what an offset may be, and which calls wait for pixels on their way. */
 
-import { afterEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { openglIcdModule } from "../../src/worker/api/openglicd.api";
 import { prepareOpenGL } from "../../src/worker/modules/opengl32/savestate";
 import { openGLRig } from "./helpers/opengl-rig";
@@ -9,9 +9,6 @@ import { preserveMemBinding } from "./helpers/scoped-process-state";
 
 preserveMemBinding();
 useProcessTestTimeout();
-
-const flags = globalThis as { __gl32Contexts?: boolean };
-afterEach(() => { delete flags.__gl32Contexts; });
 
 const TEXTURE_2D = 0xDE1, PROXY_2D = 0x8064, PROXY_CUBE = 0x851B, WIDTH = 0x1000, RGBA = 0x1908, RGB = 0x1907, BYTE = 0x1401, SHORT_565 = 0x8363, BITMAP = 0x1A00, COLOR_INDEX = 0x1900;
 const ARRAY = 0x8892, ELEMENT = 0x8893, PACK = 0x88EB, UNPACK = 0x88EC, UNIFORM = 0x8A11, COPY_READ = 0x8F36, COPY_WRITE = 0x8F37;
@@ -22,7 +19,6 @@ const count = (length: number, first = 1): Uint8Array => Uint8Array.from({ lengt
 
 function setup() {
     const rig = openGLRig(openglIcdModule.functions.map(({ name }) => name)), { call, mem, view } = rig;
-    flags.__gl32Contexts = true;
     rig.makeCurrent(call("wglCreateContext", 0xdc));
     mem.set(new Uint8Array(Uint32Array.of(0x2091, 3, 0x2092, 2, 0x9126, 2, 0).buffer), ATTRIBUTES);
     rig.makeCurrent(call("wglCreateContextAttribsARB", 0xdc, 0, ATTRIBUTES));

@@ -2,10 +2,6 @@ import { openglIcdModule } from "../../../src/worker/api/openglicd.api";
 import { CI_TYPE, CMD_F32, CMD_I32, type GLDrawCommandType } from "../../../src/worker/modules/opengl32/context";
 import { openGLRig } from "./opengl-rig";
 
-const flags = globalThis as { __gl32Contexts?: boolean };
-/** For afterEach: newerContext turns contexts of version 3.2 on. */
-export const resetNewerContexts = (): void => { delete flags.__gl32Contexts; };
-
 export const FRAMEBUFFER = 0x8D40, RENDERBUFFER = 0x8D41, COLOR = 0x8CE0, TEXTURE_2D = 0x0DE1, RGBA = 0x1908, UNSIGNED_BYTE = 0x1401;
 /** Where the calls of the rig put their results. */
 export const OUT = 0x1000;
@@ -14,7 +10,6 @@ export const bits = (value: number): number => new Uint32Array(Float32Array.of(v
 /** A bound context of version 3.2, and ways to make objects in it and to see what it records. */
 export function newerContext() {
     const r = openGLRig(openglIcdModule.functions.map(({ name }) => name));
-    flags.__gl32Contexts = true;
     [0x2091, 3, 0x2092, 2, 0x9126, 2, 0].forEach((value, i) => r.view.setInt32(OUT + i * 4, value, true));
     r.makeCurrent(r.call("wglCreateContextAttribsARB", 0xdc, 0, OUT));
     const { call, view } = r, ctx = r.context();
