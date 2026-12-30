@@ -6,6 +6,7 @@ import { GLFrameData } from '../../src/worker/modules/opengl32/frame-data';
 import { GLWorkWindow, armGLWorkDigest, readGLWorkDigest, offGLWorkDigest,
     beginGLWorkPresent, finishGLWorkPresent, compareGLWorkDigests } from '../../src/worker/modules/opengl32/work-digest';
 import { OpenGLBackendExecutor } from '../../src/worker/backends/webgpu/opengl/opengl-backend-executor';
+import { createGLObjects } from '../../src/worker/modules/opengl32/objects';
 import { OpenGLPresenter } from '../../src/worker/modules/opengl32/presenter';
 import { System } from '../../src/worker/core/system';
 import { GL_TRIANGLES } from '../../src/worker/modules/opengl32/constants';
@@ -169,7 +170,7 @@ test('real presenter records before arena reset, seals after notify, and observe
             let serial = 20;
             System.getInstance = () => ({ services: { render: { setActive() {}, getPresentSerial: () => serial, notifyPresent() { serial++; } } } }) as unknown as System;
             const ctx = context(), p = executorProbe();
-            ctx.executor = p.e; ctx.textures = new Map(); ctx.drawableDC = 0;
+            ctx.executor = p.e; ctx.textures = new Map(); ctx.drawableDC = 0; ctx.objects = createGLObjects();
             ctx.frameSnapshot = { frameId: 10, presents: 0, drawCalls: 1, clearCalls: 0, texUploads: 0, vertexCount: 3 };
             if (armed) armGLWorkDigest(ctx);
             new OpenGLPresenter(ctx).present();

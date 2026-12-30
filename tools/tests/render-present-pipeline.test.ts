@@ -5,10 +5,11 @@
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import { PresentPipeline } from "../../src/worker/render/split/present-pipeline";
-import { GLCommandStream, GLDrawCommandType, GLVertexArena, VERT_FLOATS,
+import { CMD_I32, GLCommandStream, GLDrawCommandType, GLVertexArena, VERT_FLOATS,
     CI_MODE, CI_VERT_COUNT, CI_VERT_OFFSET, CI_VP_H, CI_VP_W, type OpenGLContext } from "../../src/worker/modules/opengl32/context";
 import { GLFrameData } from "../../src/worker/modules/opengl32/frame-data";
 import { GL_TRIANGLES } from "../../src/worker/modules/opengl32/constants";
+import { createGLObjects } from "../../src/worker/modules/opengl32/objects";
 import { OpenGLPresenter } from "../../src/worker/modules/opengl32/presenter";
 import { OpenGLRemoteExecutor } from "../../src/worker/modules/opengl32/remote-executor";
 import { createTexture, nextTextureVersion, TextureTarget } from "../../src/worker/modules/opengl32/texture-object";
@@ -63,12 +64,12 @@ describe("PresentPipeline", () => {
 
 function glContext(): OpenGLContext {
     const ctx = { frameId: 10, commands: new GLCommandStream(), vertArena: new GLVertexArena(16), frame: new GLFrameData(),
-        textures: new Map(), drawableDC: 0,
+        objects: createGLObjects(), textures: new Map(), drawableDC: 0,
         frameSnapshot: { presents: 0, drawCalls: 1, clearCalls: 0, texUploads: 0, vertexCount: 3 } } as unknown as OpenGLContext;
     return ctx;
 }
 function recordTriangle(ctx: OpenGLContext): void {
-    const c = ctx.commands.alloc(GLDrawCommandType.DRAW), i = c * 37;
+    const c = ctx.commands.alloc(GLDrawCommandType.DRAW), i = c * CMD_I32;
     ctx.commands.i32[i + CI_MODE] = GL_TRIANGLES;
     ctx.commands.i32[i + CI_VERT_OFFSET] = 0;
     ctx.commands.i32[i + CI_VERT_COUNT] = 3;

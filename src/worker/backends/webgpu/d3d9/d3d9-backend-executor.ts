@@ -7,7 +7,8 @@
 
 import { WebGPUBackend } from "../webgpu-backend";
 import { readTextureRegion, releaseReadbackStaging } from "../shared/gpu-readback";
-import { countingFragment, OcclusionCounters } from "./occlusion-counters";
+import { countingFragment, COUNTER_WEIGHTS_GROUP } from "./counting-fragment";
+import { COUNTER_TARGET, OcclusionCounters } from "../shared/occlusion-counters";
 import { RenderFrame, RenderCommandType, ProgrammableDrawState, FfpDrawState, type ArenaDrawBinding } from "../render-frame";
 import { Logger, LogCategory } from "../../../core/logger";
 import { recordGpuError } from "../../../core/gpu-error-log";
@@ -643,16 +644,13 @@ export class D3D9BackendExecutor {
             if (!counting) {
                 const guest = this.guestGroupLayouts.get(layout);
                 if (!guest) throw new Error('Query pipeline has an unknown layout');
-                counting = (this.occlusionCounters ??= new OcclusionCounters(device)).pipelineLayout(guest);
+                counting = (this.occlusionCounters ??= new OcclusionCounters(device, COUNTER_WEIGHTS_GROUP)).pipelineLayout(guest);
                 this.countingLayouts.set(layout, counting);
             }
             layout = counting;
         }
-        const counter: GPUColorTargetState = {format:'r32float',writeMask:GPUColorWrite.RED,
-            blend:{color:{srcFactor:'one',dstFactor:'one',operation:'add'},
-                   alpha:{srcFactor:'one',dstFactor:'one',operation:'add'}}};
         return {...recipe, layout,
-            fragment: {...recipe.fragment, targets:[...targets, ...new Array(targetCount).fill(counter)]}};
+            fragment: {...recipe.fragment, targets:[...targets, ...new Array(targetCount).fill(COUNTER_TARGET)]}};
     }
 
     /** From the title's first shader on, let the pipeline library build what it knows of its programs. */
@@ -3837,7 +3835,7 @@ export class D3D9BackendExecutor {
             // guest-created render target is its own guest-sized texture and stays 1:1.
             const passScale = (!target || target.backbuffer === true) ? this.getBackbufferScale() : 1;
             const countingLocation = passMultisample ? 1 : colorAttachments.length;
-            const counters = occlusionPlan ? (this.occlusionCounters ??= new OcclusionCounters(device)) : null;
+            const counters = occlusionPlan ? (this.occlusionCounters ??= new OcclusionCounters(device, COUNTER_WEIGHTS_GROUP)) : null;
             let counterAttachments: GPURenderPassColorAttachment[] = [];
             if (counters) {
                 // WebGPU drops the whole submission when attachments differ in size.

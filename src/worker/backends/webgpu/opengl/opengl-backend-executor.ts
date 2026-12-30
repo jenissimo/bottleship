@@ -20,6 +20,9 @@ import { canSample, OpenGLPasses, writesTo, type PassTarget } from "./opengl-pas
 import { BlitPart, OpenGLBlitter, type BlitSource } from "./opengl-blit";
 import { OpenGLClearer } from "./opengl-clear";
 import { OpenGLMipmaps } from "./opengl-mipmaps";
+import { OpenGLQueries } from "./opengl-queries";
+import { canCount } from "../shared/occlusion-counters";
+import { noSamples } from "../../../modules/opengl32/queries";
 import { EmulatorConfig } from "../../../core/emulator-config-manager";
 import { registerBackendQualitySupport } from "../shared/quality-capabilities";
 import { resolveInternalScaleFactor } from "../shared/internal-resolution";
@@ -35,7 +38,7 @@ import {
     CI_FOG_MODE, CI_POLYGON_MODE, CI_STENCIL_FUNC, CI_STENCIL_REF, CI_STENCIL_MASK,
     CI_STENCIL_FAIL, CI_STENCIL_ZFAIL, CI_STENCIL_ZPASS, CI_STENCIL_WRITE_MASK,
     CI_SCISSOR_X, CI_SCISSOR_Y, CI_SCISSOR_W, CI_SCISSOR_H, CI_VP_X, CI_VP_Y, CI_VP_W, CI_VP_H,
-    CI_PROGRAM_COUNT, CI_PROGRAM_INSTANCES,
+    CI_PROGRAM_COUNT, CI_PROGRAM_INSTANCES, CI_PROGRAM_QUERY,
     CI_COPY_TEX_ID, CI_COPY_TEX_FLAGS, CI_COPY_TEX_FORMAT, CI_COPY_TEX_X, CI_COPY_TEX_Y,
     CI_COPY_TEX_W, CI_COPY_TEX_H, CI_COPY_TEX_DST_X, CI_COPY_TEX_DST_Y, CI_COPY_TEX_IMAGE,
     CI_COPY_TEX_SOURCE_ID, CI_COPY_TEX_SOURCE_IMAGE, COPY_DEPTH, COPY_FROM_IMAGE, COPY_REPLACING, CI_BLIT_FROM, CI_BLIT_MASK, CI_BLIT_TO,
@@ -124,12 +127,15 @@ export class OpenGLBackendExecutor {
     onObjectsLost: (() => void) | null = null;
     /** Called when images are missing here: the front has to send all it has. */
     onTexturesLost: (() => void) | null = null;
+    /** Called with pairs, query and samples, a while after the batch in which the queries ended; with null when nothing more will come. */
+    onQueryResults: ((samples: Uint32Array<ArrayBuffer> | null) => void) | null = null;
     private readonly backend: WebGPUBackend;
     private programs: ProgramRenderer | null = null;
     private textures: TextureStore | null = null;
     private blitter: OpenGLBlitter | null = null;
     private clearer: OpenGLClearer | null = null;
     private mipmaps: OpenGLMipmaps | null = null;
+    private queries: OpenGLQueries | null = null;
     /** A copy of depth values as a BLIT record. */
     private readonly depthCopy = new Int32Array(CMD_I32);
 
@@ -233,6 +239,7 @@ export class OpenGLBackendExecutor {
                 this.dropPipelines();
                 this.textures = null;
                 this.blitter = null;
+                this.queries = null;
                 this.resetCopyTexResources();
                 this.bindGroupCache.clear();
                 this.whiteTexture = null;
@@ -303,6 +310,9 @@ export class OpenGLBackendExecutor {
         if (input.programs && (!submitted || this.programs?.missing)) this.onObjectsLost?.();
         if (this.textures?.lost || (!submitted && input.commands.textureChanges.list.length)) this.onTexturesLost?.();
         this.programs?.end();
+        const samples = this.queries?.submitted();
+        if (samples) void samples.then(counted => this.onQueryResults?.(counted));
+        else if (input.queries) this.onQueryResults?.(noSamples(input.queries));
         return submitted;
     }
 
@@ -371,6 +381,7 @@ export class OpenGLBackendExecutor {
         if (this.blitter?.device !== device) this.blitter = null;
         if (this.clearer?.device !== device) this.clearer = null;
         if (this.mipmaps?.device !== device) this.mipmaps = null;
+        if (this.queries?.device !== device) this.queries = null;
         this.blitter?.begin();
 
         this.applyColorSeed(queue, renderW, renderH);
@@ -412,6 +423,7 @@ export class OpenGLBackendExecutor {
             const f = c * CMD_F32;
             switch (I[i + CI_TYPE]) {
                 case GLDrawCommandType.CLEAR: {
+                    this.queries?.leave(passes);
                     this.clearer ??= new OpenGLClearer(device);
                     this.clearer.clear(passes, stream, c);
                     this.programs?.newPass();
@@ -492,6 +504,7 @@ export class OpenGLBackendExecutor {
                         ? new Int32Array(input.vertArena.buffer, input.vertArena.byteOffset + behind * 4, STIPPLE_ROWS) : null;
                     const pipeline = this.getOrCreatePipeline(device, pipelineCfg, stipple, target.scale, target.bottomUp ? null : guestH);
                     const bindGroup = this.getOrCreateBindGroup(device, sampler0, view0, sampler1, view1);
+                    this.queries?.leave(passes);
                     const pass = passes.begin(target);
                     if (!this.applyScissor(pass, I, i, flags, target)) break;
                     if (!this.applyViewport(pass, I, i, target)) break;
@@ -508,13 +521,14 @@ export class OpenGLBackendExecutor {
                     break;
                 }
                 case GLDrawCommandType.PROGRAM_DRAW: {
-                    const { target } = passes;
-                    if (!target) break;
+                    const { target } = passes, { programs } = this;
+                    if (!target || !programs) break;
                     this.readDepthRange(F, f);
-                    const pass = passes.begin(target);
+                    if (I[i + CI_PROGRAM_QUERY] && !this.queries && canCount(device)) this.queries = new OpenGLQueries(device);
+                    const pass = this.queries ? this.queries.begin(passes, target, stream, c, programs) : passes.begin(target);
                     if (!this.applyScissor(pass, I, i, I[i + CI_FLAGS], target)) break;
                     if (!this.applyViewport(pass, I, i, target)) break;
-                    if (!this.programs?.draw(pass, stream, c, programTextures)) break;
+                    if (!programs.draw(pass, stream, c, programTextures)) break;
                     if (audit) { audit.encodedDraws++; audit.encodedVertices += I[i + CI_PROGRAM_COUNT] * I[i + CI_PROGRAM_INSTANCES]; }
                     break;
                 }
@@ -533,6 +547,7 @@ export class OpenGLBackendExecutor {
                 case GLDrawCommandType.BLIT: {
                     const { target } = passes;
                     if (!target) break;
+                    this.queries?.leave(passes);
                     if (I[i + CI_BLIT_FLAGS] & BLIT_FROM_WINDOW) passes.fill(windowTarget);
                     this.blitter ??= new OpenGLBlitter(device);
                     this.blitter.blit(passes, target, I, i, part => this.blitSource(textures, passes.open, I, i, part, target, windowTarget));
@@ -555,6 +570,7 @@ export class OpenGLBackendExecutor {
 
         this.offscreenInitialized = windowTarget.hasColor;
         this.depthStencilInitialized = windowTarget.hasDepthStencil;
+        if (input.queries) this.queries?.resolve(encoder, input.queries, scale);
 
         if (presentToCanvas) {
             const targetView = context.getCurrentTexture().createView();
@@ -653,6 +669,9 @@ export class OpenGLBackendExecutor {
     destroy(): void {
         this.programs?.destroy();
         this.programs = null;
+        this.queries?.destroy();
+        this.queries = null;
+        this.onQueryResults?.(null);
         this.resetCopyTexResources();
         releaseReadbackStaging(this);
         this.textures?.destroy();

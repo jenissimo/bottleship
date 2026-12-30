@@ -18,7 +18,7 @@ import {
     type CompiledPs, type CompiledVs, type LinkOptions, type LinkResult,
 } from "./shader";
 import type { ConstantPacking } from "./shader/passes/pack-constants";
-import { countingFragment } from "./occlusion-counters";
+import { countingFragment } from "./counting-fragment";
 
 export type ProgramLink = Omit<LinkOptions, "vs" | "ps" | "packedConstants" | "packedPixelConstants">;
 

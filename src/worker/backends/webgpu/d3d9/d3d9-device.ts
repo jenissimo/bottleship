@@ -42,7 +42,7 @@ import { resolveD3D9ClearRegion, resolveD3D9RectClearPolicy } from "./clear-poli
 import { D3D9QueryManager } from "../../../modules/d3d9/query-manager";
 import { textureWriteLog } from "../../../modules/d3d9/texture-write-log";
 import { SplitQueryHost } from "./split-query-host";
-import { OcclusionPlanner, counterTargetsBeside } from "./occlusion-plan";
+import { OcclusionPlanner, counterTargetsBeside } from "../shared/occlusion-plan";
 import type { SplitQueryChannel, SplitQueryResult, RemoteGpuObserver } from "../../../render/split/remote-state";
 import type { DeviceLossSource } from "../../../core/gpu/gpu-device-loss-contract";
 import { VertexBufferStore, IndexBufferStore, NO_GUEST_COPY, TextureStore } from "./d3d9-resources";

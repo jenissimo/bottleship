@@ -1,7 +1,7 @@
 /**
  * Where the draws of one frame count their samples for the occlusion queries around them.
  *
- * WebGPU's own occlusion query is a predicate, so a D3D9 count comes from additive r32float
+ * WebGPU's own occlusion query is a predicate, so a count comes from additive r32float
  * attachments. One texel adds COUNTER_BITS bits exactly, and draws add at most one per primitive
  * to a sample, so they need a field of only as many bits as their primitive count has: a pass of
  * hundreds of queries takes a few render passes. A field belongs to the draws between two BEGINs

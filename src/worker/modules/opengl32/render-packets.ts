@@ -15,7 +15,10 @@ export type OpenGLPacket =
         /** The textures as they are after the batch. Images without texels are here already, or `textureChanges` has them. */
         changed: GLTextureObject[]; removed: number[]; resetTextures?: boolean;
         textureChanges?: { list: GLTextureChange[]; bases: Map<number, GLTextureObject> };
-        programs?: GLFramePacket | null }
+        programs?: GLFramePacket | null;
+        queries?: readonly number[];
+        /** Where the samples of queries go. It comes once, with the first of them. */
+        queryAnswers?: MessagePort }
     | { type: "texture-read"; id: number; index: number; part?: ReadbackRect }
     | { type: "read"; x: number; y: number; width: number; height: number }
     | { type: "seed"; rgba: Uint8Array; width: number; height: number }
@@ -32,7 +35,7 @@ export interface OpenGLFrameReply {
     texturesLost?: boolean;
 }
 
-type Renderer = { executor: OpenGLBackendExecutor; commands: GLCommandStream; textures: Map<number, GLTextureObject> };
+type Renderer = { executor: OpenGLBackendExecutor; commands: GLCommandStream; textures: Map<number, GLTextureObject>; answers: MessagePort | null };
 /** @transient(render-worker resources keyed by the lifetime of a front executor) */
 const renderers = new Map<number, Renderer>();
 
@@ -46,13 +49,16 @@ export async function replayOpenGLPacket(
     let renderer = renderers.get(slot);
     if (packet.type === "drop") {
         renderer?.executor.destroy();
+        renderer?.answers?.close();
         renderers.delete(slot);
         return { value: true, transfer: [] };
     }
     if (!renderer) {
-        renderer = { executor: new OpenGLBackendExecutor(backend, true), commands: new GLCommandStream(), textures: new Map() };
-        renderers.set(slot, renderer);
+        const created: Renderer = { executor: new OpenGLBackendExecutor(backend, true), commands: new GLCommandStream(), textures: new Map(), answers: null };
+        created.executor.onQueryResults = samples => { if (samples) created.answers?.postMessage(samples, [samples.buffer]); };
+        renderers.set(slot, renderer = created);
     }
+    if (packet.type === "frame" && packet.queryAnswers) renderer.answers = packet.queryAnswers;
 
     const { executor, commands, textures } = renderer;
     if (packet.type === "seed") {
@@ -79,7 +85,7 @@ export async function replayOpenGLPacket(
     let objectsLost = false, texturesLost = false;
     executor.onObjectsLost = () => { objectsLost = true; };
     executor.onTexturesLost = () => { texturesLost = true; };
-    const submitted = executor.executeFrame({ commands, vertArena: packet.vertices, textures, programs: packet.programs }, audit, packet.present);
+    const submitted = executor.executeFrame({ commands, vertArena: packet.vertices, textures, programs: packet.programs, queries: packet.queries }, audit, packet.present);
     const bitmap = submitted && packet.present ? canvas?.transferToImageBitmap() ?? null : null;
     const value: OpenGLFrameReply = { submitted, bitmap, audit, space: executor.getRenderSpace(), rect: bitmap ? getPresentRect() : null, objectsLost, texturesLost };
     return { value, transfer: bitmap ? [bitmap] : [] };

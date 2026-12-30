@@ -3,7 +3,7 @@
 
 import { expect, test } from "bun:test";
 import { D3D9BackendExecutor } from "../../src/worker/backends/webgpu/d3d9/d3d9-backend-executor";
-import { OcclusionPlanner } from "../../src/worker/backends/webgpu/d3d9/occlusion-plan";
+import { OcclusionPlanner } from "../../src/worker/backends/webgpu/shared/occlusion-plan";
 import { RenderFrame } from "../../src/worker/backends/webgpu/render-frame";
 import { D3D9QueryManager } from "../../src/worker/modules/d3d9/query-manager";
 import { getGpuErrorReport } from "../../src/worker/core/gpu-error-log";

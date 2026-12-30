@@ -4,7 +4,7 @@ import type { ShaderStage, ShaderUnit, Variable } from "./ast";
 import { LEGACY_ATTRIBUTE_LOCATIONS } from "./builtins";
 import { StageEmitter, textureType } from "./emitter";
 import {
-    BIND_GROUP_TEXTURES, BIND_GROUP_UNIFORMS, BINDING_DEFAULT_BLOCK, BINDING_DRIVER, BINDING_FIRST_BLOCK,
+    BIND_GROUP_COUNTERS, BIND_GROUP_TEXTURES, BIND_GROUP_UNIFORMS, BINDING_DEFAULT_BLOCK, BINDING_DRIVER, BINDING_FIRST_BLOCK,
     ProgramInterface, STAGE_BIT, type SamplerSlot,
 } from "./interface";
 import { structLayout, uniformEntries, type UniformEntry } from "./layout";
@@ -422,6 +422,20 @@ export function broadcastText({ text }: ShaderModuleText, count: number): string
     const others = Array.from({ length: count - 1 }, (_, i) => i + 1);
     return text.replace("struct BsFragmentOut { @location(0) c0: vec4f", start => start + others.map(output => `, @location(${output}) c${output}: vec4f`).join(""))
         .replace("return bsOut;", end => others.map(output => `bsOut.c${output} = bsOut.c0; `).join("") + end);
+}
+
+/** The text of a fragment module that also counts samples: the outputs from `location` on, which belong to nobody else, get what the draw adds to `targets` counters. */
+export function countingText(text: string, location: number, targets: number): string {
+    const counters = Array.from({ length: targets }, (_, t) => t);
+    const added = counters.map(t => `@location(${location + t}) samples${t}: f32`), values = counters.map(t => `bsOut.samples${t} = bsWeights[${t}]; `).join("");
+    const isKept = (output: string | undefined): boolean => output === undefined || Number(output) < location;
+    const counting = text === NO_FRAGMENT_SHADER
+        ? `struct BsFragmentOut { ${added.join(", ")} }\n@fragment fn fragmentMain() -> BsFragmentOut { var bsOut: BsFragmentOut; ${values}return bsOut; }`
+        : text.replace(/struct BsFragmentOut \{ (.*) \}/, (_, members: string) =>
+            `struct BsFragmentOut { ${[...members.split(", ").filter(member => isKept(/^@location\((\d+)\)/.exec(member)?.[1])), ...added].join(", ")} }`)
+            .replace(/^ *bsOut\.c(\d+) = .*\n/gm, (line, output: string) => isKept(output) ? line : "")
+            .replace("return bsOut;", end => values + end);
+    return `${counting}\n@group(${BIND_GROUP_COUNTERS}) @binding(0) var<uniform> bsWeights: vec4f;\n`;
 }
 
 const VEC4_OF: Readonly<Record<ComponentClass, string>> = { float: "vec4f", int: "vec4i", uint: "vec4u" };

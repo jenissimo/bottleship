@@ -88,6 +88,7 @@ const NAMED: Readonly<Record<string, string>> = {
     GL_ARB_depth_texture: "",
     GL_ARB_shadow: "",
     GL_EXT_shadow_funcs: "",
+    GL_ARB_occlusion_query: "glGenQueriesARB glDeleteQueriesARB glIsQueryARB glBeginQueryARB glEndQueryARB glGetQueryivARB glGetQueryObjectivARB glGetQueryObjectuivARB",
     GL_EXT_packed_depth_stencil: "",
     GL_ARB_framebuffer_object: "glIsRenderbuffer glBindRenderbuffer glDeleteRenderbuffers glGenRenderbuffers glRenderbufferStorage glRenderbufferStorageMultisample"
         + " glGetRenderbufferParameteriv glIsFramebuffer glBindFramebuffer glDeleteFramebuffers glGenFramebuffers glCheckFramebufferStatus glFramebufferTexture1D"
@@ -109,7 +110,7 @@ const PROGRAM_FUNCTIONS = ["String", "EnvParameter4d", "EnvParameter4dv", "EnvPa
 
 /** Parts of OpenGL 1.4 to 3.2 that are not named, one function of each that has any, and what is missing. */
 const LEFT_OUT: readonly [name: string, probe: string, missing: string][] = [
-    ["GL_ARB_occlusion_query", "glGenQueriesARB", "queries"],
+    ["GL_NV_conditional_render", "glBeginConditionalRenderNV", "draws that depend on a query"],
     ["GL_ARB_seamless_cube_map", "", "WebGPU always filters across the edges of a cube"],
     ["GL_ARB_framebuffer_sRGB", "", "a frame buffer that converts to sRGB"],
     ["GL_ARB_depth_buffer_float", "", "depth values with more than 24 bits"],
@@ -174,7 +175,7 @@ describe("the extensions of a 3.2 context", () => {
         expect(names).toEqual([
             "GL_EXT_multi_draw_arrays", "GL_ARB_texture_env_crossbar", "GL_EXT_blend_color", "GL_EXT_blend_func_separate", "GL_EXT_blend_minmax", "GL_EXT_blend_subtract",
             "GL_EXT_fog_coord", "GL_EXT_secondary_color", "GL_EXT_stencil_wrap", "GL_ARB_vertex_buffer_object", "GL_ARB_texture_border_clamp", "GL_ARB_texture_mirrored_repeat",
-            "GL_SGIS_generate_mipmap", "GL_ARB_depth_texture", "GL_ARB_shadow", "GL_EXT_shadow_funcs",
+            "GL_SGIS_generate_mipmap", "GL_ARB_depth_texture", "GL_ARB_shadow", "GL_EXT_shadow_funcs", "GL_ARB_occlusion_query",
         ]);
         expect(extensionsOfVersion(15, { [MAX_ANISOTROPY]: [2] })).toEqual(["GL_EXT_texture_filter_anisotropic", ...names]);
         expect(driverFunctionOf(15, names, "glBindBufferARB")).toBe("glBindBuffer");
