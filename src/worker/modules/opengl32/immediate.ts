@@ -34,6 +34,8 @@ import { hasOwnProgram, programInUse } from "./assembly-programs";
 import { AttributeClass, fail } from "./objects";
 import { drawVertices, feedOf, FLAT_PLACES, type ProgramFeed } from "./program-draw";
 import { writeCurrent, type VertexWords } from "./vertex-streams";
+import { bindWriteBufRun } from "../../core/thunking/wbuf-run";
+import { ImmediateRun, RunOp } from "./ring-run";
 
 // Module-level scratch buffers — zero allocations on hot paths
 /** @transient(matrix product scratch, written before every read) */
@@ -1035,6 +1037,8 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
  */
 export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLContext): void {
     if (typeof dispatcher.registerWriteBufferFunction !== 'function') return;
+    // `globalThis.__noGlRingRun` gives every call to its own handler, for a comparison.
+    const runs = (globalThis as { __noGlRingRun?: boolean }).__noGlRingRun ? null : new ImmediateRun(ctx);
 
     // GL_COMPILE = 0x1300.  Inline the constant to avoid an extra import at hot-path drain time.
     const _GL_COMPILE = 0x1300;
@@ -1043,7 +1047,7 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
     // `readArgs` extracts the arg array from the ring buffer (same values the normal thunk
     // would pass in `args[]`).  When compiling a list we push {fn, args} and optionally
     // skip execution (GL_COMPILE).
-    const reg = (name: string, argCount: number, readArgs: (mem32: Uint32Array, ptr: number) => number[], handler: WriteBufHandler) => {
+    const reg = (name: string, argCount: number, readArgs: (mem32: Uint32Array, ptr: number) => number[], handler: WriteBufHandler, op?: RunOp) => {
         const wrapped: WriteBufHandler = (mem8, mem32, ptr) => {
             if (ctx.compilingList !== null) {
                 ctx.compilingCommands.push({ fn: name, args: readArgs(mem32, ptr) });
@@ -1051,6 +1055,7 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
             }
             handler(mem8, mem32, ptr);
         };
+        if (runs && op) bindWriteBufRun(wrapped, runs, op);
         dispatcher.registerWriteBufferFunction('opengl32', name, argCount, wrapped, true /* stdcall */);
     };
 
@@ -1063,7 +1068,7 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
     // lists.ts replay for *fv variants treats args[0] as a pointer — using the scalar
     // name ensures the replay switch-case interprets the args as float bits correctly.
     if (typeof dispatcher.registerPtrDerefWriteBufferFunction === 'function') {
-        const regPd = (name: string, scalarName: string, floatCount: number, readArgs: (mem32: Uint32Array, ptr: number) => number[], handler: WriteBufHandler) => {
+        const regPd = (name: string, scalarName: string, floatCount: number, readArgs: (mem32: Uint32Array, ptr: number) => number[], handler: WriteBufHandler, op?: RunOp) => {
             const wrapped: WriteBufHandler = (mem8, mem32, ptr) => {
                 if (ctx.compilingList !== null) {
                     ctx.compilingCommands.push({ fn: scalarName, args: readArgs(mem32, ptr) });
@@ -1071,6 +1076,7 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
                 }
                 handler(mem8, mem32, ptr);
             };
+            if (runs && op) bindWriteBufRun(wrapped, runs, op);
             dispatcher.registerPtrDerefWriteBufferFunction('opengl32', name, floatCount, wrapped, true /* stdcall */);
         };
 
@@ -1083,7 +1089,7 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
                     bitsToF32(mem32[(ptr + 4) >> 2]),
                     bitsToF32(mem32[(ptr + 8) >> 2]),
                     1);
-            });
+            }, RunOp.VERTEX3);
 
         // glNormal3fv(const GLfloat *v) — ring contains 3 float bits, record as glNormal3f
         regPd('glNormal3fv', 'glNormal3f', 3,
@@ -1092,7 +1098,7 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
                 ctx.currentNormal[0] = bitsToF32(mem32[ptr >> 2]);
                 ctx.currentNormal[1] = bitsToF32(mem32[(ptr + 4) >> 2]);
                 ctx.currentNormal[2] = bitsToF32(mem32[(ptr + 8) >> 2]);
-            });
+            }, RunOp.NORMAL3);
 
         if ((globalThis as { __noGlColorPtrDerefWbuf?: boolean }).__noGlColorPtrDerefWbuf !== true) {
         // glColor4ubv(const GLubyte *v) — ring contains the 4 bytes as one dword (r in the low
@@ -1106,7 +1112,7 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
                 ctx.currentColor[2] = ((c >>> 16) & 0xFF) / 255;
                 ctx.currentColor[3] = (c >>> 24) / 255;
                 applyColorMaterial(ctx);
-            });
+            }, RunOp.COLOR4UBV);
 
         // glColor4fv(const GLfloat *v) — ring contains 4 float bits, record as glColor4f
         regPd('glColor4fv', 'glColor4f', 4,
@@ -1117,7 +1123,7 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
                 ctx.currentColor[2] = bitsToF32(mem32[(ptr + 8) >> 2]);
                 ctx.currentColor[3] = bitsToF32(mem32[(ptr + 12) >> 2]);
                 applyColorMaterial(ctx);
-            });
+            }, RunOp.COLOR4F);
 
         // glColor3fv(const GLfloat *v) — ring contains 3 float bits, record as glColor3f
         regPd('glColor3fv', 'glColor3f', 3,
@@ -1128,7 +1134,7 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
                 ctx.currentColor[2] = bitsToF32(mem32[(ptr + 8) >> 2]);
                 ctx.currentColor[3] = 1.0;
                 applyColorMaterial(ctx);
-            });
+            }, RunOp.COLOR3F);
 
         }
 
@@ -1140,7 +1146,7 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
                 tc[0] = bitsToF32(mem32[ptr >> 2]);
                 tc[1] = bitsToF32(mem32[(ptr + 4) >> 2]);
                 tc[2] = 0; tc[3] = 1;
-            });
+            }, RunOp.TEXCOORD2);
     }
 
     // --- glBegin (mode) ---
@@ -1161,14 +1167,14 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
                 bitsToF32(mem32[(ptr + 4) >> 2]),
                 bitsToF32(mem32[(ptr + 8) >> 2]),
                 1);
-        });
+        }, RunOp.VERTEX3);
 
     // --- glVertex2f (x, y) ---
     reg('glVertex2f', 2,
         (m32, p) => [m32[p >> 2], m32[(p + 4) >> 2]],
         (_mem8, mem32, ptr) => {
             pushVertex(ctx, bitsToF32(mem32[ptr >> 2]), bitsToF32(mem32[(ptr + 4) >> 2]), 0, 1);
-        });
+        }, RunOp.VERTEX2);
 
     // --- glNormal3f (nx, ny, nz) ---
     reg('glNormal3f', 3,
@@ -1177,7 +1183,7 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
             ctx.currentNormal[0] = bitsToF32(mem32[ptr >> 2]);
             ctx.currentNormal[1] = bitsToF32(mem32[(ptr + 4) >> 2]);
             ctx.currentNormal[2] = bitsToF32(mem32[(ptr + 8) >> 2]);
-        });
+        }, RunOp.NORMAL3);
 
     // --- glTexCoord2f (s, t) ---
     reg('glTexCoord2f', 2,
@@ -1187,7 +1193,7 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
             tc[0] = bitsToF32(mem32[ptr >> 2]);
             tc[1] = bitsToF32(mem32[(ptr + 4) >> 2]);
             tc[2] = 0; tc[3] = 1;
-        });
+        }, RunOp.TEXCOORD2);
 
     // --- glColor4f (r, g, b, a) ---
     reg('glColor4f', 4,
@@ -1198,7 +1204,7 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
             ctx.currentColor[2] = bitsToF32(mem32[(ptr + 8) >> 2]);
             ctx.currentColor[3] = bitsToF32(mem32[(ptr + 12) >> 2]);
             applyColorMaterial(ctx);
-        });
+        }, RunOp.COLOR4F);
 
     // --- glColor3f (r, g, b) ---
     reg('glColor3f', 3,
@@ -1209,7 +1215,7 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
             ctx.currentColor[2] = bitsToF32(mem32[(ptr + 8) >> 2]);
             ctx.currentColor[3] = 1.0;
             applyColorMaterial(ctx);
-        });
+        }, RunOp.COLOR3F);
 
     // --- glColor4ub (r, g, b, a) — byte args packed as separate u32 words in ring buffer ---
     reg('glColor4ub', 4,
@@ -1220,7 +1226,7 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
             ctx.currentColor[2] = (mem32[(ptr + 8) >> 2] & 0xFF) / 255;
             ctx.currentColor[3] = (mem32[(ptr + 12) >> 2] & 0xFF) / 255;
             applyColorMaterial(ctx);
-        });
+        }, RunOp.COLOR4UB);
 
     Logger.log(LogCategory.SYSTEM,
         'Registered Tier-0 write-buffer stubs for OpenGL immediate-mode functions');

@@ -1,0 +1,89 @@
+/**
+ * Takes the vertices of an immediate-mode program off the ring in one loop.
+ *
+ * A program that draws with glBegin buffers a call per colour, coordinate and vertex. One handler call each costs
+ * more than the few words that it moves, so a run of these calls is read here while the current values stay in
+ * locals. The result is what the handlers of immediate.ts leave behind, vertex for vertex.
+ */
+
+import type { WriteBufRunConsumer, WriteBufRunTables } from "../../core/thunking/wbuf-run";
+import { type OpenGLContext, VERT_FLOATS, applyColorMaterial } from "./context";
+import { immediateMaterialIndex } from "./lighting";
+
+/** Zero is no operation of a run. */
+export const enum RunOp { VERTEX3 = 1, VERTEX2, TEXCOORD2, NORMAL3, COLOR4F, COLOR3F, COLOR4UB, COLOR4UBV }
+
+const BYTE = Float32Array.from({ length: 256 }, (_, i) => i / 255);
+
+export class ImmediateRun implements WriteBufRunConsumer {
+    /** @transient(the memory of the last run under another type) */
+    private floats = new Float32Array(0);
+
+    constructor(private readonly ctx: OpenGLContext) {}
+
+    run(_mem8: Uint8Array, words: Uint32Array, base: number, offset: number, head: number, { owners, ops }: WriteBufRunTables): number {
+        const { ctx } = this;
+        // A list records its calls one by one, and a program has vertices of its own shape.
+        if (ctx.compilingList !== null || ctx.immediateProgram) return offset;
+        let { floats } = this;
+        if (floats.buffer !== words.buffer || floats.byteOffset !== words.byteOffset || floats.length !== words.length) {
+            floats = this.floats = new Float32Array(words.buffer as ArrayBuffer, words.byteOffset, words.length);
+        }
+        const { currentColor: color, currentNormal: normal } = ctx, [unit0, unit1] = ctx.currentTexCoord;
+        const material = immediateMaterialIndex(ctx), s1 = unit1[0], t1 = unit1[1];
+        let [r, g, b, a] = color, [nx, ny, nz] = normal, s = unit0[0], t = unit0[1];
+        let coloured = false, textured = false;
+        let target = ctx.immediateFlatBuf, at = ctx.immediateFlatCount * VERT_FLOATS;
+        const first = (base + offset) >> 2, end = (base + head) >> 2;
+        let p = first;
+        while (p < end) {
+            const id = words[p];
+            if (id >= owners.length || owners[id] !== this) break;
+            const op = ops[id];
+            if (op === RunOp.VERTEX3 || op === RunOp.VERTEX2) {
+                if (at + VERT_FLOATS > target.length) {
+                    const larger = new Float32Array(target.length * 2);
+                    larger.set(target);
+                    target = ctx.immediateFlatBuf = larger;
+                }
+                target[at] = floats[p + 1]; target[at + 1] = floats[p + 2];
+                if (op === RunOp.VERTEX3) { target[at + 2] = floats[p + 3]; p += 4; }
+                else { target[at + 2] = 0; p += 3; }
+                target[at + 3] = 1;
+                target[at + 4] = r; target[at + 5] = g; target[at + 6] = b; target[at + 7] = a;
+                target[at + 8] = nx; target[at + 9] = ny; target[at + 10] = nz;
+                target[at + 11] = s; target[at + 12] = t; target[at + 13] = s1; target[at + 14] = t1;
+                target[at + 15] = material; target[at + 16] = target[at + 17] = 0;
+                at += VERT_FLOATS;
+            } else if (op === RunOp.TEXCOORD2) {
+                s = floats[p + 1]; t = floats[p + 2];
+                textured = true; p += 3;
+            } else if (op === RunOp.NORMAL3) {
+                nx = floats[p + 1]; ny = floats[p + 2]; nz = floats[p + 3];
+                p += 4;
+            } else {
+                coloured = true;
+                if (op === RunOp.COLOR4UBV) {
+                    const packed = words[p + 1];
+                    r = BYTE[packed & 0xFF]; g = BYTE[(packed >>> 8) & 0xFF]; b = BYTE[(packed >>> 16) & 0xFF]; a = BYTE[packed >>> 24];
+                    p += 2;
+                } else if (op === RunOp.COLOR4UB) {
+                    r = BYTE[words[p + 1] & 0xFF]; g = BYTE[words[p + 2] & 0xFF]; b = BYTE[words[p + 3] & 0xFF]; a = BYTE[words[p + 4] & 0xFF];
+                    p += 5;
+                } else {
+                    r = floats[p + 1]; g = floats[p + 2]; b = floats[p + 3];
+                    if (op === RunOp.COLOR4F) { a = floats[p + 4]; p += 5; }
+                    else { a = 1; p += 4; }
+                }
+            }
+        }
+        ctx.immediateFlatCount = at / VERT_FLOATS;
+        normal[0] = nx; normal[1] = ny; normal[2] = nz;
+        if (textured) { unit0[0] = s; unit0[1] = t; unit0[2] = 0; unit0[3] = 1; }
+        if (coloured) {
+            color[0] = r; color[1] = g; color[2] = b; color[3] = a;
+            applyColorMaterial(ctx);
+        }
+        return offset + ((p - first) << 2);
+    }
+}

@@ -1,4 +1,5 @@
 import { ThunkGenerator, ThunkStub } from './thunk-generator';
+import { writeBufRunOf, type WriteBufRunConsumer } from './wbuf-run';
 import { restartableCheck } from './restartable';
 import { CallbackManager } from './callback-manager';
 import { bindHeldSetters, ringDrainBegin, ringDrainEnd } from './ring-drain';
@@ -531,6 +532,7 @@ export class ThunkDispatcher {
     private writeBufBarrierTable: Uint8Array = new Uint8Array(MAX_THUNK_ID);
     private writeBufPairRuns: WriteBufPairRunRegistration[] = [];
     private writeBufPairRunByFirst: Array<WriteBufPairRunBinding[] | null> = new Array(MAX_THUNK_ID).fill(null);
+    private readonly writeBufRunTables = { owners: new Array<WriteBufRunConsumer | null>(MAX_THUNK_ID).fill(null), ops: new Uint8Array(MAX_THUNK_ID) };
     // Write-buffer ring addresses (populated from thunkMemoryManager regions)
     private writeBufControlAddr = 0;
     private writeBufDataBase = 0;
@@ -1656,8 +1658,15 @@ export class ThunkDispatcher {
         return id;
     }
 
-    private bindQueuePayloadHandler(id: number, handler: WriteBufHandler): void {
+    private setWriteBufHandler(id: number, handler: WriteBufHandler): void {
         this.writeBufHandlerTable[id] = handler;
+        const run = writeBufRunOf(handler);
+        this.writeBufRunTables.owners[id] = run ? run.consumer : null;
+        this.writeBufRunTables.ops[id] = run ? run.op : 0;
+    }
+
+    private bindQueuePayloadHandler(id: number, handler: WriteBufHandler): void {
+        this.setWriteBufHandler(id, handler);
         this.writeBufArgCountTable[id] = WBUF_ARG_PAYLOAD;
         // A recorded call may read state the ring set around it: the coalescer must not merge
         // two setters across it (the front applied them one trap at a time).
@@ -1709,7 +1718,7 @@ export class ThunkDispatcher {
         const sep = key.indexOf(":");
         id = this.findStubsByName(key.slice(0, sep), key.slice(sep + 1))[0]?.functionId ?? 0;
         if (id > 0 && id < MAX_THUNK_ID) {
-            this.writeBufHandlerTable[id] = reg.handler;
+            this.setWriteBufHandler(id, reg.handler);
             this.writeBufArgCountTable[id] = reg.argCount;
             this.wbufQueueOnly[id] = 1;
             this.noteWriteBufTransportSafety(id, reg.dllName);
@@ -2289,9 +2298,21 @@ export class ThunkDispatcher {
         // not rebuild it under the drain that is still using it.
         const coalescing = this.wbufCoalescingEnabled && !(transport && this.drainSplit !== null)
             && this.buildWbufCoalesceIndex(rMem32, rBase, offset, head);
+        // A run knows nothing of entries that a later one replaced, and reads the guest ring only.
+        const runTables = coalescing || transport || verbose ? null : this.writeBufRunTables;
         while (offset < head) {
             const funcId: number = rMem32[(rBase + offset) >> 2] >>> 0;
             if (funcId > 0 && funcId < MAX_THUNK_ID) {
+                const runOwner = runTables !== null ? runTables.owners[funcId] : null;
+                if (runOwner !== null) {
+                    const next = runOwner.run(rMem8, rMem32, rBase, offset, head, runTables!);
+                    if (next > offset) {
+                        if (this.wbufTransportSafe[funcId] === WBUF_NOT_TRANSPORT_SAFE) this.drainUnsafeSeen++;
+                        this.wbufHitsTotal++;
+                        offset = next;
+                        continue;
+                    }
+                }
                 // Exact pair fusion is attempted before either ordinary handler mutates state.
                 // A decline is therefore a strict rollback point: resume at the same offset.
                 const pairBindings: WriteBufPairRunBinding[] | null = this.writeBufPairRunByFirst[funcId];
@@ -5146,7 +5167,7 @@ export class ThunkDispatcher {
 
             // Register the drain handler
             const id = stub.functionId;
-            this.writeBufHandlerTable[id]  = handler;
+            this.setWriteBufHandler(id, handler);
 
             this.noteWriteBufTransportSafety(id, dllName, opts?.readsGuest);
             this.writeBufArgCountTable[id] = argCount;
@@ -5600,7 +5621,7 @@ export class ThunkDispatcher {
 
             // Register drain handler — floatCount is the argCount for stride calculation
             const id = stub.functionId;
-            this.writeBufHandlerTable[id]  = handler;
+            this.setWriteBufHandler(id, handler);
 
             this.noteWriteBufTransportSafety(id, dllName);
             this.writeBufArgCountTable[id] = floatCount;
@@ -5680,7 +5701,7 @@ export class ThunkDispatcher {
         invalidateGuestCode(stubAddr, 16);
 
         const id = stub.functionId;
-        this.writeBufHandlerTable[id]  = handler;
+        this.setWriteBufHandler(id, handler);
 
         this.noteWriteBufTransportSafety(id, dllName);
         this.writeBufArgCountTable[id] = WBUF_ARG_SHADER_CONSTANT;
@@ -5738,7 +5759,7 @@ export class ThunkDispatcher {
             mem8[stubAddr + 9] = (rel32 >> 24) & 0xFF;
             invalidateGuestCode(stubAddr, 16);
             const id = stub.functionId;
-            this.writeBufHandlerTable[id] = handler;
+            this.setWriteBufHandler(id, handler);
             this.noteWriteBufTransportSafety(id, dllName);
             this.writeBufArgCountTable[id] = 1;
             this.writeBufCoalesceMaskTable[id] = 0;
@@ -5799,7 +5820,7 @@ export class ThunkDispatcher {
             Logger.verbose(LogCategory.THUNK, `StructCapture stub not found for ${dllName}:${funcName}, registration deferred`);
             return;
         }
-        this.writeBufHandlerTable[id] = handler;
+        this.setWriteBufHandler(id, handler);
 
         this.noteWriteBufTransportSafety(id, dllName);
         // Standard stride formula (n+1)*4 with n = scalars + payload dwords.
@@ -5840,7 +5861,7 @@ export class ThunkDispatcher {
             Logger.verbose(LogCategory.THUNK, `MappedLock stub not found for ${dllName}:${funcName}, registration deferred`);
             return;
         }
-        this.writeBufHandlerTable[id] = handler;
+        this.setWriteBufHandler(id, handler);
         this.noteWriteBufTransportSafety(id, dllName);
         this.writeBufArgCountTable[id] = MAPPED_LOCK_ARGS;
         this.writeBufCoalesceMaskTable[id] = 0;
@@ -5890,7 +5911,7 @@ export class ThunkDispatcher {
             Logger.verbose(LogCategory.THUNK, `MultiStructCapture stub not found for ${dllName}:${funcName}, registration deferred`);
             return;
         }
-        this.writeBufHandlerTable[id] = handler;
+        this.setWriteBufHandler(id, handler);
 
         this.noteWriteBufTransportSafety(id, dllName);
         this.writeBufArgCountTable[id] = argCount + ptrArgIndices.length * payloadDwords;
@@ -5924,7 +5945,7 @@ export class ThunkDispatcher {
             Logger.verbose(LogCategory.THUNK, `UpDraw stub not found for ${dllName}:${funcName}, registration deferred`);
             return;
         }
-        this.writeBufHandlerTable[id] = handler;
+        this.setWriteBufHandler(id, handler);
 
         this.noteWriteBufTransportSafety(id, dllName);
         this.writeBufArgCountTable[id] = WBUF_ARG_UP_DRAW;
@@ -5960,7 +5981,7 @@ export class ThunkDispatcher {
             Logger.verbose(LogCategory.THUNK, `CountedCapture stub not found for ${dllName}:${funcName}, registration deferred`);
             return;
         }
-        this.writeBufHandlerTable[id] = handler;
+        this.setWriteBufHandler(id, handler);
         this.noteWriteBufTransportSafety(id, dllName);
         this.writeBufArgCountTable[id] = WBUF_ARG_UP_DRAW;
         this.writeBufCoalesceMaskTable[id] = 0;
@@ -9651,6 +9672,8 @@ export class ThunkDispatcher {
         this.writeBufHandlerTable.fill(null);
         this.writeBufArgCountTable.fill(0);
         this.writeBufCoalesceMaskTable.fill(0);
+        this.writeBufRunTables.owners.fill(null);
+        this.writeBufRunTables.ops.fill(0);
         this.writeBufPairRunByFirst.fill(null);
         this.wbufCoalescingEnabled = false;
         // Queued entries and id caches name the OLD stubs' function ids.
