@@ -853,7 +853,7 @@ export class GDIContext {
         // to avoid locking the main screen canvas into a '2d' context, 
         // which would prevent WebGPU from initializing later.
         const canWebGpu = typeof navigator !== "undefined" && "gpu" in navigator;
-        const targetCanvas = canvas || (canWebGpu ? (this.overlayCanvas || this.screenCanvas) : this.screenCanvas);
+        const targetCanvas = canvas || (canWebGpu ? (this.overlayCanvas || this.screenCanvas) : (this.screenCanvas || this.overlayCanvas));
 
         if (!targetCanvas) {
             Logger.error(LogCategory.GDI32, "createDC: No target canvas available!");

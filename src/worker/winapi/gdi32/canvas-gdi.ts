@@ -22,26 +22,32 @@ class MappedDrawing extends CanvasDrawing {
 // @transient(set for every call that draws)
 let drawing: MappedDrawing | undefined;
 
-/** What GDI adds to a guest of either ABI. */
-export const CANVAS_GDI: Omit<GdiGuest, keyof Guest> = {
-    device(hdc) {
-        const gdi = currentGdi();
-        if (!drawing?.draws(gdi)) drawing = new MappedDrawing(gdi);
-        return drawing!.at(hdc);
-    },
-    systemColor: getSystemColorRef,
-    isObject: handle => isStockObject(handle) ? !!getStockObject(handle)
-        : currentGdi().objects.has(handle) || !!SystemResourceProvider.getInstance().getUserObject(handle),
-    stockObject: index => (0x80000000 | index) >>> 0,
-    brush: (handle, dc) => brushOf(currentGdi(), handle, dc.attributes),
-    pattern(bitmap) {
-        const object = SystemResourceProvider.getInstance().getUserObject(bitmap) as { type: string; bmBpp?: number; bitsPtr?: number } | undefined | null;
-        const pixels = object?.type === "BITMAP" ? resolveBitmapRgba(bitmap, bitmapMemory().bytes()) : null;
-        if (!pixels) return undefined;
-        const { data, width, height } = pixels, colors = new Uint32Array(new Uint8Array(data.subarray(0, 4 * width * height)).buffer);
-        // The table of a DIB section has the colors even where it has two of them only.
-        return { picture: { width, height, colors: colors.map(color => color & 0xffffff) }, mono: object!.bmBpp === 1 && !object!.bitsPtr };
-    },
-    createPen: ({ style, width, color, dashes }) => currentGdi().createPen(style, width, color, dashes),
-    createBrush: (brush, bitmap = 0) => currentGdi().createBrush(brush, bitmap),
-};
+/**
+ * Gives a guest of either ABI what GDI asks of it. This is a function, which exists before the module has run,
+ * because our modules import each other in circles and some of them begin here.
+ */
+export function withGdi<G extends Guest>(guest: G): G & GdiGuest {
+    const additions: Omit<GdiGuest, keyof Guest> = {
+        device(hdc) {
+            const gdi = currentGdi();
+            if (!drawing?.draws(gdi)) drawing = new MappedDrawing(gdi);
+            return drawing!.at(hdc);
+        },
+        systemColor: getSystemColorRef,
+        isObject: handle => isStockObject(handle) ? !!getStockObject(handle)
+            : currentGdi().objects.has(handle) || !!SystemResourceProvider.getInstance().getUserObject(handle),
+        stockObject: index => (0x80000000 | index) >>> 0,
+        brush: (handle, dc) => brushOf(currentGdi(), handle, dc.attributes),
+        pattern(bitmap) {
+            const object = SystemResourceProvider.getInstance().getUserObject(bitmap) as { type: string; bmBpp?: number; bitsPtr?: number } | undefined | null;
+            const pixels = object?.type === "BITMAP" ? resolveBitmapRgba(bitmap, bitmapMemory().bytes()) : null;
+            if (!pixels) return undefined;
+            const { data, width, height } = pixels, colors = new Uint32Array(new Uint8Array(data.subarray(0, 4 * width * height)).buffer);
+            // The table of a DIB section has the colors even where it has two of them only.
+            return { picture: { width, height, colors: colors.map(color => color & 0xffffff) }, mono: object!.bmBpp === 1 && !object!.bitsPtr };
+        },
+        createPen: ({ style, width, color, dashes }) => currentGdi().createPen(style, width, color, dashes),
+        createBrush: (brush, bitmap = 0) => currentGdi().createBrush(brush, bitmap),
+    };
+    return Object.assign(guest, additions);
+}

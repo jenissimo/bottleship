@@ -23,7 +23,7 @@ function decode(answer: string) {
     return { results: results!, at: at!, pixels, colors: colors.set(0xffffff, "."), off: +(off ?? 0) };
 }
 
-describe.each(guestRigs().slice(0, 1))("Shapes on %s", (_, create) => {
+describe.each(guestRigs())("Shapes on %s", (_, create) => {
     test("are those of Windows", () => {
         const wrong: string[] = [];
         let rig = create();

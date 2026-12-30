@@ -1,3 +1,4 @@
+import type { DcState } from "../../modules/gdi32/context";
 import { windowClassOf } from "../../modules/user32/class";
 import { getWindowByHandle, isWindowUpdateLocked } from "../../modules/user32/shared-state";
 import { getCurrentScreenMode } from "../../modules/user32/system";
@@ -10,6 +11,9 @@ import { fail, type SharedExports } from "../guest";
 const ERROR_INVALID_WINDOW_HANDLE = 1400, ERROR_DC_NOT_FOUND = 1425;
 const CS_OWNDC = 0x20, DCX_CACHE = 2;
 
+/** Every other DC without a window is one of the memory, and has a bitmap. */
+const isScreen = ({ hwnd, hBitmap }: DcState): boolean => !hwnd && !hBitmap;
+
 /** `cached` asks for a DC that is new, also where the window has one of its own. */
 function windowContext(guest: GdiGuest, hwnd: number, cached: boolean): number {
     const gdi = currentGdi();
@@ -17,11 +21,7 @@ function windowContext(guest: GdiGuest, hwnd: number, cached: boolean): number {
         const { width, height } = getCurrentScreenMode();
         gdi.resizeOverlay(width, height);
     }
-    if (!hwnd || hwnd === DESKTOP_HWND) {
-        const hdc = gdi.createDC();
-        gdi.setDCWindow(hdc, DESKTOP_HWND);
-        return hdc;
-    }
+    if (!hwnd || hwnd === DESKTOP_HWND) return gdi.createDC();
     const window = getWindowByHandle(hwnd);
     if (!window) return fail(guest, ERROR_INVALID_WINDOW_HANDLE);
     return !cached && (windowClassOf(window)?.style ?? 0) & CS_OWNDC ? ownWindowDC(gdi, window) : createWindowClientDC(gdi, hwnd);
@@ -35,8 +35,7 @@ export const WINDOW_DC_EXPORTS: SharedExports<GdiGuest> = {
     ReleaseDC: ["hh:i", (guest, _hwnd, hdc) => {
         const gdi = currentGdi(), state = gdi.hdcStates.get(hdc!);
         if (!hdc) return 0;
-        // Only a memory DC has a bitmap.
-        if (!state || !state.hwnd && state.hBitmap) return fail(guest, ERROR_DC_NOT_FOUND);
+        if (!state || !state.hwnd && !isScreen(state)) return fail(guest, ERROR_DC_NOT_FOUND);
         const { hwnd, own } = state;
         // What is drawn while LockWindowUpdate holds never appears, not even after it.
         if (hwnd && isWindowUpdateLocked(hwnd)) gdi.clearDirty(hdc);
@@ -46,7 +45,7 @@ export const WINDOW_DC_EXPORTS: SharedExports<GdiGuest> = {
     }],
     // A renderer gets its window from the DC, and gives up when there is none.
     WindowFromDC: ["h:h", (_guest, hdc) => {
-        const hwnd = currentGdi().getDCWindow(hdc!);
-        return hwnd === DESKTOP_HWND || getWindowByHandle(hwnd) ? hwnd : 0;
+        const state = currentGdi().hdcStates.get(hdc!);
+        return !state ? 0 : getWindowByHandle(state.hwnd ?? 0) ? state.hwnd! : isScreen(state) ? DESKTOP_HWND : 0;
     }],
 };

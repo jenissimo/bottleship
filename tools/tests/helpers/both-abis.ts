@@ -90,6 +90,7 @@ export interface WindowOptions {
     readonly procedure?: Procedure;
     /** With a procedure of a class that RegisterClassW has made, so all of its text is UTF-16. */
     readonly wide?: boolean;
+    readonly classStyle?: number;
     readonly style?: number; readonly exStyle?: number; readonly parent?: number; readonly id?: number;
     readonly x?: number; readonly y?: number; readonly width?: number; readonly height?: number;
 }
@@ -103,7 +104,7 @@ export interface GuestRig {
     readonly handles: FileHandles;
     /** How many blocks of its heap the program and Windows have in use. */
     readonly blocks: number;
-    /** A kernel32, user32, ws2_32, crypt32 or comdlg32 call of the first thread, or of the one whose code runs. Negative arguments are sign-extended. */
+    /** A kernel32, user32, gdi32, ws2_32, crypt32 or comdlg32 call of the first thread, or of the one whose code runs. Negative arguments are sign-extended. */
     call(name: string, ...args: number[]): number;
     /** `call` for a function that returns a pointer: `call` tells only the lower half. */
     pointer(name: string, ...args: number[]): number;
@@ -172,11 +173,12 @@ class Procedures {
     }
 
     /** `Static` needs no procedure and no registration on either ABI. */
-    create(rig: GuestRig, { procedure, wide = false, style = WS_POPUP, exStyle = 0, parent = 0, id = 0, x = 0, y = 0, width = 10, height = 10 }: WindowOptions = {}): number {
-        const kind = wide ? "W" : "A", className = !procedure ? "Static" : wide ? "ListeningW" : "Listening";
+    create(rig: GuestRig, { procedure, wide = false, classStyle = 0, style = WS_POPUP, exStyle = 0, parent = 0, id = 0, x = 0, y = 0, width = 10, height = 10 }: WindowOptions = {}): number {
+        const kind = wide ? "W" : "A", className = !procedure ? "Static" : (wide ? "ListeningW" : "Listening") + (classStyle || "");
         const name = rig.data([...className, "\0"].flatMap(char => wide ? [char.charCodeAt(0), 0] : char.charCodeAt(0)));
         if (procedure && !this.registered.has(className)) {
             const { memory } = rig, windowClass = rig.data(72);
+            memory.setU32(windowClass, classStyle);
             memory.setPointer(windowClass + this.pointerSize, this.address);
             memory.setU32(windowClass + (this.pointerSize === 4 ? 12 : 20), EXTRA_BYTES);
             memory.setPointer(windowClass + (this.pointerSize === 4 ? 36 : 64), name);
@@ -458,7 +460,7 @@ function amd64(files?: VirtualFileSystem): GuestRig {
     const heap = installWin64Kernel(machine, {} as System, handles);
     const threads = new Win64Threads(machine, handles, () => {});
     // The pointer belongs to the emulator, whatever ABI the program has.
-    const screen = Object.assign(System.getInstance() as any, desktop(() => machine.activeContext.tid)), windows: WindowManager = screen.windowManager;
+    const screen = Object.assign(System.getInstance() as any, desktop(() => machine.activeContext.tid), { gdiContext: new GDIContext() }), windows: WindowManager = screen.windowManager;
     if (files) screen.fileSystem = files;
     const user = installWin64Desktop(machine, screen, threads.guest, heap);
     threads.onExit = user.endThread;
@@ -469,9 +471,11 @@ function amd64(files?: VirtualFileSystem): GuestRig {
     installWin64Crypt32(machine, System.getInstance(), threads.guest, heap);
     const { imports, memory } = machine;
     const words = (value: bigint) => new Uint8Array(new BigUint64Array([value]).buffer);
-    const word = (value: number) => BigInt.asUintN(64, BigInt(value));
+    /** Handles whose upper half is not zero. They go back as they came, although a test knows only the lower half. */
+    const extended = new Set<number>();
+    const word = (value: number) => BigInt.asUintN(64, BigInt(extended.has(value) ? value | 0 : value));
 
-    const libraries = ["kernel32", "user32", "ws2_32", "mswsock", "crypt32", "comdlg32"].map(name => name + ".dll");
+    const libraries = ["kernel32", "user32", "gdi32", "ws2_32", "mswsock", "crypt32", "comdlg32"].map(name => name + ".dll");
     const find = (name: string): bigint => {
         for (const library of libraries) {
             const address = imports.resolve(library, name);
@@ -531,7 +535,11 @@ function amd64(files?: VirtualFileSystem): GuestRig {
     return {
         memory, kernel: threads, me: main.tid, windows, sockets, handles,
         get blocks() { return heap.snapshot().blocks; },
-        call(name, ...args) { return Number(BigInt.asUintN(32, invoke(name, args.map(word)))); },
+        call(name, ...args) {
+            const result = invoke(name, args.map(word)), low = Number(BigInt.asUintN(32, result));
+            if (result !== BigInt(low) && BigInt.asIntN(64, result) === BigInt(low | 0)) extended.add(low);
+            return low;
+        },
         pointer(name, ...args) { return Number(invoke(name, args.map(word))); },
         enter(address, ...args) { return Number(BigInt.asUintN(32, invoke(BigInt(address), args.map(word)))); },
         lastError: () => memory.u32(machine.call.teb + 0x68n),

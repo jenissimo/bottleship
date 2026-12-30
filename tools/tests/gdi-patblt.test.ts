@@ -25,19 +25,19 @@ function setup(rig: GuestRig) {
 
 const KEPT = 0x5555;
 
-test.each(guestRigs().slice(0, 1))("BLACKNESS clears its rectangle, %s", (_, create) => {
+test.each(guestRigs())("BLACKNESS clears its rectangle, %s", (_, create) => {
     const { patBlt, rows } = setup(create());
     expect(patBlt(0, 0, 2, 2, BLACKNESS)).toBe(1);
     expect(rows()).toEqual([[0, 0, KEPT, KEPT], [0, 0, KEPT, KEPT]]);
 });
 
-test.each(guestRigs().slice(0, 1))("WHITENESS with a negative width goes to the left, %s", (_, create) => {
+test.each(guestRigs())("WHITENESS with a negative width goes to the left, %s", (_, create) => {
     const { patBlt, rows } = setup(create());
     expect(patBlt(4, 0, -2, 1, WHITENESS)).toBe(1);
     expect(rows()).toEqual([[KEPT, KEPT, 0xffff, 0xffff], [KEPT, KEPT, KEPT, KEPT]]);
 });
 
-test.each(guestRigs().slice(0, 1))("DSTINVERT inverts what is there, %s", (_, create) => {
+test.each(guestRigs())("DSTINVERT inverts what is there, %s", (_, create) => {
     const { patBlt, rows } = setup(create());
     expect(patBlt(1, 1, 1, 1, DSTINVERT)).toBe(1);
     expect(rows()).toEqual([[KEPT, KEPT, KEPT, KEPT], [KEPT, 0xaaaa, KEPT, KEPT]]);
