@@ -79,8 +79,9 @@ export function glRing(useRun: boolean): GLRing {
     }
     const flags = globalThis as { __noGlRingRun?: boolean };
     flags.__noGlRingRun = !useRun;
-    try { registerWriteBufferGLFunctions(d, ctx); } finally { delete flags.__noGlRingRun; }
-    registerWriteBufferGLStateFunctions(d, gl);
+    let runs: ReturnType<typeof registerWriteBufferGLFunctions>;
+    try { runs = registerWriteBufferGLFunctions(d, ctx); } finally { delete flags.__noGlRingRun; }
+    registerWriteBufferGLStateFunctions(d, gl, runs);
     const foreign: number[] = [];
     d.registerWriteBufferFunction("other", "Foreign", 1, (_m8: Uint8Array, mm: Uint32Array, p: number) => {
         foreign.push(mm[p >> 2]!, r.ctx.immediateFlatCount);

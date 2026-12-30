@@ -18,6 +18,8 @@
 
 import { ThunkImplementation, WriteBufHandler, X86Context } from "../../core/thunking/thunk-dispatcher";
 import { Logger, LogCategory } from "../../core/logger";
+import { bindWriteBufRun } from "../../core/thunking/wbuf-run";
+import { type ImmediateRun, RunOp } from "./ring-run";
 import { APIRegistry } from "../../core/api-registry";
 
 /**
@@ -88,6 +90,7 @@ const ZERO_ARG_RING_FUNCTIONS: ReadonlyArray<string> = [
 export function registerWriteBufferGLStateFunctions(
     dispatcher: any,
     exports: Record<string, ThunkImplementation>,
+    runs: ImmediateRun | null = null,
 ): void {
     if (typeof dispatcher?.registerWriteBufferFunction !== "function") return;
     if ((globalThis as { __noGlStateWbuf?: boolean }).__noGlStateWbuf) {
@@ -134,6 +137,7 @@ export function registerWriteBufferGLStateFunctions(
             if ((apiRegistry.getArgCount("opengl32", name) ?? 0) !== 0) continue;
             const none: number[] = [];
             const handler: WriteBufHandler = (mem8) => { impl(null as unknown as X86Context, mem8, none); };
+            if (runs && name === "glEnd") bindWriteBufRun(handler, runs, RunOp.END);
             dispatcher.registerZeroArgWriteBufferFunction("opengl32", name, handler);
             count++;
         }

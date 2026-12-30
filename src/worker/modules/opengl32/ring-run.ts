@@ -9,9 +9,10 @@
 import type { WriteBufRunConsumer, WriteBufRunTables } from "../../core/thunking/wbuf-run";
 import { type OpenGLContext, VERT_FLOATS, applyColorMaterial } from "./context";
 import { immediateMaterialIndex } from "./lighting";
+import { beginPrimitive, endPrimitive } from "./immediate";
 
 /** Zero is no operation of a run. */
-export const enum RunOp { VERTEX3 = 1, VERTEX2, TEXCOORD2, NORMAL3, COLOR4F, COLOR3F, COLOR4UB, COLOR4UBV }
+export const enum RunOp { VERTEX3 = 1, VERTEX2, TEXCOORD2, NORMAL3, COLOR4F, COLOR3F, COLOR4UB, COLOR4UBV, BEGIN, END }
 
 const BYTE = Float32Array.from({ length: 256 }, (_, i) => i / 255);
 
@@ -21,10 +22,27 @@ export class ImmediateRun implements WriteBufRunConsumer {
 
     constructor(private readonly ctx: OpenGLContext) {}
 
-    run(_mem8: Uint8Array, words: Uint32Array, base: number, offset: number, head: number, { owners, ops }: WriteBufRunTables): number {
-        const { ctx } = this;
+    run(_mem8: Uint8Array, words: Uint32Array, base: number, offset: number, head: number, tables: WriteBufRunTables): number {
+        const { ctx } = this, { owners, ops } = tables;
+        // Nothing in a run changes the state of a draw, so primitives in a row share a record.
+        let same = -1;
         // A list records its calls one by one, and a program has vertices of its own shape.
-        if (ctx.compilingList !== null || ctx.immediateProgram) return offset;
+        while (offset < head && ctx.compilingList === null && !ctx.immediateProgram) {
+            const at = (base + offset) >> 2, id = words[at];
+            if (id >= owners.length || owners[id] !== this) break;
+            if (ops[id] === RunOp.BEGIN) {
+                beginPrimitive(ctx, words[at + 1]);
+                offset += 8;
+            } else if (ops[id] === RunOp.END) {
+                same = endPrimitive(ctx, same);
+                offset += 8;
+            } else offset = this.attributes(words, base, offset, head, tables);
+        }
+        return offset;
+    }
+
+    private attributes(words: Uint32Array, base: number, offset: number, head: number, { owners, ops }: WriteBufRunTables): number {
+        const { ctx } = this;
         let { floats } = this;
         if (floats.buffer !== words.buffer || floats.byteOffset !== words.byteOffset || floats.length !== words.length) {
             floats = this.floats = new Float32Array(words.buffer as ArrayBuffer, words.byteOffset, words.length);
@@ -61,6 +79,8 @@ export class ImmediateRun implements WriteBufRunConsumer {
             } else if (op === RunOp.NORMAL3) {
                 nx = floats[p + 1]; ny = floats[p + 2]; nz = floats[p + 3];
                 p += 4;
+            } else if (op === RunOp.BEGIN || op === RunOp.END) {
+                break;
             } else {
                 coloured = true;
                 if (op === RunOp.COLOR4UBV) {

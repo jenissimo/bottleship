@@ -27,7 +27,7 @@ import { TextureTarget } from "./texture-object";
 import { Logger, LogCategory } from "../../core/logger";
 import { fillInherited, guestViews } from "./client-arrays";
 import { coverageOf, isCulled, isNowhere, OUTPUT_BITS, writtenComponents } from "./draw-target";
-import { captureGLDrawEmissionIfArmed, type GLDrawEmissionCapture } from "./frame-capture";
+import { captureGLDrawEmissionIfArmed, isCaptureArmed, type GLDrawEmissionCapture } from "./frame-capture";
 import { useDrawTarget } from "./framebuffers";
 import { afterImmediateMaterialChange, applyLightingFlat, beforeImmediateMaterialChange, immediateMaterialIndex, resetImmediateMaterials } from "./lighting";
 import { hasOwnProgram, programInUse } from "./assembly-programs";
@@ -93,7 +93,7 @@ function feedInUse(ctx: OpenGLContext): ProgramFeed | null | undefined {
     return immediateMaterialIndex(ctx) === 0 || hasOwnProgram(ctx) ? feedOf(executable) : null;
 }
 
-function beginPrimitive(ctx: OpenGLContext, mode: number): void {
+export function beginPrimitive(ctx: OpenGLContext, mode: number): void {
     if (ctx.immediateMode) { fail(ctx, GL_INVALID_OPERATION); return; }
     if (mode > GL_POLYGON) { fail(ctx, GL_INVALID_ENUM); return; }
     resetImmediateMaterials(ctx);
@@ -272,16 +272,18 @@ export function transformFlatVerts(ctx: OpenGLContext, buf: Float32Array, offset
     }
 
     const fog = ctx.enableFlags.has(GL_FOG);
+    // The compiler cannot keep the elements of the matrices itself: the vertices may lie in the same memory.
+    const [m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15] = m;
+    const f0 = mv[2], f1 = mv[6], f2 = mv[10], f3 = mv[14];
     // Output clip-space coordinates directly — GPU handles perspective divide,
     // near/far plane clipping, and viewport transform via setViewport().
-    for (let i = 0; i < count; i++) {
-        const b = offset + i * VERT_FLOATS;
+    for (let b = offset, end = offset + count * VERT_FLOATS; b < end; b += VERT_FLOATS) {
         const x = buf[b], y = buf[b+1], z = buf[b+2], w = buf[b+3];
-        if (fog) buf[b + VERT_FOG_DIST] = Math.abs(mv[2]*x + mv[6]*y + mv[10]*z + mv[14]*w);
-        buf[b]   = m[0]*x + m[4]*y + m[8]*z  + m[12]*w;  // clip.x
-        buf[b+1] = m[1]*x + m[5]*y + m[9]*z  + m[13]*w;  // clip.y
-        buf[b+2] = m[2]*x + m[6]*y + m[10]*z + m[14]*w;  // clip.z
-        buf[b+3] = m[3]*x + m[7]*y + m[11]*z + m[15]*w;  // clip.w
+        if (fog) buf[b + VERT_FOG_DIST] = Math.abs(f0*x + f1*y + f2*z + f3*w);
+        buf[b]   = m0*x + m4*y + m8*z  + m12*w;  // clip.x
+        buf[b+1] = m1*x + m5*y + m9*z  + m13*w;  // clip.y
+        buf[b+2] = m2*x + m6*y + m10*z + m14*w;  // clip.z
+        buf[b+3] = m3*x + m7*y + m11*z + m15*w;  // clip.w
     }
 }
 
@@ -305,6 +307,12 @@ function mergePrimStride(mode: number): number {
     if (mode === GL_POINTS) return 1;
     if (mode === GL_LINES) return 2;
     return 3; // every triangle-ish mode has been expanded to a triangle list
+}
+
+/** Whether the vertices of the draw at p end with a whole primitive where new ones begin. */
+function continues(i32: Int32Array, p: number, mode: number, vertOffset: number): boolean {
+    const count = i32[p + CI_VERT_COUNT];
+    return i32[p + CI_VERT_OFFSET] + count * VERT_FLOATS === vertOffset && count % mergePrimStride(mode) === 0;
 }
 
 /** True when two DRAW records differ only in their vertex range. */
@@ -335,14 +343,24 @@ function keepStipple(ctx: OpenGLContext): void {
     arena.used += vertices * VERT_FLOATS;
 }
 
-function pushGLDrawCommand(ctx: OpenGLContext, mode: number, vertOffset: number, vertCount: number, capture?: GLDrawEmissionCapture, change?: DrawChange): void {
+function pushGLDrawCommand(ctx: OpenGLContext, mode: number, vertOffset: number, vertCount: number, capture?: GLDrawEmissionCapture, change?: DrawChange, same = -1): number {
+    // `same` is the record of a draw since which no state changed, so only the vertices have to fit.
+    if (same >= 0 && same === ctx.commands.count - 1 && isMergeableMode(mode)) {
+        const { i32 } = ctx.commands, p = same * CMD_I32;
+        if (i32[p + CI_MODE] === mode && continues(i32, p, mode, vertOffset)) {
+            i32[p + CI_VERT_COUNT] += vertCount;
+            ctx.frameSnapshot.vertexCount += vertCount;
+            if (capture) capture.commandIndex = same;
+            return same;
+        }
+    }
     // GL_SELECT and GL_FEEDBACK do not touch the framebuffer (GL 1.3 §5.2). A picking
     // pass re-renders the whole scene, so rasterizing it would overwrite the frame the
     // guest just presented.
-    if (ctx.renderMode !== GL_RENDER) return;
+    if (ctx.renderMode !== GL_RENDER) return -1;
     const target = useDrawTarget(ctx);
     // Images and bitmaps, which change the record, have no faces.
-    if (!target || isNowhere(target) || (!change && isCulled(ctx, mode))) return;
+    if (!target || isNowhere(target) || (!change && isCulled(ctx, mode))) return -1;
 
     const unit0 = ctx.textureUnits[0];
     const unit1 = ctx.textureUnits[1];
@@ -426,33 +444,66 @@ function pushGLDrawCommand(ctx: OpenGLContext, mode: number, vertOffset: number,
     // exactly where ours begin — the concatenated range is the same draw.
     if (idx > 0 && isMergeableMode(mode) && stream.typeAt(idx - 1) === GLDrawCommandType.DRAW && !stream.textureChanges.changedAt(idx)) {
         const p = (idx - 1) * CMD_I32;
-        if (I[p + CI_VERT_OFFSET] + I[p + CI_VERT_COUNT] * VERT_FLOATS === vertOffset &&
-            I[p + CI_VERT_COUNT] % mergePrimStride(mode) === 0 &&
-            drawStateEqual(I, F, idx - 1, idx)) {
+        if (continues(I, p, mode, vertOffset) && drawStateEqual(I, F, idx - 1, idx)) {
             I[p + CI_VERT_COUNT] += vertCount;
             stream.pop();
             if (capture) capture.commandIndex = idx - 1;
-            return;
+            return idx - 1;
         }
     }
 
     if (capture) capture.commandIndex = idx;
     ctx.frameSnapshot.drawCalls++;
+    return idx;
 }
 
 export function emitDrawCommandFlat(
     ctx: OpenGLContext, mode: number, src: Float32Array, srcCount: number, preTransformed = false,
 ): void {
     if (ctx.renderMode === GL_SELECT) { selectDraw(ctx, mode, src, 0, srcCount); return; }
+    emitAssembled(ctx, mode, src, srcCount, preTransformed ? Finished.POSITIONS : Finished.NOTHING);
+}
+
+/** What the vertices of a draw have already: clip coordinates, or everything that depends on the state. */
+const enum Finished { NOTHING, POSITIONS, ALL }
+
+function emitAssembled(ctx: OpenGLContext, mode: number, src: Float32Array, srcCount: number, finished: Finished, same = -1): number {
     const expected = assembledVertCount(mode, srcCount);
-    if (expected === 0) return;
+    if (expected === 0) return -1;
 
     const arena = ctx.vertArena;
     arena.reserve(expected);
     const base = arena.used;
     const asmCount = assembleFlatVerts(src, srcCount, mode, arena.data, base);
-    if (asmCount === 0) return;
-    emitArenaDraw(ctx, mode, base, asmCount, preTransformed);
+    return asmCount === 0 ? -1 : publish(ctx, mode, base, asmCount, finished, same);
+}
+
+/** Draws the open primitive. `same` and the result are records as pushGLDrawCommand has them. */
+export function endPrimitive(ctx: OpenGLContext, same = -1): number {
+    if (!ctx.immediateMode) {
+        ctx.error = GL_INVALID_OPERATION;
+        return -1;
+    }
+    const { immediateProgram, immediatePrimMode: mode, immediateFlatBuf: vertices, immediateFlatCount: count } = ctx;
+    let record = -1;
+    ctx.immediateMode = false;
+    ctx.immediateProgram = null;
+    if (immediateProgram) drawVertices(ctx, immediateProgram, mode, wideVertices(vertices).words, count);
+    else if (ctx.renderMode === GL_SELECT) selectDraw(ctx, mode, vertices, 0, count);
+    // The vertices are finished before a strip or a polygon takes them apart: there are fewer. Light needs the triangles.
+    else if (assembledVertCount(mode, count) > count && !ctx.enableFlags.has(GL_LIGHTING) && !isCaptureArmed()) {
+        finishVertices(ctx, mode, vertices, 0, count, Finished.NOTHING);
+        record = emitAssembled(ctx, mode, vertices, count, Finished.ALL, same);
+    } else record = emitAssembled(ctx, mode, vertices, count, Finished.NOTHING, same);
+    ctx.immediateFlatCount = 0;
+    resetImmediateMaterials(ctx);
+    return record;
+}
+
+function finishVertices(ctx: OpenGLContext, mode: number, vertices: Float32Array, base: number, count: number, finished: Finished): void {
+    transformTextureCoordinates(ctx, vertices, base, count);
+    applyLightingFlat(ctx, vertices, base, count, mode, ctx.immediateFlatCount > 0);
+    if (finished === Finished.NOTHING) transformFlatVerts(ctx, vertices, base, count);
 }
 
 /** Reserve room for `vertCount` vertices in the frame arena and return the float offset
@@ -471,15 +522,15 @@ export function emitArenaDraw(
 ): void {
     if (count === 0) return;
     if (ctx.renderMode === GL_SELECT) { selectDraw(ctx, mode, ctx.vertArena.data, base, count); return; }
-    const arena = ctx.vertArena;
+    publish(ctx, mode, base, count, preTransformed ? Finished.POSITIONS : Finished.NOTHING);
+}
+
+function publish(ctx: OpenGLContext, mode: number, base: number, count: number, finished: Finished, same = -1): number {
+    const { vertArena: arena } = ctx;
     arena.used = base + count * VERT_FLOATS;
     const capture = captureGLDrawEmissionIfArmed(ctx, base, count);
-
-    transformTextureCoordinates(ctx, arena.data, base, count);
-    applyLightingFlat(ctx, arena.data, base, count, mode, ctx.immediateFlatCount > 0);
-    if (!preTransformed) transformFlatVerts(ctx, arena.data, base, count);
-
-    pushGLDrawCommand(ctx, mode, base, count, capture);
+    if (finished !== Finished.ALL) finishVertices(ctx, mode, arena.data, base, count, finished);
+    return pushGLDrawCommand(ctx, mode, base, count, capture, undefined, same);
 }
 
 /** Publishes triangles whose vertices have everything already: clip coordinates, colours and the coordinates of both units. */
@@ -519,20 +570,7 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         return 0;
     };
 
-    exports['glEnd'] = (): number => {
-        if (!ctx.immediateMode) {
-            ctx.error = GL_INVALID_OPERATION;
-            return 0;
-        }
-        const { immediateProgram, immediatePrimMode, immediateFlatBuf, immediateFlatCount } = ctx;
-        ctx.immediateMode = false;
-        ctx.immediateProgram = null;
-        if (immediateProgram) drawVertices(ctx, immediateProgram, immediatePrimMode, wideVertices(immediateFlatBuf).words, immediateFlatCount);
-        else emitDrawCommandFlat(ctx, immediatePrimMode, immediateFlatBuf, immediateFlatCount);
-        ctx.immediateFlatCount = 0;
-        resetImmediateMaterials(ctx);
-        return 0;
-    };
+    exports['glEnd'] = (): number => { endPrimitive(ctx); return 0; };
 
     // glVertex variants
     exports['glVertex2f'] = (_c, _m, args): number => {
@@ -1035,8 +1073,9 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
  * args are recorded into compilingCommands and execution is skipped.  During
  * GL_COMPILE_AND_EXECUTE they are recorded AND executed.
  */
-export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLContext): void {
-    if (typeof dispatcher.registerWriteBufferFunction !== 'function') return;
+/** Returns what reads runs of these calls. */
+export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLContext): ImmediateRun | null {
+    if (typeof dispatcher.registerWriteBufferFunction !== 'function') return null;
     // `globalThis.__noGlRingRun` gives every call to its own handler, for a comparison.
     const runs = (globalThis as { __noGlRingRun?: boolean }).__noGlRingRun ? null : new ImmediateRun(ctx);
 
@@ -1156,7 +1195,7 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
         (m32, p) => [m32[p >> 2]],
         (_mem8, mem32, ptr) => {
             beginPrimitive(ctx, mem32[ptr >> 2] >>> 0);
-        });
+        }, RunOp.BEGIN);
 
     // --- glVertex3f (x, y, z) ---
     reg('glVertex3f', 3,
@@ -1230,4 +1269,5 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
 
     Logger.log(LogCategory.SYSTEM,
         'Registered Tier-0 write-buffer stubs for OpenGL immediate-mode functions');
+    return runs;
 }

@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { armGLFrameCapture, cancelGLFrameCapture } from "../../src/worker/modules/opengl32/frame-capture";
 import { glRing, fbits, type GLRing } from "./helpers/gl-ring-harness";
 import { CMD_I32, CMD_F32 } from "../../src/worker/modules/opengl32/context";
 
@@ -117,4 +118,23 @@ test("a run stops at an entry the consumer does not own and resumes after it", (
     expect(a).toEqual(play(false, steps));
     expect(a.verts.length).toBe(6 * 18);
     expect(a.foreign).toEqual([77, 1]);
+});
+
+test("strips and polygons get the vertices that they had when they were finished after the assembly", () => {
+    const states: Step[][] = [[], [["glEnable", 0x0B60]], [["glEnable", 0x0DE1]], [["glEnable", 0x0B50]]];
+    for (const state of states) for (let seed = 200; seed <= 215; seed++) {
+        const frame = [state, ...randomFrame(rng(seed))];
+        const select = (r: GLRing) => { r.ctx.textureStacks[0].stack[r.ctx.textureStacks[0].top].set([2, 0, 0, 0, 0, 3, 0, 0, 0, 0, 1, 0, 0.5, 0.25, 0, 1]); };
+        const inFront = play(true, frame, select);
+        armGLFrameCapture();
+        try { expect(inFront).toEqual(play(false, frame, select)); } finally { cancelGLFrameCapture(); }
+    }
+});
+
+test("primitives without a change of state between them are one draw, and a change parts them", () => {
+    const triangle: Step[] = [["glBegin", 4], ["glVertex2f", 0, 0], ["glVertex2f", fbits(1), 0], ["glVertex2f", 0, fbits(1)], ["glEnd"]];
+    const line: Step[] = [["glBegin", 1], ["glVertex2f", 0, 0], ["glVertex2f", fbits(1), 0], ["glVertex2f", 0, 0], ["glEnd"]];
+    const a = play(true, [[...triangle, ...triangle, ...triangle, ["glEnable", 0x0B44], ...triangle, ...line, ...line]]);
+    expect(a.types.length).toBe(4);
+    expect(a.draws).toBe(4);
 });

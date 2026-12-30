@@ -107,6 +107,7 @@ export function cancelGLFrameCapture(): void {
     emissions = null;
     armedContext = undefined;
 }
+export const isCaptureArmed = (): boolean => armed;
 /** Hook BEFORE transformation. With metadata off, returns without reading ctx/allocating. */
 export function captureGLDrawEmissionIfArmed(ctx: OpenGLContext, offset: number, count: number): GLDrawEmissionCapture | undefined {
     if (!armed || emissions === null) return;
