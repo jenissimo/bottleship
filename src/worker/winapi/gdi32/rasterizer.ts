@@ -59,7 +59,7 @@ export function fill(figures: readonly Figure[], winding: boolean, bounds: Bound
 /** Whether a point is in the diamond around the middle of a pixel, which counts for the ends of lines. */
 function inDiamond(x: number, y: number, column: number, row: number): boolean {
     const dx = x - column * UNIT, dy = y - row * UNIT, size = Math.abs(dx) + Math.abs(dy);
-    return size < UNIT / 2 || size === UNIT / 2 && (dx > 0 && dy <= 0 || dy > 0 && dx === 0);
+    return size < UNIT / 2 || size === UNIT / 2 && (dx === size || dy === size);
 }
 
 /** Rounds to the nearest pixel, a half to the smaller one. */
@@ -119,29 +119,58 @@ export function outline(figures: readonly Figure[], style: number, bounds: Bound
 
 /** The pixels that a pen with this outline goes over. */
 export function stroke(figures: readonly Figure[], pen: readonly number[], bounds: Bounds): Rows {
-    const crossings = new Crossings(bounds), rows: Rows = [];
-    for (const { points, closed } of figures) {
-        const end = closed ? points.length : points.length - 2;
-        // One place where the pen is put down is a line too.
-        for (let i = 0; i < Math.max(end, 2); i += 2) {
-            const next = (i + 2) % points.length;
-            crossings.add({ points: sweep(pen, points[i]!, points[i + 1]!, points[next]!, points[next + 1]!), closed: true });
+    const crossings = new Crossings(bounds), rows: Rows = [], count = pen.length / 2, half = count / 2;
+    // The points of the pen between which it goes are put on halves of a pixel. The others are drawn in a little where the pen stands right on a pixel.
+    const wide = pen.map(value => Math.sign(value) * Math.floor(Math.abs(value) / 8 + 0.5) * 8), small = pen.map(value => value - Math.sign(value));
+    /** A part of the pen around the point it draws at, from one of its own points over the next ones. */
+    const part = (from: number, length: number, x: number, y: number) => {
+        const points = [x, y], inner = x % UNIT || y % UNIT ? pen : small;
+        for (let i = 0; i <= length; ++i) {
+            const at = 2 * ((from + i) % count), of = i && i < length ? inner : wide;
+            points.push(of[at]! + x, of[at + 1]! + y);
         }
+        crossings.add({ points, closed: true });
+    };
+    for (const { points, closed, curves } of figures) {
+        const end = closed ? points.length : points.length - 2, directions = new Map<number, readonly [number, number]>();
+        // A curve of several lines begins and ends in its own directions.
+        for (let i = 0; curves && i < curves.length; i += 6) {
+            if (curves[i + 1]! - curves[i]! < 4) continue;
+            directions.set(curves[i]!, [curves[i + 2]!, curves[i + 3]!]);
+            directions.set(curves[i + 1]! - 2, [curves[i + 4]!, curves[i + 5]!]);
+        }
+        // Which point of the pen is the farthest one to its side, on the first line and on the last one so far.
+        let first: number | undefined, last: number | undefined;
+        const corner = (before: number, after: number, x: number, y: number) => {
+            const turn = (before - after + count) % count;
+            if (turn) part(turn < half ? after : before + half, Math.min(turn, count - turn), x, y);
+        };
+        for (let i = 0; i < end; i += 2) {
+            const next = (i + 2) % points.length, x0 = points[i]!, y0 = points[i + 1]!, x1 = points[next]!, y1 = points[next + 1]!;
+            if (x0 === x1 && y0 === y1) continue;
+            const [dx, dy] = directions.get(i) ?? [x1 - x0, y1 - y0], way = side(pen, dx, dy), a = 2 * way, b = 2 * ((way + half) % count);
+            crossings.add({ closed: true, points: [wide[a]! + x0, wide[a + 1]! + y0, wide[b]! + x0, wide[b + 1]! + y0, wide[b]! + x1, wide[b + 1]! + y1, wide[a]! + x1, wide[a + 1]! + y1] });
+            if (last !== undefined) corner(last, way, x0, y0);
+            first ??= way;
+            last = way;
+        }
+        const x = points[0]!, y = points[1]!;
+        // A pen that stays where it is leaves its own shape there.
+        if (closed && first !== undefined && last !== undefined) { corner(last, first, x, y); continue; }
+        part(first ?? side(pen, 1, 0), half, x, y);
+        part((last ?? side(pen, 1, 0)) + half, half, points[points.length - 2]!, points[points.length - 1]!);
     }
     crossings.fill(true, rows);
     return rows;
 }
 
-/** The area between a pen here and the same pen there: its outline, cut open where the way touches it. */
-function sweep(pen: readonly number[], x0: number, y0: number, x1: number, y1: number): number[] {
-    const dx = x1 - x0, dy = y1 - y0, area: number[] = [], count = pen.length / 2;
-    // A side of the pen belongs to its front if the way goes out through it.
-    const front = (i: number) => { const a = 2 * (i % count), b = 2 * ((i + 1) % count); return (pen[b + 1]! - pen[a + 1]!) * dx - (pen[b]! - pen[a]!) * dy < 0; };
-    for (let i = 0; i < count; ++i) {
-        const before = front(i + count - 1), after = front(i), x = pen[2 * i]!, y = pen[2 * i + 1]!;
-        if (before) area.push(x + x1, y + y1);
-        if (before !== after || !before) area.push(x + x0, y + y0);
-        if (after && !before) area.push(x + x1, y + y1);
-    }
-    return area;
+/** Which point of a pen is the farthest one to its side when it goes in a direction. */
+function side(pen: readonly number[], dx: number, dy: number): number {
+    const out = (i: number) => pen[2 * i]! * dy - pen[2 * i + 1]! * dx, count = pen.length / 2;
+    let best = 0;
+    for (let i = 1; i < count; ++i) if (out(i) > out(best)) best = i;
+    // Of two points equally far out it is the first one on the way down and to the right, and the second one on the way back.
+    const second = (best + 1) % count, back = dx < 0 || dx === 0 && dy < 0;
+    if (best === 0 && out(count - 1) === out(0)) return back ? 0 : count - 1;
+    return back && out(second) === out(best) ? second : best;
 }
