@@ -7,14 +7,14 @@ import type { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { Logger, LogCategory } from "../../core/logger";
 import { bitImageBytes } from "./bitmap";
 import { everyVertexArray, heldBuffers, wrote } from "./buffers";
-import { numberSize, packStore, pixelError, pixelLayout, unpackStore } from "./client-pixels";
+import { NO_SLICES, numberSize, packSlices, packStore, pixelError, sliceLayout, unpackSlices, unpackStore } from "./client-pixels";
 import { GL_BITMAP, GL_INVALID_OPERATION } from "./constants";
 import { boundTextureStorageId, type OpenGLContext } from "./context";
 import { GL_PIXEL_MAP_I_TO_I } from "./kept-state";
 import { IMAGES, isProxyImage } from "./list-recorder";
 import { BUFFER_TARGETS, fail, PIXEL_PACK_BUFFER_SLOT, PIXEL_UNPACK_BUFFER_SLOT, type GLBuffer } from "./objects";
 import { isBlocks, texelBytes } from "./texel-layout";
-import { imageTargetOf, sidesOf, type GLTextureImage } from "./texture-object";
+import { imageTargetOf, sidesOf, TextureTarget, type GLTextureImage } from "./texture-object";
 
 type Args = readonly number[];
 type Call = (...args: Parameters<ThunkImplementation>) => number | Promise<number>;
@@ -27,11 +27,13 @@ interface PixelCall {
     readonly extent: (ctx: OpenGLContext, args: Args) => Extent | null;
 }
 
-function pixels(ctx: OpenGLContext, format: number, type: number, width: number, rows: number, packs: boolean): Extent | null {
-    if (width <= 0 || rows <= 0) return null;
-    if (type === GL_BITMAP) return { bytes: bitImageBytes(ctx, width, rows, packs), unit: 1 };
+/** `depth` is there for a volume only. */
+function pixels(ctx: OpenGLContext, format: number, type: number, width: number, height: number, packs: boolean, depth?: number): Extent | null {
+    if (width <= 0 || height <= 0 || depth! <= 0) return null;
+    if (type === GL_BITMAP) return { bytes: bitImageBytes(ctx, width, height * (depth ?? 1), packs), unit: 1 };
     if (pixelError(ctx, format, type)) return null;
-    return { bytes: pixelLayout(width, rows, format, type, packs ? packStore(ctx) : unpackStore(ctx)).end, unit: numberSize(type) };
+    const slices = depth === undefined ? NO_SLICES : packs ? packSlices(ctx) : unpackSlices(ctx);
+    return { bytes: sliceLayout(width, height, depth ?? 1, format, type, packs ? packStore(ctx) : unpackStore(ctx), slices).end, unit: numberSize(type) };
 }
 
 function boundImage(ctx: OpenGLContext, target: number, level: number): GLTextureImage | null {
@@ -48,7 +50,7 @@ const forMaps = (prefix: string, call: (unit: number) => PixelCall): Record<stri
 
 const UNPACKING: Readonly<Record<string, PixelCall>> = {
     ...Object.fromEntries(Object.entries(IMAGES).map(([name, [pointer, format, type, width, height, depth]]): [string, PixelCall] => [name, {
-        pointer, extent: (ctx, args) => pixels(ctx, args[format] >>> 0, args[type] >>> 0, args[width] | 0, (args[height] ?? 1) * (args[depth] ?? 1) | 0, false),
+        pointer, extent: (ctx, args) => pixels(ctx, args[format] >>> 0, args[type] >>> 0, args[width] | 0, args[height] ?? 1, false, args[depth]),
     }])),
     glCompressedTexImage2D: { pointer: 7, extent: (_, args) => numbers(args[6] | 0, 1) },
     glCompressedTexSubImage2D: { pointer: 8, extent: (_, args) => numbers(args[7] | 0, 1) },
@@ -63,7 +65,7 @@ const PACKING: Readonly<Record<string, PixelCall>> = {
         pointer: 4,
         extent(ctx, args) {
             const image = boundImage(ctx, args[0] >>> 0, args[1] | 0);
-            return image && pixels(ctx, args[2] >>> 0, args[3] >>> 0, image.width, image.height, true);
+            return image && pixels(ctx, args[2] >>> 0, args[3] >>> 0, image.width, image.height, true, imageTargetOf(args[0] >>> 0)!.target === TextureTarget.D3 ? image.depth : undefined);
         },
     },
     glGetCompressedTexImage: {

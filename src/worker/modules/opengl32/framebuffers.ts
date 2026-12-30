@@ -11,7 +11,7 @@ import {
     GL_LINEAR, GL_NONE, GL_TEXTURE, GL_TEXTURE_1D, GL_TEXTURE_3D, GL_TEXTURE_CUBE_MAP_POSITIVE_X, MAX_COLOR_ATTACHMENTS, MAX_SAMPLES,
 } from "./constants";
 import {
-    CI_COPY_TEX_DST_X, CI_COPY_TEX_DST_Y, CI_COPY_TEX_FLAGS, CI_COPY_TEX_FORMAT, CI_COPY_TEX_H, CI_COPY_TEX_ID, CI_COPY_TEX_IMAGE, CI_COPY_TEX_SOURCE_ID,
+    CI_COPY_TEX_DST_X, CI_COPY_TEX_DST_Y, CI_COPY_TEX_DST_Z, CI_COPY_TEX_FLAGS, CI_COPY_TEX_FORMAT, CI_COPY_TEX_H, CI_COPY_TEX_ID, CI_COPY_TEX_IMAGE, CI_COPY_TEX_SOURCE_ID,
     CI_COPY_TEX_SOURCE_IMAGE, CI_COPY_TEX_W, CI_COPY_TEX_X, CI_COPY_TEX_Y, CI_TARGET_COMPONENTS, CI_TARGET_DEPTH_ID, CI_TARGET_DEPTH_IMAGE, CI_TARGET_HEIGHT,
     CI_TARGET_OUTPUTS, CI_TARGET_OUTPUT_COUNT, CI_TARGET_WIDTH, CMD_I32, COPY_DEPTH, COPY_FROM_IMAGE, COPY_REPLACING, GLDrawCommandType, type OpenGLContext,
 } from "./context";
@@ -21,7 +21,7 @@ import { guestDrawableSize } from "./drawable";
 import { createFramebuffer, fail, writeInts, type GLFramebuffer } from "./objects";
 import { DEPTH_LAYOUT } from "./texel-layout";
 import { applyInternalFormatComponents, baseInternalFormat, isNormalizedColorFormat } from "./texture";
-import { createTexture, imageTargetOf, mipChainOf, placeInChain, sidesOf, TextureTarget, type GLTextureImage, type GLTextureObject } from "./texture-object";
+import { createTexture, dimensionsOf, imageTargetOf, mipChainOf, placeInChain, sidesOf, TextureTarget, type GLTextureImage, type GLTextureObject } from "./texture-object";
 
 const GL_FRAMEBUFFER = 0x8D40, GL_READ_FRAMEBUFFER = 0x8CA8, GL_DRAW_FRAMEBUFFER = 0x8CA9, GL_RENDERBUFFER = 0x8D41;
 const GL_DEPTH_ATTACHMENT = 0x8D00, GL_STENCIL_ATTACHMENT = 0x8D20, GL_DEPTH_STENCIL_ATTACHMENT = 0x821A;
@@ -83,7 +83,8 @@ function examine(ctx: OpenGLContext, framebuffer: GLFramebuffer): GLDrawTarget |
     if (readBuffer !== GL_NONE && !color[readBuffer - GL_COLOR_ATTACHMENT0]) return INCOMPLETE_READ_BUFFER;
     const images = attachments.map(attachment => imageOf(ctx, attachment)!), [{ width, height, samples }] = images;
     if (images.some(image => image.samples !== samples)) return INCOMPLETE_MULTISAMPLE;
-    // A pass has images of one size, each of them once, and one for depth and stencil.
+    // A pass has flat images of one size, each of them once, and one for depth and stencil.
+    if (attachments.some(({ texture }) => texture.target === TextureTarget.D3)) return UNSUPPORTED;
     if (images.some(image => image.width !== width || image.height !== height)) return UNSUPPORTED;
     if (outputs.some((a, k) => a && outputs.some((b, l) => b && k < l && sameImage(a, b)))) return UNSUPPORTED;
     if (depth && stencil && !sameImage(depth, stencil)) return UNSUPPORTED;
@@ -173,7 +174,7 @@ export function readDepthSource(ctx: OpenGLContext, parts: number): GLAttachment
 /** Records that the renderer copies pixels of `source` into an image; `replacing` when nothing else of the image stays. */
 export function recordCopy(
     { commands }: OpenGLContext, source: GLAttachment | null, { id, images }: GLTextureObject, index: number, replacing: boolean,
-    x: number, y: number, width: number, height: number, toX = 0, toY = 0,
+    x: number, y: number, width: number, height: number, toX = 0, toY = 0, toZ = 0,
 ): void {
     const i = commands.alloc(GLDrawCommandType.COPY_TEX_IMAGE) * CMD_I32, I = commands.i32;
     I[i + CI_COPY_TEX_ID] = id;
@@ -188,6 +189,7 @@ export function recordCopy(
     I[i + CI_COPY_TEX_H] = height;
     I[i + CI_COPY_TEX_DST_X] = toX;
     I[i + CI_COPY_TEX_DST_Y] = toY;
+    I[i + CI_COPY_TEX_DST_Z] = toZ;
 }
 
 /** The renderer answers so many questions about the same depth values one by one. A program with more of them, as for each of its lens flares, waits once for all values. */
@@ -488,9 +490,9 @@ export function createFramebufferExports(ctx: OpenGLContext): Record<string, Thu
             const framebuffer = changeable(args[0] >>> 0), point = args[1] >>> 0, name = args[3] >>> 0, named = imageTargetOf(args[2] >>> 0);
             if (!framebuffer) return 0;
             if (!name) return attach(framebuffer, point, null);
-            return named ? attachTexture(framebuffer, point, name, named.target, named.side, args[4] | 0) : fail(ctx, GL_INVALID_ENUM);
+            return named && dimensionsOf(named.target) === 2 ? attachTexture(framebuffer, point, name, named.target, named.side, args[4] | 0) : fail(ctx, GL_INVALID_ENUM);
         },
-        // No texture has images with layers yet, so such an attachment is never complete.
+        // The layer is not kept: a frame buffer with a volume is unsupported.
         glFramebufferTexture3D: (_c, _m, args) => {
             const framebuffer = changeable(args[0] >>> 0), point = args[1] >>> 0, name = args[3] >>> 0;
             if (!framebuffer) return 0;

@@ -129,6 +129,15 @@ export interface PixelLayout {
     readonly end: number;
 }
 
+/** The part of the pixel store state that only volumes have: rows from one slice to the next, 0 for those that it has, and slices to leave out. */
+export interface SliceStore {
+    readonly imageHeight: number;
+    readonly skipImages: number;
+}
+export const NO_SLICES: SliceStore = { imageHeight: 0, skipImages: 0 };
+export const unpackSlices = ({ unpackImageHeight, unpackSkipImages }: OpenGLContext): SliceStore => ({ imageHeight: unpackImageHeight, skipImages: unpackSkipImages });
+export const packSlices = ({ packImageHeight, packSkipImages }: OpenGLContext): SliceStore => ({ imageHeight: packImageHeight, skipImages: packSkipImages });
+
 /** Bytes of a pixel with depth and stencil: GL_UNSIGNED_INT_24_8, GL_FLOAT_32_UNSIGNED_INT_24_8_REV. */
 const DEPTH_STENCIL_SIZES: Readonly<Record<number, number>> = { 0x84FA: 4, 0x8DAD: 8 };
 /** The bytes that GL_UNPACK_SWAP_BYTES turns around. */
@@ -139,6 +148,12 @@ export function pixelLayout(width: number, height: number, format: number, type:
     const size = pixelSize(format, type);
     const stride = Math.ceil((rowLength || width) * size / alignment) * alignment, start = skipRows * stride + skipPixels * size;
     return { start, stride, end: start + (height - 1) * stride + width * size };
+}
+
+/** Where the slices of a volume lie: the first one, the distance of two, and the end of the last pixel. Each is an image as `pixelLayout` has it. */
+export function sliceLayout(width: number, height: number, depth: number, format: number, type: number, store: PixelStore, { imageHeight, skipImages }: SliceStore): PixelLayout {
+    const { stride: row, end } = pixelLayout(width, height, format, type, store), stride = (imageHeight || height) * row, start = skipImages * stride;
+    return { start, stride, end: start + (depth - 1) * stride + end };
 }
 
 /** Formats of one byte: what it is multiplied by to be at its place in a texel, and the components that they do not have. */
@@ -198,6 +213,15 @@ export function decodePixels(mem: Uint8Array, address: number, width: number, he
     components.forEach((component, k) => {
         if (component >= 0) convertComponent(view, first + component * NUMBERS[type].size, stride, width, height, NUMBERS[type], size, little, rgba, k);
     });
+    return rgba;
+}
+
+/** The same for a volume, slice after slice. */
+export function decodeVolume(
+    mem: Uint8Array, address: number, width: number, height: number, depth: number, format: number, type: number, store: PixelStore, slices: SliceStore,
+): Uint8Array {
+    const { start, stride } = sliceLayout(width, height, depth, format, type, store, slices), slice = width * height * 4, rgba = new Uint8Array(slice * depth);
+    for (let z = 0; z < depth; z++) rgba.set(decodePixels(mem, address + start + z * stride, width, height, format, type, store), z * slice);
     return rgba;
 }
 

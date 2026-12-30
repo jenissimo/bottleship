@@ -13,7 +13,7 @@ import { ASSEMBLY_EXTENSIONS, driverFunctionOf, extensionsOfVersion, FRAGMENT_PR
 import type { OpenGLContext } from "./context";
 import { DEFAULT_LIMITS } from "./glsl/builtins";
 import {
-    GL_MAX_ATTRIB_STACK_DEPTH, GL_MAX_CLIENT_ATTRIB_STACK_DEPTH, GL_MAX_CLIP_PLANES, GL_MAX_COLOR_ATTACHMENTS, GL_MAX_CUBE_MAP_TEXTURE_SIZE, GL_MAX_DRAW_BUFFERS, GL_MAX_TEXTURE_LOD_BIAS,
+    GL_MAX_3D_TEXTURE_SIZE, GL_MAX_ATTRIB_STACK_DEPTH, GL_MAX_CLIENT_ATTRIB_STACK_DEPTH, GL_MAX_CLIP_PLANES, GL_MAX_COLOR_ATTACHMENTS, GL_MAX_CUBE_MAP_TEXTURE_SIZE, GL_MAX_DRAW_BUFFERS, GL_MAX_TEXTURE_LOD_BIAS,
     GL_MAX_ELEMENTS_INDICES, GL_MAX_ELEMENTS_VERTICES, GL_MAX_LIGHTS, GL_MAX_MODELVIEW_STACK_DEPTH,
     GL_MAX_PROJECTION_STACK_DEPTH, GL_MAX_RENDERBUFFER_SIZE, GL_MAX_TEXTURE_SIZE, GL_MAX_TEXTURE_STACK_DEPTH, GL_MAX_TEXTURE_UNITS,
     GL_MAX_VIEWPORT_DIMS, MAX_ATTRIBUTE_STACK_DEPTH, MAX_COLOR_ATTACHMENTS, MAX_DRAW_BUFFERS, MAX_PIXEL_MAP_TABLE, MAX_SAMPLES, MAX_UNIFORM_BUFFER_BINDINGS, NAME_STACK_MAX_DEPTH, UNIFORM_OFFSET_ALIGNMENT,
@@ -37,6 +37,8 @@ export interface GLCapabilities {
 
 /** Every WebGPU device has textures of this size. */
 const MAX_TEXTURE_SIZE = 8192;
+/** And volumes of this one. Without programs nothing samples them, so such a context does not promise any. */
+const MAX_VOLUME_SIZE = 2048;
 
 const LEGACY_LIMITS: GLCapabilities["limits"] = {
     [GL_MAX_TEXTURE_SIZE]: [MAX_TEXTURE_SIZE],
@@ -102,6 +104,7 @@ const NEWER_LIMITS: GLCapabilities["limits"] = {
     [GL_MAX_TEXTURE_UNITS]: [PROGRAM_TEXTURE_UNITS],
     [GL_MAX_TEXTURE_MAX_ANISOTROPY]: [16],
     [GL_MAX_TEXTURE_LOD_BIAS]: [15],
+    [GL_MAX_3D_TEXTURE_SIZE]: [MAX_VOLUME_SIZE],
     [GL_MAX_CUBE_MAP_TEXTURE_SIZE]: [MAX_TEXTURE_SIZE],
     [GL_MAX_COLOR_ATTACHMENTS]: [MAX_COLOR_ATTACHMENTS],
     [GL_MAX_DRAW_BUFFERS]: [MAX_DRAW_BUFFERS],
@@ -110,10 +113,11 @@ const NEWER_LIMITS: GLCapabilities["limits"] = {
     0x9111: [0x7FFFFFFF], // GL_MAX_SERVER_WAIT_TIMEOUT, in nanoseconds
 };
 
-/** Cube maps are part of 1.3, but the fixed functions have them only as programs. */
+/** Volumes and cube maps are part of 1.3, but the fixed functions have them only as programs. */
 const PLAIN_PROGRAM_LIMITS: GLCapabilities["limits"] = {
     ...LEGACY_LIMITS,
     [GL_MAX_TEXTURE_UNITS]: [PROGRAM_TEXTURE_UNITS],
+    [GL_MAX_3D_TEXTURE_SIZE]: [MAX_VOLUME_SIZE],
     [GL_MAX_CUBE_MAP_TEXTURE_SIZE]: [MAX_TEXTURE_SIZE],
     // GL_MAX_VERTEX_ATTRIBS, TEXTURE_IMAGE_UNITS, TEXTURE_COORDS
     0x8869: [MaxVertexAttribs], 0x8872: [MaxTextureImageUnits], 0x8871: [MaxTextureCoords],
@@ -152,13 +156,15 @@ export function capabilitiesOf(offer: GLContextOffer): GLCapabilities {
 /** What a query of a limit answers. WebGL2 promises textures of 2048 only, and what we draw into is a texture. */
 export function limitOf({ offer, backend }: Pick<OpenGLContext, "offer" | "backend">, name: number): readonly number[] | undefined {
     const values = capabilitiesOf(offer).limits[name];
-    const isSize = name === GL_MAX_TEXTURE_SIZE || name === GL_MAX_VIEWPORT_DIMS || name === GL_MAX_CUBE_MAP_TEXTURE_SIZE || name === GL_MAX_RENDERBUFFER_SIZE;
+    const isSize = name === GL_MAX_TEXTURE_SIZE || name === GL_MAX_3D_TEXTURE_SIZE || name === GL_MAX_VIEWPORT_DIMS || name === GL_MAX_CUBE_MAP_TEXTURE_SIZE || name === GL_MAX_RENDERBUFFER_SIZE;
     if (backend && name === GL_MAX_DRAW_BUFFERS) return values?.map(value => Math.min(value, backend.getMaxDrawBuffers()));
     if (!backend || !values || !isSize) return values;
     return values.map(value => Math.min(value, backend.getMaxTextureSize()));
 }
 
 export const maxTextureSize = (ctx: OpenGLContext): number => limitOf(ctx, GL_MAX_TEXTURE_SIZE)![0];
+/** Of every edge of a volume. */
+export const maxVolumeSize = (ctx: OpenGLContext): number => Math.min(MAX_VOLUME_SIZE, maxTextureSize(ctx));
 
 /** Texture units that glActiveTexture reaches. */
 export function textureUnitsOf(offer: GLContextOffer): number {

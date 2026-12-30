@@ -38,3 +38,22 @@ export function scaleTexels(texels: Uint8Array, width: number, height: number, t
     }
     return scaled;
 }
+
+interface VolumeSize { readonly width: number; readonly height: number; readonly depth: number }
+
+/** The same for the slices of a volume, which can become fewer as well. */
+export function scaleVolume(texels: Uint8Array, { width, height, depth }: VolumeSize, to: VolumeSize): Uint8Array {
+    const slice = width * height * 4, toSlice = to.width * to.height * 4, step = depth / to.depth;
+    const slices = Array.from({ length: depth }, (_, z) => scaleTexels(texels.subarray(z * slice, (z + 1) * slice), width, height, to.width, to.height));
+    if (depth === 1) return slices[0];
+    const scaled = new Uint8Array(toSlice * to.depth);
+    for (let z = 0; z < to.depth; z++) {
+        const front = z * step, back = Math.min(depth, front + step);
+        for (let i = 0; i < toSlice; i++) {
+            let sum = 0;
+            for (let w = Math.floor(front); w < back; w++) sum += slices[w][i] * (Math.min(back, w + 1) - Math.max(front, w));
+            scaled[z * toSlice + i] = sum / (back - front) + 0.5;
+        }
+    }
+    return scaled;
+}

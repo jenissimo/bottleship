@@ -48,6 +48,17 @@ export function writeRectangle(
     for (let from = 0; from < texels.length; from += row, to += pitch) image.set(texels.subarray(from, from + row), to);
 }
 
+/** The same in several slices of a volume, or in the one of a flat image. */
+export function writeBox(
+    layout: TexelLayout, image: Uint8Array, { width: imageWidth, height: imageHeight }: { readonly width: number; readonly height: number },
+    x: number, y: number, z: number, width: number, height: number, depth: number, texels: Uint8Array,
+): void {
+    const slice = texelBytes(layout, imageWidth, imageHeight), part = texelBytes(layout, width, height);
+    for (let k = 0; k < depth; k++) {
+        writeRectangle(layout, image.subarray((z + k) * slice, (z + k + 1) * slice), imageWidth, x, y, width, height, texels.subarray(k * part, (k + 1) * part));
+    }
+}
+
 /** What the program has to bring for an image of a compressed format. */
 export const compressedBytes = (internalFormat: number, width: number, height: number): number =>
     blockCompressedSurfaceBytes(openGLCompressedTextureFormatToD3DFormat(internalFormat), width, height);

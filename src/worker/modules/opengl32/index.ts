@@ -45,7 +45,7 @@ import { DRIVER_MODULE } from "./capabilities";
 import { savestateParticipants, savestatesEnabled } from "../../savestate/participant";
 import type { SaveValue } from "../../savestate/value-codec";
 import {
-    OPENGL32_SCHEMA, captureOpenGL, createRestoreDebt, migrateBakedLists, migrateBorderless, migrateDepthFog, migrateGivenLevels, migrateOneByteOrder, migrateWithoutDepthTextures, migrateSharedGeneration, migrateSharedSides, migrateSingleImages, migrateSingleOutput, migrateSingleSamples, migrateSingleTarget, migrateTwoCoordinateSets,
+    OPENGL32_SCHEMA, captureOpenGL, createRestoreDebt, migrateBakedLists, migrateBorderless, migrateDepthFog, migrateFlatImages, migrateGivenLevels, migrateOneByteOrder, migrateWithoutDepthTextures, migrateSharedGeneration, migrateSharedSides, migrateSingleImages, migrateSingleOutput, migrateSingleSamples, migrateSingleTarget, migrateTwoCoordinateSets,
     migrateUndrawnQuadrics, migrateUnswizzled, migrateWithoutAssembly, migrateWithoutFramebuffers, migrateWithoutObjects, migrateWithoutOffers, migrateWithoutQueries, migrateWithoutStacks, prepareOpenGL, restoreOpenGL, settleRestoreDebt,
     type OpenGLSavedState,
 } from "./savestate";
@@ -60,7 +60,7 @@ export class OpenGL32 implements IModule {
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'opengl32', version: 29, order: 59, covers: ['opengl32', 'glu32'], schema: OPENGL32_SCHEMA as unknown as SaveValue,
+            id: 'opengl32', version: 30, order: 59, covers: ['opengl32', 'glu32'], schema: OPENGL32_SCHEMA as unknown as SaveValue,
             migrations: {
                 4: { schemaHash: 'd6f14fb250731270', migrate: migrateWithoutOffers },
                 5: { schemaHash: '2ca1f5508ce65350', migrate: migrateWithoutOffers },
@@ -88,8 +88,8 @@ export class OpenGL32 implements IModule {
                 25: { schemaHash: 'c79f0c1c492be300', migrate: migrateGivenLevels },
                 26: { schemaHash: '11d448b67e5a87c0', migrate: migrateWithoutDepthTextures },
                 27: { schemaHash: '136a7a9e275d0d6c', migrate: migrateWithoutQueries },
-                // Only what a state leaves out has changed.
-                28: { schemaHash: '121d3943d2344dd3', migrate: state => state },
+                28: { schemaHash: '121d3943d2344dd3', migrate: migrateFlatImages },
+                29: { schemaHash: '52b11e1caaa20ada', migrate: migrateFlatImages },
             },
             prepare: () => prepareOpenGL(this.context),
             capture: (io) => {

@@ -147,6 +147,7 @@ export const OPENGL_CONTEXT_FIELDS = {
     feedbackBufferType: "save",
     proxyTextureWidth: "save",
     proxyTextureHeight: "save",
+    proxyTextureDepth: "save",
     proxyTextureInternalFormat: "save",
     immediateMode: "save",
     immediateFlatBuf: "save",
@@ -252,6 +253,7 @@ export const GL_TEXTURE_FIELDS = {
 export const GL_TEXTURE_IMAGE_FIELDS = {
     width: "save",
     height: "save",
+    depth: "save",
     internalFormat: "save",
     layout: "save",
     samples: "save",
@@ -490,7 +492,15 @@ export const migrateWithoutDepthTextures = (state: SaveValue): SaveValue => migr
 
 export function migrateWithoutQueries(state: SaveValue): SaveValue {
     const saved = state as unknown as OpenGLSavedState;
-    return { ...saved, context: { ...saved.context, objects: withQueries(saved.context.objects) } } as unknown as SaveValue;
+    return migrateFlatImages({ ...saved, context: { ...saved.context, objects: withQueries(saved.context.objects) } } as unknown as SaveValue);
+}
+
+/** Version 29 had no volumes. */
+export function migrateFlatImages(state: SaveValue): SaveValue {
+    const saved = state as unknown as OpenGLSavedState, { context } = saved;
+    const textures = (context.textures as [number, Record<string, SaveValue>][]).map(([id, texture]) =>
+        [id, { ...texture, images: (texture.images as (Record<string, SaveValue> | null)[]).map(image => image && { ...image, depth: 1 }) }]);
+    return { ...saved, context: { ...context, textures, proxyTextureDepth: Math.min(1, context.proxyTextureWidth as number) } } as unknown as SaveValue;
 }
 
 /** Version 25 had no levels but those that the program brought. */
@@ -906,6 +916,7 @@ function restoreTexture(saved: SaveValue, blob: RestoreContext["blob"]): GLTextu
         return {
             width: image.width as number,
             height: image.height as number,
+            depth: image.depth as number,
             internalFormat: image.internalFormat as number,
             layout: image.layout as TexelLayout,
             samples: image.samples as number,
@@ -1069,7 +1080,7 @@ export async function prepareOpenGL(ctx: OpenGLContext | null): Promise<void> {
                 const data = await executor.readTexture(texture.id, index);
                 // No command has used it yet, or the renderer lost it.
                 if (!data && isRendererOnly(image)) continue;
-                if (data?.length !== image.width * image.height * 4) throw new Error("OpenGL texture readback failed");
+                if (data?.length !== image.width * image.height * image.depth * 4) throw new Error("OpenGL texture readback failed");
                 image.data = data;
             }
         }
