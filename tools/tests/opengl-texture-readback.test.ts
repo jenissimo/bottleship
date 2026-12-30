@@ -239,7 +239,7 @@ test('only a read of the image waits for a GPU sub-copy, and only once', async (
     const {ctx, call, upload, read, mem} = fixture();
     ctx.commands = new GLCommandStream();
     const events: string[] = [];
-    ctx.presenter = {flushForReadback: () => events.push('flush')} as unknown as OpenGLContext['presenter'];
+    ctx.presenter = {flushForReadback: () => { events.push('flush'); ctx.commands.reset(); }} as unknown as OpenGLContext['presenter'];
     ctx.executor = {
         readTexture: async (id: number, level: number) => {
             events.push(`texture ${id} level ${level}`);

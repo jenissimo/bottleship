@@ -46,7 +46,7 @@ function isUsage(usage: number): boolean {
 }
 
 /** The one place that tells a change of contents to whoever copied them before. */
-function wrote(buffer: GLBuffer, offset: number, length: number): void {
+export function wrote(buffer: GLBuffer, offset: number, length: number): void {
     if (length <= 0) return;
     buffer.version++;
     buffer.copy?.changed(offset, length);

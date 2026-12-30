@@ -27,6 +27,7 @@ import { restoreUniforms, savedUniforms, type GLExecutable } from "./uniforms";
 export const GL_OBJECTS_FIELDS = {
     buffers: "save",
     boundBuffers: "save",
+    landing: "transient",
     uniformBuffers: "save",
     vertexArrays: "save",
     defaultVertexArray: "save",

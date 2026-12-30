@@ -1060,6 +1060,7 @@ export async function prepareOpenGL(ctx: OpenGLContext | null): Promise<void> {
     try {
         if (ctx.commands.textureChanges.list.length || ctx.frame.packet() || ctx.objects.queryAnswers.endedCount) ctx.presenter?.flushForReadback();
         await ctx.objects.queryAnswers.all();
+        await Promise.all(ctx.objects.landing.values());
         for (const texture of ctx.textures.values()) {
             for (const [index, image] of texture.images.entries()) {
                 // A renderbuffer with depth comes back as a new one, like the depth of the window, and so do samples.

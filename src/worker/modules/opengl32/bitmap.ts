@@ -20,6 +20,12 @@ const packLayout = ({ packLsbFirst, packAlignment, packRowLength, packSkipPixels
 const pitchOf = ({ rowLength, alignment }: BitLayout, width: number): number => Math.ceil((rowLength || width) / 8 / alignment) * alignment;
 const bitOf = ({ lsbFirst }: BitLayout, pixel: number): number => lsbFirst ? 1 << (pixel & 7) : 0x80 >> (pixel & 7);
 
+/** The bytes from its address on to the end of an image. */
+export function bitImageBytes(ctx: OpenGLContext, width: number, rows: number, packs: boolean): number {
+    const layout = packs ? packLayout(ctx) : unpackLayout(ctx);
+    return (layout.skipRows + rows - 1) * pitchOf(layout, width) + Math.ceil((layout.skipPixels + width) / 8);
+}
+
 /** Where the image begins, null when the program may not access all of it. */
 function firstRow(memory: Uint8Array, address: number, width: number, rows: number, layout: BitLayout, access: "r" | "rw"): number | null {
     const pitch = pitchOf(layout, width), first = address + layout.skipRows * pitch;

@@ -110,6 +110,8 @@ export interface Guest {
     read(x: number, y: number, width: number, height: number): Promise<Uint8Array>;
     /** Calls an export that waits for the renderer, after everything so far. */
     later(name: string, ...args: number[]): Promise<void>;
+    /** Waits for the last call, if that has to wait. */
+    settled(): Promise<unknown>;
     /** Waits for the renderer's answers to every batch so far. */
     answered(): Promise<unknown>;
     /** `lost` counts frames without their objects, `lostTextures` those without texels. */
@@ -118,7 +120,13 @@ export interface Guest {
 
 export function guestGL(backend: WebGPUBackend, kind: ExecutorKind, context?: "plain" | "plain with programs", intoImage = false): Guest {
     const rig = openGLRig(openglIcdModule.functions.map(({ name }) => name));
-    const { call, mem, view, writeText } = rig;
+    const { mem, view, writeText } = rig;
+    let waiting: unknown = null;
+    const call = (name: string, ...args: number[]): number => {
+        const answer = (rig.gl.exports[name] as (...args: unknown[]) => unknown)({ esp: 0 }, mem, args);
+        waiting = answer instanceof Promise ? answer : null;
+        return waiting ? 0 : Number(answer) >>> 0;
+    };
     Object.assign(globalThis, { __gl32Contexts: !context, __glPlainPrograms: context === "plain with programs" });
     rig.makeCurrent(call("wglCreateContext", 0xdc));
     if (!context) {
@@ -224,15 +232,16 @@ export function guestGL(backend: WebGPUBackend, kind: ExecutorKind, context?: "p
             return call("glBufferData", target, data.byteLength, store(data), usage);
         },
         bufferSubData: (target: number, offset: number, data: Data) => call("glBufferSubData", target, offset, data.byteLength, put(data)),
-        texImage2D: (target: number, level: number, internal: number, width: number, height: number, border: number, format: number, type: number, data: Data | null) =>
-            call("glTexImage2D", target, level, internal, width, height, border, format, type, data ? store(data) : 0),
-        texSubImage2D: (target: number, level: number, x: number, y: number, width: number, height: number, format: number, type: number, data: Data) =>
-            call("glTexSubImage2D", target, level, x, y, width, height, format, type, put(data)),
+        // A number is an offset into the buffer for pixels.
+        texImage2D: (target: number, level: number, internal: number, width: number, height: number, border: number, format: number, type: number, data: Data | number | null) =>
+            call("glTexImage2D", target, level, internal, width, height, border, format, type, typeof data === "number" ? data : data ? store(data) : 0),
+        texSubImage2D: (target: number, level: number, x: number, y: number, width: number, height: number, format: number, type: number, data: Data | number) =>
+            call("glTexSubImage2D", target, level, x, y, width, height, format, type, typeof data === "number" ? data : put(data)),
         texParameterfv: (target: number, name: number, values: Float32Array) => call("glTexParameterfv", target, name, put(values)),
-        compressedTexImage2D: (target: number, level: number, format: number, width: number, height: number, border: number, data: Data) =>
-            call("glCompressedTexImage2D", target, level, format, width, height, border, data.byteLength, put(data)),
-        compressedTexSubImage2D: (target: number, level: number, x: number, y: number, width: number, height: number, format: number, data: Data) =>
-            call("glCompressedTexSubImage2D", target, level, x, y, width, height, format, data.byteLength, put(data)),
+        compressedTexImage2D: (target: number, level: number, format: number, width: number, height: number, border: number, data: Data | number, offset = 0) =>
+            call("glCompressedTexImage2D", target, level, format, width, height, border, ...typeof data === "number" ? [data, offset] : [data.byteLength, put(data)]),
+        compressedTexSubImage2D: (target: number, level: number, x: number, y: number, width: number, height: number, format: number, data: Data | number, offset = 0) =>
+            call("glCompressedTexSubImage2D", target, level, x, y, width, height, format, ...typeof data === "number" ? [data, offset] : [data.byteLength, put(data)]),
         getUniformLocation: (program: number, name: string) => call("glGetUniformLocation", program, writeText(name)) | 0,
         getAttribLocation: (program: number, name: string) => call("glGetAttribLocation", program, writeText(name)) | 0,
         getUniformBlockIndex: (program: number, name: string) => call("glGetUniformBlockIndex", program, writeText(name)),
@@ -284,6 +293,7 @@ export function guestGL(backend: WebGPUBackend, kind: ExecutorKind, context?: "p
             await later("glReadPixels", x, y, width, height, gl.RGBA, gl.UNSIGNED_BYTE, at);
             return mem.slice(at, at + width * height * 4);
         },
+        settled: () => Promise.resolve(waiting),
         answered: () => Promise.all(pending),
         async finish() {
             if (ctx.commands.count) submit();

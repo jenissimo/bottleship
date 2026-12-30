@@ -36,6 +36,7 @@ import { createSyncExports } from "./sync";
 import { createFramebufferExports } from "./framebuffers";
 import { createBlitExports } from "./blit-framebuffer";
 import { createGenerateMipmapExports } from "./generate-mipmap";
+import { withPixelBuffers } from "./pixel-buffers";
 import { createQueryObjectExports } from "./queries";
 import { registerWriteBufferGLStateFunctions } from "./wbuf-state";
 import { GL_COMPILE } from "./constants";
@@ -59,7 +60,7 @@ export class OpenGL32 implements IModule {
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'opengl32', version: 28, order: 59, covers: ['opengl32', 'glu32'], schema: OPENGL32_SCHEMA as unknown as SaveValue,
+            id: 'opengl32', version: 29, order: 59, covers: ['opengl32', 'glu32'], schema: OPENGL32_SCHEMA as unknown as SaveValue,
             migrations: {
                 4: { schemaHash: 'd6f14fb250731270', migrate: migrateWithoutOffers },
                 5: { schemaHash: '2ca1f5508ce65350', migrate: migrateWithoutOffers },
@@ -87,6 +88,8 @@ export class OpenGL32 implements IModule {
                 25: { schemaHash: 'c79f0c1c492be300', migrate: migrateGivenLevels },
                 26: { schemaHash: '11d448b67e5a87c0', migrate: migrateWithoutDepthTextures },
                 27: { schemaHash: '136a7a9e275d0d6c', migrate: migrateWithoutQueries },
+                // Only what a state leaves out has changed.
+                28: { schemaHash: '121d3943d2344dd3', migrate: state => state },
             },
             prepare: () => prepareOpenGL(this.context),
             capture: (io) => {
@@ -154,6 +157,9 @@ export class OpenGL32 implements IModule {
                 return impl(sysCtx, mem, args);
             };
         }
+
+        // Around the recorders: a list copies its pixels out of the buffer that is bound while it is compiled.
+        Object.assign(this.exports, withPixelBuffers(this.context, this.exports));
 
         // Register Tier-0 write-buffer stubs for high-frequency immediate-mode functions.
         // Stubs may not exist yet (PE loading is deferred); registerWriteBufferGLFunctions

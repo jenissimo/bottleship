@@ -152,6 +152,8 @@ export interface GLObjects {
     readonly buffers: GLNames<GLBuffer>;
     /** By BUFFER_TARGETS; GL_ELEMENT_ARRAY_BUFFER is part of the vertex array instead. */
     readonly boundBuffers: (GLBuffer | null)[];
+    /** Buffers that pixels are on their way to, and when they are there. */
+    readonly landing: Map<GLBuffer, Promise<number>>;
     readonly uniformBuffers: readonly GLUniformBufferBinding[];
     readonly vertexArrays: GLNames<GLVertexArray>;
     readonly defaultVertexArray: GLVertexArray;
@@ -217,6 +219,7 @@ export function createGLObjects(): GLObjects {
     return {
         buffers: new GLNames(),
         boundBuffers: BUFFER_TARGETS.map(() => null),
+        landing: new Map(),
         uniformBuffers: Array.from({ length: MAX_UNIFORM_BUFFER_BINDINGS }, () => ({ buffer: null, offset: 0, size: 0 })),
         vertexArrays: new GLNames(),
         defaultVertexArray,

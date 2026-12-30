@@ -59,6 +59,8 @@ const EXTENSIONS: Readonly<Record<string, Extension>> = {
     },
     GL_ARB_draw_buffers: { version: 20, functions: "glDrawBuffers", suffix: "ARB", limit: GL_MAX_DRAW_BUFFERS },
     GL_ARB_texture_non_power_of_two: { version: 20 },
+    GL_ARB_pixel_buffer_object: { version: 21 },
+    GL_EXT_pixel_buffer_object: { version: 21 },
     GL_ARB_texture_swizzle: { version: 21 },
     GL_EXT_texture_swizzle: { version: 21 },
     GL_ARB_half_float_vertex: { version: 30 },
