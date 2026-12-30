@@ -637,7 +637,9 @@ export class MemoryManager {
         const aligned = this.alignUp(size, 8);
         const finalKind = kind ?? 'HEAP';
         const finalPerms = perms ?? 'rw';
-        const bucketKind = this.resolveBucketKind(finalKind);
+        // The address says in which half of the heap it is.
+        const high = this.bucketState.get('HEAP_HIGH'), kindOfBucket = this.resolveBucketKind(finalKind);
+        const bucketKind = kindOfBucket === 'HEAP' && high && addr >= high.base ? 'HEAP_HIGH' : kindOfBucket;
         const bucket = this.bucketState.get(bucketKind);
         if (!bucket) {
             throw new Error(`MemoryManager: bucket ${bucketKind} is not available`);
@@ -649,7 +651,7 @@ export class MemoryManager {
 
         const existingSize = this.allocs.getSize(addr);
         if (existingSize !== undefined && existingSize >= aligned) {
-            if (bucketKind === 'HEAP' || bucketKind === 'SURFACE') {
+            if (isHeapBucket(bucketKind) || bucketKind === 'SURFACE') {
                 ensureGuestPagesCommitted(addr, aligned);
             }
             return addr;
@@ -678,12 +680,15 @@ export class MemoryManager {
         // which every bump and every high carve in this bucket reads as exhausted.
         const ceiling = bucket.slabTop ?? bucket.limit;
         if (addr < ceiling) {
+            // In the lower half, images can still be placed in what is skipped here.
+            const skipped = addr - bucket.next;
+            if (bucketKind === 'HEAP_HIGH' && skipped >= 16) this.releaseLargeBlock(bucketKind, bucket.next, skipped);
             bucket.next = Math.max(bucket.next, Math.min(addr + aligned, ceiling));
         }
         this.recordAllocation(addr, aligned);
         this.allocs.setBucket(addr, bucketKind);
         this.logLargeEvent('alloc', addr, aligned);
-        if (bucketKind === 'HEAP' || bucketKind === 'SURFACE') {
+        if (isHeapBucket(bucketKind) || bucketKind === 'SURFACE') {
             ensureGuestPagesCommitted(addr, aligned);
         }
         // Fixed-address handouts keep their bytes (no zeroing here); they are the caller's.
