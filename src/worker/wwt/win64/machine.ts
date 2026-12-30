@@ -334,7 +334,6 @@ export class Win64Machine {
         if (slot === undefined) {
             const code = this.compiler.translateX64(bytes, BigInt(page * PAGE), this.memory64, BigInt(at));
             for (const [pc, slot] of this.install(code)) {
-                if (pc % PAGE > PAGE - INSTRUCTION) continue;
                 known.slots.set(pc, slot);
                 this.register(pc, slot);
             }

@@ -7,10 +7,10 @@ import { hasMemory64, Win64Machine } from "../../src/worker/wwt/win64/machine";
 import { WRITE } from "../../src/worker/wwt/win64/memory";
 import { installWin64Memory } from "../../src/worker/wwt/win64/pages";
 import { Win64Threads } from "../../src/worker/wwt/win64/threads";
-import { DIR, OPT, TABLE, TEXT, fixture } from "./fixtures/amd64-pe";
+import { DIR, OPT, RELOC, TABLE, TEXT, fixture } from "./fixtures/amd64-pe";
 
 const compiler = await WwtCompiler.fromBytes(await Bun.file("public/wwt-provider/wwt_abi11.wasm").arrayBuffer(), "fast");
-const BASE = 0x400000, CODE = BASE + 0x1000, PAGE = 0x1000;
+const BASE = 0x400000, CODE = BASE + 0x1000, OTHER = BASE + 0x4000, PAGE = 0x1000;
 const COMMIT = 0x1000, RESERVE = 0x2000, RELEASE = 0x8000, READWRITE = 4, EXECUTE_READ = 0x20, EXECUTE_READWRITE = 0x40;
 
 const int32 = (value: number) => [...new Uint8Array(new Int32Array([value]).buffer)];
@@ -24,7 +24,7 @@ const PATCHER = [
 ];
 
 describe.each(hasMemory64() ? [false, true] : [false])("AMD64 code of the program itself, memory64 %s", memory64 => {
-    /** `main` is at 0x10 of the code page, and `others` where they say. */
+    /** `main` is at 0x10 of the first code page, `others` where they say, and a function that gives 1 is alone in the other page. */
     function program(main: number[], others: Record<number, number[]> = {}, { writable = false, onCall = (() => 0) as Win64Handler } = {}) {
         const machine = new Win64Machine(compiler, { guestMiB: 8, nativeMiB: 8, memory64 }), { memory, imports } = machine;
         const threads = new Win64Threads(machine, new Win64Handles(), () => {});
@@ -36,7 +36,10 @@ describe.each(hasMemory64() ? [false, true] : [false])("AMD64 code of the progra
         image.u64(OPT + 72, 0x100000n);
         image.u64(DIR + 40, 0n);
         image.u32(TABLE + 8, 0x200);
-        if (writable) image.u32(TABLE + 36, 0xe0000020);
+        image.u32(TABLE + 80 + 8, 0x200);
+        image.u32(TABLE + 80 + 36, 0x60000020);
+        image.file.set(answer(1), RELOC);
+        if (writable) for (const section of [0, 2]) image.u32(TABLE + 40 * section + 36, 0xe0000020);
         image.file.set(main, TEXT + 0x10);
         for (const [at, bytes] of Object.entries(others)) image.file.set(bytes, TEXT + Number(at));
         machine.load(image.file);
@@ -62,7 +65,7 @@ describe.each(hasMemory64() ? [false, true] : [false])("AMD64 code of the progra
     }
 
     test("code in memory from VirtualAlloc runs as it is now", () => {
-        const { machine, alloc, call, put, run } = program(PATCHER), code = alloc(PAGE);
+        const { machine, alloc, call, put, run } = program(PATCHER, { 0x60: [0xff, 0xe1] }), code = alloc(PAGE);
         put(code, ...answer(1));
         put(code + 0x100, ...answer(2));
         expect([run(code), run(code + 0x100), run(code), machine.stats.misses]).toEqual([1, 2, 1, 2]);
@@ -73,6 +76,8 @@ describe.each(hasMemory64() ? [false, true] : [false])("AMD64 code of the progra
 
         expect(call("VirtualFree", code, 0, RELEASE)).toBe(1);
         expect(() => run(code)).toThrow(/access violation/i);
+        // jmp rcx
+        expect(() => run(CODE + 0x60, code)).toThrow(/access violation/i);
         expect(alloc(PAGE, EXECUTE_READWRITE, code)).toBe(code);
         put(code, ...answer(6));
         expect(run(code)).toBe(6);
@@ -114,6 +119,18 @@ describe.each(hasMemory64() ? [false, true] : [false])("AMD64 code of the progra
         }
     });
 
+    test("an instruction after a call may end in the next page", () => {
+        const { alloc, put, run } = program(PATCHER), code = alloc(2 * PAGE), end = code + PAGE;
+        put(code + 0x100, ...answer(1));
+        // sub rsp,40 ; call that ; add eax,imm32 with two bytes in the next page ; add rsp,40 ; ret
+        put(end - 0x20, ...new Array(0x20).fill(0x90));
+        put(end - 0x20, 0x48, 0x83, 0xec, 0x28);
+        put(end - 8, 0xe8, ...int32(0x103 - PAGE), 0x05, ...int32(0x01000002), 0x48, 0x83, 0xc4, 0x28, 0xc3);
+        expect([run(end - 0x20), run(end - 0x20)]).toEqual([0x01000003, 0x01000003]);
+        put(end + 1, 2);
+        expect(run(end - 0x20)).toBe(0x02000003);
+    });
+
     test("a function calls into another page of new code", () => {
         const { alloc, put, run } = program(PATCHER), code = alloc(2 * PAGE);
         // sub rsp,40 ; call the next page ; add rsp,40 ; inc eax ; ret
@@ -124,24 +141,24 @@ describe.each(hasMemory64() ? [false, true] : [false])("AMD64 code of the progra
         expect(run(code)).toBe(21);
     });
 
-    /** sub rsp,40 ; call 0x1060 ; call the import ; call 0x1060 ; add rsp,40 ; ret */
-    const TWICE = [0x48, 0x83, 0xec, 0x28, 0xe8, ...int32(0x1060 - 0x1019), 0xff, 0x15, ...int32(0x3060 - 0x101f), 0xe8, ...int32(0x1060 - 0x1024), 0x48, 0x83, 0xc4, 0x28, 0xc3];
+    /** sub rsp,40 ; call the other page ; call the import ; call the other page ; add rsp,40 ; ret */
+    const TWICE = [0x48, 0x83, 0xec, 0x28, 0xe8, ...int32(0x4000 - 0x1019), 0xff, 0x15, ...int32(0x3060 - 0x101f), 0xe8, ...int32(0x4000 - 0x1024), 0x48, 0x83, 0xc4, 0x28, 0xc3];
 
     test("a function of the image can be patched", () => {
-        const { machine, call, protect, put, run } = program(TWICE, { 0x60: answer(1) });
+        const { machine, call, protect, put, run } = program(TWICE);
         expect([run(CODE + 0x10), machine.stats.misses]).toEqual([1, 0]);
-        expect(() => put(CODE + 0x60, ...answer(2))).toThrow(/access violation/i);
-        expect(protect(CODE, EXECUTE_READWRITE)).toBe(EXECUTE_READ);
-        put(CODE + 0x60, ...answer(2));
-        expect(protect(CODE, EXECUTE_READ)).toBe(EXECUTE_READWRITE);
-        expect(call("FlushInstructionCache", -1, CODE, 0x100)).toBe(1);
-        expect([run(CODE + 0x10), run(CODE + 0x60)]).toEqual([2, 2]);
+        expect(() => put(OTHER, ...answer(2))).toThrow(/access violation/i);
+        expect(protect(OTHER, EXECUTE_READWRITE)).toBe(EXECUTE_READ);
+        put(OTHER, ...answer(2));
+        expect(protect(OTHER, EXECUTE_READ)).toBe(EXECUTE_READWRITE);
+        expect(call("FlushInstructionCache", -1, OTHER, 0x100)).toBe(1);
+        expect([run(CODE + 0x10), run(OTHER)]).toEqual([2, 2]);
     });
 
     test("a function that is patched while the image runs has its new code at the next call", () => {
-        const { machine } = program(TWICE, { 0x60: answer(1) }, { onCall: () => {
-            machine.memory.commit(CODE, PAGE, EXECUTE_READWRITE);
-            machine.memory.bytes(CODE + 0x60, 6, WRITE).set(answer(7));
+        const { machine } = program(TWICE, {}, { onCall: () => {
+            machine.memory.commit(OTHER, PAGE, EXECUTE_READWRITE);
+            machine.memory.bytes(OTHER, 6, WRITE).set(answer(7));
             return 0;
         } });
         expect(machine.runSlice()).toEqual({ kind: "preempt" });
@@ -149,9 +166,10 @@ describe.each(hasMemory64() ? [false, true] : [false])("AMD64 code of the progra
     });
 
     test("an image with writable code may change itself", () => {
-        // lea rcx,[0x1060] ; mov edx,9 ; jmp to the patcher
-        const main = [0x48, 0x8d, 0x0d, ...int32(0x1060 - 0x1017), 0xba, ...int32(9), 0xe9, ...int32(0x1080 - 0x1021)];
-        const { memory, run } = program(main, { 0x60: answer(1), 0x80: PATCHER }, { writable: true });
-        expect([run(CODE + 0x60), run(CODE + 0x10), run(CODE + 0x60), memory.protectionAt(CODE)]).toEqual([1, 9, 9, EXECUTE_READWRITE]);
+        // sub rsp,40 ; call the other page ; lea rcx,[it] ; mov edx,9 ; call the patcher ; call the other page ; add rsp,40 ; ret
+        const main = [0x48, 0x83, 0xec, 0x28, 0xe8, ...int32(0x4000 - 0x1019), 0x48, 0x8d, 0x0d, ...int32(0x4000 - 0x1020), 0xba, ...int32(9),
+            0xe8, ...int32(0x1080 - 0x102a), 0xe8, ...int32(0x4000 - 0x102f), 0x48, 0x83, 0xc4, 0x28, 0xc3];
+        const { memory, run } = program(main, { 0x80: PATCHER }, { writable: true });
+        expect([run(OTHER), run(CODE + 0x10), run(OTHER), memory.protectionAt(OTHER)]).toEqual([1, 9, 9, EXECUTE_READWRITE]);
     });
 });

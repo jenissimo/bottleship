@@ -8,6 +8,7 @@ import { preemptionManager } from "../../src/worker/core/cpu/preemption-manager"
 import { setFileApisAnsi } from "../../src/worker/modules/kernel32/file-io-strings";
 import { Kernel32 } from "../../src/worker/modules/kernel32";
 import type { VirtualFileSystem } from "../../src/worker/runtime/filesystem/vfs";
+import { Win64Machine } from "../../src/worker/wwt/win64/machine";
 import { installFakeOpfs } from "./fixtures/fake-opfs";
 import { guestRigs, queryMemory, type GuestRig } from "./helpers/both-abis";
 import { contents, mountShipped } from "./helpers/shipped-files";
@@ -425,7 +426,7 @@ describe("file mappings", () => {
             expect((await contents(files, "a.dat"))!.slice(0, 3)).toEqual([1, 2, SMALL[2]!]);
         });
 
-        {
+        describe("in memory", () => {
             const query = (address: number) => queryMemory(rig, address);
             const protect = (address: number, size: number, protection: number): [error: number, old: number] => {
                 const old = rig.data(4), error = errorOf("VirtualProtect", address, size, protection, old);
@@ -470,7 +471,7 @@ describe("file mappings", () => {
                 expect([rig.call("VirtualAlloc", view, PAGE, COMMIT, READWRITE), rig.memory.u8(view)]).toEqual([view, 1]);
             });
 
-            if (abi === "i386") test("translated code goes when a file comes in its place", async () => {
+            test("translated code goes when a file comes in its place", async () => {
                 const dirty: [number, number][] = [], manager = preemptionManager as unknown as { wasmExports: unknown }, saved = manager.wasmExports;
                 const file = open("a.dat", GENERIC_READ + GENERIC_WRITE + GENERIC_EXECUTE), handle = section(file, 0x40);
                 const read = files.readInto.bind(files), covers = (at: number) => dirty.some(([from, to]) => from <= at && at < to);
@@ -480,17 +481,23 @@ describe("file mappings", () => {
                     return count;
                 });
                 manager.wasmExports = { jit_dirty_cache: (from: number, to: number) => { dirty.push([from, to]); } };
+                const written = spyOn(Win64Machine.prototype, "codeWritten").mockImplementation((address, size) => { dirty.push([address, address + size]); });
                 try {
                     const view = await mapFile(handle, WRITE | EXECUTE);
                     expect([covers(view), covers(view + 0x2fff)]).toEqual([true, true]);
                     dirty.length = 0;
                     await writeFile(file, 0x1000, 0xc3);
                     expect([covers(view + 0x1000), rig.memory.u8(view + 0x1000)]).toEqual([true, 0xc3]);
+                    const code = rig.pointer("VirtualAlloc", 0, PAGE, COMMIT, 0x40);
+                    seek(file, 0);
+                    expect(await rig.finish("ReadFile", file, code, 4, rig.data(4), 0)).toEqual({ result: 1, error: 0 });
+                    expect([covers(code), bytes(code, 4)]).toEqual([true, SMALL.slice(0, 4)]);
                 } finally {
                     reads.mockRestore();
+                    written.mockRestore();
                     manager.wasmExports = saved;
                 }
             });
-        }
+        });
     });
 });
