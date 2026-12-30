@@ -188,10 +188,10 @@ export function extensionsOf(offer: GLContextOffer): readonly string[] {
 const PLAIN_OFFER: GLContextOffer = { set: "1.3", profile: 0, flags: 0 };
 const PLAIN_OFFER_WITH_PROGRAMS: GLContextOffer = { set: "1.3 with programs", profile: 0, flags: 0 };
 
-/** Development flag `__gl32Contexts`, until the 3.2 set has everything its version promises.
- *  Without it a program finds no way to ask for a newer context. */
+/** With the worker flag `__gl32Contexts` = false a program finds no way to ask for a newer context: the other
+ *  side of a comparison. */
 export function newerContextsEnabled(): boolean {
-    return !!(globalThis as { __gl32Contexts?: boolean }).__gl32Contexts;
+    return (globalThis as { __gl32Contexts?: boolean }).__gl32Contexts !== false;
 }
 
 /** The context of wglCreateContext. A driver gives its newest compatible version here; titles that

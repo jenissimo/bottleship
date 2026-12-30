@@ -1,19 +1,16 @@
-import { afterEach, expect, test } from "bun:test";
+import { expect, test } from "bun:test";
 import { guestViews, readComp } from "../../src/worker/modules/opengl32/client-arrays";
 import { openglIcdModule } from "../../src/worker/api/openglicd.api";
 import { openGLRig } from "./helpers/opengl-rig";
 import { preserveMemBinding } from "./helpers/scoped-process-state";
 
 preserveMemBinding();
-const flags = globalThis as { __gl32Contexts?: boolean };
-afterEach(() => { delete flags.__gl32Contexts; });
 
 const OUT = 0x300;
 const FRONT = 0x0404, BACK = 0x0405, BOTH = 0x0408;
 const floatBits = (value: number): number => new Uint32Array(new Float32Array([value]).buffer)[0];
 
 function newerContext() {
-    flags.__gl32Contexts = true;
     const r = openGLRig(openglIcdModule.functions.map(({ name }) => name));
     r.view.setInt32(0x200, 0x2091, true);
     r.view.setInt32(0x204, 2, true);

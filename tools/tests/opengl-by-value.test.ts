@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { glu32Module } from "../../src/worker/api/glu32.api";
 import { opengl32Module } from "../../src/worker/api/opengl32.api";
 import { openglIcdModule } from "../../src/worker/api/openglicd.api";
@@ -8,9 +8,6 @@ import { preserveMemBinding } from "./helpers/scoped-process-state";
 import { doubleWords } from "./helpers/stack-words";
 
 preserveMemBinding();
-
-const flags = globalThis as { __gl32Contexts?: boolean };
-afterEach(() => { delete flags.__gl32Contexts; });
 
 const DATA = 0x4000, POINTS = 0, TEXTURE1 = 0x84C1;
 type Rig = ReturnType<typeof openGLRig>;

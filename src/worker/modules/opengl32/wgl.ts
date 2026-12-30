@@ -305,12 +305,9 @@ export function createWglExports(
         return gammaService.writeToGuest(mem, args[1]) ? 1 : 0;
     };
 
-    // Only what has an entry point behind it. WGL_ARB_multisample was listed here
-    // with no wglChoosePixelFormatARB/wglGetPixelFormatAttribivARB to query it and
-    // no multisampled pixel format to find — a lenient caller resolves NULL and
-    // calls address 0, a careful one enables an AA path we never render.
-    // Both query functions exist, so both extensions are named. The string is written
-    // once per process; callers query it every frame in some engines.
+    // Only what works: a program that finds a name calls its functions without a look at their addresses.
+    // WGL_ARB_multisample is left out because no pixel format has several samples. The string is written once
+    // per process; callers query it every frame in some engines.
     const extensionsString = (): number => {
         if (state.extensionsString) return state.extensionsString;
         const bytes = new TextEncoder().encode(wglExtensionsString() + "\0");
