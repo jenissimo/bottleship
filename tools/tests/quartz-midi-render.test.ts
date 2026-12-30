@@ -31,7 +31,7 @@ function gmBank(): DlsCollection {
 }
 
 function sparseSong(lengthMs: number): SmfSong {
-    return { events: [{ ms: 0, message: 0x90 | (60 << 8) | (100 << 16), sysex: null }], lengthMs, tracks: 1 };
+    return { events: [{ ms: 0, message: 0x90 | (60 << 8) | (100 << 16), sysex: null }], lengthMs, tracks: 1, ticksPerQuarter: 480, framesPerSecond: 0, tempos: [{ tick: 0, ms: 0, usPerQuarter: 500000 }] };
 }
 
 describe("rendering a MIDI file to WAVE for the DirectShow graph", () => {

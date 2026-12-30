@@ -85,6 +85,7 @@ export const winmmModule: ModuleDescriptor = {
         makeFunc("mciGetDeviceIDA", 1),
         makeFunc("mciSendCommandA", 4, { onUnimplemented: "mcierror" }),
         makeFunc("mciGetErrorStringA", 3),
+        makeFunc("mciGetErrorStringW", 3),
         // Sound functions
         makeFunc("sndPlaySoundA", 2),
         makeFunc("sndPlaySoundW", 2),

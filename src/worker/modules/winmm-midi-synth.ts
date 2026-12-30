@@ -179,7 +179,8 @@ export class MidiSynthOutput {
         const since = this.lastPumpMs;
         this.lastPumpMs = now;
         for (const ticker of [...this.tickers]) ticker(now);
-        this.sink.pump((pcm, frames) => this.render(pcm, frames, since, now));
+        // The end of a song can close its device, and with the last device the output.
+        this.sink?.pump((pcm, frames) => this.render(pcm, frames, since, now));
         this.router.flush();
     }
 

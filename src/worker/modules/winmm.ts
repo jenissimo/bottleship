@@ -604,7 +604,7 @@ export class WinMM implements IModule {
         };
     }
     private nextMMIOHandle = 1;
-    /** MCI subsystem (device registry + AVI playback) — see winmm-mci.ts. Created in initialize(). */
+    /** Created in initialize(). */
     private mci: WinmmMci | null = null;
     private midiOut: WinmmMidiOut | null = null;
     private periodRefCounts: Map<number, number> = new Map();
@@ -1495,16 +1495,7 @@ export class WinMM implements IModule {
         return out;
     }
 
-    private readAnsiString(ptr: number, maxLen: number): string {
-        if (!ptr || maxLen <= 0) return "";
-        let out = "";
-        for (let i = 0; i < maxLen; i++) {
-            const ch = Mem.readUint8(ptr + i);
-            if (ch == null || ch === 0) break;
-            out += String.fromCharCode(ch);
-        }
-        return out;
-    }
+
 
     private writeAnsiString(ptr: number, cch: number, value: string): boolean {
         if (!ptr) return true;
@@ -1517,16 +1508,7 @@ export class WinMM implements IModule {
         return Mem.writeBytes(ptr + copyLen, new Uint8Array([0])) === 1;
     }
 
-    private readWideString(ptr: number, maxLen: number): string {
-        if (!ptr || maxLen <= 0) return "";
-        let out = "";
-        for (let i = 0; i < maxLen; i++) {
-            const ch = Mem.readUint16(ptr + i * 2);
-            if (ch == null || ch === 0) break;
-            out += String.fromCharCode(ch);
-        }
-        return out;
-    }
+
 
     private writeWideString(ptr: number, cch: number, value: string): boolean {
         if (!ptr) return true;
@@ -2292,16 +2274,7 @@ export class WinMM implements IModule {
 
         // ==================== MCI Functions ====================
 
-        // mciGetDeviceIDA / mciSendCommandA / mciSendStringA / mciGetErrorStringA plus the
-        // MCI device registry and AVI video playback engine live in winmm-mci.ts. The MCI
-        // subsystem borrows the guest-string helpers that stay shared with PlaySound /
-        // waveOutGetErrorText here.
-        this.mci = registerWinmmMciExports(this.exports, {
-            readAnsiString: (ptr, maxLen) => this.readAnsiString(ptr, maxLen),
-            writeAnsiString: (ptr, cch, value) => this.writeAnsiString(ptr, cch, value),
-            readWideString: (ptr, maxLen) => this.readWideString(ptr, maxLen),
-            writeWideString: (ptr, cch, value) => this.writeWideString(ptr, cch, value),
-        });
+        this.mci = registerWinmmMciExports(this.exports);
 
         // ==================== Sound Functions ====================
 
