@@ -13,7 +13,8 @@ import { PeAotCompileSkippedError, PeAotCompileTimeoutError } from "./pe-aot-com
 import type { PeAotStatus } from "./pe-aot-progress";
 import type { BundlePeAot } from "./pe-aot-layer";
 import { peUsualTargets, type PeCallRecorder } from "./pe-call-targets";
-import { hostImprovesPeAot, hostRecordsHeat } from "./pe-aot-thread-count";
+import type { HotList } from "./hot-list";
+import { hostBuildsHotCode, hostImprovesPeAot, hostRecordsHeat } from "./pe-aot-thread-count";
 import { PeProfileRecorder, peProfileEntries, peInlineProfile } from "./pe-profile";
 import { peAotCacheStats } from "./pe-aot-cache";
 import { sha256Hex } from "../savestate/chunk-store";
@@ -328,6 +329,8 @@ export class WwtCpu {
 
     private peAotGeneration = 0;
     bundlePeAot?: BundlePeAot;
+    /** What the bundle says that its programs spend their time in, by the SHA-256 of their files. */
+    bundleHotCode?: ReadonlyMap<string, HotList>;
     /** How many frames the program has shown. */
     readPresents?: () => number | undefined;
     private wallDeadline = 0;
@@ -429,6 +432,7 @@ export class WwtCpu {
         this.peAotGeneration++;
         this.machine.endProgram?.();
         this.bundlePeAot = undefined;
+        this.bundleHotCode = undefined;
         this.profileRecorder?.reset();
         this.profileRecorder = undefined;
         void this.callRecorder?.flush();
@@ -653,7 +657,7 @@ export class WwtCpu {
              */
             __wwtRecordCalls?: boolean;
             __wwtPeUsualTargets?: unknown;
-            /** Whether to build a module of the functions that the program spends its time in, whatever the host. */
+            /** Whether to find out what the program spends its time in and build a module of that, whatever the host. false also leaves out what the bundle says. */
             __wwtHotModule?: boolean;
         };
         const fast = this.machine.wallClock !== undefined;
@@ -680,10 +684,11 @@ export class WwtCpu {
             const learnCalls = fast && hasOpfs && (options.__wwtRecordCalls ?? hostImprovesPeAot());
             this.callRecorder ??= this.machine.recordCalls?.(learnCalls);
             this.callRecorder?.watch(digest, base, base + size);
-            this.machine.keepsImages = fast && (options.__wwtHotModule ?? hostRecordsHeat());
+            const records = fast && (options.__wwtHotModule ?? hostRecordsHeat());
+            this.machine.keepsImages = records;
             // Everything but the program itself is registered as a DLL.
-            if (this.machine.keepsImages && !/\.dll$/i.test(name)) {
-                this.machine.startHotCode?.(digest, () => [this.machine.heatCpu!(this.cpu), ...this.second ? [this.second.heatCpu] : []]);
+            if (fast && options.__wwtHotModule !== false && !/\.dll$/i.test(name)) {
+                this.machine.startHotCode?.(digest, { records, builds: records || hostBuildsHotCode(), bundled: this.bundleHotCode?.get(digest), bundle, cpus: this.heatCpus });
             }
             const learnOnly = selector === "learn" || (selector === "auto" && !profile.length);
             if (!learnOnly && fast && options.__wwtPeAotLinkage === "page-local") return;
@@ -732,6 +737,9 @@ export class WwtCpu {
                 : { phase: "fallback", reason: "error" });
         }
     }
+
+    /** Lives as long as the program does, so it must not come from where its file is known. */
+    private readonly heatCpus = () => [this.machine.heatCpu!(this.cpu), ...this.second ? [this.second.heatCpu] : []];
 
     registerCodeRange(start: number, end: number, writable = true): void {
         if (start < 0 || end > this.mem8.length || start >= end) return;

@@ -1,7 +1,9 @@
 import type { CodeRange, Heat, HeatCpu, HeatSource } from "./heat-sampler";
 import { hotListOf, mergeHotLists, outgrewCalls, placeHotList, readHotList, shareOfLooks, writeHotList, type HotImage, type HotList } from "./hot-list";
+import type { PackAgain } from "./pe-aot";
 import { peAotCacheKey, readPeAot, writePeAot } from "./pe-aot-cache";
 import type { PeAotCompiler } from "./pe-aot-compiler";
+import type { BundlePeAot } from "./pe-aot-layer";
 import { heatPauseMs } from "./pe-aot-thread-count";
 import type { HotCodeInput, WwtCompiler } from "./translator";
 
@@ -20,6 +22,8 @@ const COVERED = 0.8;
 const MOST_INSTRUCTIONS = 300_000;
 const MOST_BYTES = 24 << 20;
 const BUILD_BUDGET_MS = 20_000;
+/** Kept in place of a module that took too long or did not work out, so that not every start tries again. */
+const NO_MODULE = Uint8Array.of(0, 0x61, 0x73, 0x6d, 1, 0, 0, 0);
 
 /** A linked image whose code nobody can write. */
 export interface HotCodeImage {
@@ -29,7 +33,7 @@ export interface HotCodeImage {
     readonly end: number;
     readonly code: readonly CodeRange[];
     /** What its module was translated from, and the SHA-256 of that. */
-    readonly packed: Uint8Array<ArrayBuffer>;
+    readonly packed: PackAgain;
     readonly packedDigest: string;
     readonly module: WebAssembly.Module;
     /** As in its translation: pairs of the return address of an indirect call and its usual target, or 0. */
@@ -43,6 +47,12 @@ export interface HotCodeHost {
     readonly memory: SharedArrayBuffer;
     /** A word for `HeatSource.wanted`. */
     readonly wanted: number;
+    /** Whether this host finds out what the program spends its time in. Others know only what its bundle brings. */
+    readonly records: boolean;
+    /** Whether it builds a module. Others only take one that is ready. */
+    readonly builds: boolean;
+    /** The bundle's own translations. */
+    readonly bundle?: Pick<BundlePeAot, "read" | "record">;
     images(): HotCodeImage[];
     /** What is known by now for `HotCodeImage.usualTargets`. */
     usualTargets(image: HotCodeImage): Promise<Uint8Array | undefined>;
@@ -54,12 +64,17 @@ export interface HotCodeHost {
     keep(task: Promise<unknown>): void;
 }
 
+export interface HotCodeStart extends Pick<HotCodeHost, "records" | "builds" | "bundle" | "cpus"> {
+    /** The list that the program's bundle brings. */
+    readonly bundled?: HotList;
+}
+
 const section = (module: WebAssembly.Module, name: string) => WebAssembly.Module.customSections(module, name)[0];
 
 /**
  * Keeps one module of the functions that the program spends its time in, over all of its images: there
- * they call each other directly, and the engine inlines them. The sampler tells which they are. The list
- * and the module are kept for the next start.
+ * they call each other directly, and the engine inlines them. The sampler tells which they are, or the
+ * bundle does until then. The list and the module are kept for the next start.
  */
 export class HotCode {
     private list: Promise<HotList | undefined>;
@@ -74,9 +89,14 @@ export class HotCode {
     private entries: ReadonlySet<number> = new Set();
     private ended = false;
 
-    /** `program`: SHA-256 of the file that it was started from. */
-    constructor(private readonly host: HotCodeHost, private readonly program: string) {
-        this.list = readHotList(program);
+    /** `program`: SHA-256 of the file that it was started from. `bundled`: the list that its bundle brings. */
+    constructor(private readonly host: HotCodeHost, readonly program: string, private readonly bundled?: HotList) {
+        this.list = host.records ? readHotList(program).then(own => own ?? bundled) : Promise.resolve(bundled);
+    }
+
+    /** What is known by now, for its bundle. */
+    known(): Promise<HotList | undefined> {
+        return this.list;
     }
 
     imageLinked(): void {
@@ -108,7 +128,11 @@ export class HotCode {
         const plays = presents - this.presents >= LEAST_PRESENTS;
         this.presents = presents;
         Atomics.store(new Int32Array(this.host.memory), this.host.wanted >>> 2, Number(plays));
-        if (!this.recording && plays && now >= this.recordAt) this.record(now);
+        if (this.recording || !plays || now < this.recordAt) return;
+        // An image of the list that did not come until now is not needed every time.
+        if (!this.key) this.host.keep(this.install(false).catch(error => this.fail(error)));
+        if (this.host.records) this.record(now);
+        else this.recordAt = Infinity;
     }
 
     private record(now: number): void {
@@ -117,8 +141,6 @@ export class HotCode {
             this.recordAt = now + QUIET_MS;
             return;
         }
-        // An image of the list that did not come until now is not needed every time.
-        if (!this.key) host.keep(this.install(false).catch(error => this.fail(error)));
         this.recording = true;
         host.record({ memory: host.memory, cpus: host.cpus(), guestLimit: host.guestLimit, code, wanted: host.wanted,
             looks: LOOKS, pauseMs: heatPauseMs() }, heat => {
@@ -160,20 +182,33 @@ export class HotCode {
             new Uint8Array(placed.targets.slice().buffer));
         if (this.ended || this.key === key) return;
         this.key = key;
-        const stored = await readPeAot(key);
-        if (stored) return this.link(stored.bytes, key, used, "cache");
-        const described = used.map(describe);
-        if (described.includes(undefined)) return;
-        const hot: HotCodeInput = {
-            images: described.map((image, i) => ({ file: used[i]!.packed, functions: image!.functions, facts: image!.facts })),
-            places: placed.places, targets: placed.targets, mostInstructions: MOST_INSTRUCTIONS,
-        };
-        const built = host.queue.refresh({ module: compiler.module, cacheId: compiler.cacheId, guestLimit, atomics: compiler.atomics, hot }, key, async wasm => {
+        const baked = await host.bundle?.read(key).catch(() => undefined), stored = baked ?? await readPeAot(key);
+        if (stored?.bytes.length === NO_MODULE.length) return;
+        // Only a module of the bundle's own list can be of use to others that have the bundle.
+        const remember = () => { if (list === this.bundled) void host.bundle?.record(key); };
+        if (stored) {
+            if (!baked) remember();
+            return this.link(stored.bytes, key, used, baked ? "bundle" : "cache");
+        }
+        if (!host.builds) return;
+        const memory = new Uint8Array(host.memory), hot: HotCodeInput["images"][number][] = [];
+        for (const image of used) {
+            const described = describe(image), file = described && await image.packed(memory);
+            // Without a file the program has changed its code since.
+            if (!file) return;
+            hot.push({ file, functions: described.functions, facts: described.facts });
+        }
+        if (this.ended || this.key !== key) return;
+        let usable = false;
+        const built = host.queue.refresh({ module: compiler.module, cacheId: compiler.cacheId, guestLimit, atomics: compiler.atomics,
+            hot: { images: hot, places: placed.places, targets: placed.targets, mostInstructions: MOST_INSTRUCTIONS } }, key, async wasm => {
             if (wasm.length > MOST_BYTES) throw new Error(`a module of ${wasm.length} bytes is too large`);
+            usable = true;
             await writePeAot(key, wasm);
+            remember();
             await this.link(wasm, key, used, "compiler");
         }, Infinity, BUILD_BUDGET_MS);
-        if (built) host.keep(built.catch(error => this.fail(error)));
+        if (built) host.keep(built.catch(error => this.fail(error)).then(() => usable || this.ended ? undefined : writePeAot(key, NO_MODULE)));
     }
 
     private async link(bytes: Uint8Array<ArrayBuffer>, key: string, images: readonly HotCodeImage[], source: string): Promise<void> {

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { Heat } from "../../src/worker/wwt/heat-sampler";
-import { decodeHotList, encodeHotList, hotListOf, mergeHotLists, outgrewCalls, placeHotList, shareOfLooks, readHotList, writeHotList,
+import { decodeHotList, decodeHotLists, encodeHotList, encodeHotLists, hotListOf, mergeHotLists, outgrewCalls, placeHotList, shareOfLooks, readHotList, writeHotList,
     type HotImage } from "../../src/worker/wwt/hot-list";
 import { findFakeByName, installFakeOpfs } from "./fixtures/fake-opfs";
 
@@ -116,4 +116,18 @@ describe("the file of a list", () => {
         bad.push(new Uint8Array(twice.buffer));
         for (const [i, bytes] of bad.entries()) expect([i, decodeHotList(bytes)]).toEqual([i, undefined]);
     });
+});
+
+test("the lists of a bundle are read back only when they are exactly what was written", () => {
+    const list = (digest: string, rva: number) => ({ images: [digest.repeat(64)], functions: Uint32Array.of(0, rva, 5), calls: Uint32Array.of(0, 1, 0, 2) });
+    const lists = new Map([["1".repeat(64), list("a", 0x100)], ["0f".repeat(32), list("b", 0x200)]]), bytes = encodeHotLists(lists);
+    expect(decodeHotLists(bytes)).toEqual(lists);
+    const words = new Uint32Array(bytes.buffer), one = (words.length - 2) / 2;
+    const changed = (at: number, value: number) => new Uint8Array(words.with(at, value).buffer);
+    const wrong = [new Uint8Array(), bytes.subarray(0, 8), bytes.subarray(0, -4), bytes.subarray(0, -1), new Uint8Array([...bytes, 0, 0, 0, 0]), changed(0, 1), changed(1, 0), changed(1, 1), changed(1, 3), changed(1, 0xffffffff),
+        // The length of a list, a list that is none, an image that is not there, and the same program twice.
+        changed(10, one), changed(10, 0xffffffff), changed(11, 0), changed(11 + 4 + 8, 1), new Uint8Array(Uint32Array.of(words[0]!, 2, ...words.subarray(2, 2 + one), ...words.subarray(2, 2 + one)).buffer)];
+    expect(wrong.map(decodeHotLists)).toEqual(wrong.map(() => undefined));
+    const many = new Map(Array.from({ length: 17 }, (_, i) => [i.toString(16).padStart(64, "0"), list("a", 1)]));
+    expect(() => encodeHotLists(many)).toThrow("17 programs");
 });

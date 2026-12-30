@@ -43,6 +43,9 @@ const LEAST_SHARE = 2;
 const MAGIC = 0x31544f48;
 const HEADER = 4;
 const DIGEST_WORDS = 8;
+const MOST_WORDS = HEADER + MAX_IMAGES * DIGEST_WORDS + MAX_FUNCTIONS * FUNCTION_ROW + MAX_CALLS * CALL_ROW;
+const BUNDLE_MAGIC = 0x42544f48;
+const MAX_PROGRAMS = 16;
 
 /** Finds the functions of addresses. */
 class Functions {
@@ -180,7 +183,7 @@ export function outgrewCalls(list: HotList, now: HotList): boolean {
 }
 
 /** Another part of a game does not drop the parts before it at once: the older list counts as much as the new one. */
-export function mergeHotLists(older: HotList, newer: HotList, linked: readonly HotImage[]): HotList {
+export function mergeHotLists(older: HotList, newer: HotList, linked: readonly Pick<HotImage, "digest">[]): HotList {
     const images = [...new Set([...newer.images, ...older.images])].filter(digest => linked.some(image => image.digest === digest));
     const shares = new Map<string, number[]>(), calls = new Map<string, number[]>();
     for (const list of [older, newer]) {
@@ -211,8 +214,11 @@ export function placeHotList(list: HotList, images: readonly Pick<HotImage, "dig
     return { used, places: Uint32Array.from(places), targets: Uint32Array.from(targets.flat()) };
 }
 
+const digestWords = (digest: string) => digest.match(/.{8}/g)!.map(word => Number.parseInt(word, 16));
+const digestText = (words: Iterable<number>) => Array.from(words, word => word.toString(16).padStart(8, "0")).join("");
+
 export function encodeHotList({ images, functions, calls }: HotList): Uint8Array<ArrayBuffer> {
-    const digests = images.flatMap(digest => digest.match(/.{8}/g)!.map(word => Number.parseInt(word, 16)));
+    const digests = images.flatMap(digestWords);
     const functionsAt = HEADER + digests.length, callsAt = functionsAt + functions.length, words = new Uint32Array(callsAt + calls.length);
     words.set([MAGIC, images.length, functions.length / FUNCTION_ROW, calls.length / CALL_ROW, ...digests]);
     words.set(functions, functionsAt);
@@ -228,8 +234,7 @@ export function decodeHotList(bytes: Uint8Array): HotList | undefined {
     if (magic !== MAGIC || !imageCount || imageCount > MAX_IMAGES || !functionCount || functionCount > MAX_FUNCTIONS || callCount > MAX_CALLS) return;
     const functionsAt = HEADER + imageCount * DIGEST_WORDS, callsAt = functionsAt + functionCount * FUNCTION_ROW;
     if (words.length !== callsAt + callCount * CALL_ROW) return;
-    const images = [...rowsOf(words.subarray(HEADER, functionsAt), DIGEST_WORDS)]
-        .map(digest => digest.map(word => word.toString(16).padStart(8, "0")).join(""));
+    const images = [...rowsOf(words.subarray(HEADER, functionsAt), DIGEST_WORDS)].map(digestText);
     const functions = words.slice(functionsAt, callsAt), calls = words.slice(callsAt);
     if (new Set(images).size !== imageCount) return;
     for (const [image] of rowsOf(functions, FUNCTION_ROW)) if (image! >= imageCount) return;
@@ -237,12 +242,42 @@ export function decodeHotList(bytes: Uint8Array): HotList | undefined {
     return { images, functions, calls };
 }
 
+/** What a bundle brings: a list for each of its programs, by the SHA-256 of the file. */
+export function encodeHotLists(lists: ReadonlyMap<string, HotList>): Uint8Array<ArrayBuffer> {
+    if (lists.size > MAX_PROGRAMS) throw new Error(`lists of ${lists.size} programs, ${MAX_PROGRAMS} are allowed`);
+    const words = [BUNDLE_MAGIC, lists.size];
+    for (const [program, list] of lists) {
+        const encoded = new Uint32Array(encodeHotList(list).buffer);
+        words.push(...digestWords(program), encoded.length);
+        for (const word of encoded) words.push(word);
+    }
+    return new Uint8Array(Uint32Array.from(words).buffer);
+}
+
+/** Nothing for a file that is not exactly what `encodeHotLists` writes: anybody can have made it. */
+export function decodeHotLists(bytes: Uint8Array): Map<string, HotList> | undefined {
+    if (bytes.length < 8 || bytes.length % 4) return;
+    const words = new Uint32Array(bytes.slice().buffer), lists = new Map<string, HotList>();
+    const [magic, count] = words as unknown as [number, number];
+    if (magic !== BUNDLE_MAGIC || !count || count > MAX_PROGRAMS) return;
+    let at = 2;
+    for (let i = 0; i < count; i++) {
+        const start = at + DIGEST_WORDS + 1;
+        if (start > words.length) return;
+        const program = digestText(words.subarray(at, start - 1)), end = start + words[start - 1]!;
+        const list = end <= words.length ? decodeHotList(new Uint8Array(words.buffer, start * 4, (end - start) * 4)) : undefined;
+        if (!list || lists.has(program)) return;
+        lists.set(program, list);
+        at = end;
+    }
+    return at === words.length ? lists : undefined;
+}
+
 /** `program`: SHA-256 of the file that the program was started from. */
 export async function readHotList(program: string): Promise<HotList | undefined> {
     try {
         const file = await (await (await openPeProfiles(false))!.getFileHandle(program + ".hot")).getFile();
-        const most = HEADER + MAX_IMAGES * DIGEST_WORDS + MAX_FUNCTIONS * FUNCTION_ROW + MAX_CALLS * CALL_ROW;
-        if (file.size <= most * 4) return decodeHotList(new Uint8Array(await file.arrayBuffer()));
+        if (file.size <= MOST_WORDS * 4) return decodeHotList(new Uint8Array(await file.arrayBuffer()));
     } catch { /* Never recorded. */ }
 }
 

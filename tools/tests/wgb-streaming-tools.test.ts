@@ -6,7 +6,8 @@ import { BufferSource, ZipArchive } from "@bottleship/formats/zip";
 import { diskWgbEtag, wgbEtag } from "../../deploy/wgb-etag";
 import { WgbCache } from "../../src/worker/runtime/filesystem/wgb-cache";
 import { FakeDirHandle } from "./fixtures/fake-opfs";
-import { readBundleShaders } from "../../src/worker/runtime/filesystem/wgb-loader";
+import { readBundleHotCode, readBundleShaders } from "../../src/worker/runtime/filesystem/wgb-loader";
+import { decodeHotLists, encodeHotLists } from "../../src/worker/wwt/hot-list";
 import {
     contentKey, joinBytes, parseLibrary, pipelineFrame, serializeLibrary, textFrame,
 } from "../../src/worker/backends/webgpu/shared/pipeline-library-file";
@@ -84,6 +85,38 @@ test("wgb.ts shaders adds recorded lists to what the bundle has", async () => {
         const image = parseLibrary((await readBundleShaders(zip))!);
         expect(image).toMatchObject({ damaged: false });
         expect([image.pipelines.size, image.texts.size]).toEqual([3, 4]);
+    } finally { cleanup(root); }
+});
+
+test("wgb.ts hot-code adds recorded lists to what the bundle has and names their programs", async () => {
+    const root = fixture(), bundle = join(root, "game.wgb"), digest = (text: string) => createHash("sha256").update(text).digest("hex");
+    const list = (name: string, program: string, ...rows: number[]) => {
+        writeFileSync(join(root, name), encodeHotLists(new Map([[digest(program), { images: ["a".repeat(64)], functions: Uint32Array.from(rows), calls: new Uint32Array() }]])));
+        return join(root, name);
+    };
+    const run = async (...args: string[]) => {
+        const child = Bun.spawn(["bun", "tools/wgb.ts", "hot-code", bundle, ...args], { stdout: "pipe", stderr: "pipe" });
+        const [code, out] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+        return { code, out };
+    };
+    const inBundle = async () => {
+        const bytes = await readBundleHotCode(await openBundle(bundle));
+        return bytes && [...decodeHotLists(bytes)!].map(([program, { functions }]) => [program, [...functions]]);
+    };
+    const writer = new ZipStoreWriter(bundle);
+    writer.addBuffer("manifest.json", Buffer.from("{}"));
+    writer.addBuffer("rom/Game.exe", Buffer.from("MZ game"));
+    writer.finish();
+    try {
+        expect((await run()).out).toContain("no list of hot code");
+        expect(await inBundle()).toBeNull();
+        expect((await run(list("menu.bin", "MZ game", 0, 0x100, 80))).out).toContain("rom/Game.exe: 1 places in 1 files");
+        expect((await run(list("level.bin", "MZ game", 0, 0x200, 60, 0, 0x100, 20), list("tool.bin", "MZ tool", 0, 0x300, 5))).out).toContain("not an .exe of this bundle");
+        expect(await inBundle()).toEqual([[digest("MZ game"), [0, 0x100, 50, 0, 0x200, 30]], [digest("MZ tool"), [0, 0x300, 5]]]);
+        writeFileSync(join(root, "other.bin"), "MZ");
+        expect((await run("--replace", join(root, "other.bin"))).code).not.toBe(0);
+        expect((await run("--replace", join(root, "level.bin"))).code).toBe(0);
+        expect(await inBundle()).toEqual([[digest("MZ game"), [0, 0x200, 60, 0, 0x100, 20]]]);
     } finally { cleanup(root); }
 });
 

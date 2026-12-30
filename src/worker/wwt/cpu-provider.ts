@@ -5,7 +5,7 @@ import type { BundlePeAot } from "./pe-aot-layer";
 import { WwtCompiler, type CodeWrites } from "./translator";
 import type { WwtMode } from "./mode";
 import type { WwtWallClock } from "./wall-clock";
-import type { HotCode } from "./hot-code";
+import type { HotCode, HotCodeStart } from "./hot-code";
 import type { HeatCpu } from "./heat-sampler";
 import { sha256Hex } from "../savestate/chunk-store";
 
@@ -90,7 +90,7 @@ export interface WwtMachine {
     recordCalls?(on: boolean): PeCallRecorder | undefined;
     readonly hotCode?: HotCode;
     keepsImages?: boolean;
-    startHotCode?(program: string, cpus: () => HeatCpu[]): void;
+    startHotCode?(program: string, start: HotCodeStart): void;
     heatCpu?(cpu: number): HeatCpu;
     eflags(cpu: number): number;
     run(cpu: number, eip: number): number;

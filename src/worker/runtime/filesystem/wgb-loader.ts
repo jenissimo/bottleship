@@ -7,7 +7,8 @@ import {
 import type { WgbAudioIndexRef, WgbBlockIndexRef } from "@bottleship/formats/zip";
 import type { ZipSource } from "@bottleship/formats/zip";
 import {
-    MAX_WGB_ENTRYPOINT_BYTES, MAX_WGB_MANIFEST_BYTES, MAX_WGB_REGISTRY_BYTES, MAX_WGB_SHADERS_BYTES, WGB_SHADERS_ENTRY, WGB_ZIP_OPTIONS,
+    MAX_WGB_ENTRYPOINT_BYTES, MAX_WGB_HOT_CODE_BYTES, MAX_WGB_MANIFEST_BYTES, MAX_WGB_REGISTRY_BYTES, MAX_WGB_SHADERS_BYTES,
+    WGB_HOT_CODE_ENTRY, WGB_SHADERS_ENTRY, WGB_ZIP_OPTIONS,
 } from "@bottleship/formats/wgb/limits";
 import type { ExeRegistryRedirect } from "@bottleship/formats/sdb";
 import type { BundleLayers } from "./bundle-layers";
@@ -504,16 +505,21 @@ export class WgbLoader {
     }
 }
 
-/** The shaders the bundle brings for the pipeline library. A game runs without them, if less smoothly at first. */
-export async function readBundleShaders(archive: ZipArchive): Promise<Uint8Array | null> {
-    const entry = archive.getEntry(WGB_SHADERS_ENTRY);
+/** What makes a game faster that runs without it, too. */
+async function readExtra(archive: ZipArchive, name: string, maxBytes: number): Promise<Uint8Array | null> {
+    const entry = archive.getEntry(name);
     try {
-        return entry ? await archive.readEntry(entry, MAX_WGB_SHADERS_BYTES) : null;
+        return entry ? await archive.readEntry(entry, maxBytes) : null;
     } catch (error) {
-        Logger.warn(LogCategory.SYSTEM, `WGB: ${WGB_SHADERS_ENTRY} is not readable: ${error}`);
+        Logger.warn(LogCategory.SYSTEM, `WGB: ${name} is not readable: ${error}`);
         return null;
     }
 }
+
+/** The shaders the bundle brings for the pipeline library. */
+export const readBundleShaders = (archive: ZipArchive) => readExtra(archive, WGB_SHADERS_ENTRY, MAX_WGB_SHADERS_BYTES);
+/** What the bundle's programs spend their time in, as `encodeHotLists` writes it. */
+export const readBundleHotCode = (archive: ZipArchive) => readExtra(archive, WGB_HOT_CODE_ENTRY, MAX_WGB_HOT_CODE_BYTES);
 
 /**
  * Resolve and read the entrypoint EXE bytes from the archive for a given entrypoint
