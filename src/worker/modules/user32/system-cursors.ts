@@ -110,10 +110,10 @@ const systemCursorHandles = new Map<number, number>();
 export function getSystemCursorHandle(idcId: number): number {
     const id = SYSTEM_CURSOR_SHAPES.has(idcId) ? idcId : IDC_ARROW;
     const cached = systemCursorHandles.get(id);
-    // Re-register if the cached handle no longer resolves: this cache and the user-object
-    // table are cleared by different resets, and a shared system cursor that stops
-    // resolving would leave the host with a visible pointer and no shape to draw.
-    if (cached && System.getInstance().resourceProvider.getUserObject?.(cached)) return cached;
+    // Re-register if the cached handle no longer names this cursor: this cache and the
+    // user-object table are cleared by different resets, after which the handle is nobody's
+    // (a visible pointer with no shape to draw) or already somebody else's.
+    if (cached && System.getInstance().resourceProvider.getUserObject?.(cached)?.systemCursorId === id) return cached;
     const shape = SYSTEM_CURSOR_SHAPES.get(id)!;
     const { width, height, pixels } = rasterizeShape(shape.map);
     const handle = System.getInstance().resourceProvider.registerUserObject({

@@ -24,6 +24,10 @@ export interface Legacy3DDrawCommand {
     depthTestEnabled: boolean;
     depthWriteEnabled: boolean;
     depthFunction: number;
+    /** W buffer: vertex z is 1/w, and the depth of a pixel is the board's 16-bit float w. */
+    depthFromW: boolean;
+    /** grDepthBiasLevel, -32768..32767, in steps of the 16-bit depth buffer. */
+    depthBias: number;
     alphaTestEnabled: boolean;
     alphaRef: number;
     cullMode: number;

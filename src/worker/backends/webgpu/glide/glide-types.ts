@@ -21,6 +21,7 @@ export interface GlidePipelineConfig {
     depthTestEnabled: boolean;
     depthWriteEnabled: boolean;
     depthFunction: number;
+    depthFromW: boolean;
     cullMode: number;
     // GPU color write mask bits (Red|Green|Blue|Alpha) from grColorMask.
     colorWriteMask: number;
@@ -38,8 +39,6 @@ export interface GlideFrameInput {
     chromaKey: number;
     // 64-entry Glide fog blend table (0..255 per entry); sampled by the shader.
     fogTable: Uint8Array;
-    /** grGammaCorrectionValue — TMU pow(rgb, gamma) before the combine unit. */
-    gammaCorrection: number;
     lfbPixels?: Uint8Array;
     lfbPitch?: number;
     /** Monotonic id of the LFB image; equal means the executor's staged copy is current. */

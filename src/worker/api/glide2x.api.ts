@@ -42,6 +42,8 @@ export const glide2xModule: ModuleDescriptor = {
         makeFunc("_grSstStatus@0", 0),
         makeFunc("_grSstControl@4", 1),              // GR_CONTROL_ACTIVATE/DEACTIVATE -> FX_TRUE
         makeFunc("_grSstPerformSelfTest@0", 0),
+        makeFunc("_grSstPerfStats@4", 1),             // GrSstPerfStats_t*
+        makeFunc("_grSstResetPerfStats@0", 0),
         makeFunc("_grSstQueryMemory@8", 2),          // FxU32* fbRam, FxU32* texRam
         makeFunc("_grSstScreenWidth@0", 0),          // FxU32 — resolution grSstWinOpen gave us
         makeFunc("_grSstScreenHeight@0", 0),         // FxU32
@@ -76,10 +78,14 @@ export const glide2xModule: ModuleDescriptor = {
         makeFunc("_grTexMinAddress@4", 1),           // GrChipID_t tmu -> 0
         makeFunc("_grTexMaxAddress@4", 1),           // GrChipID_t tmu -> 0
         makeFunc("_grTexTextureMemRequired@8", 2),   // evenOdd, GrTexInfo* -> bytes
+        makeFunc("_grTexCalcMemRequired@16", 4),     // smallLod, largeLod, aspect, format -> bytes
         makeFunc("_grTexSource@16", 4),
         makeFunc("_guTexSource@4", 1),
         makeFunc("_grTexDownloadMipMap@16", 4),
+        makeFunc("_grTexDownloadMipMapLevel@32", 8), // tmu, start, thisLod, largeLod, aspect, format, evenOdd, data
+        makeFunc("_grTexDownloadMipMapLevelPartial@40", 10), // ..., data, startRow, endRow
         makeFunc("_grTexDownloadTable@12", 3),
+        makeFunc("_grTexDownloadTablePartial@20", 5), // tmu, type, table, start, end
         makeFunc("_grTexClampMode@12", 3),
         makeFunc("_grTexFilterMode@12", 3),
         makeFunc("_grTexMipMapMode@12", 3),
@@ -107,6 +113,7 @@ export const glide2xModule: ModuleDescriptor = {
         makeFunc("_grFogGenerateExp@8", 2),
         makeFunc("_grFogGenerateExp2@8", 2),
         makeFunc("_grFogGenerateLinear@12", 3),
+        makeFunc("_guFogTableIndexToW@4", 1),        // int -> float in ST(0)
         makeFunc("_guFogGenerateExp@8", 2),
         makeFunc("_guFogGenerateExp2@8", 2),
         makeFunc("_guFogGenerateLinear@12", 3),
@@ -126,6 +133,7 @@ export const glide2xModule: ModuleDescriptor = {
         makeFunc("_grDrawPoint@4", 1),
         makeFunc("_grDrawLine@8", 2),
         makeFunc("_grDrawTriangle@12", 3),
+        makeFunc("_guDrawTriangleWithClip@12", 3),
         makeFunc("_grDrawPlanarPolygon@12", 3),
         makeFunc("_grDrawPlanarPolygonVertexList@8", 2),
         makeFunc("_grDrawPolygon@12", 3),

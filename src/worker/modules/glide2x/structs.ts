@@ -1,5 +1,6 @@
 import { Mem } from "../../core/memory/mem-accessor";
 import {
+    GLIDE_NUM_TMU,
     GR_HWCONFIG_NUM_SST_OFFSET,
     GR_HWCONFIG_SST0_FBIREV_OFFSET,
     GR_HWCONFIG_SST0_FBRAM_OFFSET,
@@ -171,10 +172,10 @@ export class GrHwConfigurationView {
         if (!Mem.writeUint32(this.ptr + GR_HWCONFIG_SST0_FBIREV_OFFSET, fbiRev >>> 0)) return false;
         if (!Mem.writeUint32(this.ptr + GR_HWCONFIG_SST0_NTEXELFX_OFFSET, numTmu >>> 0)) return false;
         if (!Mem.writeUint32(this.ptr + GR_HWCONFIG_SST0_SLIDETECT_OFFSET, 0)) return false;
-        for (let i = 0; i < numTmu; i++) {
+        for (let i = 0; i < GLIDE_NUM_TMU; i++) {
             const tmu = this.ptr + GR_HWCONFIG_SST0_TMUCONFIG_OFFSET + i * GR_TMUCONFIG_SIZE;
-            if (!Mem.writeUint32(tmu + GR_TMUCONFIG_TMUREV_OFFSET, tmuRev >>> 0)) return false;
-            if (!Mem.writeUint32(tmu + GR_TMUCONFIG_TMURAM_OFFSET, tmuRamMb >>> 0)) return false;
+            if (!Mem.writeUint32(tmu + GR_TMUCONFIG_TMUREV_OFFSET, i < numTmu ? tmuRev >>> 0 : 0)) return false;
+            if (!Mem.writeUint32(tmu + GR_TMUCONFIG_TMURAM_OFFSET, i < numTmu ? tmuRamMb >>> 0 : 0)) return false;
         }
         return true;
     }
