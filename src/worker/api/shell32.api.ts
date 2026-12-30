@@ -35,6 +35,7 @@ export const shell32Module: ModuleDescriptor = {
         makeFunc("DragFinish", 1), // hDrop
         makeFunc("FindExecutableA", 3), // lpFile, lpDirectory, lpResult
         makeFunc("SHGetSpecialFolderLocation", 3, { onUnimplemented: "hresult" }), // hwnd, csidl, ppidl
+        makeFunc("SHGetFolderLocation", 5, { onUnimplemented: "hresult" }), // hwnd, csidl, hToken, dwReserved, ppidl
         makeFunc("SHGetPathFromIDListA", 2, { onUnimplemented: "zero" }), // pidl, pszPath
         makeFunc("SHGetPathFromIDListW", 2), // pidl, pszPath
         makeFunc("SHGetMalloc", 1, { onUnimplemented: "hresult" }),
