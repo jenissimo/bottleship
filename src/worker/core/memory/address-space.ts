@@ -509,8 +509,30 @@ export class AddressSpace {
 
     private static readonly SEVERAL = {} as RegionEntry;
 
+    private static readonly PAGE_MEMO_SLOTS = 256;
+    /** What soleRegion answers for a whole page. When that is one region (or none), every region that touches the
+     *  page covers all of it, so the answer holds for any part of the page too. Emptied by every change of the map. */
+    private readonly pageMemoKeys = new Int32Array(AddressSpace.PAGE_MEMO_SLOTS).fill(-1);
+    private readonly pageMemoRegions: (RegionEntry | undefined)[] = new Array(AddressSpace.PAGE_MEMO_SLOTS).fill(undefined);
+
+    private forgetPages(): void {
+        this.pageMemoKeys.fill(-1);
+    }
+
     /** The one region whose permissions hold for all of a range, or SEVERAL when one begins or ends inside of it. */
     private soleRegion(start: number, end: number): RegionEntry | undefined {
+        const page = start >>> 12;
+        if ((end - 1) >>> 12 !== page) return this.findSoleRegion(start, end);
+        const slot = page & (AddressSpace.PAGE_MEMO_SLOTS - 1);
+        if (this.pageMemoKeys[slot] !== page) {
+            this.pageMemoRegions[slot] = this.findSoleRegion(page * 4096, (page + 1) * 4096);
+            this.pageMemoKeys[slot] = page;
+        }
+        const region = this.pageMemoRegions[slot];
+        return region === AddressSpace.SEVERAL ? this.findSoleRegion(start, end) : region;
+    }
+
+    private findSoleRegion(start: number, end: number): RegionEntry | undefined {
         if (!this.idxBuilt) this.rebuildRegionIndex();
         const { SEVERAL } = AddressSpace, { idxBuckets: buckets, idxRecent: recent, idxSorted: sorted, idxMaxEnd: maxEnd, idxRemoved: removed } = this;
         let best: RegionEntry | undefined;
@@ -600,12 +622,14 @@ export class AddressSpace {
 
     /** Record a membership change. Cheap; the sort happens only when the deltas pile up. */
     private noteRegionAdded(entry: RegionEntry): void {
+        this.forgetPages();
         if (!this.idxBuilt) return;                 // nothing built yet — nothing to patch
         this.idxRecent.push(entry);
         this.maybeRebuildRegionIndex();
     }
 
     private noteRegionRemoved(entry: RegionEntry): void {
+        this.forgetPages();
         if (!this.idxBuilt) return;
         const i = this.idxRecent.indexOf(entry);
         if (i >= 0) this.idxRecent.splice(i, 1);
@@ -620,6 +644,7 @@ export class AddressSpace {
     }
 
     private invalidateRegionIndex(): void {
+        this.forgetPages();
         this.idxBuilt = false;
         this.idxRecent.length = 0;
         this.idxRemoved.clear();
@@ -751,6 +776,7 @@ export class AddressSpace {
         const oldSize = bucket.size;
         bucket.size = requestedSize;
         bucket.allocationSize = requestedSize;
+        this.forgetPages();
 
         Logger.log(LogCategory.SYSTEM,
             `[AddressSpace] Expanded ${kind} bucket: 0x${bucket.base.toString(16)}..0x${newEnd.toString(16)} ` +

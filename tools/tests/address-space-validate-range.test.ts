@@ -155,6 +155,45 @@ test("agrees after regions are added and released mid-life (index invalidation)"
     probe();
 });
 
+test("a page asked for again answers from the map as it is now", () => {
+    const space = mk();
+    buildMap(space);
+    const hosts = space.getRegions().filter((m) => m.owner === "test" && m.size >= 0x3000).slice(0, 40);
+    const probe = () => {
+        const mirror = space.getRegions();
+        for (const host of hosts) for (const at of [0, 0x7fc, 0x800, 0xffc, 0x1000, 0x17fc, 0x1800, 0x2000]) {
+            for (const perms of ["r", "rw"]) {
+                expect(space.validateRange(host.base + at, 4, perms)).toBe(sweepValidate(mirror, host.base + at, 4, perms));
+            }
+        }
+    };
+    probe();
+    // Whole pages, and holes that begin and end inside one. No two of a size overlap: which of them
+    // wins is a matter of order.
+    for (const [offset, size] of [[0x1000, 0x1000], [0x800, 0xff0], [0x804, 0x10]]) {
+        for (const host of hosts) space.registerRegion({
+            base: host.base + offset!, size: size!, perms: "noaccess", kind: "RESERVED",
+            owner: "hole", allowOverlap: true, skipOverlapCheck: true,
+        });
+        probe();
+        for (const host of hosts) space.releaseRegion(host.base + offset!);
+        probe();
+        for (const host of hosts) space.protect(host.base + 0x1000, 0x1000, "r");
+        probe();
+        for (const host of hosts) space.protect(host.base + 0x1000, 0x1000, "rw");
+        probe();
+    }
+});
+
+test("a page past a layout bucket becomes valid when the bucket grows over it", () => {
+    const memory = new Uint8Array(0x0140_0000);
+    const space = new AddressSpace(() => memory);
+    space.registerRegion({ base: 0x0100_0000, size: 0x0010_0000, perms: "rw", kind: "HEAP", owner: "Layout", allowOverlap: true });
+    expect(space.validateRange(0x0118_0000, 4, "rw")).toBe(false);
+    expect(space.expandLayoutBucket("HEAP", 0x0020_0000)).toBe(0x0020_0000);
+    expect(space.validateRange(0x0118_0000, 4, "rw")).toBe(true);
+});
+
 test("the oracle can disagree — a corrupted index would be caught", () => {
     // Feed the oracle a map missing the narrow read-only region and confirm it then
     // reports writable where the real space reports not-writable. Without this, a
