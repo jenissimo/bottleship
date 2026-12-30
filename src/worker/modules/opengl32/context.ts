@@ -190,12 +190,18 @@ export const CI_BLIT_COLOR_ID = 11;
 export const CI_BLIT_COLOR_IMAGE = 12;
 export const CI_BLIT_DEPTH_ID = 13;
 export const CI_BLIT_DEPTH_IMAGE = 14;
+/** What a depth value has to be next to the one that is there, and the stencil bits that stay as they are. */
+export const CI_BLIT_DEPTH_FUNC = 15;
+export const CI_BLIT_KEPT_STENCIL = 16;
+/** With BLIT_ZOOM, where the corners of the source lie in the target: between pixels, while CI_BLIT_TO has whole ones. */
+export const CF_BLIT_TO = 0;
 
 /** Colours are filtered. */
 export const BLIT_LINEAR = 1;
 export const BLIT_SCISSOR = 2;
 /** The pixels are those of the window and not of images. */
 export const BLIT_FROM_WINDOW = 4;
+export const BLIT_ZOOM = 8;
 
 // MIPMAPS
 export const CI_MIPMAPS_ID = 1;

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { openglIcdModule } from "../../src/worker/api/openglicd.api";
 import { openGLRig } from "./helpers/opengl-rig";
 import { PacketReader } from "./helpers/program-draws";
@@ -6,8 +6,6 @@ import { preserveMemBinding } from "./helpers/scoped-process-state";
 import { doubleWords } from "./helpers/stack-words";
 
 preserveMemBinding();
-const flags = globalThis as { __gl32Contexts?: boolean };
-afterEach(() => { delete flags.__gl32Contexts; });
 
 const VERTEX = 0x8620, FRAGMENT = 0x8804, ASCII = 0x8875, FLOAT = 0x1406, TRIANGLES = 4, TEXTURE = 0x84C0, COMPILE = 0x1300;
 const INVALID_ENUM = 0x500, INVALID_VALUE = 0x501, INVALID_OPERATION = 0x502;
@@ -23,7 +21,6 @@ const RED = "!!ARBfp1.0 MOV result.color, {1}; END";
 function makeRig(profile: number | null = COMPATIBILITY) {
     const r = openGLRig(openglIcdModule.functions.map(({ name }) => name));
     if (profile !== null) {
-        flags.__gl32Contexts = true;
         [0x2091, 3, 0x2092, 2, 0x9126, profile, 0].forEach((value, i) => r.view.setInt32(SCRATCH + i * 4, value, true));
         r.makeCurrent(r.call("wglCreateContext", 0xdc));
         expect(r.makeCurrent(r.call("wglCreateContextAttribsARB", 0xdc, 0, SCRATCH))).toBe(1);

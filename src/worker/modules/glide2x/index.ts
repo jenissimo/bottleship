@@ -12,8 +12,8 @@ import { createLfbExports, destroyLfbSurfaces, revokeAllLfbLeases, syncSurfaceFr
 import { createDrawExports } from "./draw";
 import { GlidePresenter, debugLfbRgba } from "./presenter";
 import { registerGlideWriteBufferFunctions } from "./fast-path";
-import { GlideLfbSurfaceState } from "./context";
-import { decodeTextureRecordToRgba } from "./texture";
+import { GlideLfbSurfaceState, GlideTextureRecord } from "./context";
+import { decodeTextureRecordToRgba, textureMemoryOf } from "./texture";
 
 export class Glide2x implements IModule {
     name = "glide2x";
@@ -34,8 +34,8 @@ export class Glide2x implements IModule {
         registerGlideWriteBufferFunctions(process.dispatcher, this.exports, this.context);
 
         // Device loss invalidates exactly what a backend swap does: the executor and every
-        // uploaded TMU texture. The texture records keep the guest `dataPtr` they were
-        // decoded from, so clearing `uploadedAt` makes grTexSource re-download them.
+        // uploaded texture. Their texels are still in texture memory, so clearing
+        // `uploadedAt` makes the next draw upload them again.
         registerGpuDeviceObserver("glide2x", { onDeviceLost: () => this.invalidateGpuState() });
     }
 
@@ -51,10 +51,10 @@ export class Glide2x implements IModule {
         this.context.executor?.destroy();
         this.context.executor = null;
         for (const tmu of this.context.tmus) {
-            for (const tex of tmu.texturesByAddress.values()) {
-                tex.uploadedAt = 0;
-            }
+            for (const tex of [...tmu.texturesByAddress.values()].flat()) tex.uploadedAt = 0;
         }
+        this.context.retiredTextures.length = 0;
+        this.context.textureChanged = true;
     }
 
     getFrameSnapshot(): GlideFrameSnapshot {
@@ -134,32 +134,31 @@ export class Glide2x implements IModule {
         return debugLfbRgba(this.context);
     }
 
-    /** The raw guest bytes the texture was decoded from, as captured at upload. */
-    textureSourceBytesForDebug(handle: number): Uint8Array | null {
-        if (!this.context) return null;
-        for (const tmu of this.context.tmus) {
-            for (const record of tmu.texturesByAddress.values()) {
-                if (record.handle === handle) return record.sourceBytes;
+    private textureForDebug(handle: number): GlideTextureRecord | null {
+        for (const tmu of this.context?.tmus ?? []) {
+            for (const readings of tmu.texturesByAddress.values()) {
+                const texture = readings.find(reading => reading.handle === handle);
+                if (texture) return texture;
             }
         }
         return null;
     }
 
+    /** The bytes of a texture in the format the guest downloaded, out of texture memory. */
+    textureSourceBytesForDebug(handle: number): Uint8Array | null {
+        const texture = this.textureForDebug(handle);
+        return texture && textureMemoryOf(this.context!, texture);
+    }
+
     /**
-     * Re-decode one uploaded texture from the guest bytes it was decoded from,
-     * exactly the way the upload path decodes it — so a texture dump answers
-     * "what did the TMU actually see", not "what do we think we sent".
+     * Decode one texture out of texture memory again, exactly the way the upload path
+     * decodes it — so a texture dump answers "what does the TMU see", not "what do we
+     * think we sent".
      */
     decodeTextureForDebug(handle: number): { width: number; height: number; rgba: Uint8Array } | null {
-        if (!this.context) return null;
-        for (const tmu of this.context.tmus) {
-            for (const record of tmu.texturesByAddress.values()) {
-                if (record.handle !== handle) continue;
-                const rgba = decodeTextureRecordToRgba(this.context, record);
-                return rgba ? { width: record.width, height: record.height, rgba } : null;
-            }
-        }
-        return null;
+        const texture = this.textureForDebug(handle);
+        const rgba = texture && decodeTextureRecordToRgba(this.context!, texture);
+        return rgba && { width: texture.width, height: texture.height, rgba };
     }
 
     findLfbSurfaceByDataPtr(dataPtr: number): GlideLfbSurfaceState | null {

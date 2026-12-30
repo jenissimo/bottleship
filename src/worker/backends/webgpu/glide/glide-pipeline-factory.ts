@@ -2,6 +2,7 @@ import { PipelineCache } from "../legacy3d/pipeline-cache";
 import { LegacyPrimitiveTopology } from "../legacy3d/types";
 import { GlidePipelineConfig } from "./glide-types";
 import { generateGlideShader } from "./glide-shader-generator";
+import { GR_CULL_NEGATIVE, GR_CULL_POSITIVE } from "../../../modules/glide2x/constants";
 import {
     glideSrcFactorToGpu,
     glideDstFactorToGpu,
@@ -21,9 +22,13 @@ function topologyToGpu(topology: LegacyPrimitiveTopology): GPUPrimitiveTopology 
     }
 }
 
-function cullModeToGpu(mode: number): GPUCullMode {
-    if (mode === 1) return "back";
-    if (mode === 2) return "front";
+/**
+ * GR_CULL_POSITIVE rejects triangles that are clockwise on the screen (grCullMode in the Glide reference,
+ * origin in the upper left corner), and those are the GPU's back faces.
+ */
+export function cullModeToGpu(mode: number): GPUCullMode {
+    if (mode === GR_CULL_NEGATIVE) return "front";
+    if (mode === GR_CULL_POSITIVE) return "back";
     return "none";
 }
 
@@ -66,7 +71,7 @@ const TOPOLOGY_KEY_BITS: Record<string, number> = { "point-list": 0, "line-list"
 /**
  * The pipeline identity as ONE number, exactly (not a hash).
  *
- * 15 bits of state plus the 32-bit packed blend is 47 bits, well inside a double's
+ * 16 bits of state plus the 32-bit packed blend is 48 bits, well inside a double's
  * 53-bit integer range, so distinct configs stay distinct. This runs per draw —
  * building an array and joining it into a string was two allocations a triangle.
  */
@@ -79,9 +84,10 @@ function configKey(config: GlidePipelineConfig): number {
         ((config.depthWriteEnabled ? 1 : 0) << 5) |
         ((config.depthFunction & 0x7) << 6) |
         ((config.cullMode & 0x3) << 9) |
-        ((config.colorWriteMask & 0xf) << 11);
+        ((config.colorWriteMask & 0xf) << 11) |
+        ((config.depthFromW ? 1 : 0) << 15);
     const blend = config.blendEnabled ? (config.blend >>> 0) : 0;
-    return blend * 0x8000 + bits;
+    return blend * 0x10000 + bits;
 }
 
 export class GlidePipelineFactory {
@@ -105,6 +111,7 @@ export class GlidePipelineFactory {
         const shader = this.device.createShaderModule({
             code: generateGlideShader({
                 useTexture: config.useTexture,
+                depthFromW: config.depthFromW,
             }),
         });
 

@@ -1,12 +1,12 @@
 /** glGenerateMipmap and GL_GENERATE_MIPMAP: which levels a call asks for. What they look like is in tools/opengl-scenes/mipmaps.ts. */
-import { afterEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { mipmapShader } from "../../src/worker/backends/webgpu/opengl/opengl-mipmaps";
 import { countGLPasses } from "../../src/worker/harness/cmds/gl";
 import * as GL from "../../src/worker/modules/opengl32/constants";
 import { CI_MIPMAPS_REPEATED, CMD_I32, GLDrawCommandType } from "../../src/worker/modules/opengl32/context";
 import { forgetTextures } from "../../src/worker/modules/opengl32/texture-object";
 import { probeOfflineWgslValidator, validateWgslOffline } from "../d3d9-parity/wgsl-validator";
-import { COLOR, newerContext, OUT, resetNewerContexts, RGBA, TEXTURE_2D, UNSIGNED_BYTE } from "./helpers/opengl-objects-rig";
+import { COLOR, newerContext, OUT, RGBA, TEXTURE_2D, UNSIGNED_BYTE } from "./helpers/opengl-objects-rig";
 import { openGLRig } from "./helpers/opengl-rig";
 import { useWebGpuFlags } from "./helpers/scoped-globals";
 import { preserveMemBinding } from "./helpers/scoped-process-state";
@@ -14,7 +14,6 @@ import { newStore, textureGpu } from "./helpers/texture-gpu";
 
 preserveMemBinding();
 useWebGpuFlags("GPUBufferUsage", "GPUTextureUsage");
-afterEach(resetNewerContexts);
 
 const CUBE = GL.GL_TEXTURE_CUBE_MAP, SIDE = GL.GL_TEXTURE_CUBE_MAP_POSITIVE_X, TEXELS = 0x4000, DXT1 = GL.GL_COMPRESSED_RGB_S3TC_DXT1_EXT;
 const validator = probeOfflineWgslValidator();

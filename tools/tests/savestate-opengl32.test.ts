@@ -689,16 +689,12 @@ describe("opengl32 savestate participant", () => {
     });
 
     test("each context keeps what it offers", () => {
-        const flags = globalThis as { __gl32Contexts?: boolean };
-        cleanups.push(() => { delete flags.__gl32Contexts; });
-        flags.__gl32Contexts = true;
         const r = makeRig();
         [0x2091, 3, 0x2092, 2, 0].forEach((value, i) => new DataView(r.mem.buffer).setInt32(OUT + i * 4, value, true));
         const plain = r.call("wglCreateContext", HDC);
         const newer = r.call("wglCreateContextAttribsARB", HDC, 0, OUT);
         r.call("wglMakeCurrent", HDC, newer);
         const { saved, graph } = capture(r);
-        delete flags.__gl32Contexts;
         const restored = makeRig();
         restoreInto(restored, saved, graph);
         expect(restored.ctx.offer).toEqual({ set: "3.2", profile: 1, flags: 0 });
@@ -891,9 +887,7 @@ describe("opengl32 savestate participant", () => {
     });
 
     test("assembly programs, their parameters and matrices survive", () => {
-        const VERTEX = 0x8620, FRAGMENT = 0x8804, flags = globalThis as { __gl32Contexts?: boolean };
-        cleanups.push(() => { delete flags.__gl32Contexts; });
-        flags.__gl32Contexts = true;
+        const VERTEX = 0x8620, FRAGMENT = 0x8804;
         const r = makeRig();
         [0x2091, 3, 0x2092, 2, 0x9126, 2, 0].forEach((value, i) => new DataView(r.mem.buffer).setInt32(OUT + i * 4, value, true));
         r.call("wglMakeCurrent", HDC, r.call("wglCreateContextAttribsARB", HDC, 0, OUT));
@@ -930,9 +924,7 @@ describe("opengl32 savestate participant", () => {
 
     /** With a 3.2 context, whose fixed functions are programs. */
     function programRig(): Rig {
-        const flags = globalThis as { __gl32Contexts?: boolean }, r = makeRig();
-        cleanups.push(() => { delete flags.__gl32Contexts; });
-        flags.__gl32Contexts = true;
+        const r = makeRig();
         [0x2091, 3, 0x2092, 2, 0x9126, 2, 0].forEach((value, i) => new DataView(r.mem.buffer).setInt32(OUT + i * 4, value, true));
         r.call("wglMakeCurrent", HDC, r.call("wglCreateContextAttribsARB", HDC, 0, OUT));
         return r;

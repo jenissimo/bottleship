@@ -3,7 +3,7 @@ import {
     CMD_I32, CMD_F32, VERT_FLOATS, GLDrawCommandType, CI_TYPE, CI_VERT_OFFSET,
     CI_VERT_COUNT, CI_FLAGS, CI_SCISSOR_X, CI_VP_X, DF_FOG, CI_PROGRAM_PIPELINE, CI_PROGRAM_FIRST, CI_PROGRAM_COUNT,
     CI_PROGRAM_BASE, CI_PROGRAM_INSTANCES, CI_PROGRAM_INDEX_SIZE, CI_STENCIL_REF, CF_ALPHA_REF, CF_PROGRAM_BLEND_COLOR, CF_DEPTH_RANGE_NEAR,
-    CF_DEPTH_RANGE_FAR, CI_COPY_TEX_SOURCE_IMAGE, CI_TARGET_OUTPUTS, CI_TARGET_OUTPUT_COUNT, CI_BLIT_DEPTH_IMAGE, CI_CLEAR_COMPONENTS, CI_CLEAR_MASK, CI_CLEAR_STENCIL,
+    CF_DEPTH_RANGE_FAR, CI_COPY_TEX_SOURCE_IMAGE, CI_TARGET_OUTPUTS, CI_TARGET_OUTPUT_COUNT, BLIT_ZOOM, CF_BLIT_TO, CI_BLIT_FLAGS, CI_BLIT_KEPT_STENCIL, CI_CLEAR_COMPONENTS, CI_CLEAR_MASK, CI_CLEAR_STENCIL,
     CI_CLEAR_STENCIL_MASK, CI_MIPMAPS_REPEATED, CLEAR_PART, LAST_COMMAND_TYPE, type OpenGLContext,
 } from './context';
 
@@ -98,8 +98,9 @@ function canonical(ctx: OpenGLContext, hash: boolean) {
         } else if (h && type === GLDrawCommandType.TARGET) {
             for (let k = 1; k < CI_TARGET_OUTPUTS + 2 * I[i + CI_TARGET_OUTPUT_COUNT]!; k++) h.add(I[i + k]!);
         } else if (h && type === GLDrawCommandType.BLIT) {
-            for (let k = 1; k <= CI_BLIT_DEPTH_IMAGE; k++) h.add(I[i + k]!);
+            for (let k = 1; k <= CI_BLIT_KEPT_STENCIL; k++) h.add(I[i + k]!);
             for (let k = 0; k < 4; k++) h.add(I[i + CI_SCISSOR_X + k]!);
+            if (I[i + CI_BLIT_FLAGS]! & BLIT_ZOOM) for (let k = 0; k < 4; k++) h.add(fb![f + CF_BLIT_TO + k]!);
         } else if (h) {
             const first = type === GLDrawCommandType.SCISSOR ? CI_SCISSOR_X : CI_VP_X;
             for (let k = first; k < first + 4; k++) h.add(I[i + k]!);

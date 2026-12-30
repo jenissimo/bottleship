@@ -42,8 +42,7 @@ function makeContext(): { context: GlideContext; pushed: Pushed[]; draws: unknow
     const draws: unknown[] = [];
     const context = {
         tmus: [{
-            texturesByAddress: new Map(), currentAddress: 0, minAddress: 0, maxAddress: 0,
-            palette: null, nccTables: [null, null], activeNcc: 0, minFilter: 0, magFilter: 0,
+            texturesByAddress: new Map(), source: null, minFilter: 0, magFilter: 0,
         }],
         ffpState: new Legacy3DFFPState(),
         diagnostics: new GlideDiagnostics(64),

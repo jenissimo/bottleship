@@ -98,7 +98,16 @@ test("a blit touches its rectangle inside the target and the scissor box, and ha
     blit(target(), COLOR, [0, 0, 16, 16], [0, 0, 16, 16], BLIT_SCISSOR, [16, 0, 4, 4]);
     expect(values("setScissorRect")).toEqual([[0, 4, 12, 8], [3, 2, 13, 5], [2, 22, 8, 8]]);
     expect(values("setBindGroup").map(([, , offsets]) => offsets)).toEqual([[0], [256], [512]]);
-    expect(places).toEqual([[-1, 2, 12, -8, 16, 16], [1, 1, 0, 0, 16, 16], [0.5, -0.5, -1, 15, 16, 16]]);
+    expect(places.map(place => [...place].slice(0, 6))).toEqual([[-1, 2, 12, -8, 16, 16], [1, 1, 0, 0, 16, 16], [0.5, -0.5, -1, 15, 16, 16]]);
+});
+
+test("an image of glPixelZoom gives its pixels no texel from beside it", () => {
+    const { passes, blitter, texture, places } = recorder(), window = target({ bottomUp: false, scale: 2, renderW: 32, renderH: 32 }), covered = [3, 5, 7, 9];
+    const blit = (from: BlitSource, corners: number[], zoomed?: number[]): void => blitter.blit(passes, window, record(COLOR, corners, covered), 0, () => from, zoomed);
+    blit(source(texture(4, 4), { width: 4, height: 4 }), [0, 0, 4, 4], [3, 5.25, 7, 9.25]);
+    blit(source(texture(32, 32), { scale: 2, bottomUp: false }), [2, 3, 6, 5], [3, 5.25, 7, 9.25]);
+    blit(source(texture(4, 4), { width: 4, height: 4 }), [0, 0, 4, 4]);
+    expect(places.map(place => [...place].slice(6))).toEqual([[0.25, 0.25, 3.75, 3.75], [4.25, 22.25, 11.75, 25.75], [-1e6, -1e6, 1e6, 1e6]]);
 });
 
 test("what the pass writes to is copied first, and the copy is kept for the next one of its size", () => {

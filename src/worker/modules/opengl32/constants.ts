@@ -142,6 +142,9 @@ export const GL_DEPTH_COMPONENT = 0x1902;
 export const GL_DEPTH_STENCIL = 0x84F9;
 export const GL_RG_INTEGER = 0x8228;
 export const GL_RED_INTEGER = 0x8D94;
+export const GL_RGB_INTEGER = 0x8D98;
+export const GL_RGBA_INTEGER = 0x8D99;
+export const GL_BGR_INTEGER = 0x8D9A;
 export const GL_BGRA_INTEGER = 0x8D9B;
 
 // Lighting

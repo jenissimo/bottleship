@@ -42,7 +42,7 @@ function normalizeDepth(depth: number): number {
 //   constantColor vec4f @16, chromaKey vec4f @32,
 //   texCoordScale vec2f @48, chromaEnabled u32 @56, fogMode u32 @60,
 //   fogColor vec4f @64, colorCombine u32 @80, alphaCombine u32 @84,
-//   gammaCorrection f32 @88, _pad0 u32 @92,
+//   depthBias f32 @88, _pad0 u32 @92,
 //   fogTable array<vec4f,16> @96 (entry k at 96 + 4*k).
 const TOPOLOGY_BY_ID: Record<number, LegacyPrimitiveTopology> = {
     1: "point-list",
@@ -165,6 +165,8 @@ export class GlideBackendExecutor extends Legacy3DExecutor {
     // the group actually holds (texture + sampler) rather than by the pipeline object.
     private bindGroupCache = new Map<number, GPUBindGroup>();
     private hasRenderedFrame = false;
+    /** The colour and depth textures were just made: neither holds a picture of the guest yet. */
+    private freshTargets = true;
     private lfbUploadScratch: Uint8Array | null = null;
     private textureUploadScratch: Uint8Array | null = null;
 
@@ -362,8 +364,10 @@ export class GlideBackendExecutor extends Legacy3DExecutor {
         const hasLfbPixels = !!input.lfbPixels && !input.lfbAfterDraws;
         let clearColor = unpackColorU32(input.clearColor);
         let clearDepth = normalizeDepth(input.clearDepth);
-        let shouldClearColor = !this.hasRenderedFrame && !hasLfbPixels;
-        let shouldClearDepth = !this.pendingPresentation;
+        // Both buffers outlive a swap on the board; only a clear empties them.
+        let shouldClearColor = this.freshTargets && !hasLfbPixels;
+        let shouldClearDepth = this.freshTargets;
+        this.freshTargets = false;
 
         const lfbOverFrame = !!input.lfbPixels && !!input.lfbAfterDraws;
 
@@ -372,16 +376,17 @@ export class GlideBackendExecutor extends Legacy3DExecutor {
             shouldClearColor = false;
         }
 
-        for (let i = 0; i < stream.commandCount; i++) {
-            if (stream.commandTypeAt(i) !== Legacy3DCommandType.Clear) continue;
-            const clearCmd = stream.getClearCommand(i);
-            if (!clearCmd) continue;
-            clearColor = unpackColorU32(clearCmd.color);
-            clearDepth = normalizeDepth(clearCmd.depth);
-            if (!hasLfbPixels) {
-                shouldClearColor = clearCmd.clearColor || shouldClearColor;
+        // Clears come before every draw; a later one is a rectangle among the draws (clearBuffers).
+        for (let i = 0; i < stream.commandCount && stream.commandTypeAt(i) === Legacy3DCommandType.Clear; i++) {
+            const clearCmd = stream.getClearCommand(i)!;
+            if (clearCmd.clearColor) {
+                clearColor = unpackColorU32(clearCmd.color);
+                shouldClearColor = !hasLfbPixels;
             }
-            shouldClearDepth = clearCmd.clearDepth;
+            if (clearCmd.clearDepth) {
+                clearDepth = normalizeDepth(clearCmd.depth);
+                shouldClearDepth = true;
+            }
             if (hasLfbPixels && clearCmd.clearColor) {
                 if (this.metrics.frames < 240 || ((this.metrics.frames & 63) === 0)) {
                     Logger.warn(
@@ -390,7 +395,6 @@ export class GlideBackendExecutor extends Legacy3DExecutor {
                     );
                 }
             }
-            break;
         }
 
         const vertexCount = stream.getVertexCount();
@@ -456,6 +460,7 @@ export class GlideBackendExecutor extends Legacy3DExecutor {
                     depthTestEnabled: (flags & (1 << 2)) !== 0,
                     depthWriteEnabled: (flags & (1 << 3)) !== 0,
                     depthFunction: (flags >>> 8) & 0x7,
+                    depthFromW: (flags & (1 << 14)) !== 0,
                     cullMode: lanes[c + CI_G] >>> 0,
                     colorWriteMask:
                         ((flags & (1 << 11)) !== 0 ? (GPUColorWrite.RED | GPUColorWrite.GREEN | GPUColorWrite.BLUE) : 0) |
@@ -945,6 +950,7 @@ export class GlideBackendExecutor extends Legacy3DExecutor {
         this.depthView = this.depthTexture.createView();
 
         this.offscreenSize = { width, height };
+        this.freshTargets = true;
         this.pendingPresentation = false;
         // The new offscreen holds none of the staged LFB image.
         this.lfbUploadedVersion = -1;
@@ -1047,7 +1053,7 @@ export class GlideBackendExecutor extends Legacy3DExecutor {
 
         const stride = this.uniformStride;
         let slices = 0;
-        let pAlphaRef = -1, pAlphaFunc = -1, pConst = -1, pFogMode = -1, pFogColor = -1;
+        let pAlphaRef = -1, pDepthBias = 0, pAlphaFunc = -1, pConst = -1, pFogMode = -1, pFogColor = -1;
         let pColorCombine = -1, pAlphaCombine = -1, pTexture = -2;
 
         const lanes = stream.commands;
@@ -1056,7 +1062,8 @@ export class GlideBackendExecutor extends Legacy3DExecutor {
             if (lanes[c + CI_TYPE] !== Legacy3DCommandType.Draw) continue;
             if ((lanes[c + CI_B] | 0) <= 0) continue;
 
-            const alphaRef = lanes[c + CI_F] >>> 0;
+            const alphaRef = lanes[c + CI_F] & 0xffff;
+            const depthBias = lanes[c + CI_F] >> 16;
             const constantColor = lanes[c + CI_H] >>> 0;
             const colorCombine = lanes[c + CI_I] >>> 0;
             const alphaCombine = lanes[c + CI_J] >>> 0;
@@ -1071,7 +1078,7 @@ export class GlideBackendExecutor extends Legacy3DExecutor {
 
             const same =
                 slices > 0 &&
-                alphaRef === pAlphaRef && alphaFunc === pAlphaFunc && constantColor === pConst &&
+                alphaRef === pAlphaRef && depthBias === pDepthBias && alphaFunc === pAlphaFunc && constantColor === pConst &&
                 fogMode === pFogMode && fogColor === pFogColor &&
                 colorCombine === pColorCombine && alphaCombine === pAlphaCombine &&
                 texture === pTexture;
@@ -1079,11 +1086,11 @@ export class GlideBackendExecutor extends Legacy3DExecutor {
             if (!same) {
                 this.ensureUniformCapacity(device, slices + 1);
                 this.fillUniformSlice(slices * stride, input, {
-                    alphaRef, alphaTestFunc: alphaFunc, constantColor,
+                    alphaRef, depthBias, alphaTestFunc: alphaFunc, constantColor,
                     fogMode, fogColor, colorCombine, alphaCombine, textureHandle: texture,
                 });
                 slices++;
-                pAlphaRef = alphaRef; pAlphaFunc = alphaFunc; pConst = constantColor;
+                pAlphaRef = alphaRef; pDepthBias = depthBias; pAlphaFunc = alphaFunc; pConst = constantColor;
                 pFogMode = fogMode; pFogColor = fogColor;
                 pColorCombine = colorCombine; pAlphaCombine = alphaCombine;
                 pTexture = texture;
@@ -1126,6 +1133,7 @@ export class GlideBackendExecutor extends Legacy3DExecutor {
         input: GlideFrameInput,
         draw: {
             alphaRef: number;
+            depthBias: number;
             alphaTestFunc: number;
             constantColor: number;
             fogMode: number;
@@ -1176,8 +1184,7 @@ export class GlideBackendExecutor extends Legacy3DExecutor {
         v.setFloat32(base + 76, fog.a, true);
         v.setUint32(base + 80, draw.colorCombine >>> 0, true);
         v.setUint32(base + 84, draw.alphaCombine >>> 0, true);
-        const gamma = Number.isFinite(input.gammaCorrection) ? Math.max(0.01, input.gammaCorrection) : 1.0;
-        v.setFloat32(base + 88, gamma, true);
+        v.setFloat32(base + 88, draw.depthBias, true);
         v.setUint32(base + 92, 0, true);
 
         const table = input.fogTable;

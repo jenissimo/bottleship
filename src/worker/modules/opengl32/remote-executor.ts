@@ -201,7 +201,11 @@ export class OpenGLRemoteExecutor {
     }
 
     readPixels(x: number, y: number, width: number, height: number): Promise<Uint8Array | null> {
-        return this.enqueue({ type: "read", x, y, width, height }) as Promise<Uint8Array | null>;
+        return this.enqueue({ type: "read", x, y, width, height, depth: false }) as Promise<Uint8Array | null>;
+    }
+
+    readDepth(x: number, y: number, width: number, height: number): Promise<Uint8Array | null> {
+        return this.enqueue({ type: "read", x, y, width, height, depth: true }) as Promise<Uint8Array | null>;
     }
 
     seedColor(rgba: Uint8Array, width: number, height: number): void {

@@ -10,7 +10,7 @@ import { SIDES } from "./texture-formats";
 import { bothWays, type Page } from "./texture-levels";
 
 const GL_DEPTH_TEXTURE_MODE = 0x884B, FLOAT_WITH_STENCIL = 0x8DAD;
-const LUMINANCE = 0x1909, ALPHA = 0x1906, INTENSITY = 0x8049, RED = 0x1903, R8 = 0x8229, RGBA = 0x1908, DEPTH = 0x1902;
+const LUMINANCE = 0x1909, ALPHA = 0x1906, INTENSITY = 0x8049, RED = 0x1903, R8 = 0x8229, RGBA = 0x1908, DEPTH = 0x1902, STENCIL_INDEX = 0x1901;
 /** Between the weights of a linear filter in a GPU and those in a shader. */
 const WEIGHTS = 3;
 
@@ -168,7 +168,7 @@ const shade = (gl: SceneGL, color: Four) => (program: WebGLProgram): void => gl.
 const WHITE: Four = [1, 1, 1, 1];
 
 /** Puts the depth and stencil values of a rectangle of the drawn buffer into the bound texture, the first time as a new image. */
-type Take = (gl: SceneGL, copy: WebGLTexture, drawn: WebGLFramebuffer | null, x: number, y: number, width: number, height: number, toX: number, toY: number, first: boolean) => void;
+type Take = (gl: SceneGL, copy: WebGLTexture, drawn: WebGLFramebuffer | null, x: number, y: number, width: number, height: number, toX: number, toY: number, first: boolean) => void | Promise<void>;
 const byBlit: Take = (gl, copy, drawn, x, y, width, height, toX, toY, first) => {
     if (first) depthAndStencil(gl, width, height);
     const object = drawInto(gl, null, width, height);
@@ -182,7 +182,22 @@ const byCopy: Take = (gl, _copy, _drawn, x, y, width, height, toX, toY, first) =
     else gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, toX, toY, x, y, width, height);
 };
 
-function copies(gl: SceneGL, ofWindow: boolean, take: Take): void {
+/** Through the memory of the program, as glReadPixels gives them: both in one number, or the depth of all pixels and then the stencil values row by row. */
+const byRead = ({ call, later, store, words }: Guest, apart: boolean): Take => async (gl, _copy, _drawn, x, y, width, height, toX, toY, first) => {
+    let memory = store(new Uint8Array(width * height * 4));
+    if (apart) {
+        const rows = store(new Uint8Array(width * height));
+        await later("glReadPixels", x, y, width, height, DEPTH, gl.UNSIGNED_INT, memory);
+        for (let row = 0; row < height; row++) await later("glReadPixels", x, y + row, width, 1, STENCIL_INDEX, gl.UNSIGNED_BYTE, rows + row * width);
+        const stencils = new Uint8Array(words(rows, width * height / 4).buffer);
+        memory = store(words(memory, width * height).map((depth, i) => (depth & 0xFFFFFF00 | stencils[i]) >>> 0));
+    } else await later("glReadPixels", x, y, width, height, gl.DEPTH_STENCIL, gl.UNSIGNED_INT_24_8, memory);
+    if (first) call("glTexImage2D", gl.TEXTURE_2D, 0, gl.DEPTH24_STENCIL8, width, height, 0, gl.DEPTH_STENCIL, gl.UNSIGNED_INT_24_8, memory);
+    else call("glTexSubImage2D", gl.TEXTURE_2D, 0, toX, toY, width, height, gl.DEPTH_STENCIL, gl.UNSIGNED_INT_24_8, memory);
+};
+
+/** Yields what the way may have to wait for. */
+function* copies(gl: SceneGL, ofWindow: boolean, take: Take): Generator<void | Promise<void>> {
     const { shape, show, toWindow } = start(gl), tilted = painter(gl, TILTED, FLAT), { value } = readers(gl);
     let drawn: WebGLFramebuffer | null = null;
     if (!ofWindow) {
@@ -210,12 +225,12 @@ function copies(gl: SceneGL, ofWindow: boolean, take: Take): void {
     gl.clearStencil(3);
     gl.clear(gl.DEPTH_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
     draws(0xA5, [10, 8, 20, 12, -0.5], [22, 14, 40, 30, 0.25]);
-    take(gl, copy, drawn, 8, 4, 32, 32, 0, 0, true);
+    yield take(gl, copy, drawn, 8, 4, 32, 32, 0, 0, true);
     draws(0x5A, [0, 0, 16, 40, -0.875]);
-    take(gl, copy, drawn, 12, 6, 14, 10, 6, 18, false);
+    yield take(gl, copy, drawn, 12, 6, 14, 10, 6, 18, false);
     gl.submit();
     draws(0xFF, [0, 0, 64, 64, -1]);
-    take(gl, copy, drawn, 40, 40, 6, 8, 26, 0, false);
+    yield take(gl, copy, drawn, 40, 40, 6, 8, 26, 0, false);
 
     const picture = emptyImage(gl, 32, 32);
     drawInto(gl, picture, 32, 32);
@@ -385,10 +400,15 @@ const COMPARISONS: readonly Scene[] = [{
             (isCompared ? compared : value)([0.1875, 0.1875, (side % 3) * 0.5 - 0.5, (side < 3 ? 0.25 : 0.75) - +isCompared], program => gl.uniformMatrix3fv(at(gl, program, "side"), false, matrix));
         });
     },
-}, ...([[true, "the window"], [false, "an image"]] as const).map(([ofWindow, name]): Scene => ({
-    name: `copies of depth and stencil values of ${name}`, oneScale: !ofWindow,
-    draw: gl => copies(gl, false, byBlit), guest: ({ gl }) => copies(gl, ofWindow, byCopy),
-})), {
+}, ...([[true, "the window"], [false, "an image"]] as const).flatMap(([ofWindow, name]) => ([
+    ["copies of depth and stencil values", () => byCopy],
+    ["depth and stencil values that a program reads", guest => byRead(guest, false)],
+    ["depth values that a program reads, and rows of stencil values", guest => byRead(guest, true)],
+] as const satisfies readonly (readonly [string, (guest: Guest) => Take])[]).map(([what, way]): Scene => ({
+    name: `${what} of ${name}`, oneScale: !ofWindow,
+    draw(gl) { for (const _ of copies(gl, false, byBlit)); },
+    async guest(guest) { for (const taken of copies(guest.gl, ofWindow, way(guest))) await taken; },
+}))), {
     name: "depth and stencil values of a program, whole and in parts",
     draw: gl => uploads(gl, gl.UNSIGNED_INT_24_8, values => values),
 }, {

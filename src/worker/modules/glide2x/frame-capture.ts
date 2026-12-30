@@ -68,7 +68,6 @@ export interface GlideFrameCapture {
     alphaRef: number;
     chromaKeyEnabled: boolean;
     chromaKey: number;
-    gammaCorrection: number;
     hasLfbPixels: boolean;
     vertexCount: number;
     count: number;
@@ -182,7 +181,6 @@ export function captureGlideFrame(frameId: number, input: GlideFrameInput): void
         alphaRef: input.alphaRef,
         chromaKeyEnabled: input.chromaKeyEnabled,
         chromaKey: input.chromaKey >>> 0,
-        gammaCorrection: input.gammaCorrection,
         hasLfbPixels: !!input.lfbPixels,
         vertexCount: stream.getVertexCount(),
         count: commands.length,
