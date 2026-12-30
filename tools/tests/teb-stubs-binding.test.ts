@@ -14,18 +14,22 @@ import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { preemptionManager } from "../../src/worker/core/cpu/preemption-manager";
 import { resetGuestCodeInvalidationState } from "../../src/worker/core/memory/guest-code";
 import { MEM_HLE_IMAGE_BASE, MEM_HLE_IMAGE_SIZE } from "../../src/worker/core/cpu/emulator-config";
+import { EmulatorConfig, VER_PLATFORM_WIN32_NT } from "../../src/worker/core/emulator-config-manager";
 import { APIRegistry } from "../../src/worker/core/api-registry";
 import { System } from "../../src/worker/core/system";
 import { PELoader } from "../../src/worker/core/pe-loader";
 import { hypercallDataManager } from "../../src/worker/core/cpu/hypercall-data";
 import { kernel32Module } from "../../src/worker/api/kernel32.api";
 import { exports as kernel32 } from "../../src/worker/modules/kernel32/module/module";
+import { exports as exceptionApi } from "../../src/worker/modules/kernel32/exception";
+import type { SyncInlineStubs } from "../../src/worker/modules/kernel32/sync-stubs";
 import type { TebInlineStubs } from "../../src/worker/modules/kernel32/teb-stubs";
 
 const NAME = 0x10000, ESP = 0x11000, STUB_ARENA = 0x40000;
 let mem: Uint8Array;
 let gen: ThunkGenerator;
 let stubs: TebInlineStubs;
+let sync: SyncInlineStubs;
 let savedExports: unknown, savedProcess: unknown;
 
 function getProcAddress(hModule: number, proc: string): number {
@@ -58,6 +62,10 @@ beforeAll(() => {
     const loader = new PELoader(() => mem, gen, APIRegistry.getInstance());
     stubs = (loader as unknown as { emitTebStubs(t: Map<string, number>): TebInlineStubs | null })
         .emitTebStubs(new Map())!;
+    const { scheduler } = System.getInstance();
+    (System.getInstance() as any).scheduler = undefined;
+    sync = (loader as unknown as { emitSyncStubs(t: Map<string, number>): SyncInlineStubs | null }).emitSyncStubs(new Map())!;
+    (System.getInstance() as any).scheduler = scheduler;
 });
 
 afterAll(() => {
@@ -91,6 +99,20 @@ describe("kernel32 TEB stub binding", () => {
             expect((addr + 5 + dv.getInt32(addr + 1, true)) >>> 0).toBe(stubs[field]);
         });
     }
+
+    test("GetProcAddress gives a program Encode/DecodePointer with the handlers' cookie", () => {
+        const dv = new DataView(mem.buffer), config = EmulatorConfig.getInstance(), before = config.osVersion;
+        config.osVersion = { major: 6, minor: 1, build: 7601, platformId: VER_PLATFORM_WIN32_NT };
+        try {
+            for (const name of ["EncodePointer", "DecodePointer"]) {
+                const addr = getProcAddress(hleImageBase("kernel32")!, name);
+                expect(addr).toBe(hleExportBindingAddress(gen, "kernel32", name)!);
+                expect((addr + 5 + dv.getInt32(addr + 1, true)) >>> 0).toBe(sync.pointerCodingStub);
+            }
+        } finally { config.osVersion = before; }
+        // mov eax, [esp+4] ; xor eax, cookie
+        expect(dv.getUint32(sync.pointerCodingStub + 5, true)).toBe(Number(exceptionApi["EncodePointer"]!(null as never, mem, [0])));
+    });
 
     test("each trap tail is the registered OUT-trap stub of its own export", () => {
         // TlsGetValue NULL expansion returns0 directly; only allocating Set paths trap.
