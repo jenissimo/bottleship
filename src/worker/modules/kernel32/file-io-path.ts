@@ -129,10 +129,10 @@ const writeSearchPathResultA = (
 
 /**
  * The directory GetTempPath reports exists on every Windows install, and programs create
- * files and folders in it without creating it first. Make the TMP and TEMP directories.
+ * files and folders in it without creating it first. The same goes for the folders of the settings.
  */
 export function ensureTempDirectories(environment: Map<string, string>, vfs: Pick<VirtualFileSystem, 'ensureDirTreeSync'>): void {
-    for (const name of ['TMP', 'TEMP']) {
+    for (const name of ['TMP', 'TEMP', 'APPDATA', 'LOCALAPPDATA']) {
         const dir = environment.get(name);
         if (dir) vfs.ensureDirTreeSync(dir);
     }
