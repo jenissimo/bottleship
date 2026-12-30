@@ -8,6 +8,8 @@ import type { DcMapping } from "./painting-dc-state";
 import { PS_NULL, PS_SOLID, STOCK_DC_BRUSH, STOCK_DC_PEN, colorToCss, cssToColor, getStockObject, isStockObject, type HatchBrushData, type PatternBrushData } from "./gdi-objects";
 
 const TRANSPARENT = 1;
+/** From how many rectangles on one path is faster than fillRect for each of them. */
+const PATH = 5;
 
 // @transient(constant)
 const PIXELS: Readonly<DcMapping> = Object.freeze({
@@ -74,7 +76,10 @@ export class CanvasDrawing implements DrawingContext {
         const css = colorToCss(gdi, shown);
         for (const target of targets) {
             target.fillStyle = css;
-            for (let i = 0; i < area.length; i += 4) target.fillRect(area[i]!, area[i + 1]!, area[i + 2]! - area[i]!, area[i + 3]! - area[i + 1]!);
+            const path = area.length >= 4 * PATH, add = path ? target.rect : target.fillRect;
+            if (path) target.beginPath();
+            for (let i = 0; i < area.length; i += 4) add.call(target, area[i]!, area[i + 1]!, area[i + 2]! - area[i]!, area[i + 3]! - area[i + 1]!);
+            if (path) target.fill();
         }
         state.appliedFillStyle = css;
         this.changed(boxAround(area));

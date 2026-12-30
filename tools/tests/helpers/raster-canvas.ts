@@ -35,6 +35,7 @@ class RasterContext {
     beginPath(): void { this.path = []; }
     rect(...rect: Rect): void { this.path.push(rect); }
     clip(): void { this.clips = [...this.clips, this.path]; }
+    fill(): void { for (const rect of this.path) this.fillRect(...rect); }
 
     fillRect(...rect: Rect): void {
         const hex = /^#(..)(..)(..)$/.exec(this.fillStyle)?.slice(1).map(part => parseInt(part, 16));
