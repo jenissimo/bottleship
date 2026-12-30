@@ -8,15 +8,10 @@
 import { findResourceInPE, getFirstResourceId } from './resource';
 import { System } from '../../core/system';
 import { Logger, LogCategory } from '../../core/logger';
+import { decodeIconPicture, loadIconResource, type FindResource } from '../../winapi/user32/icon-image';
 
 const RT_ICON = 3;
 const RT_GROUP_ICON = 14;
-
-export interface DecodedIcon {
-    width: number;
-    height: number;
-    pixels: Uint8Array;
-}
 
 interface IconEntry {
     width: number;
@@ -28,131 +23,16 @@ interface IconEntry {
     data: Uint8Array | null;
 }
 
-/** Decode a single RT_ICON resource blob (ICONIMAGE) to RGBA. */
-export function decodeIconResource(data: Uint8Array): DecodedIcon | null {
-    if (data.length < 40) return null;
-    const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
-    const biSize = view.getUint32(0, true);
-    const biWidth = view.getInt32(4, true);
-    const biHeight = view.getInt32(8, true);
-    const biBitCount = view.getUint16(14, true);
-    const biClrUsed = view.getUint32(32, true);
+/** The resources of a module in the memory of the program. */
+export const moduleResources = (mem: Uint8Array, moduleBase: number): FindResource => (type, name) => {
+    const entry = findResourceInPE(mem, moduleBase, type, name);
+    if (!entry) return undefined;
+    const address = entry.moduleBase + entry.dataRVA;
+    return mem.subarray(address, address + entry.size);
+};
 
-    if (biWidth <= 0 || biHeight <= 0 || biHeight % 2 !== 0) return null;
-
-    const w = biWidth;
-    const h = biHeight / 2;
-    const paletteColors = biClrUsed || (biBitCount <= 8 ? (1 << biBitCount) : 0);
-    const paletteBytes = paletteColors * 4;
-    const xorOffset = biSize + paletteBytes;
-    const xorRowStride = Math.floor((w * biBitCount + 31) / 32) * 4;
-    const andRowStride = Math.floor((w + 31) / 32) * 4;
-    const andOffset = xorOffset + xorRowStride * h;
-
-    if (andOffset + andRowStride * h > data.length) return null;
-
-    const pixels = new Uint8Array(w * h * 4);
-    let palette: Uint8Array | null = null;
-    if (biBitCount <= 8 && paletteColors > 0) {
-        palette = new Uint8Array(paletteColors * 4);
-        const palOff = biSize;
-        for (let i = 0; i < paletteColors; i++) {
-            const o = palOff + i * 4;
-            palette[i * 4 + 0] = data[o + 2];
-            palette[i * 4 + 1] = data[o + 1];
-            palette[i * 4 + 2] = data[o + 0];
-            palette[i * 4 + 3] = 255;
-        }
-    }
-
-    for (let row = 0; row < h; row++) {
-        const xorRow = h - 1 - row;
-        const xorOff = xorOffset + xorRow * xorRowStride;
-        const andOff = andOffset + xorRow * andRowStride;
-        const dstOff = row * w * 4;
-
-        for (let x = 0; x < w; x++) {
-            const di = dstOff + x * 4;
-            if (biBitCount === 32) {
-                const si = xorOff + x * 4;
-                pixels[di] = data[si + 2];
-                pixels[di + 1] = data[si + 1];
-                pixels[di + 2] = data[si];
-                pixels[di + 3] = data[si + 3];
-            } else if (biBitCount === 24) {
-                const si = xorOff + x * 3;
-                pixels[di] = data[si + 2];
-                pixels[di + 1] = data[si + 1];
-                pixels[di + 2] = data[si];
-                pixels[di + 3] = 255;
-            } else if (biBitCount === 8 && palette) {
-                const idx = data[xorOff + x];
-                const pi = idx * 4;
-                pixels[di] = palette[pi];
-                pixels[di + 1] = palette[pi + 1];
-                pixels[di + 2] = palette[pi + 2];
-                pixels[di + 3] = 255;
-            } else if (biBitCount === 4 && palette) {
-                const byteVal = data[xorOff + (x >> 1)];
-                const idx = (x & 1) === 0 ? (byteVal >> 4) : (byteVal & 0x0F);
-                const pi = idx * 4;
-                pixels[di] = palette[pi];
-                pixels[di + 1] = palette[pi + 1];
-                pixels[di + 2] = palette[pi + 2];
-                pixels[di + 3] = 255;
-            } else if (biBitCount === 1 && palette) {
-                const byteVal = data[xorOff + (x >> 3)];
-                const bit = (byteVal >> (7 - (x & 7))) & 1;
-                const pi = bit * 4;
-                pixels[di] = palette[pi];
-                pixels[di + 1] = palette[pi + 1];
-                pixels[di + 2] = palette[pi + 2];
-                pixels[di + 3] = 255;
-            } else {
-                return null;
-            }
-
-            const andByte = data[andOff + (x >> 3)];
-            const andBit = (andByte >> (7 - (x & 7))) & 1;
-            if (andBit) pixels[di + 3] = 0;
-        }
-    }
-
-    return { width: w, height: h, pixels };
-}
-
-function loadIconDataFromPe(
-    mem: Uint8Array,
-    moduleBase: number,
-    resourceName: number | string,
-): DecodedIcon | null {
-    let iconEntry = findResourceInPE(mem, moduleBase, RT_ICON, resourceName);
-    if (!iconEntry) {
-        const groupEntry = findResourceInPE(mem, moduleBase, RT_GROUP_ICON, resourceName);
-        if (groupEntry) {
-            const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-            const groupAddr = moduleBase + groupEntry.dataRVA;
-            const idCount = view.getUint16(groupAddr + 4, true);
-            let bestId = 0;
-            let bestArea = 0;
-            for (let i = 0; i < idCount; i++) {
-                const base = groupAddr + 6 + i * 14;
-                const ew = view.getUint8(base) || 256;
-                const eh = view.getUint8(base + 1) || 256;
-                const area = ew * eh;
-                const id = view.getUint16(base + 12, true);
-                if (area >= bestArea) {
-                    bestArea = area;
-                    bestId = id;
-                }
-            }
-            if (bestId) iconEntry = findResourceInPE(mem, moduleBase, RT_ICON, bestId);
-        }
-    }
-    if (!iconEntry) return null;
-    const addr = moduleBase + iconEntry.dataRVA;
-    return decodeIconResource(mem.subarray(addr, addr + iconEntry.size));
-}
+/** SM_CXICON and SM_CYICON, the size of what LoadIcon returns. */
+const ICON_SIZE = 32;
 
 /**
  * Load RT_ICON / RT_GROUP_ICON from PE and register as user object. Returns 0 on failure.
@@ -163,7 +43,7 @@ export function loadIconFromPeResource(
     resourceName: number | string,
 ): number {
     if (!moduleBase) moduleBase = 0x00400000;
-    const decoded = loadIconDataFromPe(mem, moduleBase, resourceName);
+    const decoded = loadIconResource(moduleResources(mem, moduleBase), false, resourceName, ICON_SIZE, ICON_SIZE);
     if (!decoded) {
         Logger.warn(LogCategory.KERNEL32,
             `loadIconFromPeResource: icon not found (name=${resourceName}, module=0x${moduleBase.toString(16)})`);
@@ -295,7 +175,7 @@ function loadIconFromGroupEntry(mem: Uint8Array, moduleBase: number, entry: Grou
     const iconEntry = findResourceInPE(mem, moduleBase, RT_ICON, entry.id);
     if (!iconEntry) return 0;
     const addr = moduleBase + iconEntry.dataRVA;
-    const decoded = decodeIconResource(mem.subarray(addr, addr + iconEntry.size));
+    const decoded = decodeIconPicture(mem.subarray(addr, addr + iconEntry.size), false);
     if (!decoded) return 0;
     return System.getInstance().resourceProvider.registerUserObject({
         type: 'ICON',

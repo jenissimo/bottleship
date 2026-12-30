@@ -3,9 +3,11 @@ import { System } from "../../core/system";
 import { EmulatorConfig } from "../../core/emulator-config-manager";
 import { getActiveDeviceCursor, getActiveDeviceCursorKind } from "../../core/device-cursor";
 import { isPointerOverlayFormLive, resetPointerPolicy, setPointerClipped, setPointerVisibilityFacts, setPointerWarping } from "../../core/pointer-policy";
+import { playCursor, stopCursor } from "./cursor-animation";
 import { IDC_ARROW, getSystemCursorHandle } from "./system-cursors";
 import { pickDefined, type FieldPolicy } from "../../savestate/participant";
 import { captureClipboard, resetClipboard, restoreClipboard, type ClipboardState } from "../../winapi/user32/clipboard";
+import type { IconPicture } from "../../winapi/user32/icon-image";
 import { resetSentMessages } from "../../winapi/user32/sent-messages";
 
 // Window storage
@@ -902,6 +904,7 @@ export function syncHostCursorToGuestState(): void {
     if (deviceCursor) {
         if (lastForwardedCursorImageObj !== deviceCursor) {
             lastForwardedCursorImageObj = deviceCursor;
+            stopCursor();
             sys.requestHostCursorImage(deviceCursor);
         }
         return;
@@ -914,13 +917,15 @@ export function syncHostCursorToGuestState(): void {
         ? obj : null;
     if (lastForwardedCursorImageObj === image) return;
     lastForwardedCursorImageObj = image;
-    sys.requestHostCursorImage(image ? {
-        width: image.width,
-        height: image.height,
-        pixels: image.pixels,
-        hotspotX: image.xHotspot ?? 0,
-        hotspotY: image.yHotspot ?? 0,
-    } : null);
+    const show = ({ width, height, pixels, xHotspot, yHotspot }: Pick<IconPicture, 'width' | 'height' | 'pixels'> & Partial<IconPicture>) =>
+        sys.requestHostCursorImage({ width, height, pixels, hotspotX: xHotspot ?? 0, hotspotY: yHotspot ?? 0 });
+    if (image) {
+        show(image);
+        playCursor(image, show);
+    } else {
+        sys.requestHostCursorImage(null);
+        stopCursor();
+    }
 }
 
 /**
@@ -1052,6 +1057,7 @@ export function resetUser32SharedState(): void {
     cursorClipRect = null;
     currentCursorHandle = DEFAULT_CURSOR;
     lastForwardedCursorImageObj = null;
+    stopCursor();
     recentreTimes = [];
     lastWarpTarget = null;
     warpModeActive = false;

@@ -5,7 +5,6 @@
  */
 
 import { ThunkImplementation, type ThunkResult, type X86Context } from '../../core/thunking/thunk-dispatcher';
-import { loadResourceCursor } from './resource-cursor';
 import { parseBMPHeader, parseBMPPixels } from '../gdi32/gdi-raster';
 import { Logger, LogCategory } from '../../core/logger';
 import { Marshaler } from '../../core/memory/marshaler';
@@ -45,6 +44,8 @@ import { DESKTOP_HWND } from '../../runtime/windowing/window-manager';
 import { exports32 } from '../../winapi/guest32';
 import { CHARACTER_EXPORTS } from '../../winapi/user32/characters';
 import { CLIPBOARD_EXPORTS } from '../../winapi/user32/clipboard';
+import { iconGuest32 } from '../../winapi/user32/icon-guest32';
+import { ICON_EXPORTS, IMAGE_BITMAP, LOAD_EXPORTS } from '../../winapi/user32/icons';
 import { SM_SWAPBUTTON, systemMetric } from '../../winapi/user32/metrics';
 import { USER_ATOM_EXPORTS, captureUserAtoms, resetUserAtoms, restoreUserAtoms } from '../../winapi/user32/user-atoms';
 import { userGuest32 } from '../../winapi/user32/user-guest32';
@@ -710,47 +711,14 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
         return 0;
     };
 
-    const loadCursorCommon = (apiName: string, hInstance: number, lpCursorName: number, mem?: Uint8Array, isWide = false): number => {
-        if (hInstance && mem && lpCursorName) {
-            const name = lpCursorName < 0x10000
-                ? lpCursorName
-                : (isWide ? Marshaler.readWideString(mem, lpCursorName) : Marshaler.readString(mem, lpCursorName));
-            const own = name ? loadResourceCursor(mem, hInstance, name) : 0;
-            if (own) return own;
-        }
-        const handle = getSystemCursorHandle(lpCursorName < 0x10000 ? lpCursorName : 0);
-        Logger.verbose(LogCategory.USER32, `${apiName}(0x${hInstance.toString(16)}, ${lpCursorName}) -> 0x${handle.toString(16)}`);
-        return handle;
-    };
+    const icons = exports32(ICON_EXPORTS, iconGuest32), loads = exports32(LOAD_EXPORTS, iconGuest32);
+    Object.assign(exports, icons);
 
-    exports['LoadCursorA'] = (ctx, mem, args) => loadCursorCommon('LoadCursorA', args[0], args[1] >>> 0, mem);
-
-    exports['LoadCursorW'] = (ctx, mem, args) => loadCursorCommon('LoadCursorW', args[0], args[1] >>> 0, mem, true);
-
-    /**
-     * LoadCursorFromFile: a game that ships its own .cur/.ani asks for one per pointer shape and
-     * stores what it gets. NULL is a legal answer only when the file is missing, so answering it
-     * unconditionally hands the caller a handle it will dereference — RA3 read through it at
-     * +0x34 and took the process down. The SHAPE is still the system arrow (as it is for a PE
-     * resource cursor), so the pointer stays visible; only the identity is real.
-     */
-    const loadCursorFromFile = (mem: Uint8Array, namePtr: number, isWide: boolean): number => {
-        const apiName = isWide ? 'LoadCursorFromFileW' : 'LoadCursorFromFileA';
-        if (!namePtr) return 0;
-        const filename = isWide ? Marshaler.readWideString(mem, namePtr) : Marshaler.readString(mem, namePtr);
-        // Existence is the whole question — opening the file would take (and never give
-        // back) the overlay's exclusive sync handle for a file we never read.
-        if (!System.getInstance().fileSystem.fileExists(filename)) {
-            Logger.warn(LogCategory.USER32, `${apiName}: no such file "${filename}"`);
-            return 0;
-        }
-        const handle = getSystemCursorHandle(0);
-        Logger.verbose(LogCategory.USER32, `${apiName}("${filename}") -> 0x${handle.toString(16)}`);
-        return handle;
-    };
-
-    exports['LoadCursorFromFileA'] = (_ctx, mem, args) => loadCursorFromFile(mem, args[0] >>> 0, false);
-    exports['LoadCursorFromFileW'] = (_ctx, mem, args) => loadCursorFromFile(mem, args[0] >>> 0, true);
+    // A module without such a cursor gives the arrow, so that the pointer stays visible.
+    for (const name of ['LoadCursorA', 'LoadCursorW']) {
+        exports[name] = (ctx, mem, args) =>
+            (args[0] && args[1] && loads[name]!(ctx, mem, args)) || getSystemCursorHandle(args[1]! < 0x10000 ? args[1]! : 0);
+    }
 
     const FIRST_LOADICON_HANDLE = 0x200;
     // @participant(user32-system)
@@ -1333,13 +1301,8 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
         args: number[],
         isWide: boolean
     ): Promise<number> => {
-        const [hInst, name, type, cx, cy, fuLoad] = args;
+        const [hInst, name, , cx, cy, fuLoad] = args;
         const apiName = isWide ? "LoadImageW" : "LoadImageA";
-
-        // IMAGE_BITMAP = 0, IMAGE_ICON = 1, IMAGE_CURSOR = 2
-        const IMAGE_BITMAP = 0;
-        const IMAGE_ICON = 1;
-        const IMAGE_CURSOR = 2;
 
         // LR_LOADFROMFILE = 0x0010
         const LR_LOADFROMFILE = 0x0010;
@@ -1359,19 +1322,14 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
         }
 
         const isBmp = filename.toLowerCase().endsWith('.bmp');
-        if (isBmp || type === IMAGE_BITMAP) {
-            Logger.verbose(LogCategory.USER32, `${apiName}: "${filename}" type=${type} size=${cx}x${cy} fuLoad=0x${fuLoad.toString(16)} isBmp=${isBmp}`);
-        } else {
-            Logger.verbose(LogCategory.USER32, `${apiName}: name=${filename}, type=${type}, size=${cx}x${cy} (not BMP)`);
-        }
+        Logger.verbose(LogCategory.USER32, `${apiName}: "${filename}" size=${cx}x${cy} fuLoad=0x${fuLoad.toString(16)} isBmp=${isBmp}`);
 
         const moduleBase = hInst || 0x00400000;
 
         // PE resource — load synchronously from module resources. The resource may be
         // identified by a numeric MAKEINTRESOURCE id (name <= 0xFFFF) OR by a string
         // resource name (name is a pointer to e.g. "IDB_PLAYU"). A genuine file load is
-        // signalled by LR_LOADFROMFILE (handled further below). loadBitmapFromPeResource /
-        // loadIconFromPeResource accept either a numeric id or a string name.
+        // signalled by LR_LOADFROMFILE (handled further below).
         // NOTE: the Morrowind launcher (re)loads its menu-button bitmaps via LoadImageA
         // with string resource names, then STM_SETIMAGEs them onto the statics — without
         // this branch those handles have no pixels and the buttons paint blank.
@@ -1381,24 +1339,16 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
             : (name > 0xFFFF && !isFileLoad && !isBmp) ? filename
             : null;
         if (peResName !== null) {
-            if (type === IMAGE_BITMAP) {
-                const hBmp = loadBitmapFromPeResource(mem, moduleBase, peResName);
-                if (hBmp) {
-                    Logger.verbose(LogCategory.USER32, `${apiName}: PE RT_BITMAP ${JSON.stringify(peResName)} -> 0x${hBmp.toString(16)}`);
-                    return hBmp;
-                }
-            } else if (type === IMAGE_ICON) {
-                const hIcon = loadIconFromPeResource(mem, moduleBase, peResName);
-                if (hIcon) {
-                    Logger.verbose(LogCategory.USER32, `${apiName}: PE RT_ICON ${JSON.stringify(peResName)} -> 0x${hIcon.toString(16)}`);
-                    return hIcon;
-                }
+            const hBmp = loadBitmapFromPeResource(mem, moduleBase, peResName);
+            if (hBmp) {
+                Logger.verbose(LogCategory.USER32, `${apiName}: PE RT_BITMAP ${JSON.stringify(peResName)} -> 0x${hBmp.toString(16)}`);
+                return hBmp;
             }
         }
         
         const system = System.getInstance();
         const resourceData: any = {
-            type: type === IMAGE_BITMAP ? 'BITMAP' : type === IMAGE_ICON ? 'ICON' : 'CURSOR',
+            type: 'BITMAP',
             name: name,
             width: cx || 0,
             height: cy || 0,
@@ -1409,12 +1359,11 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
         const handle = system.resourceProvider.registerUserObject(resourceData);
         Logger.verbose(LogCategory.USER32, `${apiName}: Registered handle=0x${handle.toString(16)} for "${filename}"`);
         
-        // Only attempt to load if it's a bitmap and we have a filename
         // LR_LOADFROMFILE names a file whatever its extension is: the loader reads the
         // BITMAPFILEHEADER, not the name. (A ".bmp" name without the flag is still tried
         // as a file, as before.)
-        if (type !== IMAGE_BITMAP || name <= 0xFFFF || !filename || !(isBmp || isFileLoad)) {
-            Logger.verbose(LogCategory.USER32, `${apiName}: Skipping load - type=${type} name<=0xFFFF=${name <= 0xFFFF} filename="${filename}" isBmp=${isBmp} isFileLoad=${isFileLoad}`);
+        if (name <= 0xFFFF || !filename || !(isBmp || isFileLoad)) {
+            Logger.verbose(LogCategory.USER32, `${apiName}: Skipping load - name<=0xFFFF=${name <= 0xFFFF} filename="${filename}" isBmp=${isBmp} isFileLoad=${isFileLoad}`);
             resourceData.loading = false;
             return handle;
         }
@@ -1516,21 +1465,9 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
         return handle;
     };
 
-    // LR_SHARED icons and cursors outlive DestroyIcon/DestroyCursor (they die with the process).
-    const LR_SHARED = 0x8000;
-    const markSharedImage = (handle: number, fuLoad: number): number => {
-        if (handle && (fuLoad & LR_SHARED) !== 0) {
-            const obj = System.getInstance().resourceProvider.getUserObject(handle);
-            if (obj && (obj.type === 'ICON' || obj.type === 'CURSOR')) obj.shared = true;
-        }
-        return handle;
-    };
-
-    // LoadImageA - load image, cursor, or icon
-    exports["LoadImageA"] = async (ctx, mem, args) => markSharedImage(await loadImageCommon(ctx, mem, args, false), args[5] >>> 0);
-
-    // LoadImageW - load image, cursor, or icon (wide)
-    exports["LoadImageW"] = async (ctx, mem, args) => markSharedImage(await loadImageCommon(ctx, mem, args, true), args[5] >>> 0);
+    for (const [name, isWide] of [['LoadImageA', false], ['LoadImageW', true]] as const) {
+        exports[name] = (ctx, mem, args) => args[2] === IMAGE_BITMAP ? loadImageCommon(ctx, mem, args, isWide) : loads[name]!(ctx, mem, args);
+    }
 
 
     // ==================== SystemParametersInfo ====================
@@ -2599,27 +2536,9 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
     };
     exports['DisableProcessWindowsGhosting'] = () => 0;
 
-    exports['CreateCursor'] = () => 0x100;
-    exports['DestroyCursor'] = () => 1;
-
-    // BOOL DestroyIcon(HICON) — NtUserDestroyCursor semantics: a shared icon (LoadIcon,
-    // LR_SHARED, a system cursor) is not freed and still answers TRUE; the installed cursor
-    // is locked and answers FALSE; anything that is not an icon/cursor handle fails.
-    const ERROR_INVALID_CURSOR_HANDLE = 1402;
-    exports['DestroyIcon'] = (_ctx, _mem, args) => {
-        const hIcon = args[0] >>> 0;
-        if (hIcon >= FIRST_LOADICON_HANDLE && hIcon < nextIconHandle) return 1;
-        const provider = System.getInstance().resourceProvider;
-        const obj = hIcon ? provider.getUserObject(hIcon) : null;
-        if (!obj || (obj.type !== 'ICON' && obj.type !== 'CURSOR')) {
-            System.getInstance().scheduler?.setLastError(ERROR_INVALID_CURSOR_HANDLE);
-            return 0;
-        }
-        if (obj.shared || obj.systemCursorId !== undefined) return 1;
-        if (hIcon === getCurrentCursorHandle()) return 0;
-        provider.unregisterUserObject(hIcon);
-        return 1;
-    };
+    // LoadIcon gives numbers from there for icons that it did not find.
+    exports['DestroyIcon'] = (ctx, mem, args) =>
+        args[0]! >= FIRST_LOADICON_HANDLE && args[0]! < nextIconHandle ? 1 : icons.DestroyIcon!(ctx, mem, args);
 
     exports['GetDCEx'] = (ctx, mem, args) => {
         const hWnd = args[0];

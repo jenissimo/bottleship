@@ -449,6 +449,8 @@ export const user32Module: ModuleDescriptor = {
         makeFunc("CreateIconIndirect", 1),
         makeFunc("CreateIconFromResourceEx", 7),
         makeFunc("CreateIconFromResource", 4),
+        makeFunc("LookupIconIdFromDirectory", 2),
+        makeFunc("LookupIconIdFromDirectoryEx", 5),
         makeFunc("CreateIcon", 7),
         makeFunc("PrivateExtractIconsW", 8),
         makeFunc("PrivateExtractIconsA", 8),
