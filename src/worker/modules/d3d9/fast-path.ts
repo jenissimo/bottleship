@@ -42,6 +42,7 @@ import {
 import { attachStateBlockShadowList, captureStateBlock, D3D9_STATE_BLOCK_SHADOW_LIST_OFFSET } from './state-block-shadow-list';
 import { reopenSetterShadowGate } from './state-block-shadow-window';
 import { d3d9StreamRingEnabled } from './stream-ring';
+import { D3D9_FFP_STAGE_COUNT, isD3D9TextureStage } from '../../backends/webgpu/d3d9/d3d9-state-tracker';
 import { streamSourceFreqArgsValid } from '../../backends/webgpu/shared/vertex-streams';
 import { SHADER_BOOLEAN_REGISTER_COUNT, SHADER_INTEGER_REGISTER_COUNT } from '../../backends/webgpu/d3d9/shader/link/uniforms';
 import { addD3D9ComRef, releaseD3D9ComRef } from './state';
@@ -339,6 +340,32 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
         if (!matrix || matrix.length < 16) return null;
         for (let i = 0; i < 16; i++) view.setFloat32(pMatrix + i * 4, matrix[i]!, true);
         return D3D_OK;
+    }, { trivial: true });
+
+    // GetRenderState / GetTextureStageState / GetSamplerState: engines that save and restore
+    // state around their own draws (CEGUI, Ogre) read it thousands of times a frame. Reads of
+    // the tracked state; anything the full thunk would reject takes the full thunk.
+    const writeState = (view: DataView, mem: Uint8Array, ptr: number, value: number): number | null => {
+        if (!validGuestRange(mem, ptr, 4) || !isValidAddress(mem, ptr, 4, "rw")) return null;
+        view.setUint32(ptr, value, true);
+        return D3D_OK;
+    };
+    dispatcher.registerFastPath('d3d9', dev('GetRenderState'), (esp: number, view: DataView, mem: Uint8Array): number | null => {
+        const device = devices.lookup(view.getUint32(esp + 4, true));
+        if (!device) return null;
+        return writeState(view, mem, view.getUint32(esp + 12, true), device.getRenderState(view.getUint32(esp + 8, true)));
+    }, { trivial: true });
+    dispatcher.registerFastPath('d3d9', dev('GetTextureStageState'), (esp: number, view: DataView, mem: Uint8Array): number | null => {
+        const device = devices.lookup(view.getUint32(esp + 4, true));
+        const stage = view.getUint32(esp + 8, true);
+        if (!device || stage >= D3D9_FFP_STAGE_COUNT) return null;
+        return writeState(view, mem, view.getUint32(esp + 16, true), device.getTextureStageState(stage, view.getUint32(esp + 12, true)));
+    }, { trivial: true });
+    dispatcher.registerFastPath('d3d9', dev('GetSamplerState'), (esp: number, view: DataView, mem: Uint8Array): number | null => {
+        const device = devices.lookup(view.getUint32(esp + 4, true));
+        const sampler = view.getUint32(esp + 8, true);
+        if (!device || !isD3D9TextureStage(sampler)) return null;
+        return writeState(view, mem, view.getUint32(esp + 16, true), device.getSamplerState(sampler, view.getUint32(esp + 12, true)));
     }, { trivial: true });
 
     // IDirect3DDevice9_MultiplyTransform(thisPtr, State, pMatrix)
