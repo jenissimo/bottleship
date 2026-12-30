@@ -160,7 +160,7 @@ describe("oleaut32 participant", () => {
 });
 
 describe("SAFEARRAY split allocation", () => {
-    test("allocates zeroed data for a caller-supplied descriptor by ordinal", () => {
+    test("allocates zeroed data for a caller-supplied descriptor", () => {
         const b = boot();
         const psa = 0x3000;
         Mem.writeUint16(psa, 2);
@@ -170,23 +170,23 @@ describe("SAFEARRAY split allocation", () => {
         const next = b.nextAllocation();
         memory.fill(0xff, next, next + 24);
 
-        expect(b.ole.exports.ord_37!({}, memory, [psa])).toBe(0);
+        expect(b.ole.exports.SafeArrayAllocData!({}, memory, [psa])).toBe(0);
         const data = Mem.readUint32(psa + 12)!;
         expect(data).toBe(next);
         expect(memory.subarray(data, data + 24)).toEqual(new Uint8Array(24));
         expect([...b.ole.captureSavestate().safeArrays]).toEqual([psa, data]);
     });
 
-    test("keeps locked descriptors intact and frees only the descriptor on ordinal 38", () => {
+    test("keeps locked descriptors intact and frees only the descriptor", () => {
         const b = boot();
         const psa = createArray(b, 2);
         Mem.writeUint32(psa + 8, 1);
-        expect(b.ole.exports.ord_38!({}, memory, [psa])).toBe(0x8002000d);
+        expect(b.ole.exports.SafeArrayDestroyDescriptor!({}, memory, [psa])).toBe(0x8002000d);
         expect(b.ole.exports.SafeArrayDestroy!({}, memory, [psa])).toBe(0x8002000d);
         expect(b.freed).toEqual([]);
 
         Mem.writeUint32(psa + 8, 0);
-        expect(b.ole.exports.ord_38!({}, memory, [psa])).toBe(0);
+        expect(b.ole.exports.SafeArrayDestroyDescriptor!({}, memory, [psa])).toBe(0);
         expect(b.freed).toEqual([psa]);
         expect(b.ole.captureSavestate().safeArrays).toEqual(new Uint32Array(0));
     });
@@ -204,10 +204,6 @@ test("Automation error info survives interface changes and is retrieved once on 
         const call = (handler: Handler, ...args: number[]) => handler({}, memory, args);
         const infoGuid = "1cf2b120-547d-101b-8e65-08002b2bd119";
         const unknownGuid = "00000000-0000-0000-c000-000000000046";
-
-        expect(ole.exports.ord_202).toBe(ole.exports.CreateErrorInfo);
-        expect(ole.exports.ord_201).toBe(ole.exports.SetErrorInfo);
-        expect(ole.exports.ord_200).toBe(ole.exports.GetErrorInfo);
         expect(call(ole.exports.CreateErrorInfo!, 0)).toBe(0x80070057);
         expect(call(ole.exports.GetErrorInfo!, 0, 0)).toBe(0x80070057);
         expect(call(ole.exports.CreateErrorInfo!, out)).toBe(0);

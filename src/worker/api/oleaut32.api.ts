@@ -23,155 +23,118 @@ export const oleaut32Module: ModuleDescriptor = {
     name: "oleaut32",
     functions: [
         // BSTR functions (ordinal + named alias)
-        makeFunc("ord_2", 1, { ordinal: 2 }),     // SysAllocString(LPCOLESTR) -> BSTR
-        makeFunc("SysAllocString", 1),
-        makeFunc("ord_4", 2, { ordinal: 4 }),     // SysAllocStringLen(LPCOLESTR, UINT) -> BSTR
-        makeFunc("SysAllocStringLen", 2),
-        makeFunc("ord_5", 3, { ordinal: 5 }),     // SysReAllocStringLen(BSTR*, LPCOLESTR, UINT) -> BOOL
-        makeFunc("SysReAllocStringLen", 3),
-        makeFunc("ord_6", 1, { ordinal: 6 }),     // SysFreeString(BSTR)
-        makeFunc("SysFreeString", 1),
-        makeFunc("ord_7", 1, { ordinal: 7 }),     // SysStringLen(BSTR) -> UINT
-        makeFunc("SysStringLen", 1),
-        makeFunc("ord_149", 1, { ordinal: 149 }), // SysStringByteLen(BSTR) -> UINT
-        makeFunc("ord_150", 2, { ordinal: 150 }), // SysAllocStringByteLen(LPCSTR, UINT) -> BSTR
+        makeFunc("SysAllocString", 1, { ordinal: 2 }), // (LPCOLESTR) -> BSTR
+        makeFunc("SysAllocStringLen", 2, { ordinal: 4 }), // (LPCOLESTR, UINT) -> BSTR
+        makeFunc("SysReAllocStringLen", 3, { ordinal: 5 }), // (BSTR*, LPCOLESTR, UINT) -> BOOL
+        makeFunc("SysFreeString", 1, { ordinal: 6 }), // (BSTR)
+        makeFunc("SysStringLen", 1, { ordinal: 7 }), // (BSTR) -> UINT
 
         // VARIANT functions (ordinal + named alias)
-        makeFunc("ord_8", 1, { ordinal: 8 }),     // VariantInit(VARIANT*)
-        makeFunc("VariantInit", 1),
-        makeFunc("ord_9", 1, { ordinal: 9 }),     // VariantClear(VARIANT*)
-        makeFunc("VariantClear", 1, { onUnimplemented: "hresult" }),
-        makeFunc("ord_10", 2, { ordinal: 10 }),   // VariantCopy(VARIANT*, VARIANT*)
-        makeFunc("VariantCopy", 2, { onUnimplemented: "hresult" }),
-        makeFunc("ord_11", 2, { ordinal: 11 }),   // VariantCopyInd(VARIANT*, VARIANT*)
-        makeFunc("VariantCopyInd", 2, { onUnimplemented: "hresult" }),
-        makeFunc("ord_12", 4, { ordinal: 12 }),   // VariantChangeType
-        makeFunc("VariantChangeType", 4, { onUnimplemented: "hresult" }),
-        makeFunc("ord_13", 4, { ordinal: 13 }),   // VariantTimeToDosDateTime(DATE, USHORT*, USHORT*)
-        makeFunc("ord_147", 5, { ordinal: 147, onUnimplemented: "hresult" }),
-        makeFunc("VariantChangeTypeEx", 5, { onUnimplemented: "hresult" }),
+        makeFunc("VariantInit", 1, { ordinal: 8 }), // (VARIANT*)
+        makeFunc("VariantClear", 1, { ordinal: 9, onUnimplemented: "hresult" }), // (VARIANT*)
+        makeFunc("VariantCopy", 2, { ordinal: 10, onUnimplemented: "hresult" }), // (VARIANT*, VARIANT*)
+        makeFunc("VariantCopyInd", 2, { ordinal: 11, onUnimplemented: "hresult" }), // (VARIANT*, VARIANT*)
+        makeFunc("VariantChangeType", 4, { ordinal: 12, onUnimplemented: "hresult" }),
+        makeFunc("VariantChangeTypeEx", 5, { ordinal: 147, onUnimplemented: "hresult" }),
 
         // Active object registration (ordinal + named alias)
-        makeFunc("ord_33", 4, { ordinal: 33 }),   // RegisterActiveObject
-        makeFunc("RegisterActiveObject", 4, { onUnimplemented: "hresult" }),
-        makeFunc("ord_34", 2, { ordinal: 34 }),   // RevokeActiveObject
-        makeFunc("RevokeActiveObject", 2, { onUnimplemented: "hresult" }),
+        makeFunc("RegisterActiveObject", 4, { ordinal: 33, onUnimplemented: "hresult" }),
+        makeFunc("RevokeActiveObject", 2, { ordinal: 34, onUnimplemented: "hresult" }),
 
-        makeFunc("ord_37", 1, { ordinal: 37, onUnimplemented: "hresult" }), // SafeArrayAllocData
-        makeFunc("SafeArrayAllocData", 1, { onUnimplemented: "hresult" }),
-        makeFunc("ord_38", 1, { ordinal: 38, onUnimplemented: "hresult" }), // SafeArrayDestroyDescriptor
-        makeFunc("SafeArrayDestroyDescriptor", 1, { onUnimplemented: "hresult" }),
+        makeFunc("SafeArrayAllocData", 1, { ordinal: 37, onUnimplemented: "hresult" }),
+        makeFunc("SafeArrayDestroyDescriptor", 1, { ordinal: 38, onUnimplemented: "hresult" }),
 
         // SafeArray. Ordinals 15-26 are contiguous in the export table and are all declared,
         // because one unbindable ordinal import fails the whole PE load. Each is aliased to the
         // named implementation in oleaut32-safearray.ts.
-        makeFunc("ord_15", 3, { ordinal: 15 }),   // SafeArrayCreate
-        makeFunc("ord_16", 1, { ordinal: 16 }),   // SafeArrayDestroy
-        makeFunc("ord_17", 1, { ordinal: 17 }),   // SafeArrayGetDim
-        makeFunc("ord_18", 1, { ordinal: 18 }),   // SafeArrayGetElemsize
-        makeFunc("ord_19", 3, { ordinal: 19 }),   // SafeArrayGetUBound
-        makeFunc("ord_20", 3, { ordinal: 20 }),   // SafeArrayGetLBound
-        makeFunc("ord_21", 1, { ordinal: 21 }),   // SafeArrayLock
-        makeFunc("ord_22", 1, { ordinal: 22 }),   // SafeArrayUnlock
-        makeFunc("ord_23", 2, { ordinal: 23 }),   // SafeArrayAccessData
-        makeFunc("ord_24", 1, { ordinal: 24 }),   // SafeArrayUnaccessData
-        makeFunc("ord_25", 3, { ordinal: 25 }),   // SafeArrayGetElement
-        makeFunc("ord_26", 3, { ordinal: 26 }),   // SafeArrayPutElement
-        makeFunc("SafeArrayCreate", 3),
-        makeFunc("SafeArrayDestroy", 1),
-        makeFunc("SafeArrayGetDim", 1),
-        makeFunc("SafeArrayGetLBound", 3),
-        makeFunc("SafeArrayGetUBound", 3),
-        makeFunc("SafeArrayAccessData", 2),
-        makeFunc("SafeArrayUnaccessData", 1),
-        makeFunc("SafeArrayGetElement", 3),
-        makeFunc("SafeArrayPutElement", 3),
-        makeFunc("ord_148", 3, { ordinal: 148 }), // SafeArrayPtrOfIndex
-        makeFunc("SafeArrayPtrOfIndex", 3),
+        makeFunc("SafeArrayGetElemsize", 1, { ordinal: 18 }),
+        makeFunc("SafeArrayLock", 1, { ordinal: 21 }),
+        makeFunc("SafeArrayUnlock", 1, { ordinal: 22 }),
+        makeFunc("SafeArrayCreate", 3, { ordinal: 15 }),
+        makeFunc("SafeArrayDestroy", 1, { ordinal: 16 }),
+        makeFunc("SafeArrayGetDim", 1, { ordinal: 17 }),
+        makeFunc("SafeArrayGetLBound", 3, { ordinal: 20 }),
+        makeFunc("SafeArrayGetUBound", 3, { ordinal: 19 }),
+        makeFunc("SafeArrayAccessData", 2, { ordinal: 23 }),
+        makeFunc("SafeArrayUnaccessData", 1, { ordinal: 24 }),
+        makeFunc("SafeArrayGetElement", 3, { ordinal: 25 }),
+        makeFunc("SafeArrayPutElement", 3, { ordinal: 26 }),
+        makeFunc("SafeArrayPtrOfIndex", 3, { ordinal: 148 }),
 
         // Type library (ordinal + named alias)
-        makeFunc("ord_161", 2, { ordinal: 161 }), // LoadTypeLib
-        makeFunc("LoadTypeLib", 2, { onUnimplemented: "hresult" }),
-        makeFunc("ord_162", 5, { ordinal: 162 }), // LoadRegTypeLib
-        makeFunc("LoadRegTypeLib", 5, { onUnimplemented: "hresult" }),
-        makeFunc("ord_163", 3, { ordinal: 163 }), // RegisterTypeLib
-        makeFunc("RegisterTypeLib", 3, { onUnimplemented: "hresult" }),
+        makeFunc("LoadTypeLib", 2, { ordinal: 161, onUnimplemented: "hresult" }),
+        makeFunc("LoadRegTypeLib", 5, { ordinal: 162, onUnimplemented: "hresult" }),
+        makeFunc("RegisterTypeLib", 3, { ordinal: 163, onUnimplemented: "hresult" }),
 
         // Variant conversion functions
-        makeFunc("VarI2FromStr", 4, { onUnimplemented: "hresult" }),
-        makeFunc("VarI4FromStr", 4, { onUnimplemented: "hresult" }),
-        makeFunc("VarR4FromStr", 4, { onUnimplemented: "hresult" }),
-        makeFunc("VarR8FromStr", 4, { onUnimplemented: "hresult" }),
-        makeFunc("VarBstrFromI2", 4, { onUnimplemented: "hresult" }),
-        makeFunc("VarUI4FromStr", 4, { onUnimplemented: "hresult" }),
-        makeFunc("VarUI1FromStr", 4, { onUnimplemented: "hresult" }),
-        makeFunc("ord_30", 8, { ordinal: 30 }),   // DispInvoke
-        makeFunc("ord_108", 4, { ordinal: 108 }), // VarBstrFromUI1
-        makeFunc("ord_110", 4, { ordinal: 110 }), // VarBstrFromI4
-        makeFunc("ord_114", 5, { ordinal: 114 }), // VarBstrFromDate(DATE, LCID, ULONG, BSTR*)
+        makeFunc("VarI2FromStr", 4, { ordinal: 54, onUnimplemented: "hresult" }),
+        makeFunc("VarI4FromStr", 4, { ordinal: 64, onUnimplemented: "hresult" }),
+        makeFunc("VarR4FromStr", 4, { ordinal: 74, onUnimplemented: "hresult" }),
+        makeFunc("VarR8FromStr", 4, { ordinal: 84, onUnimplemented: "hresult" }),
+        makeFunc("VarBstrFromI2", 4, { ordinal: 109, onUnimplemented: "hresult" }),
+        makeFunc("VarUI4FromStr", 4, { ordinal: 277, onUnimplemented: "hresult" }),
+        makeFunc("VarUI1FromStr", 4, { ordinal: 136, onUnimplemented: "hresult" }),
+        makeFunc("VarBstrFromUI1", 4, { ordinal: 108 }),
+        makeFunc("VarBstrFromI4", 4, { ordinal: 110 }),
 
         // Variant arithmetic / comparison
-        makeFunc("VarAdd", 3),
-        makeFunc("VarSub", 3),
-        makeFunc("VarMul", 3),
-        makeFunc("VarDiv", 3),
-        makeFunc("VarMod", 3),
-        makeFunc("VarIdiv", 3),
-        makeFunc("VarAnd", 3),
-        makeFunc("VarOr", 3),
-        makeFunc("VarXor", 3),
-        makeFunc("VarNeg", 2),
-        makeFunc("VarNot", 2),
-        makeFunc("VarCmp", 4),
-        makeFunc("VarBstrFromBool", 4),
-        makeFunc("VarBoolFromStr", 4),
-        makeFunc("VarCyFromStr", 4),
-        makeFunc("VarBstrFromCy", 5),
+        makeFunc("VarAdd", 3, { ordinal: 141 }),
+        makeFunc("VarSub", 3, { ordinal: 159 }),
+        makeFunc("VarMul", 3, { ordinal: 156 }),
+        makeFunc("VarDiv", 3, { ordinal: 143 }),
+        makeFunc("VarMod", 3, { ordinal: 155 }),
+        makeFunc("VarIdiv", 3, { ordinal: 153 }),
+        makeFunc("VarAnd", 3, { ordinal: 142 }),
+        makeFunc("VarOr", 3, { ordinal: 157 }),
+        makeFunc("VarXor", 3, { ordinal: 167 }),
+        makeFunc("VarNeg", 2, { ordinal: 173 }),
+        makeFunc("VarNot", 2, { ordinal: 174 }),
+        makeFunc("VarCmp", 4, { ordinal: 176 }),
+        makeFunc("VarBstrFromBool", 4, { ordinal: 116 }),
+        makeFunc("VarBoolFromStr", 4, { ordinal: 125 }),
+        makeFunc("VarCyFromStr", 4, { ordinal: 104 }),
+        makeFunc("VarBstrFromCy", 5, { ordinal: 113 }),
 
         // Error info (ordinal + named alias)
-        makeFunc("ord_200", 2, { ordinal: 200 }), // GetErrorInfo
-        makeFunc("GetErrorInfo", 2, { onUnimplemented: "hresult" }),
-        makeFunc("ord_201", 2, { ordinal: 201 }), // SetErrorInfo
-        makeFunc("SetErrorInfo", 2, { onUnimplemented: "hresult" }),
-        makeFunc("ord_202", 1, { ordinal: 202 }), // CreateErrorInfo
-        makeFunc("CreateErrorInfo", 1, { onUnimplemented: "hresult" }),
+        makeFunc("GetErrorInfo", 2, { ordinal: 200, onUnimplemented: "hresult" }),
+        makeFunc("SetErrorInfo", 2, { ordinal: 201, onUnimplemented: "hresult" }),
+        makeFunc("CreateErrorInfo", 1, { ordinal: 202, onUnimplemented: "hresult" }),
 
         // BSTR byte-length functions
-        makeFunc("SysStringByteLen", 1),
-        makeFunc("SysAllocStringByteLen", 2),
+        makeFunc("SysStringByteLen", 1, { ordinal: 149 }), // (BSTR) -> UINT
+        makeFunc("SysAllocStringByteLen", 2, { ordinal: 150 }), // (LPCSTR, UINT) -> BSTR
 
         // Dispatch
-        makeFunc("DispGetParam", 5, { onUnimplemented: "hresult" }),
-        makeFunc("DispInvoke", 8, { onUnimplemented: "hresult" }),
-        makeFunc("DispCallFunc", 8, { onUnimplemented: "hresult" }),
+        makeFunc("DispGetParam", 5, { ordinal: 28, onUnimplemented: "hresult" }),
+        makeFunc("DispInvoke", 8, { ordinal: 30, onUnimplemented: "hresult" }),
+        makeFunc("DispCallFunc", 8, { ordinal: 146, onUnimplemented: "hresult" }),
 
         // OLE create helpers
-        makeFunc("OleCreateFontIndirect", 3, { onUnimplemented: "hresult" }),
-        makeFunc("OleCreatePictureIndirect", 4, { onUnimplemented: "hresult" }),
-        makeFunc("OleCreatePropertyFrame", 11, { onUnimplemented: "hresult" }),
-        makeFunc("OleLoadPicture", 5, { onUnimplemented: "hresult" }),
-        makeFunc("OleLoadPictureEx", 8, { onUnimplemented: "hresult" }),
-        makeFunc("OleSavePictureFile", 2, { onUnimplemented: "hresult" }),
-        makeFunc("OleLoadPicturePath", 6, { onUnimplemented: "hresult" }),
-        makeFunc("OleIconToCursor", 2),
-        makeFunc("OleTranslateColor", 3, { onUnimplemented: "hresult" }),
+        makeFunc("OleCreateFontIndirect", 3, { ordinal: 420, onUnimplemented: "hresult" }),
+        makeFunc("OleCreatePictureIndirect", 4, { ordinal: 419, onUnimplemented: "hresult" }),
+        makeFunc("OleCreatePropertyFrame", 11, { ordinal: 417, onUnimplemented: "hresult" }),
+        makeFunc("OleLoadPicture", 5, { ordinal: 418, onUnimplemented: "hresult" }),
+        makeFunc("OleLoadPictureEx", 8, { ordinal: 401, onUnimplemented: "hresult" }),
+        makeFunc("OleSavePictureFile", 2, { ordinal: 423, onUnimplemented: "hresult" }),
+        makeFunc("OleLoadPicturePath", 6, { ordinal: 424, onUnimplemented: "hresult" }),
+        makeFunc("OleIconToCursor", 2, { ordinal: 415 }),
+        makeFunc("OleTranslateColor", 3, { ordinal: 421, onUnimplemented: "hresult" }),
 
         // Type info
-        makeFunc("CreateDispTypeInfo", 3, { onUnimplemented: "hresult" }),
-        makeFunc("CreateStdDispatch", 4, { onUnimplemented: "hresult" }),
-        makeFunc("LoadTypeLibEx", 3, { onUnimplemented: "hresult" }),
-        makeFunc("UnRegisterTypeLib", 5, { onUnimplemented: "hresult" }),
-        makeFunc("QueryPathOfRegTypeLib", 5, { onUnimplemented: "hresult" }),
+        makeFunc("CreateDispTypeInfo", 3, { ordinal: 31, onUnimplemented: "hresult" }),
+        makeFunc("CreateStdDispatch", 4, { ordinal: 32, onUnimplemented: "hresult" }),
+        makeFunc("LoadTypeLibEx", 3, { ordinal: 183, onUnimplemented: "hresult" }),
+        makeFunc("UnRegisterTypeLib", 5, { ordinal: 186, onUnimplemented: "hresult" }),
+        makeFunc("QueryPathOfRegTypeLib", 5, { ordinal: 164, onUnimplemented: "hresult" }),
 
         // Misc
-        makeFunc("ord_170", 0, { ordinal: 170 }), // OaBuildVersion
-        makeFunc("OaBuildVersion", 0),
-        makeFunc("DosDateTimeToVariantTime", 3),
-        makeFunc("VariantTimeToDosDateTime", 4),
-        makeFunc("SystemTimeToVariantTime", 2),
-        makeFunc("VariantTimeToSystemTime", 3),
-        makeFunc("VarDateFromStr", 4, { onUnimplemented: "hresult" }),
-        makeFunc("VarBstrFromDate", 5, { onUnimplemented: "hresult" }),
-        makeFunc("VarFormat", 6, { onUnimplemented: "hresult" }),
+        makeFunc("OaBuildVersion", 0, { ordinal: 170 }),
+        makeFunc("DosDateTimeToVariantTime", 3, { ordinal: 14 }),
+        makeFunc("VariantTimeToDosDateTime", 4, { ordinal: 13 }), // (DATE, USHORT*, USHORT*)
+        makeFunc("SystemTimeToVariantTime", 2, { ordinal: 184 }),
+        makeFunc("VariantTimeToSystemTime", 3, { ordinal: 185 }),
+        makeFunc("VarDateFromStr", 4, { ordinal: 94, onUnimplemented: "hresult" }),
+        makeFunc("VarBstrFromDate", 5, { ordinal: 114, onUnimplemented: "hresult" }), // (DATE, LCID, ULONG, BSTR*)
+        makeFunc("VarFormat", 6, { ordinal: 87, onUnimplemented: "hresult" }),
     ]
 };
