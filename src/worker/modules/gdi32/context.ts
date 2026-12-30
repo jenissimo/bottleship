@@ -22,6 +22,8 @@ import {
     cssToColor as cssToColorImpl,
     getObject as getObjectImpl,
     deleteObject as deleteObjectImpl,
+    letGoOfObject,
+    letGoOfObjects,
     createSolidBrush as createSolidBrushImpl,
     createBrush as createBrushImpl,
     createCompatibleBitmap as createCompatibleBitmapImpl,
@@ -62,6 +64,8 @@ export interface GDIObject {
     handle: number;
     type: 'BRUSH' | 'PEN' | 'BITMAP' | 'FONT';
     data: any; // Context-dependent data (e.g. CSS color string or font string)
+    /** By DeleteObject, while a DC still has it. */
+    deleted?: boolean;
     escapement?: number; // For FONT: rotation angle in tenths of degrees
     fontSize?: number; // For FONT: cached font size to avoid regex parsing
     // For PEN: LOGPEN fields. `data` stays the CSS colour (SelectObject copies it into
@@ -190,7 +194,7 @@ export interface DcState {
 export const GDI_OBJECT_FIELDS = {
     handle: 'save', type: 'save', data: 'save', escapement: 'save', fontSize: 'save', penStyle: 'save', penWidth: 'save',
     penColor: 'save', lfHeight: 'save', lfWidth: 'save', lfWeight: 'save', lfItalic: 'save', lfQuality: 'save',
-    lfCharSet: 'save', faceName: 'save', penDashes: 'save',
+    lfCharSet: 'save', faceName: 'save', penDashes: 'save', deleted: 'save',
 } as const satisfies Record<keyof GDIObject, FieldPolicy>;
 
 export const DC_STATE_FIELDS = {
@@ -1008,9 +1012,18 @@ export class GDIContext {
     }
 
     releaseDC(hdc: number): boolean {
-        this.hdcStates.delete(hdc);
+        this.dropState(hdc);
         dcTeardownHooks.forEach((fn) => fn(hdc));
         return this.contexts.delete(hdc);
+    }
+
+    /** The DC ends, and with it the objects that were deleted while it had them. */
+    private dropState(hdc: number): void {
+        const state = this.hdcStates.get(hdc);
+        if (!state) return;
+        this.hdcStates.delete(hdc);
+        letGoOfObjects(this, state);
+        state.saved?.forEach(level => letGoOfObjects(this, level));
     }
 
     /** Memory DC sized for HWND client-area painting (BeginPaint / GetDC). */
@@ -1203,8 +1216,7 @@ export class GDIContext {
         if (!state || !stack || stack.length === 0) return false;
         const target = level < 0 ? stack.length + level : level - 1;
         if (target < 0 || target >= stack.length) return false;
-        const saved = stack[target];
-        stack.length = target;
+        const saved = stack[target], left = stack.splice(target);
 
         if (state.clip) state.clip.region = saved.clip;
         else if (saved.clip) state.clip = { region: saved.clip };
@@ -1230,6 +1242,7 @@ export class GDIContext {
         state.appliedFont = '';
         state.appliedFillStyle = '';
         this.setCurrentPosition(hdc, saved.posX, saved.posY);
+        for (const level of left) letGoOfObjects(this, level);
         return true;
     }
 
@@ -1508,9 +1521,8 @@ export class GDIContext {
         return !!this.hdcStates.get(hdc)?.windowBlit;
     }
 
-    /** True while some DC has this bitmap selected. Win32 FAILS DeleteObject on such a
-     *  bitmap and keeps it alive; the cached bitmap DC itself does not count (its own
-     *  hBitmap stays 0) or nothing would ever be deletable. */
+    /** True while some DC has this bitmap selected. The cached bitmap DC itself does not
+     *  count: its own hBitmap stays 0. */
     isBitmapSelected(hbitmap: number): boolean {
         for (const state of this.hdcStates.values()) {
             if (state.hBitmap === hbitmap) return true;
@@ -1866,7 +1878,7 @@ export class GDIContext {
         const isMemoryDC = ctx.canvas !== this.screenCanvas && ctx.canvas !== this.overlayCanvas;
 
         if (isMemoryDC) {
-            this.hdcStates.delete(hdc);
+            this.dropState(hdc);
             this.hdcCurrentPos.delete(hdc);
             this.contexts.delete(hdc);
             dcTeardownHooks.forEach((fn) => fn(hdc));
@@ -2107,6 +2119,11 @@ export class GDIContext {
     }
 
     selectObject(hdc: number, hgdiobj: number): number {
+        const previous = this.replaceObject(hdc, hgdiobj);
+        return previous === hgdiobj ? previous : letGoOfObject(this, previous);
+    }
+
+    private replaceObject(hdc: number, hgdiobj: number): number {
         // Selecting an object needs the DC, not its pixels.
         const ctx = this.contexts.peek(hdc);
         if (!ctx) {
@@ -2731,6 +2748,8 @@ export class GDIContext {
             st.appliedFont = '';
             st.appliedFillStyle = '';
             st.imageDataDirty = true;
+            // A state of version 2 has the default bitmap as a negative number.
+            st.hBitmap >>>= 0;
             this.hdcStates.set(dc.hdc, st);
         }
         this.hdcCurrentPos = new Map(s.currentPos.map(([h, x, y]) => [h, { x, y }]));

@@ -38,6 +38,7 @@ export interface UserImageRecord {
     dibPalette?: unknown;
     dibBitsPtr?: number;
     shared?: boolean;
+    deleted?: boolean;
     rectScratch?: Uint8ClampedArray;
 }
 
@@ -46,7 +47,7 @@ export const USER_IMAGE_FIELDS = {
     yHotspot: 'save', systemCursorId: 'save', isTopDown: 'save', bitCount: 'save', dibStride: 'save', dibTopDown: 'save',
     dibBits: 'save', palette: 'save', compatibleBitmap: 'save', compatibleEmpty: 'save', bitsPtr: 'save', bitsSize: 'save',
     bmBpp: 'save', dibBpp: 'save', dibMasks: 'save', dibPalette: 'save', dibBitsPtr: 'save', shared: 'save',
-    rectScratch: 'transient',
+    deleted: 'save', rectScratch: 'transient',
 } as const satisfies Record<keyof UserImageRecord, FieldPolicy>;
 
 // @transient(constant set)
@@ -147,7 +148,8 @@ export function registerGdi32Participants(): void {
     });
     savestateParticipants.add({
         id: 'gdi32', version: 3, order: 45, covers: ['gdi32'], schema: GDI32_SCHEMA as unknown as SaveValue,
-        // A DC of version 2 has the default mixing mode and brush origin, and no pen of it has lengths of its own.
+        // A DC of version 2 has the default mixing mode and brush origin, no pen of it has lengths of its own, and
+        // an object was gone as soon as it was deleted.
         migrations: { 2: { schemaHash: 'ac40fa0b81963b47', migrate: s => s } },
         capture: () => {
             try {

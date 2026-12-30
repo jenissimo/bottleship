@@ -13,7 +13,7 @@ import { System } from "../../core/system";
 import { dibColorMasks } from './bitmap-resolve';
 import { canvasFontFamily, resolveWindowsFontName } from './font-map';
 import { DEFAULT_CHARSET, resolveCharset } from './font-charset';
-import type { GDIContext, GDIObject } from './context';
+import type { DcState, GDIContext, GDIObject } from './context';
 import type { Brush, Pattern } from '../../winapi/gdi32/device-context';
 
 // Stock object IDs (Windows GDI constants)
@@ -38,7 +38,8 @@ export const STOCK_DC_BRUSH = 18;
 export const STOCK_DC_PEN = 19;
 // Default 1x1 monochrome bitmap selected into fresh memory DCs (Windows behavior)
 export const STOCK_DEFAULT_BITMAP = 9;
-export const DEFAULT_BITMAP_HANDLE = 0x80000000 | STOCK_DEFAULT_BITMAP;
+// Unsigned, as the program gives it back: a DC only lets go of its bitmap when this one is recognized.
+export const DEFAULT_BITMAP_HANDLE = (0x80000000 | STOCK_DEFAULT_BITMAP) >>> 0;
 
 export const PS_SOLID = 0;
 export const PS_NULL = 5;
@@ -423,6 +424,42 @@ export function getObject(gdi: GDIContext, hgdiobj: number, cbBuffer: number, lp
     return 0;
 }
 
+type Selection = Pick<DcState, 'hBrush' | 'hPen' | 'hFont' | 'hBitmap'>;
+const hasObject = (dc: Selection, handle: number) => dc.hBrush === handle || dc.hPen === handle || dc.hFont === handle || dc.hBitmap === handle;
+
+/** Whether a DC has the object, or gets it back from RestoreDC. */
+function isSelected(gdi: GDIContext, handle: number): boolean {
+    for (const dc of gdi.hdcStates.values()) {
+        if (hasObject(dc, handle) || dc.saved?.some(level => hasObject(level, handle))) return true;
+    }
+    return false;
+}
+
+/** Where `deleted` of an object is: a bitmap has it in the user table. */
+function objectOf(gdi: GDIContext, handle: number): { type?: string; deleted?: boolean } | null | undefined {
+    const object = gdi.objects.get(handle);
+    return object?.type === 'BITMAP' ? object.data : object ?? SystemResourceProvider.getInstance().getUserObject(handle);
+}
+
+/**
+ * A DC has let go of an object. If that was deleted in the meantime, it is gone when no other DC has it.
+ * Returns what SelectObject tells about it, which is the default bitmap in place of a bitmap that has gone.
+ */
+export function letGoOfObject(gdi: GDIContext, handle: number): number {
+    if (!handle || isStockObject(handle)) return handle;
+    const object = objectOf(gdi, handle);
+    if (!object?.deleted || isSelected(gdi, handle)) return handle;
+    const { type } = object;
+    return deleteObject(gdi, handle) && type === 'BITMAP' ? DEFAULT_BITMAP_HANDLE : handle;
+}
+
+export function letGoOfObjects(gdi: GDIContext, { hBrush, hPen, hFont, hBitmap }: Selection): void {
+    letGoOfObject(gdi, hBrush);
+    letGoOfObject(gdi, hPen);
+    letGoOfObject(gdi, hFont);
+    letGoOfObject(gdi, hBitmap);
+}
+
 export function deleteObject(gdi: GDIContext, hgdiobj: number): boolean {
     // DeleteObject on a stock object is a successful no-op on Windows. It matters now that
     // CreatePen(PS_NULL) hands back the stock NULL_PEN: the guest deletes what it created
@@ -440,17 +477,25 @@ export function deleteObject(gdi: GDIContext, hgdiobj: number): boolean {
         ?? (obj ? undefined : provider.getUserObject(hgdiobj));
     const isBitmap = obj?.type === 'BITMAP' || bitmapUserObj?.type === 'BITMAP';
 
+    if (obj?.type === 'FONT') {
+        // CreateFont must not give it to anybody any more.
+        for (const [key, handle] of gdi.fontCache.entries()) {
+            if (handle === hgdiobj) {
+                gdi.fontCache.delete(key);
+                break;
+            }
+        }
+    }
+
+    // A DC that has the object goes on drawing with it, and the object goes when the DC lets go
+    // of it. Programs routinely delete a brush or a back buffer before they select the old one.
+    if ((obj || isBitmap) && isSelected(gdi, hgdiobj)) {
+        objectOf(gdi, hgdiobj)!.deleted = true;
+        return true;
+    }
+
     // Clear bitmap-related caches
     if (isBitmap) {
-        // Win32 refuses to delete a bitmap that is still selected into a DC and keeps it
-        // alive. Apps routinely delete a back-buffer bitmap before restoring the old one;
-        // destroying it here also deletes the cached DC, losing every later draw into it.
-        if (gdi.isBitmapSelected(hgdiobj)) {
-            Logger.verbose(LogCategory.GDI32,
-                `deleteObject: HBITMAP 0x${hgdiobj.toString(16)} is selected into a DC — refused`);
-            return false;
-        }
-
         // Check if bitmap is still loading (userObj stored in data field)
         const userObj = bitmapUserObj;
         if (userObj && userObj.loading) {
@@ -484,15 +529,6 @@ export function deleteObject(gdi: GDIContext, hgdiobj: number): boolean {
         if (!obj) return removed !== null && removed !== undefined;
     }
 
-    if (obj && obj.type === 'FONT') {
-        // Find and remove from cache
-        for (const [key, handle] of gdi.fontCache.entries()) {
-            if (handle === hgdiobj) {
-                gdi.fontCache.delete(key);
-                break;
-            }
-        }
-    }
     return gdi.objects.delete(hgdiobj);
 }
 
