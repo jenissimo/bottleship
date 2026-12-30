@@ -45,8 +45,8 @@ const D3D9_MSAA_RESOLVE_GAP =
 /**
  * Resolve a D3D multisample type to the backend capability contract.
  *
- * D3D8's adapter has a 4x color/depth manager; 2x is deliberately refused
- * because WebGPU has no portable 2-sample attachment. D3D9's attachment manager is available only after the
+ * D3D8's adapter has a 4x color/depth manager, which also serves 2x: WebGPU has no
+ * portable 2-sample attachment. D3D9's attachment manager is available only after the
  * device receives an explicit host adapter probe; this pure policy remains the
  * conservative default used by CheckDeviceMultiSampleType and capability
  * enumeration. Returning sampleCount=1 for rejected requests makes it safe for
@@ -79,15 +79,13 @@ export function resolveDxMsaaPolicy(version: DxMsaaVersion, multiSampleType: num
         };
     }
 
-    // WebGPU's portable multisample attachment set is 1 and 4. Do not advertise
-    // D3D8's legacy 2-sample enum: the old color manager created a 2-sample
-    // texture, which is rejected by WebGPU and loses the whole frame.
-    if (version === 8 && requestedType === D3DMULTISAMPLE_4_SAMPLES) {
+    // WebGPU's portable multisample attachment set is 1 and 4, so two samples get four.
+    if (version === 8 && (requestedType === D3DMULTISAMPLE_2_SAMPLES || requestedType === D3DMULTISAMPLE_4_SAMPLES)) {
         return {
             version,
             requestedType,
             requestedSampleCount,
-            sampleCount: requestedSampleCount,
+            sampleCount: D3DMULTISAMPLE_4_SAMPLES,
             qualityLevels: 1,
             supported: true,
             needsResolve: true,

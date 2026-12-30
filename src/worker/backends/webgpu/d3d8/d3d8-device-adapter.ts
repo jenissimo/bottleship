@@ -1666,8 +1666,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
 
     /**
      * Map a D3DPRESENT_PARAMETERS MultiSampleType to the shared executor only when the
-     * D3D8 policy accepts it. WebGPU has no portable two-sample attachment, so 2x is
-     * refused instead of being silently forwarded to MsaaColorManager/DepthManager.
+     * D3D8 policy accepts it. WebGPU has no portable two-sample attachment, so 2x gets four.
      * The executor folds an accepted count as
      * max(quality.msaa, guest-requested) at the next frame boundary, so a game that asks for
      * back-buffer MSAA gets it even when quality.msaa is 1. NONE/NONMASKABLE/other → 1 keeps

@@ -236,7 +236,7 @@ describe("D3D9 multisample capability", () => {
 
     test("keeps D3D8 on the portable 4x capability contract", () => {
         expect(isDxMultiSampleTypeSupported(8, 0)).toBe(true);
-        expect(isDxMultiSampleTypeSupported(8, 2)).toBe(false);
+        expect(isDxMultiSampleTypeSupported(8, 2)).toBe(true);
         expect(isDxMultiSampleTypeSupported(8, 4)).toBe(true);
         expect(isDxMultiSampleTypeSupported(8, 8)).toBe(false);
     });

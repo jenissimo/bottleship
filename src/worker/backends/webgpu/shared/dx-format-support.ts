@@ -38,7 +38,7 @@ import {
     isD3D9FloatRenderTargetSupported,
     resolveD3D9FloatTexturePolicy,
 } from './float-format-policy';
-import { getD3D9MsaaCapabilityContract } from '../d3d9/multisample';
+import { d3d9MsaaSampleCount, getD3D9MsaaCapabilityContract } from '../d3d9/multisample';
 import { capabilityGeneration } from './capability-generation';
 import { Logger, LogCategory } from '../../../core/logger';
 
@@ -857,9 +857,9 @@ function computeDxDeviceMultiSampleType(
     // The static policy's public default stays NONE-only for D3D9. An explicit host
     // contract is the sole opt-in that may expose 2x/4x, and it is also what the device
     // and attachment cache use at runtime — so the query must consult the same seam.
-    const type = multiSampleType >>> 0;
-    if (version === 9 && (type === 2 || type === 4)
-        && getD3D9MsaaCapabilityContract()?.supportsSampleCount(type) === true) {
+    const samples = d3d9MsaaSampleCount(multiSampleType);
+    if (version === 9 && samples !== null
+        && getD3D9MsaaCapabilityContract()?.supportsSampleCount(samples) === true) {
         return D3D_OK;
     }
     return D3DERR_NOTAVAILABLE;
