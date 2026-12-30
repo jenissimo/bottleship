@@ -18,7 +18,7 @@ import {
     GR_BUFFER_FRONTBUFFER,
     GR_ORIGIN_UPPER_LEFT,
 } from "./constants";
-import { GlideContext, applySstBoardDefaults } from "./context";
+import { GlideContext, applySstBoardDefaults, clearTextureMemory } from "./context";
 import { GlidePresenter } from "./presenter";
 import { GrHwConfigurationView } from "./structs";
 import { destroyLfbSurfaces, revokeAllLfbLeases, validateAllLfbCanaries } from "./lfb";
@@ -93,10 +93,7 @@ export function createHardwareExports(context: GlideContext): Record<string, Thu
             context.executor = null;
             context.stream.reset();
             context.nextTextureHandle = 1;
-            for (const tmu of context.tmus) {
-                tmu.texturesByAddress.clear();
-                tmu.currentAddress = 0;
-            }
+            clearTextureMemory(context);
             context.diagnostics.push("shutdown", "grGlideShutdown");
             return 0;
         },
@@ -243,6 +240,15 @@ export function createHardwareExports(context: GlideContext): Record<string, Thu
         "_grSstControl@4": () => FXTRUE,
 
         "_grSstPerformSelfTest@0": () => FXTRUE,
+
+        // GrSstPerfStats_t: pixelsIn, chromaFail, zFuncFail, aFuncFail, pixelsOut. The renderer counts
+        // no pixels, so the counters stay where grSstResetPerfStats puts them.
+        "_grSstPerfStats@4": (_ctx, _mem, args) => {
+            const ptr = args[0] >>> 0;
+            if (ptr) Mem.writeBytes(ptr, new Uint8Array(5 * 4));
+            return 0;
+        },
+        "_grSstResetPerfStats@0": () => 0,
 
         "_grSstQueryMemory@8": (_ctx, _mem, args) => {
             const fbRamPtr = args[0] >>> 0;

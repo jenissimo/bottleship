@@ -20,33 +20,38 @@ export type GlideTextureRecord = {
     handle: number;
     tmu: number;
     startAddress: number;
-    dataPtr: number;
     width: number;
     height: number;
     format: number;
+    /** How much texture memory all its levels take. */
     bytes: number;
     /** GrTexInfo as the guest declared it — the only record of what we were TOLD the
      *  texture is, as opposed to what we decided its dimensions are. */
     smallLod: number;
     largeLod: number;
     aspectRatio: number;
-    /** grTexDownloadMipMap's GR_MIPMAPLEVELMASK_* (which LODs the download carries). */
+    /** GR_MIPMAPLEVELMASK_*: which of the levels this TMU holds. */
     evenOdd: number;
+    /** Which palette or NCC table it was decoded with (GlideTMUState.paletteKey, nccKeys). */
+    tables: number;
+    /** 0: not on the GPU. */
     uploadedAt: number;
+    /** The last frame that drew with it. */
     lastUsedFrame: number;
-    /**
-     * Copy of the guest bytes this texture was decoded FROM, kept for diagnostics.
-     * `dataPtr` is a guest scratch buffer the title reuses, so re-reading it later
-     * decodes SOME OTHER texture and the dump lies without saying so. Bounded by
-     * the TMU memory these records mirror.
-     */
-    sourceBytes: Uint8Array | null;
+    /** Texture memory has changed under it since it was decoded. */
+    stale: boolean;
 };
+
+/** What grTexSource selected: where a mipmap lies in texture memory and how to read it. */
+export type GlideTextureSource = Pick<GlideTextureRecord,
+    "startAddress" | "smallLod" | "largeLod" | "aspectRatio" | "format" | "evenOdd">;
 
 export type GlideTMUState = {
     minAddress: number;
     maxAddress: number;
-    currentAddress: number;
+    /** Texture memory, from the first download on. */
+    memory: Uint8Array | null;
+    source: GlideTextureSource | null;
     clampS: number;
     clampT: number;
     minFilter: number;
@@ -56,14 +61,18 @@ export type GlideTMUState = {
     combineFunction: number;
     // NCC/YIQ decompression tables (GR_TEXTABLE_NCC0/NCC1) and the active selector.
     nccTables: [DecodedNccTable | null, DecodedNccTable | null];
+    nccKeys: [number, number];
     activeNcc: number;
     multibaseEnabled: boolean;
     baseAddress: number;
     detailScale: number;
     detailMax: number;
     detailBias: number;
-    texturesByAddress: Map<number, GlideTextureRecord>;
+    /** What was decoded from each start address: one texture for each declaration, palette and NCC table. */
+    texturesByAddress: Map<number, GlideTextureRecord[]>;
     palette: Uint32Array | null;
+    /** Tells its contents from those of other palettes. */
+    paletteKey: number;
 };
 
 export type GlideLfbSurfaceState = {
@@ -146,7 +155,7 @@ export type GlideDebugInfo = {
         colorFormat: number;
         origin: number;
     };
-    textures: Array<Omit<GlideTextureRecord, "sourceBytes"> & { sourceBytes: number }>;
+    textures: GlideTextureRecord[];
     lfbSurfaces: Array<{
         buffer: number;
         address: number;
@@ -268,6 +277,14 @@ export type GlideContext = {
     ffpState: Legacy3DFFPState;
     runtime: GlideRuntimeState;
     tmus: GlideTMUState[];
+    /** The TMU of the last grTexSource: the renderer samples one texture. */
+    sampledTmu: number;
+    /** Texture memory, a table or the source has changed since bindTexture. */
+    textureChanged: boolean;
+    /** The frame bindTexture last ran in. */
+    textureFrame: number;
+    /** GPU textures without a record, each to be deleted once `frame` is over. */
+    retiredTextures: Array<{ handle: number; frame: number }>;
     nextTextureHandle: number;
     lfbSurfaces: Map<number, GlideLfbSurfaceState>;
     activeLfbLock: GlideLfbLockState | null;
@@ -324,7 +341,8 @@ function createDefaultTMUState(): GlideTMUState {
     return {
         minAddress: 0,
         maxAddress: 0,
-        currentAddress: 0,
+        memory: null,
+        source: null,
         clampS: 0,
         clampT: 0,
         minFilter: 0,
@@ -333,6 +351,7 @@ function createDefaultTMUState(): GlideTMUState {
         lodBias: 0,
         combineFunction: 0,
         nccTables: [null, null],
+        nccKeys: [0, 0],
         activeNcc: 0,
         multibaseEnabled: false,
         baseAddress: 0,
@@ -341,6 +360,7 @@ function createDefaultTMUState(): GlideTMUState {
         detailBias: 0,
         texturesByAddress: new Map(),
         palette: null,
+        paletteKey: 0,
     };
 }
 
@@ -382,6 +402,10 @@ export function createGlideContext(process: Process): GlideContext {
         ffpState: new Legacy3DFFPState(),
         runtime: createDefaultRuntimeState(),
         tmus,
+        sampledTmu: 0,
+        textureChanged: true,
+        textureFrame: -1,
+        retiredTextures: [],
         nextTextureHandle: 1,
         lfbSurfaces: new Map(),
         activeLfbLock: null,
@@ -473,8 +497,8 @@ export function resetGlideContextRuntime(context: GlideContext): void {
     context.apiState.lastHintMask = 0;
     context.apiState.lastGuColorCombineFunction = 0;
 
+    clearTextureMemory(context);
     for (const tmu of context.tmus) {
-        tmu.currentAddress = 0;
         tmu.clampS = 0;
         tmu.clampT = 0;
         tmu.minFilter = 0;
@@ -482,14 +506,22 @@ export function resetGlideContextRuntime(context: GlideContext): void {
         tmu.mipMapMode = 0;
         tmu.lodBias = 0;
         tmu.combineFunction = 0;
-        tmu.nccTables[0] = null;
-        tmu.nccTables[1] = null;
         tmu.activeNcc = 0;
         tmu.multibaseEnabled = false;
         tmu.baseAddress = 0;
         tmu.detailScale = 0;
         tmu.detailMax = 0;
         tmu.detailBias = 0;
+    }
+}
+
+/** Forgets all textures and tables. The renderer that holds the GPU textures is gone already. */
+export function clearTextureMemory(context: GlideContext): void {
+    for (const tmu of context.tmus) {
+        tmu.memory = tmu.source = tmu.palette = tmu.nccTables[0] = tmu.nccTables[1] = null;
+        tmu.paletteKey = tmu.nccKeys[0] = tmu.nccKeys[1] = 0;
         tmu.texturesByAddress.clear();
     }
+    context.retiredTextures.length = 0;
+    context.textureChanged = true;
 }

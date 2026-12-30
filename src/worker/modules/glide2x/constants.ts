@@ -8,7 +8,11 @@ export const GLIDE_DEFAULT_HEIGHT = 480;
 
 export const GLIDE_MAX_SSTS = 1;
 export const GLIDE_FBRAM_MB = 4;
-export const GLIDE_TMU_COUNT = 2;
+/** glide.h GLIDE_NUM_TMU: how many the structures have room for. The board has GLIDE_TMU_COUNT. */
+export const GLIDE_NUM_TMU = 2;
+/** One, as on the retail boards. The renderer samples one texture for each triangle, and a title
+ *  that is told of a second unit puts its light maps there instead of drawing them in a second pass. */
+export const GLIDE_TMU_COUNT = 1;
 export const GLIDE_TMU_MEMORY_BYTES = 4 * 1024 * 1024;
 /** Silicon revisions reported in GrVoodooConfig_t / GrTMUConfig_t. Retail Voodoo
  *  Graphics: FBI rev 2, TREX rev 1 — 0 is the prototype stepping some titles reject. */
@@ -86,7 +90,7 @@ export const GR_STWHINT_W_DIFF_FBI = 1 << 0;
 export const GR_STWHINT_W_DIFF_TMU0 = 1 << 1;
 export const GR_STWHINT_ST_DIFF_TMU0 = 1 << 2;
 
-export const GR_VERTEX_SIZE = 0x24 + (GLIDE_TMU_COUNT * 0x0c);
+export const GR_VERTEX_SIZE = 0x24 + (GLIDE_NUM_TMU * 0x0c);
 
 export const GR_BUFFER_FRONTBUFFER = 0;
 export const GR_BUFFER_BACKBUFFER = 1;

@@ -425,7 +425,7 @@ export class HarnessChain {
     glideFrame(opts?: { timeoutMs?: number; maxDraws?: number; vertices?: boolean }): this { return this.push("glideFrame", [opts]); }
     /** Every texture resident in a TMU, with its handle, address, size and format. */
     glideTextures(opts?: { onlyActive?: boolean }): this { return this.push("glideTextures", [opts]); }
-    /** The raw guest bytes a texture was decoded FROM — needs `__glideKeepTexSource`. */
+    /** The bytes of a texture in the format the guest downloaded, out of texture memory. */
     glideTextureBytes(handle: number, count?: number): this { return this.push("glideTextureBytes", [handle, count]); }
     /** The linear frame buffer as a PNG. `syncFromFrame` runs the guest read-lock path,
      *  which is the positive control for LFB read-back: it goes black when the mirror

@@ -9,9 +9,10 @@ import {
     GR_MIPMAPLEVELMASK_EVEN,
     GR_MIPMAPLEVELMASK_ODD,
     parseNccTable,
+    GLIDE_TEXFMT_AP_88,
+    GLIDE_TEXFMT_AYIQ_8422,
     GLIDE_TEXFMT_P_8,
     GLIDE_TEXFMT_YIQ_422,
-    GLIDE_TEXFMT_AYIQ_8422,
 } from "../../backends/webgpu/glide/glide-texture-decoder";
 import {
     decodeGlideTextureToRgba8 as decodeGlideTexture,
@@ -38,8 +39,7 @@ function dwordToFloat(value: number): number {
 }
 
 // glide.h: `#define GR_NULL_MIPMAP_HANDLE ((GrMipMapId_t) -1)`. GrMipMapId_t is an
-// INDEX into gc->mm_table.data, so 0 is a perfectly valid mipmap — the sentinel has
-// to live outside the table, and it does.
+// index, so 0 is a valid mipmap and the sentinel lies outside.
 const GR_NULL_MIPMAP_HANDLE = 0xffffffff;
 
 // GrTexTable_t (grTexDownloadTable / grTexNCCTable)
@@ -47,6 +47,12 @@ const GR_TEXTABLE_NCC0 = 0x0;
 const GR_TEXTABLE_NCC1 = 0x1;
 const GR_TEXTABLE_PALETTE = 0x2;
 const GU_NCC_TABLE_BYTES = 112; // sizeof(GuNccTable)
+
+/** GR_LOD_1: Glide numbers the levels from 256 texels (0) down to one (8). */
+const GR_LOD_1 = 8;
+
+/** How many readings of one mipmap stay. A title that cycles its palette makes one with every step. */
+const MOST_READINGS = 8;
 
 function getTmu(context: GlideContext, chip: number): GlideTMUState | null {
     const idx = chip | 0;
@@ -57,295 +63,242 @@ function getTmu(context: GlideContext, chip: number): GlideTMUState | null {
     return context.tmus[idx];
 }
 
-function estimateTextureMemRequiredBytes(context: GlideContext, evenOdd: number, info: ParsedGrTexInfo): number {
-    // Glide 2.x: largeLod (e.g. 8=256x256) > smallLod (e.g. 0=1x1) numerically
-    const minLod = Math.min(info.smallLod | 0, info.largeLod | 0);
-    const maxLod = Math.max(info.smallLod | 0, info.largeLod | 0);
+function clampLod(lod: number): number {
+    return Math.max(0, Math.min(GR_LOD_1, lod | 0));
+}
+
+/** Bytes of the levels from `first` (the larger picture, the smaller number) to `last` that the mask selects. */
+function levelBytes(first: number, last: number, aspectRatio: number, format: number, evenOdd: number): number {
+    let total = 0;
+    for (let lod = first; lod <= last; lod++) {
+        if (!glideIncludesMipLevel(evenOdd, lod)) continue;
+        const dims = computeTextureDimensions(lod, aspectRatio);
+        total += estimateTextureSizeBytes(dims.width, dims.height, format);
+    }
+    return total;
+}
+
+function textureMemRequired(
+    context: GlideContext, name: string,
+    smallLod: number, largeLod: number, aspectRatio: number, format: number, evenOdd: number,
+): number {
     if (evenOdd !== GR_MIPMAPLEVELMASK_EVEN &&
         evenOdd !== GR_MIPMAPLEVELMASK_ODD &&
         evenOdd !== GR_MIPMAPLEVELMASK_BOTH) {
-        setGlideError(context, 0x3007, `grTexTextureMemRequired: invalid evenOdd mask (${evenOdd})`);
+        setGlideError(context, 0x3007, `${name}: invalid evenOdd mask (${evenOdd})`);
         return 0;
     }
-
-    let total = 0;
-    for (let lod = maxLod; lod >= minLod; lod--) {
-        if (glideIncludesMipLevel(evenOdd, lod)) {
-            const dims = computeTextureDimensions(lod, info.aspectRatio);
-            total += estimateTextureSizeBytes(dims.width, dims.height, info.format);
-        }
-    }
-    // Glide aligns texture memory requirements to 8-byte boundaries.
-    total = (total + 7) & ~7;
-    return total >>> 0;
+    const a = clampLod(smallLod), b = clampLod(largeLod);
+    // A start address has to be a multiple of 8, so the size is one too.
+    return (levelBytes(Math.min(a, b), Math.max(a, b), aspectRatio, format, evenOdd) + 7) & ~7;
 }
 
-function uploadTexture(
-    context: GlideContext,
-    tmuIndex: number,
-    startAddress: number,
-    width: number,
-    height: number,
-    format: number,
-    dataPtr: number,
-    declared?: { smallLod: number; largeLod: number; aspectRatio: number; evenOdd: number },
-): GlideTextureRecord | null {
-    const tmu = getTmu(context, tmuIndex);
-    if (!tmu) return null;
-    const existing = tmu.texturesByAddress.get(startAddress);
-
-    const palette = format === GLIDE_TEXFMT_P_8 ? tmu.palette : null;
-    const isYiq = format === GLIDE_TEXFMT_YIQ_422 || format === GLIDE_TEXFMT_AYIQ_8422;
-    const ncc = isYiq ? (tmu.nccTables[tmu.activeNcc & 1] ?? null) : null;
-    // grTexDownloadMipMap hands us the WHOLE chain the guest selected, largest LOD
-    // first. Decoding only level 0 leaves every minified surface sampling the full-res
-    // texture — the aliasing mipmaps exist to remove.
-    const plan = glideMipLevelPlan(
-        declared?.largeLod ?? -1,
-        declared?.smallLod ?? -1,
-        declared?.evenOdd ?? GR_MIPMAPLEVELMASK_BOTH,
-        declared?.aspectRatio ?? 3,
-        (w, h) => estimateTextureSizeBytes(w, h, format),
-    );
-    const levelPlan = plan.length > 0
-        ? plan
-        : [{ lod: 0, width, height, byteOffset: 0, byteSize: estimateTextureSizeBytes(width, height, format) }];
-
-    // With an ODD level mask the download STARTS at a smaller LOD than largeLod names,
-    // so the resident texture is the plan's first level, not the caller's guess.
-    const baseLevel = levelPlan[0]!;
-    const baseWidth = baseLevel.width;
-    const baseHeight = baseLevel.height;
-
-    const levels: Uint8Array[] = [];
-    let baseBytes: Uint8Array | null = null;
-    for (const level of levelPlan) {
-        const bytes = Mem.readBytes(dataPtr + level.byteOffset, level.byteSize);
-        if (!bytes) break;
-        baseBytes ??= bytes;
-        levels.push(decodeGlideTexture(bytes, 0, level.width, level.height, format, palette, ncc));
+/**
+ * Copies guest bytes into texture memory. Nothing is decoded here: what a download means depends on
+ * the grTexSource, the palette and the NCC table that are in force when a triangle samples it.
+ */
+function store(
+    context: GlideContext, name: string, tmuIndex: number, tmu: GlideTMUState,
+    address: number, dataPtr: number, length: number,
+): boolean {
+    if (address + length > GLIDE_TMU_MEMORY_BYTES) {
+        setGlideError(context, 0x3009, `${name}: 0x${address.toString(16)} + ${length} is past the end of texture memory`);
+        return false;
     }
-    if (levels.length === 0 || !baseBytes) {
-        setGlideError(context, 0x3004, `Texture upload failed: invalid data pointer 0x${dataPtr.toString(16)}`);
-        return null;
+    const bytes = Mem.readBytes(dataPtr, length);
+    if (!bytes) {
+        setGlideError(context, 0x3004, `${name}: invalid data pointer 0x${dataPtr.toString(16)}`);
+        return false;
     }
-
-    // Retaining the undecoded source doubles a texture's resident cost and is only ever
-    // read by glideDumpTexture, so it is opt-in rather than paid by every title.
-    let sourceBytes = existing?.sourceBytes ?? null;
-    if ((globalThis as { __glideKeepTexSource?: boolean }).__glideKeepTexSource) {
-        if (!sourceBytes || sourceBytes.length !== baseBytes.length) {
-            sourceBytes = new Uint8Array(baseBytes.length);
-        }
-        sourceBytes.set(baseBytes);
-    }
-
-    const handle = existing?.handle ?? context.nextTextureHandle++;
-    if (context.executor) {
-        context.executor.uploadTexture(handle, baseWidth, baseHeight, format, levels);
-    }
-
-    // The resident footprint is the WHOLE chain: the overlap walk below compares
-    // extents, and a base-level-only size cannot see a download landing in an
-    // earlier texture's mip tail.
-    const bytes = levelPlan.reduce((n, l) => n + l.byteSize, 0);
-    const record: GlideTextureRecord = {
-        handle,
-        tmu: tmuIndex,
-        startAddress: startAddress >>> 0,
-        dataPtr: dataPtr >>> 0,
-        width: baseWidth,
-        height: baseHeight,
-        format: format | 0,
-        smallLod: declared?.smallLod ?? existing?.smallLod ?? -1,
-        largeLod: declared?.largeLod ?? existing?.largeLod ?? -1,
-        aspectRatio: declared?.aspectRatio ?? existing?.aspectRatio ?? -1,
-        evenOdd: declared?.evenOdd ?? existing?.evenOdd ?? -1,
-        bytes,
-        uploadedAt: context.executor ? performance.now() : 0,
-        lastUsedFrame: context.frameSnapshot.frameId,
-        sourceBytes,
-    };
-
-    // TMU memory is one linear arena the guest allocates by hand. A download that
-    // lands across an EARLIER texture's extent overwrote those bytes on the hardware,
-    // so that texture no longer exists; keeping its record alive means a later
-    // grTexSource at its address serves content the TMU has not held since.
-    const newStart = startAddress >>> 0;
-    const newEnd = newStart + bytes;
-    for (const [addr, other] of tmu.texturesByAddress) {
-        if (addr === newStart) continue;
-        if (addr < newEnd && addr + other.bytes > newStart) {
-            tmu.texturesByAddress.delete(addr);
-            context.executor?.deleteTexture(other.handle);
-            context.diagnostics.push(
-                "texevict",
-                `tmu=${tmuIndex} addr=0x${addr.toString(16)} overwritten by 0x${newStart.toString(16)}`,
-            );
+    (tmu.memory ??= new Uint8Array(GLIDE_TMU_MEMORY_BYTES)).set(bytes, address);
+    const end = address + length;
+    for (const readings of tmu.texturesByAddress.values()) {
+        for (const texture of readings) {
+            if (texture.startAddress < end && texture.startAddress + texture.bytes > address) texture.stale = true;
         }
     }
-
-    tmu.texturesByAddress.set(newStart, record);
+    context.textureChanged = true;
     context.frameSnapshot.texDownloads++;
-    context.frameSnapshot.frameCounters.uploads++;
-    context.frameSnapshot.frameCounters.textureBytes += bytes;
-    context.diagnostics.push("texdownload", `tmu=${tmuIndex} addr=0x${startAddress.toString(16)} ${baseWidth}x${baseHeight} fmt=${format}`);
-    return record;
+    context.diagnostics.push("texdownload", `${name} tmu=${tmuIndex} addr=0x${address.toString(16)} ${length} bytes`);
+    return true;
 }
 
-/**
- * `capturedInfo` is the GrTexInfo the WBUF trampoline copied into the ring at CALL time;
- * `infoPtr` is the guest pointer, read only when there is no capture. Real grTexSource
- * (gtex.c) reads nothing but smallLod/largeLod/aspectRatio/format out of the struct — it
- * never touches `info->data`, because the texels reached the TMU at grTexDownloadMipMap
- * time. Our upload-on-miss is emulation slack for a title that sources an address it never
- * downloaded to, which on real hardware samples whatever the TMU happened to hold.
- */
-function ensureTextureForSource(
-    context: GlideContext,
-    tmuIndex: number,
-    startAddress: number,
-    evenOdd: number,
-    infoPtr: number,
-    capturedInfo: ParsedGrTexInfo | null,
-): GlideTextureRecord | null {
+/** Rows `start` to `end` of one level; `dataPtr` is the first of these rows, not of the level. */
+function downloadRows(
+    context: GlideContext, name: string, args: ArrayLike<number>, start: number, end: number,
+): void {
+    const tmuIndex = args[0]! | 0;
     const tmu = getTmu(context, tmuIndex);
-    if (!tmu) return null;
-    const cached = tmu.texturesByAddress.get(startAddress >>> 0);
-    if (cached) {
-        if (context.executor && cached.uploadedAt === 0) {
-            return uploadTexture(
-                context,
-                tmuIndex,
-                cached.startAddress,
-                cached.width,
-                cached.height,
-                cached.format,
-                cached.dataPtr,
-                {
-                    smallLod: cached.smallLod,
-                    largeLod: cached.largeLod,
-                    aspectRatio: cached.aspectRatio,
-                    evenOdd: cached.evenOdd,
-                },
-            );
-        }
-        return cached;
+    if (!tmu) return;
+    const lod = clampLod(args[2]!), largeLod = clampLod(args[3]!);
+    const aspectRatio = args[4]! | 0, format = args[5]! | 0, evenOdd = args[6]! | 0;
+    // The two halves of a mipmap split over two TMUs are downloaded with the same calls.
+    if (!glideIncludesMipLevel(evenOdd, lod)) return;
+    const dims = computeTextureDimensions(lod, aspectRatio);
+    const last = Math.min(end, dims.height - 1);
+    if (start < 0 || start > last) {
+        setGlideError(context, 0x300a, `${name}: no rows ${start} to ${end} in a level of ${dims.width}x${dims.height}`);
+        return;
     }
-    if (!capturedInfo && !infoPtr) return null;
-
-    const info = capturedInfo ?? texInfoView.setPtr(infoPtr >>> 0).read();
-    if (!info) {
-        setGlideError(context, 0x3002, "grTexSource: invalid GrTexInfo pointer");
-        return null;
-    }
-
-    const dims = computeTextureDimensions(info.largeLod, info.aspectRatio);
-    return uploadTexture(
-        context,
-        tmuIndex,
-        startAddress,
-        dims.width,
-        dims.height,
-        info.format,
-        info.data,
-        { smallLod: info.smallLod, largeLod: info.largeLod, aspectRatio: info.aspectRatio, evenOdd },
-    );
+    const rowBytes = estimateTextureSizeBytes(dims.width, 1, format);
+    const address = (args[1]! >>> 0) + levelBytes(largeLod, lod - 1, aspectRatio, format, evenOdd) + start * rowBytes;
+    store(context, name, tmuIndex, tmu, address, args[7]! >>> 0, (last - start + 1) * rowBytes);
 }
 
-/** Reused across calls — guTexSource is a per-draw call and the result is read and
- *  dropped by the caller. Returning a fresh object per call is what put ~120 short-lived
- *  objects on the hot path for every one of them. */
-const guMmidResult: { tmuIndex: number; texture: GlideTextureRecord | null } = { tmuIndex: 0, texture: null };
+/** Tells the contents of two tables apart, in 53 bits. */
+function contentKey(words: Uint32Array): number {
+    let a = 0x811c9dc5, b = 0x9e3779b9;
+    for (let i = 0; i < words.length; i++) {
+        a = Math.imul(a ^ words[i]!, 0x01000193); a ^= a >>> 15;
+        b = Math.imul((b + words[i]!) | 0, 0x85ebca6b); b ^= b >>> 13;
+    }
+    return (a >>> 0) * 0x200000 + (b >>> 11);
+}
 
-/**
- * How guTexSource's mmid actually resolved. The keyed lookup is the whole point of this
- * function's shape, and nothing outside could tell whether it HITS — a fallback walk on
- * every call would look identical from the caller and cost O(textures) plus a sort.
- * Surfaced by the `glideState` harness verb (FAST-PATH LEDGER RULE).
- */
-export const guMmidResolveStats = { nullHandle: 0, keyed: 0, ordinalFallback: 0, recentFallback: 0, miss: 0 };
-
-function resolveTextureByGuMmid(
-    context: GlideContext,
-    mmid: number,
-): { tmuIndex: number; texture: GlideTextureRecord } | null {
-    // A guTex* mmid is normally the TMU address the texture was downloaded to, and
-    // texturesByAddress is keyed by exactly that — so the common case is a Map hit per
-    // TMU, not a walk. It used to materialise every resident texture into two arrays and
-    // sort them on EVERY call (~120 allocations plus a sort, thousands of objects a
-    // frame): O(textures) work and garbage for what the key already answers in O(TMUs).
-    const key = mmid >>> 0;
-    let bestTmu = -1;
-    let best: GlideTextureRecord | null = null;
-    for (let tmuIndex = 0; tmuIndex < context.tmus.length; tmuIndex++) {
-        const hit = context.tmus[tmuIndex]?.texturesByAddress.get(key);
-        // One record per address per TMU, so at most one candidate each: the tie between
-        // TMUs still goes to the most recently uploaded, as before.
-        if (hit && (!best || hit.uploadedAt > best.uploadedAt)) {
-            best = hit;
-            bestTmu = tmuIndex;
+function downloadTable(
+    context: GlideContext, tmuIndex: number, type: number, dataPtr: number, start: number, end: number,
+): void {
+    const tmu = getTmu(context, tmuIndex);
+    if (!tmu || !dataPtr) return;
+    if (type === GR_TEXTABLE_NCC0 || type === GR_TEXTABLE_NCC1) {
+        const raw = Mem.readBytes(dataPtr, GU_NCC_TABLE_BYTES)?.slice();
+        if (!raw) return;
+        tmu.nccTables[type] = parseNccTable(raw);
+        tmu.nccKeys[type] = contentKey(new Uint32Array(raw.buffer));
+    } else if (type === GR_TEXTABLE_PALETTE) {
+        if (start < 0 || end > 255 || start > end) {
+            setGlideError(context, 0x300b, `grTexDownloadTable: no palette entries ${start} to ${end}`);
+            return;
         }
+        // The pointer is that of the whole table, also when only a part of it is downloaded.
+        const raw = Mem.readBytes(dataPtr + start * 4, (end - start + 1) * 4);
+        if (!raw) return;
+        const palette = tmu.palette ??= new Uint32Array(256).fill(0xff000000);
+        const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+        // An entry is 0x00RRGGBB; the texel is opaque whatever the top byte holds.
+        for (let i = start; i <= end; i++) palette[i] = (view.getUint32((i - start) * 4, true) | 0xff000000) >>> 0;
+        tmu.paletteKey = contentKey(palette);
     }
-    if (best) {
-        guMmidResolveStats.keyed++;
-        guMmidResult.tmuIndex = bestTmu;
-        guMmidResult.texture = best;
-        return guMmidResult as { tmuIndex: number; texture: GlideTextureRecord };
-    }
+    context.textureChanged = true;
+}
 
-    // Fallbacks only — a title whose mmid is NOT a TMU address. Counting and picking the
-    // newest is one allocation-free pass; only the ordinal branch actually needs the
-    // textures materialised in order, and it is the rarer of the two.
-    let count = 0;
-    let newest: GlideTextureRecord | null = null;
-    let newestTmu = -1;
-    for (let tmuIndex = 0; tmuIndex < context.tmus.length; tmuIndex++) {
-        const tmu = context.tmus[tmuIndex];
-        if (!tmu) continue;
-        for (const texture of tmu.texturesByAddress.values()) {
-            count++;
-            if (!newest || texture.uploadedAt > newest.uploadedAt) {
-                newest = texture;
-                newestTmu = tmuIndex;
+function usesPalette(format: number): boolean {
+    return format === GLIDE_TEXFMT_P_8 || format === GLIDE_TEXFMT_AP_88;
+}
+
+function usesNcc(format: number): boolean {
+    return format === GLIDE_TEXFMT_YIQ_422 || format === GLIDE_TEXFMT_AYIQ_8422;
+}
+
+function decodeLevel(tmu: GlideTMUState, address: number, width: number, height: number, format: number): Uint8Array {
+    return decodeGlideTexture(tmu.memory ??= new Uint8Array(GLIDE_TMU_MEMORY_BYTES), address, width, height, format,
+        usesPalette(format) ? tmu.palette : null, usesNcc(format) ? tmu.nccTables[tmu.activeNcc & 1] ?? null : null);
+}
+
+/** The draws of a frame run after all its uploads, so a texture that the frame has drawn with stays until the next one. */
+function retire(context: GlideContext, texture: GlideTextureRecord): void {
+    if (texture.uploadedAt) context.retiredTextures.push({ handle: texture.handle, frame: texture.lastUsedFrame });
+}
+
+function deleteRetired(context: GlideContext): void {
+    const retired = context.retiredTextures, frameId = context.frameSnapshot.frameId;
+    let kept = 0;
+    for (const texture of retired) {
+        if (texture.frame === frameId) retired[kept++] = texture;
+        else context.executor?.deleteTexture(texture.handle);
+    }
+    retired.length = kept;
+}
+
+/** Reads the mipmap out of texture memory and gives it to the renderer. */
+function upload(context: GlideContext, tmu: GlideTMUState, texture: GlideTextureRecord): void {
+    if (texture.uploadedAt && texture.lastUsedFrame === context.frameSnapshot.frameId) {
+        retire(context, texture);
+        texture.handle = context.nextTextureHandle++;
+    }
+    deleteRetired(context);
+    const { format, startAddress } = texture;
+    const plan = glideMipLevelPlan(texture.largeLod, texture.smallLod, texture.evenOdd, texture.aspectRatio,
+        (w, h) => estimateTextureSizeBytes(w, h, format));
+    const levels = plan.map(level => decodeLevel(tmu, startAddress + level.byteOffset, level.width, level.height, format));
+    // With a mask the largest level that is here may be a smaller one than the declaration names.
+    texture.width = plan[0]?.width ?? 0;
+    texture.height = plan[0]?.height ?? 0;
+    texture.stale = false;
+    if (!context.executor || levels.length === 0) return;
+    context.executor.uploadTexture(texture.handle, texture.width, texture.height, format, levels);
+    texture.uploadedAt = performance.now();
+    context.frameSnapshot.frameCounters.uploads++;
+    context.frameSnapshot.frameCounters.textureBytes += texture.bytes;
+}
+
+/** What the TMU samples with its present source, palette and NCC table. */
+function sampledTexture(context: GlideContext, tmuIndex: number, tmu: GlideTMUState): GlideTextureRecord | null {
+    const source = tmu.source;
+    if (!source) return null;
+    const { startAddress, smallLod, largeLod, aspectRatio, format, evenOdd } = source;
+    const tables = usesPalette(format) ? tmu.paletteKey : usesNcc(format) ? tmu.nccKeys[tmu.activeNcc & 1]! : 0;
+    let readings = tmu.texturesByAddress.get(startAddress);
+    let texture: GlideTextureRecord | null = null, oldest: GlideTextureRecord | null = null;
+    if (readings) {
+        for (const reading of readings) {
+            if (reading.tables === tables && reading.format === format && reading.largeLod === largeLod &&
+                reading.smallLod === smallLod && reading.aspectRatio === aspectRatio && reading.evenOdd === evenOdd) {
+                texture = reading;
+                break;
             }
+            if (!oldest || reading.lastUsedFrame < oldest.lastUsedFrame) oldest = reading;
         }
     }
-    if (!newest) {
-        guMmidResolveStats.miss++;
-        return null;
-    }
+    if (texture && texture.uploadedAt && !texture.stale) return texture;
 
-    // Pragmatic fallback: legacy guTex* code often uses small sequential handles.
-    // If mmid looks like a small positive handle, map it by allocation-like order.
-    if (mmid > 0 && mmid <= count) {
-        guMmidResolveStats.ordinalFallback++;
-        const allTextures: Array<{ tmuIndex: number; texture: GlideTextureRecord }> = [];
-        for (let tmuIndex = 0; tmuIndex < context.tmus.length; tmuIndex++) {
-            const tmu = context.tmus[tmuIndex];
-            if (!tmu) continue;
-            for (const texture of tmu.texturesByAddress.values()) allTextures.push({ tmuIndex, texture });
+    if (!texture) {
+        const bytes = levelBytes(largeLod, smallLod, aspectRatio, format, evenOdd);
+        // A new declaration over overwritten memory: what was here before does not come back.
+        for (const [address, others] of tmu.texturesByAddress) {
+            for (let i = others.length - 1; i >= 0; i--) {
+                const other = others[i]!;
+                if (!other.stale || address >= startAddress + bytes || address + other.bytes <= startAddress) continue;
+                retire(context, other);
+                others.splice(i, 1);
+                if (other === oldest) oldest = null;
+            }
+            if (others.length === 0) tmu.texturesByAddress.delete(address);
         }
-        allTextures.sort((a, b) => {
-            if (a.tmuIndex !== b.tmuIndex) return a.tmuIndex - b.tmuIndex;
-            return (a.texture.startAddress >>> 0) - (b.texture.startAddress >>> 0);
-        });
-        return allTextures[mmid - 1] ?? null;
+        readings = tmu.texturesByAddress.get(startAddress);
+        if (!readings) tmu.texturesByAddress.set(startAddress, readings = []);
+        const reused = readings.length >= MOST_READINGS ? oldest : null;
+        texture = Object.assign(reused ?? {
+            handle: context.nextTextureHandle++, tmu: tmuIndex, startAddress, width: 0, height: 0,
+            uploadedAt: 0, lastUsedFrame: -1, stale: true,
+        }, { format, smallLod, largeLod, aspectRatio, evenOdd, tables, bytes });
+        if (!reused) readings.push(texture);
     }
+    upload(context, tmu, texture);
+    return texture.width > 0 ? texture : null;
+}
 
-    // Last resort: keep rendering with the most recently uploaded texture.
-    guMmidResolveStats.recentFallback++;
-    guMmidResult.tmuIndex = newestTmu;
-    guMmidResult.texture = newest;
-    return guMmidResult as { tmuIndex: number; texture: GlideTextureRecord };
+/** Binds what the current source reads. A draw calls it when texture memory, a table or the source has changed. */
+export function bindTexture(context: GlideContext): void {
+    context.textureChanged = false;
+    context.textureFrame = context.frameSnapshot.frameId;
+    const tmu = context.tmus[context.sampledTmu];
+    const texture = tmu ? sampledTexture(context, context.sampledTmu, tmu) : null;
+    context.ffpState.setTexture(!!texture, texture?.handle ?? 0);
+    if (!texture) return;
+    texture.lastUsedFrame = context.frameSnapshot.frameId;
+    context.frameSnapshot.frameCounters.textureBinds++;
 }
 
 /**
  * The WHOLE of grTexSource, shared verbatim by the OUT-trap handler and the WBUF drain
  * handler. Two copies of this would drift silently — the ring path only runs under load,
- * on whichever half someone edited once — and it is also what makes the two paths update
- * the same ledgers (frameCounters.textureBinds, the diagnostics ring, lastUsedFrame) by
- * construction rather than by a comparison somebody has to remember to run.
+ * on whichever half someone edited once.
+ *
+ * `capturedInfo` is the GrTexInfo the WBUF trampoline copied into the ring at CALL time;
+ * `infoPtr` is the guest pointer, read only when there is no capture. As the real
+ * grTexSource (gtex.c), this never touches `info->data`: the texels reached the TMU with a
+ * download, and an address without one samples what the memory happens to hold.
  */
 export function applyGrTexSource(
     context: GlideContext,
@@ -364,15 +317,22 @@ export function applyGrTexSource(
     }
     const tmu = getTmu(context, tmuIndex);
     if (!tmu) return 0;
-
-    tmu.currentAddress = startAddress >>> 0;
-    const tex = ensureTextureForSource(context, tmuIndex, startAddress, evenOdd, infoPtr, capturedInfo);
-    context.ffpState.setTexture(!!tex, tex?.handle ?? 0);
-    if (tex) {
-        tex.lastUsedFrame = context.frameSnapshot.frameId;
-        context.frameSnapshot.frameCounters.textureBinds++;
+    const info = capturedInfo ?? (infoPtr ? texInfoView.setPtr(infoPtr >>> 0).read() : null);
+    if (!info) {
+        setGlideError(context, 0x3002, "grTexSource: invalid GrTexInfo pointer");
+        return 0;
     }
-    context.diagnostics.push("texsource", `tmu=${tmuIndex} addr=0x${startAddress.toString(16)} handle=${tex?.handle ?? 0}`);
+    const a = clampLod(info.smallLod), b = clampLod(info.largeLod);
+    const source = tmu.source ??= { startAddress: 0, smallLod: 0, largeLod: 0, aspectRatio: 0, format: 0, evenOdd: 0 };
+    source.startAddress = startAddress >>> 0;
+    source.smallLod = Math.max(a, b);
+    source.largeLod = Math.min(a, b);
+    source.aspectRatio = info.aspectRatio;
+    source.format = info.format;
+    source.evenOdd = evenOdd;
+    context.sampledTmu = tmuIndex;
+    context.textureChanged = true;
+    context.diagnostics.push("texsource", "texture memory at ", source.startAddress);
     return 0;
 }
 
@@ -414,44 +374,24 @@ export function createTextureExports(context: GlideContext): Record<string, Thun
                 setGlideError(context, 0x3005, "grTexTextureMemRequired: invalid GrTexInfo");
                 return 0;
             }
-            return estimateTextureMemRequiredBytes(context, evenOdd, info);
+            return textureMemRequired(context, "grTexTextureMemRequired",
+                info.smallLod, info.largeLod, info.aspectRatio, info.format, evenOdd);
         },
+
+        // grTexCalcMemRequired(smallLod, largeLod, aspect, format): both halves of the mipmap.
+        "_grTexCalcMemRequired@16": (_ctx, _mem, args) => textureMemRequired(context, "grTexCalcMemRequired",
+            args[0] | 0, args[1] | 0, args[2] | 0, args[3] | 0, GR_MIPMAPLEVELMASK_BOTH),
 
         "_grTexSource@16": (_ctx, _mem, args) =>
             applyGrTexSource(context, args[0] | 0, args[1] >>> 0, args[2] | 0, args[3] >>> 0, null),
 
         "_guTexSource@4": (_ctx, _mem, args) => {
             const mmid = args[0] >>> 0;
-            // gutex.c guTexSource: `if (mmid == GR_NULL_MIPMAP_HANDLE) return;` — a plain
-            // no-op that leaves the previously sourced mipmap bound. Neither a bind nor a
-            // texture-disable, and cheap: Carmageddon 2 issues nothing else through this
-            // entry point, so every one of these used to fall through to the resolver's
-            // fallback and re-bind whichever texture was uploaded last.
-            if (mmid === GR_NULL_MIPMAP_HANDLE) {
-                guMmidResolveStats.nullHandle++;
-                return 0;
-            }
-            if (shouldLogTexEntry(context)) {
-                Logger.log(LogCategory.SYSTEM, `[Glide] guTexSource mmid=${mmid}`);
-            }
-
-            const resolved = resolveTextureByGuMmid(context, mmid);
-            if (!resolved) {
-                setGlideError(context, 0x3008, `guTexSource: unknown mmid ${mmid}`);
-                return 0;
-            }
-
-            const tmu = getTmu(context, resolved.tmuIndex);
-            if (!tmu) return 0;
-
-            tmu.currentAddress = resolved.texture.startAddress >>> 0;
-            resolved.texture.lastUsedFrame = context.frameSnapshot.frameId;
-            context.ffpState.setTexture(true, resolved.texture.handle);
-            context.frameSnapshot.frameCounters.textureBinds++;
-            context.diagnostics.push(
-                "texsource",
-                `guTexSource(mmid=${mmid}) -> tmu=${resolved.tmuIndex} addr=0x${resolved.texture.startAddress.toString(16)} handle=${resolved.texture.handle}`,
-            );
+            // gutex.c: a null handle leaves the previously sourced mipmap bound. It is neither a bind
+            // nor a texture-disable. Carmageddon 2 calls this function with nothing else.
+            if (mmid === GR_NULL_MIPMAP_HANDLE) return 0;
+            // Ids come from guTexAllocateMemory, which glide2x does not export here.
+            setGlideError(context, 0x3008, `guTexSource: unknown mmid ${mmid}`);
             return 0;
         },
 
@@ -481,80 +421,40 @@ export function createTextureExports(context: GlideContext): Record<string, Thun
                     `aspect=${info.aspectRatio} format=${info.format} dataPtr=0x${info.data.toString(16)}`,
                 );
             }
-            const dims = computeTextureDimensions(info.largeLod, info.aspectRatio);
-            const record = uploadTexture(
-                context,
-                tmuIndex,
-                startAddress,
-                dims.width,
-                dims.height,
-                info.format,
-                info.data,
-                {
-                    smallLod: info.smallLod,
-                    largeLod: info.largeLod,
-                    aspectRatio: info.aspectRatio,
-                    evenOdd: args[2] | 0,
-                },
-            );
-            return record ? FXTRUE : FXFALSE;
+            const tmu = getTmu(context, tmuIndex);
+            if (!tmu) return FXFALSE;
+            const a = clampLod(info.smallLod), b = clampLod(info.largeLod);
+            // The caller's buffer holds the selected levels one after the other, as texture memory does.
+            const bytes = levelBytes(Math.min(a, b), Math.max(a, b), info.aspectRatio, info.format, args[2] | 0);
+            return store(context, "grTexDownloadMipMap", tmuIndex, tmu, startAddress, info.data, bytes) ? FXTRUE : FXFALSE;
+        },
+
+        // (tmu, startAddress, thisLod, largeLod, aspectRatio, format, evenOdd, data)
+        "_grTexDownloadMipMapLevel@32": (_ctx, _mem, args) => {
+            downloadRows(context, "grTexDownloadMipMapLevel", args, 0, Infinity);
+            return 0;
+        },
+
+        // (..., data, start, end)
+        "_grTexDownloadMipMapLevelPartial@40": (_ctx, _mem, args) => {
+            downloadRows(context, "grTexDownloadMipMapLevelPartial", args, args[8] | 0, args[9] | 0);
+            return 0;
         },
 
         "_grTexDownloadTable@12": (_ctx, _mem, args) => {
-            const tmuIndex = args[0] | 0;
-            const tableType = args[1] | 0;
-            const dataPtr = args[2] >>> 0;
             if (shouldLogTexEntry(context)) {
                 Logger.log(
                     LogCategory.SYSTEM,
-                    `[Glide] grTexDownloadTable tmu=${tmuIndex} type=${tableType} dataPtr=0x${dataPtr.toString(16)}`,
+                    `[Glide] grTexDownloadTable tmu=${args[0] | 0} type=${args[1] | 0} dataPtr=0x${(args[2] >>> 0).toString(16)}`,
                 );
             }
-            const tmu = getTmu(context, tmuIndex);
-            if (!tmu) return 0;
+            downloadTable(context, args[0] | 0, args[1] | 0, args[2] >>> 0, 0, 255);
+            return 0;
+        },
 
-            // NCC table downloads (GR_TEXTABLE_NCC0/NCC1) are NOT palettes — parse the
-            // 112-byte GuNccTable so YIQ_422 / AYIQ_8422 textures decode correctly.
-            if (dataPtr && (tableType === GR_TEXTABLE_NCC0 || tableType === GR_TEXTABLE_NCC1)) {
-                const raw = Mem.readBytes(dataPtr, GU_NCC_TABLE_BYTES);
-                if (raw) {
-                    tmu.nccTables[tableType === GR_TEXTABLE_NCC1 ? 1 : 0] = parseNccTable(raw);
-                }
-                return 0;
-            }
-
-            // Palette table (GR_TEXTABLE_PALETTE) for P_8 textures.
-            if (dataPtr && tableType === GR_TEXTABLE_PALETTE) {
-                const raw = Mem.readBytes(dataPtr, 256 * 4);
-                if (raw) {
-                    const palette = new Uint32Array(256);
-                    const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
-                    // Glide palette convention: plain 0x00RRGGBB entries (GR_TEXTABLE_PALETTE).
-                    // Alpha byte is undefined / zero, so force alpha to opaque (0xFF) for each
-                    // entry — otherwise P_8 textures decode with alpha=0 and SRC_ALPHA blend kills them.
-                    for (let i = 0; i < palette.length; i++) {
-                        const entry = dv.getUint32(i * 4, true);
-                        palette[i] = (entry | 0xff000000) >>> 0;
-                    }
-                    tmu.palette = palette;
-                    if (shouldLogTexEntry(context)) {
-                        // Dump 16 entries so we can eyeball the actual color layout
-                        // (Glide ARGB vs DIB-style BGRA palette byte order).
-                        const samples: string[] = [];
-                        for (let i = 0; i < 16; i++) {
-                            const p = palette[i] ?? 0;
-                            samples.push(`[${i}]=0x${p.toString(16).padStart(8, "0")}`);
-                        }
-                        Logger.log(LogCategory.SYSTEM, `[Glide] palette 0..15: ${samples.join(" ")}`);
-                        const samples2: string[] = [];
-                        for (const i of [64, 128, 192, 200, 220, 240, 250, 255]) {
-                            const p = palette[i] ?? 0;
-                            samples2.push(`[${i}]=0x${p.toString(16).padStart(8, "0")}`);
-                        }
-                        Logger.log(LogCategory.SYSTEM, `[Glide] palette spread: ${samples2.join(" ")}`);
-                    }
-                }
-            }
+        // (tmu, type, data, start, end)
+        "_grTexDownloadTablePartial@20": (_ctx, _mem, args) => {
+            downloadTable(context, args[0] | 0, args[1] | 0, args[2] >>> 0, args[3] | 0, args[4] | 0);
             return 0;
         },
 
@@ -608,6 +508,7 @@ export function createTextureExports(context: GlideContext): Record<string, Thun
             const tmu = getTmu(context, args[0] | 0);
             if (!tmu) return 0;
             tmu.activeNcc = (args[1] | 0) === GR_TEXTABLE_NCC1 ? 1 : 0;
+            context.textureChanged = true;
             return 0;
         },
 
@@ -663,21 +564,15 @@ export function createTextureExports(context: GlideContext): Record<string, Thun
     };
 }
 
+/** The bytes of a texture's largest level as they are in texture memory now. Diagnostic only (glideTextureBytes). */
+export function textureMemoryOf(context: GlideContext, texture: GlideTextureRecord): Uint8Array | null {
+    const memory = context.tmus[texture.tmu]?.memory;
+    return memory ? memory.slice(texture.startAddress,
+        texture.startAddress + estimateTextureSizeBytes(texture.width, texture.height, texture.format)) : null;
+}
 
-/**
- * Decode one texture record straight from the guest bytes it was uploaded from,
- * through the same decoder the upload path uses. Diagnostic only (glideDumpTexture).
- */
-export function decodeTextureRecordToRgba(
-    context: GlideContext,
-    record: GlideTextureRecord,
-): Uint8Array | null {
-    const tmu = getTmu(context, record.tmu);
-    if (!tmu) return null;
-    const palette = record.format === GLIDE_TEXFMT_P_8 ? tmu.palette : null;
-    const isYiq = record.format === GLIDE_TEXFMT_YIQ_422 || record.format === GLIDE_TEXFMT_AYIQ_8422;
-    const ncc = isYiq ? (tmu.nccTables[tmu.activeNcc & 1] ?? null) : null;
-    const bytes = record.sourceBytes;
-    if (!bytes) return null;
-    return decodeGlideTexture(bytes, 0, record.width, record.height, record.format, palette, ncc);
+/** The same level as a draw would see it with the present tables. Diagnostic only (glideDumpTexture). */
+export function decodeTextureRecordToRgba(context: GlideContext, texture: GlideTextureRecord): Uint8Array | null {
+    const tmu = context.tmus[texture.tmu];
+    return tmu ? decodeLevel(tmu, texture.startAddress, texture.width, texture.height, texture.format) : null;
 }

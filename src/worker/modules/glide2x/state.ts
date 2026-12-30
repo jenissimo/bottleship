@@ -1,6 +1,7 @@
 import { Mem } from "../../core/memory/mem-accessor";
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { Logger, LogCategory } from "../../core/logger";
+import { fpuPush } from "../../core/fpu-helper";
 import { GlideContext } from "./context";
 import {
     GR_CMP_ALWAYS,
@@ -404,6 +405,12 @@ export function createStateExports(context: GlideContext): Record<string, ThunkI
 
         // gu* are the canonical names games actually import (glideutl.h); the gr*
         // forms above are kept as harmless aliases.
+        // float guFogTableIndexToW(int i): the result is in ST(0).
+        "_guFogTableIndexToW@4": (_ctx, _mem, args) => {
+            fpuPush(context.process.v86, Math.fround(fogTableIndexToW(args[0] | 0)));
+            return 0;
+        },
+
         "_guFogGenerateExp@8": (_ctx, _mem, args) => {
             applyFogTable(context, generateFogTableExp(dwordToFloat(args[1] >>> 0)), args[0] >>> 0);
             return 0;

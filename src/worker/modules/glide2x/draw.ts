@@ -2,6 +2,7 @@ import { Mem } from "../../core/memory/mem-accessor";
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import type { Legacy3DDrawCommand } from "../../backends/webgpu/legacy3d/types";
 import { GlideContext } from "./context";
+import { bindTexture } from "./texture";
 import {
     GR_CMP_ALWAYS,
     GR_VERTEX_SIZE,
@@ -64,10 +65,9 @@ function packRgba(r: number, g: number, b: number, a: number): number {
 // alpha combine references the texture, we skip binding it (the shader's texColor
 // defaults to white and is ignored by the combine).
 function drawUsesTexture(context: GlideContext): boolean {
-    return (
-        context.ffpState.textureEnabled &&
-        combineReferencesTexture(context.runtime.colorCombine, context.runtime.alphaCombine)
-    );
+    if (!combineReferencesTexture(context.runtime.colorCombine, context.runtime.alphaCombine)) return false;
+    if (context.textureChanged || context.textureFrame !== context.frameSnapshot.frameId) bindTexture(context);
+    return context.ffpState.textureEnabled;
 }
 
 // One bulk read of x..oow plus tmuvtx[0] — 12 consecutive floats from GR_VERTEX_X_OFFSET,
@@ -217,8 +217,8 @@ function pushDraw(
     draw.firstVertex = firstVertex;
     draw.vertexCount = vertexCount;
     draw.topology = topology;
-    draw.textureHandle = context.ffpState.textureHandle;
     draw.useTexture = drawUsesTexture(context);
+    draw.textureHandle = context.ffpState.textureHandle;
     draw.blendEnabled = blendEnabled;
     draw.depthTestEnabled = context.ffpState.depthTestEnabled;
     draw.depthWriteEnabled = context.ffpState.depthWriteEnabled;
@@ -357,6 +357,10 @@ export function createDrawExports(context: GlideContext): Record<string, ThunkIm
         },
 
         "_grDrawTriangle@12": (_ctx, _mem, args) =>
+            applyGrDrawTriangle(context, args[0] >>> 0, args[1] >>> 0, args[2] >>> 0, null),
+
+        // It clips to grClipWindow in software; here every draw has that window as its scissor.
+        "_guDrawTriangleWithClip@12": (_ctx, _mem, args) =>
             applyGrDrawTriangle(context, args[0] >>> 0, args[1] >>> 0, args[2] >>> 0, null),
 
         "_grDrawPlanarPolygon@12": (_ctx, _mem, args) => {
