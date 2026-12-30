@@ -56,10 +56,13 @@ export function fill(figures: readonly Figure[], winding: boolean, bounds: Bound
     return rows;
 }
 
-/** Whether a point is in the diamond around the middle of a pixel, which counts for the ends of lines. */
-function inDiamond(x: number, y: number, column: number, row: number): boolean {
+/**
+ * Whether a point is in the diamond around the middle of a pixel, which counts for the ends of lines.
+ * `diagonal` is the sign of the slope of a line that may run along a side of it, and then it has that side below it.
+ */
+function inDiamond(x: number, y: number, column: number, row: number, diagonal: number): boolean {
     const dx = x - column * UNIT, dy = y - row * UNIT, size = Math.abs(dx) + Math.abs(dy);
-    return size < UNIT / 2 || size === UNIT / 2 && (dx === size || dy === size);
+    return size < UNIT / 2 || size === UNIT / 2 && (diagonal ? dy >= 0 && dx * diagonal <= 0 : dx === size || dy === size);
 }
 
 /** Rounds to the nearest pixel, a half to the smaller one. */
@@ -70,13 +73,19 @@ const column = (value: number) => Math.ceil(value / UNIT - 0.5);
  * lines can go on from each other. `pixel` gets the pixels in order with their number.
  */
 function line(x0: number, y0: number, x1: number, y1: number, bounds: Bounds, pixel: (x: number, y: number, index: number) => void): number {
-    const steep = Math.abs(y1 - y0) > Math.abs(x1 - x0);
+    const steep = Math.abs(y1 - y0) > Math.abs(x1 - x0), diagonal = Math.abs(y1 - y0) === Math.abs(x1 - x0) ? Math.sign((x1 - x0) * (y1 - y0)) : 0;
     // From here on `a` is the axis along which every pixel has a step.
     const a0 = steep ? y0 : x0, b0 = steep ? x0 : y0, a1 = steep ? y1 : x1, b1 = steep ? x1 : y1, length = a1 - a0, slope = b1 - b0;
     if (!length) return 0;
-    const inside = (a: number, b: number) => { const ca = column(a), cb = column(b); for (let i = ca; i <= ca + 1; ++i) for (let j = cb; j <= cb + 1; ++j) if (steep ? inDiamond(b, a, j, i) : inDiamond(a, b, i, j)) return i; return undefined; };
+    const inside = (a: number, b: number) => {
+        const near = column(a), across = column(b);
+        for (let i = near; i <= near + 1; ++i)
+            for (let j = across; j <= across + 1; ++j)
+                if (steep ? inDiamond(b, a, j, i, 0) : inDiamond(a, b, i, j, diagonal)) return i;
+        return undefined;
+    };
     const step = Math.sign(length), start = inside(a0, b0), end = inside(a1, b1);
-    let first = start ?? (step > 0 ? Math.ceil(a0 / UNIT) : Math.floor(a0 / UNIT)), last = end ?? (step > 0 ? Math.floor(a1 / UNIT) : Math.ceil(a1 / UNIT)) + step;
+    const first = start ?? (step > 0 ? Math.ceil(a0 / UNIT) : Math.floor(a0 / UNIT)), last = end ?? (step > 0 ? Math.floor(a1 / UNIT) : Math.ceil(a1 / UNIT)) + step;
     const count = Math.max(0, (last - first) * step);
     // What is outside is counted, because the dashes go on there, but not walked through.
     const low = steep ? bounds.top : bounds.left, high = steep ? bounds.bottom : bounds.right;

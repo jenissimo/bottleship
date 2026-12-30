@@ -133,7 +133,10 @@ export function arc(box: Box, frame: Box, x1: number, y1: number, x2: number, y2
 export function angleArc(x: number, y: number, radius: number, start: number, sweep: number): Figure {
     const box = { left: x - radius, top: y - radius, right: x + radius, bottom: y + radius, clockwise: sweep < 0 };
     const curve = new Curve(box), turned = (sweep < 0 ? -start : start) / 90, from = turned - 4 * Math.floor(turned / 4);
-    curve.arc(from, from + Math.abs(sweep) / 90, true);
+    const quarters = Math.abs(sweep) / 90, turns = Math.floor(quarters / 4);
+    // Whole turns come first. Only whether their number is odd shows, when a pixel drawn twice is as it was before.
+    for (let i = turns && 2 - turns % 2; i > 0; --i) curve.arc(from, from + 4, true);
+    if (!turns || quarters % 4) curve.arc(from, from + quarters % 4, true);
     return curve;
 }
 
