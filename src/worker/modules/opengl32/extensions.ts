@@ -4,7 +4,7 @@
  * of it, so a name cannot be there without its functions.
  */
 
-import { ASSEMBLY_FUNCTIONS, OPENGL_FUNCTIONS } from "../../api/openglicd.api";
+import { ASSEMBLY_FUNCTIONS, FRAMEBUFFER_FUNCTIONS, OPENGL_FUNCTIONS } from "../../api/openglicd.api";
 import { GL_MAX_CUBE_MAP_TEXTURE_SIZE, GL_MAX_DRAW_BUFFERS, GL_MAX_TEXTURE_LOD_BIAS } from "./constants";
 
 export const GL_TEXTURE_MAX_ANISOTROPY = 0x84FE;
@@ -17,11 +17,16 @@ interface Extension {
     readonly functions?: string;
     /** What the extension itself adds to these names. */
     readonly suffix?: "ARB" | "EXT";
+    /** Functions that do something else than those of the version, by the names of the extension. */
+    readonly own?: string;
     /** A GL_MAX_* value that tells what it can do. */
     readonly limit?: number;
 }
 
 const SECONDARY_COLOR_FUNCTIONS = ["b", "s", "i", "f", "d", "ub", "us", "ui"].map(type => `glSecondaryColor3${type} glSecondaryColor3${type}v`).join(" ") + " glSecondaryColorPointer";
+
+const FRAMEBUFFER_OBJECT_FUNCTIONS = "glIsRenderbuffer glDeleteRenderbuffers glGenRenderbuffers glRenderbufferStorage glGetRenderbufferParameteriv glIsFramebuffer glDeleteFramebuffers"
+    + " glGenFramebuffers glCheckFramebufferStatus glFramebufferTexture1D glFramebufferTexture2D glFramebufferTexture3D glFramebufferRenderbuffer glGetFramebufferAttachmentParameteriv glGenerateMipmap";
 
 const EXTENSIONS: Readonly<Record<string, Extension>> = {
     GL_ARB_texture_cube_map: { version: 13, limit: GL_MAX_CUBE_MAP_TEXTURE_SIZE },
@@ -45,11 +50,22 @@ const EXTENSIONS: Readonly<Record<string, Extension>> = {
     GL_ARB_texture_border_clamp: { version: 14 },
     GL_ARB_texture_mirrored_repeat: { version: 14 },
     GL_SGIS_generate_mipmap: { version: 14 },
+    GL_ARB_depth_texture: { version: 14 },
+    GL_ARB_shadow: { version: 14 },
+    GL_EXT_shadow_funcs: { version: 15 },
     GL_ARB_draw_buffers: { version: 20, functions: "glDrawBuffers", suffix: "ARB", limit: GL_MAX_DRAW_BUFFERS },
     GL_ARB_texture_non_power_of_two: { version: 20 },
     GL_ARB_texture_swizzle: { version: 21 },
     GL_EXT_texture_swizzle: { version: 21 },
     GL_ARB_half_float_vertex: { version: 30 },
+    GL_ARB_framebuffer_object: {
+        version: 30,
+        functions: `${FRAMEBUFFER_OBJECT_FUNCTIONS} glBindRenderbuffer glBindFramebuffer glRenderbufferStorageMultisample glFramebufferTextureLayer glBlitFramebuffer`,
+    },
+    GL_EXT_framebuffer_object: { version: 30, functions: FRAMEBUFFER_OBJECT_FUNCTIONS, suffix: "EXT", own: Object.values(FRAMEBUFFER_FUNCTIONS).join(" ") },
+    GL_EXT_framebuffer_blit: { version: 30, functions: "glBlitFramebuffer", suffix: "EXT" },
+    GL_EXT_framebuffer_multisample: { version: 30, functions: "glRenderbufferStorageMultisample", suffix: "EXT", limit: 0x8D57 }, // GL_MAX_SAMPLES
+    GL_EXT_packed_depth_stencil: { version: 30 },
     GL_ARB_map_buffer_range: { version: 30, functions: "glMapBufferRange glFlushMappedBufferRange" },
     GL_ARB_vertex_array_object: { version: 30, functions: "glBindVertexArray glDeleteVertexArrays glGenVertexArrays glIsVertexArray" },
     GL_ARB_draw_instanced: { version: 31, functions: "glDrawArraysInstanced glDrawElementsInstanced", suffix: "ARB" },
@@ -72,6 +88,8 @@ const EXTENSIONS: Readonly<Record<string, Extension>> = {
 const VERTEX_PROGRAM = "GL_ARB_vertex_program";
 /** Assembly programs work next to the fixed functions, so the profile decides about them and not the version. A context has both names or none. */
 export const ASSEMBLY_EXTENSIONS = [VERTEX_PROGRAM, "GL_ARB_fragment_program"] as const;
+/** What a fragment program can do besides, in a context with this other extension. */
+export const FRAGMENT_PROGRAM_SHADOW = { name: "GL_ARB_fragment_program_shadow", needs: "GL_ARB_shadow" } as const;
 
 /** Version that brought each function of the driver. @transient(constant, derived from the descriptor table) */
 const FUNCTION_VERSIONS: ReadonlyMap<string, number> = new Map(Object.entries(OPENGL_FUNCTIONS).flatMap(([version, functions]) =>
@@ -88,6 +106,7 @@ const SUFFIXED: ReadonlyMap<string, readonly [extension: string, name: string]> 
     ...Object.values(ASSEMBLY_FUNCTIONS).flatMap(names => names.split(" ")).map(name => [name, [VERTEX_PROGRAM, name]] as const),
     ...Object.entries(EXTENSIONS).flatMap(([extension, content]) =>
         content.suffix ? functionsOf(content).map(name => [name + content.suffix, [extension, name]] as const) : []),
+    ...Object.entries(EXTENSIONS).flatMap(([extension, { own }]) => own?.split(" ").map(name => [name, [extension, name]] as const) ?? []),
 ]);
 
 /** What a context of this version and with these limits names. */

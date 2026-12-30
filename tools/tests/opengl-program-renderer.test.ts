@@ -2,6 +2,8 @@ import { expect, test } from "bun:test";
 import { openglIcdModule } from "../../src/worker/api/openglicd.api";
 import { ProgramRenderer, type BoundTexture } from "../../src/worker/backends/webgpu/opengl/program-renderer";
 import { CMD_I32, CI_TYPE, GLDrawCommandType } from "../../src/worker/modules/opengl32/context";
+import { DEPTH_LAYOUT } from "../../src/worker/modules/opengl32/texel-layout";
+import { createTexture, TextureTarget } from "../../src/worker/modules/opengl32/texture-object";
 import { openGLRig } from "./helpers/opengl-rig";
 import { preserveMemBinding } from "./helpers/scoped-process-state";
 import { useWebGpuFlags } from "./helpers/scoped-globals";
@@ -17,13 +19,13 @@ interface FakeBuffer { label: string; size: number; destroyed: boolean; destroy(
 
 /** A device that notes what is made, and a pass that notes what is set. */
 function makeRenderer() {
-    const made = { buffers: [] as FakeBuffer[], pipelines: [] as GPURenderPipelineDescriptor[], groups: 0, modules: 0 };
+    const made = { buffers: [] as FakeBuffer[], pipelines: [] as GPURenderPipelineDescriptor[], groups: 0, modules: 0, layouts: [] as GPUBindGroupLayoutEntry[][], bound: [] as GPUBindGroupEntry[][] };
     const calls: [string, ...unknown[]][] = [];
     const device = {
         createBuffer: ({ label, size }: GPUBufferDescriptor) => { const buffer: FakeBuffer = { label: label!, size, destroyed: false, destroy() { this.destroyed = true; } }; made.buffers.push(buffer); return buffer; },
         createRenderPipeline: (descriptor: GPURenderPipelineDescriptor) => { made.pipelines.push(descriptor); return { number: made.pipelines.length }; },
-        createBindGroup: () => ({ number: ++made.groups }), createShaderModule: () => { made.modules++; return {}; },
-        createBindGroupLayout: () => ({}), createPipelineLayout: () => ({}), createSampler: () => ({}), createTexture: () => ({ createView: () => ({}) }),
+        createBindGroup: ({ entries }: { entries: GPUBindGroupEntry[] }) => { made.bound.push(entries); return { number: ++made.groups }; }, createShaderModule: () => { made.modules++; return {}; },
+        createBindGroupLayout: ({ entries }: { entries: GPUBindGroupLayoutEntry[] }) => { made.layouts.push(entries); return {}; }, createPipelineLayout: () => ({}), createSampler: () => ({}), createTexture: () => ({ createView: () => ({}) }),
         queue: { writeBuffer: () => {}, writeTexture: () => {} },
     } as unknown as GPUDevice;
     const pass = new Proxy({}, { get: (_, name: string) => (...args: unknown[]) => { calls.push([name, ...args.map(arg => arg instanceof Uint32Array ? [...arg] : arg)]); } }) as GPURenderPassEncoder;
@@ -113,7 +115,7 @@ test("the renderer completes the driver blocks for its target", () => {
 
 test("textures have a group for every combination, until one gets another view", () => {
     const g = makeRenderer();
-    const picture = (): BoundTexture => ({ view: {} as GPUTextureView, sampler: {} as GPUSampler });
+    const picture = (): BoundTexture => ({ view: {} as GPUTextureView, sampler: {} as GPUSampler, compare: null });
     g.textures.set(5, picture()).set(6, picture());
     const use = (id: number): void => { g.call("glBindTexture", 0xDE1, id); g.draw(); };
     use(5); use(6); use(5); use(6);
@@ -129,6 +131,32 @@ test("textures have a group for every combination, until one gets another view",
     use(5);
     g.frame();
     expect(g.made.groups).toBe(before + 1);
+});
+
+test("depth values are read through a layout that does not filter, and what does not fit a sampler is left out", () => {
+    const g = makeRenderer(), picture = (compare: GPUSampler | null): BoundTexture => ({ view: {} as GPUTextureView, sampler: {} as GPUSampler, compare }), color = picture(null), depth = picture({} as GPUSampler);
+    const image = (id: number, layout: typeof DEPTH_LAYOUT | "rgba8unorm"): void => {
+        const texture = createTexture(id, TextureTarget.D2);
+        texture.images = [{ width: 1, height: 1, internalFormat: 4, layout, samples: 0, data: null, dirty: false, version: 1 }];
+        g.ctx.textures.set(id, texture);
+    };
+    image(5, "rgba8unorm");
+    image(6, DEPTH_LAYOUT);
+    g.textures.set(5, color).set(6, depth);
+    /** Kinds of the layouts and what is bound for each draw. */
+    const drawn = (...ids: number[]) => {
+        g.made.layouts.length = g.made.bound.length = 0;
+        for (const id of ids) { g.call("glBindTexture", 0xDE1, id); g.draw(); }
+        g.frame();
+        g.next();
+        const textureLayouts = g.made.layouts.filter(([first]) => first.texture), resources = g.made.bound.filter(entries => entries.every(({ resource }) => !("buffer" in resource)));
+        return [textureLayouts.map(([texture, sampler]) => `${texture.texture!.sampleType} ${sampler.sampler!.type}`), resources.map(entries => entries.map(({ resource }) => resource))];
+    };
+    expect(drawn(5, 6, 5)).toEqual([["float filtering", "unfilterable-float non-filtering"], [[color.view, color.sampler], [depth.view, depth.sampler]]]);
+    g.program("uniform sampler2DShadow picture; out vec4 result; void main() { result = vec4(texture(picture, vec3(0.5))); }");
+    const [layouts, [compared, placeholder]] = drawn(6, 5) as [string[], object[][]];
+    expect(layouts).toEqual(["depth comparison"]);
+    expect([compared[0] === depth.view, compared[1] === depth.compare, placeholder[0] === color.view]).toEqual([true, true, false]);
 });
 
 test("a new pass starts from nothing", () => {

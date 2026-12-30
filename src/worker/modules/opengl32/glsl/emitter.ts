@@ -1004,6 +1004,10 @@ class TextureFunction {
                 : this.call("textureSampleLevel", mode === "level" ? "lod + bias" : "bias");
             this.lines.push(`var c = ${call};`);
         }
+        if (this.type.dim === "2d") {
+            const uv = this.offset ? `uv + vec2f(${this.offsetText}) / vec2f(textureDimensions(${this.texture}))` : "uv";
+            this.lines.push(`if (${this.flag(TEXTURE_FLAG.linearDepth)}) { c = ${this.emitter.helpers.linearDepth()}(${this.texture}, ${this.sampler}, ${uv}); }`);
+        }
         this.border(weight => `c = mix(${this.driver(`tex[${this.slot * 2}]`)}, c, ${weight});`);
         return this.swizzled("c");
     }

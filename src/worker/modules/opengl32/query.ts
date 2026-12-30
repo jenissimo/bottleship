@@ -43,6 +43,7 @@ import {
     GL_OPERAND0_RGB, GL_OPERAND1_RGB, GL_OPERAND2_RGB,
     GL_OPERAND0_ALPHA, GL_OPERAND1_ALPHA, GL_OPERAND2_ALPHA,
     GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER,
+    GL_DEPTH_TEXTURE_MODE, GL_TEXTURE_COMPARE_MODE, GL_TEXTURE_COMPARE_FUNC, GL_TEXTURE_DEPTH_SIZE, GL_TEXTURE_STENCIL_SIZE, GL_TEXTURE_DEPTH_TYPE,
     GL_GENERATE_MIPMAP, GL_TEXTURE_PRIORITY, GL_TEXTURE_BASE_LEVEL, GL_TEXTURE_MAX_LEVEL, GL_TEXTURE_MIN_LOD, GL_TEXTURE_MAX_LOD, GL_TEXTURE_FILTER_CONTROL, GL_TEXTURE_LOD_BIAS, GL_TEXTURE_WRAP_R, GL_TEXTURE_BORDER_COLOR,
     GL_TEXTURE_SWIZZLE_R, GL_TEXTURE_SWIZZLE_A, GL_TEXTURE_SWIZZLE_RGBA,
     GL_TEXTURE_WIDTH, GL_TEXTURE_HEIGHT, GL_TEXTURE_DEPTH, GL_TEXTURE_INTERNAL_FORMAT,
@@ -57,6 +58,7 @@ import { assemblyState } from "./assembly-programs";
 import { GL_CONTEXT_CORE_PROFILE_BIT, capabilitiesOf, extensionsOf, hasAssemblyPrograms, limitOf } from "./capabilities";
 import { blendStencilState } from "./blend-stencil";
 import { colorMaskOf } from "./draw-buffers";
+import { DEPTH, depthStencilOf, STENCIL } from "./depth-pixels";
 import { GL_MAX_TEXTURE_MAX_ANISOTROPY, GL_TEXTURE_MAX_ANISOTROPY } from "./extensions";
 import { framebufferState } from "./framebuffers";
 import { keptColors, keptFloats, keptIntegers } from "./kept-state";
@@ -485,6 +487,9 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
             case GL_TEXTURE_LOD_BIAS: return capabilitiesOf(ctx.offer).version >= 14 ? tex.lodBias : null;
             case GL_TEXTURE_PRIORITY: return tex.priority;
             case GL_GENERATE_MIPMAP: return capabilitiesOf(ctx.offer).version >= 14 ? Number(tex.generateMipmap) : null;
+            case GL_DEPTH_TEXTURE_MODE: return capabilitiesOf(ctx.offer).version >= 14 ? tex.depthMode : null;
+            case GL_TEXTURE_COMPARE_MODE: return capabilitiesOf(ctx.offer).version >= 14 ? tex.compareMode : null;
+            case GL_TEXTURE_COMPARE_FUNC: return capabilitiesOf(ctx.offer).version >= 14 ? tex.compareFunc : null;
             case 0x8067: return 1; // GL_TEXTURE_RESIDENT
             case GL_TEXTURE_MIN_FILTER: return tex.minFilter;
             case GL_TEXTURE_MAG_FILTER: return tex.magFilter;
@@ -530,8 +535,13 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
             // What a level without an image has: one component is the first internal format of all.
             ({ width, height, internalFormat, layout } = image ?? { width: 0, height: 0, internalFormat: 1, layout });
         }
+        const { version } = capabilitiesOf(ctx.offer), parts = version >= 14 && width > 0 ? depthStencilOf(internalFormat) : 0;
         const present = width > 0 && height > 0, base = baseInternalFormat(internalFormat);
+        if (parts && pname >= GL_TEXTURE_RED_SIZE && pname <= GL_TEXTURE_ALPHA_SIZE) return 0;
         switch (pname) {
+            case GL_TEXTURE_DEPTH_SIZE: return version < 14 ? null : parts & DEPTH ? 24 : 0;
+            case GL_TEXTURE_STENCIL_SIZE: return version < 30 ? null : parts & STENCIL ? 8 : 0;
+            case GL_TEXTURE_DEPTH_TYPE: return version < 30 ? null : parts & DEPTH ? 0x8C17 : 0; // GL_UNSIGNED_NORMALIZED
             case GL_TEXTURE_WIDTH: return width;
             case GL_TEXTURE_HEIGHT: return height;
             case GL_TEXTURE_DEPTH: return present ? 1 : 0;

@@ -68,7 +68,7 @@ export function feedOf(executable: GLExecutable): ProgramFeed {
             executable, inputs: inputsOf(program),
             countsVertices: program.vertex.text.includes("@builtin(vertex_index)"),
             writesColor: program.outputs.every(({ scalar }) => scalar === "float"),
-            targets: program.textures.map(({ type: { dim, scalar, shadow } }) => scalar === "float" && !shadow ? TARGETS[dim] ?? null : null), batch: 0, version: 0, offset: 0, driverBatch: 0, driver: -1,
+            targets: program.textures.map(({ type: { dim, scalar } }) => scalar === "float" ? TARGETS[dim] ?? null : null), batch: 0, version: 0, offset: 0, driverBatch: 0, driver: -1,
         };
         feeds.set(executable, feed);
     }

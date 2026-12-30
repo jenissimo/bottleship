@@ -14,7 +14,7 @@ import {
 
 /** Named by the GPU format that takes the texels as they are. */
 export type TexelLayout = "rgba8unorm" | "bc1-rgba-unorm" | "bc2-rgba-unorm" | "bc3-rgba-unorm" | typeof DEPTH_LAYOUT;
-/** Depth and stencil, which only the renderer has: an image with it never has texels here. */
+/** Depth and stencil. Texels of it are the values of depth-pixels.ts, which the renderer has to draw into the image. */
 export const DEPTH_LAYOUT = "depth24plus-stencil8";
 
 /** The layout that texels of a compressed format are kept in. */

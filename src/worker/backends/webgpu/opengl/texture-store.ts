@@ -7,7 +7,8 @@ import { EmulatorConfig } from "../../../core/emulator-config-manager";
 import {
     GL_LINEAR, GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR_MIPMAP_NEAREST, GL_MIRRORED_REPEAT, GL_NEAREST_MIPMAP_LINEAR, GL_REPEAT,
 } from "../../../modules/opengl32/constants";
-import { baseInternalFormat, internalFormatHasAlpha, writeBorder, type BaseFormat } from "../../../modules/opengl32/texture";
+import { depthStencilOf, STENCIL } from "../../../modules/opengl32/depth-pixels";
+import { internalFormatHasAlpha, sampledFormat, writeBorder, type BaseFormat } from "../../../modules/opengl32/texture";
 import { isPatch, type GLTextureChanges, type GLTextureDefinition, type GLTexturePatch } from "../../../modules/opengl32/texture-changes";
 import {
     isRendererOnly, keepTexels, levelsInUse, mipChainOf, parametersOf, placeInChain, sameChain, samplingFlags,
@@ -15,12 +16,16 @@ import {
 } from "../../../modules/opengl32/texture-object";
 import { copySize, DEPTH_LAYOUT, isBlocks, rowBytes, rowCount, unpackTexels, writeRectangle, type TexelLayout } from "../../../modules/opengl32/texel-layout";
 import { readTextureRegion } from "../shared/gpu-readback";
+import { mapCompareFunc } from "./gl-state-map";
+import { OpenGLDepthTexels } from "./opengl-depth-texels";
 import type { ReadbackRect } from "./opengl-readback";
 
 /** What a draw binds. */
 export interface DrawTexture {
     readonly view: GPUTextureView;
     readonly sampler: GPUSampler;
+    /** The sampler for comparisons, null for a texture without depth values. */
+    readonly compare: GPUSampler | null;
     /** The components that its samples have. */
     readonly format: BaseFormat;
     /** samplingFlags of the object. */
@@ -74,7 +79,9 @@ type OpenEncoder = () => GPUCommandEncoder;
 
 /** Copies from a buffer want rows of this length. */
 const patchPitch = (layout: TexelLayout, width: number): number => Math.ceil(rowBytes(layout, width) / 256) * 256;
-const patchBytes = ({ layout, width, height }: Pick<GLTexturePatch, "layout" | "width" | "height">): number => patchPitch(layout, width) * rowCount(layout, height);
+/** Depth values cannot go through a buffer. */
+const patchBytes = ({ layout, width, height }: Pick<GLTexturePatch, "layout" | "width" | "height">): number =>
+    layout === DEPTH_LAYOUT ? 0 : patchPitch(layout, width) * rowCount(layout, height);
 function writePatch({ layout, width, texels }: Pick<GLTexturePatch, "layout" | "width" | "texels">, to: Uint8Array, start: number): void {
     const row = rowBytes(layout, width), pitch = patchPitch(layout, width);
     for (let from = 0; from < texels.length; from += row, start += pitch) to.set(texels.subarray(from, from + row), start);
@@ -94,6 +101,7 @@ export class TextureStore {
     /** What the changes made of the objects so far, null for a deleted one. */
     private readonly changed = new Map<number, GLTextureObject | null>();
     private quality = "";
+    private depthTexels: OpenGLDepthTexels | null = null;
 
     private patchBuffer: GPUBuffer | null = null;
     private patchStaging = new Uint8Array(0);
@@ -193,21 +201,32 @@ export class TextureStore {
         return stored && { stored, images };
     }
 
-    /** RGBA8 of an image, or of a part of it. Null for depth and samples, and for blocks as well: nothing here ever writes those, so the front has them. */
+    /** The texels of an image, or of a part of it. Null for samples, and for blocks as well: nothing here ever writes those, so the front has them. */
     async read(id: number, index: number, part?: ReadbackRect): Promise<Uint8Array | null> {
         const image = this.objectOf(id)?.images[index], holder = image && holderOf(this.stored.get(id), index, image.version);
-        if (!holder || holder.chain.layout !== "rgba8unorm" || image.samples) return null;
-        const region = part ?? { x: 0, y: 0, width: image.width, height: image.height }, { height } = region, { mipLevel } = placeOf(holder, index);
+        if (!holder || isBlocks(holder.chain.layout) || image.samples) return null;
+        const region = part ?? { x: 0, y: 0, width: image.width, height: image.height }, { height } = region, stored = this.imageAt(holder, index, image);
+        const values = holder.chain.layout === DEPTH_LAYOUT ? this.depthValues(stored) : null;
+        const { texture, mipLevel, side: layer } = values ? { texture: values, mipLevel: 0, side: 0 } : stored;
         let texels: Uint8Array | null = null;
-        await readTextureRegion(this.device, {
-            owner: this, texture: holder.texture, region, mipLevel, layer: index % holder.chain.sides,
-            stillCurrent: () => holderOf(this.stored.get(id), index, image.version) === holder,
-        }, (rows, stride, rowBytes) => {
-            texels = new Uint8Array(rowBytes * height);
-            for (let y = 0; y < height; y++) texels.set(rows.subarray(y * stride, y * stride + rowBytes), y * rowBytes);
-            return true;
-        });
+        try {
+            await readTextureRegion(this.device, {
+                owner: this, texture, region, mipLevel, layer, stillCurrent: () => holderOf(this.stored.get(id), index, image.version) === holder,
+            }, (rows, stride, rowBytes) => {
+                texels = new Uint8Array(rowBytes * height);
+                for (let y = 0; y < height; y++) texels.set(rows.subarray(y * stride, y * stride + rowBytes), y * rowBytes);
+                return true;
+            });
+        } finally {
+            values?.destroy();
+        }
         return texels;
+    }
+
+    private depthValues(image: StoredImage): GPUTexture {
+        const encoder = this.device.createCommandEncoder(), values = (this.depthTexels ??= new OpenGLDepthTexels(this.device)).read(encoder, image);
+        this.device.queue.submit([encoder.finish()]);
+        return values;
     }
 
     destroy(): void {
@@ -235,7 +254,7 @@ export class TextureStore {
         for (const [index, image] of object.images.entries()) {
             const at = placeInChain(chain, index, image);
             if (!image || at < 0 || made.includes(index) || this.settle(stored, index, image)) continue;
-            if (image.data) this.upload(stored, index, image, image.data);
+            if (image.data) this.upload(stored, index, image, image.data, open);
             else if (isRendererOnly(image)) this.clear(stored, index, image, open);
             else {
                 incomplete = true;
@@ -246,11 +265,12 @@ export class TextureStore {
         }
         const levels = levelsInUse(object, chain);
         stored.seen = incomplete ? 0 : object.version;
-        const border = new Float32Array(4);
+        const border = new Float32Array(4), hasDepth = chain.layout === DEPTH_LAYOUT;
         if (levels) writeBorder(object, border, 0);
         stored.bound = levels && {
-            view: this.view(stored, levels.base, levels.count), sampler: this.sampler(object),
-            format: baseInternalFormat(object.images[object.baseLevel * chain.sides]!.internalFormat), flags: samplingFlags(object),
+            view: this.view(stored, levels.base, levels.count),
+            sampler: this.sampler(object, hasDepth), compare: hasDepth ? this.sampler(object, false, mapCompareFunc(object.compareFunc)) : null,
+            format: sampledFormat(object), flags: samplingFlags(object),
             border, lodBias: object.lodBias,
             from: (chain.first + levels.base) * chain.sides, to: (chain.first + levels.base + levels.count) * chain.sides,
         };
@@ -269,9 +289,21 @@ export class TextureStore {
         if (!open) this.device.queue.submit([encoder.finish()]);
     }
 
-    private upload(stored: StoredTexture, index: number, { layout, width, height, internalFormat }: GLTextureImage, data: Uint8Array): void {
-        const { layout: wanted } = stored.chain, texels = layout === wanted ? data : unpackTexels(data, width, height, internalFormat);
+    private upload(stored: StoredTexture, index: number, image: GLTextureImage, data: Uint8Array, open?: OpenEncoder): void {
+        const { layout, width, height, internalFormat } = image, { layout: wanted } = stored.chain;
+        if (layout === DEPTH_LAYOUT) {
+            this.writeDepth(stored, index, image, data, 0, 0, width, height, open);
+            return;
+        }
+        const texels = layout === wanted ? data : unpackTexels(data, width, height, internalFormat);
         this.device.queue.writeTexture(placeOf(stored, index), texels as Uint8Array<ArrayBuffer>, { bytesPerRow: rowBytes(wanted, width) }, copySize(wanted, width, height));
+    }
+
+    private writeDepth(stored: StoredTexture, index: number, image: GLTextureImage, values: Uint8Array, x: number, y: number, width: number, height: number, open?: OpenEncoder): void {
+        const encoder = open ? open() : this.device.createCommandEncoder(), hasStencil = (depthStencilOf(image.internalFormat) & STENCIL) !== 0;
+        this.depthTexels ??= new OpenGLDepthTexels(this.device);
+        this.replaced.push(this.depthTexels.write(encoder, this.imageAt(stored, index, image), values, hasStencil, x, y, width, height));
+        if (!open) this.device.queue.submit([encoder.finish()]);
     }
 
     /** Whether the GPU has the image. Its texels are then not needed any more, unless the GPU has them in another layout. */
@@ -344,8 +376,11 @@ export class TextureStore {
         images[index] = { ...image, version };
         if (holder) {
             const { layout: wanted } = holder.chain, { width: across, height: down } = copySize(wanted, width, height);
-            const source = wanted === layout ? { buffer: this.patchBuffer!, offset } : { buffer: this.unpacked(patch, image.internalFormat) };
-            open().copyBufferToTexture({ ...source, bytesPerRow: patchPitch(wanted, width) }, placeOf(holder, index, x, y), { width: across, height: down });
+            if (layout === DEPTH_LAYOUT) this.writeDepth(holder, index, image, texels, x, y, width, height, open);
+            else {
+                const source = wanted === layout ? { buffer: this.patchBuffer!, offset } : { buffer: this.unpacked(patch, image.internalFormat) };
+                open().copyBufferToTexture({ ...source, bytesPerRow: patchPitch(wanted, width) }, placeOf(holder, index, x, y), { width: across, height: down });
+            }
             holder.versions[index - holder.chain.first * holder.chain.sides] = version;
             // Not while other images are missing.
             if (stored!.seen) stored!.seen = version;
@@ -384,39 +419,41 @@ export class TextureStore {
         if (!size) return;
         let to = 0;
         for (const patch of patches) {
-            writePatch(patch, this.patchStaging, to);
+            if (patch.layout !== DEPTH_LAYOUT) writePatch(patch, this.patchStaging, to);
             to += patchBytes(patch);
         }
         this.device.queue.writeBuffer(this.patchBuffer!, 0, this.patchStaging, 0, size);
     }
 
     /** All sides for a draw, or one to write to. */
-    private view({ chain: { sides }, views, texture }: StoredTexture, baseMipLevel: number, mipLevelCount: number, side = -1): GPUTextureView {
+    private view({ chain: { sides, layout }, views, texture }: StoredTexture, baseMipLevel: number, mipLevelCount: number, side = -1): GPUTextureView {
         const name = ((side + 1) * 32 + baseMipLevel) * 32 + mipLevelCount;
         let view = views.get(name);
         if (!view) {
             const cube = sides > 1 && side < 0;
             views.set(name, view = texture.createView({
                 dimension: cube ? "cube" : "2d", baseMipLevel, mipLevelCount, baseArrayLayer: Math.max(0, side), arrayLayerCount: cube ? sides : 1,
+                aspect: layout === DEPTH_LAYOUT && side < 0 ? "depth-only" : "all",
             }));
         }
         return view;
     }
 
-    private sampler({ wrapS, wrapT, minFilter, magFilter, maxAnisotropy, minLod, maxLod }: GLTextureParameters): GPUSampler {
-        let min = filterOf(minFilter), mag = filterOf(magFilter), mipmap: GPUFilterMode =
-            minFilter === GL_NEAREST_MIPMAP_LINEAR || minFilter === GL_LINEAR_MIPMAP_LINEAR ? "linear" : "nearest";
+    /** The GPU filters depth values only for a sampler with `compare`; another one has to be `nearest` for them. */
+    private sampler({ wrapS, wrapT, minFilter, magFilter, maxAnisotropy, minLod, maxLod }: GLTextureParameters, nearest: boolean, compare?: GPUCompareFunction): GPUSampler {
+        let min: GPUFilterMode = nearest ? "nearest" : filterOf(minFilter), mag: GPUFilterMode = nearest ? "nearest" : filterOf(magFilter), mipmap: GPUFilterMode =
+            !nearest && (minFilter === GL_NEAREST_MIPMAP_LINEAR || minFilter === GL_LINEAR_MIPMAP_LINEAR) ? "linear" : "nearest";
         // Quality settings, by the policy of the DirectDraw sampler: point sampling stays as it is, and
         // anisotropy needs linear filters.
         const { anisotropy, forceTrilinear } = EmulatorConfig.getInstance().quality;
-        const point = min === "nearest" || mag === "nearest";
+        const point = min === "nearest" || mag === "nearest" || compare !== undefined;
         const samples = point ? 1 : Math.min(16, Math.max(1, anisotropy, Math.floor(maxAnisotropy)));
         if (forceTrilinear && !point) mipmap = "linear";
         if (samples > 1) min = mag = mipmap = "linear";
         const lodMinClamp = Math.max(0, minLod), lodMaxClamp = Math.max(lodMinClamp, maxLod);
         const description: GPUSamplerDescriptor = {
             addressModeU: addressOf(wrapS), addressModeV: addressOf(wrapT), minFilter: min, magFilter: mag, mipmapFilter: mipmap,
-            maxAnisotropy: samples, lodMinClamp, lodMaxClamp,
+            maxAnisotropy: samples, lodMinClamp, lodMaxClamp, ...(compare && { compare }),
         };
         const name = Object.values(description).join("|");
         let sampler = this.samplers.get(name);

@@ -30,19 +30,19 @@ interface NumberType {
 }
 /** What 255 is multiplied by to be the largest number of 16 and 32 bits. */
 const [WIDE16, WIDE32] = [0x101, 0x1010101];
-const NUMBERS: Readonly<Record<number, NumberType>> = {
-    [GL_UNSIGNED_BYTE]: { size: 1, read: (view, at) => view.getUint8(at), write: (view, at, value) => view.setUint8(at, value) },
+export const NUMBERS: Readonly<Record<number, NumberType>> = {
+    [GL_UNSIGNED_BYTE]: { size: 1, read: (view, at) => view.getUint8(at), write: (view, at, value) => view.setUint8(at, Math.round(value)) },
     [GL_BYTE]: { size: 1, read: (view, at) => 2 * view.getInt8(at) + 1, write: (view, at, value) => view.setInt8(at, Math.round((value - 1) / 2)) },
-    [GL_UNSIGNED_SHORT]: { size: 2, read: (view, at, little) => view.getUint16(at, little) / WIDE16, write: (view, at, value, little) => view.setUint16(at, value * WIDE16, little) },
+    [GL_UNSIGNED_SHORT]: { size: 2, read: (view, at, little) => view.getUint16(at, little) / WIDE16, write: (view, at, value, little) => view.setUint16(at, Math.round(value * WIDE16), little) },
     [GL_SHORT]: { size: 2, read: (view, at, little) => (2 * view.getInt16(at, little) + 1) / WIDE16, write: (view, at, value, little) => view.setInt16(at, Math.round((value * WIDE16 - 1) / 2), little) },
-    [GL_UNSIGNED_INT]: { size: 4, read: (view, at, little) => view.getUint32(at, little) / WIDE32, write: (view, at, value, little) => view.setUint32(at, value * WIDE32, little) },
+    [GL_UNSIGNED_INT]: { size: 4, read: (view, at, little) => view.getUint32(at, little) / WIDE32, write: (view, at, value, little) => view.setUint32(at, Math.round(value * WIDE32), little) },
     [GL_INT]: { size: 4, read: (view, at, little) => (2 * view.getInt32(at, little) + 1) / WIDE32, write: (view, at, value, little) => view.setInt32(at, Math.round((value * WIDE32 - 1) / 2), little) },
     [GL_FLOAT]: { size: 4, read: (view, at, little) => view.getFloat32(at, little) * 255, write: (view, at, value, little) => view.setFloat32(at, value / 255, little) },
     [GL_HALF_FLOAT]: {
         size: 2, read: (view, at, little) => halfToFloat(view.getUint16(at, little)) * 255,
         write: (view, at, value, little) => {
-            const exponent = value ? Math.floor(Math.log2(value / 255)) : -15;
-            view.setUint16(at, (exponent + 15 << 10) + (value ? Math.round((value / 255 / 2 ** exponent - 1) * 1024) : 0), little);
+            const exponent = Math.max(-14, Math.floor(Math.log2(value / 255)));
+            view.setUint16(at, (exponent + 14 << 10) + Math.round(value / 255 / 2 ** exponent * 1024), little);
         },
     },
 };
@@ -125,9 +125,11 @@ export interface PixelLayout {
     readonly end: number;
 }
 
+/** Bytes of a pixel with depth and stencil: GL_UNSIGNED_INT_24_8, GL_FLOAT_32_UNSIGNED_INT_24_8_REV. */
+const DEPTH_STENCIL_SIZES: Readonly<Record<number, number>> = { 0x84FA: 4, 0x8DAD: 8 };
 /** The bytes that GL_UNPACK_SWAP_BYTES turns around. */
-export const numberSize = (type: number): number => (PACKED[type] ?? NUMBERS[type]).size;
-export const pixelSize = (format: number, type: number): number => PACKED[type]?.size ?? NUMBERS[type].size * componentCount(format);
+export const numberSize = (type: number): number => DEPTH_STENCIL_SIZES[type] ? 4 : (PACKED[type] ?? NUMBERS[type]).size;
+export const pixelSize = (format: number, type: number): number => DEPTH_STENCIL_SIZES[type] ?? PACKED[type]?.size ?? NUMBERS[type].size * componentCount(format);
 
 export function pixelLayout(width: number, height: number, format: number, type: number, { alignment, rowLength, skipPixels, skipRows }: PixelStore): PixelLayout {
     const size = pixelSize(format, type);
