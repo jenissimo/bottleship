@@ -117,7 +117,7 @@ export function boundsOf({ width, height, clip }: DrawingContext): Bounds {
 const intersection = (a: Bounds, b: Bounds): Bounds =>
     ({ left: Math.max(a.left, b.left), top: Math.max(a.top, b.top), right: Math.min(a.right, b.right), bottom: Math.min(a.bottom, b.bottom) });
 
-function boxAround(area: readonly number[]): Bounds {
+export function boxAround(area: readonly number[]): Bounds {
     const box = { left: Infinity, top: Infinity, right: -Infinity, bottom: -Infinity };
     for (let i = 0; i < area.length; i += 4) {
         box.left = Math.min(box.left, area[i]!);

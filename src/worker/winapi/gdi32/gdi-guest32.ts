@@ -42,7 +42,7 @@ export class GdiGuest32 extends Guest32 implements GdiGuest {
         return { picture: { width, height, colors: colors.map(color => color & 0xffffff) }, mono: object!.bmBpp === 1 && !object!.bitsPtr };
     }
 
-    createPen(pen: Pen): number { return this.gdi.createPen(pen); }
+    createPen({ style, width, color, dashes }: Pen): number { return this.gdi.createPen(style, width, color, dashes); }
     createBrush(brush: Brush, bitmap = 0): number { return this.gdi.createBrush(brush, bitmap); }
 }
 

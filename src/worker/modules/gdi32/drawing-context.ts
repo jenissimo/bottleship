@@ -1,15 +1,13 @@
+import { asArrayBufferView } from "../../../dom-buffer";
+import { System } from "../../core/system";
+import { boxAround, defaultDrawingAttributes, type Brush, type DrawingAttributes, type DrawingContext, type Pen } from "../../winapi/gdi32/device-context";
 import type { Area, Bounds } from "../../winapi/gdi32/rasterizer";
-import { boxAround, defaultDrawingAttributes, type Brush, type DrawingAttributes, type DrawingContext, type Pattern, type Pen } from "../../winapi/gdi32/device-context";
-import { fillDibSectionRect, refreshCanvasFromDibSectionRect, writeBackDibSectionRect } from "./bitmap-resolve";
+import { fillDibSectionRect, resolveDibSectionRectRgba, writeBackDibSectionRect } from "./bitmap-resolve";
 import type { DcState, GDIContext, GDIObject } from "./context";
 import type { DcMapping } from "./painting-dc-state";
-import { PS_NULL, PS_SOLID, STOCK_DC_BRUSH, STOCK_DC_PEN, colorToCss, cssToColor, getStockObject, isStockObject } from "./gdi-objects";
+import { PS_NULL, PS_SOLID, STOCK_DC_BRUSH, STOCK_DC_PEN, colorToCss, cssToColor, getStockObject, isStockObject, type HatchBrushData, type PatternBrushData } from "./gdi-objects";
 
 const TRANSPARENT = 1;
-
-/** What GDIObject.data is for a brush that is no plain color. */
-export interface HatchBrushData { kind: "hatch"; color: number; hatch: number }
-export interface PatternBrushData extends Pattern { kind: "pattern"; sourceBitmap: number }
 
 // @transient(constant)
 const PIXELS: Readonly<DcMapping> = Object.freeze({
@@ -20,7 +18,7 @@ const objectOf = (gdi: GDIContext, handle: number): GDIObject | undefined =>
     (isStockObject(handle) ? getStockObject(handle) ?? undefined : gdi.objects.get(handle));
 const isStock = (handle: number, index: number) => isStockObject(handle) && (handle & 0x7fffffff) === index;
 
-export function brushOf(gdi: GDIContext, handle: number, attributes: DrawingAttributes): Brush | undefined {
+export function brushOf(gdi: GDIContext, handle: number, attributes = defaultDrawingAttributes()): Brush | undefined {
     if (isStock(handle, STOCK_DC_BRUSH)) return { color: attributes.brushColor };
     const object = objectOf(gdi, handle), data = object?.data as string | HatchBrushData | PatternBrushData | undefined;
     if (object?.type !== "BRUSH" || !data || data === "transparent") return undefined;
@@ -29,7 +27,6 @@ export function brushOf(gdi: GDIContext, handle: number, attributes: DrawingAttr
 
 /** A canvas-backed DC as the shared code draws on it, in pixels. One object serves one GDIContext, a call at a time. */
 export class CanvasDrawing implements DrawingContext {
-    readonly mapping: Readonly<DcMapping> = PIXELS;
     protected hdc = 0;
     private state!: DcState;
     private canvas!: OffscreenCanvas;
@@ -46,6 +43,7 @@ export class CanvasDrawing implements DrawingContext {
         return this;
     }
 
+    get mapping(): Readonly<DcMapping> { return PIXELS; }
     get attributes(): DrawingAttributes { return this.state.drawing ??= defaultDrawingAttributes(); }
     get width(): number { return this.canvas.width; }
     get height(): number { return this.canvas.height; }
@@ -68,6 +66,7 @@ export class CanvasDrawing implements DrawingContext {
 
     fill(area: Area, color: number): void {
         const { gdi, state } = this, targets = this.targets();
+        // The bitmap can have less colors than that.
         let shown = color;
         for (let i = 0; i < area.length; i += 4) {
             shown = fillDibSectionRect(state.hBitmap, area[i]!, area[i + 1]!, area[i + 2]!, area[i + 3]!, color & 0xff, color >> 8 & 0xff, color >> 16 & 0xff) ?? color;
@@ -82,12 +81,13 @@ export class CanvasDrawing implements DrawingContext {
     }
 
     change(box: Bounds, work: (pixels: Uint32Array) => void): void {
-        const { gdi, hdc, state: { hBitmap } } = this, { left, top } = box, width = box.right - left, height = box.bottom - top, targets = this.targets();
-        refreshCanvasFromDibSectionRect(gdi, hdc, hBitmap, targets[0]!, left, top, width, height);
-        const image = targets[0]!.getImageData(left, top, width, height);
+        const { state: { hBitmap } } = this, { left, top } = box, width = box.right - left, height = box.bottom - top, targets = this.targets();
+        const memory = hBitmap ? System.getInstance().process?.getCurrentMemory() : undefined;
+        const section = memory && resolveDibSectionRectRgba(hBitmap, memory, left, top, width, height);
+        const image = section ? new ImageData(asArrayBufferView(section.data), width, height) : targets[0]!.getImageData(left, top, width, height);
         work(new Uint32Array(image.data.buffer, image.data.byteOffset, width * height));
         for (const target of targets) target.putImageData(image, left, top);
-        writeBackDibSectionRect(hBitmap, targets[0]!, left, top, width, height);
+        writeBackDibSectionRect(hBitmap, { getImageData: () => image }, left, top, width, height);
         this.changed(box);
     }
 
@@ -100,7 +100,7 @@ export class CanvasDrawing implements DrawingContext {
 
     private changed({ left, top, right, bottom }: Bounds): void {
         const { gdi, hdc } = this;
-        if (this.canvas === gdi.getOverlayCanvas()) gdi.setOverlayDirty(true);
+        if (this.canvas === gdi.overlayCtx?.canvas) gdi.setOverlayDirty(true);
         gdi.expandDirtyRect(hdc, left, top, right - left, bottom - top);
         gdi.markDirty(hdc);
         gdi.invalidateImageDataCache(hdc);

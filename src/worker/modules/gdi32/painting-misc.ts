@@ -10,16 +10,11 @@ import { encodeAnsi } from '../codepage-utils';
 import { addFontResource, parseSfntFace, removeFontResource } from './font-resource';
 import { buildFot, parseFot } from './font-fot';
 import { registerFontExtraExports } from './font-extra';
-import { PS_STYLE_MASK } from './gdi-objects';
 import { DEFAULT_CHARSET, fontSignature, systemDefaultCharset } from './font-charset';
 import { enumerateFontFamilies } from './font-enumeration';
 
 // @participant(gdi32)
 let nextMetafileHandle = 0x50000;
-
-/** ExtCreatePen pen-type bits: cosmetic (0) vs geometric (PS_GEOMETRIC). */
-const PS_TYPE_MASK = 0x000F0000;
-const PS_GEOMETRIC = 0x00010000;
 
 export function registerPaintingMiscExports(exports: Record<string, ThunkImplementation>): void {
     registerFontExtraExports(exports);
@@ -86,32 +81,6 @@ export function registerPaintingMiscExports(exports: Record<string, ThunkImpleme
             `GetNearestColor(hdc=0x${hdc.toString(16)}, color=0x${color.toString(16)})`,
         );
         return color;
-    };
-
-    // HPEN ExtCreatePen(DWORD iPenStyle, DWORD cWidth, const LOGBRUSH *plbrush, DWORD cStyle, const DWORD *pstyle)
-    exports['ExtCreatePen'] = (ctx, mem, args): number => {
-        const iPenStyle = args[0] >>> 0;
-        const cWidth = args[1] >>> 0;
-        const plbrush = args[2] >>> 0;
-        Logger.verbose(
-            LogCategory.GDI32,
-            `ExtCreatePen(style=0x${iPenStyle.toString(16)}, width=${cWidth}, brush=0x${plbrush.toString(16)})`,
-        );
-
-        let color = 0;
-        if (plbrush && plbrush + 8 <= mem.length) {
-            const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-            color = view.getUint32(plbrush + 4, true);
-        }
-
-        // A cosmetic ext pen is always one device pixel wide regardless of cWidth
-        // (dibdrv_SelectPen); only PS_GEOMETRIC honours the width.
-        const geometric = (iPenStyle & PS_TYPE_MASK) === PS_GEOMETRIC;
-        return System.getInstance().gdiContext.createPen(
-            iPenStyle & PS_STYLE_MASK,
-            geometric ? (cWidth || 1) : 1,
-            color,
-        );
     };
 
     // HMETAFILE CloseMetaFile(HDC hdc)

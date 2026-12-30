@@ -14,6 +14,7 @@ import { dibColorMasks } from './bitmap-resolve';
 import { canvasFontFamily, resolveWindowsFontName } from './font-map';
 import { DEFAULT_CHARSET, resolveCharset } from './font-charset';
 import type { GDIContext, GDIObject } from './context';
+import type { Brush, Pattern } from '../../winapi/gdi32/device-context';
 
 // Stock object IDs (Windows GDI constants)
 export const STOCK_WHITE_BRUSH = 0;
@@ -33,21 +34,14 @@ export const STOCK_DEVICE_DEFAULT_FONT = 14;
 export const STOCK_DEFAULT_PALETTE = 15;
 export const STOCK_SYSTEM_FIXED_FONT = 16;
 export const STOCK_DEFAULT_GUI_FONT = 17;
+export const STOCK_DC_BRUSH = 18;
+export const STOCK_DC_PEN = 19;
 // Default 1x1 monochrome bitmap selected into fresh memory DCs (Windows behavior)
 export const STOCK_DEFAULT_BITMAP = 9;
 export const DEFAULT_BITMAP_HANDLE = 0x80000000 | STOCK_DEFAULT_BITMAP;
 
-// Pen styles (wingdi.h). PS_SOLID..PS_INSIDEFRAME are the CreatePen range; the
-// PS_USERSTYLE/PS_ALTERNATE styles above it are ExtCreatePen-only. The geometry that
-// consumes them lives in gdi-lines.ts.
 export const PS_SOLID = 0;
-export const PS_DASH = 1;
-export const PS_DOT = 2;
-export const PS_DASHDOT = 3;
-export const PS_DASHDOTDOT = 4;
 export const PS_NULL = 5;
-export const PS_INSIDEFRAME = 6;
-export const PS_STYLE_MASK = 0x0000000F;
 
 // LOGPEN { UINT lopnStyle; POINT lopnWidth; COLORREF lopnColor } — 16 bytes.
 // CreatePenIndirect reads it, GetObject(OBJ_PEN) writes it; checked in
@@ -60,11 +54,9 @@ export const LOGPEN_OFFSETS = {
 } as const;
 export const LOGPEN_SIZE = 0x10;
 
-export interface PatternBrushData {
-    kind: 'pattern';
-    sourceBitmap: number;
-    tileCanvas: OffscreenCanvas;
-}
+/** What GDIObject.data is for a brush that is no plain color. */
+export interface HatchBrushData { kind: 'hatch'; color: number; hatch: number }
+export interface PatternBrushData extends Pattern { kind: 'pattern'; sourceBitmap: number }
 
 /**
  * Check if handle is a stock object
@@ -81,6 +73,8 @@ export function getStockObject(objectId: number): GDIObject | null {
     const stockId = objectId & 0x7FFFFFFF; // Remove stock object flag
 
     switch (stockId) {
+        // A device context has its own colors for the last two (DrawingAttributes).
+        case STOCK_DC_BRUSH:
         case STOCK_WHITE_BRUSH:
             return { handle: objectId, type: 'BRUSH', data: '#FFFFFF' };
         case STOCK_LTGRAY_BRUSH:
@@ -95,6 +89,7 @@ export function getStockObject(objectId: number): GDIObject | null {
             return { handle: objectId, type: 'BRUSH', data: 'transparent' };
         case STOCK_WHITE_PEN:
             return { handle: objectId, type: 'PEN', data: '#FFFFFF', penStyle: PS_SOLID, penWidth: 1, penColor: 0x00FFFFFF };
+        case STOCK_DC_PEN:
         case STOCK_BLACK_PEN:
             return { handle: objectId, type: 'PEN', data: '#000000', penStyle: PS_SOLID, penWidth: 1, penColor: 0 };
         case STOCK_NULL_PEN:
@@ -217,11 +212,12 @@ export function getObject(gdi: GDIContext, hgdiobj: number, cbBuffer: number, lp
 
     if (obj.type === 'BRUSH') {
         if (cbBuffer < 12 || !isValidAddress(mem, lpvObject, 12, 'rw') || lpvObject + 12 > mem.length) return 0;
-        const pattern = typeof obj.data !== 'string' && obj.data?.kind === 'pattern';
-        const hollow = obj.data === 'transparent';
-        Mem.writeUint32(lpvObject, pattern ? 3 : hollow ? 1 : 0);
-        Mem.writeUint32(lpvObject + 4, pattern || hollow ? 0 : cssToColor(obj.data));
-        Mem.writeUint32(lpvObject + 8, pattern ? obj.data.sourceBitmap : 0);
+        const data = obj.data as string | HatchBrushData | PatternBrushData;
+        const [style, color, hatch] = data === 'transparent' ? [1, 0, 0] : typeof data === 'string' ? [0, cssToColor(data), 0]
+            : data.kind === 'hatch' ? [2, data.color, data.hatch] : [3, 0, data.sourceBitmap];
+        Mem.writeUint32(lpvObject, style);
+        Mem.writeUint32(lpvObject + 4, color);
+        Mem.writeUint32(lpvObject + 8, hatch);
         return 12;
     }
 
@@ -512,59 +508,13 @@ export function createSolidBrush(gdi: GDIContext, color: number): number {
     return handle;
 }
 
-export function createPatternBrush(gdi: GDIContext, hBitmap: number): number {
-    const userObj = SystemResourceProvider.getInstance().getUserObject(hBitmap);
-    if (!userObj || userObj.type !== 'BITMAP') {
-        Logger.warn(LogCategory.GDI32, `createPatternBrush: invalid bitmap handle 0x${hBitmap.toString(16)}`);
-        return 0;
-    }
-
-    const width = userObj.width | 0;
-    const height = userObj.height | 0;
-    if (width <= 0 || height <= 0) {
-        Logger.warn(LogCategory.GDI32, `createPatternBrush: invalid bitmap dimensions ${width}x${height}`);
-        return 0;
-    }
-
-    let srcPixels: Uint8Array | null = null;
-    if (userObj.pixels instanceof Uint8Array || userObj.pixels instanceof Uint8ClampedArray) {
-        srcPixels = new Uint8Array(userObj.pixels.buffer, userObj.pixels.byteOffset, userObj.pixels.byteLength);
-    } else if (userObj.pixels instanceof ArrayBuffer) {
-        srcPixels = new Uint8Array(userObj.pixels);
-    }
-
-    if (!srcPixels || srcPixels.length < width * height * 4) {
-        Logger.warn(LogCategory.GDI32, `createPatternBrush: bitmap 0x${hBitmap.toString(16)} has no RGBA pixel data`);
-        return 0;
-    }
-
-    const tileCanvas = new OffscreenCanvas(width, height);
-    const tileCtx = tileCanvas.getContext('2d', { alpha: true });
-    if (!tileCtx) {
-        Logger.warn(LogCategory.GDI32, 'createPatternBrush: failed to create tile context');
-        return 0;
-    }
-
-    const pixels = srcPixels.subarray(0, width * height * 4);
-    const imageData = new ImageData(new Uint8ClampedArray(pixels), width, height);
-    tileCtx.putImageData(imageData, 0, 0);
-
+/** `sourceBitmap` is what GetObject tells about a brush with a pattern. */
+export function createBrush(gdi: GDIContext, brush: Brush, sourceBitmap: number): number {
+    if ('color' in brush && brush.hatch === undefined) return createSolidBrush(gdi, brush.color);
+    const data: HatchBrushData | PatternBrushData = 'picture' in brush
+        ? { ...brush, kind: 'pattern', sourceBitmap } : { kind: 'hatch', color: brush.color, hatch: brush.hatch! };
     const handle = gdi.nextHgdiobj++;
-    const data: PatternBrushData = {
-        kind: 'pattern',
-        sourceBitmap: hBitmap >>> 0,
-        tileCanvas,
-    };
-    gdi.objects.set(handle, {
-        handle,
-        type: 'BRUSH',
-        data,
-    });
-
-    Logger.verbose(
-        LogCategory.GDI32,
-        `createPatternBrush(bitmap=0x${hBitmap.toString(16)} ${width}x${height}) -> 0x${handle.toString(16)}`
-    );
+    gdi.objects.set(handle, { handle, type: 'BRUSH', data });
     return handle;
 }
 
@@ -612,33 +562,10 @@ export function createCompatibleBitmap(gdi: GDIContext, hdc: number, cx: number,
     return handle;
 }
 
-/**
- * CreatePen/ExtCreatePen pen object.
- *
- * Style handling is gdi32's: a style outside the CreatePen range degrades to PS_SOLID
- * (gdi32/objects.c CreatePen) and PS_NULL resolves to the stock NULL_PEN rather than a
- * new object (win32u/pen.c NtGdiCreatePen), so a PS_NULL pen is shareable and compares
- * equal to GetStockObject(NULL_PEN). Width is |width| and 0 means one device pixel
- * (get_pen_device_width).
- */
-export function createPen(gdi: GDIContext, style: number, width: number, color: number): number {
-    const penStyle = (style | 0) & PS_STYLE_MASK;
-    if (penStyle === PS_NULL) return (0x80000000 | STOCK_NULL_PEN) >>> 0;
-
-    const cssColor = colorToCss(gdi, color);
+/** A pen as CreatePen makes it, or with `dashes` one of ExtCreatePen (see Pen). Its width can be 0, which GetObject tells. */
+export function createPen(gdi: GDIContext, penStyle: number, penWidth: number, penColor: number, penDashes?: readonly number[]): number {
     const handle = gdi.nextHgdiobj++;
-    gdi.objects.set(handle, {
-        handle,
-        type: 'PEN',
-        data: cssColor,
-        penStyle: penStyle <= PS_INSIDEFRAME ? penStyle : PS_SOLID,
-        penWidth: Math.max(1, Math.abs(width | 0)),
-        penColor: color >>> 0,
-    });
-    Logger.verbose(
-        LogCategory.GDI32,
-        `createPen(style=${penStyle}, width=${width}, color=0x${(color >>> 0).toString(16)}) -> 0x${handle.toString(16)}`,
-    );
+    gdi.objects.set(handle, { handle, type: 'PEN', data: colorToCss(gdi, penColor), penStyle, penWidth, penColor, penDashes });
     return handle;
 }
 

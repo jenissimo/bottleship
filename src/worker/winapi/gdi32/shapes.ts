@@ -196,7 +196,7 @@ export const SHAPE_EXPORTS: SharedExports<GdiGuest> = {
         if (!across || !down) return drawRectangle(dc, place);
         draw(dc, roundRectangle(lineOf(dc, place), frameOf(place), nearest(across) * UNIT, nearest(down) * UNIT));
     }),
-    Arc: arched(draw),
+    Arc: arched((dc, curve) => draw(dc, curve)),
     ArcTo: arched(drawTo),
     Chord: arched((dc, { points, curves }) => draw(dc, { points, curves, closed: true })),
     Pie: arched((dc, { points, curves }, { left, top, right, bottom }) => draw(dc, { points: [...points, (left + right) / 2, (top + bottom) / 2], curves, closed: true })),

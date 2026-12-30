@@ -16,6 +16,8 @@ import { exports as heap32 } from "../../../src/worker/modules/kernel32/memory";
 import { exports as sync } from "../../../src/worker/modules/kernel32/sync";
 import { exports as time32 } from "../../../src/worker/modules/kernel32/time/time";
 import { Crypt32 } from "../../../src/worker/modules/crypt32";
+import { GDIContext } from "../../../src/worker/modules/gdi32/context";
+import { createPaintingExports } from "../../../src/worker/modules/gdi32/painting";
 import { resetDpiAwareness } from "../../../src/worker/modules/user32/dpi-awareness";
 import { resetUser32Classes } from "../../../src/worker/modules/user32/class";
 import { createMessageExports } from "../../../src/worker/modules/user32/message";
@@ -31,12 +33,14 @@ import { TimeService } from "../../../src/worker/runtime/time";
 import { WindowManager } from "../../../src/worker/runtime/windowing/window-manager";
 import { cryptGuest32 } from "../../../src/worker/winapi/crypt32/crypt-guest32";
 import type { GuestKernel, GuestMemory } from "../../../src/worker/winapi/guest";
+import { gdiGuest32 } from "../../../src/worker/winapi/gdi32/gdi-guest32";
 import { exports32, memory32 } from "../../../src/worker/winapi/guest32";
 import type { FileHandles } from "../../../src/worker/winapi/kernel32/file-guest";
 import { fileGuest32 } from "../../../src/worker/winapi/kernel32/file-guest32";
 import { CLIPBOARD_EXPORTS } from "../../../src/worker/winapi/user32/clipboard";
 import { DPI_AWARENESS_EXPORTS, METRIC_EXPORTS } from "../../../src/worker/winapi/user32/metrics";
 import { CHARACTER_EXPORTS } from "../../../src/worker/winapi/user32/characters";
+import { RECTANGLE_EXPORTS } from "../../../src/worker/winapi/user32/rectangles";
 import { USER_ATOM_EXPORTS, resetUserAtoms } from "../../../src/worker/winapi/user32/user-atoms";
 import { userGuest32 } from "../../../src/worker/winapi/user32/user-guest32";
 import { CONVERSION_EXPORTS } from "../../../src/worker/winapi/ws2_32/conversions";
@@ -125,6 +129,7 @@ export interface GuestRig {
 const HANDLERS32: Record<string, ThunkImplementation> = {
     ...heap32, ...sync, ...time32, ...files32, ...exports32(CLIPBOARD_EXPORTS, userGuest32),
     ...exports32({ ...METRIC_EXPORTS, ...DPI_AWARENESS_EXPORTS, ...USER_ATOM_EXPORTS, ...CHARACTER_EXPORTS }), ...new Crypt32().exports,
+    ...createPaintingExports(), ...exports32(RECTANGLE_EXPORTS, gdiGuest32),
 };
 
 function desktop(threadId: () => number) {
@@ -209,6 +214,7 @@ interface Runner {
 function i386(files?: VirtualFileSystem): GuestRig {
     const mem = new Uint8Array(0x600000), system = System.getInstance() as any;
     if (files) system.fileSystem = files;
+    system.gdiContext = new GDIContext();
     const view = new DataView(mem.buffer);
     Mem.bind(() => mem);
     const sched = system.scheduler = new Scheduler();
@@ -585,11 +591,11 @@ export function queryMemory(rig: GuestRig, address: number): number[] {
 /** Call inside describe(): the i386 guest replaces singletons of the emulator. A guest lives until its test is over. One given a file system can use the file functions. */
 export function guestRigs(): readonly (readonly [string, (files?: VirtualFileSystem) => GuestRig])[] {
     preserveMemBinding();
-    const system = System.getInstance() as any, { scheduler, process, fileSystem, windowManager, inputManager, hostViewSelector, hostViewRect } = system;
+    const system = System.getInstance() as any, { scheduler, process, fileSystem, windowManager, inputManager, gdiContext, hostViewSelector, hostViewRect } = system;
     const live: GuestRig[] = [];
     afterEach(() => { for (const rig of live.splice(0)) rig.dispose(); });
     afterAll(() => {
-        Object.assign(system, { scheduler, process, fileSystem, windowManager, inputManager, hostViewSelector, hostViewRect });
+        Object.assign(system, { scheduler, process, fileSystem, windowManager, inputManager, gdiContext, hostViewSelector, hostViewRect });
     });
     return ([["i386", i386], ["AMD64", amd64]] as const).map(([name, create]) => [name, files => {
         // Timeouts need a clock that runs, whatever the file before this one left, unless the test has set it.

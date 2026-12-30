@@ -14,13 +14,16 @@ import { desktopBackground } from '../../runtime/desktop-background';
 import { getSystemColorBrush } from './system';
 import { asArrayBufferView } from '../../../dom-buffer';
 import { composeIconFromBits, iconBitsLength } from './icon-bits';
+import { exports32 } from '../../winapi/guest32';
+import { gdiGuest32 } from '../../winapi/gdi32/gdi-guest32';
+import { RECTANGLE_EXPORTS } from '../../winapi/user32/rectangles';
 
 const DT_CALCRECT = 0x00000400;
 /** cbSize, iTabLength, iLeftMargin, iRightMargin, uiLengthDrawn. */
 const DRAWTEXTPARAMS_SIZE = 20;
 
 /** Highest COLOR_* index; bounds the sys-color-plus-one pseudo-brush encoding. */
-const COLOR_ENDCOLORS = 24;
+const COLOR_ENDCOLORS = 30;
 
 /**
  * Shared body of DrawTextA/W and DrawTextEx*: read the RECT, lay the text out, and give
@@ -201,6 +204,8 @@ export function eraseWindowBackgroundWithClassBrush(
 }
 
 export function registerWindowDrawingExports(exports: Record<string, ThunkImplementation>): void {
+    Object.assign(exports, exports32(RECTANGLE_EXPORTS, gdiGuest32));
+
     let desktopBrush = 0;
     let desktopBrushColorRef = 0;
 
@@ -237,14 +242,6 @@ export function registerWindowDrawingExports(exports: Record<string, ThunkImplem
         return inside;
     };
 
-    exports['FrameRect'] = (ctx, mem, args) => {
-        const hdc = args[0];
-        const lprc = args[1];
-        const hbr = args[2];
-        Logger.verbose(LogCategory.USER32, `FrameRect(0x${hdc.toString(16)}, 0x${lprc.toString(16)}, 0x${hbr.toString(16)})`);
-        return 1; // TRUE
-    };
-
     exports['InflateRect'] = (ctx, mem, args) => {
         const lprc = args[0];
         const dx = args[1] | 0; // Sign-extend
@@ -260,13 +257,6 @@ export function registerWindowDrawingExports(exports: Record<string, ThunkImplem
         view.setInt32(lprc + 8, right + dx, true);
         view.setInt32(lprc + 12, bottom + dy, true);
         Logger.verbose(LogCategory.USER32, `InflateRect(0x${lprc.toString(16)}, ${dx}, ${dy})`);
-        return 1; // TRUE
-    };
-
-    exports['DrawFocusRect'] = (ctx, mem, args) => {
-        const hdc = args[0];
-        const lprc = args[1];
-        Logger.verbose(LogCategory.USER32, `DrawFocusRect(0x${hdc.toString(16)}, 0x${lprc.toString(16)})`);
         return 1; // TRUE
     };
 
@@ -554,45 +544,6 @@ export function registerWindowDrawingExports(exports: Record<string, ThunkImplem
         Logger.verbose(LogCategory.USER32,
             `DrawTextA(0x${hdc.toString(16)}, fmt=0x${(uFormat >>> 0).toString(16)}, "${text}")`);
         return drawTextCommon(hdc, text, mem, lpRect, uFormat);
-    };
-
-    exports['FillRect'] = (ctx, mem, args) => {
-        const hdc = args[0];
-        const lprc = args[1];
-        const hbr = args[2]; // Brush to fill with
-
-        if (!lprc || lprc + 16 > mem.length) {
-            Logger.warn(LogCategory.USER32, `FillRect: Invalid RECT pointer 0x${lprc.toString(16)}`);
-            return 0;
-        }
-
-        const gdiContext = System.getInstance().gdiContext;
-        if (!gdiContext.getDC(hdc)) {
-            Logger.warn(LogCategory.USER32, `FillRect: Invalid HDC 0x${hdc.toString(16)}`);
-            return 0;
-        }
-
-        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        const left = view.getInt32(lprc, true);
-        const top = view.getInt32(lprc + 4, true);
-        const right = view.getInt32(lprc + 8, true);
-        const bottom = view.getInt32(lprc + 12, true);
-
-        // Select brush temporarily and restore previous selection to avoid mutating DC state.
-        const resolvedBrush = resolveBrushHandle(hbr);
-        let previousBrush = 0;
-        if (resolvedBrush) {
-            previousBrush = gdiContext.selectObject(hdc, resolvedBrush);
-        }
-
-        const res = gdiContext.fillRect(hdc, left, top, right, bottom);
-
-        if (previousBrush) {
-            gdiContext.selectObject(hdc, previousBrush);
-        }
-
-        Logger.verbose(LogCategory.USER32, `FillRect: (${left},${top}) - (${right},${bottom})`);
-        return res ? 1 : 0;
     };
 
     // HANDLE CopyImage(HANDLE h, UINT type, int cx, int cy, UINT flags). An icon or cursor
