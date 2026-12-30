@@ -1,3 +1,4 @@
+import type { Heat, HeatSource } from "./heat-sampler";
 import { publishWwtWallTick } from "./wall-clock-tick";
 
 export const WWT_WALL_QUANTUM_MS = 20;
@@ -20,6 +21,7 @@ export class WwtWallClock {
     /** `performance.now()` when the tick was 0. */
     origin = 0;
     private readonly cell: Uint32Array;
+    private heatFound?: (heat: Heat) => void;
 
     constructor(memory: WebAssembly.Memory, readonly address: number) {
         this.cell = new Uint32Array(memory.buffer, address, 1);
@@ -32,7 +34,7 @@ export class WwtWallClock {
             await new Promise<void>((resolve, reject) => {
                 const timeout = setTimeout(() => reject(new Error("WWT clock did not initialize")), 5000);
                 worker.onmessage = ({ data }) => {
-                    if (data !== "ready") return;
+                    if (data !== "ready") return this.heatFound?.(data.heat);
                     clearTimeout(timeout);
                     this.resetting = false;
                     this.publish(performance.now());
@@ -50,6 +52,12 @@ export class WwtWallClock {
             this.dispose();
             throw error;
         }
+    }
+
+    /** Has the worker look at what the CPUs do. Without a source it stops. */
+    recordHeat(source: HeatSource | undefined, found?: (heat: Heat) => void): void {
+        this.heatFound = found;
+        this.worker?.postMessage({ heat: source });
     }
 
     setRunning(running: boolean): void {

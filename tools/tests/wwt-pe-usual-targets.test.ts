@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { PeCallRecorder, peUsualTargets } from "../../src/worker/wwt/pe-call-targets";
 import { openPeProfiles, peInlineProfile } from "../../src/worker/wwt/pe-profile";
 import { joinUsualTargets, outgrewUsualTargets, peAotCacheKey, readPeAot, writePeAot, type PeAotCacheEntry } from "../../src/worker/wwt/pe-aot-cache";
-import type { PeAotCompileMessage, PeAotWorkerRequest } from "../../src/worker/wwt/pe-aot-compiler";
+import type { PeAotCompileMessage, PeAotImageRequest } from "../../src/worker/wwt/pe-aot-compiler";
 import type { BundlePeAot } from "../../src/worker/wwt/pe-aot-layer";
 import { packMappedPe } from "../../src/worker/wwt/pe-aot";
 import { sha256Hex } from "../../src/worker/savestate/chunk-store";
@@ -224,10 +224,10 @@ async function withStarts(entries: readonly number[], run: (start: Start) => Pro
     const previous = Object.getOwnPropertyDescriptor(globalThis, "navigator"), originalWorker = globalThis.Worker;
     const artifact = await Bun.file(process.env.BS_WWT_TEST_COMPILER ?? new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url)).arrayBuffer();
     const translator = await WwtCompiler.fromBytes(artifact, "fast");
-    const requests: PeAotWorkerRequest[] = [];
+    const requests: PeAotImageRequest[] = [];
     class TranslateHere {
         onmessage: ((event: { data: PeAotCompileMessage }) => void) | null = null;
-        postMessage(request: PeAotWorkerRequest): void {
+        postMessage(request: PeAotImageRequest): void {
             requests.push(request);
             const wasm = translator.translatePe(request.file, request.profile, request.guestLimit, false, false, request.codeWrites);
             queueMicrotask(() => this.onmessage?.({ data: { type: "done", wasm } }));

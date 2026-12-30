@@ -35,6 +35,8 @@ export const CLOCK_SETTING = 19;
 export const SIGNALLED = 22;
 /** Threads take turns on the processor, so none may sleep there. */
 export const SHARED = 23;
+/** Whether a thread's code or a call of it is on the processor's stack. STATE says which. */
+export const IN_GUEST = 29;
 /** How many translations are gone for good since the processor last looked, and for each its first slot and their number. */
 export const RELEASED = 28;
 export const RELEASES = 96;
@@ -66,7 +68,7 @@ export const CALL_FAULT = 1;
 export const CALL_PREEMPT = 2;
 /** No function in the table: address. */
 export const CALL_MISS = 3;
-/** A trap in translated code: address of its function, offset in the module. The frames are gone. */
+/** A trap in translated code: address of its function, offset in the module, index of the function there. The frames are gone. */
 export const CALL_TRAP = 4;
 /** The processor cannot go on: length of the message in the transfer buffer. */
 export const CALL_FAILED = 5;
