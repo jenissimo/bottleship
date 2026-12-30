@@ -21,6 +21,8 @@ import {
     resolveModuleBaseForIconPath,
 } from "./kernel32/icon-extractor";
 import { specialFolderPath } from "../runtime/filesystem/special-folders";
+import { exports32, Guest32 } from "../winapi/guest32";
+import { ID_LIST_EXPORTS, type ShellGuest } from "../winapi/shell32/id-lists";
 
 /**
  * SHFILEOPSTRUCTA/W field offsets. shellapi.h wraps the whole header in
@@ -143,6 +145,20 @@ function ensureSpecialFolderPath(path: string): void {
             Logger.warn(LogCategory.SYSTEM, `shell32: could not create special folder "${current}" err=${result.error}`);
             return;
         }
+    }
+}
+
+class ShellGuest32 extends Guest32 implements ShellGuest {
+    /** The program frees it through IMalloc or CoTaskMemFree, so it comes from there. */
+    allocate(size: number): number {
+        const allocate = System.getInstance().process?.getModule("ole32")?.exports?.["CoTaskMemAlloc"];
+        return Number(allocate?.(this.call, System.getInstance().process!.getCurrentMemory(), [size]) ?? 0);
+    }
+
+    folder(csidl: number): string {
+        const path = getSpecialFolderPath(csidl);
+        ensureSpecialFolderPath(path);
+        return path;
     }
 }
 
@@ -538,52 +554,7 @@ export class Shell32 implements IModule {
             return 31; // SE_ERR_NOASSOC
         };
 
-        // SHGetSpecialFolderLocation - get PIDL for special folder
-        this.exports["SHGetSpecialFolderLocation"] = (ctx, mem, args) => {
-            const hwnd = args[0] >>> 0;
-            const csidl = args[1] >>> 0;
-            const ppidl = args[2] >>> 0;
-
-            // Allocate a fake PIDL (minimal: just 2 bytes for size + 2 bytes terminator)
-            if (ppidl) {
-                const pidl = process.memory.alloc(4, "HEAP", "rw");
-                // PIDL format: USHORT cb (size including cb), followed by data, terminated by USHORT 0
-                const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-                view.setUint16(pidl, 0, true); // Empty PIDL (cb=0 means end)
-                view.setUint32(ppidl, pidl, true);
-            }
-            return 0; // S_OK
-        };
-
-        // SHGetPathFromIDListA - convert PIDL to path
-        this.exports["SHGetPathFromIDListA"] = (ctx, mem, args) => {
-            const pidl = args[0] >>> 0;
-            const pszPath = args[1] >>> 0;
-
-            if (pszPath) {
-                // Return a default path based on common CSIDLs
-                const path = "C:\\";
-                const bytes = encodeAnsi(path + "\0");
-                Mem.writeBytes(pszPath, bytes);
-            }
-            return 1; // TRUE
-        };
-
-        // SHGetPathFromIDListW - wide char version
-        this.exports["SHGetPathFromIDListW"] = (ctx, mem, args) => {
-            const pidl = args[0] >>> 0;
-            const pszPath = args[1] >>> 0;
-
-            if (pszPath) {
-                const path = "C:\\";
-                const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-                for (let i = 0; i < path.length; i++) {
-                    view.setUint16(pszPath + i * 2, path.charCodeAt(i), true);
-                }
-                view.setUint16(pszPath + path.length * 2, 0, true); // null terminator
-            }
-            return 1; // TRUE
-        };
+        Object.assign(this.exports, exports32(ID_LIST_EXPORTS, new ShellGuest32()));
 
         // HRESULT SHGetMalloc(LPMALLOC *ppMalloc) — documented as CoGetMalloc with
         // MEMCTX_TASK, so it must hand back the SAME allocator: the shell frees
