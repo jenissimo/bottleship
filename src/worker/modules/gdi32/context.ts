@@ -190,7 +190,7 @@ export interface DcState {
 export const GDI_OBJECT_FIELDS = {
     handle: 'save', type: 'save', data: 'save', escapement: 'save', fontSize: 'save', penStyle: 'save', penWidth: 'save',
     penColor: 'save', lfHeight: 'save', lfWidth: 'save', lfWeight: 'save', lfItalic: 'save', lfQuality: 'save',
-    lfCharSet: 'save', faceName: 'save', penDashes: 'transient',
+    lfCharSet: 'save', faceName: 'save', penDashes: 'save',
 } as const satisfies Record<keyof GDIObject, FieldPolicy>;
 
 export const DC_STATE_FIELDS = {
@@ -199,13 +199,13 @@ export const DC_STATE_FIELDS = {
     appliedFillStyle: 'derive', hBrush: 'save', hPen: 'save', hFont: 'save', hBitmap: 'save', cachedImageData: 'derive',
     cachedPixels32: 'derive', imageDataDirty: 'derive', dirty: 'save', dirtyRect: 'save', windowBlit: 'save', hwnd: 'save',
     pristine: 'save', surfaceSeeded: 'save', skipOverlayFlush: 'save', paintDc: 'save', clip: 'save', saved: 'save',
-    drawing: 'transient',
+    drawing: 'save',
 } as const satisfies Record<keyof DcState, FieldPolicy>;
 
 export const SAVED_DC_FIELDS = {
     clip: 'save', hBrush: 'save', hPen: 'save', hFont: 'save', hBitmap: 'save', brushColor: 'save', textColor: 'save',
     textColorValue: 'save', bkMode: 'save', bkColor: 'save', font: 'save', fontSize: 'save', fontQuality: 'save',
-    textEscapement: 'save', textAlign: 'save', posX: 'save', posY: 'save', drawing: 'transient',
+    textEscapement: 'save', textAlign: 'save', posX: 'save', posY: 'save', drawing: 'save',
 } as const satisfies Record<keyof SavedDcState, FieldPolicy>;
 
 export interface SavedCanvas { width: number; height: number; pixels: Uint8Array }
@@ -244,6 +244,7 @@ function savedDcState(st: DcState) {
         ...(st.dirtyRect ? { dirtyRect: { ...st.dirtyRect } } : {}),
         ...(st.windowBlit ? { windowBlit: { ...st.windowBlit } } : {}),
         ...(st.clip ? { clip: copyClip(st.clip) } : {}),
+        ...(st.drawing ? { drawing: { ...st.drawing } } : {}),
         ...(st.saved ? { saved: st.saved.map(l => ({ ...pickDefined(l, SAVED_DC_FIELDS), clip: l.clip ? { ...l.clip, rects: [...l.clip.rects] } : null })) } : {}),
     };
 }
@@ -2449,31 +2450,7 @@ export class GDIContext {
         return getGlyphOutlineImpl(this, hdc, char, uFormat, scale);
     }
 
-    private ensureState(hdc: number): {
-        brushColor: string;
-        textColor: string;
-        textColorValue: number;
-        bkMode: number;
-        bkColor: string;
-        font: string;
-        fontSize: number;
-        fontQuality: number;
-        textEscapement: number;
-        textAlign: number;
-        appliedFont: string;
-        appliedFillStyle: string;
-        hBrush: number;
-        hPen: number;
-        hFont: number;
-        hBitmap: number;
-        cachedImageData?: ImageData;
-        imageDataDirty: boolean;
-        dirty: boolean;
-        dirtyRect: { x1: number, y1: number, x2: number, y2: number } | null;
-        windowBlit?: { absX: number; absY: number; width: number; height: number };
-        pristine?: boolean;
-        skipOverlayFlush?: boolean;
-    } {
+    private ensureState(hdc: number): DcState {
         let state = this.hdcStates.get(hdc);
         if (!state) {
             // Default stock objects: WHITE_BRUSH, BLACK_PEN, SYSTEM_FONT

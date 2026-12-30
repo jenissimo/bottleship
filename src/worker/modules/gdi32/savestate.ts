@@ -10,6 +10,7 @@ import { captureMetafileCounter, restoreMetafileCounter } from './painting-misc'
 import { capturePaintingModuleState, restorePaintingModuleState, type PaintingModuleState } from './painting';
 import { captureFontGeneration, restoreFontGeneration, runtimeFontCount } from './font-resource';
 import type { DcClipRegion } from './dc-clip';
+import type { DrawingAttributes } from '../../winapi/gdi32/device-context';
 
 export interface UserImageRecord {
     type: 'ICON' | 'CURSOR' | 'BITMAP';
@@ -104,6 +105,9 @@ export const GDI32_SCHEMA = {
     dc: keys<SavedDc>({ hdc: true, state: true, canvas: true, bitmapHandle: true }),
     dcState: DC_STATE_FIELDS,
     savedDc: SAVED_DC_FIELDS,
+    drawing: keys<Required<DrawingAttributes>>({
+        rop2: true, fillMode: true, arcDirection: true, brushX: true, brushY: true, brushColor: true, penColor: true, dashPhase: true, arcEnd: true,
+    }),
     canvas: keys<SavedCanvas>({ width: true, height: true, pixels: true }),
     region: keys<DcClipRegion>({ rects: true, x1: true, y1: true, x2: true, y2: true }),
     regions: keys<DcRegionState>({ regions: true, nextRgnHandle: true, mappings: true }),
@@ -142,7 +146,9 @@ export function registerGdi32Participants(): void {
         restore: (d: Record<string, SaveValue>) => restoreUserImage(d),
     });
     savestateParticipants.add({
-        id: 'gdi32', version: 2, order: 45, covers: ['gdi32'], schema: GDI32_SCHEMA as unknown as SaveValue,
+        id: 'gdi32', version: 3, order: 45, covers: ['gdi32'], schema: GDI32_SCHEMA as unknown as SaveValue,
+        // A DC of version 2 has the default mixing mode and brush origin, and no pen of it has lengths of its own.
+        migrations: { 2: { schemaHash: 'ac40fa0b81963b47', migrate: s => s } },
         capture: () => {
             try {
                 return captureGdi32State() as unknown as SaveValue;

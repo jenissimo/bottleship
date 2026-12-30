@@ -3,6 +3,7 @@ import { encodeValue, type SaveValue } from "../../src/worker/savestate/value-co
 import { CaptureRefusal } from "../../src/worker/savestate/object-codecs";
 import { GDIContext } from "../../src/worker/modules/gdi32/context";
 import { captureUserImage, restoreUserImage, type UserImageRecord } from "../../src/worker/modules/gdi32/savestate";
+import { defaultDrawingAttributes } from "../../src/worker/winapi/gdi32/device-context";
 import { captureDcRegionState, restoreDcRegionState } from "../../src/worker/modules/gdi32/painting-dc-state";
 
 const bytes = (v: unknown) => {
@@ -77,6 +78,9 @@ function populated(): GDIContext {
     ctx.putImageData(img, 0, 0);
     const brush = gdi.createSolidBrush(0x00336699);
     gdi.selectObject(mem, brush);
+    gdi.selectObject(mem, gdi.createPen(0, 1, 0x00ff00, [3, 1]));
+    gdi.hdcStates.get(mem)!.drawing = { ...defaultDrawingAttributes(), rop2: 7, dashPhase: 2 };
+    gdi.saveDcState(mem);
     gdi.setTextColor(mem, 0x00112233);
     gdi.setCurrentPosition(mem, 3, 4);
     const overlay = gdi.createOverlayDC();
@@ -94,6 +98,8 @@ describe("GDI context", () => {
         fresh.setCanvas(new FakeCanvas(32, 32) as unknown as OffscreenCanvas);
         fresh.restoreState(structuredClone(first));
         expect(bytes(fresh.captureState())).toEqual(bytes(first));
+        const [{ hdc }] = first.dcs as [{ hdc: number }], { hPen, drawing } = fresh.hdcStates.get(hdc)!;
+        expect([fresh.objects.get(hPen)?.penDashes, drawing?.rop2, drawing?.dashPhase]).toEqual([[3, 1], 7, 2]);
     });
 
     test("a restored DC draws on its own canvas, an overlay DC on the overlay", () => {
