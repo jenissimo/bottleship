@@ -7,7 +7,8 @@ import {
     normalizePortableWebGpuSampleCount,
     resolveDxMsaaPolicy,
 } from "../../src/worker/backends/webgpu/shared/msaa-policy";
-import { isDxMultiSampleTypeSupported } from "../../src/worker/backends/webgpu/shared/dx-format-support";
+import { d3d9MsaaSampleCount, getD3D9MsaaCapabilityContract, setD3D9MsaaCapabilityContract } from "../../src/worker/backends/webgpu/d3d9/multisample";
+import { checkDxDeviceMultiSampleType, isDxMultiSampleTypeSupported } from "../../src/worker/backends/webgpu/shared/dx-format-support";
 
 describe("D3D multisample policy", () => {
     test("D3D9 NONE exposes one quality and one-sample attachments", () => {
@@ -49,17 +50,26 @@ describe("D3D multisample policy", () => {
         }
     });
 
-    test("D3D8 only exposes the portable 4x color/depth resolve seam", () => {
-        const two = resolveDxMsaaPolicy(8, D3DMULTISAMPLE_2_SAMPLES);
-        expect(two.supported).toBe(false);
-        expect(two.sampleCount).toBe(1);
-        expect(two.needsResolve).toBe(false);
+    test("D3D8 draws two and four samples with the portable four", () => {
+        for (const type of [D3DMULTISAMPLE_2_SAMPLES, D3DMULTISAMPLE_4_SAMPLES]) {
+            expect(resolveDxMsaaPolicy(8, type)).toMatchObject({
+                requestedSampleCount: type, sampleCount: 4, supported: true, qualityLevels: 1, needsResolve: true,
+            });
+        }
+    });
 
-        const four = resolveDxMsaaPolicy(8, D3DMULTISAMPLE_4_SAMPLES);
-        expect(four.supported).toBe(true);
-        expect(four.sampleCount).toBe(4);
-        expect(four.qualityLevels).toBe(1);
-        expect(four.needsResolve).toBe(true);
+    test("D3D9 offers two samples where the GPU has four, and draws them with four", () => {
+        const before = getD3D9MsaaCapabilityContract();
+        const check = (type: number) => checkDxDeviceMultiSampleType(9, 0, 1, 22, 1, type);
+        try {
+            setD3D9MsaaCapabilityContract({ supportsSampleCount: (count) => count === 4 });
+            expect([2, 3, 4, 8].map(check)).toEqual([0, 0x8876086a, 0, 0x8876086a]);
+            expect([2, 3, 4, 8].map(d3d9MsaaSampleCount)).toEqual([4, null, 4, null]);
+            setD3D9MsaaCapabilityContract({ supportsSampleCount: () => false });
+            expect([2, 4].map(check)).toEqual([0x8876086a, 0x8876086a]);
+        } finally {
+            setD3D9MsaaCapabilityContract(before);
+        }
     });
 
     test("unknown types are rejected and cannot leak a sample count", () => {

@@ -87,9 +87,13 @@ export function setD3D9MsaaCapabilityContract(
     bumpCapabilityGeneration();
 }
 
+/**
+ * Samples of the attachments behind a D3DMULTISAMPLE_TYPE. Every Direct3D 9 card has two samples
+ * and programs ask for them without a check, but WebGPU has only one and four.
+ */
 export function d3d9MsaaSampleCount(multiSampleType: number): D3D9MsaaSampleCount | null {
     const type = multiSampleType >>> 0;
-    return type === 2 || type === 4 ? type : null;
+    return type === 2 || type === 4 ? 4 : null;
 }
 
 export interface D3D9StretchRectMsaaPolicy {
