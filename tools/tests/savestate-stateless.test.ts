@@ -98,6 +98,6 @@ describe("stateless modules", () => {
     test("an open handle of a handle-backed module is refused by name", () => {
         registerCoreParticipants();
         const graph = newObjectGraph();
-        expect(() => graph.ref({ kind: "crypt_prov" }, "kernel 0x1008")).toThrow(/no savestate codec for Object \(crypt_prov\)/);
+        expect(() => graph.ref({ kind: "scm" }, "kernel 0x1008")).toThrow(/no savestate codec for Object \(scm\)/);
     });
 });
