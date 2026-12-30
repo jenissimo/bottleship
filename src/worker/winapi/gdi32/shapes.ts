@@ -189,17 +189,21 @@ const several = (closed: boolean): SharedExport<GdiGuest> => ["hppi:u", (guest, 
     return 1;
 }];
 
+/** An operation has a bit for each of the eight combinations of pattern, source and destination. */
+export const withoutSource = (rop: number): boolean => (rop >> 18 & 0x33) === (rop >> 16 & 0x33);
+
+export function patBlt(guest: GdiGuest, hdc: number, x: number, y: number, width: number, height: number, rop: number): number {
+    const dc = guest.device(hdc);
+    if (!dc || !withoutSource(rop)) return 0;
+    const place = placeOf(dc, x, y, x + width, y + height);
+    if (!place) return 1;
+    const code = rop >> 16 & 3 | rop >> 18 & 12, plain = (code >> 2) === (code & 3), { brush } = dc;
+    if (plain || brush) paint(dc, [place.left, place.top, place.right, place.bottom], plain ? solid(0) : paintOf(dc, brush!, true), code + 1);
+    return 1;
+}
+
 export const SHAPE_EXPORTS: SharedExports<GdiGuest> = {
-    PatBlt: ["hiiiiu:u", (guest, hdc, x, y, width, height, rop) => {
-        const dc = guest.device(hdc!), mix = rop! >> 16;
-        // The operation has a bit for each of the eight combinations of pattern, source and destination. The source must not matter.
-        if (!dc || (mix >> 2 & 0x33) !== (mix & 0x33)) return 0;
-        const place = placeOf(dc, x!, y!, x! + width!, y! + height!);
-        if (!place) return 1;
-        const code = mix & 3 | mix >> 2 & 12, plain = (code >> 2) === (code & 3), { brush } = dc;
-        if (plain || brush) paint(dc, [place.left, place.top, place.right, place.bottom], plain ? solid(0) : paintOf(dc, brush!, true), code + 1);
-        return 1;
-    }],
+    PatBlt: ["hiiiiu:u", patBlt],
     MoveToEx: ["hiip:u", (guest, hdc, x, y, before) => {
         const dc = guest.device(hdc!), { memory } = guest;
         if (!dc) return fail(guest, ERROR_INVALID_PARAMETER);

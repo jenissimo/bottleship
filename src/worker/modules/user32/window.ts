@@ -34,16 +34,19 @@ import { registerDrawStateExports } from './draw-state';
 import { removeWindowPlacement, clientSizeFromWindowSize, defWindowProcNcHitTest } from './window-geometry';
 import { registerWindowQueryExports } from './window-query';
 import { exports32 } from '../../winapi/guest32';
+import { gdiGuest32 } from '../../winapi/gdi32/gdi-guest32';
 import { ACTIVATION_EXPORTS } from '../../winapi/user32/activation';
 import { CURSOR_EXPORTS } from '../../winapi/user32/cursor';
 import { defaultProcedure } from '../../winapi/user32/default-procedure';
 import { DESTROY_EXPORTS } from '../../winapi/user32/destroy';
+import { WINDOW_DC_EXPORTS } from '../../winapi/user32/device-contexts';
 import { SHOW_WINDOW_EXPORTS } from '../../winapi/user32/show-window';
 import { userGuest32 } from '../../winapi/user32/user-guest32';
 import { captureDeferredPositions, restoreDeferredPositions, WINDOW_POS_EXPORTS } from '../../winapi/user32/window-pos';
 import { WINDOW_EXPORTS } from '../../winapi/user32/windows';
 import { defaultText } from '../../winapi/user32/window-text';
 import { registerWindowPropExports } from './window-props';
+import { createWindowClientDC, isDialogLikeWindow } from './window-dcs';
 import { GDIContext } from '../gdi32/context';
 import { makeClipRegion, normalizeClipRegion, clipRegionType } from '../gdi32/dc-clip';
 import { setRegionContents } from '../gdi32/painting-dc-state';
@@ -103,11 +106,6 @@ import {
     isWindowInitInProgress,
 } from './activation-messages';
 
-function isDialogLikeWindow(window: WindowInfo): boolean {
-    return !!window.guestCustomPaint
-        || (window.nativeClassName ?? '').toLowerCase() === '#32770';
-}
-
 /**
  * Win32 stores CreateWindowEx's hMenu argument as GWLP_ID for every WS_CHILD
  * window. Guest custom controls depend on it just as built-in controls do.
@@ -131,163 +129,6 @@ export function clientSizeFromCreateWindow(
 ): { width: number; height: number } {
     if ((style & 0x40000000) !== 0) return { width, height };
     return clientSizeFromWindowSize(style, exStyle, (hMenu >>> 0) !== 0, width, height);
-}
-
-function shouldSuppressWindowOverlay(hWnd: number, window: WindowInfo): boolean {
-    const ddraw = System.getInstance().ddrawContext;
-    if (!ddraw || ddraw.cooperative.hwnd !== hWnd) return false;
-    if (isDialogLikeWindow(window)) return false;
-    // Exclusive rights alone put nothing on the display: until a primary surface exists the
-    // window's own GDI output (its class-brush erase included) is what the screen shows.
-    return ddrawOwnsScreen(ddraw);
-}
-
-/** Seed `hdc` from the nearest ancestor that has a retained client image covering it. */
-function restoreSeedFromAncestors(gdi: GDIContext, hdc: number, window: WindowInfo): boolean {
-    for (let anc = window.parent !== undefined ? windows.get(window.parent) : undefined; anc;
-         anc = anc.parent !== undefined ? windows.get(anc.parent) : undefined) {
-        if (gdi.seedMemoryDCFromClientBacking?.(hdc, anc.handle)) return true;
-    }
-    return false;
-}
-
-/**
- * Publish a window DC's guest pixels to the overlay: punch child windows out of the
- * blit, retain the guest's client for ShowWindow(SW_HIDE) restore, and skip the
- * composite when the window is not effectively visible. Shared by ReleaseDC and the
- * held-DC flush so both apply one policy (EndPaint has its own, publish-bracketed copy).
- */
-function publishWindowDC(hWnd: number, hDC: number): boolean {
-    const gdi = System.getInstance().gdiContext;
-    const win = getWindowByHandle(hWnd);
-    // No repaintedAfterFlush here: this path restamps only the OS-owned controls, so a
-    // guest-owned child's pixels would be destroyed with nothing to bring them back —
-    // every child stays punched out regardless of WS_CLIPCHILDREN.
-    const exclusions = hWnd ? getChildWindowExclusions(hWnd) : [];
-    const flushed = win && (!isEffectivelyVisible(win)
-        || isWindowFullyCoveredByHigherTopLevel(win))
-        ? false
-        : gdi.flushWindowMemoryDCToOverlay(
-            hDC,
-            exclusions,
-            hWnd && !win?.isSystemControl ? hWnd : undefined,
-            win ? getAncestorClipRect(win) : null);
-    if (flushed) {
-        markGuestCustomPaint(hWnd);
-        // OS-owned controls (statics/edits) repaint on top of the guest's flush —
-        // owner-draw buttons early-out inside repaintChildControls.
-        if (win && win.children.length) {
-            repaintChildControls(hWnd);
-        }
-    }
-    return flushed;
-}
-
-/**
- * Publish every window DC the guest has drawn on and still holds. Real GDI writes
- * through a window DC straight to the screen; ours buffers into the DC's canvas and
- * publishes on release, so a renderer that does GetDC once and BitBlts every frame
- * (the standard Win32 software-renderer shape) would never reach the screen at all.
- * Called once per composite so a frame's worth of GDI calls coalesces into one blit.
- */
-export function flushHeldWindowDCs(): void {
-    const gdi = System.getInstance().gdiContext;
-    const held = gdi.heldDirtyWindowDCs();
-    for (const { hdc, hwnd } of held) {
-        if (hwnd && isWindowUpdateLocked(hwnd)) {
-            gdi.clearDirty(hdc);
-            continue;
-        }
-        publishWindowDC(hwnd, hdc);
-    }
-}
-
-/** Client-area memory DC; composited to overlay on EndPaint / ReleaseDC. */
-function createWindowClientDC(gdi: GDIContext, hWnd: number): number {
-    const window = getWindowByHandle(hWnd);
-    if (!window) {
-        return gdi.createDC();
-    }
-    const { x, y } = getAbsoluteWindowPosition(window);
-    const hdc = gdi.createSizedMemoryDC(window.width, window.height);
-    if (hdc) {
-        gdi.setDCWindow(hdc, hWnd);
-        if (!shouldSuppressWindowOverlay(hWnd, window)) {
-            gdi.attachWindowBlit(hdc, x, y, window.width, window.height);
-            // Prefer retained client backing over the flat overlay. The overlay already
-            // holds stamped children / prior captions; seeding from it makes the next
-            // GetDC→BitBlt "background snapshot" (menu slide transitions) permanently
-            // accumulate every page that was ever shown. Own backing first, then an
-            // ancestor's, then overlay only when nothing was retained yet.
-            const seeded = shouldSeedPaintFromParent(window)
-                ? (restoreSeedFromAncestors(gdi, hdc, window)
-                    || !!gdi.seedMemoryDCFromClientBacking?.(hdc, window.handle))
-                : (!!gdi.seedMemoryDCFromClientBacking?.(hdc, window.handle)
-                    || restoreSeedFromAncestors(gdi, hdc, window));
-            if (!seeded) {
-                gdi.seedMemoryDCFromOverlay(hdc);
-            }
-
-            // A RECT/FRAME STATIC and the child page it hosts form one retained page
-            // surface. USER clips an oversized page to the host; normalize that clipped
-            // raster edge from adjacent page pixels so a stale placeholder/background
-            // edge cannot survive the next flush on either level.
-            const type = window.style & 0x001f;
-            const parent = window.parent !== undefined ? windows.get(window.parent) : undefined;
-            const parentType = (parent?.style ?? 0) & 0x001f;
-            const isStaticHost = window.isSystemControl
-                && window.systemControlClass?.toLowerCase() === 'static'
-                && type >= 0x0004 && type <= 0x0009 && window.children.length > 0;
-            const isHostedPage = parent?.isSystemControl
-                && parent.systemControlClass?.toLowerCase() === 'static'
-                && parentType >= 0x0004 && parentType <= 0x0009;
-            if ((isStaticHost || isHostedPage) && window.width > 6 && window.height > 6) {
-                const dcCtx = gdi.getDC(hdc);
-                if (dcCtx) {
-                    const edge = 3;
-                    let clipX = 0;
-                    let clipY = 0;
-                    let clipW = window.width;
-                    let clipH = window.height;
-                    if (isHostedPage) {
-                        const clip = getAncestorClipRect(window);
-                        if (clip) {
-                            clipX = Math.max(0, Math.floor(clip.x - x));
-                            clipY = Math.max(0, Math.floor(clip.y - y));
-                            clipW = Math.min(window.width - clipX, Math.ceil(clip.w));
-                            clipH = Math.min(window.height - clipY, Math.ceil(clip.h));
-                        }
-                    }
-                    const snapshot = new OffscreenCanvas(window.width, window.height);
-                    const snapshotCtx = snapshot.getContext('2d');
-                    if (snapshotCtx && clipW > edge * 2 && clipH > edge * 2) {
-                        snapshotCtx.drawImage(dcCtx.canvas, 0, 0);
-                        dcCtx.imageSmoothingEnabled = false;
-                        dcCtx.drawImage(snapshot, clipX + edge, clipY + edge, clipW - edge * 2, 1,
-                            clipX + edge, clipY, clipW - edge * 2, edge);
-                        dcCtx.drawImage(snapshot, clipX + edge, clipY + clipH - edge - 1, clipW - edge * 2, 1,
-                            clipX + edge, clipY + clipH - edge, clipW - edge * 2, edge);
-                        dcCtx.drawImage(snapshot, clipX + edge, clipY + edge, 1, clipH - edge * 2,
-                            clipX, clipY + edge, edge, clipH - edge * 2);
-                        dcCtx.drawImage(snapshot, clipX + clipW - edge - 1, clipY + edge, 1, clipH - edge * 2,
-                            clipX + clipW - edge, clipY + edge, edge, clipH - edge * 2);
-                        dcCtx.drawImage(snapshot, clipX + edge, clipY + edge, 1, 1,
-                            clipX, clipY, edge, edge);
-                        dcCtx.drawImage(snapshot, clipX + clipW - edge - 1, clipY + edge, 1, 1,
-                            clipX + clipW - edge, clipY, edge, edge);
-                        dcCtx.drawImage(snapshot, clipX + edge, clipY + clipH - edge - 1, 1, 1,
-                            clipX, clipY + clipH - edge, edge, edge);
-                        dcCtx.drawImage(snapshot, clipX + clipW - edge - 1, clipY + clipH - edge - 1, 1, 1,
-                            clipX + clipW - edge, clipY + clipH - edge, edge, edge);
-                    }
-                }
-            }
-        } else {
-            Logger.verbose(LogCategory.USER32,
-                `createWindowClientDC: suppress overlay for exclusive DDraw hwnd=0x${hWnd.toString(16)}`);
-        }
-    }
-    return hdc;
 }
 
 const WM_ERASEBKGND_PAINT = 0x0014;
@@ -1436,41 +1277,7 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
         return 1; // TRUE
     };
 
-    exports['GetDC'] = (ctx, mem, args) => {
-        const hWnd = args[0];
-        const gdi = System.getInstance().gdiContext;
-        const hdc = createWindowClientDC(gdi, hWnd);
-        Logger.verbose(LogCategory.USER32, `GetDC(0x${hWnd.toString(16)}) -> 0x${hdc.toString(16)}`);
-        return hdc;
-    };
-
-    exports['GetWindowDC'] = (ctx, mem, args) => {
-        const hWnd = args[0];
-        const gdi = System.getInstance().gdiContext;
-        const hdc = createWindowClientDC(gdi, hWnd);
-        Logger.log(LogCategory.USER32, `GetWindowDC(0x${hWnd.toString(16)}) -> 0x${hdc.toString(16)}`);
-        return hdc;
-    };
-
-    exports['ReleaseDC'] = (ctx, mem, args) => {
-        const hWnd = args[0];
-        const hDC = args[1];
-        Logger.verbose(LogCategory.USER32, `ReleaseDC(0x${hWnd.toString(16)}, 0x${hDC.toString(16)})`);
-        const gdi = System.getInstance().gdiContext;
-
-        // LockWindowUpdate: drawing without DCX_LOCKWINDOWUPDATE must not reach the
-        // screen (Wine win.c test_LockWindowUpdate — pixels stay at the pre-lock value
-        // after unlock). Drop the dirty flag so a later accidental flush cannot publish them.
-        if (hWnd && isWindowUpdateLocked(hWnd)) {
-            gdi.clearDirty(hDC);
-            gdi.releaseDC(hDC);
-            return 1;
-        }
-
-        publishWindowDC(hWnd, hDC);
-        gdi.releaseDC(hDC);
-        return 1;
-    };
+    Object.assign(exports, exports32(WINDOW_DC_EXPORTS, gdiGuest32));
 
     exports['BeginPaint'] = (ctx, mem, args) => {
         const hWnd = args[0];

@@ -2523,40 +2523,11 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
     };
     exports['EnumWindows'] = () => 1;
 
-    // Returns the window a DC was obtained FOR (GetDC/GetWindowDC/GetDCEx/BeginPaint), NULL for
-    // a memory/compatible/info DC. Renderers use it to recover the target window from a DC handed
-    // to them: GoldSrc's D3D init does hwnd = WindowFromDC(hdc) and rejects the whole mode with
-    // "not supported by your video card" the moment IsWindow(hwnd) fails, so returning 0 here
-    // reads to the app as "this card cannot do D3D".
-    exports['WindowFromDC'] = (ctx, mem, args) => {
-        const hdc = args[0] >>> 0;
-        const hwnd = System.getInstance().gdiContext.getDCWindow(hdc);
-        // A DC whose window has been destroyed reports NULL, as on Win32.
-        return hwnd && windows.has(hwnd) ? hwnd : 0;
-    };
     exports['DisableProcessWindowsGhosting'] = () => 0;
 
     // LoadIcon gives numbers from there for icons that it did not find.
     exports['DestroyIcon'] = (ctx, mem, args) =>
         args[0]! >= FIRST_LOADICON_HANDLE && args[0]! < nextIconHandle ? 1 : icons.DestroyIcon!(ctx, mem, args);
-
-    exports['GetDCEx'] = (ctx, mem, args) => {
-        const hWnd = args[0];
-        const gdi = System.getInstance().gdiContext;
-        const win = hWnd ? windows.get(hWnd) : undefined;
-        if (!win) {
-            return gdi.createDC();
-        }
-        const { x, y } = getAbsoluteWindowPosition(win);
-        const hdc = gdi.createSizedMemoryDC(win.width, win.height);
-        if (!hdc) return 0;
-        gdi.setDCWindow(hdc, hWnd);
-        gdi.attachWindowBlit(hdc, x, y, win.width, win.height);
-        gdi.seedMemoryDCFromOverlay(hdc);
-        Logger.verbose(LogCategory.USER32,
-            `GetDCEx(0x${hWnd.toString(16)}) -> 0x${hdc.toString(16)}`);
-        return hdc;
-    };
 
     // HMONITOR MonitorFromWindow(HWND, DWORD dwFlags): the monitor the window's rect
     // intersects. An invalid window resolves like a rect on no monitor.

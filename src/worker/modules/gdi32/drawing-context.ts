@@ -1,7 +1,7 @@
 import { asArrayBufferView } from "../../../dom-buffer";
-import { System } from "../../core/system";
 import { boxAround, defaultDrawingAttributes, type Brush, type DrawingAttributes, type DrawingContext, type Pen } from "../../winapi/gdi32/device-context";
 import type { Area, Bounds } from "../../winapi/gdi32/rasterizer";
+import { bitmapMemory } from "./bitmap-memory";
 import { fillDibSectionRect, resolveDibSectionRectRgba, writeBackDibSectionRect } from "./bitmap-resolve";
 import type { DcState, GDIContext, GDIObject } from "./context";
 import type { DcMapping } from "./painting-dc-state";
@@ -87,13 +87,25 @@ export class CanvasDrawing implements DrawingContext {
 
     change(box: Bounds, work: (pixels: Uint32Array) => void): void {
         const { state: { hBitmap } } = this, { left, top } = box, width = box.right - left, height = box.bottom - top, targets = this.targets();
-        const memory = hBitmap ? System.getInstance().process?.getCurrentMemory() : undefined;
+        const memory = hBitmap ? bitmapMemory().bytes() : undefined;
         const section = memory && resolveDibSectionRectRgba(hBitmap, memory, left, top, width, height);
         const image = section ? new ImageData(asArrayBufferView(section.data), width, height) : targets[0]!.getImageData(left, top, width, height);
         work(new Uint32Array(image.data.buffer, image.data.byteOffset, width * height));
         for (const target of targets) target.putImageData(image, left, top);
         writeBackDibSectionRect(hBitmap, { getImageData: () => image }, left, top, width, height);
         this.changed(box);
+    }
+
+    put(picture: ImageData, left: number, top: number): void {
+        const { gdi, hdc, state } = this, { width, height } = picture, part = gdi.clipCopyRect(hdc, left, top, width, height);
+        if (!part) return;
+        const targets = this.targets();
+        // The clip region of a canvas does not hold for putImageData.
+        gdi.forEachClipPart(hdc, left, top, width, height, (x, y, w, h) => {
+            for (const target of targets) target.putImageData(picture, left, top, x - left, y - top, w, h);
+        });
+        writeBackDibSectionRect(state.hBitmap, targets[0]!, part.x, part.y, part.w, part.h);
+        this.changed({ left, top, right: left + width, bottom: top + height });
     }
 
     /** The canvas of the DC, and that of the bitmap in it. */

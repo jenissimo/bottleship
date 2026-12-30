@@ -6,6 +6,7 @@ import { SystemResourceProvider } from "../../core/resources/system-resource-pro
 import { System } from "../../core/system";
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { gammaService } from "../../core/gamma-service";
+import { bitmapMemory } from './bitmap-memory';
 import { resolveBitmapRgba, bitmapPixelsPopulated, writeBackDibSectionRect, fillDibSectionRect } from './bitmap-resolve';
 import { asArrayBufferView } from '../../../dom-buffer';
 import { pickDefined, type FieldPolicy } from '../../savestate/participant';
@@ -183,6 +184,8 @@ export interface DcState {
     skipOverlayFlush?: boolean;
     /** BeginPaint DC: EndPaint owns its publish, so it is never auto-published mid-paint. */
     paintDc?: boolean;
+    /** The one of a window whose class has CS_OWNDC. Neither ReleaseDC nor DeleteDC ends it. */
+    own?: boolean;
     /** Clip region; absent means unbounded (see dc-clip.ts). */
     clip?: DcClipState;
     /** SaveDC levels, innermost last (see saveDcState). */
@@ -202,7 +205,7 @@ export const DC_STATE_FIELDS = {
     fontSize: 'save', fontQuality: 'save', textEscapement: 'save', textAlign: 'save', appliedFont: 'derive',
     appliedFillStyle: 'derive', hBrush: 'save', hPen: 'save', hFont: 'save', hBitmap: 'save', cachedImageData: 'derive',
     cachedPixels32: 'derive', imageDataDirty: 'derive', dirty: 'save', dirtyRect: 'save', windowBlit: 'save', hwnd: 'save',
-    pristine: 'save', surfaceSeeded: 'save', skipOverlayFlush: 'save', paintDc: 'save', clip: 'save', saved: 'save',
+    pristine: 'save', surfaceSeeded: 'save', skipOverlayFlush: 'save', paintDc: 'save', own: 'save', clip: 'save', saved: 'save',
     drawing: 'save',
 } as const satisfies Record<keyof DcState, FieldPolicy>;
 
@@ -727,8 +730,10 @@ export class GDIContext {
         return true;
     }
 
-    dropWindowClientBacking(hwnd: number): void {
+    /** The window is gone. Only EndPaint still has to find its DC. */
+    dropWindow(hwnd: number): void {
         this.windowClientBacking.delete(hwnd);
+        for (const [hdc, state] of this.hdcStates) if (state.hwnd === hwnd && !state.paintDc) this.releaseDC(hdc);
     }
 
     /** Retained client images, for diagnostics: which hwnd has one and over which rect. */
@@ -1643,8 +1648,7 @@ export class GDIContext {
     refreshDibSectionCanvas(hbitmap: number): { data: Uint8ClampedArray; width: number; height: number } | null {
         const userObj = SystemResourceProvider.getInstance().getUserObject(hbitmap);
         if (!userObj || userObj.type !== 'BITMAP' || !userObj.bitsPtr || !userObj.dibStride) return null;
-        const mem = System.getInstance().process?.v86?.mem8
-            ?? System.getInstance().process?.v86?.v86?.cpu?.mem8;
+        const mem = bitmapMemory().bytes();
         if (!mem) return null;
         const fresh = resolveBitmapRgba(hbitmap, mem);
         if (!fresh) return null;
@@ -1695,8 +1699,7 @@ export class GDIContext {
         // the bits would shadow every later guest write.
         let seededPixels: Uint8ClampedArray | null = null;
         if (!bitmapPixelsPopulated(userObj)) {
-            const mem = System.getInstance().process?.v86?.mem8
-                ?? System.getInstance().process?.v86?.v86?.cpu?.mem8;
+            const mem = bitmapMemory().bytes();
             if (mem && userObj.bitsPtr && userObj.dibStride) {
                 seededPixels = resolveBitmapRgba(hbitmap, mem)?.data ?? null;
             }

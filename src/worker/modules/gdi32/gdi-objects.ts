@@ -10,6 +10,7 @@ import { isValidAddress } from "../../core/memory/address-guard";
 import { Logger, LogCategory } from "../../core/logger";
 import { SystemResourceProvider } from "../../core/resources/system-resource-provider";
 import { System } from "../../core/system";
+import { bitmapMemory } from './bitmap-memory';
 import { dibColorMasks } from './bitmap-resolve';
 import { canvasFontFamily, resolveWindowsFontName } from './font-map';
 import { DEFAULT_CHARSET, resolveCharset } from './font-charset';
@@ -513,6 +514,10 @@ export function deleteObject(gdi: GDIContext, hgdiobj: number): boolean {
         if (userObj?.dibBitsPtr) {
             System.getInstance().process?.memory.free(userObj.dibBitsPtr);
             userObj.dibBitsPtr = 0;
+        }
+        if (userObj?.bitsPtr) {
+            bitmapMemory().release(userObj.bitsPtr);
+            userObj.bitsPtr = 0;
         }
 
         // Notify DDraw to invalidate bitmapToSurfaceCache

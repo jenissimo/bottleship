@@ -15,6 +15,7 @@ import { setAuthorityCpu, surfaceHasActiveWriteLease } from "../ddraw/surface-sy
 import { DDSCAPS_SYSTEMMEMORY, DDSCAPS_PRIMARYSURFACE, DDSCAPS_BACKBUFFER } from "../ddraw/constants";
 import { applyRopCode } from './gdi-raster';
 import { DEFAULT_BITMAP_HANDLE, cssToColor } from './gdi-objects';
+import { bitmapMemory } from './bitmap-memory';
 import { resolveDibSectionRectRgba, writeBackDibSectionRect } from './bitmap-resolve';
 import type { GDIContext } from './context';
 
@@ -45,7 +46,7 @@ function syncDibSourceDc(
 ): void {
     const hBmp = srcState?.hBitmap;
     if (!hBmp || hBmp === DEFAULT_BITMAP_HANDLE || !srcCtx) return;
-    const mem = System.getInstance().process?.getCurrentMemory?.();
+    const mem = bitmapMemory().bytes();
     const fresh = mem ? resolveDibSectionRectRgba(hBmp, mem, xSrc, ySrc, width, height, true) : null;
     if (!fresh) {
         // Nothing was converted (a mirrored blit, a rectangle off the bitmap): a canvas

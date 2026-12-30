@@ -107,7 +107,7 @@ export const GDI32_SCHEMA = {
     dcState: DC_STATE_FIELDS,
     savedDc: SAVED_DC_FIELDS,
     drawing: keys<Required<DrawingAttributes>>({
-        rop2: true, fillMode: true, arcDirection: true, brushX: true, brushY: true, brushColor: true, penColor: true, dashPhase: true, arcEnd: true,
+        rop2: true, fillMode: true, arcDirection: true, brushX: true, brushY: true, brushColor: true, penColor: true, dashPhase: true, arcEnd: true, stretchMode: true,
     }),
     canvas: keys<SavedCanvas>({ width: true, height: true, pixels: true }),
     region: keys<DcClipRegion>({ rects: true, x1: true, y1: true, x2: true, y2: true }),

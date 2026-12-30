@@ -125,7 +125,7 @@ import { getGdiMenuLayer } from "./modules/user32/menu-bar";
 import { dropVideoPlaneDirty, getVideoPlanePlan, isVideoPlaneDirty, notifyVideoPlaneComposited } from "./video/video-plane-policy";
 import { getVirtualScreenRect } from "./modules/user32/shared-state";
 import { guestViewOnPlane, setGuestView, setPresentRectListener } from "./backends/webgpu/shared/present-geometry";
-import { flushHeldWindowDCs } from "./modules/user32/window";
+import { flushHeldWindowDCs } from "./modules/user32/window-dcs";
 import { DInput } from "./modules/dinput";
 import { DPlayX } from "./modules/dplayx";
 import { Dpnet } from "./modules/dpnet/dpnet";

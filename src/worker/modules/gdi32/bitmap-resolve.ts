@@ -13,6 +13,7 @@ import { System } from '../../core/system';
 import { SystemResourceProvider } from '../../core/resources/system-resource-provider';
 import { asArrayBufferView } from '../../../dom-buffer';
 import { toPlainGuestMemory } from '../../core/memory/guest-memory';
+import { bitmapMemory } from './bitmap-memory';
 import type { GDIContext } from './context';
 
 export interface ResolvedBitmapRgba {
@@ -33,11 +34,10 @@ export interface StaticImageLayout {
     h: number;
 }
 
-interface BitmapUserObj {
-    type: string;
+/** Pixels in guest memory, and how they are stored. */
+export interface DibPixels {
     width?: number;
     height?: number;
-    pixels?: Uint8Array | Uint8ClampedArray | null;
     bitsPtr?: number;
     dibBpp?: number;
     dibStride?: number;
@@ -45,6 +45,11 @@ interface BitmapUserObj {
     dibPalette?: Uint32Array;
     /** BI_BITFIELDS red/green/blue masks; absent for BI_RGB. */
     dibMasks?: readonly number[];
+}
+
+interface BitmapUserObj extends DibPixels {
+    type: string;
+    pixels?: Uint8Array | Uint8ClampedArray | null;
     isTopDown?: boolean;
     /** Conversion buffer of the last blit that read this bitmap (resolveDibSectionRectRgba, reuse). */
     rectScratch?: Uint8ClampedArray;
@@ -182,7 +187,7 @@ function dib16Lut(masks: readonly [number, number, number]): Uint32Array {
  * little-endian host, which every WebAssembly target is.
  */
 function convertDibRectFast(
-    obj: BitmapUserObj, mem: Uint8Array, out: Uint8ClampedArray, outW: number,
+    obj: DibPixels, mem: Uint8Array, out: Uint8ClampedArray, outW: number,
     x: number, y: number, w: number, h: number, bw: number, bh: number, bpp: number,
 ): boolean {
     if (bpp !== 32 && bpp !== 16 && bpp !== 8) return false;
@@ -194,10 +199,10 @@ function convertDibRectFast(
     const rowOf = (row: number) => obj.bitsPtr! + (obj.dibTopDown ? y + row : bh - 1 - (y + row)) * obj.dibStride!;
     if (bpp === 32) {
         const aligned = ((mem.byteOffset + obj.bitsPtr! + x * 4) & 3) === 0 && (obj.dibStride! & 3) === 0;
-        const mem32 = aligned ? new Uint32Array(mem.buffer, mem.byteOffset, mem.byteLength >>> 2) : null;
+        const mem32 = aligned ? new Uint32Array(mem.buffer, mem.byteOffset, Math.floor(mem.byteLength / 4)) : null;
         for (let row = 0, di = 0; row < h; row++, di += skip) {
             if (mem32) {
-                let si = (rowOf(row) + x * 4) >>> 2;
+                let si = (rowOf(row) + x * 4) / 4;
                 for (let c = 0; c < w; c++, si++, di++) {
                     const v = mem32[si]!;
                     const rgb = (v & 0x0000ff00) | ((v & 0xff) << 16) | ((v >>> 16) & 0xff);
@@ -249,9 +254,16 @@ export function resolveDibSectionRectRgba(
     reuse = false,
     into?: { data: Uint8ClampedArray; width: number; height: number },
 ): { data: Uint8ClampedArray; x: number; y: number; width: number; height: number } | null {
-    mem = toPlainGuestMemory(mem);
     const obj = unwrapBitmapObj(hBitmap);
-    if (!obj || !obj.bitsPtr || !obj.dibStride) return null;
+    return obj?.bitsPtr && obj.dibStride ? dibRectRgba(obj, toPlainGuestMemory(mem), rx, ry, rw, rh, reuse, into) : null;
+}
+
+/** The same for pixels that need not be those of a bitmap. */
+export function dibRectRgba(
+    obj: DibPixels & Pick<BitmapUserObj, "rectScratch">, mem: Uint8Array,
+    rx: number, ry: number, rw: number, rh: number,
+    reuse = false, into?: { data: Uint8ClampedArray; width: number; height: number },
+): { data: Uint8ClampedArray; x: number; y: number; width: number; height: number } | null {
     const bw = obj.width ?? 0, bh = obj.height ?? 0;
     const x = Math.max(0, rx | 0), y = Math.max(0, ry | 0);
     const w = Math.min(rw | 0, bw - x), h = Math.min(rh | 0, bh - y);
@@ -279,7 +291,7 @@ export function resolveDibSectionRectRgba(
     const decoder16 = bpp === 16 ? new Dib16Decoder(dibColorMasks(16, obj.dibMasks)) : null;
     for (let row = 0; row < h; row++) {
         const srcY = obj.dibTopDown ? y + row : bh - 1 - (y + row);
-        const srcRow = obj.bitsPtr + srcY * obj.dibStride;
+        const srcRow = obj.bitsPtr! + srcY * obj.dibStride!;
         const dstOff = row * outStride;
         if (bpp === 32) {
             let so = srcRow + x * 4;
@@ -314,9 +326,10 @@ export function resolveDibSectionRectRgba(
                 out[di + 2] = color & 0xff;
                 out[di + 3] = 255;
             }
-        } else if (bpp === 8 && palette && palette.length > 0) {
+        } else if ((bpp === 8 || bpp === 4) && palette && palette.length > 0) {
             for (let c = 0; c < w; c++) {
-                const color = palette[mem[srcRow + x + c]] ?? 0xff000000;
+                const px = x + c;
+                const color = palette[bpp === 8 ? mem[srcRow + px]! : mem[srcRow + (px >> 1)]! >> (px & 1 ? 0 : 4) & 15] ?? 0xff000000;
                 const di = dstOff + c * 4;
                 out[di] = (color >> 16) & 0xff;
                 out[di + 1] = (color >> 8) & 0xff;
@@ -352,7 +365,7 @@ export function refreshCanvasFromDibSectionRect(
     if (!hBitmap) return false;
     const obj = unwrapBitmapObj(hBitmap);
     if (!obj || !obj.bitsPtr || !obj.dibStride) return false;
-    const mem = System.getInstance().process?.getCurrentMemory?.();
+    const mem = bitmapMemory().bytes();
     if (!mem) return false;
     const bw = obj.width ?? 0, bh = obj.height ?? 0;
     const cx = Math.max(0, x | 0), cy = Math.max(0, y | 0);
@@ -389,10 +402,7 @@ export function writeBackDibSectionRect(
     if (!obj || !obj.bitsPtr || !obj.dibStride) return;
     const bpp = obj.dibBpp ?? 32;
     if (bpp !== 32 && bpp !== 24 && bpp !== 16 && bpp !== 8 && bpp !== 4 && bpp !== 1) return;
-    // Per-pixel write-back below; getCurrentMemory() hands out v86's Proxy, whose
-    // per-element trap V8 cannot JIT. Nothing here re-enters the guest, so the plain
-    // view cannot go stale mid-call.
-    const mem = toPlainGuestMemory(System.getInstance().process?.getCurrentMemory?.());
+    const mem = bitmapMemory().bytes();
     if (!mem) return;
     const bw = obj.width ?? 0, bh = obj.height ?? 0;
     const cx = Math.max(0, x | 0), cy = Math.max(0, y | 0);
@@ -444,7 +454,7 @@ export function fillDibSectionRect(
     if (!obj || !obj.bitsPtr || !obj.dibStride) return null;
     const bpp = obj.dibBpp ?? 32, stride = obj.dibStride, bh = obj.height ?? 0;
     if (left < 0 || top < 0 || left >= right || top >= bottom || right > (obj.width ?? 0) || bottom > bh) return null;
-    const mem = toPlainGuestMemory(System.getInstance().process?.getCurrentMemory?.());
+    const mem = bitmapMemory().bytes();
     if (!mem || obj.bitsPtr + stride * bh > mem.length) return null;
     let value = 0, stored = (b << 16) | (g << 8) | r;
     if (bpp === 16) {
