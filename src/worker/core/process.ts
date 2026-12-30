@@ -628,6 +628,11 @@ export class MemoryManager {
         return this.allocs.firstOverlapping(addr >>> 0, (addr >>> 0) + size, skip);
     }
 
+    /** The lowest block that ends above `from`. */
+    nextLiveBlock(from: number): { addr: number; size: number } | null {
+        return this.allocs.lowestEndingAbove(from);
+    }
+
     allocAt(addr: number, size: number, kind?: RegionKind, perms?: RegionPerms): number {
         const aligned = this.alignUp(size, 8);
         const finalKind = kind ?? 'HEAP';

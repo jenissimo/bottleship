@@ -9,8 +9,8 @@ import {
 } from "./file-guest";
 import { FileObject, mayMap } from "./file-object";
 import {
-    allows, COPY, EXECUTE, GRANULARITY, INVALID_ADDRESS, isExecutable, isWritable, pageEnd, protectionOf, READ, Section, SECTION_EXECUTE, sectionRights,
-    WRITE,
+    allows, COPY, EXECUTE, GRANULARITY, INVALID_ADDRESS, isExecutable, isWritable, LAST_ADDRESS, pageEnd, protectionOf, READ, Section, SECTION_EXECUTE,
+    sectionRights, WRITE,
 } from "./sections";
 import { applyInheritance, markInheritable } from "./security-attributes";
 
@@ -116,9 +116,6 @@ const openFileMapping = (wide: boolean) => (guest: FileGuest, access: number, in
     if (inherit) markInheritable(handle);
     return handle;
 };
-
-/** The addresses that views can have end here. */
-const LAST_ADDRESS = { 4: 0x7fff0000, 8: 0x7fffffff0000 } as const;
 
 function mapViewOfFile(guest: FileGuest, handle: number, access: number, high: number, low: number, size: number, address = 0): number {
     const { files, handles, kernel, memory: { pointerSize }, sections } = guest, section = handles.get(handle), offset = high * 2 ** 32 + low;

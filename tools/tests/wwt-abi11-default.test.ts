@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { BottleShipMachine } from "../../src/worker/wwt/machine";
+import { HotCode } from "../../src/worker/wwt/hot-code";
 import { resolveWwtMode } from "../../src/worker/wwt/mode";
 import { WwtCompiler, WwtTranslationStackOverflow } from "../../src/worker/wwt/translator";
 import { WwtWallClock } from "../../src/worker/wwt/wall-clock";
@@ -377,6 +378,23 @@ describe("fast ABI11 in the BottleShip runtime", () => {
         core.setCodePermissionReader(() => false);
         return { machine, hypercall, core };
     }
+
+    test("every slice tells the search for hot functions how many frames there were", async () => {
+        const { machine, core } = await fastCpu();
+        try {
+            const presents: number[] = [];
+            machine.hotCode = Object.assign(Object.create(HotCode.prototype), { poll: (_now: number, count: number) => { presents.push(count); }, end() {} });
+            core.readPresents = () => 7;
+            core.mem8.set([0xf4], PARK);
+            core.reg32[4] = STACK;
+            core.instruction_pointer[0] = PARK;
+            runGuest(core, () => core.in_hlt[0] !== 0);
+            expect(presents.length).toBeGreaterThan(0);
+            expect(new Set(presents)).toEqual(new Set([7]));
+        } finally {
+            machine.dispose();
+        }
+    });
 
     test("cpuid names the processor that the Win32 API reports", async () => {
         const { machine, core } = await fastCpu();

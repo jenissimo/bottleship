@@ -10,6 +10,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { System } from "../../src/worker/core/system";
 import { ModuleRegistry } from "../../src/worker/core/module-registry";
 import {
@@ -22,6 +23,10 @@ import {
 // Imported, not copied: the fast path's own guard compares against this constant, so a
 // layout change must move the fixture with it rather than silently testing a dead range.
 import { MEM_HEAP_BASE } from "../../src/worker/core/cpu/emulator-config";
+import { preserveMemBinding } from "./helpers/scoped-process-state";
+
+preserveMemBinding();
+
 const PAGE_READWRITE = 0x04;
 /** VirtualQuery's MEM_IMAGE Type — a flag that happens to look like an address. */
 const MEM_IMAGE_TYPE = 0x01000000;
@@ -87,12 +92,14 @@ describe("VirtualQuery fast path == full body", () => {
 
         const addressSpace = {
             fill: (addr: number, size: number, value: number) => { mem.fill(value, addr, addr + size); },
+            validateRange: () => true,
             getRegion: () => undefined,
             getLayoutBucket: () => null,
             findRegionsIntersecting: () => [],
         };
 
         const system = System.getInstance() as any;
+        Mem.bind(() => mem);
         system.process = {
             memory: memoryManager,
             addressSpace,

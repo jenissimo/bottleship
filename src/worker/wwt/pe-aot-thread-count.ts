@@ -32,7 +32,7 @@ type HostNavigator = { hardwareConcurrency?: unknown; deviceMemory?: unknown; us
 
 /** How much of the processor the translations get that only make the next start faster. */
 export interface PeAotRefreshPace {
-    /** How many files one start translates again. */
+    /** How many files one start translates again. The program's hot functions do not count. */
     most: number;
     /** They begin once no further file has asked for it for this long: the program is loaded then. */
     quietMs: number;
@@ -51,6 +51,16 @@ export function peAotHost(navigator: HostNavigator = globalThis.navigator ?? {})
 /** Whether this host translates again what a bundle brought, or what only gets faster by it. Entries that its own translation lacks are added on any host. */
 export function hostImprovesPeAot({ processors }: PeAotHost = peAotHost()): boolean {
     return processorCount(processors) >= FEWEST_TO_IMPROVE;
+}
+
+/** Whether this host finds out what a program spends its time in and translates that once more, while the program runs. */
+export function hostRecordsHeat(host: PeAotHost = peAotHost()): boolean {
+    return hostImprovesPeAot(host) && !hasLittleMemory(host.memoryGB);
+}
+
+/** The recording keeps one processor busy for 25 ms at a time. */
+export function heatPauseMs({ processors }: PeAotHost = peAotHost()): number {
+    return processorCount(processors) > FEW_PROCESSORS ? 200 : 800;
 }
 
 export function peAotRefreshPace({ processors, memoryGB }: PeAotHost): PeAotRefreshPace {

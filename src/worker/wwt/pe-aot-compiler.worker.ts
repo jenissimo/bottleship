@@ -1,4 +1,4 @@
-import type { PeAotCompileMessage, PeAotWorkerRequest } from "./pe-aot-compiler";
+import type { PeAotCompileMessage, PeAotImageRequest, PeAotWorkerRequest } from "./pe-aot-compiler";
 import { WwtCompiler, WwtPeRefused, type PeProgressSink } from "./translator";
 import { createPeAotWorkReporter } from "./pe-aot-progress";
 
@@ -7,7 +7,10 @@ const scope = self as unknown as {
     postMessage(message: PeAotCompileMessage, transfer?: Transferable[]): void;
 };
 
-function createCompiler({ module, threads, cacheId }: PeAotWorkerRequest, progress: PeProgressSink): WwtCompiler {
+/** Three times what the largest of the measured games took. */
+const HOT_HEAP_LIMIT = 256 << 20;
+
+function createCompiler({ module, threads, cacheId }: PeAotImageRequest, progress: PeProgressSink): WwtCompiler {
     if (threads) {
         try {
             const compiler = WwtCompiler.fromAbi11Module(threads.module, cacheId, progress);
@@ -24,6 +27,14 @@ function createCompiler({ module, threads, cacheId }: PeAotWorkerRequest, progre
 scope.onmessage = ({ data: request }: MessageEvent<PeAotWorkerRequest>) => {
     const startedAt = performance.timeOrigin + performance.now();
     try {
+        if ("hot" in request) {
+            // Without a sink for its progress, nothing would look at its memory.
+            const compiler = WwtCompiler.fromAbi11Module(request.module, request.cacheId, () => {}, HOT_HEAP_LIMIT);
+            compiler.atomics = !!request.atomics;
+            const wasm = compiler.translateHot(request.hot, request.guestLimit);
+            scope.postMessage({ type: "done", wasm }, [wasm.buffer]);
+            return;
+        }
         const { file, profile, guestLimit, codeWrites, inlineProfile, usualTargets } = request;
         const progress = createPeAotWorkReporter(work => scope.postMessage({ type: "compiling", startedAt, work }));
         const compiler = createCompiler(request, progress.update);

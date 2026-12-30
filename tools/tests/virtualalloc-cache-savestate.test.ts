@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { AddressSpace } from "../../src/worker/core/memory/address-space";
+import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { MemoryManager } from "../../src/worker/core/process";
 import { ModuleRegistry } from "../../src/worker/core/module-registry";
 import { System } from "../../src/worker/core/system";
@@ -7,6 +8,9 @@ import {
     exports as api, resetHeapSlab, captureKernel32Memory, restoreKernel32Memory,
 } from "../../src/worker/modules/kernel32/memory";
 import { MEM_HEAP_BASE } from "../../src/worker/core/cpu/emulator-config";
+import { preserveMemBinding } from "./helpers/scoped-process-state";
+
+preserveMemBinding();
 
 // A block VirtualFree parks for recycling is FREE to the guest but still allocated in
 // MemoryManager. The snapshot carries MemoryManager's view, so it must carry the parking
@@ -32,6 +36,7 @@ const state = (address: number) => {
 function newProcess(): void {
     space = new AddressSpace(() => mem); space.initializeLayout(mem.length);
     memory = new MemoryManager(space); memory.refreshLayoutBuckets();
+    Mem.bind(() => mem);
     system.process = { addressSpace: space, memory, moduleRegistry: new ModuleRegistry(), getCurrentMemory: () => mem };
 }
 
