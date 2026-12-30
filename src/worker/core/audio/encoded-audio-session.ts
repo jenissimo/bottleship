@@ -70,6 +70,18 @@ export interface EncodedPlayOptions {
     handOver?: boolean;
 }
 
+/** What a savestate keeps of a session. The host source is not in it: play() asks for a new one. */
+export interface EncodedAudioState extends EncodedAudioInfo {
+    bytes: Uint8Array | null;
+    /** Seconds. */
+    position: number;
+    rate: number;
+    /** Linear gain 0..1. */
+    volume: number;
+    /** -1..1. */
+    pan: number;
+}
+
 export class EncodedAudioSession {
     // @transient(id allocator: never reused, so a late event of an earlier session matches nothing)
     private static nextSourceId = 0x51000000;
@@ -112,6 +124,27 @@ export class EncodedAudioSession {
         this.mimeType = "";
         this.sampleRate = DEFAULT_SAMPLE_RATE;
         this.duration = 0;
+    }
+
+    capture(): EncodedAudioState & { name?: string } {
+        const { bytes, mimeType, sampleRate, duration, position, rate, volume, pan, origin: { name } } = this;
+        return { bytes, mimeType, sampleRate, duration, position, rate, volume, pan, ...(name !== undefined && { name }) };
+    }
+
+    /** Leaves the session stopped at the saved position; the owner calls play() if it was running. */
+    restore(saved: EncodedAudioState, origin: SoundOrigin): void {
+        if (saved.bytes) this.open(saved.bytes, saved, origin);
+        else {
+            this.close();
+            this.origin = origin;
+            this.mimeType = saved.mimeType;
+            this.sampleRate = saved.sampleRate;
+            this.duration = saved.duration;
+        }
+        this.rate = saved.rate;
+        this.volume = saved.volume;
+        this.pan = saved.pan;
+        this.positionSec = this.clamp(saved.position);
     }
 
     /** Seconds. */

@@ -27,6 +27,7 @@ export const PARTICIPANT_IDS = [
     'gdi32-palettes',
     'ole32',
     'oleaut32',
+    'quartz',
     'ddraw',
     'opengl32',
     'd3d9',

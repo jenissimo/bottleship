@@ -55,6 +55,7 @@ import {
 } from "./constants";
 import { AUDIO_MIME_TYPES } from "@bottleship/formats/audio";
 import { reportSoundFailure } from "../../core/audio/host-audio";
+import { savestateParticipants, savestatesEnabled } from "../../savestate/participant";
 
 /**
  * What RenderFile hands to the audio path, or null to let the video path try. Null is
@@ -80,7 +81,22 @@ export class Quartz implements IModule {
     vtables: Record<string, VTableInfo> = {};
     private process!: Process;
 
+    /** The graphs are COM objects, which the resource table saves; here is only what it cannot restart. */
+    registerSavestate(): () => void {
+        FilterGraphObject.registerSavestateCodec();
+        return savestateParticipants.add({
+            id: 'quartz', version: 1, order: 68, covers: ['quartz'], schema: { resources: 'quartz-filter-graph-v1' },
+            capture: () => null,
+            restore: async () => {
+                const pending: Array<Promise<void>> = [];
+                this.forEachFilterGraph(graph => { pending.push(graph.resumeAfterRestore()); });
+                await Promise.all(pending);
+            },
+        });
+    }
+
     initialize(process: Process): void {
+        if (savestatesEnabled()) this.registerSavestate();
         this.process = process;
 
         // Register interfaces in the registry
