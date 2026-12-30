@@ -1,16 +1,17 @@
 /**
  * COMDLG32.dll - Common Dialog Box Library
  *
- * Provides standard Windows dialogs: file open/save, print, find/replace, color/font pickers.
- * Most dialogs are stubbed to return FALSE (user cancelled), except GetFileTitleA which extracts filename.
+ * The file dialogs are those of winapi/comdlg32. The other ones return FALSE, as if the user had cancelled them.
  */
 
 import { IModule } from "../core/module";
 import { Process } from "../core/process";
 import { ThunkImplementation } from "../core/thunking/thunk-dispatcher";
 import { Logger, LogCategory } from "../core/logger";
-import { Marshaler } from "../core/memory/marshaler";
-import { encodeAnsi } from "./codepage-utils";
+import { System } from "../core/system";
+import type { VirtualFileSystem } from "../runtime/filesystem/vfs";
+import { FILE_DIALOG_EXPORTS, type DialogGuest } from "../winapi/comdlg32/file-dialog";
+import { exports32, Guest32 } from "../winapi/guest32";
 import { savestateParticipants, savestatesEnabled, stateKeys, type FieldPolicy } from "../savestate/participant";
 import { CaptureRefusal } from "../savestate/object-codecs";
 import type { SaveValue } from "../savestate/value-codec";
@@ -28,11 +29,18 @@ export const COMDLG32_SCHEMA = {
     state: stateKeys<Comdlg32State>({ lastError: true }),
 };
 
+class DialogGuest32 extends Guest32 implements DialogGuest {
+    constructor(readonly dialogErrors: DialogGuest["dialogErrors"]) { super(); }
+    get files(): VirtualFileSystem { return System.getInstance().fileSystem; }
+    park(work: Promise<number>): number { return this.defer(work); }
+}
+
 export class Comdlg32 implements IModule {
     name = "comdlg32";
     exports: Record<string, ThunkImplementation> = {};
 
-    private lastError: number = 0;  // 0 = no error
+    /** One for all threads, as savestates have it. */
+    private lastError: number = 0;
 
     captureSavestate(): Comdlg32State {
         return { lastError: this.lastError };
@@ -58,51 +66,8 @@ export class Comdlg32 implements IModule {
 
     initialize(_process: Process): void {
         if (savestatesEnabled()) this.registerSavestate();
-        // File open/save dialogs - return FALSE (user cancelled)
-        this.exports["GetOpenFileNameA"] = this.stubDialog("GetOpenFileNameA");
-        this.exports["GetOpenFileNameW"] = this.stubDialog("GetOpenFileNameW");
-        this.exports["GetSaveFileNameA"] = this.stubDialog("GetSaveFileNameA");
-        this.exports["GetSaveFileNameW"] = this.stubDialog("GetSaveFileNameW");
-
-        // Extract filename from path
-        this.exports["GetFileTitleA"] = (ctx, mem, args) => {
-            const lpszFile = args[0];
-            const lpszTitle = args[1];
-            const cbBuf = args[2];
-
-            if (!lpszFile || !lpszTitle || cbBuf === 0) {
-                Logger.verbose(LogCategory.SYSTEM, `GetFileTitleA: invalid params`);
-                return -1; // Error
-            }
-
-            const fullPath = Marshaler.readString(mem, lpszFile);
-            const filename = fullPath.split(/[/\\]/).pop() || "";
-
-            const required = encodeAnsi(filename).length + 1;
-            Logger.verbose(LogCategory.SYSTEM, `GetFileTitleA: "${fullPath}" -> "${filename}" (${required} of ${cbBuf} bytes)`);
-            if (cbBuf < required) return required;
-            Marshaler.writeString(mem, lpszTitle, filename);
-            return 0; // Success
-        };
-
-        this.exports["GetFileTitleW"] = (ctx, mem, args) => {
-            const lpszFile = args[0];
-            const lpszTitle = args[1];
-            const cbBuf = args[2];
-
-            if (!lpszFile || !lpszTitle || cbBuf === 0) {
-                Logger.verbose(LogCategory.SYSTEM, `GetFileTitleW: invalid params`);
-                return -1; // Error
-            }
-
-            const fullPath = Marshaler.readWideString(mem, lpszFile);
-            const filename = fullPath.split(/[/\\]/).pop() || "";
-
-            Logger.verbose(LogCategory.SYSTEM, `GetFileTitleW: "${fullPath}" -> "${filename}" (of ${cbBuf})`);
-            if (cbBuf <= filename.length) return filename.length + 1;
-            Marshaler.writeWideString(mem, lpszTitle, filename);
-            return 0; // Success
-        };
+        const errors: DialogGuest["dialogErrors"] = { get: () => this.lastError, set: (_thread, error) => { this.lastError = error; } };
+        Object.assign(this.exports, exports32(FILE_DIALOG_EXPORTS, new DialogGuest32(errors)));
 
         // Find/Replace text dialogs - return NULL (dialog not created)
         this.exports["FindTextA"] = this.stubDialogHandle("FindTextA");
@@ -123,13 +88,6 @@ export class Comdlg32 implements IModule {
         // Font picker - return FALSE (user cancelled)
         this.exports["ChooseFontA"] = this.stubDialog("ChooseFontA");
         this.exports["ChooseFontW"] = this.stubDialog("ChooseFontW");
-
-        // Error handling
-        this.exports["CommDlgExtendedError"] = (ctx, mem, args) => {
-            const err = this.lastError;
-            Logger.verbose(LogCategory.SYSTEM, `CommDlgExtendedError: ${err}`);
-            return err;
-        };
     }
 
     reset(): void {

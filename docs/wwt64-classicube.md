@@ -158,4 +158,4 @@ Present rate. It cannot determine display scanout or GPU execution time.
   The process keeps the final screen available until disposal.
 * File timestamps are process-local. Common file dialogs browse the virtual
   filesystem. Clipboard data is process-local. The game test used its built-in
-  save menu. The dialog bridge has separate tests.
+  save menu. The file dialogs have separate tests.

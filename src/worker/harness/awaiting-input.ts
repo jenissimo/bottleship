@@ -1,6 +1,6 @@
 /**
  * Is the guest idle ON PURPOSE — a UI thread parked on its message queue in front of a
- * visible window that has something to press?
+ * visible window that has something to press, or in a file dialog that the page draws?
  *
  * A launcher / setup dialog presents nothing while it waits, so a run gated on present
  * serials reads it as a hang at whatever serial the last full-screen flip left behind.
@@ -44,6 +44,8 @@ export interface AwaitingInputVerdict {
      *  working (a loader thread), so the dialog is not necessarily the whole story. */
     runnable: number[];
     windows: Array<{ hwnd: string; title: string; controls: string[] }>;
+    /** Captions of the open file dialogs. They are no windows of the guest, and hold their thread like any async call. */
+    fileDialogs: readonly string[];
     note: string;
 }
 
@@ -77,31 +79,37 @@ function collectControls(
     for (const c of w.children) collectControls(wins, c, out, seen);
 }
 
+const WINDOW_NOTE = "a UI thread is blocked on its message queue in front of a window with enabled controls: "
+    + "the guest is waiting for input, not hung. Drive it (click/key/waitForControl) rather than "
+    + "waiting on present serials; a dialog presents nothing while it waits.";
+const FILE_NOTE = "a thread waits for the answer to a file dialog: chooseFile(name) gives it a file, dismissModal() cancels it.";
+
 /**
- * null unless some thread is parked on its message queue AND a visible, enabled
- * top-level window offers at least one visible, enabled control — the two facts that
- * together mean "waiting for the user", whatever else the process is doing.
+ * null unless a file dialog is open, or some thread is parked on its message queue AND a
+ * visible, enabled top-level window offers at least one visible, enabled control — the two
+ * facts that together mean "waiting for the user", whatever else the process is doing.
  */
 export function assessAwaitingInput(
     threads: readonly AwaitingInputThread[],
     queueWaiters: readonly number[],
     wins: ReadonlyMap<number, AwaitingInputWindow>,
+    fileDialogs: readonly string[] = [],
 ): AwaitingInputVerdict | null {
     const known = new Set(threads.map((t) => t.id));
     const waiters = new Set<number>();
     for (const id of queueWaiters) if (known.has(id)) waiters.add(id);
     for (const t of threads) if (t.waitReasonName === "MESSAGE") waiters.add(t.id);
-    if (waiters.size === 0) return null;
+    if (waiters.size === 0 && fileDialogs.length === 0) return null;
 
     const windows: AwaitingInputVerdict["windows"] = [];
-    for (const [hwnd, w] of wins) {
+    for (const [hwnd, w] of waiters.size > 0 ? wins : []) {
         if ((w.style & WS_CHILD) !== 0 || !interactive(w)) continue;
         const controls: string[] = [];
         const seen = new Set<number>([hwnd]);
         for (const c of w.children) collectControls(wins, c, controls, seen);
         if (controls.length > 0) windows.push({ hwnd: "0x" + hwnd.toString(16), title: w.title, controls });
     }
-    if (windows.length === 0) return null;
+    if (windows.length === 0 && fileDialogs.length === 0) return null;
 
     const runnable = threads
         .filter((t) => !waiters.has(t.id) && (t.stateName === "READY" || t.stateName === "RUNNING"))
@@ -110,8 +118,7 @@ export function assessAwaitingInput(
         messageWaiters: [...waiters].sort((a, b) => a - b),
         runnable,
         windows,
-        note: "a UI thread is blocked on its message queue in front of a window with enabled controls: "
-            + "the guest is waiting for input, not hung. Drive it (click/key/waitForControl) rather than "
-            + "waiting on present serials; a dialog presents nothing while it waits.",
+        fileDialogs,
+        note: [...windows.length > 0 ? [WINDOW_NOTE] : [], ...fileDialogs.length > 0 ? [FILE_NOTE] : []].join(" "),
     };
 }

@@ -15,6 +15,7 @@ import { exports as files32, resetFileIoState } from "../../../src/worker/module
 import { exports as heap32 } from "../../../src/worker/modules/kernel32/memory";
 import { exports as sync } from "../../../src/worker/modules/kernel32/sync";
 import { exports as time32 } from "../../../src/worker/modules/kernel32/time/time";
+import { Comdlg32 } from "../../../src/worker/modules/comdlg32";
 import { Crypt32 } from "../../../src/worker/modules/crypt32";
 import { resetDpiAwareness } from "../../../src/worker/modules/user32/dpi-awareness";
 import { resetUser32Classes } from "../../../src/worker/modules/user32/class";
@@ -95,7 +96,7 @@ export interface GuestRig {
     readonly handles: FileHandles;
     /** How many blocks of its heap the program and Windows have in use. */
     readonly blocks: number;
-    /** A kernel32, user32, ws2_32 or crypt32 call of the first thread, or of the one whose code runs. Negative arguments are sign-extended. */
+    /** A kernel32, user32, ws2_32, crypt32 or comdlg32 call of the first thread, or of the one whose code runs. Negative arguments are sign-extended. */
     call(name: string, ...args: number[]): number;
     /** `call` for a function that returns a pointer: `call` tells only the lower half. */
     pointer(name: string, ...args: number[]): number;
@@ -269,8 +270,10 @@ function i386(files?: VirtualFileSystem): GuestRig {
     installUser32WindowObservers(windows);
     sched.onThreadTerminated = tid => windows.threadEnded(tid);
     const winsock = getWsaProcessState(system.process);
+    const dialogs = new Comdlg32();
+    dialogs.initialize(system.process);
     const handlers: Record<string, ThunkImplementation> = {
-        ...HANDLERS32, ...createMessageExports(), ...createWindowExports(),
+        ...HANDLERS32, ...dialogs.exports, ...createMessageExports(), ...createWindowExports(),
         ...exports32({ ...SOCKET_EXPORTS, ...CONVERSION_EXPORTS, ...NAME_EXPORTS }, new NameGuest32(winsock, system.process)),
         ...exports32({ ...OVERLAPPED_SOCKET_EXPORTS, ...IOCTL_EXPORTS, ...EXTENSION_EXPORTS },
             new RequestGuest32(winsock.table, winsock.setError, winsock.counter, system.process, () => handlers)),
@@ -446,6 +449,7 @@ function amd64(files?: VirtualFileSystem): GuestRig {
     const threads = new Win64Threads(machine, handles, () => {});
     // The pointer belongs to the emulator, whatever ABI the program has.
     const screen = Object.assign(System.getInstance() as any, desktop(() => machine.activeContext.tid)), windows: WindowManager = screen.windowManager;
+    if (files) screen.fileSystem = files;
     const user = installWin64Desktop(machine, screen, threads.guest, heap);
     threads.onExit = user.endThread;
     const sections = installWin64Memory(machine, threads.guest);
@@ -457,7 +461,7 @@ function amd64(files?: VirtualFileSystem): GuestRig {
     const words = (value: bigint) => new Uint8Array(new BigUint64Array([value]).buffer);
     const word = (value: number) => BigInt.asUintN(64, BigInt(value));
 
-    const libraries = ["kernel32", "user32", "ws2_32", "mswsock", "crypt32"].map(name => name + ".dll");
+    const libraries = ["kernel32", "user32", "ws2_32", "mswsock", "crypt32", "comdlg32"].map(name => name + ".dll");
     const find = (name: string): bigint => {
         for (const library of libraries) {
             const address = imports.resolve(library, name);
