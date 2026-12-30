@@ -8,11 +8,13 @@ import { System } from '../../core/system';
 import { Marshaler } from '../../core/memory/marshaler';
 import { decodeAnsi, withoutHalf } from '../../core/memory/ansi-text';
 import { loadBitmapFromPeResource } from '../kernel32/bitmap-extractor';
-import { loadIconFromPeResource } from '../kernel32/icon-extractor';
 import { resolveBitmapRgba, resolveIconRgba, resolveDib32RawAlphaRgba } from '../gdi32/bitmap-resolve';
 import { desktopBackground } from '../../runtime/desktop-background';
 import { getSystemColorBrush } from './system';
 import { asArrayBufferView } from '../../../dom-buffer';
+import { exports32 } from '../../winapi/guest32';
+import { iconGuest32 } from '../../winapi/user32/icon-guest32';
+import { getIconInfo, IMAGE_BITMAP, LOAD_EXPORTS } from '../../winapi/user32/icons';
 import { composeIconFromBits, iconBitsLength } from './icon-bits';
 
 const DT_CALCRECT = 0x00000400;
@@ -595,38 +597,8 @@ export function registerWindowDrawingExports(exports: Record<string, ThunkImplem
         return res ? 1 : 0;
     };
 
-    // HANDLE CopyImage(HANDLE h, UINT type, int cx, int cy, UINT flags). An icon or cursor
-    // copy is a NEW handle — DestroyIcon on either must leave the other alive. Bitmaps
-    // still alias their source.
-    exports['CopyImage'] = (ctx, mem, args) => {
-        const LR_COPYRETURNORG = 0x4;
-        const LR_COPYDELETEORG = 0x8;
-        const hImage = args[0] >>> 0;
-        const cx = args[2] | 0;
-        const cy = args[3] | 0;
-        const flags = args[4] >>> 0;
-        const provider = System.getInstance().resourceProvider;
-        const src = hImage ? provider.getUserObject(hImage) : null;
-        if (!src || (src.type !== 'ICON' && src.type !== 'CURSOR')) return hImage;
-        const sameSize = (cx === 0 || cx === src.width) && (cy === 0 || cy === src.height);
-        if ((flags & LR_COPYRETURNORG) && sameSize) return hImage;
-        const { shared: _shared, systemCursorId: _systemCursorId, ...rest } = src;
-        const copy = provider.registerUserObject({ ...rest });
-        if ((flags & LR_COPYDELETEORG) && !src.shared && src.systemCursorId === undefined) {
-            provider.unregisterUserObject(hImage);
-        }
-        return copy;
-    };
-    exports['GetIconInfo'] = (ctx, mem, args) => {
-        const piconinfo = args[1] >>> 0;
-        if (piconinfo && piconinfo + 20 <= mem.length) {
-            const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-            view.setUint32(piconinfo + 0, 0, true); // fIcon = FALSE
-            view.setUint32(piconinfo + 4, 0, true); // xHotspot
-            view.setUint32(piconinfo + 8, 0, true); // yHotspot
-            view.setUint32(piconinfo + 12, 0, true); // hbmMask
-            view.setUint32(piconinfo + 16, 0, true); // hbmColor
-        }
-        return 1;
-    };
+    // Bitmaps still alias their source.
+    const copyIcon = exports32(LOAD_EXPORTS, iconGuest32).CopyImage!;
+    exports['CopyImage'] = (ctx, mem, args) => args[1] === IMAGE_BITMAP ? args[0]! : copyIcon(ctx, mem, args);
+    exports['GetIconInfo'] = exports32({ GetIconInfo: ['hp:u', getIconInfo] }, iconGuest32).GetIconInfo!;
 }

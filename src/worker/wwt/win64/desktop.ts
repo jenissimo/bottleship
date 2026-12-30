@@ -15,6 +15,7 @@ import { CLASS_EXPORTS, classNameAt } from "../../winapi/user32/classes";
 import { CHARACTER_EXPORTS } from "../../winapi/user32/characters";
 import { CLIPBOARD_EXPORTS, resetClipboard } from "../../winapi/user32/clipboard";
 import { CURSOR_EXPORTS } from "../../winapi/user32/cursor";
+import { ICON_EXPORTS, LOAD_EXPORTS, type IconGuest } from "../../winapi/user32/icons";
 import { defaultProcedure } from "../../winapi/user32/default-procedure";
 import { DESTROY_EXPORTS, endThreadWindows } from "../../winapi/user32/destroy";
 import { FAMILY_EXPORTS } from "../../winapi/user32/family";
@@ -38,7 +39,7 @@ import { installWindowState } from "./window-state";
 import type { WindowView } from "./window-view";
 import { installWindowGdi } from "./gdi";
 import { installWindowDialogs } from "./dialogs";
-import { installWindowResources } from "./window-resources";
+import { windowResources } from "./window-resources";
 import { readString } from "./modules";
 import { defineSending, defineShared } from "./shared";
 
@@ -69,7 +70,7 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, pro
     const raw = installWindowInput(machine, desktop);
     const gdi = installWindowGdi(machine, desktop);
     const dialogs = installWindowDialogs(machine, desktop, program, readText);
-    const resources = installWindowResources(machine, desktop);
+    const resources = windowResources(memory, desktop);
     const state = installWindowState(machine, desktop);
     const stats = { messages: 0, keyDowns: 0, keyUps: 0, mouseDowns: 0, mouseUps: 0,
         callbacks: 0, sleeps: 0, windowsCreated: 0,
@@ -205,8 +206,8 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, pro
         refresh: () => desktop.refreshHostView?.(),
     };
     const defaultProcedureAt = (wide: boolean) => Number(imports.resolve("user32.dll", wide ? "DefWindowProcW" : "DefWindowProcA"));
-    const guest: WindowGuest = Object.assign(Object.create(program) as HandleGuest, {
-        windows, input, screen,
+    const guest: WindowGuest & IconGuest = Object.assign(Object.create(program) as HandleGuest, {
+        windows, input, screen, ...resources.guest,
         freeGlobal: (handle: number) => { heap.freeGlobal(BigInt(handle)); },
         receives,
         procedureOf: (window: WindowInfo, wide: boolean) => window.wndProc || defaultProcedureAt(wide),
@@ -230,7 +231,7 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, pro
     });
     defineShared(imports, "user32.dll", guest, {
         ...CLIPBOARD_EXPORTS, ...METRIC_EXPORTS, ...DPI_AWARENESS_EXPORTS, ...USER_ATOM_EXPORTS, ...CHARACTER_EXPORTS, ...POST_EXPORTS,
-        ...WINDOW_EXPORTS, ...CURSOR_EXPORTS, ...CLASS_EXPORTS, ...FAMILY_EXPORTS, ...WINDOW_LONG_EXPORTS, ...REPLY_EXPORTS,
+        ...WINDOW_EXPORTS, ...CURSOR_EXPORTS, ...CLASS_EXPORTS, ...FAMILY_EXPORTS, ...WINDOW_LONG_EXPORTS, ...REPLY_EXPORTS, ...ICON_EXPORTS, ...LOAD_EXPORTS,
     });
     defineSending(imports, "user32.dll", guest, {
         ...ACTIVATION_EXPORTS, ...WINDOW_POS_EXPORTS, ...SHOW_WINDOW_EXPORTS, ...DESTROY_EXPORTS, ...WINDOW_TEXT_EXPORTS, ...SEND_EXPORTS,

@@ -3,7 +3,7 @@
  */
 import { describe, expect, test } from 'bun:test';
 import { layoutStaticControlImage } from '../../src/worker/modules/gdi32/bitmap-resolve';
-import { decodeIconResource } from '../../src/worker/modules/kernel32/icon-extractor';
+import { decodeIconPicture } from '../../src/worker/winapi/user32/icon-image';
 
 const SS_CENTERIMAGE = 0x0200;
 
@@ -27,9 +27,9 @@ describe('layoutStaticControlImage', () => {
     });
 });
 
-describe('decodeIconResource', () => {
+describe('decodeIconPicture', () => {
     test('returns null for truncated data', () => {
-        expect(decodeIconResource(new Uint8Array(10))).toBeNull();
+        expect(decodeIconPicture(new Uint8Array(10), false)).toBeNull();
     });
 
     test('decodes minimal 1x1 32bpp icon', () => {
@@ -45,7 +45,7 @@ describe('decodeIconResource', () => {
         view.setUint16(14, 32, true);
         data[biSize] = 128;
         data[biSize + 3] = 255;
-        const decoded = decodeIconResource(data);
+        const decoded = decodeIconPicture(data, false);
         expect(decoded).not.toBeNull();
         expect(decoded!.width).toBe(1);
         expect(decoded!.height).toBe(1);
