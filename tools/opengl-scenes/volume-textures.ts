@@ -147,10 +147,10 @@ const VOLUMES: Readonly<Record<string, readonly [story: (volume: Volume) => void
         everySlice(volume, 4, 1);
         texture();
         filter(gl.NEAREST_MIPMAP_NEAREST);
-        image(0, [2, 1, 6], noise(2 * 6 * 4, 3));
+        image(0, [2, 1, 8], noise(2 * 8 * 4, 3));
         gl.generateMipmap(gl.TEXTURE_3D);
-        everySlice(volume, 3, 1);
-        everySlice(volume, 1, 2);
+        everySlice(volume, 4, 1);
+        everySlice(volume, 1, 3);
     }, ROUNDING],
     "levels of a volume whose sizes are not powers of two": [volume => {
         const { gl, image, filter } = volume, size = [12, 6, 10] as const;
