@@ -164,7 +164,9 @@ export function createFileIOExports(ctx: MSSContext): Record<string, ThunkImplem
         if (size <= 0 || size > 0x10000000) {
             return 0;
         }
-        return ctx.process.memory.alloc(size);
+        const block = ctx.process.memory.alloc(size);
+        if (block) ctx.memAllocatedByMss.add(block);
+        return block;
     };
 
     // _AIL_mem_free_lock@4

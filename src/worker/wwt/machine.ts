@@ -9,7 +9,7 @@ import { hostImprovesPeAot } from "./pe-aot-thread-count";
 import type { PeAotStatus } from "./pe-aot-progress";
 import type { BundlePeAot } from "./pe-aot-layer";
 import { WwtWallClock } from "./wall-clock";
-import { HotCode, type HotCodeImage } from "./hot-code";
+import { HotCode, type HotCodeImage, type HotCodeStart } from "./hot-code";
 import type { HeatCpu } from "./heat-sampler";
 import { locateTrap, trapAddress, WwtTrapMap, type Trap, type TrapSites } from "./traps";
 import { holdsCode, IdleTranslations, type CodeSnapshot } from "./idle-translations";
@@ -137,7 +137,7 @@ export class BottleShipMachine implements WwtMachine {
     private imageRelinks: Promise<void> = Promise.resolve();
     private fullResets = 0;
     hotCode?: HotCode;
-    /** Whether `hotCode` may need the images. Those that a program imports are linked before it starts. */
+    /** Whether images stay as they were packed, for `hotCode`. Elsewhere it takes their code from memory again. */
     keepsImages = false;
     private hotModule?: LinkedModule;
     /** Words that the recording of `hotCode` reads: whether this worker's CPU is in translated code, and whether to look. */
@@ -979,9 +979,9 @@ export class BottleShipMachine implements WwtMachine {
                 key = recording;
             }
         }
-        const forHotCode = this.keepsImages && this.compiler.supportsHotCode;
-        const relink = tracked && codeWrites === "ignore" ? this.relinker(forHotCode ? always(file) : packedAgain(file, digest, tracked.base, tracked.executableRanges!),
-            name, tracked, profile, bundle, allowCompile !== false, inlineProfile, usualTargets) : undefined;
+        const again = tracked && codeWrites === "ignore" ? this.keepsImages && this.compiler.supportsHotCode ? always(file) :
+            packedAgain(file, digest, tracked.base, tracked.executableRanges!) : undefined;
+        const relink = again && this.relinker(again, name, tracked!, profile, bundle, allowCompile !== false, inlineProfile, usualTargets);
         const cached = allowCompile ? await readPeAot(key) : null;
         const background = allowCompile && !!this.wallClock && typeof Worker !== "undefined";
         const plan = planPeAot(cached?.seeds ?? null, profile, background);
@@ -1065,8 +1065,8 @@ export class BottleShipMachine implements WwtMachine {
         const installing = performance.now();
         // Flush unchecked callers only after the candidate passed all asynchronous checks.
         if (codeWrites !== "ignore" && !this.preciseFast) this.activatePreciseFast("PE", fullImage!.base);
-        const image: HotCodeImage | undefined = forHotCode && tracked?.digest && codeWrites === "ignore" ? { digest: tracked.digest, base: tracked.base, end: tracked.end,
-            code: tracked.executableRanges!, packed: file, packedDigest: digest, module: compiled, usualTargets: targets } : undefined;
+        const image: HotCodeImage | undefined = again && tracked?.digest ? { digest: tracked.digest, base: tracked.base, end: tracked.end,
+            code: tracked.executableRanges!, packed: again, packedDigest: digest, module: compiled, usualTargets: targets } : undefined;
         const module = this.installCompiledModule(compiled, name, executable, fullImage, false, undefined, codeWrites, relink, image);
         const report = { name, policy, codeWrites, seeds: profile.length, source, translateMs,
             lookupAndStoreMs: compiling - started - translateMs, compileModuleMs: installing - compiling,
@@ -1192,15 +1192,15 @@ export class BottleShipMachine implements WwtMachine {
     }
 
     /**
-     * From now on `hotCode` finds out what the program spends its time in. `program`: SHA-256 of the
-     * file that it was started from. `cpus`: where its registers are.
+     * From now on `hotCode` finds out what the program spends its time in, or takes it from its bundle.
+     * `program`: SHA-256 of the file that it was started from. `cpus`: where its registers are.
      */
-    startHotCode(program: string, cpus: () => HeatCpu[]): void {
+    startHotCode(program: string, { records, builds, bundled, bundle, cpus }: HotCodeStart): void {
         const { wallClock, compiler } = this;
-        if (!wallClock || !compiler.supportsHotCode) return;
+        if (!wallClock || !compiler.supportsHotCode || (!records && !bundled)) return;
         this.hotCode?.end();
         this.hotCode = new HotCode({
-            compiler, guestLimit: this.guestLimit, queue: this.peCompiler, cpus, wanted: this.heatWanted,
+            compiler, guestLimit: this.guestLimit, queue: this.peCompiler, records, builds, bundle, cpus, wanted: this.heatWanted,
             memory: this.memory.buffer as unknown as SharedArrayBuffer,
             images: () => this.linkedImages(),
             usualTargets: async ({ digest, base, end, code, usualTargets }) => joinUsualTargets(usualTargets,
@@ -1208,7 +1208,7 @@ export class BottleShipMachine implements WwtMachine {
             link: (module, images) => this.linkHotModule(module, images),
             record: (source, found) => wallClock.recordHeat(source, found),
             keep: task => this.peAotWrites.push(task),
-        }, program);
+        }, program, bundled);
         this.hotCode.imageLinked();
     }
 

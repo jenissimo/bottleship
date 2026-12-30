@@ -1541,6 +1541,7 @@ export const exports: Record<string, ThunkImplementation> = (() => {
             if (!block || block.addr >= page + PAGE) {
                 let end = process!.getCurrentMemory().length;
                 const consider = (b: number) => { if (b > page && b < end) end = b; };
+                consider(GRANULARITY);
                 consider(0x00400000);
                 consider(MEM_HEAP_BASE);
                 consider(MEM_ROM_BASE);
@@ -1548,8 +1549,15 @@ export const exports: Record<string, ThunkImplementation> = (() => {
                 for (const [b] of virtualAllocRegions) consider(b);
                 for (const r of slabRanges) consider(r.base);
                 if (block) consider((block.addr & ~0xFFF) >>> 0);
+                if (high) consider(high.base + high.size);
                 size = Math.max(PAGE, boundBySpill(end) - page);
-                state = MEM_FREE;
+                // Free is only what VirtualAlloc can reserve at its address. A heap that grows in place asks for the
+                // free pages that it finds until it gets them (the sbrk of Doug Lea's malloc for Windows).
+                if (page < GRANULARITY || (high && page >= high.base && page < high.base + high.size)) state = MEM_FREE;
+                else {
+                    state = MEM_RESERVE;
+                    protection = PAGE_NOACCESS;
+                }
             }
         }
         if (state === MEM_FREE) {
@@ -2199,6 +2207,8 @@ export const exports: Record<string, ThunkImplementation> = (() => {
                     return reserved !== undefined && at + Math.ceil(reserved / GRANULARITY) * GRANULARITY <= base;
                 });
                 if (blocker) return refuse(`the block 0x${blocker.addr.toString(16)}+0x${blocker.size.toString(16)} is there`);
+                const image = process.addressSpace.findBlockingRegion?.(base, size);
+                if (image) return refuse(`${image.tag ?? image.kind} is there`);
                 process.memory.allocAt(base, size, 'HEAP', perms);
             }
         } catch (error) {

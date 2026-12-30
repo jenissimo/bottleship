@@ -3,6 +3,7 @@ import { keepReadOrder } from "./runtime/filesystem/read-order";
 import { parseIoProfile, profileChunkOrder, type WgbIoPolicy } from "@bottleship/formats/wgb/io-profile";
 import { WwtEmulator } from "./wwt/emulator";
 import type { PeAotProgress } from "./wwt/pe-aot-progress";
+import { decodeHotLists } from "./wwt/hot-list";
 import { bundlePeAot } from "./wwt/pe-aot-layer";
 import { offerDesktopMode } from "./core/desktop-mode";
 import { guestProcessorCount, setGuestCpuMhz, V86_CPU_MHZ } from "./core/guest-cpu-identity";
@@ -212,7 +213,7 @@ import { openLayerFiles } from "./runtime/filesystem/layer-files";
 import { copySavesOnce } from "./runtime/filesystem/layer-saves";
 import { layerSavesId, nameList } from "@bottleship/formats/wgb/content-layers";
 import { MAX_WGB_ENTRYPOINT_BYTES } from "@bottleship/formats/wgb/limits";
-import { WgbLoader, buildRomIndex, readBundleShaders, readEntrypointBytes, type WgbManifest, type WgbWriteFileSpec } from "./runtime/filesystem/wgb-loader";
+import { WgbLoader, buildRomIndex, readBundleHotCode, readBundleShaders, readEntrypointBytes, type WgbManifest, type WgbWriteFileSpec } from "./runtime/filesystem/wgb-loader";
 import { parseWwtMode, resolveWwtMode, type WwtMode } from "./wwt/mode";
 import { processorsAreLeftToHost, resolveWwtProcessors } from "./wwt/processors/processor-count";
 import { noteProcessorCrash } from "./wwt/processors/processor-crashes";
@@ -2440,6 +2441,10 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     if (system.process?.v86 instanceof WwtEmulator && !isAmd64Image(changedImage ?? bundle.entrypointBytes)) {
       const pins = (import.meta.env.VITE_WGB_AOT_TRUSTED_SIGNERS ?? "").split(/\s*,\s*/).filter(Boolean);
       system.process.v86.cpu.bundlePeAot = await bundlePeAot(bundle.archive, romRoot, pins);
+      const hotCode = await readBundleHotCode(bundle.archive);
+      const hotLists = hotCode ? decodeHotLists(hotCode) : undefined;
+      if (hotCode && !hotLists) console.warn("[WWT HOT] the bundle's list is damaged and not used");
+      system.process.v86.cpu.bundleHotCode = hotLists;
     }
     if (await loadPeData(changedImage ?? bundle.entrypointBytes, true) === "failed") return;
     bootMark("pe-loaded");

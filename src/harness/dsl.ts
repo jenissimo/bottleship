@@ -453,6 +453,8 @@ export class HarnessChain {
     pipelineLibrary(): this { return this.push("pipelineLibrary", []); }
     /** The title's shaders and state, as `harness.ts shaders` puts them into a bundle. */
     pipelineSources(): this { return this.push("pipelineSources", []); }
+    /** What the running program spends its time in, as `harness.ts hot-code` puts it into a bundle. */
+    hotCode(): this { return this.push("hotCode", []); }
 
     // ── perf (frame profiler / worst-frames, POJO equivalent of the System Profiler) ──
     /** Arm (default) / disarm + optionally reset the worker frame profiler. */
