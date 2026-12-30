@@ -32,7 +32,7 @@ import {
     GL_RENDER, GL_INVALID_OPERATION,
     GL_CLIP_PLANE0, GL_CLIP_PLANE5,
     GL_UNPACK_ALIGNMENT, GL_UNPACK_ROW_LENGTH, GL_UNPACK_SKIP_PIXELS,
-    GL_UNPACK_SKIP_ROWS, GL_PACK_ALIGNMENT, GL_DEPTH_COMPONENT,
+    GL_UNPACK_SKIP_ROWS, GL_PACK_ALIGNMENT, GL_BITMAP,
     GL_UNPACK_SWAP_BYTES, GL_UNPACK_LSB_FIRST, GL_PACK_SWAP_BYTES, GL_PACK_LSB_FIRST,
 } from "./constants";
 import { Logger, LogCategory } from "../../core/logger";
@@ -42,7 +42,8 @@ import { capabilitiesOf } from "./capabilities";
 import { canConvert, encodePixels, packStore, pixelError, pixelLayout } from "./client-pixels";
 import { componentsOf } from "./draw-buffers";
 import { EVERY_OUTPUT, ofEveryOutput } from "./draw-target";
-import { readImage, readSource } from "./framebuffers";
+import { depthStencilOf, encodeDepth } from "./depth-pixels";
+import { readDepthSource, readImage, readSource } from "./framebuffers";
 import { fail } from "./objects";
 import { setUnitCapability } from "./texture-coordinates";
 import { createSelectionExports, setClipPlane } from "./selection";
@@ -604,31 +605,24 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
             const width = args[2] | 0, height = args[3] | 0;
             const format = args[4] >>> 0, type = args[5] >>> 0;
             const dst = args[6] >>> 0;
-            const error = pixelError(ctx, format, type);
+            const error = pixelError(ctx, format, type) || (width < 0 || height < 0 ? GL_INVALID_VALUE : 0);
             if (error) return fail(ctx, error);
-            const source = readSource(ctx);
+            const parts = depthStencilOf(format), source = parts ? readDepthSource(ctx, parts) : readSource(ctx);
             if (source === undefined) return 0;
-            if (!dst || width <= 0 || height <= 0 || !canConvert(format, type)) return 0;
-            if (format === GL_DEPTH_COMPONENT) return stubWarn("glReadPixels of the depth buffer");
+            if (!dst || !width || !height || !((parts && type !== GL_BITMAP) || canConvert(format, type))) return 0;
 
             const store = packStore(ctx), { end } = pixelLayout(width, height, format, type, store);
             const mem = ctx.process.getCurrentMemory();
             if (!Number.isSafeInteger(end) || dst + end > mem.length || !isValidAddress(mem, dst, end, "rw")) return fail(ctx, GL_INVALID_OPERATION);
 
-            const writePixels = (rgba: Uint8Array | null): number => {
-                encodePixels(rgba ?? new Uint8Array(width * height * 4), ctx.process.getCurrentMemory(), dst, width, height, format, type, store);
+            const writePixels = (texels: Uint8Array | null): number => {
+                if (!texels) stubWarn("glReadPixels: nothing rendered yet");
+                (parts ? encodeDepth : encodePixels)(texels ?? new Uint8Array(width * height * 4), ctx.process.getCurrentMemory(), dst, width, height, format, type, store);
                 return 0;
             };
-            const executor = ctx.executor;
-            if (!executor) { stubWarn("glReadPixels with no GL executor"); return writePixels(null); }
+            if (!ctx.executor) return writePixels(null);
             legacyReadbackCounters.openglReadPixels++;
-            if (source) return readImage(ctx, source, x, y, width, height).then(writePixels);
-            ctx.presenter?.flushForReadback();
-
-            return executor.readPixels(x, y, width, height).then((rgba: Uint8Array | null) => {
-                if (!rgba) stubWarn("glReadPixels: nothing rendered yet");
-                return writePixels(rgba);
-            });
+            return readImage(ctx, source, parts !== 0, x, y, width, height).then(writePixels);
         },
         // Evaluators (stubs)
         glMap1d: () => stubWarn("glMap1d"),

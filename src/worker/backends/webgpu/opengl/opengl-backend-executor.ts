@@ -811,11 +811,8 @@ export class OpenGLBackendExecutor {
         const device = this.backend.getDevice();
         const texture = this.offscreenTexture;
         const size = this.offscreenSize;
-        if (!device || !texture || !size || !this.offscreenInitialized) return null;
-        if (width <= 0 || height <= 0) return null;
-        const guestW = this.offscreenGuestW > 0 ? this.offscreenGuestW : size.width;
-        const guestH = this.offscreenGuestH > 0 ? this.offscreenGuestH : size.height;
-        if (x < 0 || y < 0 || x + width > guestW || y + height > guestH) return null;
+        const guestH = this.heightAround(x, y, width, height);
+        if (!device || !texture || !size || !guestH || !this.offscreenInitialized) return null;
 
         const scale = this.renderScale;
         const rect = readbackSourceRect(x, y, width, height, guestH, scale, size.width, size.height);
@@ -828,6 +825,33 @@ export class OpenGLBackendExecutor {
             return true;
         });
         return pixels;
+    }
+
+    /**
+     * The same for depth with stencil, in the values of depth-pixels.ts. With several samples in a pixel it takes the
+     * one in the middle: the mean of two depths is the depth of nothing.
+     */
+    async readDepth(x: number, y: number, width: number, height: number): Promise<Uint8Array | null> {
+        const { textures, depthTexture: texture, renderScale: scale } = this, guestH = this.heightAround(x, y, width, height);
+        if (!textures || !texture || !guestH || !this.depthStencilInitialized) return null;
+        let values: Uint8Array | null = null;
+        await readTextureRegion(textures.device, {
+            owner: this, texture, region: { x: 0, y: 0, width, height }, stillCurrent: () => texture === this.depthTexture,
+            convert: textures.depthTexels.reading({ mipLevel: 0, side: 0 }, [(x + 0.5) * scale, (guestH - y - 0.5) * scale], [scale, -scale], true),
+        }, rows => {
+            values = rows.slice();
+            return true;
+        });
+        return values;
+    }
+
+    /** The height of the window in pixels of the program, 0 when nothing was drawn or the rectangle is not inside. */
+    private heightAround(x: number, y: number, width: number, height: number): number {
+        const size = this.offscreenSize;
+        if (!size || width <= 0 || height <= 0) return 0;
+        const guestW = this.offscreenGuestW > 0 ? this.offscreenGuestW : size.width;
+        const guestH = this.offscreenGuestH > 0 ? this.offscreenGuestH : size.height;
+        return x < 0 || y < 0 || x + width > guestW || y + height > guestH ? 0 : guestH;
     }
 
     async readTexture(id: number, index: number, part?: ReadbackRect): Promise<Uint8Array | null> {

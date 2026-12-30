@@ -4,7 +4,7 @@
  */
 
 import { NUMBERS, pixelLayout, pixelSize, type PixelStore } from "./client-pixels";
-import { GL_DEPTH_COMPONENT, GL_DEPTH_STENCIL, GL_STENCIL_INDEX } from "./constants";
+import { GL_BYTE, GL_DEPTH_COMPONENT, GL_DEPTH_STENCIL, GL_FLOAT, GL_HALF_FLOAT, GL_STENCIL_INDEX } from "./constants";
 
 export const DEPTH = 1, STENCIL = 2;
 /** Which of the two an internal format has. */
@@ -40,7 +40,16 @@ export function decodeDepth(mem: Uint8Array, address: number, width: number, hei
     return new Uint8Array(values.buffer);
 }
 
-/** Writes the values of an image to where `pixelLayout` says, which the caller has validated. */
+/** Stencil values are numbers as they are. A signed byte has seven bits for one. */
+function writeStencil(view: DataView, at: number, type: number, value: number, little: boolean): void {
+    if (type === GL_FLOAT || type === GL_HALF_FLOAT) return NUMBERS[type].write(view, at, value * 255, little);
+    const { size } = NUMBERS[type];
+    if (size === 1) view.setUint8(at, type === GL_BYTE ? value & 0x7F : value);
+    else if (size === 2) view.setUint16(at, value, little);
+    else view.setUint32(at, value, little);
+}
+
+/** Writes the values of an image to where `pixelLayout` says, which the caller has validated. `format` can be GL_STENCIL_INDEX as well. */
 export function encodeDepth(values: Uint8Array, mem: Uint8Array, address: number, width: number, height: number, format: number, type: number, store: PixelStore): void {
     const { start, stride } = pixelLayout(width, height, format, type, store), size = pixelSize(format, type), little = !store.swapBytes;
     const from = new DataView(values.buffer, values.byteOffset, values.byteLength), view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
@@ -48,6 +57,7 @@ export function encodeDepth(values: Uint8Array, mem: Uint8Array, address: number
         for (let x = 0, at = address + start + y * stride; x < width; x++, at += size, i += 4) {
             const value = from.getUint32(i, true), depth = (value >>> 8) / LARGEST_DEPTH;
             if (format === GL_DEPTH_COMPONENT) NUMBERS[type].write(view, at, depth * 255, little);
+            else if (format === GL_STENCIL_INDEX) writeStencil(view, at, type, value & 0xFF, little);
             else if (type === GL_FLOAT_32_UNSIGNED_INT_24_8_REV) {
                 view.setFloat32(at, depth, little);
                 view.setUint32(at + 4, value & 0xFF, little);

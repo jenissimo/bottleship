@@ -165,7 +165,7 @@ export function readDepthSource(ctx: OpenGLContext, parts: number): GLAttachment
     const { readFramebuffer } = ctx.objects;
     if (!readFramebuffer.name) return null;
     const target = targetOf(ctx, readFramebuffer), isComplete = typeof target !== "number";
-    if (isComplete && !target.samples && target.hasDepth && (target.hasStencil || !(parts & STENCIL))) return target.depthStencil;
+    if (isComplete && !target.samples && (target.hasDepth || !(parts & DEPTH)) && (target.hasStencil || !(parts & STENCIL))) return target.depthStencil;
     fail(ctx, isComplete ? GL_INVALID_OPERATION : GL_INVALID_FRAMEBUFFER_OPERATION);
     return undefined;
 }
@@ -190,18 +190,35 @@ export function recordCopy(
     I[i + CI_COPY_TEX_DST_Y] = toY;
 }
 
-/** RGBA8 of a rectangle of an image that this side has not got; black outside of the image. */
+/** The renderer answers so many questions about the same depth values one by one. A program with more of them, as for each of its lens flares, waits once for all values. */
+const DEPTHS_READ_ALONE = 2;
+
+/** All depth values of the window, or null while single ones are cheaper. */
+async function wholeWindowDepth({ frame, commands, executor }: OpenGLContext, width: number, height: number): Promise<Uint8Array | null> {
+    const reads = Math.max(++frame.depthReads, frame.lastDepthReads);
+    if (frame.windowDepth?.length === width * height * 4) return frame.windowDepth;
+    if (reads <= DEPTHS_READ_ALONE) return null;
+    const { batch } = frame, values = await executor!.readDepth(0, 0, width, height) as Uint8Array | null;
+    if (frame.batch === batch && !commands.count) frame.windowDepth = values;
+    return values;
+}
+
+/**
+ * The texels of a rectangle of an image, or of the window for null: RGBA8, or the values of depth-pixels.ts. They are 0
+ * outside of it. Null when the renderer has nothing.
+ */
 export async function readImage(
-    ctx: OpenGLContext, { texture, index }: GLAttachment, x: number, y: number, width: number, height: number,
-): Promise<Uint8Array> {
-    const image = texture.images[index]!, result = new Uint8Array(width * height * 4);
-    const left = Math.max(0, x), bottom = Math.max(0, y), wide = Math.min(image.width, x + width) - left, high = Math.min(image.height, y + height) - bottom;
+    ctx: OpenGLContext, source: GLAttachment | null, isDepth: boolean, x: number, y: number, width: number, height: number,
+): Promise<Uint8Array | null> {
+    const image = source && source.texture.images[source.index]!, size = image ?? guestDrawableSize(ctx.drawableDC), result = new Uint8Array(width * height * 4);
+    const left = Math.max(0, x), bottom = Math.max(0, y), wide = Math.min(size.width, x + width) - left, high = Math.min(size.height, y + height) - bottom;
     if (wide <= 0 || high <= 0) return result;
-    const { data } = image;
-    if (!data) ctx.presenter?.flushForReadback();
-    const texels = data ?? await ctx.executor!.readTexture(texture.id, index, { x: left, y: bottom, width: wide, height: high });
-    if (!texels) return result;
-    const pitch = (data ? image.width : wide) * 4, first = data ? bottom * pitch + left * 4 : 0;
+    if (!image?.data) ctx.presenter?.flushForReadback();
+    const executor = ctx.executor!, whole = image ? image.data : isDepth ? await wholeWindowDepth(ctx, size.width, size.height) : null;
+    const texels: Uint8Array | null = whole ?? await (source ? executor.readTexture(source.texture.id, source.index, { x: left, y: bottom, width: wide, height: high })
+        : isDepth ? executor.readDepth(left, bottom, wide, high) : executor.readPixels(left, bottom, wide, high));
+    if (!texels) return null;
+    const pitch = (whole ? size.width : wide) * 4, first = whole ? bottom * pitch + left * 4 : 0;
     for (let row = 0; row < high; row++) result.set(texels.subarray(first + row * pitch, first + row * pitch + wide * 4), ((bottom - y + row) * width + left - x) * 4);
     return result;
 }

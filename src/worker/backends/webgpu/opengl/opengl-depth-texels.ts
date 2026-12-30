@@ -1,6 +1,7 @@
-/** The values of depth-pixels.ts in depth images. WebGPU copies neither of the two into the other, so draws do it. */
+/** The values of depth-pixels.ts in depth images. WebGPU copies neither of the two into the other, so shaders do it. */
 
 import { DEPTH_LAYOUT } from "../../../modules/opengl32/texel-layout";
+import type { ReadbackConversion } from "../shared/gpu-readback";
 import type { StoredImage } from "./texture-store";
 
 const VERTEX = /* wgsl */`
@@ -27,16 +28,21 @@ fn valueAt(place: vec2f) -> u32 { return textureLoad(texels, vec2u(place * vec2f
     if (stencilBit != 0u && (valueAt(corner.place) & stencilBit) == 0u) { discard; }
 }`;
 
-export const DEPTH_READER = /* wgsl */`${VERTEX}
+export const DEPTH_READER = /* wgsl */`
+struct Place { first: vec2f, step: vec2f, size: vec2u }
 @group(0) @binding(0) var depths: texture_depth_2d;
 @group(0) @binding(1) var stencils: texture_2d<u32>;
+@group(0) @binding(2) var<uniform> place: Place;
+@group(0) @binding(3) var<storage, read_write> values: array<u32>;
 
-@fragment fn readTexel(corner: Corner) -> @location(0) vec4f {
-    let texel = vec2u(corner.position.xy);
+@compute @workgroup_size(8, 8) fn readTexels(@builtin(global_invocation_id) pixel: vec3u) {
+    if (any(pixel.xy >= place.size)) { return; }
+    let texel = vec2u(place.first + vec2f(pixel.xy) * place.step);
     let steps = u32(textureLoad(depths, texel, 0) * 16777216.0);
     let depth = steps - u32(steps > 8388608u);
-    return unpack4x8unorm((depth << 8u) | textureLoad(stencils, texel, 0).r);
+    values[pixel.y * place.size.x + pixel.x] = (depth << 8u) | textureLoad(stencils, texel, 0).r;
 }`;
+const PLACE_BYTES = 24, WORKGROUP = 8;
 
 /** For the pipeline that writes depth; the others write one bit of the stencil values, or 0 into all of them. */
 const DEPTH_ONLY = -1;
@@ -45,7 +51,8 @@ export class OpenGLDepthTexels {
     private readonly writer: GPUShaderModule;
     private readonly writerLayout: GPUBindGroupLayout;
     private readonly writers = new Map<number, GPURenderPipeline>();
-    private reader: GPURenderPipeline | null = null;
+    private reader: GPUComputePipeline | null = null;
+    private copy: GPUTexture | null = null;
 
     constructor(private readonly device: GPUDevice) {
         this.writer = device.createShaderModule({ label: "OpenGL depth texels", code: DEPTH_WRITER });
@@ -84,27 +91,57 @@ export class OpenGLDepthTexels {
         return texels;
     }
 
-    /** Makes a texture with the values of an image, for the caller to destroy. */
-    read(encoder: GPUCommandEncoder, { texture, mipLevel, side, width, height }: StoredImage): GPUTexture {
+    /**
+     * Gives `readTextureRegion` the values of a rectangle. `first` is the place of its first pixel in texels, `step`
+     * the way from one pixel to the next. With `mustCopy` the texture was not made for shaders, and has one image.
+     */
+    reading({ mipLevel, side }: Pick<StoredImage, "mipLevel" | "side">, first: readonly [x: number, y: number], step: readonly [x: number, y: number], mustCopy = false): ReadbackConversion {
         const { device } = this;
-        const values = device.createTexture({ label: "OpenGL depth values", size: { width, height }, format: "rgba8unorm", usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
-        if (!this.reader) {
-            const module = device.createShaderModule({ label: "OpenGL depth values", code: DEPTH_READER });
-            this.reader = device.createRenderPipeline({
-                label: "OpenGL depth values", layout: "auto", vertex: { module, entryPoint: "vertexMain" },
-                fragment: { module, entryPoint: "readTexel", targets: [{ format: "rgba8unorm" }] },
-            });
+        let place: GPUBuffer | null = null;
+        return {
+            encode: (encoder, texture, { width, height }) => {
+                const label = "OpenGL depth values", size = width * height * 4, buffer = device.createBuffer({ label, size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+                place = device.createBuffer({ label, size: PLACE_BYTES, usage: GPUBufferUsage.UNIFORM, mappedAtCreation: true });
+                const range = place.getMappedRange();
+                new Float32Array(range, 0, 4).set([...first, ...step]);
+                new Uint32Array(range, 16, 2).set([width, height]);
+                place.unmap();
+                const from = mustCopy ? this.copyOf(texture, encoder) : texture;
+                const part = (aspect: GPUTextureAspect): GPUTextureView =>
+                    from.createView({ aspect, dimension: "2d", baseMipLevel: mipLevel, mipLevelCount: 1, baseArrayLayer: side, arrayLayerCount: 1 });
+                const pipeline = this.reader ??= device.createComputePipeline({
+                    label, layout: "auto", compute: { module: device.createShaderModule({ label, code: DEPTH_READER }), entryPoint: "readTexels" },
+                });
+                const pass = encoder.beginComputePass({ label });
+                pass.setPipeline(pipeline);
+                pass.setBindGroup(0, device.createBindGroup({
+                    layout: pipeline.getBindGroupLayout(0),
+                    entries: [part("depth-only"), part("stencil-only"), { buffer: place }, { buffer }].map((resource, binding) => ({ binding, resource })),
+                }));
+                pass.dispatchWorkgroups(Math.ceil(width / WORKGROUP), Math.ceil(height / WORKGROUP));
+                pass.end();
+                return { buffer, size, rowBytes: width * 4 };
+            },
+            release({ buffer }) {
+                buffer.destroy();
+                place?.destroy();
+            },
+        };
+    }
+
+    destroy(): void {
+        this.copy?.destroy();
+        this.copy = null;
+    }
+
+    private copyOf(texture: GPUTexture, encoder: GPUCommandEncoder): GPUTexture {
+        const { width, height, format } = texture;
+        if (this.copy?.width !== width || this.copy.height !== height) {
+            this.destroy();
+            this.copy = this.device.createTexture({ label: "OpenGL depth values", size: { width, height }, format, usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING });
         }
-        const part = (aspect: GPUTextureAspect): GPUTextureView =>
-            texture.createView({ aspect, dimension: "2d", baseMipLevel: mipLevel, mipLevelCount: 1, baseArrayLayer: side, arrayLayerCount: 1 });
-        const pass = encoder.beginRenderPass({ colorAttachments: [{ view: values.createView(), loadOp: "clear", storeOp: "store" }] });
-        pass.setPipeline(this.reader);
-        pass.setBindGroup(0, device.createBindGroup({
-            layout: this.reader.getBindGroupLayout(0), entries: [{ binding: 0, resource: part("depth-only") }, { binding: 1, resource: part("stencil-only") }],
-        }));
-        pass.draw(3);
-        pass.end();
-        return values;
+        encoder.copyTextureToTexture({ texture }, { texture: this.copy }, { width, height });
+        return this.copy;
     }
 
     private writerFor(stencilBit: number): GPURenderPipeline {
