@@ -62,7 +62,7 @@ export const OPENGL_FUNCTIONS: Readonly<Record<number, Readonly<Record<string, s
         "iiup": "glUniformMatrix2x3fv glUniformMatrix2x4fv glUniformMatrix3x2fv glUniformMatrix3x4fv glUniformMatrix4x2fv glUniformMatrix4x3fv",
     },
     30: {
-        "u": "glBindVertexArray",
+        "u": "glBindVertexArray glGenerateMipmap",
         "u=": "glIsVertexArray glIsFramebuffer glIsRenderbuffer glCheckFramebufferStatus",
         "ip": "glDeleteVertexArrays glGenVertexArrays glDeleteFramebuffers glGenFramebuffers glDeleteRenderbuffers glGenRenderbuffers",
         "uu=": "glGetStringi glIsEnabledi",

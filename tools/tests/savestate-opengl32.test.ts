@@ -105,8 +105,16 @@ const LATE_ARRAYS = [
     "materialFrontIndexes", "materialBackIndexes", "rasterColor", "rasterSecondaryColor", "rasterTexCoord", "polygonStipple", "clearAccum", "pixelTransfer", "pixelMaps", "mapGrid",
 ];
 
+/** Takes a saved context back to version 25: nothing makes levels. */
+function withGivenLevels({ attributeStack, textures }: Record<string, SaveValue>): void {
+    const { records } = attributeStack as unknown as { records: { textureParameters: Record<string, SaveValue>[] }[] };
+    for (const [, texture] of textures as unknown as [number, Record<string, SaveValue>][]) delete texture.generateMipmap;
+    for (const { textureParameters } of records) for (const parameters of textureParameters) delete parameters.generateMipmap;
+}
+
 /** Takes a saved context back to version 24: one draw buffer, and one colour mask and one switch of blending for all outputs. */
 function withSingleOutput(context: Record<string, SaveValue>): void {
+    withGivenLevels(context);
     const buffer = (state: Record<string, SaveValue>): void => {
         state.drawBuffer = (state.drawBuffers as Int32Array)[0];
         delete state.drawBuffers;
@@ -1215,10 +1223,27 @@ describe("opengl32 savestate participant", () => {
         expect(state(old)).toEqual([0xFFFFFFFF, 0, 0x8CE1, 0, 0, 0x8CE1, 0, 0]);
     });
 
-    test("the schema is version 25 with a pinned hash", () => {
+    test("textures that make their own levels survive, also behind glPushAttrib, and those of a version 25 save do not", () => {
+        const r = programRig(), old = makeRig(), made = ({ ctx }: Rig) => ctx.textures.get(3)?.generateMipmap;
+        r.call("glBindTexture", GL_TEXTURE_2D, 3);
+        r.call("glTexParameteri", GL_TEXTURE_2D, 0x8191, 1);
+        r.call("glPushAttrib", 0x40000);
+        r.call("glTexParameteri", GL_TEXTURE_2D, 0x8191, 0);
+        const { saved, graph } = capture(r), restored = makeRig(r.mem);
+        restoreInto(restored, saved, graph);
+        expect(bytes(capture(restored).saved)).toBe(bytes(saved));
+        const before = structuredClone(saved) as { context: Record<string, SaveValue> };
+        withGivenLevels(before.context);
+        restoreInto(old, savestateParticipants.migrationFor("opengl32", { version: 25, schemaHash: "c79f0c1c492be300" })!.migrate(before as unknown as SaveValue), graph);
+        expect([r, restored, old].map(made)).toEqual([false, false, false]);
+        for (const rig of [r, restored, old]) rig.call("glPopAttrib");
+        expect([r, restored, old].map(made)).toEqual([true, true, false]);
+    });
+
+    test("the schema is version 26 with a pinned hash", () => {
         const r = makeRig();
-        expect(r.participant.version).toBe(25);
-        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 25, schemaHash: "c79f0c1c492be300" });
+        expect(r.participant.version).toBe(26);
+        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 26, schemaHash: "11d448b67e5a87c0" });
     });
 });
 

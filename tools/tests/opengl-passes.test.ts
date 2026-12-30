@@ -91,6 +91,31 @@ test("the draws after a clear are in the pass that it began", () => {
     expect(begun()).toBe(2);
 });
 
+test("images are looked for when a command needs them, and again after their texture has moved", () => {
+    const { log, passes } = recorder(), images = image({ images: [5, 0] });
+    let looked = 0;
+    passes.use(() => { looked++; return images; });
+    passes.moved(5);
+    passes.open();
+    expect(looked).toBe(0);
+    passes.clear(clearing({ components: 15 }));
+    passes.moved(6);
+    expect([passes.target, looked, log.length]).toEqual([images, 1, 1]);
+    passes.moved(5);
+    expect([looked, log.at(-1)]).toEqual([1, "end"]);
+    expect([passes.target, passes.target, looked]).toEqual([images, images, 2]);
+    // What was not there can be there now.
+    passes.use(() => { looked++; return null; });
+    expect(passes.target).toBeNull();
+    passes.moved(6);
+    expect([passes.target, looked]).toEqual([null, 4]);
+    // The window does not move.
+    passes.use(images);
+    passes.begin(images);
+    passes.moved(5);
+    expect([passes.target, looked, log.at(-1)]).toEqual([images, 4, log[2]]);
+});
+
 test("a buffer of numbers from 0 to 1 takes others at its ends, and 0 for what is no number", () => {
     expect([-1, -0, 0, 0.25, 1, 7, Infinity, -Infinity, NaN].map(unit)).toEqual([0, 0, 0, 0.25, 1, 1, 1, 0, 0]);
 });

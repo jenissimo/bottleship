@@ -9,11 +9,11 @@
 
 import {
     CI_BLIT_COLOR_ID, CI_BLIT_DEPTH_ID, CI_COPY_TEX_FLAGS, CI_COPY_TEX_ID, CI_COPY_TEX_SOURCE_ID, CI_PROGRAM_TEXTURE_COUNT, CI_PROGRAM_TEXTURES, CI_TARGET_DEPTH_ID, CI_TARGET_OUTPUT_COUNT,
-    CI_TARGET_OUTPUTS, CI_TARGET_WIDTH, CI_TEX_ID0, CI_TEX_ID1, CI_TYPE, CMD_I32, COPY_FROM_IMAGE, GLDrawCommandType,
+    CI_MIPMAPS_ID, CI_TARGET_OUTPUTS, CI_TARGET_WIDTH, CI_TEX_ID0, CI_TEX_ID1, CI_TYPE, CMD_I32, COPY_FROM_IMAGE, GLDrawCommandType,
     type GLCommandStream,
 } from "./context";
 import type { GLFrameData } from "./frame-data";
-import { writeRectangle, type TexelLayout } from "./texel-layout";
+import { isBlocks, unpackTexels, writeRectangle, type TexelLayout } from "./texel-layout";
 import { nextTextureVersion, snapshotTexture, type GLTextureImage, type GLTextureObject } from "./texture-object";
 
 /** The object from here on, null once it is deleted. Without `image` only its parameters are new. */
@@ -102,6 +102,20 @@ export class GLTextureChanges {
         image.dirty = false;
     }
 
+    /** Makes RGBA8 of all images, before single texels or commands write into one of them. */
+    unpackBlocks(texture: GLTextureObject): void {
+        for (const [index, image] of texture.images.entries()) {
+            if (!image?.data || !isBlocks(image.layout)) continue;
+            this.setImage(texture, index, { ...image, layout: "rgba8unorm", data: unpackTexels(image.data, image.width, image.height, image.internalFormat) });
+        }
+    }
+
+    /** The newest command that uses the texture, -1 for none. */
+    newestUse(id: number): number {
+        this.indexUses();
+        return this.lastUse.get(id) ?? -1;
+    }
+
     /** Whether something changed after the last command, so that a draw must not join the one before. */
     changedAt(at: number): boolean {
         return this.list.length > 0 && this.list[this.list.length - 1].at === at;
@@ -141,8 +155,7 @@ export class GLTextureChanges {
 
     /** Whether the batch used the texture since its last entry. What the draws saw then stays as it is. */
     private keepBase(texture: GLTextureObject): boolean {
-        const last = this.last.get(texture.id);
-        if (!this.usedSince(texture.id, last?.at ?? 0)) return false;
+        if (this.newestUse(texture.id) < (this.last.get(texture.id)?.at ?? 0)) return false;
         this.begin(texture);
         return true;
     }
@@ -157,7 +170,7 @@ export class GLTextureChanges {
         }
     }
 
-    private usedSince(id: number, first: number): boolean {
+    private indexUses(): void {
         const { i32, count } = this.stream;
         for (; this.indexed < count; this.indexed++) {
             const i = this.indexed * CMD_I32, type = i32[i + CI_TYPE];
@@ -171,6 +184,9 @@ export class GLTextureChanges {
                 this.lastUse.set(i32[i + CI_COPY_TEX_ID], this.indexed);
                 if (i32[i + CI_COPY_TEX_FLAGS] & COPY_FROM_IMAGE) this.lastUse.set(i32[i + CI_COPY_TEX_SOURCE_ID], this.indexed);
                 continue;
+            } else if (type === GLDrawCommandType.MIPMAPS) {
+                this.lastUse.set(i32[i + CI_MIPMAPS_ID], this.indexed);
+                continue;
             } else if (type === GLDrawCommandType.TARGET) {
                 this.target = i32[i + CI_TARGET_WIDTH] ? i : -1;
                 continue;
@@ -183,6 +199,5 @@ export class GLTextureChanges {
             const outputs = this.target + CI_TARGET_OUTPUTS;
             for (let k = 0; k < i32[this.target + CI_TARGET_OUTPUT_COUNT]; k++) this.lastUse.set(i32[outputs + k * 2], this.indexed);
         }
-        return (this.lastUse.get(id) ?? -1) >= first;
     }
 }

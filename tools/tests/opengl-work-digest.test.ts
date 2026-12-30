@@ -135,7 +135,7 @@ test('counter OFF/reset stops all memory reads and detached views stay unavailab
 });
 test('count-only mode exposes observer mode and leaves digest absent', () => {
     const ctx = context(), w = new GLWorkWindow(9, { hash: false }), row = w.begin(ctx, 20)!;
-    expect(row.digest).toBeNull(); expect(row.vertices).toBe(3); expect(row.types).toEqual([0, 1, 0, 0, 0, 0, 0, 0]);
+    expect(row.digest).toBeNull(); expect(row.vertices).toBe(3); expect(row.types).toEqual([0, 1, 0, 0, 0, 0, 0, 0, 0]);
     submitted(row); w.finish(row, 21); expect(w.read().hashing).toBe(false);
 });
 
@@ -170,7 +170,7 @@ test('real presenter records before arena reset, seals after notify, and observe
             System.getInstance = () => ({ services: { render: { setActive() {}, getPresentSerial: () => serial, notifyPresent() { serial++; } } } }) as unknown as System;
             const ctx = context(), p = executorProbe();
             ctx.executor = p.e; ctx.textures = new Map(); ctx.drawableDC = 0;
-            ctx.frameSnapshot = { presents: 0, drawCalls: 1, clearCalls: 0, texUploads: 0, vertexCount: 3 };
+            ctx.frameSnapshot = { frameId: 10, presents: 0, drawCalls: 1, clearCalls: 0, texUploads: 0, vertexCount: 3 };
             if (armed) armGLWorkDigest(ctx);
             new OpenGLPresenter(ctx).present();
             runs.push([p.draws(), p.submits(), ctx.commands.count, ctx.vertArena.used, serial]);

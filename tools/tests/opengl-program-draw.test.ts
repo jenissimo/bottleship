@@ -816,7 +816,7 @@ describe("what the renderer has", () => {
         warn.mockClear();
         for (let i = 0; i < 3; i++) r.program("void main() { gl_Position = vec4(1.0); }", null);
         r.program("void main() { gl_Position = vec4(1.0); }");
-        expect(warn.mock.calls.filter(([, text]) => String(text).includes("no fragment shader"))).toHaveLength(1);
+        expect(warn.mock.calls.filter(([, text]: unknown[]) => String(text).includes("no fragment shader"))).toHaveLength(1);
     });
 
     test("is not touched by draws without a program", () => {

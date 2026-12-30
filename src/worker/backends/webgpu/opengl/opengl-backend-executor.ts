@@ -19,6 +19,7 @@ import { TextureStore, type DrawTexture, type StoredImage } from "./texture-stor
 import { canSample, OpenGLPasses, writesTo, type PassTarget } from "./opengl-passes";
 import { BlitPart, OpenGLBlitter, type BlitSource } from "./opengl-blit";
 import { OpenGLClearer } from "./opengl-clear";
+import { OpenGLMipmaps } from "./opengl-mipmaps";
 import { EmulatorConfig } from "../../../core/emulator-config-manager";
 import { registerBackendQualitySupport } from "../shared/quality-capabilities";
 import { resolveInternalScaleFactor } from "../shared/internal-resolution";
@@ -39,7 +40,7 @@ import {
     CI_COPY_TEX_W, CI_COPY_TEX_H, CI_COPY_TEX_DST_X, CI_COPY_TEX_DST_Y, CI_COPY_TEX_IMAGE,
     CI_COPY_TEX_SOURCE_ID, CI_COPY_TEX_SOURCE_IMAGE, COPY_FROM_IMAGE, COPY_REPLACING,
     CI_TARGET_WIDTH, CI_TARGET_HEIGHT, CI_TARGET_DEPTH_ID, CI_TARGET_DEPTH_IMAGE, CI_TARGET_COMPONENTS, CI_TARGET_OUTPUT_COUNT, CI_TARGET_OUTPUTS,
-    CI_BLIT_FLAGS, CI_BLIT_COLOR_ID, CI_BLIT_COLOR_IMAGE, CI_BLIT_DEPTH_ID, CI_BLIT_DEPTH_IMAGE, BLIT_FROM_WINDOW,
+    CI_BLIT_FLAGS, CI_BLIT_COLOR_ID, CI_BLIT_COLOR_IMAGE, CI_BLIT_DEPTH_ID, CI_BLIT_DEPTH_IMAGE, BLIT_FROM_WINDOW, CI_MIPMAPS_ID,
     CF_ALPHA_REF, CF_FOG_R, CF_FOG_G, CF_FOG_B, CF_FOG_A, CF_FOG_DENSITY, CF_FOG_START, CF_FOG_END,
     CF_DEPTH_RANGE_NEAR, CF_DEPTH_RANGE_FAR, CF_POLYGON_OFFSET_FACTOR, CF_POLYGON_OFFSET_UNITS,
     CI_COMBINE0_RGB, CI_COMBINE0_ALPHA, CI_COMBINE1_RGB, CI_COMBINE1_ALPHA, CI_OTHER_COLOR_MASKS,
@@ -125,6 +126,7 @@ export class OpenGLBackendExecutor {
     private textures: TextureStore | null = null;
     private blitter: OpenGLBlitter | null = null;
     private clearer: OpenGLClearer | null = null;
+    private mipmaps: OpenGLMipmaps | null = null;
 
     private offscreenTexture: GPUTexture | null = null;
     private offscreenView: GPUTextureView | null = null;
@@ -363,6 +365,7 @@ export class OpenGLBackendExecutor {
         this.vertexUploadCursor = 0;
         if (this.blitter?.device !== device) this.blitter = null;
         if (this.clearer?.device !== device) this.clearer = null;
+        if (this.mipmaps?.device !== device) this.mipmaps = null;
         this.blitter?.begin();
 
         this.applyColorSeed(queue, renderW, renderH);
@@ -377,8 +380,6 @@ export class OpenGLBackendExecutor {
             samples: 0, images: [], hasColor: this.offscreenInitialized, hasDepthStencil: this.depthStencilInitialized,
         };
         const passes = new OpenGLPasses(encoder, windowTarget, () => this.programs?.newPass());
-        /** Where the record of the images is that draws write to, -1 for the window. */
-        let imageRecord = -1;
 
         const stream = input.commands;
         const I = stream.i32;
@@ -394,8 +395,7 @@ export class OpenGLBackendExecutor {
             for (; change < changes.length && changes[change].at === c; change++) {
                 textures.apply(changes[change], passes.open);
                 this.programs?.forgetBoundTextures();
-                // The images can be in another GPU texture now.
-                if (imageRecord >= 0 && passes.target?.images.includes(changes[change].id) !== false) passes.use(this.imageTarget(textures, passes.open, I, imageRecord));
+                passes.moved(changes[change].id);
             }
             if (c === stream.count) break;
             const i = c * CMD_I32;
@@ -408,8 +408,7 @@ export class OpenGLBackendExecutor {
                     break;
                 }
                 case GLDrawCommandType.TARGET: {
-                    imageRecord = I[i + CI_TARGET_WIDTH] ? i : -1;
-                    passes.use(imageRecord < 0 ? windowTarget : this.imageTarget(textures, passes.open, I, i));
+                    passes.use(I[i + CI_TARGET_WIDTH] ? () => this.imageTarget(textures, passes.open, I, i) : windowTarget);
                     break;
                 }
                 case GLDrawCommandType.DRAW: {
@@ -511,7 +510,13 @@ export class OpenGLBackendExecutor {
                 }
                 case GLDrawCommandType.COPY_TEX_IMAGE: {
                     this.encodeCopyTexImage(device, queue, textures, passes.open, I, i, windowTarget);
-                    if (imageRecord >= 0 && passes.target?.images.includes(I[i + CI_COPY_TEX_ID])) passes.use(this.imageTarget(textures, passes.open, I, imageRecord));
+                    passes.moved(I[i + CI_COPY_TEX_ID]);
+                    break;
+                }
+                case GLDrawCommandType.MIPMAPS: {
+                    this.mipmaps ??= new OpenGLMipmaps(device);
+                    this.mipmaps.make(textures, passes.open, I, i);
+                    passes.moved(I[i + CI_MIPMAPS_ID]);
                     break;
                 }
                 case GLDrawCommandType.BLIT: {

@@ -44,6 +44,7 @@ const EXTENSIONS: Readonly<Record<string, Extension>> = {
     },
     GL_ARB_texture_border_clamp: { version: 14 },
     GL_ARB_texture_mirrored_repeat: { version: 14 },
+    GL_SGIS_generate_mipmap: { version: 14 },
     GL_ARB_draw_buffers: { version: 20, functions: "glDrawBuffers", suffix: "ARB", limit: GL_MAX_DRAW_BUFFERS },
     GL_ARB_texture_non_power_of_two: { version: 20 },
     GL_ARB_texture_swizzle: { version: 21 },

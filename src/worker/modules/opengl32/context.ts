@@ -64,7 +64,11 @@ export const enum GLDrawCommandType {
     TARGET = 6,
     /** Pixels of one frame buffer into the target. */
     BLIT = 7,
+    /** Levels of a texture, each from the one above it. */
+    MIPMAPS = 8,
 }
+/** The highest of them. */
+export const LAST_COMMAND_TYPE = GLDrawCommandType.MIPMAPS;
 
 // ---- Flat (SoA) command stream ----
 //
@@ -190,6 +194,18 @@ export const BLIT_LINEAR = 1;
 export const BLIT_SCISSOR = 2;
 /** The pixels are those of the window and not of images. */
 export const BLIT_FROM_WINDOW = 4;
+
+// MIPMAPS
+export const CI_MIPMAPS_ID = 1;
+/** Images of one level, and which of them: the first, and the one behind the last. */
+export const CI_MIPMAPS_SIDES = 2;
+export const CI_MIPMAPS_FIRST_SIDE = 3;
+export const CI_MIPMAPS_END_SIDE = 4;
+/** The level that is there, and the last one to make. */
+export const CI_MIPMAPS_BASE = 5;
+export const CI_MIPMAPS_LAST = 6;
+/** 1 when a later record makes the same levels before anything reads them. */
+export const CI_MIPMAPS_REPEATED = 7;
 
 // PROGRAM_DRAW; flags, stencil reference, scissor and viewport lie where DRAW has them
 /** Number of its description (pipeline-key.ts). */
