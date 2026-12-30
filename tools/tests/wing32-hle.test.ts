@@ -10,6 +10,7 @@ import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { System } from "../../src/worker/core/system";
 import { SystemResourceProvider } from "../../src/worker/core/resources/system-resource-provider";
 import { GDIContext } from "../../src/worker/modules/gdi32/context";
+import { DEFAULT_BITMAP_HANDLE } from "../../src/worker/modules/gdi32/gdi-objects";
 import { createPaintingExports } from "../../src/worker/modules/gdi32/painting";
 import { Wing32 } from "../../src/worker/modules/wing32";
 
@@ -44,7 +45,7 @@ beforeEach(() => {
     gdi.createCompatibleDC = (hdc: number) => {
         calls.push(["createCompatibleDC", hdc]);
         const h = nextDc++;
-        gdi.hdcStates.set(h, { hBitmap: 0 } as never);
+        gdi.hdcStates.set(h, { hBitmap: DEFAULT_BITMAP_HANDLE } as never);
         return h;
     };
     gdi.selectObject = (hdc: number, obj: number) => {
@@ -154,12 +155,14 @@ test("WinG colour tables set and read back through the selected DIB section", ()
 test("WinGBitBlt is a SRCCOPY BitBlt into an ordinary DC", () => {
     const hdcWing = wing.WinGCreateDC(null, mem, []);
     const hdcWindow = 0x1234;
+    gdi.hdcStates.set(hdcWindow, {} as never);
     calls.length = 0;
     expect(wing.WinGBitBlt(null, mem, [hdcWindow, 1, 2, 30, 40, hdcWing, 5, 6])).toBe(1);
     expect(calls).toEqual([["bitBlt", hdcWindow, 1, 2, 30, 40, hdcWing, 5, 6, SRCCOPY]]);
 });
 
 test("WinGStretchBlt is a SRCCOPY StretchBlt", () => {
+    for (const hdc of [0x1234, 0x7000]) gdi.hdcStates.set(hdc, {} as never);
     calls.length = 0;
     expect(wing.WinGStretchBlt(null, mem, [0x1234, 0, 0, 640, 480, 0x7000, 0, 0, 320, 240])).toBe(1);
     expect(calls).toEqual([["stretchBlt", 0x1234, 0, 0, 640, 480, 0x7000, 0, 0, 320, 240, SRCCOPY]]);

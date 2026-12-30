@@ -21,9 +21,18 @@ function canvas(rig: GuestRig) {
     } };
 }
 
-const exists = (rig: GuestRig, object: number) => rig.call("GetObjectA", object, 0, 0) > 0;
+/** A DC can take it, or a brush can be made of it. */
+function exists(rig: GuestRig, object: number): boolean {
+    const dc = rig.call("CreateCompatibleDC", 0), old = rig.call("SelectObject", dc, object), brush = rig.call("CreatePatternBrush", object);
+    if (old) rig.call("SelectObject", dc, old);
+    if (brush) rig.call("DeleteObject", brush);
+    rig.call("DeleteDC", dc);
+    return !!(old || brush);
+}
 
-describe.each(guestRigs().slice(0, 1))("DeleteObject on %s", (_, create) => {
+const rigs = guestRigs();
+
+describe.each(rigs)("DeleteObject on %s", (_, create) => {
     test("leaves a DC its brush and its pen", () => {
         const rig = create(), { dc, drawn } = canvas(rig), other = rig.call("CreateCompatibleDC", 0);
         const brush = rig.call("CreateSolidBrush", RED), pen = rig.call("CreatePen", 0, 1, BLUE);
@@ -97,7 +106,10 @@ describe.each(guestRigs().slice(0, 1))("DeleteObject on %s", (_, create) => {
         expect(rig.call("DeleteObject", next.bitmap)).toBe(1);
         expect(exists(rig, next.bitmap)).toBe(false);
     });
+});
 
+// TODO: AMD64 has no fonts yet.
+describe.each(rigs.slice(0, 1))("DeleteObject on %s", (_, create) => {
     test("does not give a deleted font to the next CreateFont", () => {
         const rig = create(), { dc } = canvas(rig), name = rig.data([...Buffer.from("Arial\0")]);
         const font = () => rig.call("CreateFontA", 20, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0, name), first = font(), old = rig.call("SelectObject", dc, first);

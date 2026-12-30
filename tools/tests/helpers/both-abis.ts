@@ -90,6 +90,7 @@ export interface WindowOptions {
     readonly procedure?: Procedure;
     /** With a procedure of a class that RegisterClassW has made, so all of its text is UTF-16. */
     readonly wide?: boolean;
+    readonly classStyle?: number;
     readonly style?: number; readonly exStyle?: number; readonly parent?: number; readonly id?: number;
     readonly x?: number; readonly y?: number; readonly width?: number; readonly height?: number;
 }
@@ -103,7 +104,7 @@ export interface GuestRig {
     readonly handles: FileHandles;
     /** How many blocks of its heap the program and Windows have in use. */
     readonly blocks: number;
-    /** A kernel32, user32, ws2_32, crypt32 or comdlg32 call of the first thread, or of the one whose code runs. Negative arguments are sign-extended. */
+    /** A kernel32, user32, gdi32, ws2_32, crypt32 or comdlg32 call of the first thread, or of the one whose code runs. Negative arguments are sign-extended. */
     call(name: string, ...args: number[]): number;
     /** `call` for a function that returns a pointer: `call` tells only the lower half. */
     pointer(name: string, ...args: number[]): number;
@@ -172,11 +173,12 @@ class Procedures {
     }
 
     /** `Static` needs no procedure and no registration on either ABI. */
-    create(rig: GuestRig, { procedure, wide = false, style = WS_POPUP, exStyle = 0, parent = 0, id = 0, x = 0, y = 0, width = 10, height = 10 }: WindowOptions = {}): number {
-        const kind = wide ? "W" : "A", className = !procedure ? "Static" : wide ? "ListeningW" : "Listening";
+    create(rig: GuestRig, { procedure, wide = false, classStyle = 0, style = WS_POPUP, exStyle = 0, parent = 0, id = 0, x = 0, y = 0, width = 10, height = 10 }: WindowOptions = {}): number {
+        const kind = wide ? "W" : "A", className = !procedure ? "Static" : (wide ? "ListeningW" : "Listening") + (classStyle || "");
         const name = rig.data([...className, "\0"].flatMap(char => wide ? [char.charCodeAt(0), 0] : char.charCodeAt(0)));
         if (procedure && !this.registered.has(className)) {
             const { memory } = rig, windowClass = rig.data(72);
+            memory.setU32(windowClass, classStyle);
             memory.setPointer(windowClass + this.pointerSize, this.address);
             memory.setU32(windowClass + (this.pointerSize === 4 ? 12 : 20), EXTRA_BYTES);
             memory.setPointer(windowClass + (this.pointerSize === 4 ? 36 : 64), name);
@@ -219,7 +221,6 @@ interface Runner {
 function i386(files?: VirtualFileSystem): GuestRig {
     const mem = new Uint8Array(0x600000), system = System.getInstance() as any;
     if (files) system.fileSystem = files;
-    system.gdiContext = new GDIContext();
     const view = new DataView(mem.buffer);
     Mem.bind(() => mem);
     const sched = system.scheduler = new Scheduler();
@@ -469,9 +470,11 @@ function amd64(files?: VirtualFileSystem): GuestRig {
     installWin64Crypt32(machine, System.getInstance(), threads.guest, heap);
     const { imports, memory } = machine;
     const words = (value: bigint) => new Uint8Array(new BigUint64Array([value]).buffer);
-    const word = (value: number) => BigInt.asUintN(64, BigInt(value));
+    /** Handles whose upper half is not zero. They go back as they came, although a test knows only the lower half. */
+    const extended = new Set<number>();
+    const word = (value: number) => BigInt.asUintN(64, BigInt(extended.has(value) ? value | 0 : value));
 
-    const libraries = ["kernel32", "user32", "ws2_32", "mswsock", "crypt32", "comdlg32"].map(name => name + ".dll");
+    const libraries = ["kernel32", "user32", "gdi32", "ws2_32", "mswsock", "crypt32", "comdlg32"].map(name => name + ".dll");
     const find = (name: string): bigint => {
         for (const library of libraries) {
             const address = imports.resolve(library, name);
@@ -531,12 +534,16 @@ function amd64(files?: VirtualFileSystem): GuestRig {
     return {
         memory, kernel: threads, me: main.tid, windows, sockets, handles,
         get blocks() { return heap.snapshot().blocks; },
-        call(name, ...args) { return Number(BigInt.asUintN(32, invoke(name, args.map(word)))); },
+        call(name, ...args) {
+            const result = invoke(name, args.map(word)), low = Number(BigInt.asUintN(32, result));
+            if (result !== BigInt(low) && BigInt.asIntN(64, result) === BigInt(low | 0)) extended.add(low);
+            return low;
+        },
         pointer(name, ...args) { return Number(invoke(name, args.map(word))); },
         enter(address, ...args) { return Number(BigInt.asUintN(32, invoke(BigInt(address), args.map(word)))); },
         lastError: () => memory.u32(machine.call.teb + 0x68n),
         data(bytes) {
-            const at = memory.allocate(typeof bytes === "number" ? bytes : bytes.length);
+            const at = memory.allocate((typeof bytes === "number" ? bytes : bytes.length) || 1);
             if (typeof bytes !== "number") memory.bytes(at, bytes.length, WRITE).set(bytes);
             return Number(at);
         },
@@ -601,8 +608,10 @@ export function guestRigs(): readonly (readonly [string, (files?: VirtualFileSys
     preserveMemBinding();
     const system = System.getInstance() as any, { scheduler, process, fileSystem, windowManager, inputManager, gdiContext, hostViewSelector, hostViewRect } = system;
     const live: GuestRig[] = [];
+    let gdi: GDIContext | undefined;
     afterEach(() => { for (const rig of live.splice(0)) rig.dispose(); });
     afterAll(() => {
+        gdi?.reset();
         Object.assign(system, { scheduler, process, fileSystem, windowManager, inputManager, gdiContext, hostViewSelector, hostViewRect });
     });
     return ([["i386", i386], ["AMD64", amd64]] as const).map(([name, create]) => [name, files => {
@@ -617,6 +626,9 @@ export function guestRigs(): readonly (readonly [string, (files?: VirtualFileSys
         resetDpiAwareness();
         resetFileIoState();
         cryptGuest32.forget();
+        // The units of a DC are kept by its number, and the next GDI begins to count again.
+        gdi?.reset();
+        system.gdiContext = gdi = new GDIContext();
         const rig = create(files);
         live.push(rig);
         return rig;

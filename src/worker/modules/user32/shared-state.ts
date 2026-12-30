@@ -184,8 +184,8 @@ export function finalizeWindowDestroy(hwnd: number): void {
     purgeControlState(hwnd);
     for (const observe of windowDestroyObservers) observe(hwnd >>> 0);
     // Handles are pool-reused: a retained client image left behind would be restored under
-    // a DIFFERENT window that later gets this handle.
-    System.getInstance().gdiContext?.dropWindowClientBacking?.(hwnd >>> 0);
+    // a DIFFERENT window that later gets this handle. Its DCs end with it as well.
+    System.getInstance().gdiContext?.dropWindow?.(hwnd >>> 0);
     windowDestroyFinalizer?.(hwnd >>> 0);
 }
 

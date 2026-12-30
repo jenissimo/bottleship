@@ -15,7 +15,8 @@ import { setAuthorityCpu, surfaceHasActiveWriteLease } from "../ddraw/surface-sy
 import { DDSCAPS_SYSTEMMEMORY, DDSCAPS_PRIMARYSURFACE, DDSCAPS_BACKBUFFER } from "../ddraw/constants";
 import { applyRopCode } from './gdi-raster';
 import { DEFAULT_BITMAP_HANDLE, cssToColor } from './gdi-objects';
-import { resolveDibSectionRectRgba, writeBackDibSectionRect } from './bitmap-resolve';
+import { bitmapMemory } from './bitmap-memory';
+import { refreshCanvasFromDibSectionRect, resolveDibSectionRectRgba, writeBackDibSectionRect } from './bitmap-resolve';
 import type { GDIContext } from './context';
 
 /** A ROP's canvas fill is not a SetTextColor. Invalidate the applied-style cache
@@ -45,7 +46,7 @@ function syncDibSourceDc(
 ): void {
     const hBmp = srcState?.hBitmap;
     if (!hBmp || hBmp === DEFAULT_BITMAP_HANDLE || !srcCtx) return;
-    const mem = System.getInstance().process?.getCurrentMemory?.();
+    const mem = bitmapMemory().allBytes();
     const fresh = mem ? resolveDibSectionRectRgba(hBmp, mem, xSrc, ySrc, width, height, true) : null;
     if (!fresh) {
         // Nothing was converted (a mirrored blit, a rectangle off the bitmap): a canvas
@@ -58,6 +59,26 @@ function syncDibSourceDc(
     if (fresh.x === 0 && fresh.y === 0 && fresh.width === srcCtx.canvas.width && fresh.height === srcCtx.canvas.height) {
         gdi.dibSectionCanvasCurrent(hdcSrc);
     }
+}
+
+/**
+ * The same for the section that is drawn on. A copy that covers its whole rectangle can do without. Everything
+ * else mixes with pixels of the canvas, or writes some back that it has not drawn.
+ */
+function syncDibDestDc(
+    gdi: GDIContext,
+    hdcDest: number,
+    destCtx: OffscreenCanvasRenderingContext2D,
+    dest: { x: number; y: number; w: number; h: number },
+    srcCanvas: { width: number; height: number } | undefined,
+    xSrc: number, ySrc: number, wSrc: number, hSrc: number,
+    rop: number,
+): void {
+    const state = gdi.hdcStates.get(hdcDest);
+    if (!state?.hBitmap || state.hBitmap === DEFAULT_BITMAP_HANDLE) return;
+    const covers = rop === 0x00CC0020 && !state.clip?.region && !!srcCanvas
+        && xSrc >= 0 && ySrc >= 0 && wSrc > 0 && hSrc > 0 && xSrc + wSrc <= srcCanvas.width && ySrc + hSrc <= srcCanvas.height;
+    if (!covers) refreshCanvasFromDibSectionRect(gdi, hdcDest, state.hBitmap, destCtx, dest.x, dest.y, dest.w, dest.h);
 }
 
 // @transient(ImageData wrappers of the per-bitmap conversion buffers; keyed weakly, so one dies with its buffer)
@@ -260,6 +281,7 @@ export function bitBlt(gdi: GDIContext, hdcDest: number, x: number, y: number, w
     // zero-area blit is; nothing below has to re-test it.
     const destClip = gdi.clipCopyRect(hdcDest, x, y, width, height);
     if (!destClip) return true;
+    syncDibDestDc(gdi, hdcDest, destCtx, destClip, srcCtx?.canvas, xSrc, ySrc, width, height, rop);
 
     // Handle source-less ROPs early if no source context
     if (!srcCtx) {
@@ -723,6 +745,7 @@ export function stretchBlt(gdi: GDIContext, hdcDest: number, xDest: number, yDes
         // A destination fully outside the DC's clip is a successful no-paint.
         const destClip = gdi.clipCopyRect(hdcDest, xDest, yDest, wDest, hDest);
         if (!destClip) return true;
+        syncDibDestDc(gdi, hdcDest, destCtx, destClip, srcCanvas, xSrc, ySrc, wSrc, hSrc, rop);
         // The bitwise ROPs go through putImageData, the one canvas primitive a clip does
         // not reach: they are issued per CLIP RECT, with the source window scaled to match.
         const sScaleX = wDest !== 0 ? wSrc / wDest : 1;

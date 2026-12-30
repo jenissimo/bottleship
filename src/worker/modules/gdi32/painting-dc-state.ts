@@ -130,6 +130,9 @@ export function readMapping(hdc: number): Readonly<DcMapping> {
     return _dcMapping.get(hdc) ?? READONLY_DEFAULT_MAPPING;
 }
 
+/** Whether the program has given the DC units or an origin of its own. */
+export const isMapped = (hdc: number): boolean => _dcMapping.size !== 0 && _dcMapping.has(hdc);
+
 /** Screen extent in device pixels — the "virtual resolution" Wine's set_map_mode reads. */
 function screenRes(): { cx: number; cy: number } {
     const canvas = System.getInstance().gdiContext.getOverlayCanvas?.();

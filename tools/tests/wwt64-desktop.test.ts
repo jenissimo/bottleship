@@ -14,6 +14,9 @@ import { Win64Handles } from "../../src/worker/wwt/win64/handles";
 import { Win64Threads } from "../../src/worker/wwt/win64/threads";
 import { Win64Heap } from "../../src/worker/wwt/win64/heap";
 import { fixture, OPT } from "./fixtures/amd64-pe";
+import { useRasterCanvas } from "./helpers/raster-canvas";
+
+useRasterCanvas();
 
 const compiler = await WwtCompiler.fromBytes(await Bun.file("public/wwt-provider/wwt_abi11.wasm").arrayBuffer(), "fast");
 const STYLE = 0xcf0000n;
@@ -247,14 +250,15 @@ describe("WWT Win64 desktop", () => {
         expect(old).not.toBe(0n);
         expect(api("SelectObject", dst, a)).toBe(0n);
         api("SelectObject", dst, b);
-        expect(api("DeleteObject", a)).toBe(0n);
+        // It goes with the next SelectObject.
+        expect(api("DeleteObject", a)).toBe(1n);
         memory.set32(top + 4n, 0x00112233); memory.set32(top + 12n, 0x00445566);
         expect(api("BitBlt", dst, -1n, 0n, 2n, 2n, src, 0n, 0n, 0xcc0020n)).toBe(1n);
         expect(memory.u32(bottom)).toBe(0x00445566);
         expect(memory.u32(bottom + 8n)).toBe(0x00112233);
         expect(memory.u32(bottom + 12n)).toBe(0);
-        expect(api("SelectObject", src, old)).toBe(a);
-        expect(api("DeleteObject", a)).toBe(1n);
+        expect(api("SelectObject", src, old)).toBe(old);
+        expect(api("DeleteObject", a)).toBe(0n);
         expect(memory.valid(top, 1)).toBe(false);
         expect(api("DeleteDC", dst)).toBe(1n);
         expect(api("DeleteObject", b)).toBe(1n);

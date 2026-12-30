@@ -43,10 +43,13 @@ function adapterMode8(): [number, number, number, number] {
     expect(d3d8.IDirect3D8_GetAdapterDisplayMode!({} as never, mem, [0x5000, 0, P_MODE] as never)).toBe(0);
     return readMode();
 }
-const screenCaps = (): [number, number] => [
-    gdi32.GetDeviceCaps!({} as never, mem, [0x20000, HORZRES] as never) as number,
-    gdi32.GetDeviceCaps!({} as never, mem, [0x20000, VERTRES] as never) as number,
-];
+function screenCaps(): number[] {
+    const { hdcStates } = System.getInstance().gdiContext, hdc = 0x2ffff;
+    hdcStates.set(hdc, {} as never);
+    const caps = [HORZRES, VERTRES].map(index => gdi32.GetDeviceCaps!({} as never, mem, [hdc, index] as never) as number);
+    hdcStates.delete(hdc);
+    return caps;
+}
 
 test("the monitor of the adapter is the one that MonitorFromPoint finds", () => {
     const monitor = monitorFromRect(0, 0, 1, 1, 0, 0);

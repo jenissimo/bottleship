@@ -20,6 +20,8 @@ export interface DrawingAttributes {
     dashPhase: number;
     /** Where an arc has ended, in sixteenths of a pixel, while that is the current position. */
     arcEnd?: readonly [x: number, y: number];
+    /** Of SetStretchBltMode. BLACKONWHITE while it is absent. */
+    stretchMode?: number;
 }
 
 export const defaultDrawingAttributes = (): DrawingAttributes =>
@@ -65,6 +67,10 @@ export interface DrawingContext {
     fill(area: Area, color: number): void;
     /** Lets `work` change the pixels of a box, which are colors with something in the upper byte. */
     change(box: Bounds, work: (pixels: Uint32Array) => void): void;
+    /** Puts an opaque picture there. */
+    put(picture: ImageData, left: number, top: number): void;
+    /** The same in another size, with colors between those of the picture. */
+    stretch(picture: ImageData, left: number, top: number, width: number, height: number): void;
 }
 
 export interface GdiGuest extends Guest {
@@ -149,8 +155,10 @@ function clipped(area: Area, { width, height, clip }: DrawingContext): Area {
 
 const remainder = (value: number, size: number) => ((value % size) + size) % size;
 
-/** Mixes colors with the pixels of an area as SetROP2 describes it. */
-export function paint(dc: DrawingContext, area: Area, { width, height, colors }: Paint, rop = dc.attributes.rop2): void {
+/** Mixes colors with the pixels of an area as SetROP2 describes it. The picture has its upper left corner where brushes begin, or where the last two tell. */
+export function paint(
+    dc: DrawingContext, area: Area, { width, height, colors }: Paint, rop = dc.attributes.rop2, originX = dc.attributes.brushX, originY = dc.attributes.brushY,
+): void {
     const inside = clipped(area, dc);
     if (!inside.length) return;
     // The four lower bits tell the result for each pair of a bit of the color and one of the pixel. That makes every
@@ -161,12 +169,12 @@ export function paint(dc: DrawingContext, area: Area, { width, height, colors }:
         if (colors[0]! < 0 || !(~keep[0]! & 0xffffff) && !(flip[0]! & 0xffffff)) return;
         if (!(keep[0]! & 0xffffff)) return dc.fill(inside, flip[0]! & 0xffffff);
     }
-    const box = boxAround(inside), across = box.right - box.left, { brushX, brushY } = dc.attributes;
+    const box = boxAround(inside), across = box.right - box.left;
     dc.change(box, pixels => {
         for (let i = 0; i < inside.length; i += 4) {
-            const left = inside[i]!, right = inside[i + 2]!, column = remainder(left - brushX, width);
+            const left = inside[i]!, right = inside[i + 2]!, column = remainder(left - originX, width);
             for (let y = inside[i + 1]!; y < inside[i + 3]!; ++y) {
-                const row = remainder(y - brushY, height) * width, end = row + width;
+                const row = remainder(y - originY, height) * width, end = row + width;
                 let at = (y - box.top) * across + left - box.left;
                 for (let x = left, cell = row + column; x < right; ++x, ++at) {
                     if (colors[cell]! >= 0) pixels[at] = pixels[at]! & keep[cell]! ^ flip[cell]! | 0xff000000;

@@ -10,6 +10,7 @@ import { isValidAddress } from "../../core/memory/address-guard";
 import { Logger, LogCategory } from "../../core/logger";
 import { SystemResourceProvider } from "../../core/resources/system-resource-provider";
 import { System } from "../../core/system";
+import { bitmapMemory } from './bitmap-memory';
 import { dibColorMasks } from './bitmap-resolve';
 import { canvasFontFamily, resolveWindowsFontName } from './font-map';
 import { DEFAULT_CHARSET, resolveCharset } from './font-charset';
@@ -514,6 +515,10 @@ export function deleteObject(gdi: GDIContext, hgdiobj: number): boolean {
             System.getInstance().process?.memory.free(userObj.dibBitsPtr);
             userObj.dibBitsPtr = 0;
         }
+        if (userObj?.bitsPtr) {
+            bitmapMemory().release(userObj.bitsPtr);
+            userObj.bitsPtr = 0;
+        }
 
         // Notify DDraw to invalidate bitmapToSurfaceCache
         const system = System.getInstance();
@@ -551,50 +556,6 @@ export function createBrush(gdi: GDIContext, brush: Brush, sourceBitmap: number)
         ? { ...brush, kind: 'pattern', sourceBitmap } : { kind: 'hatch', color: brush.color, hatch: brush.hatch! };
     const handle = gdi.nextHgdiobj++;
     gdi.objects.set(handle, { handle, type: 'BRUSH', data });
-    return handle;
-}
-
-/**
- * Create a compatible bitmap with the specified dimensions
- * Creates a bitmap object compatible with the device context
- */
-export function createCompatibleBitmap(gdi: GDIContext, hdc: number, cx: number, cy: number): number {
-    if (cx <= 0 || cy <= 0) {
-        Logger.warn(LogCategory.GDI32, `createCompatibleBitmap: Invalid dimensions ${cx}x${cy}`);
-        return 0;
-    }
-
-    // Get DC to determine color depth (for now, assume 32-bit RGBA)
-    const ctx = gdi.contexts.get(hdc);
-    const bitsPerPixel = 32; // RGBA = 32 bits per pixel
-    const bytesPerPixel = 4;
-    const widthBytes = cx * bytesPerPixel;
-    const pixelDataSize = widthBytes * cy;
-
-    // Create empty pixel buffer. Real Windows leaves contents undefined; zero-filled
-    // opaque black matches typical GDI DDB behaviour on Win9x.
-    const pixels = new Uint8Array(pixelDataSize);
-    for (let i = 3; i < pixelDataSize; i += 4) pixels[i] = 0xFF;
-
-    // Create bitmap object through SystemResourceProvider
-    const resourceData: any = {
-        type: 'BITMAP',
-        name: 0, // No resource name
-        width: cx,
-        height: cy,
-        loading: false,
-        pixels: pixels,
-        // A DDB's rendered canvas remains authoritative after the first draw.
-        compatibleBitmap: true,
-        compatibleEmpty: true,
-    };
-
-    const handle = SystemResourceProvider.getInstance().registerUserObject(resourceData);
-    if (cx >= 640 || cy >= 480) {
-        Logger.log(LogCategory.GDI32, `createCompatibleBitmap(hdc=0x${hdc.toString(16)}, ${cx}x${cy}) -> 0x${handle.toString(16)}`);
-    } else {
-        Logger.verbose(LogCategory.GDI32, `createCompatibleBitmap(hdc=0x${hdc.toString(16)}, ${cx}x${cy}) -> 0x${handle.toString(16)}`);
-    }
     return handle;
 }
 

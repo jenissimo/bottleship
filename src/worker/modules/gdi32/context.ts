@@ -6,7 +6,8 @@ import { SystemResourceProvider } from "../../core/resources/system-resource-pro
 import { System } from "../../core/system";
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { gammaService } from "../../core/gamma-service";
-import { resolveBitmapRgba, bitmapPixelsPopulated, writeBackDibSectionRect, fillDibSectionRect } from './bitmap-resolve';
+import { bitmapMemory } from './bitmap-memory';
+import { resolveBitmapRgba, bitmapPixelsPopulated, writeBackDibSectionRect, dibSectionPixel, fillDibSectionRect } from './bitmap-resolve';
 import { asArrayBufferView } from '../../../dom-buffer';
 import { pickDefined, type FieldPolicy } from '../../savestate/participant';
 // Sibling GDI modules take this GDIContext as their `gdi` host and operate on
@@ -26,7 +27,6 @@ import {
     letGoOfObjects,
     createSolidBrush as createSolidBrushImpl,
     createBrush as createBrushImpl,
-    createCompatibleBitmap as createCompatibleBitmapImpl,
     createPen as createPenImpl,
     getSelectedFontFace as getSelectedFontFaceImpl,
     createFont as createFontImpl,
@@ -183,6 +183,8 @@ export interface DcState {
     skipOverlayFlush?: boolean;
     /** BeginPaint DC: EndPaint owns its publish, so it is never auto-published mid-paint. */
     paintDc?: boolean;
+    /** The one of a window whose class has CS_OWNDC. Neither ReleaseDC nor DeleteDC ends it. */
+    own?: boolean;
     /** Clip region; absent means unbounded (see dc-clip.ts). */
     clip?: DcClipState;
     /** SaveDC levels, innermost last (see saveDcState). */
@@ -202,7 +204,7 @@ export const DC_STATE_FIELDS = {
     fontSize: 'save', fontQuality: 'save', textEscapement: 'save', textAlign: 'save', appliedFont: 'derive',
     appliedFillStyle: 'derive', hBrush: 'save', hPen: 'save', hFont: 'save', hBitmap: 'save', cachedImageData: 'derive',
     cachedPixels32: 'derive', imageDataDirty: 'derive', dirty: 'save', dirtyRect: 'save', windowBlit: 'save', hwnd: 'save',
-    pristine: 'save', surfaceSeeded: 'save', skipOverlayFlush: 'save', paintDc: 'save', clip: 'save', saved: 'save',
+    pristine: 'save', surfaceSeeded: 'save', skipOverlayFlush: 'save', paintDc: 'save', own: 'save', clip: 'save', saved: 'save',
     drawing: 'save',
 } as const satisfies Record<keyof DcState, FieldPolicy>;
 
@@ -727,8 +729,10 @@ export class GDIContext {
         return true;
     }
 
-    dropWindowClientBacking(hwnd: number): void {
+    /** The window is gone. Only EndPaint still has to find its DC. */
+    dropWindow(hwnd: number): void {
         this.windowClientBacking.delete(hwnd);
+        for (const [hdc, state] of this.hdcStates) if (state.hwnd === hwnd && !state.paintDc) this.releaseDC(hdc);
     }
 
     /** Retained client images, for diagnostics: which hwnd has one and over which rect. */
@@ -848,7 +852,7 @@ export class GDIContext {
         // to avoid locking the main screen canvas into a '2d' context, 
         // which would prevent WebGPU from initializing later.
         const canWebGpu = typeof navigator !== "undefined" && "gpu" in navigator;
-        const targetCanvas = canvas || (canWebGpu ? (this.overlayCanvas || this.screenCanvas) : this.screenCanvas);
+        const targetCanvas = canvas || (canWebGpu ? (this.overlayCanvas || this.screenCanvas) : (this.screenCanvas || this.overlayCanvas));
 
         if (!targetCanvas) {
             Logger.error(LogCategory.GDI32, "createDC: No target canvas available!");
@@ -1643,8 +1647,7 @@ export class GDIContext {
     refreshDibSectionCanvas(hbitmap: number): { data: Uint8ClampedArray; width: number; height: number } | null {
         const userObj = SystemResourceProvider.getInstance().getUserObject(hbitmap);
         if (!userObj || userObj.type !== 'BITMAP' || !userObj.bitsPtr || !userObj.dibStride) return null;
-        const mem = System.getInstance().process?.v86?.mem8
-            ?? System.getInstance().process?.v86?.v86?.cpu?.mem8;
+        const mem = bitmapMemory().allBytes();
         if (!mem) return null;
         const fresh = resolveBitmapRgba(hbitmap, mem);
         if (!fresh) return null;
@@ -1695,8 +1698,7 @@ export class GDIContext {
         // the bits would shadow every later guest write.
         let seededPixels: Uint8ClampedArray | null = null;
         if (!bitmapPixelsPopulated(userObj)) {
-            const mem = System.getInstance().process?.v86?.mem8
-                ?? System.getInstance().process?.v86?.v86?.cpu?.mem8;
+            const mem = bitmapMemory().allBytes();
             if (mem && userObj.bitsPtr && userObj.dibStride) {
                 seededPixels = resolveBitmapRgba(hbitmap, mem)?.data ?? null;
             }
@@ -1969,6 +1971,9 @@ export class GDIContext {
             return 0xFFFFFFFF; // CLR_INVALID
         }
 
+        const bits = dibSectionPixel(state.hBitmap, x, y);
+        if (bits !== undefined) return bits;
+
         // If cache is dirty or missing, read ENTIRE canvas and create Uint32 view
         // For high-frequency GetPixel calls (1.1M+), this is MUCH faster
         if (state.imageDataDirty || !state.cachedImageData) {
@@ -2112,10 +2117,6 @@ export class GDIContext {
 
     createBrush(brush: Brush, sourceBitmap: number): number {
         return createBrushImpl(this, brush, sourceBitmap);
-    }
-
-    createCompatibleBitmap(hdc: number, cx: number, cy: number): number {
-        return createCompatibleBitmapImpl(this, hdc, cx, cy);
     }
 
     selectObject(hdc: number, hgdiobj: number): number {
@@ -2772,6 +2773,7 @@ export class GDIContext {
     }
 
     reset(): void {
+        for (const hdc of this.hdcStates.keys()) dcTeardownHooks.forEach((fn) => fn(hdc));
         this.contexts.clear();
         this.objects.clear();
         this.hdcStates.clear();

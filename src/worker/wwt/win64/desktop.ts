@@ -68,7 +68,7 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, pro
     };
     const forwardingCursor = new Set<number>();
     const raw = installWindowInput(machine, desktop);
-    const gdi = installWindowGdi(machine, desktop);
+    const gdi = installWindowGdi(machine, program);
     const dialogs = installWindowDialogs(machine, desktop, program, readText);
     const resources = windowResources(memory, desktop);
     const state = installWindowState(machine, desktop);
