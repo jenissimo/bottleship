@@ -333,3 +333,12 @@ describe("checkDxDeviceFormat D3DUSAGE_QUERY_*", () => {
         expect(check9(D3DUSAGE_QUERY_FILTER, D3DRTYPE_SURFACE, D3DFMT_A8R8G8B8)).toBe(D3DERR_NOTAVAILABLE);
     });
 });
+
+test("no card has textures of 24 bits", () => {
+    for (const version of [8, 9] as const) {
+        const check = (usage: number, type: number, format: number) => checkDxDeviceFormat(version, 0, 1, 22, usage, type, format);
+        expect([3, 4, 5].map((type) => check(0, type, 20))).toEqual([D3DERR_NOTAVAILABLE, D3DERR_NOTAVAILABLE, D3DERR_NOTAVAILABLE]);
+        expect(check(1, 1, 20)).toBe(D3DERR_NOTAVAILABLE);
+        expect([check(0, 1, 20), check(0, 3, 22)]).toEqual([D3D_OK, D3D_OK]);
+    }
+});
