@@ -255,10 +255,11 @@ export function assembleFlatVerts(
 /** @transient(diagnostic counter that limits log output) */
 let transformDiagCount = 0;
 
-export function transformFlatVerts(ctx: OpenGLContext, buf: Float32Array, offset: number, count: number): void {
+/** `sameMatrices`: no matrix changed since the last call. */
+export function transformFlatVerts(ctx: OpenGLContext, buf: Float32Array, offset: number, count: number, sameMatrices = false): void {
     const mv = ctx.modelviewStack.stack[ctx.modelviewStack.top];
     const proj = ctx.projectionStack.stack[ctx.projectionStack.top];
-    mat4Multiply(_mvpScratch, proj, mv);
+    if (!sameMatrices) mat4Multiply(_mvpScratch, proj, mv);
     const m = _mvpScratch;
 
     if (transformDiagCount < 2 && count > 0) {
@@ -505,10 +506,10 @@ export function endPrimitive(ctx: OpenGLContext, same = -1): number {
     return record;
 }
 
-function finishVertices(ctx: OpenGLContext, mode: number, vertices: Float32Array, base: number, count: number, finished: Finished): void {
+function finishVertices(ctx: OpenGLContext, mode: number, vertices: Float32Array, base: number, count: number, finished: Finished, sameMatrices = false): void {
     transformTextureCoordinates(ctx, vertices, base, count);
     applyLightingFlat(ctx, vertices, base, count, mode, ctx.immediateFlatCount > 0);
-    if (finished === Finished.NOTHING) transformFlatVerts(ctx, vertices, base, count);
+    if (finished === Finished.NOTHING) transformFlatVerts(ctx, vertices, base, count, sameMatrices);
 }
 
 /** Reserve room for `vertCount` vertices in the frame arena and return the float offset
@@ -534,7 +535,7 @@ function publish(ctx: OpenGLContext, mode: number, base: number, count: number, 
     const { vertArena: arena } = ctx;
     arena.used = base + count * VERT_FLOATS;
     const capture = captureGLDrawEmissionIfArmed(ctx, base, count);
-    if (finished !== Finished.ALL) finishVertices(ctx, mode, arena.data, base, count, finished);
+    if (finished !== Finished.ALL) finishVertices(ctx, mode, arena.data, base, count, finished, same >= 0);
     return pushGLDrawCommand(ctx, mode, base, count, capture, undefined, same);
 }
 
