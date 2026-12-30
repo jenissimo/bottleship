@@ -199,6 +199,9 @@ export class OpenGLBackendExecutor {
     private vertexBufferSize = 0;
     private vertexUploadCursor = 0;
     private vertexScratch = new Float32Array(0);
+    /** What the draws of a frame read, until flushDrawData. */
+    private vertexStaging = new Float32Array(0);
+    private uniformStaging = new Uint8Array(0);
     /** Staging for polygon-mode wireframe / line-loop closing expansions. */
     private expandScratch = new Float32Array(0);
 
@@ -209,6 +212,7 @@ export class OpenGLBackendExecutor {
     private readonly uniformScratchBuffer = new ArrayBuffer(UNIFORM_BLOCK_SIZE);
     private readonly uniformScratchF32 = new Float32Array(this.uniformScratchBuffer);
     private readonly uniformScratchU32 = new Uint32Array(this.uniformScratchBuffer);
+    private readonly uniformBytes = new Uint8Array(this.uniformScratchBuffer);
 
     /** Current draw's glDepthRange, as WebGPU takes it (see readDepthRange). */
     private depthRangeMin = 0;
@@ -445,7 +449,7 @@ export class OpenGLBackendExecutor {
                         I[i + CI_MODE] >>> 0, I[i + CI_POLYGON_MODE] >>> 0);
                     if (!prepared || prepared.vertexCount <= 0) break;
 
-                    const vertexOffset = this.uploadVertices(queue, prepared.data, prepared.byteLength);
+                    const vertexOffset = this.uploadVertices(prepared.data, prepared.byteLength);
                     if (vertexOffset < 0) break;
 
                     const id0 = I[i + CI_TEX_ID0], id1 = I[i + CI_TEX_ID1];
@@ -461,7 +465,7 @@ export class OpenGLBackendExecutor {
                     const uniformOffset = this.allocateUniformSlot();
                     if (uniformOffset < 0) break;
 
-                    this.writeUniforms(queue, uniformOffset, target, I, F, i, f, tex0, tex1);
+                    this.writeUniforms(uniformOffset, target, I, F, i, f, tex0, tex1);
 
                     const stencilTest = (flags & DF_STENCIL_TEST) !== 0;
                     const offsetFill = prepared.topology === "triangle-list" && (flags & DF_DEPTH_TEST) !== 0;
@@ -568,6 +572,7 @@ export class OpenGLBackendExecutor {
         textures.end();
 
         this.flushCopyTexUniforms(queue);
+        this.flushDrawData(queue);
 
         passes.fill(windowTarget);
 
@@ -955,13 +960,21 @@ export class OpenGLBackendExecutor {
         return offset;
     }
 
-    private uploadVertices(queue: GPUQueue, vertices: Float32Array, byteLength: number): number {
+    private uploadVertices(vertices: Float32Array, byteLength: number): number {
         if (!this.vertexBuffer) return -1;
         const offset = this.vertexUploadCursor;
         this.vertexUploadCursor += byteLength;
         if (this.vertexUploadCursor > this.vertexBufferSize) return -1;
-        queue.writeBuffer(this.vertexBuffer, offset, vertices.buffer, vertices.byteOffset, byteLength);
+        if (this.vertexStaging.byteLength < this.vertexBufferSize) this.vertexStaging = new Float32Array(this.vertexBufferSize / 4);
+        this.vertexStaging.set(vertices.subarray(0, byteLength / 4), offset / 4);
         return offset;
+    }
+
+    /** All draws of a frame are in one submit, so their vertices and uniforms go to the GPU with one write each. */
+    private flushDrawData(queue: GPUQueue): void {
+        const vertexBytes = Math.min(this.vertexUploadCursor, this.vertexBufferSize), uniformBytes = this.uniformCursor * this.uniformStride;
+        if (this.vertexBuffer && vertexBytes) queue.writeBuffer(this.vertexBuffer, 0, this.vertexStaging.buffer, 0, vertexBytes);
+        if (this.uniformBuffer && uniformBytes) queue.writeBuffer(this.uniformBuffer, 0, this.uniformStaging.buffer, 0, uniformBytes);
     }
 
     private prepareDrawData(
@@ -1472,7 +1485,6 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
     }
 
     private writeUniforms(
-        queue: GPUQueue,
         offset: number,
         { guestW, guestH, bottomUp }: PassTarget,
         I: Int32Array,
@@ -1547,7 +1559,12 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
             this.uniformScratchF32[32 + k] = this.clamp01(F[f + CF_ENV_COLOR1 + k]);
         }
 
-        queue.writeBuffer(this.uniformBuffer!, offset, this.uniformScratchBuffer, 0, UNIFORM_BLOCK_SIZE);
+        if (this.uniformStaging.length < this.uniformCapacity * this.uniformStride) {
+            const larger = new Uint8Array(this.uniformCapacity * this.uniformStride);
+            larger.set(this.uniformStaging);
+            this.uniformStaging = larger;
+        }
+        this.uniformStaging.set(this.uniformBytes, offset);
     }
 
     /** The guest's scissor box (guest pixels, GL lower-left) placed in the scaled render target. */
