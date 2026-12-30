@@ -113,13 +113,9 @@ export function buildGlideDebugInfo(
     onlyActive: boolean = false,
 ): GlideDebugInfo {
     const textures = context.tmus.flatMap((tmu, idx) =>
-        Array.from(tmu.texturesByAddress.values())
+        Array.from(tmu.texturesByAddress.values()).flat()
             .filter(tex => !onlyActive || tex.lastUsedFrame + 1 >= context.frameSnapshot.frameId)
-            .map(({ sourceBytes, ...tex }) => ({
-                ...tex,
-                tmu: idx,
-                sourceBytes: sourceBytes ? sourceBytes.length : 0,
-            })),
+            .map(tex => ({ ...tex, tmu: idx })),
     );
 
     const lfbSurfaces = Array.from(context.lfbSurfaces.values()).map(surface => ({

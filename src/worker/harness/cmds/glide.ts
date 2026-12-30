@@ -21,7 +21,6 @@ import {
     armGlideFrameCapture, takeGlideFrameCapture, type GlideCapturedDraw,
 } from "../../modules/glide2x/frame-capture";
 import { glideTriangleSourceRing } from "../../modules/glide2x/draw";
-import { guMmidResolveStats } from "../../modules/glide2x/texture";
 import { Mem } from "../../core/memory/mem-accessor";
 import { unpackCombine, unpackBlend } from "../../backends/webgpu/glide/glide-combine";
 
@@ -115,11 +114,7 @@ function describeDraw(d: GlideCapturedDraw): unknown {
 export function registerGlideCommands(svc: HarnessService): void {
     svc.register("glideState", (args) => {
         const opts = (args[0] ?? {}) as { scope?: "summary" | "full"; onlyActive?: boolean };
-        const info = glideMod().getDebugResourcesInfo!(opts.scope ?? "summary", opts.onlyActive ?? false);
-        // How guTexSource's mmid resolved. A keyed hit is O(TMUs); every fallback walks all
-        // resident textures and sorts them, so a fallback-dominated ratio means the keyed
-        // path is decorative — invisible from the outside without this ledger.
-        return { ...(info as object), guMmidResolve: { ...guMmidResolveStats } };
+        return glideMod().getDebugResourcesInfo!(opts.scope ?? "summary", opts.onlyActive ?? false);
     });
 
     svc.register("glideFrame", async (args) => {
@@ -147,7 +142,6 @@ export function registerGlideCommands(svc: HarnessService): void {
             constantColor: hex(cap.constantColor),
             alphaRef: cap.alphaRef,
             chroma: cap.chromaKeyEnabled ? hex(cap.chromaKey) : "off",
-            gamma: cap.gammaCorrection,
             lfbPixels: cap.hasLfbPixels,
             commands: cap.commands.slice(0, max).map(describeDraw),
         };
@@ -167,7 +161,7 @@ export function registerGlideCommands(svc: HarnessService): void {
         const handle = (args[0] as number) >>> 0;
         const count = Math.min(((args[1] as number) | 0) || 64, 4096);
         const bytes = glideMod().textureSourceBytesForDebug?.(handle);
-        if (!bytes) throw new HarnessError("no source bytes for glide texture " + handle, HarnessErrorCode.NOT_FOUND);
+        if (!bytes) throw new HarnessError("no glide texture " + handle, HarnessErrorCode.NOT_FOUND);
         const u16: string[] = [];
         for (let i = 0; i + 1 < bytes.length && u16.length < count; i += 2) {
             u16.push("0x" + ((bytes[i] | (bytes[i + 1] << 8)) >>> 0).toString(16).padStart(4, "0"));

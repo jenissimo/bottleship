@@ -35,6 +35,7 @@ import {
     GR_LFBWRITEMODE_8888,
     GR_LFBWRITEMODE_ZA16,
     GR_LFB_READ_ONLY,
+    GR_ORIGIN_LOWER_LEFT,
 } from "./constants";
 import { GlideContext, GlideLfbSurfaceState } from "./context";
 import { GrLfbInfoView } from "./structs";
@@ -283,6 +284,17 @@ function ensureSurfaceForBuffer(
     return surface;
 }
 
+/** A lock with GR_ORIGIN_LOWER_LEFT shows the guest the bottom row first; the surface itself keeps the top row first. */
+function turnRowsOver(surface: GlideLfbSurfaceState): void {
+    const { dataPtr, pitch, height } = surface;
+    for (let top = 0, bottom = height - 1; top < bottom; top++, bottom--) {
+        const upper = Mem.readBytes(dataPtr + top * pitch, pitch)?.slice(), lower = Mem.readBytes(dataPtr + bottom * pitch, pitch)?.slice();
+        if (!upper || !lower) return;
+        Mem.writeBytes(dataPtr + top * pitch, lower);
+        Mem.writeBytes(dataPtr + bottom * pitch, upper);
+    }
+}
+
 function revokeLock(context: GlideContext): void {
     const lock = context.activeLfbLock;
     if (!lock) return;
@@ -290,6 +302,7 @@ function revokeLock(context: GlideContext): void {
     const surface = context.lfbSurfaces.get(lock.buffer);
     if (surface) {
         surface.activeLeaseId = 0;
+        if (lock.origin === GR_ORIGIN_LOWER_LEFT) turnRowsOver(surface);
         if (lock.writeAccess) {
             surface.dirty = true;
             context.lfbContentVersion++;
@@ -579,6 +592,7 @@ export function createLfbExports(context: GlideContext): Record<string, ThunkImp
                     syncSurfaceFromRenderedFrame(context, surface);
                 }
 
+                if (origin === GR_ORIGIN_LOWER_LEFT) turnRowsOver(surface);
                 surface.activeLeaseId = leaseId;
                 context.activeLfbLock = {
                     type: lockType,

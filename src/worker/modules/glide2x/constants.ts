@@ -8,7 +8,11 @@ export const GLIDE_DEFAULT_HEIGHT = 480;
 
 export const GLIDE_MAX_SSTS = 1;
 export const GLIDE_FBRAM_MB = 4;
-export const GLIDE_TMU_COUNT = 2;
+/** glide.h GLIDE_NUM_TMU: how many the structures have room for. The board has GLIDE_TMU_COUNT. */
+export const GLIDE_NUM_TMU = 2;
+/** One, as on the retail boards. The renderer samples one texture for each triangle, and a title
+ *  that is told of a second unit puts its light maps there instead of drawing them in a second pass. */
+export const GLIDE_TMU_COUNT = 1;
 export const GLIDE_TMU_MEMORY_BYTES = 4 * 1024 * 1024;
 /** Silicon revisions reported in GrVoodooConfig_t / GrTMUConfig_t. Retail Voodoo
  *  Graphics: FBI rev 2, TREX rev 1 — 0 is the prototype stepping some titles reject. */
@@ -86,7 +90,7 @@ export const GR_STWHINT_W_DIFF_FBI = 1 << 0;
 export const GR_STWHINT_W_DIFF_TMU0 = 1 << 1;
 export const GR_STWHINT_ST_DIFF_TMU0 = 1 << 2;
 
-export const GR_VERTEX_SIZE = 0x24 + (GLIDE_TMU_COUNT * 0x0c);
+export const GR_VERTEX_SIZE = 0x24 + (GLIDE_NUM_TMU * 0x0c);
 
 export const GR_BUFFER_FRONTBUFFER = 0;
 export const GR_BUFFER_BACKBUFFER = 1;
@@ -137,6 +141,11 @@ export const GR_DEPTHBUFFER_ZBUFFER = 1;
 export const GR_DEPTHBUFFER_WBUFFER = 2;
 export const GR_DEPTHBUFFER_ZBUFFER_COMPARE_TO_BIAS = 3;
 export const GR_DEPTHBUFFER_WBUFFER_COMPARE_TO_BIAS = 4;
+export const isWBuffer = (mode: number): boolean =>
+    mode === GR_DEPTHBUFFER_WBUFFER || mode === GR_DEPTHBUFFER_WBUFFER_COMPARE_TO_BIAS;
+/** The level is what the buffer is compared with; it is not added to a pixel's own depth. */
+export const comparesToBias = (mode: number): boolean =>
+    mode === GR_DEPTHBUFFER_ZBUFFER_COMPARE_TO_BIAS || mode === GR_DEPTHBUFFER_WBUFFER_COMPARE_TO_BIAS;
 
 // GrCmpFnc_t (depth + alpha compare functions)
 export const GR_CMP_NEVER = 0;

@@ -16,9 +16,9 @@
 import { describe, expect, test } from "bun:test";
 import { createTextureExports } from "../../src/worker/modules/glide2x/texture";
 import { registerGlideWriteBufferFunctions } from "../../src/worker/modules/glide2x/fast-path";
-import { GlideContext, GlideTextureRecord } from "../../src/worker/modules/glide2x/context";
-import { GlideDiagnostics } from "../../src/worker/modules/glide2x/diagnostics";
-import { Legacy3DFFPState } from "../../src/worker/backends/webgpu/legacy3d/ffp-state";
+import type { GlideContext } from "../../src/worker/modules/glide2x/context";
+import { glideRig, texel } from "./helpers/glide-rig";
+import { preserveMemBinding } from "./helpers/scoped-process-state";
 import {
     GR_TEXINFO_SMALL_LOD_OFFSET,
     GR_TEXINFO_LARGE_LOD_OFFSET,
@@ -28,29 +28,19 @@ import {
     GR_TEXINFO_SIZE,
 } from "../../src/worker/modules/glide2x/constants";
 
+preserveMemBinding();
+
 const TEX_ADDR = 0x18000;
+const TEXELS = 0x4000;
+/** GrTexInfo of the 2x2 texels at TEXELS: smallLod, largeLod, aspectRatio, format RGB_565, data. */
+const TEX_INFO = [7, 7, 3, 10, TEXELS];
 
-function texture(handle: number, startAddress: number): GlideTextureRecord {
-    return {
-        handle, tmu: 0, startAddress, dataPtr: 0x900000, width: 64, height: 64, format: 10,
-        smallLod: 0, largeLod: 6, aspectRatio: 3, evenOdd: 3, bytes: 64 * 64 * 2,
-        uploadedAt: 1, lastUsedFrame: 0, sourceBytes: null,
-    } as GlideTextureRecord;
-}
-
-function makeContext(): GlideContext {
-    const tmu = {
-        texturesByAddress: new Map<number, GlideTextureRecord>(),
-        currentAddress: 0, minAddress: 0, maxAddress: 0,
-        palette: null, nccTables: [null, null], activeNcc: 0,
-    };
-    return {
-        tmus: [tmu],
-        ffpState: new Legacy3DFFPState(),
-        diagnostics: new GlideDiagnostics(64),
-        executor: null,
-        frameSnapshot: { frameId: 1000, texDownloads: 0, frameCounters: { uploads: 0, textureBytes: 0, textureBinds: 0 } },
-    } as unknown as GlideContext;
+/** A context with green texels at TEX_ADDR. */
+function rigWithTexture() {
+    const rig = glideRig();
+    for (let i = 0; i < 4; i++) rig.view.setUint16(TEXELS + i * 2, 0x07e0, true);
+    rig.call("grTexDownloadMipMap", 0, TEX_ADDR, 3, rig.texInfo(7, 7, 3, 10, TEXELS));
+    return rig;
 }
 
 /** Register against a dispatcher that only records, and hand back the drain handler. */
@@ -86,11 +76,12 @@ function ringEntry(args: number[], info: number[]): { mem8: Uint8Array; mem32: U
 
 function ledger(context: GlideContext) {
     return {
-        textureEnabled: context.ffpState.textureEnabled,
+        source: context.tmus[0]!.source,
+        sampledTmu: context.sampledTmu,
+        textureChanged: context.textureChanged,
         textureHandle: context.ffpState.textureHandle,
         textureBinds: context.frameSnapshot.frameCounters.textureBinds,
-        currentAddress: context.tmus[0]!.currentAddress,
-        lastUsedFrame: context.tmus[0]!.texturesByAddress.get(TEX_ADDR)?.lastUsedFrame,
+        uploads: context.frameSnapshot.frameCounters.uploads,
         ringEvents: context.diagnostics.getRecent(8).map(e => `${e.type}:${e.detail}`),
     };
 }
@@ -107,43 +98,42 @@ describe("grTexSource write-buffer capture", () => {
         expect(GR_TEXINFO_FORMAT_OFFSET >> 2).toBe(3);
         expect(GR_TEXINFO_DATA_OFFSET >> 2).toBe(4);
 
-        const { spec } = ringHandlerFor(makeContext());
+        const { spec } = ringHandlerFor(glideRig().context);
         expect(spec).toEqual({ argCount: 4, ptrArgIndex: 3, payloadDwords: GR_TEXINFO_SIZE / 4 });
     });
 
-    test("trap path and ring path leave identical ledgers for a resident texture", () => {
-        const trapCtx = makeContext();
-        trapCtx.tmus[0]!.texturesByAddress.set(TEX_ADDR, texture(42, TEX_ADDR));
-        const trap = createTextureExports(trapCtx)["_grTexSource@16"]!;
-        trap(null as never, null as never, [0, TEX_ADDR, 3, 0x800000] as never);
+    test("trap path and ring path leave identical ledgers and sample the same texels", () => {
+        const trap = rigWithTexture();
+        trap.call("grTexSource", 0, TEX_ADDR, 3, trap.texInfo(7, 7, 3, 10, TEXELS));
 
-        const ringCtx = makeContext();
-        ringCtx.tmus[0]!.texturesByAddress.set(TEX_ADDR, texture(42, TEX_ADDR));
-        const { handler } = ringHandlerFor(ringCtx);
-        const e = ringEntry([0, TEX_ADDR, 3, 0x800000], [0, 6, 3, 10, 0x900000]);
+        const ring = rigWithTexture();
+        const { handler } = ringHandlerFor(ring.context);
+        // The struct has other contents by the time the ring is drained; the capture is what counts.
+        const e = ringEntry([0, TEX_ADDR, 3, ring.texInfo(0, 0, 0, 0)], TEX_INFO);
         handler(e.mem8, e.mem32, e.ptr);
 
-        expect(ledger(ringCtx)).toEqual(ledger(trapCtx));
-        expect(ledger(ringCtx).textureHandle).toBe(42);
-        expect(ledger(ringCtx).textureBinds).toBe(1);
+        expect(ledger(ring.context)).toEqual(ledger(trap.context));
+        ring.draw();
+        trap.draw();
+        expect(ledger(ring.context)).toEqual(ledger(trap.context));
+        expect(ledger(ring.context)).toMatchObject({ textureBinds: 1, uploads: 1, textureChanged: false });
+        expect(texel(ring.endFrame()[0]!)).toBe("0,255,0,255");
+        expect(texel(trap.endFrame()[0]!)).toBe("0,255,0,255");
     });
 
-    test("an unknown start address declines the bind on both paths", () => {
-        // No resident texture and no way to upload one (no executor): the slow path
-        // disables texturing rather than binding something else, and so must the ring.
-        const trapCtx = makeContext();
-        const trap = createTextureExports(trapCtx)["_grTexSource@16"]!;
-        trapCtx.ffpState.setTexture(true, 9);
-        trap(null as never, null as never, [0, TEX_ADDR, 3, 0] as never);
-
-        const ringCtx = makeContext();
-        const { handler } = ringHandlerFor(ringCtx);
-        ringCtx.ffpState.setTexture(true, 9);
-        const e = ringEntry([0, TEX_ADDR, 3, 0], [0, 6, 3, 10, 0]);
-        handler(e.mem8, e.mem32, e.ptr);
-
-        expect(ringCtx.ffpState.textureEnabled).toBe(false);
-        expect(trapCtx.ffpState.textureEnabled).toBe(false);
-        expect(ledger(ringCtx)).toEqual(ledger(trapCtx));
+    test("a null info keeps the source on both paths", () => {
+        const results = [false, true].map(viaRing => {
+            const rig = rigWithTexture();
+            rig.call("grTexSource", 0, TEX_ADDR, 3, rig.texInfo(7, 7, 3, 10, TEXELS));
+            if (viaRing) {
+                const e = ringEntry([0, 0x20000, 3, 0], TEX_INFO);
+                ringHandlerFor(rig.context).handler(e.mem8, e.mem32, e.ptr);
+            } else {
+                rig.call("grTexSource", 0, 0x20000, 3, 0);
+            }
+            return ledger(rig.context);
+        });
+        expect(results[1]).toEqual(results[0]!);
+        expect(results[0]!.source?.startAddress).toBe(TEX_ADDR);
     });
 });

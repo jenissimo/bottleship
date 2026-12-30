@@ -311,7 +311,6 @@ export class GlidePresenter implements RenderActive {
             chromaKeyEnabled: ctx.runtime.chromaKeyMode !== 0,
             chromaKey: ctx.runtime.chromaKeyValue,
             fogTable: ctx.runtime.fogTable,
-            gammaCorrection: ctx.runtime.gammaValue,
             lfbPixels,
             lfbPitch: ctx.width * 4,
             lfbVersion: ctx.lfbContentVersion,

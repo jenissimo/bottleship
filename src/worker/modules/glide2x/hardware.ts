@@ -4,6 +4,7 @@ import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { createGlideExecutor } from "./remote-executor";
 import { System } from "../../core/system";
 import { framePacer } from "../../core/frame-pacer";
+import { gammaService } from "../../core/gamma-service";
 import {
     FXFALSE,
     FXTRUE,
@@ -18,7 +19,8 @@ import {
     GR_BUFFER_FRONTBUFFER,
     GR_ORIGIN_UPPER_LEFT,
 } from "./constants";
-import { GlideContext, applySstBoardDefaults } from "./context";
+import { GlideContext, applySstBoardDefaults, clearTextureMemory } from "./context";
+import { clearBuffers } from "./draw";
 import { GlidePresenter } from "./presenter";
 import { GrHwConfigurationView } from "./structs";
 import { destroyLfbSurfaces, revokeAllLfbLeases, validateAllLfbCanaries } from "./lfb";
@@ -72,6 +74,22 @@ function ensureExecutor(context: GlideContext): boolean {
     return true;
 }
 
+/** The board releases the screen: the desktop's mode and gamma ramp come back. */
+function closeWindow(context: GlideContext): void {
+    revokeAllLfbLeases(context);
+    destroyLfbSurfaces(context);
+    if (context.winOpen) gammaService.restoreRamp(context.rampBeforeWinOpen);
+    context.winOpen = false;
+    const prev = context.modeBeforeWinOpen;
+    context.modeBeforeWinOpen = null;
+    if (prev && prev.width > 0 && prev.height > 0) {
+        System.getInstance().requestHostResize(prev.width, prev.height, {
+            modeSet: true, bpp: prev.bpp, refreshRate: prev.refreshRate,
+        });
+    }
+    System.getInstance().services.render.setActive(null);
+}
+
 export function createHardwareExports(context: GlideContext): Record<string, ThunkImplementation> {
     const hwConfigView = new GrHwConfigurationView();
 
@@ -83,20 +101,14 @@ export function createHardwareExports(context: GlideContext): Record<string, Thu
         },
 
         "_grGlideShutdown@0": () => {
-            revokeAllLfbLeases(context);
-            destroyLfbSurfaces(context);
-            context.winOpen = false;
+            closeWindow(context);
             context.initialized = false;
-            System.getInstance().services.render.setActive(null);
             context.presenter = null;
             context.executor?.destroy();
             context.executor = null;
             context.stream.reset();
             context.nextTextureHandle = 1;
-            for (const tmu of context.tmus) {
-                tmu.texturesByAddress.clear();
-                tmu.currentAddress = 0;
-            }
+            clearTextureMemory(context);
             context.diagnostics.push("shutdown", "grGlideShutdown");
             return 0;
         },
@@ -183,8 +195,11 @@ export function createHardwareExports(context: GlideContext): Record<string, Thu
             // Glide initializes logical render buffer to BACK buffer.
             // In original glide2x (cvg gsst.c), renderBuf is set to backBuf after WinOpen.
             context.renderBuffer = GR_BUFFER_BACKBUFFER;
+            if (!context.winOpen) context.rampBeforeWinOpen = gammaService.captureRamp();
+            gammaService.restoreRamp(null);
             context.winOpen = true;
             applySstBoardDefaults(context);
+            context.runtime.clipWindow = { minX: 0, minY: 0, maxX: res.width, maxY: res.height };
 
             if (!context.presenter) {
                 context.presenter = new GlidePresenter(context);
@@ -217,19 +232,7 @@ export function createHardwareExports(context: GlideContext): Record<string, Thu
         },
 
         "_grSstWinClose@0": () => {
-            revokeAllLfbLeases(context);
-            destroyLfbSurfaces(context);
-            context.winOpen = false;
-            // The board releases the screen: the desktop mode it displaced comes back, or a
-            // launcher returning to DDraw/GDI inherits the Voodoo resolution as its desktop.
-            const prev = context.modeBeforeWinOpen;
-            context.modeBeforeWinOpen = null;
-            if (prev && prev.width > 0 && prev.height > 0) {
-                System.getInstance().requestHostResize(prev.width, prev.height, {
-                    modeSet: true, bpp: prev.bpp, refreshRate: prev.refreshRate,
-                });
-            }
-            System.getInstance().services.render.setActive(null);
+            closeWindow(context);
             context.stream.reset();
             context.diagnostics.push("winclose", "grSstWinClose");
             return 0;
@@ -243,6 +246,15 @@ export function createHardwareExports(context: GlideContext): Record<string, Thu
         "_grSstControl@4": () => FXTRUE,
 
         "_grSstPerformSelfTest@0": () => FXTRUE,
+
+        // GrSstPerfStats_t: pixelsIn, chromaFail, zFuncFail, aFuncFail, pixelsOut. The renderer counts
+        // no pixels, so the counters stay where grSstResetPerfStats puts them.
+        "_grSstPerfStats@4": (_ctx, _mem, args) => {
+            const ptr = args[0] >>> 0;
+            if (ptr) Mem.writeBytes(ptr, new Uint8Array(5 * 4));
+            return 0;
+        },
+        "_grSstResetPerfStats@0": () => 0,
 
         "_grSstQueryMemory@8": (_ctx, _mem, args) => {
             const fbRamPtr = args[0] >>> 0;
@@ -278,14 +290,7 @@ export function createHardwareExports(context: GlideContext): Record<string, Thu
         "_grBufferClear@12": (_ctx, _mem, args) => {
             const color = swizzleGlideColor(args[0] >>> 0, context.colorFormat);
             const depth = args[2] & 0xffff;
-            context.pendingClearColor = color;
-            context.pendingClearDepth = depth;
-            context.stream.pushClear({
-                color,
-                depth,
-                clearColor: true,
-                clearDepth: true,
-            });
+            clearBuffers(context, color, args[1], depth);
             context.frameSnapshot.frameCounters.clears++;
             context.diagnostics.push("clear", `color=0x${color.toString(16)} depth=${depth}`);
             return 0;
