@@ -45,6 +45,8 @@ export interface DibPixels {
     dibPalette?: Uint32Array;
     /** BI_BITFIELDS red/green/blue masks; absent for BI_RGB. */
     dibMasks?: readonly number[];
+    /** The upper byte of 32 bits is no alpha. */
+    opaque?: boolean;
 }
 
 interface BitmapUserObj extends DibPixels {
@@ -198,6 +200,7 @@ function convertDibRectFast(
     const skip = outW - w;
     const rowOf = (row: number) => obj.bitsPtr! + (obj.dibTopDown ? y + row : bh - 1 - (y + row)) * obj.dibStride!;
     if (bpp === 32) {
+        const least = obj.opaque ? 255 : 0;
         const aligned = ((mem.byteOffset + obj.bitsPtr! + x * 4) & 3) === 0 && (obj.dibStride! & 3) === 0;
         const mem32 = aligned ? new Uint32Array(mem.buffer, mem.byteOffset, Math.floor(mem.byteLength / 4)) : null;
         for (let row = 0, di = 0; row < h; row++, di += skip) {
@@ -206,12 +209,12 @@ function convertDibRectFast(
                 for (let c = 0; c < w; c++, si++, di++) {
                     const v = mem32[si]!;
                     const rgb = (v & 0x0000ff00) | ((v & 0xff) << 16) | ((v >>> 16) & 0xff);
-                    out32[di] = (((v >>> 24) || 255) << 24 | rgb) >>> 0;
+                    out32[di] = (((v >>> 24 | least) || 255) << 24 | rgb) >>> 0;
                 }
             } else {
                 let so = rowOf(row) + x * 4;
                 for (let c = 0; c < w; c++, so += 4, di++) {
-                    out32[di] = (((mem[so + 3]! || 255) << 24) | (mem[so]! << 16) | (mem[so + 1]! << 8) | mem[so + 2]!) >>> 0;
+                    out32[di] = (((mem[so + 3]! | least || 255) << 24) | (mem[so]! << 16) | (mem[so + 1]! << 8) | mem[so + 2]!) >>> 0;
                 }
             }
         }
@@ -301,7 +304,7 @@ export function dibRectRgba(
                 out[di] = mem[so + 2];
                 out[di + 1] = mem[so + 1];
                 out[di + 2] = mem[so];
-                out[di + 3] = mem[so + 3] || 255;
+                out[di + 3] = obj.opaque ? 255 : mem[so + 3] || 255;
             }
         } else if (bpp === 24) {
             let so = srcRow + x * 3;

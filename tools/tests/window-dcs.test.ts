@@ -1,5 +1,6 @@
 /** The DCs of windows and of the memory: when a drawing gets to the screen, how long a DC lives, and what the functions tell. */
 import { describe, expect, test } from "bun:test";
+import { SystemResourceProvider } from "../../src/worker/core/resources/system-resource-provider";
 import { System } from "../../src/worker/core/system";
 import { flushHeldWindowDCs } from "../../src/worker/modules/user32/window-dcs";
 import { DESKTOP_HWND } from "../../src/worker/runtime/windowing/window-manager";
@@ -185,6 +186,18 @@ describe.each(guestRigs())("Bitmaps on %s", (_, create) => {
         expect([attempt(rig, "CreateBitmap", -1, 5, 1, 1, 0), attempt(rig, "CreateBitmap", 5, 5, 2, 32, 0)]).toEqual([[0, 87], [0, 87]]);
         expect([rig.call("CreateCompatibleBitmap", 0, 5, 5), rig.call("CreateCompatibleBitmap", screen, -5, 5)]).toEqual([0, 0]);
         rig.call("ReleaseDC", 0, screen);
+    });
+
+    // As one bit a back buffer would be slow to copy, and as more than one the mask of a sprite would be wrong.
+    test("are as deep as what the DC draws on", () => {
+        const rig = create(), { gdiContext } = System.getInstance(), window = rig.window({ width: 20, height: 10 }), memory = rig.call("CreateCompatibleDC", 0);
+        const depth = (dc: number) => SystemResourceProvider.getInstance().getUserObject(rig.call("CreateCompatibleBitmap", dc, 4, 4))!.bmBpp;
+        const screens = [rig.call("GetDC", window), rig.call("GetWindowDC", window), rig.call("GetDC", 0), gdiContext.createSurfaceDC(8, 8)];
+        expect(screens.map(depth)).toEqual([32, 32, 32, 32]);
+        expect(depth(memory)).toBe(1);
+        rig.call("SelectObject", memory, rig.call("CreateCompatibleBitmap", screens[0]!, 4, 4));
+        expect(depth(memory)).toBe(32);
+        screens.slice(0, 3).forEach((dc, i) => rig.call("ReleaseDC", i < 2 ? window : 0, dc));
     });
 
     test("are in one DC at a time, and never in one of the screen", () => {

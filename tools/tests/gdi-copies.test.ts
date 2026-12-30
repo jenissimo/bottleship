@@ -12,7 +12,7 @@ import { useRasterCanvas } from "./helpers/raster-canvas";
 
 useRasterCanvas();
 
-const SIZE = 10, SRCCOPY = 0xcc0020, MM_ANISOTROPIC = 8;
+const SIZE = 10, SRCCOPY = 0xcc0020, MM_ANISOTROPIC = 8, HALFTONE = 4;
 const words = (...values: number[]) => new Uint8Array(new Int32Array(values).buffer);
 const header = (width: number, height: number, bpp = 32, ...rest: number[]) => words(40, width, height, 1 | bpp << 16, 0, 0, 0, 0, 0, 0, ...rest);
 const recordings = readFileSync(new URL("./fixtures/gdi-copies.txt", import.meta.url), "utf8").trim().split(/\r?\n/);
@@ -121,6 +121,21 @@ describe.each(guestRigs())("Copies on %s", (abi, create) => {
         expect(rig.call("StretchBlt", to.dc, 0, 0, 2, 1, from.dc, 0, 0, 1, 1, SRCCOPY)).toBe(1);
         expect(row()).toEqual([0x33, 0x33, 3]);
         expect(rig.call("GetPixel", to.dc, 2, 0)).toBe(0x030000);
+    });
+
+    // TODO: AMD64 has no functions for regions yet.
+    test.skipIf(abi === "AMD64").each([0, 3, HALFTONE])("leave what is outside of the clip region as the program has written it, in stretch mode %i", mode => {
+        const rig = create(), { memory } = rig, to = section(rig, 5, 1), width = mode ? 1 : 3, region = rig.call("CreateRectRgn", 0, 0, 2, 1);
+        const picture = rig.data(words(0x33, 0x33, 0x33)), info = rig.data(header(width, 1)), row = () => [0, 1, 2, 3, 4].map(x => memory.u32(to.bits + 4 * x) & 0xff);
+        if (mode) rig.call("SetStretchBltMode", to.dc, mode);
+        const draw = () => rig.call("StretchDIBits", to.dc, 1, 0, 3, 1, 0, 0, width, 1, picture, info, 0, SRCCOPY);
+        expect(draw()).toBe(1);
+        expect(row()).toEqual([0, 0x33, 0x33, 0x33, 0]);
+        rig.call("CombineRgn", region, region, rig.call("CreateRectRgn", 3, 0, 5, 1), 2);
+        rig.call("SelectClipRgn", to.dc, region);
+        [1, 2, 3, 4, 5].forEach((value, x) => memory.setU32(to.bits + 4 * x, value));
+        expect(draw()).toBe(1);
+        expect(row()).toEqual([1, 0x33, 3, 0x33, 5]);
     });
 
     test("take the pixels in the middle of what each one stands for with COLORONCOLOR", () => {

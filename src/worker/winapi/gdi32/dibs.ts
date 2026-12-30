@@ -12,6 +12,8 @@ const BI_RLE8 = 1, BI_RLE4 = 2, BI_BITFIELDS = 3;
 const HALFTONE = 4, SRCCOPY = 0xcc0020;
 /** A header can claim any size. */
 const MOST_PIXELS = 1 << 26;
+/** Larger pictures than that are rarely drawn again and again. */
+const MOST_KEPT = 1 << 22;
 
 interface Box { x: number; y: number; width: number; height: number }
 
@@ -69,10 +71,14 @@ function shown(from: number, size: number, limit: number, to: number, extent: nu
 }
 
 // @transient(host pixels, filled before every use)
-let scratch: ImageData | undefined;
-/** Pixels for one picture at a time. A program that draws a frame of one size again and again gets the same ones. */
-function pixels(width: number, height: number): ImageData {
-    return scratch?.width === width && scratch.height === height ? scratch : scratch = new ImageData(width, height);
+const scratch: { source: ImageData | undefined; result: ImageData | undefined } = { source: undefined, result: undefined };
+/** A program that draws a frame of one size again and again gets the same pixels for it. */
+function pixels(use: keyof typeof scratch, width: number, height: number): ImageData {
+    const kept = scratch[use];
+    if (kept?.width === width && kept.height === height) return kept;
+    const image = new ImageData(width, height);
+    scratch[use] = width * height > MOST_KEPT ? undefined : image;
+    return image;
 }
 
 function smoothed(picture: ImageData, width: number, height: number): ImageData {
@@ -90,7 +96,7 @@ function drawDib({ memory }: GdiGuest, dc: DrawingContext, dib: Dib, bits: numbe
     if (!width || !height) return true;
     const left = Math.min(columns.source[0]!, columns.source[width - 1]!), top = Math.min(rows.source[0]!, rows.source[height - 1]!);
     const across = Math.abs(columns.source[width - 1]! - columns.source[0]!) + 1, down = Math.abs(rows.source[height - 1]! - rows.source[0]!) + 1;
-    let all = bitmapMemory().bytes()!, picture: DibPixels = { ...dib, bitsPtr: bits };
+    let all = bitmapMemory().bytes()!, picture: DibPixels = { ...dib, opaque: true, bitsPtr: bits };
     if (dib.runs) {
         if (!memory.readable(bits, 1)) return false;
         all = decodeDibRle(all, bits, dib.width, dib.height, dib.dibBpp === 4, dib.runs.size);
@@ -100,15 +106,20 @@ function drawDib({ memory }: GdiGuest, dc: DrawingContext, dib: Dib, bits: numbe
         if (!memory.readable(bits + first * dib.dibStride, down * dib.dibStride)) return false;
     }
     const same = from.width === to.width && from.height === to.height;
-    let image = same ? pixels(width, height) : new ImageData(across, down);
+    let image = pixels(same ? "result" : "source", across, down);
     if (!dibRectRgba(picture, all, left, top, across, down, false, image)) return false;
-    const colors = new Uint32Array(image.data.buffer);
-    // The upper byte of 32 bits is not for GDI.
-    for (let i = 0; i < colors.length; ++i) colors[i]! |= 0xff000000;
+    // What mixes the picture with the brush too is drawn as a copy.
+    const mix = operation >> 16, copies = operation === SRCCOPY || (mix >> 4) !== (mix & 15), { at: x } = columns, { at: y } = rows;
     if (!same) {
-        if (dc.attributes.stretchMode === HALFTONE && to.width > 0 && to.height > 0) image = smoothed(image, width, height);
-        else {
-            image = pixels(width, height);
+        if (dc.attributes.stretchMode === HALFTONE && to.width > 0 && to.height > 0) {
+            if (copies) {
+                dc.stretch(image, x, y, width, height);
+                return true;
+            }
+            image = smoothed(image, width, height);
+        } else {
+            const colors = new Uint32Array(image.data.buffer);
+            image = pixels("result", width, height);
             const result = new Uint32Array(image.data.buffer);
             for (let y = 0, at = 0; y < height; ++y) {
                 const row = (rows.source[y]! - top) * across - left;
@@ -116,9 +127,7 @@ function drawDib({ memory }: GdiGuest, dc: DrawingContext, dib: Dib, bits: numbe
             }
         }
     }
-    const mix = operation >> 16, { at: x } = columns, { at: y } = rows;
-    // What mixes the picture with the brush too is drawn as a copy.
-    if (operation === SRCCOPY || (mix >> 4) !== (mix & 15)) dc.put(image, x, y);
+    if (copies) dc.put(image, x, y);
     else paint(dc, [x, y, x + width, y + height], { width, height, colors: new Uint32Array(image.data.buffer).map(color => color & 0xffffff) }, (mix & 15) + 1, x, y);
     return true;
 }

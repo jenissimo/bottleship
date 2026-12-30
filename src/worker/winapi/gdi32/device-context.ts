@@ -69,6 +69,8 @@ export interface DrawingContext {
     change(box: Bounds, work: (pixels: Uint32Array) => void): void;
     /** Puts an opaque picture there. */
     put(picture: ImageData, left: number, top: number): void;
+    /** The same in another size, with colors between those of the picture. */
+    stretch(picture: ImageData, left: number, top: number, width: number, height: number): void;
 }
 
 export interface GdiGuest extends Guest {

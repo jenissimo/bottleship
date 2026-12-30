@@ -27,6 +27,9 @@ export function brushOf(gdi: GDIContext, handle: number, attributes = defaultDra
     return typeof data === "string" ? { color: cssToColor(data) } : data;
 }
 
+// @transient(host pixels, filled before every use)
+let pictureCanvas: OffscreenCanvas | undefined;
+
 /** A canvas-backed DC as the shared code draws on it, in pixels. One object serves one GDIContext, a call at a time. */
 export class CanvasDrawing implements DrawingContext {
     protected hdc = 0;
@@ -97,14 +100,29 @@ export class CanvasDrawing implements DrawingContext {
     }
 
     put(picture: ImageData, left: number, top: number): void {
-        const { gdi, hdc, state } = this, { width, height } = picture, part = gdi.clipCopyRect(hdc, left, top, width, height);
-        if (!part) return;
-        const targets = this.targets();
+        const { gdi, hdc, state } = this, { width, height } = picture, targets = this.targets();
+        // A picture that is drawn as a whole need not be read back.
+        const drawn = { getImageData: (x: number, y: number, w: number, h: number) => (w === width && h === height ? picture : targets[0]!.getImageData(x, y, w, h)) };
         // The clip region of a canvas does not hold for putImageData.
         gdi.forEachClipPart(hdc, left, top, width, height, (x, y, w, h) => {
             for (const target of targets) target.putImageData(picture, left, top, x - left, y - top, w, h);
+            writeBackDibSectionRect(state.hBitmap, drawn, x, y, w, h);
         });
-        writeBackDibSectionRect(state.hBitmap, targets[0]!, part.x, part.y, part.w, part.h);
+        this.changed({ left, top, right: left + width, bottom: top + height });
+    }
+
+    stretch(picture: ImageData, left: number, top: number, width: number, height: number): void {
+        const { gdi, hdc, state } = this, targets = this.targets();
+        if (pictureCanvas?.width !== picture.width || pictureCanvas.height !== picture.height) pictureCanvas = new OffscreenCanvas(picture.width, picture.height);
+        pictureCanvas.getContext("2d")!.putImageData(picture, 0, 0);
+        for (const target of targets) {
+            const clipped = gdi.beginClipOn(hdc, target), { imageSmoothingEnabled } = target;
+            target.imageSmoothingEnabled = true;
+            target.drawImage(pictureCanvas, left, top, width, height);
+            target.imageSmoothingEnabled = imageSmoothingEnabled;
+            if (clipped) target.restore();
+        }
+        gdi.forEachClipPart(hdc, left, top, width, height, (x, y, w, h) => { writeBackDibSectionRect(state.hBitmap, targets[0]!, x, y, w, h); });
         this.changed({ left, top, right: left + width, bottom: top + height });
     }
 
