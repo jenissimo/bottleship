@@ -1,5 +1,5 @@
 import { BufferSource } from "@bottleship/formats/unpack/source";
-import { probeAudio, sniffAudioContainer } from "@bottleship/formats/audio";
+import { AUDIO_MIME_TYPES, probeAudio, sniffAudioContainer } from "@bottleship/formats/audio";
 import { SoundLedger, type SoundOrigin, type SoundRecord } from "./sound-ledger";
 import { isQuietTab, silenceContext } from "../harness/quiet-tab";
 
@@ -933,13 +933,7 @@ export class AudioEngine {
 
   private shouldStreamEncoded(payload: AudioPlayEncodedPayload): boolean {
     if (payload.stream) return true;
-    const mime = (payload.mimeType ?? "").toLowerCase();
-    if (mime.includes("audio/mpeg") || mime.includes("audio/mp3")) {
-      return true;
-    }
-    if (mime.includes("audio/ogg") || mime.includes("audio/vorbis")) {
-      return true;
-    }
+    if (payload.mimeType === AUDIO_MIME_TYPES.mp3 || payload.mimeType === AUDIO_MIME_TYPES.ogg) return true;
     const container = sniffAudioContainer(new BufferSource(payload.data));
     return container === "mp3" || container === "ogg";
   }
@@ -948,7 +942,7 @@ export class AudioEngine {
     if (!this.context) return;
     this.dropSource(payload.id);
 
-    const mimeType = payload.mimeType ?? "audio/mpeg";
+    const mimeType = payload.mimeType ?? AUDIO_MIME_TYPES.mp3;
     // Blob takes an ArrayBufferView directly and copies once internally. Only a
     // SharedArrayBuffer-backed view needs a detour — a CD track is tens of MB, and an
     // extra transient copy per track change lands on the main thread exactly where the

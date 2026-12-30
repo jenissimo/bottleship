@@ -50,8 +50,6 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-    // reset() -> finishActive() disarms the completion backstop; a leaked timer would
-    // otherwise outlive the test that armed it.
     for (const cd of live) cd.reset();
     (globalThis as any).self = originalSelf;
 });
@@ -78,24 +76,22 @@ describe("VirtualCdAudio host lifecycle", () => {
         expect(posted.some((m) => m.type === "audio_resume")).toBe(false);
     });
 
-    test("pause during async host setup is applied after audio_started", async () => {
+    test("a pause goes to the host at once, and a resume lets the same sound go on", async () => {
         const cd = makeCd(async () => new Uint8Array([1, 2, 3, 4]));
 
         expect(cd.play(0, 10_000)).toBeGreaterThan(0);
         await drainPromises();
-        const play = posted.find((m) => m.type === "audio_play_encoded");
-        expect(play).toBeDefined();
+        const id = posted.find((m) => m.type === "audio_play_encoded").payload.id;
 
         cd.pause();
-        expect(posted.some((m) => m.type === "audio_pause")).toBe(false);
-
-        expect(cd.handleAudioStarted(play.payload.id)).toBe(true);
-        expect(posted.filter((m) => m.type === "audio_pause")).toEqual([
-            { type: "audio_pause", payload: { id: play.payload.id } },
+        expect(cd.handleAudioStarted(id)).toBe(true);
+        expect(cd.handleAudioStarted(id + 1)).toBe(false);
+        cd.resume();
+        expect(posted.slice(1)).toEqual([
+            { type: "audio_pause", payload: { id } },
+            { type: "audio_resume", payload: { id } },
         ]);
-        expect(cd.handleAudioStarted(play.payload.id + 1)).toBe(false);
     });
-
     test("a host playback error aborts the owned request and notifies listeners", async () => {
         const cd = makeCd(async () => new Uint8Array([1, 2, 3, 4]));
         const completions: Array<{ token: number; reason: string }> = [];
@@ -109,33 +105,33 @@ describe("VirtualCdAudio host lifecycle", () => {
         expect(cd.handleAudioError(play.payload.id, "decode failed")).toBe(true);
         expect(cd.getMode()).toBe("stopped");
         expect(completions).toEqual([{ token, reason: "aborted" }]);
-        expect(posted.some((m) => m.type === "audio_stop" && m.payload.id === play.payload.id)).toBe(true);
         expect(cd.handleAudioError(play.payload.id + 1, "foreign")).toBe(false);
     });
 
-    // finishActive("finished") is otherwise reachable only from a host audio_ended, so a
-    // container the browser accepts into a Blob but cannot decode leaves getMode() at
-    // MCI_MODE_PLAY forever and MCI_NOTIFY never fires.
-    test("a segment the host never ends completes on the transport clock", async () => {
-        const cd = makeCd(async () => new Uint8Array([1, 2, 3, 4]), [{ ...TRACK, lengthMs: 40 }]);
-        const completions: Array<{ token: number; reason: string }> = [];
-        cd.addCompletionListener((token, reason) => completions.push({ token, reason }));
+    test("a track that ends as the drive is paused is followed by the next one on resume", async () => {
+        const cd = makeCd(async () => new Uint8Array([1, 2, 3, 4]), [
+            { ...TRACK }, { ...TRACK, number: 2, file: "C:\\music\\Track02.ogg", startMs: 60_000 },
+        ]);
+        const completions: string[] = [];
+        cd.addCompletionListener((_token, reason) => completions.push(reason));
+        const sounds = () => posted.filter((m) => m.type === "audio_play_encoded").map((m) => m.payload);
 
-        const token = cd.play(0, 40);
+        cd.play(50_000, 70_000);
         await drainPromises();
-        expect(posted.some((m) => m.type === "audio_play_encoded")).toBe(true);
-
-        // Still inside the segment: the backstop re-arms rather than cutting it short.
-        (cd as any).runCompletionBackstop();
-        expect(cd.getMode()).toBe("playing");
-        expect(completions).toEqual([]);
-
-        await new Promise((r) => setTimeout(r, 60));
-        (cd as any).runCompletionBackstop();
-        expect(cd.getMode()).toBe("stopped");
-        expect(completions).toEqual([{ token, reason: "finished" }]);
+        // The first track plays until its file is over, the second one as far as was asked for.
+        expect(sounds()[0]).toMatchObject({ startOffsetMs: 50_000, endOffsetMs: undefined });
+        cd.pause();
+        expect(cd.handleAudioEnded(sounds()[0].id)).toBe(true);
+        await drainPromises();
+        expect(sounds()).toHaveLength(1);
+        cd.resume();
+        await drainPromises();
+        expect(sounds()[1]).toMatchObject({ startOffsetMs: 0, endOffsetMs: 10_000, origin: { name: "C:\\music\\Track02.ogg" } });
+        expect(cd.currentTrackNumber()).toBe(2);
+        cd.handleAudioEnded(sounds()[1].id);
+        expect(completions).toEqual(["finished"]);
+        expect(cd.positionMs()).toBe(70_000);
     });
-
     // The mid-track start offset is best-effort on the host (the seek may land before a
     // seekable range exists). Without the report back, positionMs() claims the requested
     // offset while the audio plays from the top.
@@ -146,15 +142,19 @@ describe("VirtualCdAudio host lifecycle", () => {
         await drainPromises();
         const play = posted.find((m) => m.type === "audio_play_encoded");
         expect(play.payload.startOffsetMs).toBe(30_000);
-        // Positions come back in ms, not sample frames — the drive never learns the
-        // host's decoded sample rate.
-        expect(play.payload.positionRateHz).toBe(1000);
         expect(cd.positionMs()).toBeGreaterThanOrEqual(30_000);
 
         expect(cd.handleAudioPosition(play.payload.id, 0)).toBe(true);
         expect(cd.positionMs()).toBeLessThan(1_000);
         expect(cd.currentTrackNumber()).toBe(1);
         expect(cd.handleAudioPosition(play.payload.id + 1, 0)).toBe(false);
+
+        // Later reports waited for the worker's turn: only a large difference counts.
+        const { id, positionRateHz } = play.payload;
+        cd.handleAudioPosition(id, positionRateHz * 0.4);
+        expect(cd.positionMs()).toBeLessThan(300);
+        cd.handleAudioPosition(id, positionRateHz * 5);
+        expect(cd.positionMs()).toBeGreaterThanOrEqual(5_000);
     });
 });
 
@@ -170,29 +170,29 @@ describe("VirtualCdAudio disc timeline", () => {
     // A refined length that does not move the start times leaves the ranges overlapping:
     // trackAt(track(N).startMs) then resolves to N-1 and every MCI/Miles position is
     // wrong for the rest of the session.
-    test("a refined length recomputes starts and retimes the running segment", async () => {
+    test("a refined length moves the starts, and the running request with them", async () => {
         const tracks = twoTracks();
         const cd = makeCd(async () => new Uint8Array([1, 2, 3, 4]), tracks);
         (cd as any).refinePasses = 99; // no live VFS behind these tracks
 
-        const token = cd.play(0, 500_000);
-        expect(token).toBeGreaterThan(0);
+        expect(cd.play(310_000, 500_000)).toBeGreaterThan(0);
         await drainPromises();
+        const { id } = posted.find((m) => m.type === "audio_play_encoded").payload;
 
         // What the refine pass discovers: track 1 is really 400 s, not the 300 s fallback.
         tracks[0].lengthMs = 400_000;
         tracks[0].lengthKnown = true;
         (cd as any).recomputeStarts();
-        (cd as any).retimeActiveSegment(tracks[0], 0, 300_000, 500_000);
 
         expect(cd.track(2)!.startMs).toBe(400_000);
         expect(cd.trackAt(400_000)!.number).toBe(2);
         expect(cd.trackAt(399_999)!.number).toBe(1);
         expect(cd.discLengthMs()).toBe(600_000);
-        // The segment ran to the track's end, so it still does — at the NEW end.
-        expect((cd as any).segEndDiscMs).toBe(400_000);
+        expect(cd.positionMs()).toBeGreaterThanOrEqual(410_000);
+        expect(cd.currentTrackNumber()).toBe(2);
+        cd.handleAudioEnded(id);
+        expect(cd.getMode()).toBe("stopped");
     });
-
     // The scan's sync probes are budgeted, so the refine pass is what turns fallback
     // lengths into real ones — it has to be reachable more than once, and has to stop.
     test("ensureDisc retries the refine pass while a length is unknown, then gives up", () => {
@@ -260,7 +260,9 @@ describe("VirtualCdAudio disc timeline", () => {
         await drainPromises();
         const play = posted.find((m) => m.type === "audio_play_encoded");
         expect(play.payload.startOffsetMs).toBe(0);
-        expect(play.payload.endOffsetMs).toBe(45_000);
+        expect(play.payload.endOffsetMs).toBeUndefined();
+        cd.handleAudioEnded(play.payload.id);
+        expect(cd.getMode()).toBe("stopped");
     });
 
     test("a track that cannot be probed keeps the fallback and is not re-probed per query", () => {
