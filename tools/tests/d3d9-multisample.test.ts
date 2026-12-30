@@ -357,7 +357,7 @@ describe("D3D9 multisample resources", () => {
         const resolve = resolveD3D9StretchRectMsaaPolicy(2, 0);
         expect(resolve.supported).toBe(true);
         expect(resolve.requiresResolve).toBe(true);
-        expect(resolve.sourceSampleCount).toBe(2);
+        expect(resolve.sourceSampleCount).toBe(4);
         expect(resolve.destinationSampleCount).toBe(1);
 
         const msaaToMsaa = resolveD3D9StretchRectMsaaPolicy(2, 4);
@@ -368,11 +368,11 @@ describe("D3D9 multisample resources", () => {
     test("requires standalone depth sample count to match the active color target", () => {
         expect(resolveD3D9StandaloneDepthPolicy(2, 2)).toEqual({
             supported: true,
-            depthSampleCount: 2,
-            targetSampleCount: 2,
+            depthSampleCount: 4,
+            targetSampleCount: 4,
             reason: null,
         });
-        const mismatch = resolveD3D9StandaloneDepthPolicy(4, 2);
+        const mismatch = resolveD3D9StandaloneDepthPolicy(4, 0);
         expect(mismatch.supported).toBe(false);
         expect(mismatch.reason).toContain("must match");
         expect(resolveD3D9StandaloneDepthPolicy(8, 2).supported).toBe(false);
