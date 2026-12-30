@@ -962,9 +962,6 @@
     "texFloatBitsView",
     "texInfoView"
   ],
-  "src/worker/modules/iphlpapi.ts": [
-    "ZERO_BLOCK"
-  ],
   "src/worker/modules/openal/openal.ts": [
     "audioIdCounter"
   ],

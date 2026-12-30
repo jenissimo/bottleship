@@ -101,3 +101,12 @@ test('GetIfEntry refuses NULL and an index that no interface has',()=>{
  expect(direct('GetIfEntry',0)).toBe(87);ram.fill(0xa5,out,out+860);set(out+512,0xffffffff);
  expect(direct('GetIfEntry',out)).toBe(13);expect(ram[out]).toBe(0xa5);
 });
+test('a query leaves nothing behind that the next one could depend on',()=>{
+ const interfaceInfo=(m:Iphlpapi)=>{ram.fill(0xa5,out,out+capacity);set(ptr,capacity);expect(value(m.exports['GetInterfaceInfo'](ctx,ram,[out,ptr]))).toBe(0);return ram.slice(out,out+capacity);};
+ const fields=()=>Object.entries(module).filter(([key])=>key!=='exports').map(([key,field])=>[key,field===net?'net':field]);
+ const before=fields(),first=interfaceInfo(module);
+ for(const modern of [false,true]){set(ptr,0);call(modern,0,ptr);set(ptr,capacity);expect(value(call(modern,out,ptr))).toBe(0);}
+ expect(fields()).toEqual(before);
+ const fresh=new Iphlpapi(net);fresh.initialize(owner);
+ expect(interfaceInfo(module)).toEqual(first);expect(interfaceInfo(fresh)).toEqual(first);
+});
