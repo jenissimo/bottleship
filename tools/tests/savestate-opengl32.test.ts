@@ -105,11 +105,20 @@ const LATE_ARRAYS = [
     "materialFrontIndexes", "materialBackIndexes", "rasterColor", "rasterSecondaryColor", "rasterTexCoord", "polygonStipple", "clearAccum", "pixelTransfer", "pixelMaps", "mapGrid",
 ];
 
-/** Takes a saved context back to version 25: nothing makes levels. */
-function withGivenLevels({ attributeStack, textures }: Record<string, SaveValue>): void {
+/** Takes these parameters away from the textures of a saved context, and from those behind glPushAttrib. */
+function withoutParameters({ attributeStack, textures }: Record<string, SaveValue>, ...names: string[]): void {
     const { records } = attributeStack as unknown as { records: { textureParameters: Record<string, SaveValue>[] }[] };
-    for (const [, texture] of textures as unknown as [number, Record<string, SaveValue>][]) delete texture.generateMipmap;
-    for (const { textureParameters } of records) for (const parameters of textureParameters) delete parameters.generateMipmap;
+    const all = [...(textures as unknown as [number, Record<string, SaveValue>][]).map(([, texture]) => texture), ...records.flatMap(({ textureParameters }) => textureParameters)];
+    for (const parameters of all) for (const name of names) delete parameters[name];
+}
+
+/** Takes a saved context back to version 26: no texture has depth values. */
+const withoutDepthTextures = (context: Record<string, SaveValue>): void => withoutParameters(context, "depthMode", "compareMode", "compareFunc");
+
+/** Takes a saved context back to version 25: nothing makes levels. */
+function withGivenLevels(context: Record<string, SaveValue>): void {
+    withoutDepthTextures(context);
+    withoutParameters(context, "generateMipmap");
 }
 
 /** Takes a saved context back to version 24: one draw buffer, and one colour mask and one switch of blending for all outputs. */
@@ -1240,10 +1249,30 @@ describe("opengl32 savestate participant", () => {
         expect([r, restored, old].map(made)).toEqual([true, true, false]);
     });
 
-    test("the schema is version 26 with a pinned hash", () => {
+    test("a comparison survives with the depth values, also behind glPushAttrib, and a version 26 save has none", () => {
+        const r = programRig(), old = makeRig(), read = ({ ctx }: Rig) => { const { depthMode, compareMode, compareFunc } = ctx.textures.get(3)!; return [depthMode, compareMode, compareFunc]; };
+        r.call("glBindTexture", GL_TEXTURE_2D, 3);
+        for (const [name, value] of [[0x884B, 0x8049], [0x884C, 0x884E], [0x884D, 0x204]]) r.call("glTexParameteri", GL_TEXTURE_2D, name, value);
+        new Uint32Array(r.mem.buffer, OUT, 1)[0] = 0x12345678;
+        r.call("glTexImage2D", GL_TEXTURE_2D, 0, 0x88F0, 1, 1, 0, 0x84F9, 0x84FA, OUT);
+        r.call("glPushAttrib", 0x40000);
+        r.call("glTexParameteri", GL_TEXTURE_2D, 0x884C, 0);
+        const { saved, graph } = capture(r), restored = makeRig(r.mem);
+        restoreInto(restored, saved, graph);
+        expect(bytes(capture(restored).saved)).toBe(bytes(saved));
+        expect([...restored.ctx.textures.get(3)!.images[0]!.data!]).toEqual([0x78, 0x56, 0x34, 0x12]);
+        const before = structuredClone(saved) as { context: Record<string, SaveValue> };
+        withoutDepthTextures(before.context);
+        restoreInto(old, savestateParticipants.migrationFor("opengl32", { version: 26, schemaHash: "11d448b67e5a87c0" })!.migrate(before as unknown as SaveValue), graph);
+        expect([r, restored, old].map(read)).toEqual([[0x8049, 0, 0x204], [0x8049, 0, 0x204], [0x1909, 0, 0x203]]);
+        for (const rig of [r, restored, old]) rig.call("glPopAttrib");
+        expect([r, restored, old].map(read)).toEqual([[0x8049, 0x884E, 0x204], [0x8049, 0x884E, 0x204], [0x1909, 0, 0x203]]);
+    });
+
+    test("the schema is version 27 with a pinned hash", () => {
         const r = makeRig();
-        expect(r.participant.version).toBe(26);
-        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 26, schemaHash: "11d448b67e5a87c0" });
+        expect(r.participant.version).toBe(27);
+        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 27, schemaHash: "136a7a9e275d0d6c" });
     });
 });
 

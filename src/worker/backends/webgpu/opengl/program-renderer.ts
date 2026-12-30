@@ -17,6 +17,7 @@ import {
     BIND_GROUP_TEXTURES, BIND_GROUP_UNIFORMS, BINDING_DEFAULT_BLOCK, BINDING_DRIVER, BINDING_FIRST_BLOCK, broadcastText, STAGE_BIT,
     vertexModuleText, type ComponentClass,
 } from "../../../modules/opengl32/glsl";
+import { TEXTURE_FLAG } from "../../../modules/opengl32/glsl/helpers";
 import { RecentModules } from "../shared/shader-modules";
 import { mapBlendFactor, mapBlendOperation, mapCompareFunc, mapStencilOp, multisampleState } from "./gl-state-map";
 import { polygonOffsetDepthBias } from "./opengl-pipeline-factory";
@@ -31,21 +32,33 @@ export interface ProgramTarget {
     readonly guestHeight: number;
 }
 
-export interface BoundTexture { readonly view: GPUTextureView; readonly sampler: GPUSampler }
+export interface BoundTexture {
+    readonly view: GPUTextureView;
+    readonly sampler: GPUSampler;
+    /** For comparisons, null for a texture without depth values. */
+    readonly compare: GPUSampler | null;
+}
 /** The picture of a texture slot, null for one that is not complete. */
 export type TextureSource = (id: number) => BoundTexture | null;
 
+/** The layouts for draws with the same kinds of textures. */
+interface TextureLayout {
+    /** The slots that read depth values as numbers, which WebGPU does not filter. */
+    readonly depthSlots: number;
+    readonly group: GPUBindGroupLayout;
+    readonly pipeline: GPUPipelineLayout;
+}
 interface RenderProgram {
     readonly packet: GLProgramPacket;
     readonly uniformLayout: GPUBindGroupLayout;
-    readonly textureLayout: GPUBindGroupLayout;
-    readonly layout: GPUPipelineLayout;
+    readonly textureLayouts: TextureLayout[];
     /** Uniform blocks whose offset is given with every draw; the others have it in their bind group. */
     readonly movingBlocks: number;
 }
 interface RenderPipeline {
     readonly key: Int32Array;
     readonly program: RenderProgram;
+    readonly textures: TextureLayout;
     pipeline: GPURenderPipeline | null;
     /** What `pipeline` was built for: the slope of a polygon offset grows with the picture, and a stipple pattern lies on the window. */
     scale: number;
@@ -86,8 +99,9 @@ export class ProgramRenderer {
     private pipeline: RenderPipeline | null = null;
     private uniformGroup: GPUBindGroup | null = null;
     private textureGroup: GPUBindGroup | null = null;
-    /** Program and links that the two groups were made from. */
+    /** Program, links and layout that the two groups were made from. */
     private boundProgram: RenderProgram | null = null;
+    private boundTextures: TextureLayout | null = null;
     private boundLink = 0;
     private readonly offsets = new Uint32Array(2 + MAX_MOVING_BLOCKS);
     private readonly boundOffsets = new Uint32Array(2 + MAX_MOVING_BLOCKS);
@@ -130,7 +144,7 @@ export class ProgramRenderer {
         for (const program of packet.programs) this.programs.set(program.id, this.createProgram(program));
         for (const { id, key } of packet.pipelines) {
             const program = this.programs.get(key[PipelineWord.PROGRAM]);
-            if (program) this.pipelines.set(id, { key, program, pipeline: null, scale: 0, height: 0, format: null, constant: blendConstant(key) });
+            if (program) this.pipelines.set(id, { key, program, textures: this.textureLayoutOf(program, depthSlotsOf(program.packet, key)), pipeline: null, scale: 0, height: 0, format: null, constant: blendConstant(key) });
         }
         this.newPass();
     }
@@ -211,7 +225,7 @@ export class ProgramRenderer {
     }
 
     /** Vertex and index buffers, then both bind groups. False when one of them is not there. */
-    private setBindings(pass: GPURenderPassEncoder, { key, program }: RenderPipeline, stream: GLCommandStream, command: number, textures: TextureSource): boolean {
+    private setBindings(pass: GPURenderPassEncoder, { key, program, textures: layout }: RenderPipeline, stream: GLCommandStream, command: number, textures: TextureSource): boolean {
         const { links } = this.packet!;
         const I = stream.i32, i = command * CMD_I32;
         let link = I[i + CI_PROGRAM_LINKS];
@@ -251,10 +265,11 @@ export class ProgramRenderer {
             boundOffsets.set(offsets);
             this.uniformGroup = uniforms;
         }
-        if (known < 0 || !this.textureGroup || !sameLinks(links, known + blocks.length * 2, pictures, slots.length)) {
-            const group = this.textureGroupOf(program, pictures, textures);
+        if (known < 0 || !this.textureGroup || layout !== this.boundTextures || !sameLinks(links, known + blocks.length * 2, pictures, slots.length)) {
+            const group = this.textureGroupOf(program, layout, pictures, textures);
             if (group !== this.textureGroup) pass.setBindGroup(BIND_GROUP_TEXTURES, this.textureGroup = group);
         }
+        this.boundTextures = layout;
         this.boundProgram = program;
         this.boundLink = link;
         return true;
@@ -285,18 +300,20 @@ export class ProgramRenderer {
         return remember(this.uniformGroups, name, this.device.createBindGroup({ layout: uniformLayout, entries }));
     }
 
-    private textureGroupOf({ packet: { id, textures: slots }, textureLayout }: RenderProgram, link: number, textures: TextureSource): GPUBindGroup {
+    private textureGroupOf({ packet: { id, textures: slots } }: RenderProgram, { depthSlots, group: layout }: TextureLayout, link: number, textures: TextureSource): GPUBindGroup {
         const { links } = this.packet!;
-        const bound: BoundTexture[] = [];
-        let name = `${id}`;
+        const views: GPUTextureView[] = [], samplers: GPUSampler[] = [];
+        let name = `${id}/${depthSlots}`;
         for (let slot = 0; slot < slots.length; slot++) {
-            const texture = links[link + slot];
-            const picture = bound[slot] = (texture && textures(texture)) || this.placeholder(slots[slot]);
-            name += `|${this.idOf(picture.view)}/${this.idOf(picture.sampler)}`;
+            const texture = links[link + slot], { shadow } = slots[slot], found = texture ? textures(texture) : null;
+            // GL leaves open what a sampler reads from a texture of the other kind.
+            const { view, sampler, compare } = found && (found.compare !== null) === (shadow || (depthSlots & 1 << slot) !== 0) ? found : this.placeholder(slots[slot]);
+            views.push(view);
+            samplers.push(shadow ? compare! : sampler);
+            name += `|${this.idOf(view)}/${this.idOf(samplers[slot])}`;
         }
         return this.textureGroups.get(name) ?? remember(this.textureGroups, name, this.device.createBindGroup({
-            layout: textureLayout,
-            entries: bound.flatMap(({ view, sampler }, slot) => [{ binding: slot * 2, resource: view }, { binding: slot * 2 + 1, resource: sampler }]),
+            layout, entries: views.flatMap((view, slot) => [{ binding: slot * 2, resource: view }, { binding: slot * 2 + 1, resource: samplers[slot] }]),
         }));
     }
 
@@ -321,7 +338,8 @@ export class ProgramRenderer {
         });
         const texel = shadow ? new Uint8Array(2) : Uint8Array.of(0, 0, 0, scalar === "float" ? 255 : 1);
         for (let layer = 0; layer < layers; layer++) device.queue.writeTexture({ texture, origin: [0, 0, layer] }, texel, { bytesPerRow: texel.length }, [1, 1]);
-        picture = { view: texture.createView({ dimension }), sampler: device.createSampler(shadow ? { compare: "less-equal" } : {}) };
+        const sampler = device.createSampler(shadow ? { compare: "less-equal" } : {});
+        picture = { view: texture.createView({ dimension }), sampler, compare: shadow ? sampler : null };
         this.placeholders.set(name, picture);
         return picture;
     }
@@ -338,9 +356,7 @@ export class ProgramRenderer {
     }
 
     private createProgram(packet: GLProgramPacket): RenderProgram {
-        const { device } = this, { blocks, textures } = packet;
-        const visibility = (stages: number): number =>
-            (stages & STAGE_BIT.vertex ? GPUShaderStage.VERTEX : 0) | (stages & STAGE_BIT.fragment ? GPUShaderStage.FRAGMENT : 0);
+        const { device } = this, { blocks } = packet;
         const everywhere = GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT;
         const movingBlocks = Math.min(blocks.length, MAX_MOVING_BLOCKS);
         const uniformLayout = device.createBindGroupLayout({
@@ -348,20 +364,28 @@ export class ProgramRenderer {
                 { binding: BINDING_DRIVER, visibility: everywhere, buffer: { hasDynamicOffset: true, minBindingSize: packet.driverBlockSize } },
                 { binding: BINDING_DEFAULT_BLOCK, visibility: everywhere, buffer: { hasDynamicOffset: true, minBindingSize: Math.max(16, packet.defaultBlockSize) } },
                 ...blocks.map(({ size, stages }, b): GPUBindGroupLayoutEntry => ({
-                    binding: BINDING_FIRST_BLOCK + b, visibility: visibility(stages), buffer: { hasDynamicOffset: b < movingBlocks, minBindingSize: size },
+                    binding: BINDING_FIRST_BLOCK + b, visibility: visibilityOf(stages), buffer: { hasDynamicOffset: b < movingBlocks, minBindingSize: size },
                 })),
             ],
         });
-        const textureLayout = device.createBindGroupLayout({
-            entries: textures.flatMap(({ dim, scalar, shadow, stages }, slot): GPUBindGroupLayoutEntry[] => [
-                {
-                    binding: slot * 2, visibility: visibility(stages),
-                    texture: { sampleType: shadow ? "depth" : scalar === "float" ? "float" : scalar === "int" ? "sint" : "uint", viewDimension: VIEW_DIMENSIONS[dim] ?? "2d" },
-                },
-                { binding: slot * 2 + 1, visibility: visibility(stages), sampler: { type: shadow ? "comparison" : "filtering" } },
-            ]),
-        });
-        return { packet, uniformLayout, textureLayout, layout: device.createPipelineLayout({ bindGroupLayouts: [uniformLayout, textureLayout] }), movingBlocks };
+        return { packet, uniformLayout, textureLayouts: [], movingBlocks };
+    }
+
+    private textureLayoutOf({ packet, uniformLayout, textureLayouts }: RenderProgram, depthSlots: number): TextureLayout {
+        let layout = textureLayouts.find(known => known.depthSlots === depthSlots);
+        if (!layout) {
+            const { device } = this, group = device.createBindGroupLayout({
+                entries: packet.textures.flatMap(({ dim, scalar, shadow, stages }, slot): GPUBindGroupLayoutEntry[] => {
+                    const isDepth = (depthSlots & 1 << slot) !== 0, sampleType = shadow ? "depth" : isDepth ? "unfilterable-float" : scalar === "float" ? "float" : scalar === "int" ? "sint" : "uint";
+                    return [
+                        { binding: slot * 2, visibility: visibilityOf(stages), texture: { sampleType, viewDimension: VIEW_DIMENSIONS[dim] ?? "2d" } },
+                        { binding: slot * 2 + 1, visibility: visibilityOf(stages), sampler: { type: shadow ? "comparison" : isDepth ? "non-filtering" : "filtering" } },
+                    ];
+                }),
+            });
+            textureLayouts.push(layout = { depthSlots, group, pipeline: device.createPipelineLayout({ bindGroupLayouts: [uniformLayout, group] }) });
+        }
+        return layout;
     }
 
     private pipelineFor(known: RenderPipeline): GPURenderPipeline {
@@ -375,7 +399,7 @@ export class ProgramRenderer {
         return known.pipeline = this.device.createRenderPipeline(this.describe(known));
     }
 
-    private describe({ key, scale, height, program: { packet, layout } }: RenderPipeline): GPURenderPipelineDescriptor {
+    private describe({ key, scale, height, program: { packet }, textures: { pipeline: layout } }: RenderPipeline): GPURenderPipelineDescriptor {
         const flags = key[PipelineWord.FLAGS], bottomUp = (flags & PipelineFlag.BOTTOM_UP) !== 0;
         const floats = new Float32Array(key.buffer, key.byteOffset, key.length);
         let at = PipelineWord.LAYOUT as number;
@@ -449,6 +473,14 @@ export class ProgramRenderer {
             },
         };
     }
+}
+
+const visibilityOf = (stages: number): number => (stages & STAGE_BIT.vertex ? GPUShaderStage.VERTEX : 0) | (stages & STAGE_BIT.fragment ? GPUShaderStage.FRAGMENT : 0);
+
+/** The slots of a pipeline whose texture has depth values that the shader does not compare. */
+function depthSlotsOf({ textures, vertexInputs }: GLProgramPacket, key: Int32Array): number {
+    const first = PipelineWord.LAYOUT + key[PipelineWord.STREAMS] + vertexInputs.length;
+    return textures.reduce((slots, { shadow }, slot) => !shadow && key[first + slot] & TEXTURE_FLAG.depth ? slots | 1 << slot : slots, 0);
 }
 
 function sameLinks(links: Int32Array, a: number, b: number, count: number): boolean {

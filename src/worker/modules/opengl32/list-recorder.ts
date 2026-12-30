@@ -15,6 +15,7 @@ import {
 import { canConvert, numberSize, pixelError, pixelLayout, pixelSize, unpackStore } from "./client-pixels";
 import { GL_BITMAP, GL_COLOR, GL_COLOR_INDEX, GL_INVALID_OPERATION, GL_TEXTURE0 } from "./constants";
 import { VERT_FLOATS, type GLListCommand, type OpenGLContext } from "./context";
+import { isDepthFormat } from "./depth-pixels";
 import { AttributeClass } from "./objects";
 import { element, readElement } from "./vertex-streams";
 
@@ -169,7 +170,7 @@ const PROXY_TARGETS: ReadonlySet<number> = new Set([0x8063, 0x8064, 0x8070]);
 function packedImage(ctx: OpenGLContext, address: number, format: number, type: number, width: number, rows: number): Uint8Array | null {
     if (!address || width <= 0 || rows <= 0) return null;
     if (type === GL_BITMAP) return readBits(ctx, address, width, rows);
-    if (pixelError(ctx, format, type) || !canConvert(format, type)) return null;
+    if (pixelError(ctx, format, type) || !(isDepthFormat(format) || canConvert(format, type))) return null;
     const memory = ctx.process.getCurrentMemory(), store = unpackStore(ctx);
     const { start, stride, end } = pixelLayout(width, rows, format, type, store), first = address + start;
     if (!readable(memory, first, end - start)) return null;

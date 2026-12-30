@@ -85,10 +85,24 @@ const NAMED: Readonly<Record<string, string>> = {
     GL_EXT_texture_swizzle: "",
     GL_EXT_texture_filter_anisotropic: "",
     GL_SGIS_generate_mipmap: "",
+    GL_ARB_depth_texture: "",
+    GL_ARB_shadow: "",
+    GL_EXT_shadow_funcs: "",
+    GL_EXT_packed_depth_stencil: "",
+    GL_ARB_framebuffer_object: "glIsRenderbuffer glBindRenderbuffer glDeleteRenderbuffers glGenRenderbuffers glRenderbufferStorage glRenderbufferStorageMultisample"
+        + " glGetRenderbufferParameteriv glIsFramebuffer glBindFramebuffer glDeleteFramebuffers glGenFramebuffers glCheckFramebufferStatus glFramebufferTexture1D"
+        + " glFramebufferTexture2D glFramebufferTexture3D glFramebufferTextureLayer glFramebufferRenderbuffer glGetFramebufferAttachmentParameteriv glBlitFramebuffer glGenerateMipmap",
+    GL_EXT_framebuffer_object: "glIsRenderbufferEXT glDeleteRenderbuffersEXT glGenRenderbuffersEXT glRenderbufferStorageEXT glGetRenderbufferParameterivEXT glIsFramebufferEXT"
+        + " glDeleteFramebuffersEXT glGenFramebuffersEXT glCheckFramebufferStatusEXT glFramebufferTexture1DEXT glFramebufferTexture2DEXT glFramebufferTexture3DEXT"
+        + " glFramebufferRenderbufferEXT glGetFramebufferAttachmentParameterivEXT glGenerateMipmapEXT",
+    GL_EXT_framebuffer_blit: "glBlitFramebufferEXT",
+    GL_EXT_framebuffer_multisample: "glRenderbufferStorageMultisampleEXT",
 };
+/** These two of GL_EXT_framebuffer_object take names that nobody generated, so they are not the functions of version 3.0. */
+const OWN_FUNCTIONS = ["glBindFramebufferEXT", "glBindRenderbufferEXT"];
 
 /** Assembly programs work next to the fixed functions, so the core profile has none. */
-const PROGRAMS = ["GL_ARB_vertex_program", "GL_ARB_fragment_program"];
+const PROGRAMS = ["GL_ARB_vertex_program", "GL_ARB_fragment_program", "GL_ARB_fragment_program_shadow"];
 const PROGRAM_FUNCTIONS = ["String", "EnvParameter4d", "EnvParameter4dv", "EnvParameter4f", "EnvParameter4fv", "LocalParameter4d", "LocalParameter4dv", "LocalParameter4f", "LocalParameter4fv"]
     .map(name => `glProgram${name}ARB`).concat("glBindProgramARB", "glDeleteProgramsARB", "glGenProgramsARB", "glIsProgramARB", "glVertexAttrib4fvARB", "glEnableVertexAttribArrayARB",
         ...["EnvParameterdv", "EnvParameterfv", "LocalParameterdv", "LocalParameterfv", "iv", "String"].map(name => `glGetProgram${name}ARB`));
@@ -98,19 +112,16 @@ const LEFT_OUT: readonly [name: string, probe: string, missing: string][] = [
     ["GL_ARB_occlusion_query", "glGenQueriesARB", "queries"],
     ["GL_ARB_seamless_cube_map", "", "WebGPU always filters across the edges of a cube"],
     ["GL_ARB_framebuffer_sRGB", "", "a frame buffer that converts to sRGB"],
-    ["GL_ARB_framebuffer_object", "glBindRenderbufferEXT", "frame buffer objects"],
+    ["GL_ARB_depth_buffer_float", "", "depth values with more than 24 bits"],
     ["GL_ARB_pixel_buffer_object", "", "uploads and readbacks through a buffer"],
     ["GL_ARB_shader_objects", "glCreateShaderObjectARB", "the older names and handles of shaders and programs"],
     ["GL_ARB_vertex_shader", "glBindAttribLocationARB", "comes with GL_ARB_shader_objects"],
     ["GL_ARB_fragment_shader", "", "comes with GL_ARB_shader_objects"],
     ["GL_ARB_shading_language_100", "", "comes with GL_ARB_shader_objects"],
-    ["GL_ARB_fragment_program_shadow", "", "depth textures"],
     ["GL_EXT_draw_buffers2", "glColorMaskIndexedEXT", "the older names of glColorMaski and its like"],
     ["GL_EXT_stencil_two_side", "glActiveStencilFaceEXT", "a test that chooses its side"],
     ["GL_ARB_point_parameters", "glPointParameterfARB", "points with a size"],
     ["GL_ARB_window_pos", "glWindowPos2fARB", "a raster position in the window"],
-    ["GL_ARB_depth_texture", "", "depth textures"],
-    ["GL_ARB_shadow", "", "depth textures"],
     ["GL_ARB_texture_float", "", "textures with more than eight bits"],
     ["GL_ARB_vertex_array_bgra", "", "colours of the fixed functions in this order"],
     ["GL_EXT_depth_bounds_test", "glDepthBoundsEXT", "WebGPU has no such test"],
@@ -132,6 +143,7 @@ describe("the extensions of a 3.2 context", () => {
             expect([name, r.functionOf(name)]).toEqual([name, core]);
             expect([name, old.functionOf(name)]).toEqual([name, undefined]);
         }
+        for (const name of OWN_FUNCTIONS) expect([r.functionOf(name), old.functionOf(name)]).toEqual([name, undefined]);
     });
 
     test("bring assembly programs, except in the core profile", () => {
@@ -162,7 +174,7 @@ describe("the extensions of a 3.2 context", () => {
         expect(names).toEqual([
             "GL_EXT_multi_draw_arrays", "GL_ARB_texture_env_crossbar", "GL_EXT_blend_color", "GL_EXT_blend_func_separate", "GL_EXT_blend_minmax", "GL_EXT_blend_subtract",
             "GL_EXT_fog_coord", "GL_EXT_secondary_color", "GL_EXT_stencil_wrap", "GL_ARB_vertex_buffer_object", "GL_ARB_texture_border_clamp", "GL_ARB_texture_mirrored_repeat",
-            "GL_SGIS_generate_mipmap",
+            "GL_SGIS_generate_mipmap", "GL_ARB_depth_texture", "GL_ARB_shadow", "GL_EXT_shadow_funcs",
         ]);
         expect(extensionsOfVersion(15, { [MAX_ANISOTROPY]: [2] })).toEqual(["GL_EXT_texture_filter_anisotropic", ...names]);
         expect(driverFunctionOf(15, names, "glBindBufferARB")).toBe("glBindBuffer");
@@ -202,7 +214,7 @@ describe("a context of wglCreateContext with programs, behind its flag", () => {
         const after = answers(plain());
         expect(before).toMatchObject({ limits: [2, 0, 0, 0, 0], functions: [] });
         expect(after).toEqual({
-            version: before.version, names: [...before.names, "GL_ARB_texture_cube_map", ...PROGRAMS], limits: [4, 8192, 16, 8, 16], functions: PROGRAM_FUNCTIONS, error: before.error,
+            version: before.version, names: [...before.names, "GL_ARB_texture_cube_map", ...PROGRAMS.slice(0, 2)], limits: [4, 8192, 16, 8, 16], functions: PROGRAM_FUNCTIONS, error: before.error,
         });
         const r = plain();
         expect(["glBindBufferARB", "glCreateShader", "glBlendColorEXT", "wglCreateContextAttribsARB"].map(name => r.procAddress(name))).toEqual([0, 0, 0, 0]);

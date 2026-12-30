@@ -4,8 +4,8 @@
  */
 
 import {
-    GL_CLAMP_TO_BORDER, GL_COMPRESSED_RGB_S3TC_DXT1_EXT, GL_LINEAR, GL_NEAREST, GL_NEAREST_MIPMAP_LINEAR, GL_REPEAT, GL_TEXTURE_1D, GL_TEXTURE_2D, GL_TEXTURE_3D, GL_TEXTURE_CUBE_MAP,
-    GL_TEXTURE_CUBE_MAP_POSITIVE_X,
+    GL_ALPHA, GL_CLAMP_TO_BORDER, GL_COMPARE_REF_TO_TEXTURE, GL_COMPRESSED_RGB_S3TC_DXT1_EXT, GL_INTENSITY, GL_LEQUAL, GL_LINEAR, GL_LUMINANCE, GL_NEAREST, GL_NEAREST_MIPMAP_LINEAR,
+    GL_NEVER, GL_NONE, GL_RED, GL_REPEAT, GL_TEXTURE_1D, GL_TEXTURE_2D, GL_TEXTURE_3D, GL_TEXTURE_CUBE_MAP, GL_TEXTURE_CUBE_MAP_POSITIVE_X,
 } from "./constants";
 import { TEXTURE_FLAG } from "./glsl/helpers";
 import { scaleTexels } from "./mipmaps";
@@ -73,11 +73,20 @@ export interface GLTextureParameters {
     priority: number;
     /** GL_GENERATE_MIPMAP: calls that bring texels for the base level renew the levels behind it. */
     generateMipmap: boolean;
+    /** GL_DEPTH_TEXTURE_MODE: the format that the samples of a depth texture look like. */
+    depthMode: number;
+    /** GL_TEXTURE_COMPARE_MODE and GL_TEXTURE_COMPARE_FUNC: a sample of a depth texture is the result of a comparison. */
+    compareMode: number;
+    compareFunc: number;
 }
 
 /** Every component where it is. */
 export const RGBA_ORDER = 0 | 1 << 3 | 2 << 6 | 3 << 9;
 const RGB_ONE_ORDER = 0 | 1 << 3 | 2 << 6 | 5 << 9;
+/** By GL_DEPTH_TEXTURE_MODE, where the depth value is, which is the first component. */
+const DEPTH_ORDERS: Readonly<Record<number, number>> = {
+    [GL_LUMINANCE]: 5 << 9, [GL_INTENSITY]: 0, [GL_ALPHA]: 4 | 4 << 3 | 4 << 6, [GL_RED]: 4 << 3 | 4 << 6 | 5 << 9,
+};
 
 export interface GLTextureObject extends GLTextureParameters {
     id: number;
@@ -99,6 +108,7 @@ export function createTexture(id: number, target: TextureTarget | null): GLTextu
         id, target, images: [], version: nextTextureVersion(),
         wrapS: GL_REPEAT, wrapT: GL_REPEAT, wrapR: GL_REPEAT, minFilter: GL_NEAREST_MIPMAP_LINEAR, magFilter: GL_LINEAR, maxAnisotropy: 1,
         baseLevel: 0, maxLevel: 1000, minLod: -1000, maxLod: 1000, lodBias: 0, borderColor: [0, 0, 0, 0], swizzle: RGBA_ORDER, priority: 1, generateMipmap: false,
+        depthMode: GL_LUMINANCE, compareMode: GL_NONE, compareFunc: GL_LEQUAL,
     };
 }
 
@@ -118,6 +128,9 @@ export function copyParameters(to: GLTextureParameters, from: GLTextureParameter
     to.swizzle = from.swizzle;
     to.priority = from.priority;
     to.generateMipmap = from.generateMipmap;
+    to.depthMode = from.depthMode;
+    to.compareMode = from.compareMode;
+    to.compareFunc = from.compareFunc;
     return to;
 }
 
@@ -127,22 +140,27 @@ export const sameParameters = (a: GLTextureParameters, b: GLTextureParameters): 
     a.wrapS === b.wrapS && a.wrapT === b.wrapT && a.wrapR === b.wrapR && a.minFilter === b.minFilter && a.magFilter === b.magFilter
     && a.maxAnisotropy === b.maxAnisotropy && a.baseLevel === b.baseLevel && a.maxLevel === b.maxLevel && a.minLod === b.minLod && a.maxLod === b.maxLod
     && a.lodBias === b.lodBias && a.swizzle === b.swizzle && a.priority === b.priority && a.generateMipmap === b.generateMipmap
+    && a.depthMode === b.depthMode && a.compareMode === b.compareMode && a.compareFunc === b.compareFunc
     && (a.borderColor === b.borderColor || a.borderColor.every((value, k) => value === b.borderColor[k]));
 
 /** What the shader does with a sample, because the texture and the sampler of the GPU do not: bits of TEXTURE_FLAG. */
 export function samplingFlags(texture: GLTextureObject | undefined): number {
     const image = texture?.images[texture.baseLevel * sidesOf(texture.target)];
     if (!image) return 0;
-    const { swizzle, target, wrapS, wrapT, wrapR, magFilter, lodBias } = texture!;
+    const { swizzle, target, wrapS, wrapT, wrapR, minFilter, magFilter, lodBias, depthMode, compareMode, compareFunc } = texture!, isDepth = image.layout === DEPTH_LAYOUT;
     let flags = lodBias ? TEXTURE_FLAG.lodBias as number : 0;
+    if (isDepth) {
+        const isLinear = target === TextureTarget.D2 && minFilter === GL_LINEAR && magFilter === GL_LINEAR && compareMode !== GL_COMPARE_REF_TO_TEXTURE;
+        flags |= isLinear ? TEXTURE_FLAG.depth | TEXTURE_FLAG.linearDepth : TEXTURE_FLAG.depth;
+    }
     // Filtering goes across the edges of a cube.
     if (target !== TextureTarget.CUBE) {
         const borders = (wrapS === GL_CLAMP_TO_BORDER ? TEXTURE_FLAG.borderS : 0) | (wrapT === GL_CLAMP_TO_BORDER ? TEXTURE_FLAG.borderT : 0)
             | (target === TextureTarget.D3 && wrapR === GL_CLAMP_TO_BORDER ? TEXTURE_FLAG.borderR : 0);
-        if (borders) flags |= borders | (magFilter === GL_NEAREST ? TEXTURE_FLAG.nearest : 0);
+        if (borders) flags |= borders | (magFilter === GL_NEAREST ? TEXTURE_FLAG.nearest : 0) | (isDepth ? compareFunc - GL_NEVER << TEXTURE_FLAG.compareShift : 0);
     }
     // The blocks of this format can give alpha 0 where RGB has none.
-    let order = image.internalFormat === GL_COMPRESSED_RGB_S3TC_DXT1_EXT ? RGB_ONE_ORDER : RGBA_ORDER;
+    let order = isDepth ? DEPTH_ORDERS[depthMode] : image.internalFormat === GL_COMPRESSED_RGB_S3TC_DXT1_EXT ? RGB_ONE_ORDER : RGBA_ORDER;
     if (swizzle !== RGBA_ORDER) {
         const of = order;
         order = 0;
@@ -156,7 +174,7 @@ export function samplingFlags(texture: GLTextureObject | undefined): number {
 
 export const BORDER_FLAGS = TEXTURE_FLAG.borderS | TEXTURE_FLAG.borderT | TEXTURE_FLAG.borderR;
 
-/** Depth and samples stay with the renderer: such an image never has `data`. */
+/** Whether an image without `data` begins with what a clear gives. The texels of samples never come here at all. */
 export const isRendererOnly = ({ layout, samples }: Pick<GLTextureImage, "layout" | "samples">): boolean => layout === DEPTH_LAYOUT || samples > 0;
 
 /** The object as it is now, for whoever gets the texels only where they are new. */
@@ -239,7 +257,7 @@ export const sameChain = (a: MipChain, b: MipChain): boolean =>
 export function placeInChain({ first, count, width, height, sides, layout }: MipChain, index: number, image: GLTextureImage | null | undefined): number {
     const level = Math.floor(index / sides) - first;
     const fits = image && level >= 0 && level < count && image.width === Math.max(1, width >> level) && image.height === Math.max(1, height >> level)
-        && (layout === "rgba8unorm" || layout === image.layout);
+        && (layout === image.layout || (layout === "rgba8unorm" && image.layout !== DEPTH_LAYOUT));
     return fits ? index - first * sides : -1;
 }
 

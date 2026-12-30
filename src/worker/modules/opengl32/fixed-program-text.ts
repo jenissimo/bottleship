@@ -242,6 +242,8 @@ export const COLOR_SUM = 4;
 
 /** Bits of the word TEXTURE: the target of an enabled texture plus one, which of its components it has, and the function. */
 export const TARGET_MASK = 7;
+/** In place of the target: a flat depth texture that compares. */
+export const SHADOW_TARGET = 5;
 export const enum Texel { HAS_RGB = 1 << 3, HAS_ALPHA = 1 << 4, IS_INTENSITY = 1 << 5 }
 export const ENVIRONMENT_SHIFT = 6;
 export const enum Environment { MODULATE = 0, REPLACE, DECAL, BLEND, ADD, COMBINE }
@@ -259,8 +261,8 @@ export const enum CombineSource { TEXTURE = 0, CONSTANT, PRIMARY_COLOR, PREVIOUS
 /** Added to the source of an argument. */
 export const enum CombineOperand { ALPHA = 1 << 4, INVERTED = 1 << 5 }
 
-/** By TextureTarget. */
-const TARGETS = ["2D", "CUBE", "1D", "3D"];
+/** By TextureTarget, and the last one for SHADOW_TARGET. */
+const TARGETS = ["2D", "CUBE", "1D", "3D", "SHADOW2D"];
 
 class FragmentText {
     private readonly lines: string[] = [];
@@ -272,8 +274,9 @@ class FragmentText {
     text(): string {
         const { key, lines } = this, flags = key[FragmentWord.FLAGS], fog = flags & 3;
         const units = Array.from({ length: (key.length - FragmentWord.UNITS) / UNIT_WORDS }, (_, unit) => unit).filter(unit => this.word(unit, UnitWord.TEXTURE));
-        for (const unit of units) {
-            const target = TARGETS[(this.word(unit, UnitWord.TEXTURE) & TARGET_MASK) - 1];
+        const targets = units.map(unit => TARGETS[(this.word(unit, UnitWord.TEXTURE) & TARGET_MASK) - 1]);
+        for (const [i, unit] of units.entries()) {
+            const target = targets[i];
             lines.push(`${target === "CUBE" ? "TEX" : "TXP"} texel${unit}, fragment.texcoord[${unit}], texture[${unit}], ${target};`);
         }
         for (const unit of units) this.unit(unit, units);
@@ -281,6 +284,7 @@ class FragmentText {
         else lines.push(`MOV result.color, ${this.previous};`);
         return [
             "!!ARBfp1.0", ...(fog ? [`OPTION ARB_fog_${["linear", "exp", "exp2"][fog - 1]};`] : []),
+            ...(targets.includes(TARGETS[SHADOW_TARGET - 1]) ? ["OPTION ARB_fragment_program_shadow;"] : []),
             `TEMP ${["color", "made", "first", "second", "third", ...units.map(unit => `texel${unit}`)].join(", ")};`, ...lines, "END",
         ].join("\n");
     }

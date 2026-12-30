@@ -59,6 +59,8 @@ export function textureGpu() {
         },
         createBuffer({ size }: { size: number }) { counts.buffers.push(size); return { size, bytes: new Uint8Array(size), destroy() {} }; },
         createSampler: (description: GPUSamplerDescriptor) => description,
+        createBindGroupLayout: (description: unknown) => description,
+        createPipelineLayout: (description: unknown) => description,
         createShaderModule: () => ({}),
         createRenderPipeline: () => ({ getBindGroupLayout: () => ({}) }),
         createBindGroup: ({ entries: [{ resource }] }: { entries: { resource: FakeView }[] }) => resource,

@@ -73,8 +73,9 @@ export const OPENGL_FUNCTIONS: Readonly<Record<number, Readonly<Record<string, s
         "uiuii": "glRenderbufferStorageMultisample",
         "iiiiiiiiuu": "glBlitFramebuffer",
         "uuuui": "glFramebufferTexture1D glFramebufferTexture2D",
+        "uuuuii": "glFramebufferTexture3D",
         "uuup": "glGetFramebufferAttachmentParameteriv",
-        "uuuii": "glBindBufferRange",
+        "uuuii": "glBindBufferRange glFramebufferTextureLayer",
         "uup": "glBindFragDataLocation glGetIntegeri_v glGetBooleani_v glGetVertexAttribIiv glGetVertexAttribIuiv glGetRenderbufferParameteriv",
         "uip": "glGetUniformuiv glClearBufferfv glClearBufferiv glClearBufferuiv",
         "uifi": "glClearBufferfi",
@@ -127,6 +128,9 @@ export const ASSEMBLY_FUNCTIONS: Readonly<Record<string, string>> = {
         + " glGetProgramivARB glGetProgramStringARB",
 };
 
+/** GL_EXT_framebuffer_object: they take names that nobody generated, which those of version 3.0 refuse. */
+export const FRAMEBUFFER_FUNCTIONS: Readonly<Record<string, string>> = { "uu": "glBindFramebufferEXT glBindRenderbufferEXT" };
+
 const WGL_FUNCTIONS: Readonly<Record<string, string>> = {
     // WGL_ARB_pixel_format, WGL_ARB_create_context
     "uppupp=": "wglChoosePixelFormatARB",
@@ -146,5 +150,5 @@ const describe = (functions: Readonly<Record<string, string>>): FunctionDescript
 
 export const openglIcdModule: ModuleDescriptor = {
     name: "openglicd",
-    functions: [...describe(WGL_FUNCTIONS), ...Object.values(OPENGL_FUNCTIONS).flatMap(describe), ...describe(ASSEMBLY_FUNCTIONS)],
+    functions: [...describe(WGL_FUNCTIONS), ...Object.values(OPENGL_FUNCTIONS).flatMap(describe), ...describe(ASSEMBLY_FUNCTIONS), ...describe(FRAMEBUFFER_FUNCTIONS)],
 };

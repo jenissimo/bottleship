@@ -9,7 +9,7 @@
 import { opengl32Module } from "../../api/opengl32.api";
 import { openglIcdModule } from "../../api/openglicd.api";
 import type { ModuleDescriptor } from "../../api/types";
-import { ASSEMBLY_EXTENSIONS, driverFunctionOf, extensionsOfVersion, GL_MAX_TEXTURE_MAX_ANISOTROPY } from "./extensions";
+import { ASSEMBLY_EXTENSIONS, driverFunctionOf, extensionsOfVersion, FRAGMENT_PROGRAM_SHADOW, GL_MAX_TEXTURE_MAX_ANISOTROPY } from "./extensions";
 import type { OpenGLContext } from "./context";
 import { DEFAULT_LIMITS } from "./glsl/builtins";
 import {
@@ -178,7 +178,7 @@ export const hasAssemblyPrograms = (offer: GLContextOffer): boolean =>
 
 export function extensionsOf(offer: GLContextOffer): readonly string[] {
     const names: string[] = [...capabilitiesOf(offer).extensions];
-    if (hasAssemblyPrograms(offer)) names.push(...ASSEMBLY_EXTENSIONS);
+    if (hasAssemblyPrograms(offer)) names.push(...ASSEMBLY_EXTENSIONS, ...(names.includes(FRAGMENT_PROGRAM_SHADOW.needs) ? [FRAGMENT_PROGRAM_SHADOW.name] : []));
     if (offer.profile === GL_CONTEXT_COMPATIBILITY_PROFILE_BIT) names.push("GL_ARB_compatibility");
     return names;
 }

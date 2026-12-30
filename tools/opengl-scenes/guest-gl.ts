@@ -81,7 +81,7 @@ export function referenceGL(): SceneGL {
 const SIGNATURES: Readonly<Record<string, string>> = {
     clearColor: "ffff", blendColor: "ffff", clearDepth: "d", depthRange: "dd", polygonOffset: "ff", alphaFunc: "if", lineWidth: "f", texParameterf: "iif", sampleCoverage: "fi", clearBufferfi: "iifi",
     uniform1f: "if", uniform2f: "iff", uniform3f: "ifff", uniform4f: "iffff", vertexAttrib2f: "iff", vertexAttrib4f: "iffff",
-    color4f: "ffff", vertex2f: "ff",
+    color4f: "ffff", vertex2f: "ff", texCoord4f: "ffff",
 };
 const floatWord = (value: number): number => new Uint32Array(Float32Array.of(value).buffer)[0];
 
@@ -106,6 +106,8 @@ export interface Guest {
     batchBytes(): number;
     /** glReadPixels of RGBA bytes, after everything so far. */
     read(x: number, y: number, width: number, height: number): Promise<Uint8Array>;
+    /** Calls an export that waits for the renderer, after everything so far. */
+    later(name: string, ...args: number[]): Promise<void>;
     /** Waits for the renderer's answers to every batch so far. */
     answered(): Promise<unknown>;
     /** `lost` counts frames without their objects, `lostTextures` those without texels. */
@@ -258,8 +260,13 @@ export function guestGL(backend: WebGPUBackend, kind: ExecutorKind, context?: "p
         gl.framebufferRenderbuffer(FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, RENDERBUFFER, 1 as never);
     }
 
+    const later = async (name: string, ...args: number[]): Promise<void> => {
+        submit();
+        await (rig.gl.exports[name] as (...args: unknown[]) => unknown)({ esp: 0 }, mem, args);
+    };
+
     return {
-        gl, call, store, lend: data => put(data),
+        gl, call, store, later, lend: data => put(data),
         lose(told) {
             executor.destroy();
             executor = createExecutor();
@@ -269,9 +276,8 @@ export function guestGL(backend: WebGPUBackend, kind: ExecutorKind, context?: "p
         },
         batchBytes: () => ctx.frame.used,
         async read(x, y, width, height) {
-            submit();
-            const at = store(new Uint8Array(width * height * 4)), args = [x, y, width, height, gl.RGBA, gl.UNSIGNED_BYTE, at];
-            await (rig.gl.exports.glReadPixels as (...args: unknown[]) => unknown)({ esp: 0 }, mem, args);
+            const at = store(new Uint8Array(width * height * 4));
+            await later("glReadPixels", x, y, width, height, gl.RGBA, gl.UNSIGNED_BYTE, at);
             return mem.slice(at, at + width * height * 4);
         },
         answered: () => Promise.all(pending),

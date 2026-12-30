@@ -18,9 +18,9 @@ function generateLevels(commands: GLCommandStream, texture: GLTextureObject, fir
     for (let level = baseLevel + 1; level <= last; level++) {
         const width = Math.max(1, base.width >> level - baseLevel), height = Math.max(1, base.height >> level - baseLevel);
         for (let side = firstSide; side < endSide; side++) {
-            const index = level * sides + side, image = images[index], { internalFormat } = images[first + side]!;
+            const index = level * sides + side, image = images[index], { internalFormat, layout } = images[first + side]!;
             if (image?.width === width && image.height === height && image.internalFormat === internalFormat) changes.leaveToRenderer(texture, index);
-            else changes.setImage(texture, index, { width, height, internalFormat, data: null });
+            else changes.setImage(texture, index, { width, height, internalFormat, layout, data: null });
         }
     }
     const before = changes.newestUse(id) * CMD_I32, i = commands.alloc(GLDrawCommandType.MIPMAPS) * CMD_I32, I = commands.i32;

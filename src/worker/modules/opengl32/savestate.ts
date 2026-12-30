@@ -243,6 +243,9 @@ export const GL_TEXTURE_FIELDS = {
     swizzle: "save",
     priority: "save",
     generateMipmap: "save",
+    depthMode: "save",
+    compareMode: "save",
+    compareFunc: "save",
     version: "derive",
 } as const satisfies Record<keyof GLTextureObject, FieldPolicy>;
 
@@ -455,26 +458,37 @@ function withDoublesAsDwords(commands: SaveValue): SaveValue {
     }) as unknown as SaveValue;
 }
 
+type Parameters = Record<string, SaveValue>;
+const freshParameters = (names: readonly (keyof GLTextureParameters)[]): Parameters => {
+    const fresh = createTexture(0, null);
+    return Object.fromEntries(names.map(name => [name, fresh[name] as SaveValue]));
+};
+
 /** Gives every texture the values of a new one for these parameters. */
 function withParameters(state: SaveValue, ...names: (keyof GLTextureParameters)[]): SaveValue {
-    const saved = state as unknown as OpenGLSavedState, fresh = createTexture(0, null);
-    const added = Object.fromEntries(names.map(name => [name, fresh[name]]));
-    const textures = (saved.context.textures as [number, Record<string, SaveValue>][]).map(([id, texture]) => [id, { ...texture, ...added }]);
+    const saved = state as unknown as OpenGLSavedState, added = freshParameters(names);
+    const textures = (saved.context.textures as [number, Parameters][]).map(([id, texture]) => [id, { ...texture, ...added }]);
     return { ...saved, context: { ...saved.context, textures } } as unknown as SaveValue;
 }
 
-/** Version 25 had no levels but those that the program brought. */
-export function migrateGivenLevels(state: SaveValue): SaveValue {
-    const saved = withParameters(state, "generateMipmap") as unknown as OpenGLSavedState;
-    const { records, ...stack } = saved.context.attributeStack as { records: (Record<string, SaveValue> & { textureParameters: Record<string, SaveValue>[] })[] };
+/** The same, and for the parameters that glPushAttrib keeps. */
+function withKeptParameters(state: SaveValue, ...names: (keyof GLTextureParameters)[]): SaveValue {
+    const saved = withParameters(state, ...names) as unknown as OpenGLSavedState, added = freshParameters(names);
+    const { records, ...stack } = saved.context.attributeStack as { records: (Parameters & { textureParameters: Parameters[] })[] };
     return {
         ...saved,
         context: {
             ...saved.context,
-            attributeStack: { ...stack, records: records.map(record => ({ ...record, textureParameters: record.textureParameters.map(parameters => ({ ...parameters, generateMipmap: false })) })) },
+            attributeStack: { ...stack, records: records.map(record => ({ ...record, textureParameters: record.textureParameters.map(parameters => ({ ...parameters, ...added })) })) },
         },
     } as unknown as SaveValue;
 }
+
+/** Version 26 had depth in renderbuffers only. */
+export const migrateWithoutDepthTextures = (state: SaveValue): SaveValue => withKeptParameters(state, "depthMode", "compareMode", "compareFunc");
+
+/** Version 25 had no levels but those that the program brought. */
+export const migrateGivenLevels = (state: SaveValue): SaveValue => migrateWithoutDepthTextures(withKeptParameters(state, "generateMipmap"));
 
 /** What versions up to 24 kept of the outputs: one buffer, and switches for all of them. */
 function withOutputs({ colorMaskR, colorMaskG, colorMaskB, colorMaskA, drawBuffer, ...state }: Record<string, SaveValue>, blends: boolean): Record<string, SaveValue> {
@@ -1041,10 +1055,12 @@ export async function prepareOpenGL(ctx: OpenGLContext | null): Promise<void> {
         if (ctx.commands.textureChanges.list.length || ctx.frame.packet()) ctx.presenter?.flushForReadback();
         for (const texture of ctx.textures.values()) {
             for (const [index, image] of texture.images.entries()) {
-                // It comes back as a new one, like the depth of the window.
-                if (!image || image.data || isRendererOnly(image)) continue;
+                // A renderbuffer with depth comes back as a new one, like the depth of the window, and so do samples.
+                if (!image || image.data || (isRendererOnly(image) && (texture.id < 0 || image.samples))) continue;
                 ctx.presenter?.flushForReadback();
                 const data = await executor.readTexture(texture.id, index);
+                // No command has used it yet, or the renderer lost it.
+                if (!data && isRendererOnly(image)) continue;
                 if (data?.length !== image.width * image.height * 4) throw new Error("OpenGL texture readback failed");
                 image.data = data;
             }

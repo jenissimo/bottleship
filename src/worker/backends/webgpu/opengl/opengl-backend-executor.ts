@@ -38,7 +38,7 @@ import {
     CI_PROGRAM_COUNT, CI_PROGRAM_INSTANCES,
     CI_COPY_TEX_ID, CI_COPY_TEX_FLAGS, CI_COPY_TEX_FORMAT, CI_COPY_TEX_X, CI_COPY_TEX_Y,
     CI_COPY_TEX_W, CI_COPY_TEX_H, CI_COPY_TEX_DST_X, CI_COPY_TEX_DST_Y, CI_COPY_TEX_IMAGE,
-    CI_COPY_TEX_SOURCE_ID, CI_COPY_TEX_SOURCE_IMAGE, COPY_FROM_IMAGE, COPY_REPLACING,
+    CI_COPY_TEX_SOURCE_ID, CI_COPY_TEX_SOURCE_IMAGE, COPY_DEPTH, COPY_FROM_IMAGE, COPY_REPLACING, CI_BLIT_FROM, CI_BLIT_MASK, CI_BLIT_TO,
     CI_TARGET_WIDTH, CI_TARGET_HEIGHT, CI_TARGET_DEPTH_ID, CI_TARGET_DEPTH_IMAGE, CI_TARGET_COMPONENTS, CI_TARGET_OUTPUT_COUNT, CI_TARGET_OUTPUTS,
     CI_BLIT_FLAGS, CI_BLIT_COLOR_ID, CI_BLIT_COLOR_IMAGE, CI_BLIT_DEPTH_ID, CI_BLIT_DEPTH_IMAGE, BLIT_FROM_WINDOW, CI_MIPMAPS_ID,
     CF_ALPHA_REF, CF_FOG_R, CF_FOG_G, CF_FOG_B, CF_FOG_A, CF_FOG_DENSITY, CF_FOG_START, CF_FOG_END,
@@ -62,6 +62,7 @@ import {
     GL_COMBINE,
     GL_CW,
     GL_DECAL,
+    GL_DEPTH_BUFFER_BIT,
     GL_EQUAL,
     GL_EXP,
     GL_EXP2,
@@ -81,8 +82,10 @@ import {
     GL_POINT,
     GL_POINTS,
     GL_REPLACE,
+    GL_STENCIL_BUFFER_BIT,
     MAX_DRAW_BUFFERS,
 } from "../../../modules/opengl32/constants";
+import { depthStencilOf, STENCIL } from "../../../modules/opengl32/depth-pixels";
 import { borderFunction, SWIZZLE_FUNCTION, TEXTURE_FLAG } from "../../../modules/opengl32/glsl/helpers";
 import { baseInternalFormat, BaseFormat, internalFormatHasAlpha } from "../../../modules/opengl32/texture";
 import { BORDER_FLAGS } from "../../../modules/opengl32/texture-object";
@@ -127,6 +130,8 @@ export class OpenGLBackendExecutor {
     private blitter: OpenGLBlitter | null = null;
     private clearer: OpenGLClearer | null = null;
     private mipmaps: OpenGLMipmaps | null = null;
+    /** A copy of depth values as a BLIT record. */
+    private readonly depthCopy = new Int32Array(CMD_I32);
 
     private offscreenTexture: GPUTexture | null = null;
     private offscreenView: GPUTextureView | null = null;
@@ -390,6 +395,11 @@ export class OpenGLBackendExecutor {
             return texture && passes.target && canSample(passes.target, id, texture) ? texture : null;
         };
         const programTextures: TextureSource = sampled;
+        /** The layout of these draws has no place for depth values. */
+        const sampledColors = (id: number): DrawTexture | null => {
+            const texture = sampled(id);
+            return texture?.compare ? null : texture;
+        };
         let change = 0;
         for (let c = 0; c <= stream.count; c++) {
             for (; change < changes.length && changes[change].at === c; change++) {
@@ -427,8 +437,8 @@ export class OpenGLBackendExecutor {
                     if (vertexOffset < 0) break;
 
                     const id0 = I[i + CI_TEX_ID0], id1 = I[i + CI_TEX_ID1];
-                    const tex0 = id0 ? sampled(id0) : null;
-                    const tex1 = id1 ? sampled(id1) : null;
+                    const tex0 = id0 ? sampledColors(id0) : null;
+                    const tex1 = id1 ? sampledColors(id1) : null;
                     const sampler0 = tex0?.sampler ?? this.getDefaultSampler(device);
                     const sampler1 = tex1?.sampler ?? this.getDefaultSampler(device);
 
@@ -509,7 +519,8 @@ export class OpenGLBackendExecutor {
                     break;
                 }
                 case GLDrawCommandType.COPY_TEX_IMAGE: {
-                    this.encodeCopyTexImage(device, queue, textures, passes.open, I, i, windowTarget);
+                    if (I[i + CI_COPY_TEX_FLAGS] & COPY_DEPTH) this.encodeCopyDepth(device, textures, passes, I, i, windowTarget);
+                    else this.encodeCopyTexImage(device, queue, textures, passes.open, I, i, windowTarget);
                     passes.moved(I[i + CI_COPY_TEX_ID]);
                     break;
                 }
@@ -1183,6 +1194,35 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         pass.end();
     }
 
+    /** A COPY_TEX_IMAGE record for depth values, and stencil values if the image has them. */
+    private encodeCopyDepth(device: GPUDevice, textures: TextureStore, passes: OpenGLPasses, I: Int32Array, i: number, window: PassTarget): void {
+        const flags = I[i + CI_COPY_TEX_FLAGS], replacing = (flags & COPY_REPLACING) !== 0, id = I[i + CI_COPY_TEX_ID], index = I[i + CI_COPY_TEX_IMAGE];
+        const image = textures.target(id, index, replacing, passes.open);
+        if (!image) return;
+        let source: BlitSource | null;
+        if (flags & COPY_FROM_IMAGE) {
+            const sourceId = I[i + CI_COPY_TEX_SOURCE_ID], sourceIndex = I[i + CI_COPY_TEX_SOURCE_IMAGE], from = textures.source(sourceId, sourceIndex, passes.open);
+            source = from && { ...from, scale: 1, bottomUp: true, mustCopy: sourceId === id && sourceIndex === index };
+        } else {
+            passes.fill(window);
+            source = this.windowSource(window, BlitPart.DEPTH, true);
+        }
+        const blit = this.depthCopy, x = I[i + CI_COPY_TEX_X], y = I[i + CI_COPY_TEX_Y], width = I[i + CI_COPY_TEX_W], height = I[i + CI_COPY_TEX_H];
+        const toX = replacing ? 0 : I[i + CI_COPY_TEX_DST_X], toY = replacing ? 0 : I[i + CI_COPY_TEX_DST_Y];
+        blit[CI_BLIT_MASK] = GL_DEPTH_BUFFER_BIT | (depthStencilOf(I[i + CI_COPY_TEX_FORMAT]) & STENCIL ? GL_STENCIL_BUFFER_BIT : 0);
+        blit.set([x, y, x + width, y + height], CI_BLIT_FROM);
+        blit.set([toX, toY, toX + width, toY + height], CI_BLIT_TO);
+        const target: PassTarget = {
+            colors: [], outputSet: 0, depthStencil: image.view, format: "rgba8unorm", components: 0, guestW: image.width, guestH: image.height, scale: 1, renderW: image.width, renderH: image.height,
+            bottomUp: true, samples: 0, images: [id, index], hasColor: true, hasDepthStencil: !replacing,
+        };
+        const own = new OpenGLPasses(passes.open(), target, () => {});
+        this.blitter ??= new OpenGLBlitter(device);
+        this.blitter.blit(own, target, blit, 0, () => source);
+        own.fill(target);
+        own.end();
+    }
+
     /** The images of a TARGET record. Null when one of them is not there: then nothing can be drawn. */
     private imageTarget(textures: TextureStore, open: () => GPUCommandEncoder, I: Int32Array, i: number): PassTarget | null {
         const images: number[] = [], colors: (GPUTextureView | null)[] = [], depthId = I[i + CI_TARGET_DEPTH_ID];
@@ -1217,16 +1257,17 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         textures: TextureStore, open: () => GPUCommandEncoder, I: Int32Array, i: number, part: BlitPart, target: PassTarget, window: PassTarget,
     ): BlitSource | null {
         const isColor = part === BlitPart.COLOR;
-        if (I[i + CI_BLIT_FLAGS] & BLIT_FROM_WINDOW) {
-            const { guestW: width, guestH: height, scale } = window;
-            return {
-                texture: (isColor ? this.offscreenTexture : this.depthTexture)!, mipLevel: 0, side: 0, width, height, scale, samples: 0, bottomUp: false,
-                mustCopy: !isColor || target === window,
-            };
-        }
+        if (I[i + CI_BLIT_FLAGS] & BLIT_FROM_WINDOW) return this.windowSource(window, part, target === window);
         const id = I[i + (isColor ? CI_BLIT_COLOR_ID : CI_BLIT_DEPTH_ID)], index = I[i + (isColor ? CI_BLIT_COLOR_IMAGE : CI_BLIT_DEPTH_IMAGE)];
         const image = textures.source(id, index, open);
         return image && { ...image, scale: 1, bottomUp: true, mustCopy: writesTo(target, id, index, index + 1) };
+    }
+
+    private windowSource({ guestW: width, guestH: height, scale }: PassTarget, part: BlitPart, isTarget: boolean): BlitSource {
+        const isColor = part === BlitPart.COLOR;
+        return {
+            texture: (isColor ? this.offscreenTexture : this.depthTexture)!, mipLevel: 0, side: 0, width, height, scale, samples: 0, bottomUp: false, mustCopy: !isColor || isTarget,
+        };
     }
 
     private getWhiteTextureView(device: GPUDevice, queue: GPUQueue): GPUTextureView | null {

@@ -14,6 +14,10 @@ export const TEXTURE_FLAG = {
     nearest: 16,
     /** The swizzle bits hold something other than red, green, blue, alpha. */
     swizzle: 32,
+    /** The texture has depth values. The GPU does not filter them for a sampler that does not compare. */
+    depth: 64,
+    /** The texture asks for it: the shader filters. */
+    linearDepth: 128,
     /** Four selectors of 3 bits: 0 to 3 a component, 4 zero, 5 one. */
     swizzleShift: 8,
     /** Compare function of a depth texture, in the order of the GL enumerants. */
@@ -37,6 +41,12 @@ export function borderFunction(dims: 2 | 3): string {
         + `    let axis = select(${t}(1.0f), w, (vec${dims}u(f) & vec${dims}u(1u, 2u${dims === 3 ? ", 4u" : ""})) != vec${dims}u());\n`
         + `    return axis.x * axis.y${dims === 3 ? " * axis.z" : ""};\n}`;
 }
+
+/** Four depth values, taken from the middle between them so that rounding cannot choose others, and mixed as a linear filter does. */
+export const LINEAR_DEPTH_FUNCTION = "fn bsLinearDepth(t: texture_2d<f32>, s: sampler, uv: vec2f) -> vec4f {\n"
+    + "    let size = vec2f(textureDimensions(t));\n    let place = uv * size - 0.5f;\n    let first = floor(place);\n    let part = place - first;\n"
+    + "    let near = textureGather(0, t, s, (first + 1.0f) / size);\n"
+    + "    return vec4f(mix(mix(near.w, near.z, part.x), mix(near.x, near.y, part.x), part.y), 0.0f, 0.0f, 1.0f);\n}";
 
 export class HelperLibrary {
     private readonly functions = new Map<string, string>();
@@ -172,6 +182,10 @@ export class HelperLibrary {
 
     swizzle(): string {
         return this.add("bsSwizzle", () => SWIZZLE_FUNCTION);
+    }
+
+    linearDepth(): string {
+        return this.add("bsLinearDepth", () => LINEAR_DEPTH_FUNCTION);
     }
 
     borderWeight(dims: 2 | 3): string {
