@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { assembleProgram } from "../../src/worker/modules/opengl32/arb";
 import {
     CI_FLAGS, CI_OTHER_COLOR_MASKS, CI_PROGRAM_PIPELINE, CI_TARGET_COMPONENTS, CI_TARGET_OUTPUT_COUNT, CI_TARGET_OUTPUTS, DF_BLEND, DF_COLOR_MASK_R, DF_OTHER_BLENDS_SHIFT,
@@ -7,11 +7,10 @@ import {
 import type { GLPipelinePacket } from "../../src/worker/modules/opengl32/frame-data";
 import { compileShader, linkProgram } from "../../src/worker/modules/opengl32/glsl";
 import { PipelineFlag, PipelineWord } from "../../src/worker/modules/opengl32/pipeline-key";
-import { COLOR, FRAMEBUFFER, newerContext, OUT, resetNewerContexts, RGBA, UNSIGNED_BYTE } from "./helpers/opengl-objects-rig";
+import { COLOR, FRAMEBUFFER, newerContext, OUT, RGBA, UNSIGNED_BYTE } from "./helpers/opengl-objects-rig";
 import { preserveMemBinding } from "./helpers/scoped-process-state";
 
 preserveMemBinding();
-afterEach(resetNewerContexts);
 
 const LIST = 0x2000, PIXELS = 0x4000, BLEND = 0x0BE2, WRITEMASK = 0x0C23, DRAW_BUFFER0 = 0x8825, MAX_DRAW_BUFFERS = 0x8824, RGB8 = 0x8051;
 const FRONT = 0x0404, BACK = 0x0405, COMPLETE = 0x8CD5, NO_DRAW_BUFFER = 0x8CDB, UNSUPPORTED = 0x8CDD;

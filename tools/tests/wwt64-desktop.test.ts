@@ -6,6 +6,7 @@ import { VirtualFileSystem } from "../../src/worker/runtime/filesystem/vfs";
 import { resolveMessageBox } from "../../src/worker/runtime/dialog-bridge";
 import { SystemResourceProvider } from "../../src/worker/core/resources/system-resource-provider";
 import { resetUser32Classes } from "../../src/worker/modules/user32/class";
+import { resetSystemCursorHandles } from "../../src/worker/modules/user32/system-cursors";
 import { WwtCompiler } from "../../src/worker/wwt/translator";
 import { Win64Machine } from "../../src/worker/wwt/win64/machine";
 import { installWin64Desktop } from "../../src/worker/wwt/win64/desktop";
@@ -18,6 +19,7 @@ const compiler = await WwtCompiler.fromBytes(await Bun.file("public/wwt-provider
 const STYLE = 0xcf0000n;
 function harness(cursorReply = 0n) {
     resetUser32Classes();
+    resetSystemCursorHandles();
     const machine = new Win64Machine(compiler, { guestMiB: 8, nativeMiB: 8, memory64: false });
     const { call, memory, imports } = machine;
     const windows = new WindowManager(), input = new InputManager(windows, () => machine.activeContext.tid);

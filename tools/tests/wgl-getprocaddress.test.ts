@@ -229,7 +229,7 @@ describe("WGL extensions string", () => {
         const h = harness();
         const ext = h.call("wglGetExtensionsStringEXT");
         expect(ext).not.toBe(0);
-        expect(h.read(ext).split(" ").sort()).toEqual(["WGL_ARB_extensions_string", "WGL_EXT_extensions_string"]);
+        expect(h.read(ext).split(" ").sort()).toEqual(["WGL_ARB_create_context", "WGL_ARB_create_context_profile", "WGL_ARB_extensions_string", "WGL_ARB_pixel_format", "WGL_EXT_extensions_string"]);
         expect(h.call("wglGetExtensionsStringARB", 0xdc)).toBe(ext);
     });
 
@@ -286,6 +286,6 @@ describe("WGL extensions string", () => {
             names.map((name, n) => [`${dll}:${name}`.toLowerCase(), 0x21000100 + (d * names.length + n) * 16])));
         const h = makeHarness(both);
         h.makeCurrent();
-        expect(names.filter(name => h.gpa(name))).toEqual(["glLockArraysEXT"]);
+        expect(names.filter(name => h.gpa(name))).toEqual(["wglChoosePixelFormatARB", "wglCreateContextAttribsARB", "glLockArraysEXT"]);
     });
 });

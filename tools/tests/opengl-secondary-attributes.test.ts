@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { openglIcdModule } from "../../src/worker/api/openglicd.api";
 import { openGLRig } from "./helpers/opengl-rig";
 import { PacketReader } from "./helpers/program-draws";
@@ -6,8 +6,6 @@ import { preserveMemBinding } from "./helpers/scoped-process-state";
 import { doubleWords } from "./helpers/stack-words";
 
 preserveMemBinding();
-const flags = globalThis as { __gl32Contexts?: boolean };
-afterEach(() => { delete flags.__gl32Contexts; });
 
 const FLOAT = 0x1406, DOUBLE = 0x140A, UBYTE = 0x1401, TRIANGLES = 4, ARRAY = 0x8892;
 const TEXTURE = 0x84C0, TEXTURE_COORD_ARRAY = 0x8078, SECONDARY_COLOR_ARRAY = 0x845E, FOG_COORD_ARRAY = 0x8457;
@@ -19,7 +17,6 @@ const bits = (value: number): number => new Uint32Array(Float32Array.of(value).b
 function makeRig(newer = true) {
     const r = openGLRig(openglIcdModule.functions.map(({ name }) => name));
     if (newer) {
-        flags.__gl32Contexts = true;
         [0x2091, 3, 0x2092, 2, 0x9126, 2, 0].forEach((value, i) => r.view.setInt32(SCRATCH + i * 4, value, true));
         r.makeCurrent(r.call("wglCreateContext", 0xdc));
         expect(r.makeCurrent(r.call("wglCreateContextAttribsARB", 0xdc, 0, SCRATCH))).toBe(1);

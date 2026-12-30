@@ -1,5 +1,5 @@
 /** Textures with depth values. What draws make of them is in tools/opengl-scenes/depth-textures.ts. */
-import { afterEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { DEPTH_READER, DEPTH_WRITER } from "../../src/worker/backends/webgpu/opengl/opengl-depth-texels";
 import * as GL from "../../src/worker/modules/opengl32/constants";
 import { CI_COPY_TEX_FLAGS, CI_COPY_TEX_SOURCE_ID, COPY_DEPTH, COPY_FROM_IMAGE, COPY_REPLACING, GLDrawCommandType } from "../../src/worker/modules/opengl32/context";
@@ -8,12 +8,11 @@ import { TEXTURE_FLAG } from "../../src/worker/modules/opengl32/glsl/helpers";
 import { DEPTH_LAYOUT } from "../../src/worker/modules/opengl32/texel-layout";
 import { createTexture, samplingFlags, TextureTarget } from "../../src/worker/modules/opengl32/texture-object";
 import { probeOfflineWgslValidator, validateWgslOffline } from "../d3d9-parity/wgsl-validator";
-import { FRAMEBUFFER, newerContext, OUT, RENDERBUFFER, resetNewerContexts, RGBA, TEXTURE_2D, UNSIGNED_BYTE } from "./helpers/opengl-objects-rig";
+import { FRAMEBUFFER, newerContext, OUT, RENDERBUFFER, RGBA, TEXTURE_2D, UNSIGNED_BYTE } from "./helpers/opengl-objects-rig";
 import { openGLRig } from "./helpers/opengl-rig";
 import { preserveMemBinding } from "./helpers/scoped-process-state";
 
 preserveMemBinding();
-afterEach(resetNewerContexts);
 
 const { GL_DEPTH_COMPONENT: DEPTH, GL_DEPTH_STENCIL: BOTH, GL_FLOAT: FLOAT, GL_UNSIGNED_INT: UINT, GL_UNSIGNED_SHORT: USHORT, GL_INVALID_ENUM: INVALID_ENUM, GL_INVALID_OPERATION: INVALID_OPERATION } = GL;
 const PACKED = 0x84FA, WITH_FLOAT = 0x8DAD, DEPTH16 = 0x81A5, DEPTH24 = 0x81A6, DEPTH24_STENCIL8 = 0x88F0, DEPTH_ATTACHMENT = 0x8D00;

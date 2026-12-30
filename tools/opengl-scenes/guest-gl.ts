@@ -127,7 +127,7 @@ export function guestGL(backend: WebGPUBackend, kind: ExecutorKind, context?: "p
         waiting = answer instanceof Promise ? answer : null;
         return waiting ? 0 : Number(answer) >>> 0;
     };
-    Object.assign(globalThis, { __gl32Contexts: !context, __glPlainPrograms: context === "plain with programs" });
+    Object.assign(globalThis, { __glPlainPrograms: context === "plain with programs" });
     rig.makeCurrent(call("wglCreateContext", 0xdc));
     if (!context) {
         // A compatibility context of version 3.2, which has the functions of every version before it.

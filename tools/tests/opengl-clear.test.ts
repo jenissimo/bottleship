@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { clearShader, isWhole, OpenGLClearer } from "../../src/worker/backends/webgpu/opengl/opengl-clear";
 import { OpenGLPasses, type PassTarget } from "../../src/worker/backends/webgpu/opengl/opengl-passes";
 import { createBlendStencilExports } from "../../src/worker/modules/opengl32/blend-stencil";
@@ -11,11 +11,10 @@ import {
 import { countGLPasses } from "../../src/worker/harness/cmds/gl";
 import { createStateExports } from "../../src/worker/modules/opengl32/state";
 import { probeOfflineWgslValidator, validateWgslOffline } from "../d3d9-parity/wgsl-validator";
-import { bits, COLOR, newerContext, OUT, resetNewerContexts } from "./helpers/opengl-objects-rig";
+import { bits, COLOR, newerContext, OUT } from "./helpers/opengl-objects-rig";
 import { preserveMemBinding } from "./helpers/scoped-process-state";
 
 preserveMemBinding();
-afterEach(resetNewerContexts);
 
 const C = GL.GL_COLOR_BUFFER_BIT, D = GL.GL_DEPTH_BUFFER_BIT, S = GL.GL_STENCIL_BUFFER_BIT, VALUES = 0x4000;
 const EVERYWHERE = [0, 0, 0x7FFFFFFF, 0x7FFFFFFF], COLORS = [0.25, 0.5, 0.75, 1];

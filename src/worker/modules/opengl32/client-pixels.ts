@@ -7,8 +7,8 @@ import { Logger, LogCategory } from "../../core/logger";
 import { halfToFloat } from "../../backends/webgpu/shared/gpu-readback";
 import { capabilitiesOf } from "./capabilities";
 import {
-    GL_ALPHA, GL_BGR, GL_BGRA, GL_BGRA_INTEGER, GL_BITMAP, GL_BLUE, GL_BYTE, GL_COLOR_INDEX, GL_DEPTH_COMPONENT, GL_DEPTH_STENCIL, GL_FLOAT, GL_GREEN, GL_HALF_FLOAT, GL_INT, GL_INVALID_ENUM, GL_INVALID_OPERATION,
-    GL_LUMINANCE, GL_LUMINANCE_ALPHA, GL_RED, GL_RED_INTEGER, GL_RG, GL_RG_INTEGER, GL_RGB, GL_RGBA, GL_SHORT, GL_STENCIL_INDEX, GL_UNSIGNED_BYTE, GL_UNSIGNED_BYTE_2_3_3_REV, GL_UNSIGNED_BYTE_3_3_2,
+    GL_ALPHA, GL_BGR, GL_BGR_INTEGER, GL_BGRA, GL_BGRA_INTEGER, GL_BITMAP, GL_BLUE, GL_BYTE, GL_COLOR_INDEX, GL_DEPTH_COMPONENT, GL_DEPTH_STENCIL, GL_FLOAT, GL_GREEN, GL_HALF_FLOAT, GL_INT, GL_INVALID_ENUM, GL_INVALID_OPERATION,
+    GL_LUMINANCE, GL_LUMINANCE_ALPHA, GL_RED, GL_RED_INTEGER, GL_RG, GL_RG_INTEGER, GL_RGB, GL_RGB_INTEGER, GL_RGBA, GL_RGBA_INTEGER, GL_SHORT, GL_STENCIL_INDEX, GL_UNSIGNED_BYTE, GL_UNSIGNED_BYTE_2_3_3_REV, GL_UNSIGNED_BYTE_3_3_2,
     GL_UNSIGNED_INT, GL_UNSIGNED_INT_10_10_10_2, GL_UNSIGNED_INT_2_10_10_10_REV, GL_UNSIGNED_INT_8_8_8_8, GL_UNSIGNED_INT_8_8_8_8_REV,
     GL_UNSIGNED_SHORT, GL_UNSIGNED_SHORT_1_5_5_5_REV, GL_UNSIGNED_SHORT_4_4_4_4, GL_UNSIGNED_SHORT_4_4_4_4_REV, GL_UNSIGNED_SHORT_5_5_5_1,
     GL_UNSIGNED_SHORT_5_6_5, GL_UNSIGNED_SHORT_5_6_5_REV,
@@ -67,7 +67,11 @@ const PACKED: Readonly<Record<number, PackedType>> = {
     [GL_UNSIGNED_INT_10_10_10_2]: packed(4, [10, 10, 10, 2]), [GL_UNSIGNED_INT_2_10_10_10_REV]: packed(4, [10, 10, 10, 2], true),
 };
 
-const componentCount = (format: number): number => Math.max(...FORMATS[format]) + 1;
+/** Components of the formats of whole numbers, where they are more than one. */
+const INTEGER_COMPONENTS: Readonly<Record<number, number>> = {
+    [GL_RG_INTEGER]: 2, [GL_RGB_INTEGER]: 3, [GL_RGBA_INTEGER]: 4, [GL_BGR_INTEGER]: 3, [GL_BGRA_INTEGER]: 4,
+};
+const componentCount = (format: number): number => FORMATS[format] ? Math.max(...FORMATS[format]) + 1 : INTEGER_COMPONENTS[format] ?? 1;
 
 /** Formats that our images have no place for, with the version that has them: indices, stencil and whole numbers. */
 const UNSTORED: Readonly<Record<number, number>> = {

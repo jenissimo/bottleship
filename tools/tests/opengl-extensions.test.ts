@@ -13,8 +13,8 @@ import { useWebGpuFlags } from "./helpers/scoped-globals";
 preserveMemBinding();
 useWebGpuFlags("GPUBufferUsage", "GPUTextureUsage");
 
-const flags = globalThis as { __gl32Contexts?: boolean; __glPlainPrograms?: boolean };
-afterEach(() => { delete flags.__gl32Contexts; delete flags.__glPlainPrograms; });
+const flags = globalThis as { __glPlainPrograms?: boolean };
+afterEach(() => { delete flags.__glPlainPrograms; });
 
 const COMPATIBILITY = 2, CORE = 1;
 const DATA = 0x4000, INDICES = 0x5000, LISTS = 0x6000, OUT = 0x300;
@@ -38,7 +38,6 @@ function newRig() {
     return { ...r, reader: new PacketReader(), vertices: [] as number[], floats, shorts, ints, extensions, error: () => r.call("glGetError"), functionOf: (name: string) => r.nameOf(r.procAddress(name)) };
 }
 function newer(profile = COMPATIBILITY) {
-    flags.__gl32Contexts = true;
     const r = newRig();
     r.makeCurrent(r.call("wglCreateContextAttribsARB", 0xdc, 0, r.ints([0x2091, 3, 0x2092, 2, 0x9126, profile, 0])));
     return r;
@@ -219,7 +218,7 @@ describe("a context of wglCreateContext with programs, behind its flag", () => {
             version: before.version, names: [...before.names, "GL_ARB_texture_cube_map", ...PROGRAMS.slice(0, 2)], limits: [4, 8192, 16, 8, 16], functions: PROGRAM_FUNCTIONS, error: before.error,
         });
         const r = plain();
-        expect(["glBindBufferARB", "glCreateShader", "glBlendColorEXT", "wglCreateContextAttribsARB"].map(name => r.procAddress(name))).toEqual([0, 0, 0, 0]);
+        expect(["glBindBufferARB", "glCreateShader", "glBlendColorEXT"].map(name => r.procAddress(name))).toEqual([0, 0, 0]);
     });
 });
 

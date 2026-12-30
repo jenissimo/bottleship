@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { openglIcdModule } from "../../src/worker/api/openglicd.api";
 import {
     CF_CLEAR_R, CI_CLEAR_MASK, CI_COPY_TEX_FLAGS, CI_COPY_TEX_ID, CI_COPY_TEX_SOURCE_ID, CI_COPY_TEX_SOURCE_IMAGE, CI_FLAGS, CI_TARGET_COMPONENTS, CI_TARGET_DEPTH_ID,
@@ -7,13 +7,11 @@ import {
 } from "../../src/worker/modules/opengl32/context";
 import type { GLPipelinePacket } from "../../src/worker/modules/opengl32/frame-data";
 import { PipelineWord } from "../../src/worker/modules/opengl32/pipeline-key";
-import { bits, COLOR, FRAMEBUFFER, newerContext, OUT, RENDERBUFFER, resetNewerContexts, RGBA, TEXTURE_2D, UNSIGNED_BYTE } from "./helpers/opengl-objects-rig";
+import { bits, COLOR, FRAMEBUFFER, newerContext, OUT, RENDERBUFFER, RGBA, TEXTURE_2D, UNSIGNED_BYTE } from "./helpers/opengl-objects-rig";
 import { openGLRig } from "./helpers/opengl-rig";
 import { preserveMemBinding } from "./helpers/scoped-process-state";
 
 preserveMemBinding();
-
-afterEach(resetNewerContexts);
 
 const READ = 0x8CA8, DRAW = 0x8CA9, DEPTH = 0x8D00, STENCIL = 0x8D20, DEPTH_STENCIL = 0x821A, CUBE_SIDE = 0x8515;
 const COMPLETE = 0x8CD5, INCOMPLETE = 0x8CD6, MISSING = 0x8CD7, NO_DRAW_BUFFER = 0x8CDB, NO_READ_BUFFER = 0x8CDC, UNSUPPORTED = 0x8CDD;

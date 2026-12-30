@@ -43,18 +43,19 @@ const integer = (r: ReturnType<typeof rig>, name: number) => {
 describe("a plain context", () => {
     // The fixture was recorded from the module before it knew any newer context; since then only state
     // that used to answer 0 was added, and GL_FOG_MODE got the initial value of the specification.
-    test("without the flag answers exactly what it always answered", () => {
+    test("without newer contexts answers exactly what it always answered", () => {
+        flags.__gl32Contexts = false;
         expect(describePlainContext(rig())).toEqual(plainContext);
     });
 
-    test("without the flag hands out no function of the driver", () => {
+    test("without newer contexts hands out no function of the driver", () => {
+        flags.__gl32Contexts = false;
         const r = rig();
         r.makeCurrent(r.call("wglCreateContext", 0xdc));
         for (const name of DRIVER_NAMES) expect([name, r.procAddress(name)]).toEqual([name, 0]);
     });
 
-    test("with the flag differs in the ways to a newer context only", () => {
-        flags.__gl32Contexts = true;
+    test("differs from that in the ways to a newer context only", () => {
         const now = describePlainContext(rig());
         const names = [...plainContext.wglExtensions[0].split(" "), "WGL_ARB_pixel_format", "WGL_ARB_create_context", "WGL_ARB_create_context_profile"].join(" ");
         const entryPoints = { ...plainContext.entryPoints, wglChoosePixelFormatARB: "wglChoosePixelFormatARB" };
@@ -78,7 +79,6 @@ test("functions of the driver have no DLL a program could load", () => {
 
 describe("wglCreateContextAttribsARB", () => {
     const answer = (...attributes: number[]) => {
-        flags.__gl32Contexts = true;
         const r = rig();
         let hglrc = 0;
         const error = lastErrorOf(() => { hglrc = create(r, ...attributes); });
@@ -112,8 +112,13 @@ describe("wglCreateContextAttribsARB", () => {
         expect(answer(FLAGS, 8)).toBe(87);
     });
 
+    test("with the flag off fails for everything above the plain context", () => {
+        flags.__gl32Contexts = false;
+        expect(answer(MAJOR, 1, MINOR, 3)).toEqual(["1.3.0", 0, 0]);
+        for (const [major, minor] of [[1, 4], [2, 0], [3, 2]]) expect(answer(MAJOR, major, MINOR, minor, PROFILE, CORE)).toBe(INVALID_VERSION);
+    });
+
     test("a context to share with has to exist", () => {
-        flags.__gl32Contexts = true;
         const r = rig();
         expect(lastErrorOf(() => { expect(r.call("wglCreateContextAttribsARB", 0xdc, 77, 0)).toBe(0); })).toBe(4317);
         const first = r.call("wglCreateContext", 0xdc);
@@ -123,7 +128,6 @@ describe("wglCreateContextAttribsARB", () => {
 
 describe("a 3.2 context", () => {
     const current = (profile: number) => {
-        flags.__gl32Contexts = true;
         const r = rig();
         r.makeCurrent(create(r, MAJOR, 3, MINOR, 2, PROFILE, profile));
         return r;
@@ -156,7 +160,6 @@ describe("a 3.2 context", () => {
     });
 
     test("lives next to a plain one: each answers for itself, and the texts of both stay valid", () => {
-        flags.__gl32Contexts = true;
         const r = rig();
         const plain = r.call("wglCreateContext", 0xdc), newer = create(r, MAJOR, 3, MINOR, 2);
         r.makeCurrent(plain);

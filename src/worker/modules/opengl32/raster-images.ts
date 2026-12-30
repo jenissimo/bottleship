@@ -7,20 +7,24 @@
 import type { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { readBits } from "./bitmap";
 import { bitsToF32 } from "./by-value";
-import { canConvert, decodePixels, isIntegerFormat, pixelError, unpackStore } from "./client-pixels";
+import { recordBlit } from "./blit-framebuffer";
+import { capabilitiesOf } from "./capabilities";
+import { decodePixels, isIntegerFormat, pixelError, unpackStore } from "./client-pixels";
 import {
-    GL_CLAMP_TO_EDGE, GL_COLOR, GL_COLOR_SUM, GL_DEPTH, GL_DEPTH_COMPONENT, GL_FILL, GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE, GL_LIGHTING, GL_NEAREST, GL_RENDER, GL_REPLACE,
-    GL_RGBA, GL_STENCIL,
+    GL_ALWAYS, GL_CLAMP_TO_EDGE, GL_COLOR, GL_COLOR_SUM, GL_DEPTH, GL_DEPTH_BUFFER_BIT, GL_DEPTH_STENCIL, GL_DEPTH_TEST, GL_FILL, GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE,
+    GL_LIGHTING, GL_NEAREST, GL_RENDER, GL_REPLACE, GL_RGBA, GL_STENCIL, GL_STENCIL_BUFFER_BIT, GL_STENCIL_TEST,
 } from "./constants";
 import {
-    CF_DEPTH_RANGE_FAR, CF_DEPTH_RANGE_NEAR, CF_ENV_COLOR0, CF_ENV_COLOR1, CF_POLYGON_OFFSET_FACTOR, CF_POLYGON_OFFSET_UNITS, CI_COMBINE0_ALPHA, CI_COMBINE0_RGB, CI_COMBINE1_ALPHA,
-    CI_COMBINE1_RGB, CI_FLAGS, CI_POLYGON_MODE, CI_TEXENV0, CI_TEXENV1, CI_TEX_ID0, CI_TEX_ID1, CI_VP_H, CI_VP_W, CI_VP_X, CI_VP_Y, COMBINER_WORD_DEFAULT, DF_CULL, VERT_FLOATS, VERT_FOG_DIST, VERT_SECONDARY_COLOR, type OpenGLContext,
+    BLIT_FROM_WINDOW, CF_DEPTH_RANGE_FAR, CF_DEPTH_RANGE_NEAR, CF_ENV_COLOR0, CF_ENV_COLOR1, CF_POLYGON_OFFSET_FACTOR, CF_POLYGON_OFFSET_UNITS, CI_COMBINE0_ALPHA, CI_COMBINE0_RGB, CI_COMBINE1_ALPHA,
+    CI_COMBINE1_RGB, CI_FLAGS, CI_POLYGON_MODE, CI_TEXENV0, CI_TEXENV1, CI_TEX_ID0, CI_TEX_ID1, CI_VP_H, CI_VP_W, CI_VP_X, CI_VP_Y, COMBINER_WORD_DEFAULT, DF_CULL, DF_DEPTH_MASK, VERT_FLOATS, VERT_FOG_DIST, VERT_SECONDARY_COLOR, type OpenGLContext,
 } from "./context";
+import { canKeep, decodeDepth, DEPTH, depthStencilOf, STENCIL } from "./depth-pixels";
 import type { GLAttachment } from "./draw-target";
-import { drawSize, readSource, recordCopy } from "./framebuffers";
+import { drawSize, readDepthSource, readSource, recordCopy, useDrawTarget } from "./framebuffers";
 import { arenaReserve, emitFinishedTriangles } from "./immediate";
 import { fail } from "./objects";
 import { stubWarn } from "./state";
+import { DEPTH_LAYOUT } from "./texel-layout";
 import { createTexture, TextureTarget, type GLTextureObject } from "./texture-object";
 
 /** Edges of a rectangle: left, bottom, right, top. By the corner of its two triangles, where x and y are. */
@@ -111,8 +115,8 @@ export function drawBitmap(ctx: OpenGLContext, args: readonly number[], bits: Ui
 
 // ---- glDrawPixels, glCopyPixels
 
-/** A name that no program gets, for the texture with the pixels of the last call. */
-const IMAGE_TEXTURE = 0x7FFFFF00;
+/** Names that no program gets, for the textures with the pixels of the last call: colours, and depth and stencil values. */
+const IMAGE_TEXTURE = 0x7FFFFF00, DEPTH_IMAGE_TEXTURE = IMAGE_TEXTURE + 1;
 /** The nearest texel of a pixel centre that lies between two of them, in pixels. */
 const TIE = 1 / 4096;
 /** Keeps the places of one call. @transient(written before every read) */
@@ -136,11 +140,11 @@ function finishImage(ctx: OpenGLContext, I: Int32Array, F: Float32Array, i: numb
     F.fill(0, f + CF_ENV_COLOR0, f + CF_ENV_COLOR0 + 4);
 }
 
-function imageTexture({ textures }: OpenGLContext): GLTextureObject {
-    let texture = textures.get(IMAGE_TEXTURE);
+function imageTexture({ textures }: OpenGLContext, name = IMAGE_TEXTURE): GLTextureObject {
+    let texture = textures.get(name);
     if (!texture) {
-        texture = Object.assign(createTexture(IMAGE_TEXTURE, TextureTarget.D2), { wrapS: GL_CLAMP_TO_EDGE, wrapT: GL_CLAMP_TO_EDGE, minFilter: GL_NEAREST, magFilter: GL_NEAREST });
-        textures.set(IMAGE_TEXTURE, texture);
+        texture = Object.assign(createTexture(name, TextureTarget.D2), { wrapS: GL_CLAMP_TO_EDGE, wrapT: GL_CLAMP_TO_EDGE, minFilter: GL_NEAREST, magFilter: GL_NEAREST });
+        textures.set(name, texture);
     }
     return texture;
 }
@@ -148,15 +152,20 @@ function imageTexture({ textures }: OpenGLContext): GLTextureObject {
 /** The first pixel whose centre is not before an edge. */
 const firstPixel = (edge: number): number => Math.ceil(edge - 0.5);
 
-/** Draws the texture with the pixels: one rectangle over the pixels whose centres the zoomed image covers. */
-function drawImage(ctx: OpenGLContext, width: number, height: number): void {
-    const { rasterPosX, rasterPosY } = ctx, wide = width * ctx.pixelZoomX, high = height * ctx.pixelZoomY;
-    const [x0, x1] = [firstPixel(rasterPosX), firstPixel(rasterPosX + wide)], [y0, y1] = [firstPixel(rasterPosY), firstPixel(rasterPosY + high)];
-    if (x0 === x1 || y0 === y1) return;
+/** Finds the edges of the pixels whose centres the zoomed image covers. False when there are none. */
+function placeImage({ rasterPosX, rasterPosY, pixelZoomX, pixelZoomY }: OpenGLContext, width: number, height: number): boolean {
+    const [x0, x1] = [firstPixel(rasterPosX), firstPixel(rasterPosX + width * pixelZoomX)], [y0, y1] = [firstPixel(rasterPosY), firstPixel(rasterPosY + height * pixelZoomY)];
     imageEdges[0] = Math.min(x0, x1);
     imageEdges[1] = Math.min(y0, y1);
     imageEdges[2] = Math.max(x0, x1);
     imageEdges[3] = Math.max(y0, y1);
+    return x0 !== x1 && y0 !== y1;
+}
+
+/** Draws the texture with the pixels: one rectangle over all of them. */
+function drawImage(ctx: OpenGLContext, width: number, height: number): void {
+    if (!placeImage(ctx, width, height)) return;
+    const { rasterPosX, rasterPosY } = ctx, wide = width * ctx.pixelZoomX, high = height * ctx.pixelZoomY;
     const base = placeRectangles(ctx, imageEdges, 1, 0, 0), out = ctx.vertArena.data, first = usesFirstUnit(ctx);
     for (let corner = 0, at = base; corner < CORNERS; corner++, at += VERT_FLOATS) {
         if (first) {
@@ -177,31 +186,72 @@ function copyPixels(ctx: OpenGLContext, source: GLAttachment | null, x: number, 
     recordCopy(ctx, source, texture, 0, true, x, y, width, height);
 }
 
+/** The colours of depth values. The depth is that of the image, which comes after them and may read what is there. */
+function finishDepthColors(ctx: OpenGLContext, I: Int32Array, F: Float32Array, i: number, f: number): void {
+    finishRectangles(ctx, I, F, i, f);
+    I[i + CI_FLAGS] &= ~DF_DEPTH_MASK;
+}
+
+/**
+ * Depth and stencil values at the raster position, out of an image or, for null, of the window. Stencil values, and depth
+ * values that come with them, only pass the scissor test and the masks. Depth values alone belong to fragments with the
+ * colour of the raster position.
+ */
+function drawDepth(ctx: OpenGLContext, parts: number, source: GLAttachment | null, x: number, y: number, width: number, height: number): void {
+    const { rasterPosX, rasterPosY, pixelZoomX, pixelZoomY, enableFlags, depthFunc, depthMask, stencilWriteMask } = ctx, target = useDrawTarget(ctx);
+    if (!target || !placeImage(ctx, width, height)) return;
+    const hasFragments = parts === DEPTH, isTested = hasFragments && enableFlags.has(GL_DEPTH_TEST), passes = !isTested || depthFunc === GL_ALWAYS;
+    const mask = (parts & DEPTH && depthMask && target.hasDepth && (isTested || !hasFragments) ? GL_DEPTH_BUFFER_BIT : 0) | (parts & STENCIL ? GL_STENCIL_BUFFER_BIT : 0);
+    if (hasFragments && passes) emitFinishedTriangles(ctx, placeRectangles(ctx, imageEdges, 1, 0, 0), CORNERS, finishDepthColors);
+    // The rectangle has one depth, so a test with those of the image cannot decide about its colours, nor the stencil test about them.
+    if (hasFragments && (enableFlags.has(GL_STENCIL_TEST) || (!passes && ctx.colorMasks !== 0))) stubWarn("depth pixels with colours behind the depth test, or with the stencil test");
+    if (!mask) return;
+    const left = rasterPosX - TIE, bottom = rasterPosY - TIE;
+    recordBlit(ctx, mask, source ? 0 : BLIT_FROM_WINDOW, [x, y, x + width, y + height, ...imageEdges], null, source, {
+        depthFunc: hasFragments ? depthFunc : GL_ALWAYS, keptStencil: ~stencilWriteMask & 0xFF, to: [left, bottom, left + width * pixelZoomX, bottom + height * pixelZoomY],
+    });
+}
+
+/** What glCopyPixels copies, by its name. */
+const COPIED_PARTS: Readonly<Record<number, number>> = { [GL_COLOR]: 0, [GL_DEPTH]: DEPTH, [GL_STENCIL]: STENCIL, [GL_DEPTH_STENCIL]: DEPTH | STENCIL };
+
 export function createRasterImageExports(ctx: OpenGLContext): Record<string, ThunkImplementation> {
     const isDrawn = (width: number, height: number): boolean => ctx.rasterPosValid && ctx.renderMode === GL_RENDER && width > 0 && height > 0;
+    /** The error of values that need a stencil buffer to go to, 0 for none. */
+    const targetError = (parts: number): number => parts & STENCIL && useDrawTarget(ctx)?.hasStencil === false ? GL_INVALID_OPERATION : 0;
     return {
         glBitmap: (_c, _m, args) => drawBitmap(ctx, args, null),
         glDrawPixels: (_c, _m, args) => {
             const width = args[0] | 0, height = args[1] | 0, format = args[2] >>> 0, type = args[3] >>> 0, address = args[4] >>> 0;
-            const error = ctx.immediateMode || isIntegerFormat(format) ? GL_INVALID_OPERATION : pixelError(ctx, format, type) || (width < 0 || height < 0 ? GL_INVALID_VALUE : 0);
+            const parts = depthStencilOf(format);
+            const error = ctx.immediateMode || isIntegerFormat(format) ? GL_INVALID_OPERATION : pixelError(ctx, format, type) || (width < 0 || height < 0 ? GL_INVALID_VALUE : 0) || targetError(parts);
             if (error) return fail(ctx, error);
-            if (!isDrawn(width, height) || !address || !canConvert(format, type)) return 0;
-            if (format === GL_DEPTH_COMPONENT) return stubWarn("glDrawPixels into the depth buffer");
-            const data = decodePixels(ctx.process.getCurrentMemory(), address, width, height, format, type, unpackStore(ctx));
-            ctx.commands.textureChanges.setImage(imageTexture(ctx), 0, { width, height, internalFormat: GL_RGBA, data });
+            if (!isDrawn(width, height) || !address || !canKeep(format, type)) return 0;
+            const memory = ctx.process.getCurrentMemory(), { textureChanges } = ctx.commands;
             ctx.frameSnapshot.texUploads++;
+            if (parts) {
+                const texture = imageTexture(ctx, DEPTH_IMAGE_TEXTURE), data = decodeDepth(memory, address, width, height, format, type, unpackStore(ctx));
+                textureChanges.setImage(texture, 0, { width, height, internalFormat: GL_DEPTH_STENCIL, layout: DEPTH_LAYOUT, data });
+                drawDepth(ctx, parts, { texture, index: 0 }, 0, 0, width, height);
+                return 0;
+            }
+            textureChanges.setImage(imageTexture(ctx), 0, { width, height, internalFormat: GL_RGBA, data: decodePixels(memory, address, width, height, format, type, unpackStore(ctx)) });
             drawImage(ctx, width, height);
             return 0;
         },
         glCopyPixels: (_c, _m, args) => {
-            const width = args[2] | 0, height = args[3] | 0, type = args[4] >>> 0;
+            const x = args[0] | 0, y = args[1] | 0, width = args[2] | 0, height = args[3] | 0, type = args[4] >>> 0, parts = COPIED_PARTS[type];
             if (ctx.immediateMode) return fail(ctx, GL_INVALID_OPERATION);
-            if (type !== GL_COLOR && type !== GL_DEPTH && type !== GL_STENCIL) return fail(ctx, GL_INVALID_ENUM);
-            if (width < 0 || height < 0) return fail(ctx, GL_INVALID_VALUE);
-            if (type !== GL_COLOR) return stubWarn("glCopyPixels of the depth or stencil buffer");
-            const source = readSource(ctx);
+            if (parts === undefined || (type === GL_DEPTH_STENCIL && capabilitiesOf(ctx.offer).version < 30)) return fail(ctx, GL_INVALID_ENUM);
+            const error = (width < 0 || height < 0 ? GL_INVALID_VALUE : 0) || targetError(parts);
+            if (error) return fail(ctx, error);
+            const source = parts ? readDepthSource(ctx, parts) : readSource(ctx);
             if (source === undefined || !isDrawn(width, height) || !ctx.executor) return 0;
-            copyPixels(ctx, source, args[0] | 0, args[1] | 0, width, height);
+            if (parts) {
+                drawDepth(ctx, parts, source, x, y, width, height);
+                return 0;
+            }
+            copyPixels(ctx, source, x, y, width, height);
             drawImage(ctx, width, height);
             return 0;
         },
