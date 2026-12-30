@@ -141,6 +141,11 @@ export const GR_DEPTHBUFFER_ZBUFFER = 1;
 export const GR_DEPTHBUFFER_WBUFFER = 2;
 export const GR_DEPTHBUFFER_ZBUFFER_COMPARE_TO_BIAS = 3;
 export const GR_DEPTHBUFFER_WBUFFER_COMPARE_TO_BIAS = 4;
+export const isWBuffer = (mode: number): boolean =>
+    mode === GR_DEPTHBUFFER_WBUFFER || mode === GR_DEPTHBUFFER_WBUFFER_COMPARE_TO_BIAS;
+/** The level is what the buffer is compared with; it is not added to a pixel's own depth. */
+export const comparesToBias = (mode: number): boolean =>
+    mode === GR_DEPTHBUFFER_ZBUFFER_COMPARE_TO_BIAS || mode === GR_DEPTHBUFFER_WBUFFER_COMPARE_TO_BIAS;
 
 // GrCmpFnc_t (depth + alpha compare functions)
 export const GR_CMP_NEVER = 0;

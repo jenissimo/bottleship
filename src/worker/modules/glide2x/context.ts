@@ -4,6 +4,7 @@ import type { DecodedNccTable } from "../../backends/webgpu/glide/glide-texture-
 import { Legacy3DCommandStream } from "../../backends/webgpu/legacy3d/command-stream";
 import { Legacy3DFFPState } from "../../backends/webgpu/legacy3d/ffp-state";
 import type { GlideBackendExecutor } from "../../backends/webgpu/glide/glide-backend-executor";
+import type { GammaRampData } from "../../core/gamma-service";
 import type { GlidePresenter } from "./presenter";
 import type { GlideRemoteExecutor } from "./remote-executor";
 import {
@@ -235,6 +236,8 @@ export type GlideContext = {
     /** Display mode in force before a fullscreen grSstWinOpen took the screen; grSstWinClose
      *  puts it back, exactly as a real board hands the desktop mode back on shutdown. */
     modeBeforeWinOpen: { width: number; height: number; bpp: number; refreshRate: number } | null;
+    /** The desktop's gamma ramp, which the board's own output does not go through. */
+    rampBeforeWinOpen: GammaRampData | null;
     selectedSst: number;
     width: number;
     height: number;
@@ -329,8 +332,7 @@ export function createDefaultRuntimeState(): GlideRuntimeState {
         chromaKeyMode: 0,
         chromaKeyValue: 0,
         constantColorValue: 0xffffffff,
-        // CVG GLIDE_DEFAULT_GAMMA; real drivers call grGammaCorrectionValue on init.
-        gammaValue: 1.3,
+        gammaValue: 1,
         stwHint: 0,
         colorCombineDelta0: false,
         delta0Rgb: 0,
@@ -380,6 +382,7 @@ export function createGlideContext(process: Process): GlideContext {
         initialized: false,
         winOpen: false,
         modeBeforeWinOpen: null,
+        rampBeforeWinOpen: null,
         selectedSst: 0,
         width: GLIDE_DEFAULT_WIDTH,
         height: GLIDE_DEFAULT_HEIGHT,
@@ -452,7 +455,7 @@ export function applySstBoardDefaults(context: GlideContext): void {
     context.runtime.ditherMode = 1; // GR_DITHER_4x4
     context.runtime.fogMode = 0;
     context.runtime.constantColorValue = 0xffffffff;
-    context.runtime.gammaValue = 1.3;
+    context.runtime.gammaValue = 1;
     context.runtime.stwHint = 0;
     // gsst.c — grSstWinOpen leaves delta0 mode off.
     context.runtime.colorCombineDelta0 = false;

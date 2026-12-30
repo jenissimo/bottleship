@@ -167,7 +167,8 @@ export class Legacy3DCommandStream {
             ((command.depthFunction & 0x7) << 8) |
             (command.colorMaskRgb ? 1 << 11 : 0) |
             (command.colorMaskAlpha ? 1 << 12 : 0) |
-            (command.mipMapEnabled ? 1 << 13 : 0);
+            (command.mipMapEnabled ? 1 << 13 : 0) |
+            (command.depthFromW ? 1 << 14 : 0);
 
         const c = this.commandSlot();
         const a = this.commands;
@@ -177,7 +178,7 @@ export class Legacy3DCommandStream {
         a[c + CI_C] = TOPOLOGY_TO_ID[command.topology] ?? TOPOLOGY_TO_ID["triangle-list"];
         a[c + CI_D] = command.textureHandle | 0;
         a[c + CI_E] = flags;
-        a[c + CI_F] = command.alphaRef | 0;
+        a[c + CI_F] = (command.alphaRef & 0xffff) | (command.depthBias << 16);
         a[c + CI_G] = command.cullMode | 0;
         a[c + CI_H] = command.constantColor | 0;
         a[c + CI_I] = command.colorCombine | 0;
@@ -224,7 +225,9 @@ export class Legacy3DCommandStream {
             depthWriteEnabled: (flags & (1 << 3)) !== 0,
             depthFunction: (flags >>> 8) & 0x7,
             alphaTestEnabled: (flags & (1 << 4)) !== 0,
-            alphaRef: a[c + CI_F]! >>> 0,
+            depthFromW: (flags & (1 << 14)) !== 0,
+            depthBias: a[c + CI_F]! >> 16,
+            alphaRef: a[c + CI_F]! & 0xffff,
             cullMode: a[c + CI_G]! >>> 0,
             constantColor: a[c + CI_H]! >>> 0,
             clampS: (flags & (1 << 5)) !== 0,

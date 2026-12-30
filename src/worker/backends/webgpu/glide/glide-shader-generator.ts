@@ -4,13 +4,27 @@
  * Implements the Glide color/alpha combine unit, fog, alpha test (GR_CMP_*), and
  * chroma-key. The combine algebra mirrors glide-combine.ts (evalColorCombine /
  * evalAlphaCombine) arm-for-arm; that TS reference is unit-tested. Combine/fog/
- * alpha-test/chroma are all uniform-driven, so the only shader-structural variant
- * is whether a texture is bound.
+ * alpha-test/chroma are all uniform-driven; the shader-structural variants are
+ * whether a texture is bound and whether the depth of a pixel comes from w.
  */
 
 export interface GlideShaderConfig {
     useTexture: boolean;
+    depthFromW: boolean;
 }
+
+/**
+ * The board's W buffer: 4 bits of exponent and 12 of mantissa, from w = 1 (0x0000) to 65528 (0xffff).
+ * The bias is added to those 16 bits. It is written per pixel because w is not linear over the screen.
+ */
+const DEPTH_FROM_W = `
+fn depthOfW(oow: f32, bias: f32) -> f32 {
+    let w = clamp(1.0 / max(oow, 1.0e-8), 1.0, 65528.0);
+    let exponent = floor(log2(w));
+    let code = (exponent + w * ldexp(1.0, -i32(exponent)) - 1.0) * 4096.0;
+    return clamp((floor(code) + bias) / 65535.0, 0.0, 1.0);
+}
+`;
 
 export function generateGlideShader(config: GlideShaderConfig): string {
     const textureBindings = config.useTexture
@@ -20,9 +34,7 @@ export function generateGlideShader(config: GlideShaderConfig): string {
         : "";
 
     const textureSample = config.useTexture
-        ? `var texColor = textureSample(tex, texSampler, texUv);
-    // TMU gamma correction (grGammaCorrectionValue / hwcGammaRGB): pow per channel.
-    texColor = vec4f(pow(max(texColor.rgb, vec3f(0.0)), vec3f(uniforms.gammaCorrection)), texColor.a);
+        ? `let texColor = textureSample(tex, texSampler, texUv);
     // TMU chroma-key rejects matching texels before the combine unit (gglide.c / chromaKey reg).
     if (uniforms.chromaEnabled != 0u) {
         if (distance(texColor.rgb, uniforms.chromaKey.rgb) < (1.0 / 255.0)) {
@@ -44,7 +56,7 @@ struct Globals {
     fogColor: vec4f,
     colorCombine: u32,
     alphaCombine: u32,
-    gammaCorrection: f32,
+    depthBias: f32,
     _pad0: u32,
     fogTable: array<vec4f, 16>,
 };
@@ -61,7 +73,13 @@ struct VsOutput {
     @location(0) uv: vec2f,
     @location(1) oow: f32,
     @location(2) color: vec4f,
+    @location(3) depthOow: f32,
 };
+${config.depthFromW ? `
+struct FsOutput {
+    @location(0) color: vec4f,
+    @builtin(frag_depth) depth: f32,
+};` : ""}
 
 @group(0) @binding(0) var<uniform> uniforms: Globals;
 ${textureBindings}
@@ -71,11 +89,12 @@ fn vs_main(input: VsInput) -> VsOutput {
     var out: VsOutput;
     let x = (input.position.x / max(uniforms.resolution.x, 1.0)) * 2.0 - 1.0;
     let y = 1.0 - (input.position.y / max(uniforms.resolution.y, 1.0)) * 2.0;
-    let z = clamp(input.position.z, 0.0, 1.0);
+    ${config.depthFromW ? "let z = 0.0;" : "let z = clamp(input.position.z + uniforms.depthBias / 65535.0, 0.0, 1.0);"}
     out.position = vec4f(x, y, z, 1.0);
     out.uv = input.uv;
     out.oow = input.oow;
     out.color = input.color;
+    out.depthOow = input.position.z;
     return out;
 }
 
@@ -233,8 +252,9 @@ fn alphaTestPass(a: f32, refV: f32, fn_: u32) -> bool {
     }
 }
 
+${config.depthFromW ? DEPTH_FROM_W : ""}
 @fragment
-fn fs_main(in: VsOutput) -> @location(0) vec4f {
+fn fs_main(in: VsOutput) -> ${config.depthFromW ? "FsOutput" : "@location(0) vec4f"} {
     let safeOow = max(abs(in.oow), 1.0e-8);
     let texUv = (in.uv / safeOow) * uniforms.texCoordScale;
     ${textureSample}
@@ -263,7 +283,7 @@ fn fs_main(in: VsOutput) -> @location(0) vec4f {
         rgb = mix(rgb, uniforms.fogColor.rgb, fogFactor);
     }
 
-    return vec4f(rgb, a);
+    ${config.depthFromW ? "return FsOutput(vec4f(rgb, a), depthOfW(in.depthOow, uniforms.depthBias));" : "return vec4f(rgb, a);"}
 }
 `;
 }

@@ -142,7 +142,6 @@ export function registerGlideCommands(svc: HarnessService): void {
             constantColor: hex(cap.constantColor),
             alphaRef: cap.alphaRef,
             chroma: cap.chromaKeyEnabled ? hex(cap.chromaKey) : "off",
-            gamma: cap.gammaCorrection,
             lfbPixels: cap.hasLfbPixels,
             commands: cap.commands.slice(0, max).map(describeDraw),
         };

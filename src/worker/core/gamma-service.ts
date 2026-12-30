@@ -9,6 +9,7 @@
  *   - D3D8/9  IDirect3DDevice::SetGammaRamp
  *   - GDI     SetDeviceGammaRamp
  *   - wgl     wglSetDeviceGammaRamp
+ * Glide gives one number instead (grGammaCorrectionValue): applyCurve.
  *
  * This service is the single place that reads that payload from guest memory,
  * normalizes it, and pushes it to the render backend's gamma LUT — so every
@@ -65,6 +66,14 @@ class GammaService {
         this.generation++;
         this.push();
         return true;
+    }
+
+    /** The same curve for the three channels: shown = value ^ (1 / gamma). */
+    applyCurve(gamma: number): void {
+        const curve = Float32Array.from({ length: 256 }, (_, i) => (i / 255) ** (1 / gamma));
+        this.last = { red: curve, green: curve.slice(), blue: curve.slice(), isIdentity: gamma === 1 };
+        this.generation++;
+        this.push();
     }
 
     /**

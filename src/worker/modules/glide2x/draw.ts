@@ -4,10 +4,13 @@ import type { Legacy3DDrawCommand } from "../../backends/webgpu/legacy3d/types";
 import { GlideContext } from "./context";
 import { bindTexture } from "./texture";
 import {
+    comparesToBias,
     GR_CMP_ALWAYS,
+    GR_ORIGIN_LOWER_LEFT,
     GR_VERTEX_SIZE,
     GR_STWHINT_W_DIFF_TMU0,
     GR_VERTEX_X_OFFSET,
+    isWBuffer,
 } from "./constants";
 import {
     blendIsOpaque,
@@ -41,15 +44,17 @@ function dwordToFloat(value: number): number {
     return floatBitsView.getFloat32(0, true);
 }
 
-function clamp01(v: number): number {
-    if (!Number.isFinite(v)) return 0;
-    return Math.max(0, Math.min(1, v));
+/**
+ * A vertex position reaches the board as fixed point of 12 bits before the point and 4 behind it, so only
+ * its value modulo 4096 counts. Titles use that to snap vertices: they add 3 << 18 to every coordinate, which
+ * leaves a float no more than 4 bits behind the point.
+ */
+function screenCoordinate(v: number): number {
+    return v >= -2048 && v < 2048 ? v : v - 4096 * Math.floor((v + 2048) / 4096);
 }
 
 function normalizeColorComponent(v: number): number {
-    if (!Number.isFinite(v)) return 255;
-    if (v >= 0 && v <= 1.0) return (v * 255) | 0;
-    return Math.max(0, Math.min(255, v | 0));
+    return Number.isFinite(v) ? Math.max(0, Math.min(255, v | 0)) : 255;
 }
 
 function packRgba(r: number, g: number, b: number, a: number): number {
@@ -138,10 +143,11 @@ function vertexPtrAt(basePtr: number, index: number): number {
  * write-buffer path (which reads them out of the ring copy taken at call time) — two
  * copies of this would drift on whichever one someone edited, and only under load.
  */
-export function pushVertexFloats(context: GlideContext, f: Float32Array, base: number): number {
-    const x = f[base + F_X]!;
-    const y = f[base + F_Y]!;
-    const z = clamp01(f[base + F_OOZ]! / 65535.0);
+export function pushVertexFloats(context: GlideContext, f: Float32Array, base: number, wraps = true): number {
+    const x = wraps ? screenCoordinate(f[base + F_X]!) : f[base + F_X]!;
+    const up = wraps ? screenCoordinate(f[base + F_Y]!) : f[base + F_Y]!;
+    const y = context.origin === GR_ORIGIN_LOWER_LEFT ? context.height - up : up;
+    const z = isWBuffer(context.runtime.depthMode) ? f[base + F_OOW]! : f[base + F_OOZ]! / 65535;
     // tmuvtx[0].oow is only supplied when the app said so via
     // grHints(GR_HINT_STWHINT, GR_STWHINT_W_DIFF_TMU0); otherwise the field holds
     // whatever the app's vertex struct was last left with, and the vertex's own
@@ -167,9 +173,9 @@ export function pushVertexFloats(context: GlideContext, f: Float32Array, base: n
     return context.stream.pushVertex(x, y, z, u, vTex, q, color);
 }
 
-function pushVertexFromPtr(context: GlideContext, ptr: number): number {
+function pushVertexFromPtr(context: GlideContext, ptr: number, wraps = true): number {
     fillVertexFloats(ptr >>> 0, vertexFloats);
-    return pushVertexFloats(context, vertexFloats, 0);
+    return pushVertexFloats(context, vertexFloats, 0, wraps);
 }
 
 /**
@@ -183,11 +189,14 @@ function pushVertexFromPtr(context: GlideContext, ptr: number): number {
 const drawCommand: Legacy3DDrawCommand = {
     firstVertex: 0, vertexCount: 0, topology: "triangle-list", textureHandle: 0,
     useTexture: false, blendEnabled: false, depthTestEnabled: false, depthWriteEnabled: false,
-    depthFunction: 0, alphaTestEnabled: false, alphaRef: 0, cullMode: 0, constantColor: 0,
+    depthFunction: 0, depthFromW: false, depthBias: 0, alphaTestEnabled: false, alphaRef: 0, cullMode: 0, constantColor: 0,
     clampS: false, clampT: false, filterLinear: false, colorCombine: 0, alphaCombine: 0,
     blend: 0, colorMaskRgb: false, colorMaskAlpha: false, alphaTestFunc: 0, fogMode: 0,
     fogColor: 0, mipMapEnabled: false, clipX0: 0, clipY0: 0, clipX1: 0, clipY1: 0,
 };
+
+/** The vertex colour as it is. */
+const ITERATED_COLOR = packCombine({ function: 1 /*LOCAL*/, factor: 0, local: 0 /*ITERATED*/, other: 0, invert: 0 });
 
 /** The interned "<topology> vtx=" labels the diagnostics ring appends a count to. */
 const DRAW_EVENT_LABEL = {
@@ -195,6 +204,16 @@ const DRAW_EVENT_LABEL = {
     "line-list": "line-list vtx=",
     "triangle-list": "triangle-list vtx=",
 } as const;
+
+/** grClipWindow counted from the upper left corner of the screen. */
+function setClip(context: GlideContext, draw: Legacy3DDrawCommand): void {
+    const { minX, minY, maxX, maxY } = context.runtime.clipWindow;
+    const upward = context.origin === GR_ORIGIN_LOWER_LEFT;
+    draw.clipX0 = minX | 0;
+    draw.clipY0 = (upward ? context.height - maxY : minY) | 0;
+    draw.clipX1 = maxX | 0;
+    draw.clipY1 = (upward ? context.height - minY : maxY) | 0;
+}
 
 function pushDraw(
     context: GlideContext,
@@ -223,9 +242,13 @@ function pushDraw(
     draw.depthTestEnabled = context.ffpState.depthTestEnabled;
     draw.depthWriteEnabled = context.ffpState.depthWriteEnabled;
     draw.depthFunction = rt.depthFunction;
+    draw.depthFromW = isWBuffer(rt.depthMode);
+    draw.depthBias = comparesToBias(rt.depthMode) ? 0 : rt.depthBias;
     draw.alphaTestEnabled = alphaTestFunc !== GR_CMP_ALWAYS;
     draw.alphaRef = rt.alphaReference;
     draw.cullMode = forceCullDisable ? 0 : rt.cullMode;
+    // The board takes the sign of the area in its own coordinates; turning y over changed it.
+    if (draw.cullMode !== 0 && context.origin === GR_ORIGIN_LOWER_LEFT) draw.cullMode ^= 3;
     draw.constantColor = rt.constantColorValue >>> 0;
     draw.clampS = (tmu0?.clampS | 0) !== 0;
     draw.clampT = (tmu0?.clampT | 0) !== 0;
@@ -241,10 +264,7 @@ function pushDraw(
     draw.fogColor = rt.fogColor >>> 0;
     // GR_MIPMAP_DISABLE (0) means the TMU samples the largest LOD only.
     draw.mipMapEnabled = ((tmu0?.mipMapMode | 0) !== 0);
-    draw.clipX0 = rt.clipWindow.minX | 0;
-    draw.clipY0 = rt.clipWindow.minY | 0;
-    draw.clipX1 = rt.clipWindow.maxX | 0;
-    draw.clipY1 = rt.clipWindow.maxY | 0;
+    setClip(context, draw);
 
     context.stream.pushDraw(draw);
     context.frameSnapshot.drawCalls++;
@@ -261,6 +281,42 @@ function pushDraw(
     last.alphaTest = draw.alphaTestEnabled;
     last.timestamp = performance.now();
     context.diagnostics.push("draw", DRAW_EVENT_LABEL[topology], vertexCount);
+}
+
+/**
+ * grBufferClear. It writes only what grColorMask and grDepthMask let through, and only inside grClipWindow.
+ * Before the first draw of a frame a clear of the whole screen is the way the GPU begins the frame; any
+ * other clear is a rectangle in its place among the draws.
+ */
+export function clearBuffers(context: GlideContext, color: number, alpha: number, depth: number): void {
+    const rt = context.runtime, clip = rt.clipWindow, stream = context.stream;
+    if (!rt.colorMask.rgb && !rt.colorMask.alpha && !rt.depthMask) return;
+    const argb = ((alpha & 0xff) << 24 | color & 0xffffff) >>> 0;
+    const whole = clip.minX <= 0 && clip.minY <= 0 && clip.maxX >= context.width && clip.maxY >= context.height;
+    if (whole && (stream.commandCount === 0 || stream.onlyClears())) {
+        if (rt.colorMask.rgb) context.pendingClearColor = argb;
+        if (rt.depthMask) context.pendingClearDepth = depth;
+        stream.pushClear({ color: argb, depth, clearColor: rt.colorMask.rgb, clearDepth: rt.depthMask });
+        return;
+    }
+    const first = stream.getVertexCount(), z = depth / 65535;
+    const rgba = packRgba((argb >>> 16) & 0xff, (argb >>> 8) & 0xff, argb & 0xff, argb >>> 24);
+    for (const [x, y] of [[0, 0], [1, 0], [1, 1], [0, 0], [1, 1], [0, 1]] as const) {
+        stream.pushVertex(x * context.width, y * context.height, z, 0, 0, 1, rgba);
+    }
+    const draw = drawCommand;
+    draw.firstVertex = first;
+    draw.vertexCount = 6;
+    draw.topology = "triangle-list";
+    draw.useTexture = draw.blendEnabled = draw.alphaTestEnabled = draw.depthFromW = false;
+    draw.depthTestEnabled = draw.depthWriteEnabled = rt.depthMask;
+    draw.depthFunction = draw.alphaTestFunc = GR_CMP_ALWAYS;
+    draw.depthBias = draw.cullMode = draw.fogMode = 0;
+    draw.colorCombine = draw.alphaCombine = ITERATED_COLOR;
+    draw.colorMaskRgb = rt.colorMask.rgb;
+    draw.colorMaskAlpha = rt.colorMask.alpha;
+    setClip(context, draw);
+    stream.pushDraw(draw);
 }
 
 function drawIndexedPolygon(context: GlideContext, nVerts: number, indexListPtr: number, vertexListPtr: number): void {
@@ -359,9 +415,15 @@ export function createDrawExports(context: GlideContext): Record<string, ThunkIm
         "_grDrawTriangle@12": (_ctx, _mem, args) =>
             applyGrDrawTriangle(context, args[0] >>> 0, args[1] >>> 0, args[2] >>> 0, null),
 
-        // It clips to grClipWindow in software; here every draw has that window as its scissor.
-        "_guDrawTriangleWithClip@12": (_ctx, _mem, args) =>
-            applyGrDrawTriangle(context, args[0] >>> 0, args[1] >>> 0, args[2] >>> 0, null),
+        // It clips to grClipWindow before the board sees a coordinate, so none of them wraps around.
+        // Here every draw has that window as its scissor.
+        "_guDrawTriangleWithClip@12": (_ctx, _mem, args) => {
+            if (!args[0] || !args[1] || !args[2]) return 0;
+            const first = context.stream.getVertexCount();
+            for (let i = 0; i < 3; i++) pushVertexFromPtr(context, args[i]!, false);
+            pushDraw(context, "triangle-list", first, 3);
+            return 0;
+        },
 
         "_grDrawPlanarPolygon@12": (_ctx, _mem, args) => {
             drawIndexedPolygon(context, args[0] | 0, args[1] >>> 0, args[2] >>> 0);
