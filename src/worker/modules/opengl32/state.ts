@@ -32,17 +32,17 @@ import {
     GL_RENDER, GL_INVALID_OPERATION,
     GL_CLIP_PLANE0, GL_CLIP_PLANE5,
     GL_UNPACK_ALIGNMENT, GL_UNPACK_ROW_LENGTH, GL_UNPACK_SKIP_PIXELS,
-    GL_UNPACK_SKIP_ROWS, GL_PACK_ALIGNMENT, GL_BITMAP,
+    GL_UNPACK_SKIP_ROWS, GL_PACK_ALIGNMENT,
     GL_UNPACK_SWAP_BYTES, GL_UNPACK_LSB_FIRST, GL_PACK_SWAP_BYTES, GL_PACK_LSB_FIRST,
 } from "./constants";
 import { Logger, LogCategory } from "../../core/logger";
 import { isValidAddress } from "../../core/memory/address-guard";
 import { bitsToF32, bitsToF64 } from "./by-value";
 import { capabilitiesOf } from "./capabilities";
-import { canConvert, encodePixels, packStore, pixelError, pixelLayout } from "./client-pixels";
+import { encodePixels, packStore, pixelError, pixelLayout } from "./client-pixels";
 import { componentsOf } from "./draw-buffers";
 import { EVERY_OUTPUT, ofEveryOutput } from "./draw-target";
-import { depthStencilOf, encodeDepth } from "./depth-pixels";
+import { canKeep, depthStencilOf, encodeDepth } from "./depth-pixels";
 import { readDepthSource, readImage, readSource } from "./framebuffers";
 import { fail } from "./objects";
 import { setUnitCapability } from "./texture-coordinates";
@@ -609,7 +609,7 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
             if (error) return fail(ctx, error);
             const parts = depthStencilOf(format), source = parts ? readDepthSource(ctx, parts) : readSource(ctx);
             if (source === undefined) return 0;
-            if (!dst || !width || !height || !((parts && type !== GL_BITMAP) || canConvert(format, type))) return 0;
+            if (!dst || !width || !height || !canKeep(format, type)) return 0;
 
             const store = packStore(ctx), { end } = pixelLayout(width, height, format, type, store);
             const mem = ctx.process.getCurrentMemory();

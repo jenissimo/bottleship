@@ -58,6 +58,12 @@ function polygon({ call }: Guest, mode: number, ...corners: number[][]): void {
     for (const [x, y] of corners) call("glVertex2f", word(x), word(y));
     call("glEnd");
 }
+/** A block at a depth from -1 for the farthest to 1 for the nearest. */
+function polygon3({ call }: Guest, x0: number, y0: number, x1: number, y1: number, z: number): void {
+    call("glBegin", QUADS);
+    for (const [x, y] of [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]) call("glVertex3f", word(x), word(y), word(z));
+    call("glEnd");
+}
 const block = (guest: Guest, x0: number, y0: number, x1: number, y1: number): void => polygon(guest, QUADS, [x0, y0], [x1, y0], [x1, y1], [x0, y1]);
 const rasterAt = ({ call }: Guest, x: number, y: number, z = 0): unknown => call("glRasterPos3f", word(x), word(y), word(z));
 
@@ -96,7 +102,61 @@ const texel = (x: number, y: number): Color => [x * 60, y * 80, 255 - x * 40, 25
 const IMAGE = Uint8Array.from(Array.from({ length: IMAGE_WIDTH * IMAGE_HEIGHT }, (_, i) => texel(i % IMAGE_WIDTH, Math.floor(i / IMAGE_WIDTH))).flat());
 const image = ({ gl, call, store }: Guest): unknown => call("glDrawPixels", IMAGE_WIDTH, IMAGE_HEIGHT, gl.RGBA, gl.UNSIGNED_BYTE, store(IMAGE));
 /** Raster position, zoom. */
+const COPIES = [[6, 4, 1, 1], [30, 30, 3, 2.5], [60, 25, -2, -2]];
 const IMAGES = [[3, 3, 1, 1], [12.25, 3, 3, 2], [44, 12, -3, -2], [50.5, 3.75, 2.5, 1.5], [3, 30, 1.5, 5], [30.25, 40, -2.25, 3.5], [40, 60, 4, -7]];
+
+// ---- depth and stencil values
+
+const DEPTH_COMPONENT = 0x1902, STENCIL_INDEX = 0x1901, DEPTH = 0x1801, STENCIL = 0x1802, DEPTH_AND_STENCIL = 0x84F9, UNSIGNED_INT_24_8 = 0x84FA;
+const COLORS: readonly Color[] = [RED, GREEN, BLUE, YELLOW];
+/** In front of a block at depth 0.5, or behind it. */
+const isNear = (x: number, y: number): boolean => (noise(y * IMAGE_WIDTH + x) & 4) !== 0;
+const stencilAt = (x: number, y: number): number => noise(y * IMAGE_WIDTH + x + 40) & 3;
+const inImage = (value: (x: number, y: number) => number): number[] => Array.from({ length: IMAGE_WIDTH * IMAGE_HEIGHT }, (_, i) => value(i % IMAGE_WIDTH, Math.floor(i / IMAGE_WIDTH)));
+const DEPTHS = Uint32Array.from(inImage((x, y) => isNear(x, y) ? 0x40000000 : 0xC0000000)), STENCILS = Uint8Array.from(inImage((x, y) => stencilAt(x, y) | 0xF0));
+const BOTH = Uint32Array.from(inImage((x, y) => ((isNear(x, y) ? 0x400000 : 0xC00000) << 8 | stencilAt(x, y)) >>> 0));
+
+function atPlaces(guest: Guest, draw: () => void): void {
+    for (const [x, y, zoomX, zoomY] of IMAGES) {
+        rasterAt(guest, x, y);
+        guest.call("glPixelZoom", word(zoomX), word(zoomY));
+        draw();
+    }
+}
+/** The colour of a stencil value all over the window. */
+function showStencils(guest: Guest, colors: readonly Color[] = COLORS): void {
+    const { gl } = guest;
+    gl.enable(gl.STENCIL_TEST);
+    gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP);
+    colors.forEach((ink, value) => {
+        gl.stencilFunc(gl.EQUAL, value, 0xFF);
+        color(guest, ink);
+        block(guest, 0, 0, SIZE, SIZE);
+    });
+    gl.disable(gl.STENCIL_TEST);
+}
+
+const depthAndStencil: Scene = {
+    name: "depth and stencil values in one number at the raster position",
+    draw(gl) {
+        const canvas = new Canvas();
+        canvas.fill(0, 0, SIZE, SIZE, RED);
+        for (const [x, y, zoomX, zoomY] of IMAGES) canvas.image(x, y, zoomX, zoomY, IMAGE_WIDTH, IMAGE_HEIGHT, (column, row) => isNear(column, row) ? BACKGROUND : COLORS[stencilAt(column, row)]);
+        canvas.show(gl);
+    },
+    guest(guest) {
+        const { gl, call, store } = guest;
+        windowCoordinates(guest);
+        gl.clear(gl.STENCIL_BUFFER_BIT);
+        // These values pass every test but that of the scissor.
+        gl.enable(gl.DEPTH_TEST);
+        gl.depthFunc(gl.NEVER);
+        atPlaces(guest, () => call("glDrawPixels", IMAGE_WIDTH, IMAGE_HEIGHT, DEPTH_AND_STENCIL, UNSIGNED_INT_24_8, store(BOTH)));
+        gl.depthFunc(gl.LESS);
+        gl.depthMask(false);
+        showStencils(guest);
+    },
+};
 
 // ---- stipple
 
@@ -288,7 +348,7 @@ export const WINDOW_PIXELS: readonly Scene[] = [
     }),
     ...scene("copies of the window onto itself", canvas => {
         canvas.image(2, 2, 2, 2, IMAGE_WIDTH, IMAGE_HEIGHT, texel);
-        for (const [x, y, zoomX, zoomY] of [[6, 4, 1, 1], [30, 30, 3, 2.5], [60, 25, -2, -2]]) {
+        for (const [x, y, zoomX, zoomY] of COPIES) {
             const before = canvas.pixels.slice();
             canvas.image(x, y, zoomX, zoomY, 12, 9, (column, row) => [...before.subarray(((row + 2) * SIZE + column + 2) * 4, ((row + 2) * SIZE + column + 3) * 4)]);
         }
@@ -296,12 +356,94 @@ export const WINDOW_PIXELS: readonly Scene[] = [
         guest.call("glPixelZoom", word(2), word(2));
         rasterAt(guest, 2, 2);
         image(guest);
-        for (const [x, y, zoomX, zoomY] of [[6, 4, 1, 1], [30, 30, 3, 2.5], [60, 25, -2, -2]]) {
+        for (const [x, y, zoomX, zoomY] of COPIES) {
             guest.call("glPixelZoom", word(zoomX), word(zoomY));
             rasterAt(guest, x, y);
             guest.call("glCopyPixels", 2, 2, 12, 9, COLOR);
         }
     }),
+    ...scene("depth values with the colour of the raster position", canvas => {
+        canvas.fill(0, 0, SIZE, SIZE, GREEN);
+        for (const [x, y, zoomX, zoomY] of IMAGES) canvas.image(x, y, zoomX, zoomY, IMAGE_WIDTH, IMAGE_HEIGHT, (column, row) => isNear(column, row) ? RED : GREEN);
+    }, guest => {
+        const { gl, call, store } = guest;
+        gl.enable(gl.DEPTH_TEST);
+        gl.depthFunc(gl.ALWAYS);
+        color(guest, RED);
+        atPlaces(guest, () => call("glDrawPixels", IMAGE_WIDTH, IMAGE_HEIGHT, DEPTH_COMPONENT, gl.UNSIGNED_INT, store(DEPTHS)));
+        gl.depthFunc(gl.LESS);
+        color(guest, GREEN);
+        block(guest, 0, 0, SIZE, SIZE);
+    }),
+    ...scene("depth values behind the depth test, the mask and the scissor", canvas => {
+        canvas.fill(0, 0, SIZE, SIZE, GREEN);
+        canvas.fill(0, 0, 32, SIZE, BACKGROUND);
+        canvas.image(4, 4, 11, 13, IMAGE_WIDTH, IMAGE_HEIGHT, (column, row) => isNear(column, row) ? BACKGROUND : GREEN);
+        canvas.fill(0, 0, 32, SIZE, BACKGROUND);
+        canvas.fill(40, 0, SIZE, SIZE, GREEN);
+    }, guest => {
+        const { gl, call, store } = guest, draw = (): unknown => call("glDrawPixels", IMAGE_WIDTH, IMAGE_HEIGHT, DEPTH_COMPONENT, gl.UNSIGNED_INT, store(DEPTHS));
+        gl.enable(gl.DEPTH_TEST);
+        gl.colorMask(false, false, false, false);
+        // Nearer than all of the image.
+        polygon3(guest, 0, 0, 32, SIZE, 0.75);
+        gl.depthFunc(gl.LESS);
+        gl.enable(gl.SCISSOR_TEST);
+        gl.scissor(0, 0, 40, SIZE);
+        rasterAt(guest, 4, 4);
+        call("glPixelZoom", word(11), word(13));
+        draw();
+        gl.disable(gl.SCISSOR_TEST);
+        gl.depthMask(false);
+        call("glPixelZoom", word(12), word(16));
+        draw();
+        gl.depthMask(true);
+        gl.colorMask(true, true, true, true);
+        color(guest, GREEN);
+        block(guest, 0, 0, SIZE, SIZE);
+    }),
+    ...scene("stencil values under a mask", canvas => {
+        canvas.fill(0, 0, SIZE, SIZE, YELLOW);
+        for (const [x, y, zoomX, zoomY] of IMAGES) canvas.image(x, y, zoomX, zoomY, IMAGE_WIDTH, IMAGE_HEIGHT, (column, row) => COLORS[stencilAt(column, row)]);
+    }, guest => {
+        const { gl, call, store } = guest;
+        gl.clearStencil(3);
+        gl.clear(gl.STENCIL_BUFFER_BIT);
+        gl.stencilMask(0x0F);
+        atPlaces(guest, () => call("glDrawPixels", IMAGE_WIDTH, IMAGE_HEIGHT, STENCIL_INDEX, gl.UNSIGNED_BYTE, store(STENCILS)));
+        gl.stencilMask(0xFF);
+        showStencils(guest);
+    }),
+    ...scene("copies of depth and stencil values onto themselves", canvas => {
+        const values = new Canvas(), copied = (place: readonly number[]): void => {
+            const before = values.pixels.slice();
+            values.image(place[0], place[1], place[2], place[3], 12, 9, (column, row) => [...before.subarray(((row + 2) * SIZE + column + 2) * 4, ((row + 2) * SIZE + column + 3) * 4)]);
+        };
+        values.fill(0, 0, SIZE, SIZE, RED);
+        values.image(2, 2, 2, 2, IMAGE_WIDTH, IMAGE_HEIGHT, (column, row) => isNear(column, row) ? BACKGROUND : COLORS[stencilAt(column, row)]);
+        for (const place of COPIES) copied(place);
+        canvas.pixels.set(values.pixels);
+    }, guest => {
+        const { gl, call, store } = guest;
+        gl.clear(gl.STENCIL_BUFFER_BIT);
+        gl.enable(gl.DEPTH_TEST);
+        gl.depthFunc(gl.ALWAYS);
+        gl.colorMask(false, false, false, false);
+        call("glPixelZoom", word(2), word(2));
+        rasterAt(guest, 2, 2);
+        call("glDrawPixels", IMAGE_WIDTH, IMAGE_HEIGHT, DEPTH_COMPONENT, gl.UNSIGNED_INT, store(DEPTHS));
+        call("glDrawPixels", IMAGE_WIDTH, IMAGE_HEIGHT, STENCIL_INDEX, gl.UNSIGNED_BYTE, store(STENCILS.map(value => value & 3)));
+        for (const [x, y, zoomX, zoomY] of COPIES) {
+            call("glPixelZoom", word(zoomX), word(zoomY));
+            rasterAt(guest, x, y);
+            for (const part of [DEPTH, STENCIL]) call("glCopyPixels", 2, 2, 12, 9, part);
+        }
+        gl.colorMask(true, true, true, true);
+        gl.depthFunc(gl.LESS);
+        gl.depthMask(false);
+        showStencils(guest);
+    }),
+    depthAndStencil,
     ...scene("stippled polygons, and lines and outlines without the pattern", canvas => {
         canvas.fill(0, 0, 40, 40, RED, inPattern(1));
         canvas.fill(3, 41, 37, 60, GREEN, inPattern(1));

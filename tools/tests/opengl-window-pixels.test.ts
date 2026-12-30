@@ -2,7 +2,7 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { System } from "../../src/worker/core/system";
 import {
-    CF_DEPTH_RANGE_FAR, CF_DEPTH_RANGE_NEAR, CI_COPY_TEX_ID, CI_FLAGS, CI_POLYGON_MODE, CI_TEXENV0, CI_TEXENV1, CI_TEX_ID0, CI_TEX_ID1, CI_TYPE, CI_VERT_COUNT, CI_VERT_OFFSET, CI_VP_W, CI_VP_X, CMD_F32,
+    BLIT_FROM_WINDOW, CI_BLIT_DEPTH_FUNC, CI_BLIT_FLAGS, CI_BLIT_KEPT_STENCIL, CI_BLIT_MASK, CF_DEPTH_RANGE_FAR, CF_DEPTH_RANGE_NEAR, CI_COPY_TEX_ID, CI_FLAGS, CI_POLYGON_MODE, CI_TEXENV0, CI_TEXENV1, CI_TEX_ID0, CI_TEX_ID1, CI_TYPE, CI_VERT_COUNT, CI_VERT_OFFSET, CI_VP_W, CI_VP_X, CMD_F32,
     CMD_I32, DF_CULL, DF_POLYGON_STIPPLE, GLDrawCommandType, VERT_FLOATS,
 } from "../../src/worker/modules/opengl32/context";
 import { guestDrawableSize } from "../../src/worker/modules/opengl32/drawable";
@@ -155,6 +155,68 @@ describe("images at the raster position", () => {
             r.call("glCopyPixels", ...args);
             expect(r.call("glGetError")).toBe(error);
         }
+    });
+});
+
+describe("depth and stencil values at the raster position", () => {
+    const DEPTH = 0x1902, STENCIL = 0x1901, BOTH = 0x84F9, PACKED = 0x84FA, UINT = 0x1405, DEPTH_BIT = 0x100, STENCIL_BIT = 0x400, GL_LESS = 0x201, GL_ALWAYS = 0x207, DEPTH_TEST = 0x0B71;
+    const { DRAW, BLIT } = GLDrawCommandType;
+    function setup() {
+        const r = rig(), ctx = r.context();
+        ctx.executor = {} as never;
+        new Uint32Array(r.mem.buffer, DATA, 2).set([0x123456FF, 0xFFFFFFFF]);
+        const blits = (): number[][] => Array.from({ length: ctx.commands.count }, (_, c) => ctx.commands.i32.subarray(c * CMD_I32, (c + 1) * CMD_I32)).filter(I => I[CI_TYPE] === BLIT)
+            .map(I => [I[CI_BLIT_MASK], I[CI_BLIT_DEPTH_FUNC], I[CI_BLIT_KEPT_STENCIL], I[CI_BLIT_FLAGS] & BLIT_FROM_WINDOW]);
+        const types = (): number[] => Array.from({ length: ctx.commands.count }, (_, c) => ctx.commands.typeAt(c)).filter(type => type === DRAW || type === BLIT);
+        return { ...r, r, ctx, blits, types, draw: (format: number, type = UINT) => r.call("glDrawPixels", 1, 1, format, type, DATA) };
+    }
+
+    test("are fragments when they are depth values alone", () => {
+        const { r, ctx, draw, blits, types } = setup();
+        // Without the test the depth buffer stays as it is.
+        draw(DEPTH);
+        expect(types()).toEqual([DRAW]);
+        r.call("glEnable", DEPTH_TEST);
+        r.call("glDepthFunc", GL_ALWAYS);
+        draw(DEPTH);
+        expect([types(), blits()]).toEqual([[DRAW, DRAW, BLIT], [[DEPTH_BIT, GL_ALWAYS, 0, 0]]]);
+        r.call("glDepthFunc", GL_LESS);
+        r.call("glColorMask", 0, 0, 0, 0);
+        draw(DEPTH);
+        expect([types().at(-1), blits()[1]]).toEqual([BLIT, [DEPTH_BIT, GL_LESS, 0, 0]]);
+        r.call("glDepthMask", 0);
+        draw(DEPTH);
+        expect([types().length, r.call("glGetError")]).toEqual([4, 0]);
+        expect([...ctx.textures.values()].flatMap(texture => texture.images).map(image => image && new Uint32Array(image.data!.slice().buffer)[0] >>> 8)).toEqual([0x123457]);
+    });
+
+    test("are only masked when stencil values are among them", () => {
+        const { r, draw, blits, types } = setup();
+        r.call("glEnable", DEPTH_TEST);
+        r.call("glStencilMask", 0x0F);
+        draw(STENCIL);
+        r.call("glCopyPixels", 0, 0, 4, 4, 0x1801);
+        r.call("glCopyPixels", 0, 0, 4, 4, 0x1802);
+        expect(blits()).toEqual([[STENCIL_BIT, GL_ALWAYS, 0xF0, 0], [DEPTH_BIT, GL_LESS, 0xF0, BLIT_FROM_WINDOW], [STENCIL_BIT, GL_ALWAYS, 0xF0, BLIT_FROM_WINDOW]]);
+        expect([types(), r.call("glGetError")]).toEqual([[BLIT, BLIT, BLIT], 0]);
+        // A plain context has no formats with both.
+        for (const call of [() => draw(BOTH, PACKED), () => r.call("glCopyPixels", 0, 0, 4, 4, BOTH)]) {
+            call();
+            expect(r.call("glGetError")).toBe(GL_INVALID_ENUM);
+        }
+        expect(types().length).toBe(3);
+    });
+
+    test("are kept in a list", () => {
+        const { r, blits } = setup();
+        r.call("glNewList", 3, GL_COMPILE);
+        r.call("glDrawPixels", 2, 1, STENCIL, UINT, DATA);
+        r.call("glEndList");
+        r.mem.fill(0, DATA, DATA + 8);
+        expect(blits()).toEqual([]);
+        r.call("glCallList", 3);
+        expect([blits(), r.call("glGetError")]).toEqual([[[STENCIL_BIT, GL_ALWAYS, 0, 0]], 0]);
+        expect([...r.context().textures.values()].flatMap(texture => texture.images).map(image => image && [...image.data!].filter((_, i) => (i & 3) === 0))).toEqual([[0xFF, 0xFF]]);
     });
 });
 
