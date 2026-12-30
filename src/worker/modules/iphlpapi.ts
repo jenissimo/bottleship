@@ -145,6 +145,7 @@ export function encodeInterfaceInfo(topology:VirtualNetworkTopology):Uint8Array|
     return bytes;
 }
 
+/** @transient(only read, always zero) */
 const ZERO_BLOCK=new Uint8Array(65536);
 /** Longest readable/writable prefix; permission changes inside a coarse region remain visible. */
 function accessiblePrefix(mem:Uint8Array,address:number,length:number,perms:"r"|"rw"):number{
