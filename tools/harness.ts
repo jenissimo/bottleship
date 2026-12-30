@@ -18,6 +18,7 @@
  *   bun tools/harness.ts audiocapture [sec] [out.wav]  record the final audio mix to a WAV
  *   bun tools/harness.ts processors <bundle>  is the game faster with two guest processors?
  *   bun tools/harness.ts shaders [out.bin]    the shaders of the running game, for its bundle
+ *   bun tools/harness.ts hot-code [out.bin]   what the running game spends its time in, for its bundle
  *
  * Scripts import the fluent builder from here:
  *     import { harness } from "../tools/harness";
@@ -811,6 +812,17 @@ async function cmdShaders(out = artifact("logs/shaders.bin")): Promise<void> {
     console.log(`${title}: ${describeShaderList(list)}\n  bun tools/wgb.ts shaders <bundle.wgb> "${out}"`);
 }
 
+/** hot-code [out.bin] — what a bundle can carry so that weak machines need not find it out: see docs/bundles.md. */
+async function cmdHotCode(out = artifact("logs/hot-code.bin")): Promise<void> {
+    const result = await execViaCdp([{ cmd: "hotCode", args: [] } as HarnessStep]);
+    const { program, list } = result.steps?.[0]?.result as { program: string | null; list: string | null };
+    if (!list) throw new Error(program ? "nothing recorded yet: play on, longer when the game hardly loads the processor" : "no game is running, or this machine does not record");
+    const { decodeHotLists } = await import("../src/worker/wwt/hot-list"), { describeHotList } = await import("./internal/bundle-hot-code");
+    const bytes = new Uint8Array(Buffer.from(list, "base64"));
+    await Bun.write(out, bytes);
+    console.log(`${describeHotList(decodeHotLists(bytes)!.get(program!)!)}\n  bun tools/wgb.ts hot-code <bundle.wgb> "${out}"`);
+}
+
 /** crashes [minutes] — Chrome's own crash dumps for this profile, newest last.
  *  A renderer crash is invisible from inside the tooling (the page target survives, the
  *  workers vanish, nothing is logged), so "the worker died silently" is what it looks like
@@ -1053,6 +1065,7 @@ async function main(): Promise<void> {
         case "workers": await cmdWorkers(rest); break;
         case "processors": await compareProcessors(rest, harness); break;
         case "shaders": await cmdShaders(rest[0]); break;
+        case "hot-code": await cmdHotCode(rest[0]); break;
         case "crashes": await cmdCrashes(rest); break;
         case "reload": await cmdReload(); break;
         case "console": await cmdConsole(rest); break;

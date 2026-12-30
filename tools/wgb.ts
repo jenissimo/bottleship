@@ -19,6 +19,7 @@
  *   bun tools/wgb.ts patch-manifest <archive.wgb> <json-path> <value> — set a single JSON path
  *   bun tools/wgb.ts processors <archive.wgb>                      — was the game made for several processors?
  *   bun tools/wgb.ts shaders  <archive.wgb> [[--replace] list.bin...] — what shaders it brings; add lists from `harness.ts shaders`
+ *   bun tools/wgb.ts hot-code <archive.wgb> [[--replace] list.bin...] — what its programs spend their time in; add lists from `harness.ts hot-code`
  *
  * WGB files are uncompressed (Store-only) ZIP archives.
  *
@@ -558,7 +559,8 @@ Usage:
   bun tools/wgb.ts set-manifest  <archive.wgb> <manifest.json>
   bun tools/wgb.ts patch-manifest <archive.wgb> <json.path> <value>
   bun tools/wgb.ts processors    <archive.wgb>                    — was the game made for several processors?
-  bun tools/wgb.ts shaders       <archive.wgb> [[--replace] list.bin...] — what shaders it brings; add recorded lists, or take them instead`;
+  bun tools/wgb.ts shaders       <archive.wgb> [[--replace] list.bin...] — what shaders it brings; add recorded lists, or take them instead
+  bun tools/wgb.ts hot-code      <archive.wgb> [[--replace] list.bin...] — the same for what its programs spend their time in`;
 
 const cmd = process.argv[2];
 const args = process.argv.slice(3);
@@ -632,11 +634,12 @@ switch (cmd) {
         if (!args[0]) { console.error("Usage: wgb.ts processors <archive>"); process.exit(1); }
         await printProcessorAdvice(args[0]);
         break;
-    case "shaders": {
+    case "shaders":
+    case "hot-code": {
         const lists = args.slice(1).filter((arg) => arg !== "--replace"), replace = args.includes("--replace");
-        if (!args[0] || (replace && !lists.length)) { console.error("Usage: wgb.ts shaders <archive> [[--replace] list.bin...]"); process.exit(1); }
-        const { bundleShaders } = await import("./internal/bundle-shaders");
-        await bundleShaders(args[0], lists, replace, (entry, log) => writeOverride(args[0]!, entry, Buffer.from(log), undefined, "Wrote"));
+        if (!args[0] || (replace && !lists.length)) { console.error(`Usage: wgb.ts ${cmd} <archive> [[--replace] list.bin...]`); process.exit(1); }
+        const add = cmd === "shaders" ? (await import("./internal/bundle-shaders")).bundleShaders : (await import("./internal/bundle-hot-code")).bundleHotCode;
+        await add(args[0], lists, replace, (entry, bytes) => writeOverride(args[0]!, entry, Buffer.from(bytes), undefined, "Wrote"));
         break;
     }
     case "set-manifest":
