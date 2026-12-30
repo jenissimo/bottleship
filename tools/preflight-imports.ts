@@ -7,17 +7,10 @@
  * calls one; an unknown C++ variable fails the whole PE load. Found one boot at a time,
  * that is a reload per name; found here, it is one pass over the bundle.
  *
- * "Bindable" is decided by replaying APIRegistry.getArgCount's resolution chain
- * against the same two sources it reads — `*.api.ts` descriptors and the generated
- * win32 reference. Replaying it matters: the chain ends in parsing `@N` off the
- * decorated import name, so a table that lists only `AIL_open_filter` still binds
- * `_AIL_open_filter@8`, and a preflight that merely diffed name sets would report
- * dozens of failures that never happen. Keep `resolveArity` in step with
- * `src/worker/core/api-registry.ts` — the registry cannot be imported here (it
- * resolves its descriptors through Vite's `import.meta.glob`).
- *
- * DLLs we have no HLE module for are skipped: those load from the VFS as real code,
- * so their imports are the guest's problem, not ours.
+ * What answers an import is the loader's own decision (loader-bindings.ts): one of our
+ * modules, or the file of the bundle, which the game brings for a DLL that ours does not
+ * cover. Such a file runs as real code, so its imports are the guest's problem and not
+ * ours, and those that it has itself are looked at like any other.
  *
  * TWO DIFFERENT QUESTIONS, reported separately — conflating them is what made a clean
  * preflight read as "this bundle will not log a single Unimplemented":
@@ -53,11 +46,10 @@ import { readdirSync, readFileSync, statSync, openSync, readSync, closeSync } fr
 import { join, resolve, basename, extname } from "path";
 import { spawnSync } from "child_process";
 import { parsePeImports, isPeImage } from "../packages/formats/src/pe";
-import { resolveThunkedDllAlias } from "../src/worker/core/dll-aliases";
 import { trapsUnknownImport } from "../src/worker/core/pe-import-binding";
 import { ApiCoverageIndex } from "../src/worker/tools/api-coverage";
+import { LoaderBindings } from "./loader-bindings";
 import { moduleExports, type ModuleExports } from "./module-exports";
-import { deriveStackCleanupFromMangledName } from "../src/worker/core/thunking/msvc-mangling";
 
 const REPO = resolve(import.meta.dir, "..");
 
@@ -85,97 +77,16 @@ interface Unimplemented {
     otherForms: string[];
 }
 
-interface ArityTables {
-    /** dll -> exact export names, lowercased exactly as the descriptor spells them. */
-    byDll: Map<string, Set<string>>;
-    /** What the modules say themselves. The loader points an import straight at a variable. */
-    runtime: ModuleExports;
-}
-
-/** Names the thunk generator can size, per HLE module. */
-async function loadKnownNames(): Promise<ArityTables> {
-    const runtime = await moduleExports(), known = new Map<string, Set<string>>();
-    const add = (mod: string, name: string) => {
-        const key = mod.toLowerCase();
-        let set = known.get(key);
-        if (!set) known.set(key, (set = new Set()));
-        set.add(name.toLowerCase());
-    };
-    for (const [mod, functions] of runtime.declared) for (const fn of functions) {
-        add(mod, fn.name);
-        // The import table exposes an import by ordinal as `ord_N`.
-        if (fn.ordinal !== undefined) add(mod, `ord_${fn.ordinal}`);
-    }
-
-    for (const file of walk(join(REPO, "tools", "reference", "win32"))) {
-        if (!file.endsWith(".json")) continue;
-        const doc = JSON.parse(readFileSync(file, "utf8"));
-        const mod = String(doc.module ?? basename(join(file, ".."))).toLowerCase();
-        for (const fn of doc.functions ?? []) {
-            // Reference names carry the stdcall decoration (_Foo@8); the import table does not.
-            add(mod, String(fn.name).replace(/^_/, "").replace(/@\d+$/, ""));
-        }
-    }
-    return { byDll: known, runtime };
-}
-
-/**
- * Mirror of APIRegistry.getArgCount: true when the generator could size this import.
- * The step numbering follows that function so the two stay comparable.
- */
-function isBindable(tables: ArityTables, dll: string, name: string): boolean {
-    // The loader derives cleanup straight from MSVC C++ mangling (it encodes the
-    // convention and the parameter list), so a mangled name needs no table at all.
-    // Case-sensitive — the mangling is, and `func` below is lowercased.
-    if (name.startsWith("?") && deriveStackCleanupFromMangledName(name) !== undefined) return true;
-    const func = name.toLowerCase();
-    const table = tables.byDll.get(dll);
-    const decorated = /@\d+$/.test(func);
-    // `ord_N` is a POSITION, not a name. Every fallback below asks "is this name known
-    // somewhere else" — and `ord_8` is known in a dozen modules, meaning something
-    // different in each. Only this module's own table can answer for an ordinal, which
-    // is also all the runtime consults (APIRegistry.getArgCountByOrdinal).
-    const ordinal = /^ord_\d+$/.test(func);
-
-    // 1. exact
-    if (table?.has(func)) return true;
-    if (ordinal) return false;
-    // 2. without the A/W suffix
-    if (table?.has(func.replace(/[wa]$/, ""))) return true;
-
-    if (!decorated) {
-        // 2.5 / 2.6: single-variant base-name match, also under the MSS `_` prefix.
-        // "Single" is what stops _AIL_pause_stream@4 and @8 collapsing into each other.
-        for (const candidate of [func, `_${func}`]) {
-            const variants = [...(table ?? [])].filter(n => n.replace(/@\d+$/, "") === candidate);
-            if (variants.length === 1) return true;
-        }
-    }
-
-    // 3. the same name under any other descriptor module (imprecise DLL names)
-    for (const other of tables.runtime.declared.keys()) {
-        if (other !== dll && tables.byDll.get(other)?.has(func)) return true;
-    }
-
-    // 4. the decoration itself carries the byte count
-    const at = /@(\d+)$/.exec(func);
-    if (at) {
-        const bytes = parseInt(at[1], 10);
-        if (bytes >= 0 && bytes % 4 === 0) return true;
-    }
-    return false;
-}
-
 /**
  * The forms of a decorated import that we declare when the imported one is not among them.
  * Vendors changed argument lists between releases (`_BinkSetPan@8`, later `@12`). The
  * coverage scan compares names without `@N` and would call such an import implemented.
  */
-function otherForms(tables: ArityTables, dll: string, name: string): string[] {
+function otherForms(modules: ModuleExports, dll: string, name: string): string[] {
     const func = name.toLowerCase(), base = func.replace(/@\d+$/, "");
-    const table = tables.byDll.get(dll);
-    if (base === func || !table || table.has(func)) return [];
-    return [...table].filter(n => n !== base && n.replace(/@\d+$/, "") === base);
+    const declared = modules.declared.get(dll)?.map(fn => fn.name.toLowerCase());
+    if (base === func || !declared || declared.includes(func)) return [];
+    return declared.filter(n => n !== base && n.replace(/@\d+$/, "") === base);
 }
 
 function* walk(dir: string): Generator<string> {
@@ -227,6 +138,13 @@ function* peFilesFromWgb(archive: string, queue: string[]): Generator<[string, U
         if (cat.status !== 0) continue;
         yield [basename(entry), new Uint8Array(cat.stdout)];
     }
+}
+
+/** The DLLs that the manifest of a bundle takes from the game's own files. */
+function appDirDllsOf(target: string, isArchive: boolean): string[] {
+    if (!isArchive) return [];
+    const { status, stdout } = spawnSync("bun", [join(REPO, "tools", "wgb.ts"), "cat", target, "manifest.json"], { encoding: "utf8" });
+    return status === 0 ? JSON.parse(stdout).emulator?.appDirDlls ?? [] : [];
 }
 
 /** `MZ` in the first two bytes, without reading the rest — a `.big` archive costs 2 bytes. */
@@ -321,9 +239,9 @@ async function main(): Promise<void> {
     }
     const asJson = args.includes("--json");
 
-    const tables = await loadKnownNames();
-    for (const [module, why] of tables.runtime.failures) console.error(`[preflight] WARN: ${module} did not start (${why}), its handlers are read from the source`);
-    const coverage = ApiCoverageIndex.load(REPO, tables.runtime);
+    const modules = await moduleExports();
+    for (const [module, why] of modules.failures) console.error(`[preflight] WARN: ${module} did not start (${why}), its handlers are read from the source`);
+    const coverage = ApiCoverageIndex.load(REPO, modules);
     const findings = new Map<string, Finding>();
     const unimplemented = new Map<string, Unimplemented>();
     let scanned = 0;
@@ -346,6 +264,7 @@ async function main(): Promise<void> {
         if (!extname(file)) continue;
         guestDlls.set(basename(file).toLowerCase().replace(/\.dll$/, ""), file);
     }
+    const bindings = new LoaderBindings(modules, name => guestDlls.get(name.toLowerCase()), appDirDllsOf(resolvedTarget, isArchive));
 
     for (const [name, bytes] of source) {
         if (!isPeImage(bytes)) continue;
@@ -358,26 +277,26 @@ async function main(): Promise<void> {
         scanned++;
         for (const dll of imports.dlls) {
             const importedMod = dll.dll.toLowerCase().replace(/\.dll$/, "");
-            const mod = resolveThunkedDllAlias(importedMod);
+            const functions = dll.entries.map(({ name, ordinal }) => name === undefined ? { ordinal } : { name });
+            const binding = bindings.bind(dll.dll, functions), mod = binding.dllName;
             if (onlyDll && importedMod !== onlyDll && mod !== onlyDll) continue;
-            const hasDescriptor = tables.byDll.has(mod);
             const shipped = guestDlls.get(importedMod);
-            if (!hasDescriptor && shipped !== undefined) {
+            if (!binding.isThunked && shipped !== undefined) {
                 // The runtime loads it as real code whatever its extension, so its own imports count.
                 if (isArchive && !wgbQueue.includes(shipped)) wgbQueue.push(shipped);
                 continue;
             }
-            for (const entry of dll.entries) {
+            for (const entry of functions) {
                 // The runtime exposes import-by-ordinal entries as `ord_N`; skipping
                 // them makes preflight claim a bundle is clean, then the real loader
                 // dies on the first unknown ordinal (Painkiller: oleaut32 ordinal 150).
                 const func = entry.name ?? (entry.ordinal === undefined ? undefined : `ord_${entry.ordinal}`);
-                if (!func || tables.runtime.variables.get(mod)?.has(func)) continue;
-                if (isBindable(tables, mod, func)) {
+                if (!func || bindings.isVariable(mod, func)) continue;
+                if (bindings.hasStub(binding, entry)) {
                     // Without a descriptor the name binds through the win32 reference alone:
                     // there is no HLE module at all, so the loader synthesizes a stub and
                     // nothing answers it (xinput imported by ordinal).
-                    noteUnimplemented(coverage, unimplemented, importedMod, mod, func, name, hasDescriptor ? otherForms(tables, mod, func) : []);
+                    noteUnimplemented(coverage, unimplemented, importedMod, mod, func, name, otherForms(modules, mod, func));
                     continue;
                 }
                 const key = `${importedMod}!${func}`;
@@ -385,7 +304,7 @@ async function main(): Promise<void> {
                 if (!f) {
                     findings.set(key, (f = {
                         dll: importedMod, func, importers: new Set(),
-                        trap: trapsUnknownImport(entry, mod !== importedMod),
+                        trap: trapsUnknownImport(entry, binding.aliasTarget !== null),
                     }));
                 }
                 f.importers.add(name);
