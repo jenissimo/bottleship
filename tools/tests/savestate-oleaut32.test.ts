@@ -134,6 +134,8 @@ describe("oleaut32 participant", () => {
 
     test("restored font and picture methods use existing guest tables without allocating replacements", () => {
         const a = boot();
+        a.ole.reset();
+        a.ole.recreateVTables();
         writeGuidToMem(memory, 0x13200, "bef6e002-a874-101a-8bba-00aa00300cab");
         expect(a.ole.exports.OleCreateFontIndirect!({}, memory, [0, 0x13200, 0x13300])).toBe(0);
         const font = Mem.readUint32(0x13300)!;
@@ -142,6 +144,8 @@ describe("oleaut32 participant", () => {
         const pic = Mem.readUint32(0x13304)!;
         const state = structuredClone(a.ole.captureSavestate());
         const b = boot();
+        b.ole.reset();
+        b.ole.recreateVTables();
         b.generator.restoreState(a.generator.captureState());
         const before = b.nextAllocation();
         b.ole.restoreSavestate(state);

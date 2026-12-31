@@ -17,6 +17,10 @@ export class AutomationTables {
         };
     }
 
+    reset(): void {
+        this.addresses.clear();
+    }
+
     capture(): [string, number][] {
         return [...this.addresses];
     }

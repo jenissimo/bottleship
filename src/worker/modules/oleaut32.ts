@@ -61,7 +61,7 @@ export class Oleaut32 implements IModule {
     name = "oleaut32";
     exports: Record<string, ThunkImplementation> = {};
     private process!: Process;
-    private tables = new AutomationTables();
+    private readonly tables = new AutomationTables();
     private typeLibRuntime = new TypeLibRuntime();
     private safeArray = createSafeArrayExports();
 
@@ -545,7 +545,7 @@ export class Oleaut32 implements IModule {
 
     reset(): void {
         forgetErrorInfo(this.process);
-        this.tables = new AutomationTables();
+        this.tables.reset();
         this.typeLibRuntime.reset();
         this.safeArray.reset();
     }
