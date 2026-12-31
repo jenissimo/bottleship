@@ -5,6 +5,7 @@ import { Mem } from "../../core/memory/mem-accessor";
 import { isValidAddress } from "../../core/memory/address-guard";
 import { MSSContext, SMP_DONE, SMP_PLAYING, SMP_STOPPED } from "./context";
 import { MSSStream } from "./types";
+import { withdrawEndCallbacks } from "./callbacks";
 import { System } from "../../core/system";
 import {
     getBytesPerSecond, getPlaybackLengthBytes,
@@ -231,6 +232,7 @@ export function createStreamExports(ctx: MSSContext): Record<string, ThunkImplem
             ctx.process.memory.free(streamHandle);
             ctx.streamsById.delete(stream.id);
             ctx.streams.delete(streamHandle);
+            withdrawEndCallbacks(ctx, streamHandle, ctx.streamCallbacks.get(streamHandle) ?? 0);
             ctx.streamCallbacks.delete(streamHandle);
             ctx.streamUserData.delete(streamHandle);
             Logger.log(LogCategory.SYSTEM, `MSS32: _AIL_close_stream@4: Stream closed (id=${stream.id})`);
@@ -585,13 +587,14 @@ export function createStreamExports(ctx: MSSContext): Record<string, ThunkImplem
     };
 
     // _AIL_register_stream_callback@8(stream, callback) -> previous callback.
-    // Miles calls it when an incrementally fed stream reaches the end of its source
-    // (see stream-engine's rollOver); a whole-file stream never reaches one.
+    // Miles calls it when the stream has played to its end.
     exports["_AIL_register_stream_callback@8"] = (ctxThunk, mem, args) => {
         const streamHandle = args[0];
         const callback = args[1] >>> 0;
         if (!ctx.streams.has(streamHandle)) return 0;
         const previous = ctx.streamCallbacks.get(streamHandle) ?? 0;
+        if (callback !== previous) withdrawEndCallbacks(ctx, streamHandle, previous);
+        if (callback) System.getInstance().scheduler?.ensureTimerPumpThread();
         if (callback) ctx.streamCallbacks.set(streamHandle, callback);
         else ctx.streamCallbacks.delete(streamHandle);
         Logger.log(LogCategory.SYSTEM,

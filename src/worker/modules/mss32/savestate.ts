@@ -13,7 +13,7 @@ import { decodeRawSampleImage } from "./raw-sample-cache";
 import { getBytesPerSecond, isEncodedFormat, isMp3, isOgg, MSS_SAMPLE_USER_DATA_OFFSET, MSS_SAMPLE_USER_DATA_SLOTS } from "./helpers";
 import {
     armStreamingRing, playStream, hasStreamingRing, incrementalStreamPosition, pcmRingDataBytes, pcmRingEnded, pcmRingPlayFrame,
-    resetMssRingBuffers, restorePcmRing, streamingRingBytes, streamingRingFreeBytes,
+    resetMssRingBuffers, restorePcmRing,
 } from "./playback-engine";
 import { restoreStreamingSource, refillChainRunning } from "./stream-engine";
 import { armTimerPump } from "./timer";
@@ -64,7 +64,7 @@ export const MSS_STREAM_FIELDS = {
 export const MSS_STREAM_SOURCE_FIELDS = {
     kind: 'save', fileHandle: 'save', scratch: 'save', vfsHandle: 'host', fileSize: 'save', info: 'save', blockBytes: 'save',
     framesPerBlock: 'save', dataStart: 'save', dataEnd: 'save', totalFrames: 'save', readOffset: 'derive', cursor: 'transient',
-    framesDecoded: 'derive', busy: 'transient', exhausted: 'derive', endReported: 'save', pending: 'transient',
+    framesDecoded: 'derive', busy: 'transient', exhausted: 'derive', pending: 'transient',
 } as const satisfies Record<keyof MSSStreamSource, FieldPolicy>;
 
 export const MSS_TIMER_FIELDS = {
@@ -298,14 +298,6 @@ function captureStream(ctx: MSSContext, s: MSSStream, blob?: (bytes: Uint8Array)
     const source = pickDefined(src, MSS_STREAM_SOURCE_FIELDS);
     if (hasStreamingRing(s) && s.isPlaying) {
         fields.position = incrementalStreamPosition(s);
-        const looping = s.loopCount === 0 || s.loopCount === -1;
-        if (looping && src.totalFrames > 0) {
-            const frameBytes = Math.max(1, s.channels) * 4;
-            const ringBytes = streamingRingBytes(s);
-            const buffered = ringBytes > 0 ? Math.max(0, ringBytes - streamingRingFreeBytes(s) - frameBytes) / frameBytes : 0;
-            const played = Math.max(0, src.framesDecoded - buffered);
-            if (Math.floor(src.framesDecoded / src.totalFrames) > Math.floor(played / src.totalFrames)) source.endReported = true;
-        }
     }
     return { fields, loaded: false, source, playFrame: 0, ended: false };
 }
@@ -339,7 +331,7 @@ async function restoreStream(ctx: MSSContext, st: MssStreamState, blob?: (key: s
             ...st.source, vfsHandle, readOffset: st.source.dataStart, cursor: -1, framesDecoded: 0,
             busy: false, exhausted: false, pending: null,
         };
-        restoreStreamingSource(s, s.position, st.source.endReported);
+        restoreStreamingSource(s, s.position);
         armStreamingRing(ctx, s, s.isPlaying && !s.isPaused);
     } else if (st.loaded) {
         const fs = System.getInstance().fileSystem;
@@ -482,12 +474,13 @@ export async function restoreMssSavestate(ctx: MSSContext, s: MssState, blob?: (
 
 export function registerMssSavestate(ctx: MSSContext): () => void {
     return savestateParticipants.add({
-        id: 'mss32', version: 6, order: 76, covers: ['mss32'], schema: MSS_SCHEMA as unknown as SaveValue,
+        id: 'mss32', version: 7, order: 76, covers: ['mss32'], schema: MSS_SCHEMA as unknown as SaveValue,
         // The new stream fields describe live callbacks only and never enter a snapshot.
         migrations: {
             3: { schemaHash: '1ed07c699b5ae2a7', migrate: state => state },
             4: { schemaHash: 'e800b1f2fcaa2fb0', migrate: state => state },
             5: { schemaHash: 'bbf220ec95a19b44', migrate: state => state },
+            6: { schemaHash: 'fc2743f2e59f6492', migrate: state => state },
         },
         capture: capture => {
             try {

@@ -127,8 +127,6 @@ export interface MSSStreamSource {
     busy: boolean;
     /** Source spent and not looping — the stream ends when the ring drains. */
     exhausted: boolean;
-    /** The app's stream callback has already been told about this end-of-source. */
-    endReported: boolean;
     /** Decoded tail the ring had no room for; consumed first on the next refill. */
     pending: { floats: Float32Array; at: number } | null;
 }
