@@ -14,7 +14,7 @@ import { createEffectExports, resetEffectState } from './effects';
 import { createBufferExports, resetD3DXBuffers } from './buffer';
 import { createEffectPoolExports, resetEffectPools, resetEffectPoolVtable } from './effect-pool';
 import { createShaderExports, resetShaderAsmState } from './shaders';
-import { createCompileShaderExports, resetCompileShaderState } from './compile-shader';
+import { createCompileShaderExports, assembleWithMacros, resetCompileShaderState } from './compile-shader';
 import { createConstantTableExports, resetD3DXConstantTables } from './constant-table';
 import { createTextureRequirementExports } from './texture-requirements';
 import { createSaveExports } from './save-image';
@@ -59,7 +59,7 @@ export class D3dx9 implements IModule {
         Object.assign(this.exports, createEffectExports(process, files));
         Object.assign(this.exports, createBufferExports(process));
         Object.assign(this.exports, createEffectPoolExports(process));
-        Object.assign(this.exports, createShaderExports(process, files));
+        Object.assign(this.exports, createShaderExports(process, files, assembleWithMacros));
         Object.assign(this.exports, createCompileShaderExports(process, files));
         Object.assign(this.exports, createConstantTableExports());
         Object.assign(this.exports, createTextureRequirementExports());
