@@ -25,7 +25,9 @@ const VT_R4 = 4;
 const VT_R8 = 5;
 const VT_BSTR = 8;
 const VT_BOOL = 11;
+const VT_UI1 = 17;
 const VT_UI4 = 19;
+const VT_ARRAY = 0x2000;
 const VT_BYREF = 0x4000;
 const VT_TYPEMASK = 0x0fff;
 
@@ -273,18 +275,50 @@ export class Oleaut32 implements IModule {
         // argument in both spellings, and wFlags sits between it and pvargSrc. Reading the
         // flags as the type converts the overwhelmingly common `wFlags == 0` call to VT_EMPTY,
         // and the caller then reads an empty variant as a missing value.
-        const variantChangeType = (mem: Uint8Array, dest: number, src: number, vt: number) => {
+        const variantChangeType = (ctx: Parameters<ThunkImplementation>[0], mem: Uint8Array, dest: number, src: number, vt: number) => {
             const pvargDest = dest >>> 0;
             const pvargSrc = src >>> 0;
             if (!pvargDest || !pvargSrc) return E_INVALIDARG;
             if (pvargDest + 16 > mem.length || pvargSrc + 16 > mem.length) return E_INVALIDARG;
+            const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+            const sourceType = view.getUint16(pvargSrc, true);
+            if ((vt & 0xffff) === VT_BSTR && (sourceType & ~VT_BYREF) === (VT_ARRAY | VT_UI1)) {
+                const readable = (p: number, n: number) => p !== 0 && p + n <= mem.length && isValidAddress(mem, p, n, "r");
+                let psa = view.getUint32(pvargSrc + 8, true);
+                if (sourceType & VT_BYREF) {
+                    if (!readable(psa, 4)) return E_INVALIDARG;
+                    psa = view.getUint32(psa, true);
+                }
+                if (!readable(psa, 24) || view.getUint16(psa, true) !== 1 || view.getUint32(psa + 4, true) !== 1) return E_INVALIDARG;
+                const bytes = view.getUint32(psa + 12, true);
+                const length = view.getUint32(psa + 16, true);
+                if (length && !readable(bytes, length)) return E_INVALIDARG;
+                const out = Number(sysAllocStringByteLen(ctx, mem, [length ? bytes : 0, length]));
+                if (!out) return 0x8007000e;
+                const prior = view.getUint16(pvargDest, true);
+                if (prior === (VT_ARRAY | VT_UI1)) {
+                    const oldArray = view.getUint32(pvargDest + 8, true);
+                    const hr = oldArray && !readable(oldArray, 24) ? E_INVALIDARG
+                        : Number(this.safeArray.exports["SafeArrayDestroy"]!(ctx, mem, [oldArray]));
+                    if (hr) {
+                        this.sysFreeString(out);
+                        return hr;
+                    }
+                } else if (prior === VT_BSTR) {
+                    this.sysFreeString(view.getUint32(pvargDest + 8, true));
+                }
+                mem.fill(0, pvargDest, pvargDest + 16);
+                view.setUint16(pvargDest, VT_BSTR, true);
+                view.setUint32(pvargDest + 8, out, true);
+                return S_OK;
+            }
             return this.variantChangeType(mem, pvargDest, pvargSrc, vt & VT_TYPEMASK);
         };
-        this.exports["VariantChangeType"] = (ctx, mem, args) => variantChangeType(mem, args[0], args[1], args[3]);
+        this.exports["VariantChangeType"] = (ctx, mem, args) => variantChangeType(ctx, mem, args[0], args[1], args[3]);
         // VariantChangeTypeEx(pvargDest, pvargSrc, lcid, wFlags, vt) — one more argument, and
         // the LCID only matters for locale-sensitive string conversions we do not do.
         this.exports["VariantChangeTypeEx"] = (ctx, mem, args) =>
-            variantChangeType(mem, args[0], args[1], args[4]);
+            variantChangeType(ctx, mem, args[0], args[1], args[4]);
 
         // ---- Active Object Registration ----
 
