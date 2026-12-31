@@ -1,3 +1,4 @@
+import { romAliases } from "./short-names";
 import { enterIoReadPolicy, restoreIoReadPolicy, type IoReadPolicy } from "./io-read-policy";
 import { audioUnitEnd, isRangeReadableEntry, ZipArchive, ZipEntry } from "@bottleship/formats/zip";
 import { layerStamp } from "@bottleship/formats/wgb/content-layers";
@@ -591,7 +592,38 @@ export class VirtualFileSystem {
         if (this.cdRedirect && absolute.length >= 2 && (absolute[0] === "D" || absolute[0] === "d") && absolute[1] === ":") {
             absolute = this.cdRedirect + absolute.slice(2);
         }
-        return normalizePath(absolute);
+        const full = normalizePath(absolute);
+        return full.includes("~") ? this.romPathNames(full, false) : full;
+    }
+
+    private readonly aliases = new WeakMap<RomDirNode, ReturnType<typeof romAliases>>();
+
+    /** No new aliases for writable files. Rebuild the same ROM names after restore. */
+    romPathNames(path: string, shorten: boolean): string {
+        if (!/^c:\\/i.test(path)) return path;
+        let dir = "", parent = "C:\\";
+        const output: string[] = [];
+        for (const part of path.slice(3).split("\\")) {
+            const node = this.romChildren.get(dir);
+            let name = part, display = part;
+            if (node && (shorten || part.includes("~"))) {
+                let table = this.aliases.get(node);
+                if (!table) {
+                    table = romAliases(node.names.map(n => n.slice(n.lastIndexOf("/") + 1)));
+                    this.aliases.set(node, table);
+                }
+                const alias = shorten ? table.short.get(part.toUpperCase()) : part;
+                if (alias && table.long.has(alias.toUpperCase()) &&
+                    !this.overlay?.listDirectory(parent).some(e => e.name.toUpperCase() === alias.toUpperCase())) {
+                    name = table.long.get(alias.toUpperCase())!;
+                    display = shorten ? alias : name;
+                }
+            }
+            output.push(display);
+            dir = (dir ? dir + "/" : "") + name.toLowerCase();
+            parent += name + "\\";
+        }
+        return path.slice(0, 3) + output.join("\\");
     }
 
     /** The label of the disc in D:\, reported as given; null or blank means the generic one. */
