@@ -338,7 +338,7 @@ const copyOfLevel = (data: Uint8Array): Uint8Array => {
 };
 
 export function isReadableRenderTargetFormat(format: number): boolean {
-    return format === 21 || format === 22 || format === 23 || format === 24 || format === 25 || format === 26 || format === 30;
+    return format === 21 || format === 22 || format === 23 || format === 24 || format === 25 || format === 26 || format === 30 || format === 31;
 }
 
 export function captureTexture(device: D3D9Device, ptr: number, io: Io): SavedTexture | null {

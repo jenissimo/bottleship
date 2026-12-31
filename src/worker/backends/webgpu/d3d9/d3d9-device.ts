@@ -5558,10 +5558,12 @@ export class D3D9Device {
         // their native D3D9 layouts on the CPU destination as well.
         const dstFormat = this.textures.getFormat(dstIdx);
         const dstIs32 = dstFormat === 21 || dstFormat === 22;
+        const dstIs1010102 = dstFormat === 31;
+        if (dstIs1010102 && !["rgba8unorm", "bgra8unorm", "rgba8unorm-srgb", "bgra8unorm-srgb"].includes(gpuTex.format)) return false;
         const dstIs565 = dstFormat === 23;
         const dstIs1555 = dstFormat === 24 || dstFormat === 25;
         const dstIs4444 = dstFormat === 26 || dstFormat === 30;
-        if (!dstIs32 && !dstIs565 && !dstIs1555 && !dstIs4444) {
+        if (!dstIs1010102 && !dstIs32 && !dstIs565 && !dstIs1555 && !dstIs4444) {
             Logger.warn(LogCategory.D3D9,
                 `texture readback: no conversion for D3D format ${dstFormat} — refusing rather ` +
                 `than leaving the guest to read pixels nobody wrote`);
@@ -5593,7 +5595,19 @@ export class D3D9Device {
                 this.textures.getData(dstIdx) === dstData &&
                 this.textures.getDataSerial(dstIdx) === dstSerial,
         }, (mapped, padded) => {
-            if (dstIs32) {
+            if (dstIs1010102) {
+                const out = new DataView(dstData.buffer, dstData.byteOffset, dstData.byteLength);
+                for (let y = 0; y < height; y++) {
+                    for (let x = 0; x < width; x++) {
+                        const src = y * padded + x * 4;
+                        const red = Math.round(mapped[src + rOff]! * 1023 / 255);
+                        const green = Math.round(mapped[src + 1]! * 1023 / 255);
+                        const blue = Math.round(mapped[src + bOff]! * 1023 / 255);
+                        const alpha = Math.round(mapped[src + 3]! / 85);
+                        out.setUint32(y * dstPitch + x * 4, red | (green << 10) | (blue << 20) | (alpha << 30), true);
+                    }
+                }
+            } else if (dstIs32) {
                 // D3D 32-bit [A|X]RGB is B,G,R,A little-endian.
                 for (let y = 0; y < height; y++) {
                     const srcRow = y * padded;
