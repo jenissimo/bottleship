@@ -156,6 +156,14 @@ class NamedObjectRegistry {
         return 'destroyed';
     }
 
+    /** The value has left the handle table, however often the name was open: the next object may get it. */
+    forget(handle: number): void {
+        const entry = this.byHandle.get(handle >>> 0);
+        if (!entry) return;
+        this.byKey.delete(this.keyOf(entry.kind, entry.name));
+        this.byHandle.delete(entry.handle);
+    }
+
     /** Drop all named-object bookkeeping (process teardown / reset). */
     reset(): void {
         this.byKey.clear();

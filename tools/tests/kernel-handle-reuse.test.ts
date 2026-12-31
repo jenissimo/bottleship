@@ -6,6 +6,8 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { SystemResourceProvider } from "../../src/worker/core/resources/system-resource-provider";
 import { eventSlotForKernelHandle } from "../../src/worker/core/cpu/hypercall-event-mirror";
+import { SyncObjectManager } from "../../src/worker/core/scheduler/sync-objects";
+import { namedObjects } from "../../src/worker/modules/kernel32/named-objects";
 
 const rp = SystemResourceProvider.getInstance();
 const inKernelRange = (h: number) => h >= 0x30000 && h < 0x40000 && (h & 3) === 0;
@@ -75,6 +77,19 @@ describe("kernel handle values", () => {
         for (let i = 2; i < 16384; i++) rp.registerKernelObject({ kind: "thread", id: i });
         expect(rp.registerKernelObject({ kind: "event" })).toBe(more + 4);
         expect(rp.getKernelObject(more)).toBe(inherited);
+    });
+
+    test("a name does not outlive its handle, however often it was open", () => {
+        const objects = new SyncObjectManager();
+        for (const end of [() => objects.reset(), () => rp.cleanup()]) {
+            const named = objects.createEvent(true, false);
+            namedObjects.register("event", "Game is running", named);
+            expect(namedObjects.acquire("event", "Game is running")).toBe(named);
+            end();
+            expect(namedObjects.isTaken("Game is running")).toBe(false);
+            // The object that gets the value next is closed by its first CloseHandle.
+            expect(namedObjects.releaseByHandle(named)).toBe("not-named");
+        }
     });
 
     test("a restored table goes on where the saved one stopped", () => {
