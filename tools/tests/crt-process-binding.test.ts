@@ -226,6 +226,36 @@ describe("planProcessCrt: one CRT for the whole process", () => {
     });
 });
 
+describe("a Visual C++ 7.x runtime beside the program", () => {
+    const exe = buildPe({ "MSVCR71.dll": ["malloc", "free"] });
+
+    it("is used although HLE covers every import", async () => {
+        const { choices, bound } = await boot(exe, { msvcr71: MSVCRT_FILE });
+        expect(choices.get("msvcr71")).toBe("native");
+        expect(bound(exe, "MSVCR71.dll")).toBe(false);
+    });
+
+    it("gives way to HLE when there is no copy, or only one in the system directory", async () => {
+        expect((await boot(exe, {})).bound(exe, "MSVCR71.dll")).toBe(true);
+        const deps = { ...bindingDeps({ files: { msvcr71: MSVCRT_FILE }, logs: [], warns: [] }), isUnderSystemDirectory: () => true };
+        expect(resolveImportBinding("MSVCR71.dll", [{ name: "malloc" }], deps).isThunked).toBe(true);
+    });
+
+    it("is used by a module loaded later, unless the manifest asks for HLE", async () => {
+        const late = async (mode: CrtBindingMode) => {
+            const { bindDeps } = await boot(buildPe({ "KERNEL32.dll": ["GetVersion"] }), { msvcr71: MSVCRT_FILE }, mode);
+            return resolveImportBinding("MSVCR71.dll", [{ name: "malloc" }], bindDeps).isThunked;
+        };
+        expect(await late("auto")).toBe(false);
+        expect(await late("hle")).toBe(true);
+    });
+
+    it("does not change the rule for later runtimes", async () => {
+        const vc9 = buildPe({ "MSVCR90.dll": ["malloc"] });
+        expect((await boot(vc9, { msvcr90: MSVCRT_FILE })).bound(vc9, "MSVCR90.dll")).toBe(true);
+    });
+});
+
 describe("processCrtBinding: late modules follow the decision", () => {
     it("a LoadLibrary'd module with uncovered imports stays on the HLE the process chose", async () => {
         const exe = buildPe({ "MSVCRT.dll": ["malloc"] });
