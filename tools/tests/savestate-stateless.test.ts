@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
+import { avrtModule } from "../../src/worker/api/avrt.api";
 import { dnsapiModule } from "../../src/worker/api/dnsapi.api";
 import { iphlpapiModule } from "../../src/worker/api/iphlpapi.api";
 import { mprModule } from "../../src/worker/api/mpr.api";
@@ -47,7 +48,7 @@ const MODULES: Record<string, () => Promise<object>> = {
 
 describe("stateless modules", () => {
     test("every stateless module has an instance check or supplies only declarative failure stubs", () => {
-        expect([...Object.keys(MODULES), mprModule.name, dnsapiModule.name, oleaccModule.name, winhttpModule.name, "dpnhpast"].sort()).toEqual(Object.keys(STATELESS_MODULES).sort());
+        expect([...Object.keys(MODULES), mprModule.name, avrtModule.name, dnsapiModule.name, oleaccModule.name, winhttpModule.name, "dpnhpast"].sort()).toEqual(Object.keys(STATELESS_MODULES).sort());
         expect(mprModule.functions.every(fn => fn.onUnimplemented !== undefined)).toBe(true);
     });
 
@@ -65,10 +66,10 @@ describe("stateless modules", () => {
         for (const fn of dnsapiModule.functions) expect(fn.onUnimplemented ?? fn.returnType).toBe(fn.name.startsWith("DnsQuery_") ? "win32Status" : "void");
     });
 
-    test("oleacc, winhttp and dpnhpast have no code that could keep anything", () => {
+    test("avrt, oleacc, winhttp and dpnhpast have no code that could keep anything", () => {
         expect(oleaccModule.functions.map(fn => fn.name)).toEqual(["LresultFromObject", "AccessibleObjectFromWindow", "CreateStdAccessibleObject"]);
         expect(winhttpModule.functions.map(fn => fn.name)).toEqual(["WinHttpGetIEProxyConfigForCurrentUser"]);
-        for (const name of ["oleacc", "winhttp", "dpnhpast"]) expect(existsSync(`${import.meta.dir}/../../src/worker/modules/${name}.ts`)).toBe(false);
+        for (const name of ["avrt", "oleacc", "winhttp", "dpnhpast"]) expect(existsSync(`${import.meta.dir}/../../src/worker/modules/${name}.ts`)).toBe(false);
         expect(HLE_SYSTEM_DLL_NAMES.has("dpnhpast")).toBe(true);
         expect(APIRegistry.getInstance().getModuleNames().map(name => name.toLowerCase())).not.toContain("dpnhpast");
     });
