@@ -13,7 +13,7 @@ import { toPlainGuestMemory } from "../../core/memory/guest-memory";
 import { tryConvertPixelKernel } from "../../backends/webgpu/shared/dxt-kernel";
 import { DDPF_FOURCC } from "./constants";
 import { lockCostProfiler, LP } from "./lock-cost-profiler";
-import type { DirectDrawSurfaceState } from "./com-objects";
+import type { DirectDrawSurfaceState, RenderSurface } from "./com-objects";
 import { beforeQueueWrite } from "../../backends/webgpu/shared/queue-write-guard";
 import { readTextureRegion } from "../../backends/webgpu/shared/gpu-readback";
 
@@ -1298,6 +1298,7 @@ export function convertSurfaceToRGBACpu(
                     if (pixelOffset < 0 || pixelOffset + bytesPerPixel > mem.length) continue;
                     let pixelValue = 0;
                     if (bytesPerPixel === 2) pixelValue = (mem[pixelOffset] | (mem[pixelOffset + 1] << 8)) >>> 0;
+                    else if (bytesPerPixel === 3) pixelValue = mem[pixelOffset] | (mem[pixelOffset + 1] << 8) | (mem[pixelOffset + 2] << 16);
                     else if (bytesPerPixel === 4) pixelValue = (mem[pixelOffset] | (mem[pixelOffset + 1] << 8) | (mem[pixelOffset + 2] << 16) | (mem[pixelOffset + 3] << 24)) >>> 0;
                     else pixelValue = mem[pixelOffset];
                     const pixelM = (pixelValue & ckMask) >>> 0;
@@ -1824,6 +1825,56 @@ export function createGPUTexture(
     }
 }
 
+function writeRgbaRegion(
+    queue: GPUQueue, texture: GPUTexture, dirtyData: Uint8Array,
+    x: number, y: number, w: number, h: number, bytesPerRow: number
+): void {
+    beforeQueueWrite(texture);
+    queue.writeTexture(
+        { texture, origin: { x, y, z: 0 } },
+        dirtyData as GPUAllowSharedBufferSource,
+        { bytesPerRow, rowsPerImage: h },
+        { width: w, height: h }
+    );
+}
+
+export function uploadXrgbRectangle(
+    queue: GPUQueue, texture: GPUTexture, surface: RenderSurface, src: Uint8Array,
+    srcPtr: number, palette: Uint32Array | undefined
+): number {
+    const { dirtyRegion, width, height, pitch, format } = surface;
+    if (!dirtyRegion || surface.srcColorKey || palette || surface.gpuTextureFormat !== "rgba8unorm" ||
+        texture.format !== "rgba8unorm" || texture.sampleCount !== 1 || texture.dimension !== "2d" ||
+        texture.width !== width || texture.height !== height || format.fourCC !== undefined ||
+        detectPixelFormat(format) !== PixelFormat.XRGB8888) return 0;
+    const { left, top, right, bottom } = dirtyRegion;
+    const w = right - left, h = bottom - top;
+    if (!Number.isInteger(left) || !Number.isInteger(top) || !Number.isInteger(right) || !Number.isInteger(bottom) ||
+        left < 0 || top < 0 || right > width || bottom > height || w <= 0 || h <= 0 ||
+        w * h >= width * height * 0.3 || !Number.isSafeInteger(srcPtr) || srcPtr < 0 ||
+        !Number.isSafeInteger(pitch) || pitch < width * 4 || pitch % 4 !== 0 ||
+        (src.byteOffset + srcPtr) % 4 !== 0 || srcPtr + (height - 1) * pitch + width * 4 > src.length) return 0;
+
+    const size = w * h * 4;
+    let scratch = surface.rgbaPaddedScratch;
+    if (!scratch || scratch.length < size) {
+        scratch = surface.rgbaPaddedScratch = new Uint8Array(size);
+    }
+    if (scratch.byteOffset % 4 !== 0 || scratch.buffer === src.buffer) return 0;
+    const start = src.byteOffset + srcPtr + top * pitch + left * 4;
+    const stride = pitch / 4;
+    const pixels = new Uint32Array(src.buffer, start, (h - 1) * stride + w);
+    const dst = new Uint32Array(scratch.buffer, scratch.byteOffset, w * h);
+    for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+            const bgr = pixels[y * stride + x]!;
+            dst[y * w + x] = 0xff000000 | ((bgr & 0xff) << 16) | (bgr & 0xff00) | ((bgr >>> 16) & 0xff);
+        }
+    }
+    writeRgbaRegion(queue, texture, scratch.subarray(0, size), left, top, w, h, w * 4);
+    return w * h;
+}
+
 /**
  * Upload only a dirty region of texture (partial upload optimization).
  * Used for small updates like cursor (32x32) or small sprite tiles (64x64).
@@ -1883,13 +1934,7 @@ function uploadPartialRegion(
     }
 
     const bytesPerRow = needsPadding ? alignedDirtyBPR : dirtyBPR;
-    beforeQueueWrite(texture);
-    queue.writeTexture(
-        { texture, origin: { x, y, z: 0 } },
-        dirtyData as GPUAllowSharedBufferSource,
-        { bytesPerRow, rowsPerImage: h },
-        { width: w, height: h }
-    );
+    writeRgbaRegion(queue, texture, dirtyData, x, y, w, h, bytesPerRow);
 
     Logger.verbose(LogCategory.DDRAW,
         `Partial upload: rect=({${x},${y}}-{${x + w},${y + h}}) size=${w}×${h} ` +

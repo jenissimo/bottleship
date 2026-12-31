@@ -18,6 +18,9 @@ const owner = { kind: "opengl", label: "OpenGL", logCategory: LogCategory.SYSTEM
 /** @transient(render address, unique for each executor as long as this worker exists) */
 let nextSlot = 1;
 
+/** Frames whose vertices are on their way at the same time, and how much more than it needs a small frame may hold on to. */
+const SPARE_FRAMES = 3, SPARE_FLOATS = 65536;
+
 /** A new executor has none of the objects that an earlier one had. */
 export function createOpenGLExecutor(ctx: OpenGLContext, backend: WebGPUBackend): OpenGLRemoteExecutor | OpenGLBackendExecutor {
     const executor = chooseExecutor(ctx, backend);
@@ -75,6 +78,8 @@ export class OpenGLRemoteExecutor {
     private readonly screen: PacketScreen;
     /** Versions of the textures that the renderer has. */
     private readonly textures = new Map<number, number>();
+    /** Vertex memory that the renderer has given back. */
+    private readonly spares: Float32Array[] = [];
     private tail: Promise<void> = Promise.resolve();
     private width = 0;
     private height = 0;
@@ -128,12 +133,21 @@ export class OpenGLRemoteExecutor {
         return next;
     }
 
+    /** Memory for the vertices of every frame anew would be cleared by the system and given back at once. */
+    private copyVertices(arena: Float32Array, used: number): Float32Array {
+        let memory = this.spares.pop();
+        if (!memory || memory.length < used || memory.length > used * 4 + SPARE_FLOATS) memory = new Float32Array(used + (used >> 2));
+        const vertices = memory.subarray(0, used);
+        vertices.set(arena.subarray(0, used));
+        return vertices;
+    }
+
     executeFrame(input: OpenGLFrameInput, audit?: GLWorkExecutorAudit, present = true): Promise<boolean> {
         const { commands, vertArena } = input;
         const [width, height] = this.getDrawableSize();
         const i32 = commands.i32.slice(0, commands.count * CMD_I32);
         const f32 = commands.f32.slice(0, commands.count * CMD_F32);
-        const vertices = vertArena.slice(0, input.usedVertices);
+        const vertices = this.copyVertices(vertArena, input.usedVertices ?? vertArena.length);
         const transfer: Transferable[] = [i32.buffer, f32.buffer, vertices.buffer];
         const changed: GLTextureObject[] = [], removed: number[] = [];
         const { list, bases } = commands.textureChanges;
@@ -170,6 +184,7 @@ export class OpenGLRemoteExecutor {
             count: commands.count, i32, f32, vertices, changed, removed, resetTextures,
             textureChanges, programs: input.programs && ownPacket(input.programs, transfer), queries, queryAnswers }, transfer).then(raw => {
             const reply = raw as OpenGLFrameReply;
+            if (reply.vertices && this.spares.length < SPARE_FRAMES) this.spares.push(new Float32Array(reply.vertices.buffer as ArrayBuffer));
             this.renderSpace = reply.space;
             if (reply.objectsLost) this.onObjectsLost?.();
             if (reply.texturesLost) this.onTexturesLost?.();

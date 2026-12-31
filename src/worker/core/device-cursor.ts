@@ -89,7 +89,7 @@ export function showDeviceCursor(devicePtr: number, show: boolean): boolean {
 }
 
 /** SetCursorPosition: always records the sprite position; only a hardware cursor also moves
- *  the OS pointer (warpGuestCursorTo owns the no-displacement case). */
+ *  the OS pointer. */
 export function setDeviceCursorPosition(devicePtr: number, x: number, y: number): void {
     const cursor = cursorFor(devicePtr);
     cursor.x = x;
@@ -100,8 +100,12 @@ export function setDeviceCursorPosition(devicePtr: number, x: number, y: number)
     // Warping regardless closes a loop through the app: the warp posts WM_MOUSEMOVE, the
     // app's handler reads GetCursorPos and forwards it straight back here, and the queue
     // never drains — the same position redelivered until the frame loop starves.
-    if (cursor.hardware && cursor.visible && cursor.image) warpGuestCursorTo(x, y);
-    else publishSpritePosition();
+    if (cursor.hardware && cursor.visible && cursor.image) {
+        // Nor is a pointer moved that is already there (wined3d_device_set_cursor_position returns
+        // before SetCursorPos). DXUT hands every WM_MOUSEMOVE on to this method.
+        const pointer = System.getInstance().inputManager.getMouseState();
+        if (pointer.x !== (x | 0) || pointer.y !== (y | 0)) warpGuestCursorTo(x, y);
+    } else publishSpritePosition();
 }
 
 /** Only a visible software cursor has a position of its own; otherwise the host draws at

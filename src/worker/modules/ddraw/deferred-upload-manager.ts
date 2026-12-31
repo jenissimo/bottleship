@@ -14,7 +14,7 @@
 
 import type { DirectDrawSurfaceState } from "./com-objects";
 import { isRenderSurface, isBitmapTexture } from "./com-objects";
-import { uploadToGPUTexture, resolvePalette } from "./gpu-texture-utils";
+import { uploadToGPUTexture, resolvePalette, uploadXrgbRectangle } from "./gpu-texture-utils";
 import { markGpuSyncedFromCpu } from "./surface-sync";
 import { Logger, LogCategory } from "../../core/logger";
 import { profiler } from "../../core/profiler";
@@ -72,8 +72,16 @@ export class DeferredUploadManager {
 
         profiler.start("DeferredUpload:immediate");
 
-        profiler.start("DeferredUpload:immediate:convert");
         const palette = resolvePalette(surface);
+        if (isRenderSurface(surface) && uploadXrgbRectangle(queue, surface.gpuTexture, surface, mem, surface.surfacePtr, palette)) {
+            surface.dirtyRegion = undefined;
+            markGpuSyncedFromCpu(surface);
+            this.dirtySurfaces.delete(surface);
+            profiler.end("DeferredUpload:immediate");
+            return;
+        }
+
+        profiler.start("DeferredUpload:immediate:convert");
         const rgbaData = decodeSurfaceFormatToRgba8(
             mem,
             surface.surfacePtr,
@@ -166,12 +174,27 @@ export class DeferredUploadManager {
                 continue;
             }
 
-            profiler.start("DeferredUpload:batch:convert");
             const palette = resolvePalette(surface);
             const fromCommit = committed !== undefined && committed.surface === surface;
+            const source = fromCommit ? committed.bytes : mem;
+            const offset = fromCommit ? 0 : surface.surfacePtr;
+            if (isRenderSurface(surface)) {
+                const area = uploadXrgbRectangle(queue, surface.gpuTexture, surface, source, offset, palette);
+                if (area) {
+                    surface.dirtyRegion = undefined;
+                    markGpuSyncedFromCpu(surface);
+                    totalDirtyAreaPx += area;
+                    totalBytesUploaded += area * 4;
+                    partialUploads++;
+                    uploadedCount++;
+                    continue;
+                }
+            }
+
+            profiler.start("DeferredUpload:batch:convert");
             const rgbaData = decodeSurfaceFormatToRgba8(
-                fromCommit ? committed.bytes : mem,
-                fromCommit ? 0 : surface.surfacePtr,
+                source,
+                offset,
                 surface.width,
                 surface.height,
                 surface.pitch,

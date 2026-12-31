@@ -33,6 +33,8 @@ export interface OpenGLFrameReply {
     /** Buffers or programs that the frame counted on were not there. */
     objectsLost?: boolean;
     texturesLost?: boolean;
+    /** The vertices of the packet, whose memory the next frames can use. */
+    vertices?: Float32Array;
 }
 
 type Renderer = { executor: OpenGLBackendExecutor; commands: GLCommandStream; textures: Map<number, GLTextureObject>; answers: MessagePort | null };
@@ -89,5 +91,11 @@ export async function replayOpenGLPacket(
     const submitted = executor.executeFrame({ commands, vertArena: packet.vertices, textures, programs: packet.programs, queries: packet.queries }, audit, packet.present);
     const bitmap = submitted && packet.present ? canvas?.transferToImageBitmap() ?? null : null;
     const value: OpenGLFrameReply = { submitted, bitmap, audit, space: executor.getRenderSpace(), rect: bitmap ? getPresentRect() : null, objectsLost, texturesLost };
-    return { value, transfer: bitmap ? [bitmap] : [] };
+    const transfer: Transferable[] = bitmap ? [bitmap] : [];
+    // Without a canvas this is the thread that sent the packet, and nothing was transferred.
+    if (canvas && packet.vertices.buffer instanceof ArrayBuffer) {
+        value.vertices = packet.vertices;
+        transfer.push(packet.vertices.buffer);
+    }
+    return { value, transfer };
 }

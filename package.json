@@ -5,7 +5,7 @@
   "type": "module",
   "workspaces": ["packages/*"],
   "overrides": {
-    "ws": "8.23.0"
+    "ws": "8.23.4"
   },
   "scripts": {
     "prepare": "git config core.hooksPath .githooks 2>/dev/null || true",
