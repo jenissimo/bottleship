@@ -5,7 +5,7 @@ import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { MemoryManager } from "../../src/worker/core/process";
 import { ModuleRegistry } from "../../src/worker/core/module-registry";
 import { System } from "../../src/worker/core/system";
-import { exports as api, resetHeapSlab, __virtualQueryFastPathForTests } from "../../src/worker/modules/kernel32/memory";
+import { IntervalMap, exports as api, resetHeapSlab, __virtualQueryFastPathForTests } from "../../src/worker/modules/kernel32/memory";
 import { MEM_HEAP_BASE } from "../../src/worker/core/cpu/emulator-config";
 import { preserveMemBinding } from "./helpers/scoped-process-state";
 
@@ -191,4 +191,53 @@ describe("Win32 logical virtual memory lifetime", () => {
         expect(query(base)[5]).toBe(RO);
         expect(view.getUint32(output, true)).toBe(0xdeadbeef);
     });
+});
+
+test("repeated page commitments in a gap stop walking the range map", () => {
+    const ranges = new IntervalMap();
+    const base = 0x30000000;
+    for (let i = 0; i < 128; i++) ranges.addRange(base + 4 * PAGE * i, 3 * PAGE);
+    const entries = ranges["map"];
+    const walk = entries[Symbol.iterator].bind(entries);
+    let walks = 0;
+    entries[Symbol.iterator] = () => { walks++; return walk(); };
+    for (let i = 0; i < 32; i++) ranges.removeRange(base + 3 * PAGE, PAGE);
+    const before = walks;
+    for (let i = 0; i < 128; i++) ranges.removeRange(base + (4 * i + 3) * PAGE, PAGE);
+    expect(walks).toBe(before);
+    expect(ranges.size).toBe(128);
+    ranges.removeRange(base + PAGE, PAGE);
+    expect(ranges.get(base)).toBe(PAGE);
+    expect(ranges.get(base + 2 * PAGE)).toBe(PAGE);
+    ranges.addRange(base + PAGE, PAGE);
+    expect(ranges.get(base)).toBe(3 * PAGE);
+    ranges.removeRange(base - PAGE, 6 * PAGE);
+    expect(ranges.has(base)).toBe(false);
+    expect(ranges.get(base + 5 * PAGE)).toBe(2 * PAGE);
+    ranges.clear();
+    ranges.set(0xffffd000, 3 * PAGE);
+    ranges.removeRange(0xfffff000, PAGE);
+    expect(ranges.get(0xffffd000)).toBe(2 * PAGE);
+});
+
+test("indexed removals agree with a page model through changes and reuse", () => {
+    const ranges = new IntervalMap();
+    const pages = new Uint8Array(512);
+    const base = 0xffe00000;
+    let seed = 1423;
+    const random = () => seed = Math.imul(seed, 1664525) + 1013904223 >>> 0;
+    for (let round = 0; round < 160; round++) {
+        const first = random() % 510;
+        const end = Math.min(512, first + 1 + random() % 6);
+        ranges.addRange(base + first * PAGE, (end - first) * PAGE);
+        pages.fill(1, first, end);
+        for (let i = 0; i < 12; i++) ranges.removeRange(0x20000000 + i * PAGE, PAGE);
+        const cut = random() % 512;
+        const stop = Math.min(512, cut + 1 + random() % 4);
+        ranges.removeRange(base + cut * PAGE, (stop - cut) * PAGE);
+        pages.fill(0, cut, stop);
+        const actual = new Uint8Array(512);
+        for (const [b, size] of ranges) actual.fill(1, (b - base) / PAGE, (b - base + size) / PAGE);
+        expect(actual).toEqual(pages);
+    }
 });
