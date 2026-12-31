@@ -3,6 +3,8 @@ import { System } from '../../src/worker/core/system';
 import { Mem } from '../../src/worker/core/memory/mem-accessor';
 import { resetUser32Classes } from '../../src/worker/modules/user32/class';
 import { createWindowExports } from '../../src/worker/modules/user32/window';
+import { subclass } from '../../src/worker/modules/user32/window-guest';
+import type { WindowInfo } from '../../src/worker/modules/user32/shared-state';
 import { exports32 } from '../../src/worker/winapi/guest32';
 import { CLASS_EXPORTS } from '../../src/worker/winapi/user32/classes';
 import { userGuest32 } from '../../src/worker/winapi/user32/user-guest32';
@@ -75,5 +77,28 @@ test('DrawFrameControl paints the push frame and contracts the requested content
         else Reflect.deleteProperty(gdi, 'getDC');
         if (beforeDirty) Object.defineProperty(gdi, 'setOverlayDirty', beforeDirty);
         else Reflect.deleteProperty(gdi, 'setOverlayDirty');
+    }
+});
+
+test('giving a button its own class procedure back ends the subclassing', () => {
+    const system = System.getInstance();
+    const previous = system.process;
+    const procedures = new Map([
+        ['user32:defwindowproca', 0x21000], ['user32:defwindowprocw', 0x21010],
+        ['user32:buttonwndproca', 0x22000], ['user32:buttonwndprocw', 0x22010],
+    ]);
+    resetUser32Classes();
+    system.process = { dispatcher: { thunkGenerator: { getExportAddress: (name: string) => procedures.get(name) } } } as never;
+    try {
+        for (const own of [0x22000, 0x22010]) {
+            const button = { isSystemControl: true, systemControlClass: 'Button', wndProc: 0x21000 } as WindowInfo;
+            subclass(button, 0x401000);
+            expect(button.wndProcSubclassed).toBe(true);
+            subclass(button, own);
+            expect([button.wndProcSubclassed, button.wndProc]).toEqual([false, 0x21000]);
+        }
+    } finally {
+        system.process = previous;
+        resetUser32Classes();
     }
 });

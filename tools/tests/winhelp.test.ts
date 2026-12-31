@@ -1,5 +1,11 @@
 import { expect, test } from "bun:test";
+import { System } from "../../src/worker/core/system";
+import { Mem } from "../../src/worker/core/memory/mem-accessor";
+import { createSystemExports } from "../../src/worker/modules/user32/system";
 import { readWinHelp } from "../../src/worker/modules/user32/winhelp";
+import { preserveMemBinding } from "./helpers/scoped-process-state";
+
+preserveMemBinding();
 
 function fixture() {
     const data = new Uint8Array(1024);
@@ -67,4 +73,25 @@ test("incomplete directories and circular links yield no help", () => {
     expect(readWinHelp(bad.subarray(0, 280))).toEqual([]);
     bad[69] = bad[70] = 0;
     expect(readWinHelp(bad)).toEqual([]);
+});
+
+test("WinHelp opens the file for HELP_CONTENTS and HELP_FINDER only", async () => {
+    const memory = new Uint8Array(0x11000), name = 0x10100;
+    memory.set(new TextEncoder().encode("GAME.HLP\0"), name);
+    Mem.bind(() => memory);
+    const system = System.getInstance() as any, files = system.fileSystem, post = (globalThis as any).postMessage;
+    const posted: any[] = [], data = fixture();
+    system.fileSystem = { resolvePath: (path: string) => path, getFileSize: () => data.length, open: async () => ({}), read: async () => data };
+    (globalThis as any).postMessage = (message: unknown) => posted.push(message);
+    try {
+        const { WinHelpA } = createSystemExports();
+        for (const [command, answer] of [[3, 1], [0x0b, 1], [0x102, 0]] as const) {
+            posted.length = 0;
+            expect(await WinHelpA!({} as never, memory, [0, name, command, 0])).toBe(answer);
+            expect(posted.length).toBe(answer);
+        }
+    } finally {
+        system.fileSystem = files;
+        (globalThis as any).postMessage = post;
+    }
 });

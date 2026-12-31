@@ -340,3 +340,31 @@ test('DirectInput8W EnumObjects passes a wide object to the guest callback', () 
     expect(name.length).toBeGreaterThan(0);
     expect(name).toMatch(/^[ -~]+$/);
 });
+
+test('GetDeviceInfo writes the device names in the width of the interface and stays inside dwSize', () => {
+    const f = fixture('keyboard');
+    for (const [iface, size, names] of [['8W', 1100, 520], ['8W', 1080, 520], ['A', 580, 260], ['A', 560, 260]] as const) {
+        const p = 0x3000;
+        f.mem.fill(0xcc, p, p + 1200);
+        f.view.setUint32(p, size, true);
+        expect(f.di.exports[`IDirectInputDevice${iface}_GetDeviceInfo`]!({} as any, f.mem, [0x777, p])).toBe(0);
+        expect(f.view.getUint32(p, true)).toBe(size);
+        const decoder = new TextDecoder(iface === '8W' ? 'utf-16le' : 'utf-8');
+        const name = (at: number) => decoder.decode(f.mem.slice(p + at, p + at + names)).split('\0')[0];
+        expect([name(40), name(40 + names)]).toEqual(['Keyboard', 'Standard Keyboard']);
+        expect(f.mem[p + size]).toBe(0xcc);
+    }
+});
+
+test('DirectInput8W EnumDevices passes wide device names to the guest callback', () => {
+    const f = fixture('keyboard');
+    let p = 0;
+    (f.di as any).process.dispatcher.callbackManager = {
+        saveSuspendedThunkContext: () => 1,
+        invokeCallback: (_cb: number, args: number[]) => { p = args[0]!; return { callbackId: 1 }; },
+        getPendingCallback: () => undefined,
+    };
+    f.di.exports.IDirectInput8W_EnumDevices!({} as any, f.mem, [0x777, 0x13, 0x1234, 0, 0]);
+    expect(f.view.getUint32(p, true)).toBe(1100);
+    expect(new TextDecoder('utf-16le').decode(f.mem.slice(p + 40, p + 560)).split('\0')[0]).toBe('Keyboard');
+});

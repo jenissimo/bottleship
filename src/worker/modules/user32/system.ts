@@ -529,13 +529,14 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
 
     exports['MessageBeep'] = () => 1;
 
+    const HELP_QUIT = 2, HELP_CONTENTS = 3, HELP_FINDER = 0x0b;
     const winHelp = (wide: boolean): ThunkImplementation => (ctx, mem, args) => {
         const [, address, command] = args;
-        if (command === 2) {
+        if (command === HELP_QUIT) {
             if (typeof self !== "undefined") self.postMessage({ type: "winhelp", topics: null });
             return 1;
         }
-        if (![3, 0x102].includes(command) || !address || !isValidAddress(mem, address, wide ? 2 : 1, "r")) return 0;
+        if ((command !== HELP_CONTENTS && command !== HELP_FINDER) || !address || !isValidAddress(mem, address, wide ? 2 : 1, "r")) return 0;
         const name = wide ? Marshaler.readWideString(mem, address) : readAnsiFromGuest(mem, address);
         const file = name.split(">", 1)[0]!;
         if (!/\.hlp$/i.test(file)) return 0;
