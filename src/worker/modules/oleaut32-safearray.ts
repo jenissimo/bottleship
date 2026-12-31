@@ -9,6 +9,9 @@ const DISP_E_BADINDEX = 0x8002000b;
 const DISP_E_ARRAYISLOCKED = 0x8002000d;
 const E_OUTOFMEMORY = 0x8007000e;
 
+const FADF_STATIC = 0x2;
+const FADF_BSTR = 0x100;
+
 const VT_I2 = 2;
 const VT_I4 = 3;
 const VT_R4 = 4;
@@ -268,6 +271,25 @@ export function createSafeArrayExports(): {
         if (!psa) return S_OK;
         if (psa + 16 > mem.length || !isValidAddress(mem, psa, 16, "rw")) return E_INVALIDARG;
         if (Mem.readUint32(psa + 8)) return DISP_E_ARRAYISLOCKED;
+        const flags = Mem.readUint16(psa + 2) ?? 0;
+        if (flags & FADF_STATIC) {
+            const data = Mem.readUint32(psa + 12);
+            if (!data) return S_OK;
+            const dims = Mem.readUint16(psa);
+            const size = Mem.readUint32(psa + 4);
+            if (!dims || !size || psa + 16 + dims * 8 > mem.length ||
+                !isValidAddress(mem, psa + 16, dims * 8, "r")) return E_INVALIDARG;
+            let bytes = size;
+            for (let i = 0; i < dims; i++) {
+                bytes *= Mem.readUint32(psa + 16 + i * 8) ?? 0;
+                if (bytes > mem.length) return E_INVALIDARG;
+            }
+            if (!bytes) return S_OK;
+            if (data + bytes > mem.length || !isValidAddress(mem, data, bytes, "rw")) return E_INVALIDARG;
+            if (size === 4 && (flags & FADF_BSTR)) freeStrings(data, 0, bytes);
+            mem.fill(0, data, data + bytes);
+            return S_OK;
+        }
         const entry = owned.get(psa);
         if (entry?.dataPtr) {
             free(entry.dataPtr);

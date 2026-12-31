@@ -494,3 +494,98 @@ test("IPicture selects its bitmap and renders HIMETRIC source bounds into the de
         }
     }
 });
+
+test("SafeArrayDestroyData clears static storage in place across repeated use and restore", () => {
+    const b = boot();
+    const psa = 0x3000;
+    const api = (name: string) => b.ole.exports[name]!({} as never, memory, [psa]);
+    Mem.writeUint32(psa, 0x00920002);
+    Mem.writeUint32(psa + 4, 2);
+    Mem.writeUint32(psa + 16, 3);
+    Mem.writeUint32(psa + 24, 2);
+    expect(api("SafeArrayAllocData")).toBe(0);
+    const data = Mem.readUint32(psa + 12)!;
+    b.ole.restoreSavestate(b.ole.captureSavestate());
+    for (let i = 0; i < 2; i++) {
+        memory.fill(123, data, data + 13);
+        Mem.writeUint32(psa + 8, 1);
+        expect(api("SafeArrayDestroyData")).toBe(0x8002000d);
+        expect(memory[data]).toBe(123);
+        Mem.writeUint32(psa + 8, 0);
+        expect(api("SafeArrayDestroyData")).toBe(0);
+        expect(Mem.readUint32(psa + 12)).toBe(data);
+        expect(memory.slice(data, data + 12)).toEqual(new Uint8Array(12));
+        expect(memory[data + 12]).toBe(123);
+        expect(b.freed).not.toContain(data);
+    }
+});
+
+test("static SAFEARRAY validates external storage before clearing elements", () => {
+    const b = boot();
+    const psa = 0x3000;
+    const clear = () => b.ole.exports.SafeArrayDestroyData!({} as never, memory, [psa]);
+    Mem.writeUint32(psa, 0x00020001);
+    Mem.writeUint32(psa + 4, 4);
+    Mem.writeUint32(psa + 12, 0x4000);
+    Mem.writeUint32(psa + 16, 0xffffffff);
+    Mem.writeUint32(0x4000, 7);
+    expect(clear()).toBe(0x80070057);
+    expect(Mem.readUint32(0x4000)).toBe(7);
+    Mem.writeUint32(psa + 16, 1);
+    expect(clear()).toBe(0);
+    expect(Mem.readUint32(0x4000)).toBe(0);
+    expect(Mem.readUint32(psa + 12)).toBe(0x4000);
+});
+
+test("font property connections retain the queried sink, notify it and release it exactly once", () => {
+    const b = boot();
+    const iid = 0x13300, out = iid + 16, esp = 0x20000;
+    const ctx = { esp };
+    Mem.writeUint32(esp, 0x12000);
+    const calls: { fn: number; args: number[]; complete: (result: number) => number }[] = [];
+    const dispatcher = system.process!.dispatcher;
+    Object.assign(dispatcher, { callbackManager: {
+        invokeCallback(fn: number, args: number[], ...rest: unknown[]) {
+            const options = rest.at(-1) as { directThunkReturn: { complete: (result: number) => number } };
+            calls.push({ fn, args, complete: options.directThunkReturn.complete });
+            return { callbackId: calls.length };
+        },
+    } });
+    writeGuidToMem(memory, iid, "bef6e002-a874-101a-8bba-00aa00300cab");
+    expect(b.ole.exports.OleCreateFontIndirect!(ctx, memory, [0, iid, out])).toBe(0);
+    const font = Mem.readUint32(out)!;
+    writeGuidToMem(memory, iid, "b196b284-bab4-101a-b69c-00aa00341d07");
+    expect(b.handlers.QueryInterface!(ctx, memory, [font, iid, out])).toBe(0);
+    const container = Mem.readUint32(out)!;
+    expect(b.handlers.FindConnectionPoint!(ctx, memory, [container, iid, out])).toBe(0x80040200);
+    expect(Mem.readUint32(out)).toBe(0);
+    const sinkId = "9bfbbc02-eff1-101a-84ed-00aa00341d07";
+    writeGuidToMem(memory, iid, sinkId);
+    expect(b.handlers.FindConnectionPoint!(ctx, memory, [container, iid, out])).toBe(0);
+    const point = Mem.readUint32(out)!;
+    const unknown = 0x15000, sink = 0x15100;
+    Mem.writeUint32(unknown, 0x16000);
+    Mem.writeUint32(0x16000, 0x17000);
+    Mem.writeUint32(sink, 0x16100);
+    Mem.writeUint32(0x16108, 0x17040);
+    Mem.writeUint32(0x1610c, 0x17080);
+    b.handlers.Advise!(ctx, memory, [point, unknown, out]);
+    expect(calls[0]!.fn).toBe(0x17000);
+    expect(readGuidFromMem(memory, calls[0]!.args[1]!)).toBe(sinkId);
+    Mem.writeUint32(calls[0]!.args[2]!, sink);
+    expect(calls[0]!.complete(0)).toBe(0);
+    const cookie = Mem.readUint32(out)!;
+    expect(cookie).toBeGreaterThan(0);
+    b.ole.restoreSavestate(b.ole.captureSavestate());
+    b.handlers.put_Size!(ctx, memory, [font, 90000, 0]);
+    expect(calls[1]!.fn).toBe(0x17080);
+    expect(calls[1]!.args).toEqual([sink, 2]);
+    expect(calls[1]!.complete(0)).toBe(0);
+    b.handlers.Unadvise!(ctx, memory, [point, cookie]);
+    expect(calls[2]!.fn).toBe(0x17040);
+    expect(calls[2]!.args).toEqual([sink]);
+    expect(calls[2]!.complete(0)).toBe(0);
+    expect(b.handlers.Unadvise!(ctx, memory, [point, cookie])).toBe(0x80040200);
+    expect(b.handlers.put_Size!(ctx, memory, [font, 110000, 0])).toBe(0);
+    expect(calls).toHaveLength(3);
+});
