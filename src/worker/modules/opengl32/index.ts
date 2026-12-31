@@ -168,7 +168,8 @@ export class OpenGL32 implements IModule {
 
         // State / bind / array-pointer entrypoints drain through the table above, so this
         // must run AFTER the display-list wrapper has replaced every entry.
-        registerWriteBufferGLStateFunctions(process.dispatcher, this.exports);
+        // The ring cannot wait for pixels on their way into a buffer; it binds the buffer, and the draws wait.
+        registerWriteBufferGLStateFunctions(process.dispatcher, { ...this.exports, glBindBuffer: objectExports.glBindBuffer });
     }
 
     setBackend(backend: WebGPUBackend): void {

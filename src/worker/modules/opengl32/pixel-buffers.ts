@@ -88,9 +88,15 @@ function isHeld({ objects }: OpenGLContext, buffer: GLBuffer): boolean {
         || records.some(({ arrayBuffer }, i) => i < depth && arrayBuffer === buffer);
 }
 
+const DRAWS = [
+    "glArrayElement", "glDrawArrays", "glDrawElements", "glDrawRangeElements", "glDrawElementsBaseVertex", "glDrawRangeElementsBaseVertex", "glMultiDrawArrays",
+    "glMultiDrawElements", "glMultiDrawElementsBaseVertex", "glDrawArraysInstanced", "glDrawElementsInstanced", "glDrawElementsInstancedBaseVertex",
+];
+
 type Touched = (ctx: OpenGLContext, args: Args) => readonly (GLBuffer | null | undefined)[];
 const atTarget = ({ objects }: OpenGLContext, target: number): GLBuffer | null | undefined => objects.boundBuffers[BUFFER_TARGETS.indexOf(target >>> 0)];
 const everyLanding: Touched = ({ objects }) => [...objects.landing.keys()];
+const heldLanding: Touched = (ctx, args) => everyLanding(ctx, args).filter(buffer => buffer && isHeld(ctx, buffer));
 const byTarget: Touched = (ctx, args) => [atTarget(ctx, args[0])];
 /** Buffers whose contents a call reads or changes, which it frees, or which it hands to the draws. */
 const TOUCHING: Readonly<Record<string, Touched>> = {
@@ -103,6 +109,8 @@ const TOUCHING: Readonly<Record<string, Touched>> = {
     glBindBufferBase: ({ objects }, args) => [objects.buffers.get(args[2] >>> 0)],
     glBindBufferRange: ({ objects }, args) => [objects.buffers.get(args[2] >>> 0)],
     glDeleteBuffers: everyLanding, wglDeleteContext: everyLanding,
+    // A buffer that the ring bound: glBindBuffer did not wait there.
+    ...Object.fromEntries(DRAWS.map(name => [name, heldLanding])),
 };
 
 /** The pixel functions with their buffers, and the functions that have to wait for pixels on their way into one. */
