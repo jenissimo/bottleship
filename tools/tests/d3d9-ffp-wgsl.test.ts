@@ -11,7 +11,8 @@
  * So: feed the generator's real permutations to the validator.
  */
 import { describe, expect, test } from "bun:test";
-import { emitFfpShader } from "../../src/worker/backends/webgpu/d3d9/d3d9-device";
+import { D3D9Device, emitFfpShader } from "../../src/worker/backends/webgpu/d3d9/d3d9-device";
+import { compilePixelShader } from "../../src/worker/backends/webgpu/d3d9/shader";
 import { probeOfflineWgslValidator, validateWgslOffline } from "../d3d9-parity/wgsl-validator";
 import { useProcessTestTimeout } from "./helpers/process-test-timeout";
 useProcessTestTimeout();
@@ -146,4 +147,36 @@ describe("FFP cube stages declare and sample as cubes", () => {
         });
         expect(wgsl).toContain("textureSample(tex, texSampler, _ffpSampleCoord0)");
     });
+});
+
+function pixelOnly() {
+    return compilePixelShader(new Uint32Array([
+        0xffff0101, 66, 0xb00f0000, 66, 0xb00f0001, 66, 0xb00f0002, 66, 0xb00f0003,
+        5, 0x800f0000, 0xb0e40000, 0xa0e40000,
+        4, 0x800f0000, 0xb0e40003, 0x90e40000, 0x80e40000, 0x0000ffff,
+    ]));
+}
+
+test("a pixel shader with fixed vertex processing selects samplers beyond the disabled blend stages", () => {
+    const device = Object.create(D3D9Device.prototype);
+    device.activeVertexShader = 0;
+    device.activePixelShader = 1;
+    device.psShaderRegistry = new Map([[1, pixelOnly()]]);
+    device.textureStageStates = new Map();
+    expect(device.activeStageCount()).toBe(4);
+    device.activePixelShader = 0;
+    expect(device.activeStageCount()).toBe(1);
+});
+
+test("fixed vertex lighting feeds ps_1_1 registers and keeps the fourth sampler and constants", () => {
+    const shader = { ...BASE, pixelShader: pixelOnly(), stageCount: 4, texGen: true, cubeStageMask: 2 };
+    const wgsl = emitFfpShader(shader);
+    expect(wgsl).toContain("textureSample(tex3, samp3,");
+    expect(wgsl).toContain("u.stageConstants[0]");
+    expect(wgsl).toContain("input.tc3");
+    expect(wgsl).not.toContain("if (u.ctrl0.z > 0.5) { _c =");
+    if (capability.available) {
+        const r = validateWgslOffline(wgsl, capability);
+        expect(r.status, r.diagnostics ?? r.reason).toBe("passed");
+    }
 });

@@ -1196,6 +1196,26 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
         return 0; // 0 = processed
     };
 
+    const buttonWndProc = (ctx: X86Context, mem: Uint8Array, args: number[], width: 'ansi' | 'wide') => {
+        const [hwnd, message, hdc] = args;
+        const win = windows.get(hwnd);
+        const BM_GETCHECK = 0xf0, BM_SETCHECK = 0xf1;
+        if (!win || (message !== WM_PAINT && message !== BM_GETCHECK && message !== BM_SETCHECK)) {
+            return defWindowProc(ctx, mem, args, width);
+        }
+        const button = { ...win, isSystemControl: true, systemControlClass: 'Button', guestCustomPaint: false };
+        if (message !== WM_PAINT) return handleSystemControlMessage(button, message, args[2], args[3], mem, width);
+        clearWindowUpdate(hwnd);
+        if (!isOwnerDrawButton(button)) return handleSystemControlMessage(button, WM_PAINT, hdc, 0, mem, width);
+        const range = System.getInstance().process?.dispatcher?.callbackManager?.getStubPoolRange();
+        const ret = new DataView(mem.buffer, mem.byteOffset, mem.byteLength).getUint32(ctx.esp, true);
+        const direct = range && ret >= range.base && ret < range.end
+            ? { returnAddr: ret, postEsp: (ctx.esp + 20) >>> 0 } : undefined;
+        return runOwnerDrawButtonPaint(ctx, mem, button, 'ButtonWndProc', 16, direct) ?? 0;
+    };
+    exports['ButtonWndProcA'] = (ctx, mem, args) => buttonWndProc(ctx, mem, args, 'ansi');
+    exports['ButtonWndProcW'] = (ctx, mem, args) => buttonWndProc(ctx, mem, args, 'wide');
+
     exports['DefWindowProcA'] = (ctx, mem, args) => defWindowProc(ctx, mem, args);
 
     // DefWindowProc never awaits, so the dialog manager can call it inline.
