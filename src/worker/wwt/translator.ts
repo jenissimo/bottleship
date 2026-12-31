@@ -1,3 +1,4 @@
+import { jumpTableWindows } from "./jump-table-windows";
 import type { WwtAbi } from "./cpu-provider";
 import type { PeAotThreadStart } from "./pe-aot-thread-protocol";
 import { MAX_INLINE_EDGES } from "./pe-profile";
@@ -64,6 +65,8 @@ interface TranslatorExports {
     wwt_hot_image?(file: number, length: number, functions: number, facts: number, functionCount: number): number;
     wwt_translate_hot?(places: number, placeCount: number, targets: number, targetCount: number, mostInstructions: number,
         optLevel: number, flags: number, progress: number): number;
+    wwt_translate_with_data?(code: number, length: number, base: bigint, entries: number, entryCount: number,
+        known: number, knownCount: number, optLevel: number, flags: number, data: number, dataLength: number): number;
     wwt_translate(code: number, length: number, base: bigint, entries: number, entryCount: number,
         known: number, knownCount: number, optLevel: number, flags: number): number;
     // Only the threaded compiler has these.
@@ -185,9 +188,9 @@ export class WwtCompiler {
         return FLAG_X64 | (memory64 ? FLAG_MEM64 : 0);
     }
 
-    translate(memory: Uint8Array, address: number, known: number[], guestLimit: number, guestMmio = false, optLevel = 1, codeWrites: CodeWrites = "ignore"): Uint8Array<ArrayBuffer> {
+    translate(memory: Uint8Array, address: number, known: number[], guestLimit: number, guestMmio = false, optLevel = 1, codeWrites: CodeWrites = "ignore", guest?: Uint8Array): Uint8Array<ArrayBuffer> {
         const flags = this.flags(guestLimit, guestMmio, codeWrites) | this.recording | (this.target === "fast" ? FLAG_SOURCE_RANGES : 0);
-        return this.translateRegion(memory, address, known, optLevel, flags);
+        return this.translateRegion(memory, address, known, optLevel, flags, address, guest, guestLimit);
     }
 
     /** `entry` is where the first function begins, when that is not the first byte. */
@@ -199,23 +202,38 @@ export class WwtCompiler {
     }
 
     private translateRegion(memory: Uint8Array, address: number | bigint, known: number[], optLevel: number, flags: number,
-        entry = address): Uint8Array<ArrayBuffer> {
+        entry = address, guest?: Uint8Array, guestLimit?: number): Uint8Array<ArrayBuffer> {
         const ex = this.wasm;
         // Wasm exposes wasm32 pointers as signed JS i32 values.
         const code = ex.wwt_alloc(memory.length) >>> 0;
         const count = known.length + 1;
         const entries = ex.wwt_alloc(count * 8) >>> 0;
+        let data = 0, length = 0;
         try {
-            new Uint8Array(ex.memory.buffer, code, memory.length).set(memory);
+            const copy = new Uint8Array(ex.memory.buffer, code, memory.length);
+            copy.set(memory);
+            if (ex.wwt_translate_with_data && guest && this.target === "fast" && optLevel > 0 &&
+                memory.length <= 4096 && typeof address === "number") {
+                const hints = jumpTableWindows(copy, address, guest, guestLimit);
+                if (hints) {
+                    data = ex.wwt_alloc(hints.length) >>> 0;
+                    length = hints.length;
+                    new Uint8Array(ex.memory.buffer, data, length).set(hints);
+                }
+            }
             const args = new DataView(ex.memory.buffer, entries, count * 8);
             args.setBigUint64(0, BigInt(entry), true);
             known.forEach((value, index) => args.setBigUint64((index + 1) * 8, BigInt(value), true));
-            const output = this.invokeTranslation(() => ex.wwt_translate(code, memory.length, BigInt(address), entries, 1,
-                entries + 8, known.length, optLevel, flags));
+            const output = this.invokeTranslation(() => length
+                ? ex.wwt_translate_with_data!(code, memory.length, BigInt(address), entries, 1,
+                    entries + 8, known.length, optLevel, flags, data, length)
+                : ex.wwt_translate(code, memory.length, BigInt(address), entries, 1,
+                    entries + 8, known.length, optLevel, flags));
             if (output.length === 0) throw new Error(`WWT translation failed at 0x${address.toString(16)}`);
             return output;
         } finally {
             if (ex === this.wasm) {
+                if (length) ex.wwt_free(data, length);
                 ex.wwt_free(entries, count * 8);
                 ex.wwt_free(code, memory.length);
             }
