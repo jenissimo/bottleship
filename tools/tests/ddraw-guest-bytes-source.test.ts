@@ -227,3 +227,23 @@ test("the borrow probe fires for guest memory only, however it is spelled", () =
     toPlainGuestMemory(new Uint8Array(8));
     expect(delta()).toBe(0);
 });
+test("the first texture upload sees sparse writes between sampled bytes", () => {
+    const pitch = 2048, height = 512;
+    const storage = new Uint8Array(3 + PTR + pitch * height + 1).fill(255);
+    const mem = storage.subarray(3, storage.length - 1);
+    const { exec, converted } = executor({ isGuestMemory: false, view: () => mem }, fakeGpu());
+    const bind = () => exec.syncSurfaceFromMemory(surface({
+        width: 512, height, pitch, caps: DDSCAPS_TEXTURE, mode: "CPU", gpuDirty: true,
+        format: { ...RGB565, bpp: 32, rMask: 0xff0000, gMask: 0xff00, bMask: 0xff },
+    }));
+    mem.fill(0, PTR);
+    bind();
+    expect(converted).toHaveLength(0);
+    for (const offset of [2, 1, pitch * height - 1]) {
+        mem[PTR + offset] = 255;
+        bind();
+        expect(converted).toHaveLength(1);
+        converted.length = 0;
+        mem[PTR + offset] = 0;
+    }
+});
