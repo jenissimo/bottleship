@@ -189,7 +189,7 @@ function findMenuCommand(
     }
 }
 
-function insertMenu(mem: Uint8Array, args: number[], wide: boolean): number {
+function insertMenu(mem: Uint8Array, args: number[], wide: boolean, replace = false): number {
     const handle = args[0] >>> 0;
     const position = args[1] >>> 0;
     const flags = args[2] >>> 0;
@@ -205,11 +205,13 @@ function insertMenu(mem: Uint8Array, args: number[], wide: boolean): number {
     const text = stringItem && data
         ? (wide ? Marshaler.readWideString(mem, data) : readAnsiFromGuest(mem, data))
         : '';
-    const target = (flags & MF_BYPOSITION)
-        ? { menu, index: Math.min(position, menu.items.length) }
-        : findMenuCommand(menu, position, new Set()) ?? { menu, index: menu.items.length };
+    const found = (flags & MF_BYPOSITION)
+        ? (position < menu.items.length ? {menu, index: position} : undefined)
+        : findMenuCommand(menu, position, new Set());
+    if (!found && replace) return 0;
+    const target = found ?? {menu, index: menu.items.length};
     menuRevision++;
-    target.menu.items.splice(target.index, 0, {
+    target.menu.items.splice(target.index, replace ? 1 : 0, {
         id: hSubMenu ? 0 : id,
         flags: flags & ~MF_BYPOSITION,
         text,
@@ -646,15 +648,8 @@ export function createMenuExports(): Record<string, ThunkImplementation> {
         return 1;
     };
 
-    exports['ModifyMenuA'] = (ctx, mem, args) => {
-        Logger.verbose(LogCategory.USER32, `ModifyMenuA(...) -> stub`);
-        return 1;
-    };
-
-    exports['ModifyMenuW'] = (ctx, mem, args) => {
-        Logger.verbose(LogCategory.USER32, `ModifyMenuW(...) -> stub`);
-        return 1;
-    };
+    exports['ModifyMenuA'] = (_ctx, mem, args) => insertMenu(mem, args, false, true);
+    exports['ModifyMenuW'] = (_ctx, mem, args) => insertMenu(mem, args, true, true);
 
     exports['InsertMenuA'] = (_ctx, mem, args) => insertMenu(mem, args, false);
     exports['InsertMenuW'] = (_ctx, mem, args) => insertMenu(mem, args, true);
