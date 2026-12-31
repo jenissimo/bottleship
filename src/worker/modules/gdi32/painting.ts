@@ -585,7 +585,7 @@ function measureTextExtent(hdc: number, text: string, lpSize: number, mem: Uint8
     Mem.writeUint32(lpSize + 4, extent?.height ?? 16);
 }
 
-function writeTextMetrics(hdc: number, lptm: number, mem: Uint8Array): void {
+function writeTextMetrics(hdc: number, lptm: number, mem: Uint8Array, wide = false): void {
     const gdi = System.getInstance().gdiContext;
     const dcCtx = gdi.getMeasureContext(hdc);
 
@@ -615,15 +615,23 @@ function writeTextMetrics(hdc: number, lptm: number, mem: Uint8Array): void {
     view.setInt32(lptm + 32, 0,        true); // tmOverhang
     view.setInt32(lptm + 36, 96,       true); // tmDigitizedAspectX (96 dpi)
     view.setInt32(lptm + 40, 96,       true); // tmDigitizedAspectY (96 dpi)
-    view.setUint8(lptm + 44, 0x20);           // tmFirstChar (space)
-    view.setUint8(lptm + 45, 0xFF);           // tmLastChar
-    view.setUint8(lptm + 46, 0x20);           // tmDefaultChar
-    view.setUint8(lptm + 47, 0x20);           // tmBreakChar (space)
-    view.setUint8(lptm + 48, 0);              // tmItalic
-    view.setUint8(lptm + 49, 0);              // tmUnderlined
-    view.setUint8(lptm + 50, 0);              // tmStruckOut
-    view.setUint8(lptm + 51, 0x22);           // tmPitchAndFamily: VARIABLE_PITCH | FF_SWISS
-    view.setUint8(lptm + 52, 0);              // tmCharSet: ANSI_CHARSET
+    if (wide) {
+        view.setUint16(lptm + 44, 0x20, true);
+        view.setUint16(lptm + 46, 0xFF, true);
+        view.setUint16(lptm + 48, 0x20, true);
+        view.setUint16(lptm + 50, 0x20, true);
+    } else {
+        view.setUint8(lptm + 44, 0x20);
+        view.setUint8(lptm + 45, 0xFF);
+        view.setUint8(lptm + 46, 0x20);
+        view.setUint8(lptm + 47, 0x20);
+    }
+    const flags = lptm + (wide ? 52 : 48);
+    view.setUint8(flags, 0);
+    view.setUint8(flags + 1, 0);
+    view.setUint8(flags + 2, 0);
+    view.setUint8(flags + 3, 0x22);
+    view.setUint8(flags + 4, 0);
 }
 
 export interface PaintingModuleState {
@@ -1478,7 +1486,7 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
         const lptm = args[1];
         Logger.verbose(LogCategory.GDI32, `GetTextMetricsW(hdc=0x${hdc.toString(16)})`);
         if (lptm) {
-            writeTextMetrics(hdc, lptm, mem);
+            writeTextMetrics(hdc, lptm, mem, true);
         }
         return 1; // success
     };
