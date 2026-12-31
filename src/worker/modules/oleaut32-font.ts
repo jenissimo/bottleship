@@ -4,7 +4,7 @@ import type { Process } from "../core/process";
 import { System } from "../core/system";
 import type { ThunkImplementation } from "../core/thunking/thunk-dispatcher";
 import { allocateComObject, freeComObject } from "../core/com/com-memory";
-import { installComVtable } from "../core/com/install-com-vtable";
+import { AutomationTables } from "./oleaut32-tables";
 import { readGuidFromMem, writeGuidToMem } from "../core/com/typelib/typelib-types";
 import { isValidUserAddress } from "../core/memory/address-guard";
 
@@ -76,11 +76,10 @@ export function persistedFont(process: Process, ctx: Parameters<ThunkImplementat
     return Number(create(ctx, mem, [start + 48, iid, dst]));
 }
 
-export function automationFont(process: Process, allocate: ThunkImplementation) {
-    let table = 0;
+export function automationFont(process: Process, allocate: ThunkImplementation, tables = new AutomationTables()) {
     const methods: Record<string, ThunkImplementation> = {};
     const dispatch = propertyDispatch(process, "oleaut32_ifontdisp", "bef6e003-a874-101a-8bba-00aa00300cab", methods,
-        [[0,"Name",8],[2,"Size",6],[3,"Bold",11],[4,"Italic",11],[5,"Underline",11],[6,"Strikethrough",11],[7,"Weight",2],[8,"Charset",2]]);
+        [[0,"Name",8],[2,"Size",6],[3,"Bold",11],[4,"Italic",11],[5,"Underline",11],[6,"Strikethrough",11],[7,"Weight",2],[8,"Charset",2]], tables);
     const refs = (m: Uint8Array, p: number, delta: number) => {
         const v = view(m);
         const count = v.getUint32(p + 4, true) + delta;
@@ -89,16 +88,16 @@ export function automationFont(process: Process, allocate: ThunkImplementation) 
         return count;
     };
     const persist: Record<string, ThunkImplementation> = {};
-    let persistTable = 0;
     const persisted = (iid: string) => iid === "00000109-0000-0000-c000-000000000046" || iid === "0000010c-0000-0000-c000-000000000046";
+    const getPersistTable = tables.define(process, "oleaut32_ifontpersist", () => ({moduleName: "oleaut32_ifontpersist", handlers: persist,
+        methods: Object.keys(persist).map((name, i) => {
+            const argCount = [3,1,1,2,1,2,3,2][i];
+            return {name, argCount, stackCleanupBytes: argCount * 4};
+        }),
+    }));
     const pointer = (obj: number, guid: string) => {
         if (!persisted(guid)) return dispatch.pointer(obj, guid);
-        persistTable ||= installComVtable(process, {moduleName: "oleaut32_ifontpersist", handlers: persist,
-            methods: Object.keys(persist).map((name, i) => {
-                const argCount = [3,1,1,2,1,2,3,2][i];
-                return {name, argCount, stackCleanupBytes: argCount * 4};
-            }),
-        })?.vtableAddr ?? 0;
+        const persistTable = getPersistTable();
         if (!persistTable) return 0;
         view(process.getCurrentMemory()).setUint32(obj + 132, persistTable, true);
         return obj + 132;
@@ -257,6 +256,14 @@ export function automationFont(process: Process, allocate: ThunkImplementation) 
     methods.ReleaseHfont = () => notImplemented;
     methods.SetHdc = () => notImplemented;
     const order = Object.keys(methods);
+    const getTable = tables.define(process, "oleaut32_ifont", () => ({
+        moduleName: "oleaut32_ifont", handlers: methods,
+        methods: order.map(name => {
+            const argCount = ["QueryInterface", "put_Size", "SetRatio"].includes(name) ? 3 :
+                ["AddRef", "Release"].includes(name) ? 1 : 2;
+            return { name, argCount, stackCleanupBytes: argCount * 4 };
+        }),
+    }));
     const create: ThunkImplementation = (_ctx, m, [desc, iid, dst]) => {
         if (!output(m, dst)) return pointerError;
         const v = view(m);
@@ -268,14 +275,7 @@ export function automationFont(process: Process, allocate: ThunkImplementation) 
         const addr = desc && v.getUint32(desc + 4, true);
         const name = addr ? nameOf(m, addr) : "MS Sans Serif";
         if (name === null) return invalid;
-        table ||= installComVtable(process, {
-            moduleName: "oleaut32_ifont", handlers: methods,
-            methods: order.map(name => {
-                const argCount = ["QueryInterface", "put_Size", "SetRatio"].includes(name) ? 3 :
-                    ["AddRef", "Release"].includes(name) ? 1 : 2;
-                return { name, argCount, stackCleanupBytes: argCount * 4 };
-            }),
-        })?.vtableAddr ?? 0;
+        const table = getTable();
         if (!table) return noMemory;
         const obj = allocateComObject(process.memory, process.getCurrentMemory(), table);
         if (!obj) return noMemory;

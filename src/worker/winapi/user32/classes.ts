@@ -4,7 +4,7 @@ import {
     ERROR_INVALID_INDEX, ERROR_INVALID_PARAMETER, ERROR_INVALID_WINDOW_HANDLE, ERROR_NOACCESS,
 } from "../../core/thunking/thunk-errors";
 import {
-    addWindowClass, dropWindowClass, findWindowClass, getWindowClass, isClassTaken, windowClassName, windowClassOf, type User32ClassInfo,
+    addWindowClass, classProcedure, dropWindowClass, findWindowClass, getWindowClass, isClassTaken, windowClassName, windowClassOf, type User32ClassInfo,
 } from "../../modules/user32/class";
 import { windows } from "../../modules/user32/shared-state";
 import { ansiAndWide, fail, readHandle, readText, writeText, type Guest, type SharedExports } from "../guest";
@@ -58,7 +58,7 @@ const query = (wide: boolean, extended: boolean) => (guest: UserGuest, instance:
         const { memory } = guest, at = (extended ? WNDCLASSEX : WNDCLASS)[memory.pointerSize];
         const set = (field: keyof typeof FIELDS, value: number) => memory.setPointer(address + at[field], value);
         memory.setU32(address + at.style, found.style);
-        set("lpfnWndProc", found.lpfnWndProc);
+        set("lpfnWndProc", classProcedure(found, wide));
         memory.setU32(address + at.cbClsExtra, found.cbClsExtra);
         memory.setU32(address + at.cbWndExtra, found.cbWndExtra);
         set("hInstance", instance);

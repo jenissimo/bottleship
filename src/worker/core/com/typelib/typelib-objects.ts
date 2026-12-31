@@ -69,6 +69,55 @@ export class TypeLibRuntime {
         this.typeInfoVtableAddr = 0;
     }
 
+    captureState() {
+        return {
+            libraries: [...this.typeLibInstances].map(([ptr, { refCount, descriptor, libAttrAddr }]) => ({
+                ptr, refCount, libAttrAddr, path: descriptor.path, libid: descriptor.libid,
+            })),
+            infos: [...this.typeInfoInstances].map(([ptr, { refCount, entry, libPtr, index, typeAttrAddr }]) => ({
+                ptr, refCount, libPtr, index, typeAttrAddr, guid: entry.guid, kind: entry.kind,
+            })),
+        };
+    }
+
+    restoreState(saved: ReturnType<TypeLibRuntime["captureState"]>): void {
+        const libs = new Map<number, TypeLibState>(), infos = new Map<number, TypeInfoState>();
+        const mem = this.process.getCurrentMemory();
+        const valid = (ptr: number, size: number) => Number.isInteger(ptr) && ptr > 0 && ptr + size <= mem.length;
+        const validObject = (ptr: number, table: number) => valid(ptr, 4) && Mem.readUint32(ptr) === table &&
+            !libs.has(ptr) && !infos.has(ptr);
+        for (const { ptr, refCount, path, libid, libAttrAddr } of saved.libraries) {
+            const descriptor = this.resolveDescriptor(path);
+            if (!descriptor || descriptor.libid !== libid || !validObject(ptr, this.typeLibVtableAddr) ||
+                !valid(libAttrAddr, TYPELIBATTR_SIZE) || readGuidFromMem(mem, libAttrAddr) !== normalizeGuid(libid) ||
+                !Number.isSafeInteger(refCount) || refCount < 0) throw new Error("oleaut32: invalid type library");
+            libs.set(ptr, { refCount, descriptor, libAttrAddr });
+        }
+        const parents = new Set<number>();
+        for (const { ptr, refCount, libPtr, index, typeAttrAddr, guid, kind } of saved.infos) {
+            const type = libs.get(libPtr)?.descriptor.types[index];
+            if (!Number.isInteger(index) || !type || type.guid !== guid || !validObject(ptr, this.typeInfoVtableAddr) ||
+                !valid(typeAttrAddr, TYPEATTR_SIZE) || readGuidFromMem(mem, typeAttrAddr) !== normalizeGuid(guid) ||
+                !Number.isSafeInteger(refCount) || refCount < 1 ||
+                (kind !== type.kind && !(kind === 3 && type.kind === 4 && ((type.flags ?? 0) & 64)))) {
+                throw new Error("oleaut32: invalid type info");
+            }
+            parents.add(libPtr);
+            infos.set(ptr, { refCount, entry: kind === type.kind ? type : { ...type, kind }, libPtr, index, typeAttrAddr });
+        }
+        for (const [ptr, lib] of libs) {
+            if (!lib.refCount && !parents.has(ptr)) throw new Error("oleaut32: unreferenced library");
+        }
+        this.typeLibInstances = libs;
+        this.typeInfoInstances = infos;
+    }
+
+    private dropUnusedLibrary(ptr: number): void {
+        if (this.typeLibInstances.get(ptr)?.refCount !== 0) return;
+        for (const info of this.typeInfoInstances.values()) if (info.libPtr === ptr) return;
+        this.typeLibInstances.delete(ptr);
+    }
+
     openForSavestate(): string[] {
         return [
             ...[...this.typeLibInstances].map(([address, state]) => `type library 0x${address.toString(16)} "${state.descriptor.name}"`),
@@ -274,7 +323,7 @@ export class TypeLibRuntime {
             const state = self.getTypeLibState(thisPtr);
             if (!state) return 0;
             state.refCount--;
-            if (state.refCount <= 0) self.typeLibInstances.delete(thisPtr);
+            self.dropUnusedLibrary(thisPtr);
             return Math.max(state.refCount, 0);
         };
 
@@ -506,7 +555,7 @@ export class TypeLibRuntime {
             state.refCount--;
             if (state.refCount <= 0) {
                 self.typeInfoInstances.delete(thisPtr);
-
+                self.dropUnusedLibrary(state.libPtr);
             }
             return Math.max(state.refCount, 0);
         };

@@ -184,6 +184,41 @@ describe("winsock idle datagram sockets", () => {
         }
     });
 
+    test("offline TCP preserves a fresh handle and an empty virtual listener without a peer", () => {
+        const first = table(), s = provider(first);
+        const idle = first.socket(1, 2, 6), listener = first.socket(1, 2, 6);
+        first.get(idle).nonBlocking = true;
+        first.bind(listener, wildcard(4321));
+        first.listen(listener, 12, false);
+        const saved = throughCodec(s.capture());
+        first.reset();
+        const second = table(), r = provider(second);
+        r.restore(saved);
+        expect(second.get(idle)).toMatchObject({ state: "new", type: 1, nonBlocking: true, local: null, peer: null });
+        expect(second.get(listener)).toMatchObject({ state: "listening", type: 1, backlog: 12, local: { port: 4321 }, pending: [] });
+        expect(bytes(r.capture())).toBe(bytes(saved));
+        second.get(listener).pending.push(idle);
+        expect(r.capture).toThrow("pending");
+        second.get(listener).pending.length = 0;
+        second.get(idle).state = "connecting";
+        expect(r.capture).toThrow("connected");
+    });
+
+    test("invalid TCP queues and native network policies cannot recreate a virtual listener", () => {
+        const source = table(), id = source.socket(1, 2, 6);
+        source.bind(id, wildcard(5432));
+        source.listen(id, 4, false);
+        const saved = throughCodec(provider(source).capture());
+        const network = new LanNetwork(nodeA), dest = table(network);
+        const row = saved.datagrams[0]!;
+        any(row.config).listenBacklog = 129;
+        expect(() => provider(dest).restore(saved)).toThrow("could not be recreated");
+        any(row.config).listenBacklog = 4;
+        Object.defineProperty(network, "winsock", { value: {} });
+        expect(() => provider(dest).restore(saved)).toThrow("could not be recreated");
+        expect(dest.isValid(id)).toBe(false);
+    });
+
     test("an unbound socket and an ephemeral port are both saved", () => {
         const first = table(), p1 = provider(first);
         const unbound = first.socket(2, 2, 17), auto = first.socket(2, 2, 17);
@@ -204,7 +239,8 @@ describe("winsock idle datagram sockets", () => {
         const reset = (id: number) => first.closesocket(id);
 
         const tcp = first.socket(1, 2, 6);
-        refuse(tcp, "is not a datagram socket", "TCP");
+        first.get(tcp).state = "failed";
+        refuse(tcp, "has been connected", "TCP");
         reset(tcp);
         const raw = first.socket(3, 2, 255);
         refuse(raw, "is not a datagram socket", "RAW");
@@ -320,11 +356,11 @@ describe("winsock idle datagram sockets", () => {
         const optional = new Set(["acceptListener", "acceptListenerObjectId", "originalLocal", "connectExCompleted", "connectTimer", "notify", "eventTarget"]);
         expect(Object.keys(t.get(id)).sort()).toEqual(Object.keys(WINSOCK_SOCKET_FIELDS).filter(key => !optional.has(key)).sort());
         const saved = Object.entries(WINSOCK_SOCKET_FIELDS).filter(([, policy]) => policy === "save").map(([key]) => key).sort();
-        const covered = ["af", "type", "protocol", "nonBlocking", "overlapped", "handleFlags", "local", "eventMask", "eventDisabled", "eventTarget", ...WSA_DATAGRAM_OPTION_KEYS].sort();
+        const covered = ["backlog", "af", "type", "protocol", "nonBlocking", "overlapped", "handleFlags", "local", "eventMask", "eventDisabled", "eventTarget", ...WSA_DATAGRAM_OPTION_KEYS].sort();
         expect(saved).toEqual(covered);
         const config = idleDatagram(t, id).config;
         expect(Object.keys(config.options).sort()).toEqual([...WSA_DATAGRAM_OPTION_KEYS].sort());
-        expect(Object.keys(config).sort()).toEqual(WINSOCK_SCHEMA.datagramConfig);
+        expect(Object.keys(config).sort()).toEqual(WINSOCK_SCHEMA.datagramConfig.filter(key => key !== "listenBacklog"));
         expect(Object.keys(config.events).sort()).toEqual(WINSOCK_SCHEMA.datagramEvents);
         expect(Object.keys(idleDatagram(t, id)).sort()).toEqual(WINSOCK_SCHEMA.datagramRow);
     });

@@ -27,7 +27,7 @@ export const WINSOCK_SOCKET_FIELDS = {
     acceptListener: 'transient', acceptListenerObjectId: 'transient', originalLocal: 'transient', connectContextPending: 'transient',
     connectExCompleted: 'transient', disconnected: 'transient', connectedAt: 'transient',
     nonBlocking: 'save', overlapped: 'save', handleFlags: 'save', local: 'save', peer: 'transient',
-    state: 'transient', backlog: 'derive', pending: 'transient',
+    state: 'derive', backlog: 'save', pending: 'transient',
     packets: 'transient', chunks: 'transient', offset: 'transient', available: 'transient',
     readShutdown: 'transient', writeShutdown: 'transient', eof: 'transient', error: 'transient', pendingError: 'transient',
     oob: 'transient', oobPending: 'transient', oobInline: 'save', readPosition: 'transient', urgentMark: 'transient',
@@ -60,7 +60,7 @@ export const WINSOCK_SCHEMA = {
     socket: WINSOCK_SOCKET_FIELDS,
     datagramRow: stateKeys<WsaIdleDatagram>({ handle: true, handleFlags: true, config: true }),
     datagramConfig: stateKeys<WsaDatagramConfig>({
-        af: true, type: true, protocol: true, nonBlocking: true, overlapped: true, binding: true, options: true, events: true,
+        af: true, type: true, protocol: true, nonBlocking: true, overlapped: true, listenBacklog: true, binding: true, options: true, events: true,
     }),
     datagramOptions: [...WSA_DATAGRAM_OPTION_KEYS].sort(),
     datagramBinding: ['address', 'kind', 'port'],
@@ -121,7 +121,7 @@ const hexHandle = (handle: number) => "0x" + (handle >>> 0).toString(16);
 
 function describeIdleDatagram(item: WsaIdleDatagram): string {
     const local = item.config.binding ? { port: item.config.binding.port } as never : null;
-    return describeWsaSocket(item.handle, { af: item.config.af, type: item.config.type, state: "new", local });
+    return describeWsaSocket(item.handle, { af: item.config.af, type: item.config.type, state: item.config.listenBacklog ? "listening" : "new", local });
 }
 
 export function restoreWinsockSavestate(process: Process, state: WsaProcessState, saved: WinsockState): void {
@@ -159,9 +159,9 @@ export function restoreWinsockSavestate(process: Process, state: WsaProcessState
 
 export function registerWinsockSavestate(process: Process, state: WsaProcessState): () => void {
     return savestateParticipants.add({
-        id: 'winsock', version: 3, order: 77, covers: ['wsock32', 'ws2_32'], schema: WINSOCK_SCHEMA as unknown as SaveValue,
+        id: 'winsock', version: 4, order: 77, covers: ['wsock32', 'ws2_32'], schema: WINSOCK_SCHEMA as unknown as SaveValue,
         // Version 2 has less memory for an answer than ANSWER_ROOM. The program may still read the old blocks, so they stay as they are.
-        migrations: { 2: { schemaHash: '43ca4e1da044c1db', migrate: saved => ({ ...(saved as object), protoent: 0, servent: 0 }) } },
+        migrations: { 3: { schemaHash: 'e3d692c19297dda9', migrate: saved => saved }, 2: { schemaHash: '43ca4e1da044c1db', migrate: saved => ({ ...(saved as object), protoent: 0, servent: 0 }) } },
         capture: () => {
             try {
                 return captureWinsockSavestate(process, state) as unknown as SaveValue;

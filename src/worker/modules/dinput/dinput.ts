@@ -93,6 +93,7 @@ const DIEDFL_ATTACHEDONLY = 0x00000001;
 // Structure: dwSize(4) + guidInstance(16) + guidProduct(16) + dwDevType(4) +
 //            tszInstanceName(260) + tszProductName(260) + guidFFDriver(16) = 576 bytes
 const DIDEVICEINSTANCEA_SIZE = 580;
+const DIDEVICEINSTANCEW_SIZE = 1100;
 const DIMOUSESTATE_SIZE = 16;
 const DIMOUSESTATE2_SIZE = 20;
 const DIKEYBOARDSTATE_SIZE = 256;
@@ -158,7 +159,8 @@ const DIDFT_POV = 0x00000010;
 const DIPH_DEVICE = 0;
 const DIPH_BYOFFSET = 1;
 const DIPH_BYID = 2;
-const DIDEVICEOBJECTINSTANCEA_SIZE = 316; // DX5+ A variant; DX3 subset is the first 288 bytes
+const DIDEVICEOBJECTINSTANCEA_SIZE = 316;
+const DIDEVICEOBJECTINSTANCEW_SIZE = 576;
 
 // Object-type GUIDs (dinput.h), little-endian byte order
 const GUID_XAXIS  = [0xE0, 0x02, 0x6D, 0xA3, 0xF3, 0xC9, 0xCF, 0x11, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00];
@@ -1000,7 +1002,7 @@ export class DInput implements IModule {
         };
 
         // Custom implementation for IDirectInputA_EnumDevices with proper callback invocation
-        const enumDevices = (di8: boolean): ThunkImplementation => (ctx, mem, args) => {
+        const enumDevices = (di8: boolean, wide = false): ThunkImplementation => (ctx, mem, args) => {
             const thisPtr = args[0];
             const dwDevType = args[1];  // Device type filter (0 = all)
             const lpCallback = args[2]; // LPDIENUMDEVICESCALLBACKA
@@ -1114,61 +1116,10 @@ export class DInput implements IModule {
 
                 const device = devices[currentIdx++];
 
-                // Allocate DIDEVICEINSTANCEA structure
-                const diAddr = this.process.memory.alloc(DIDEVICEINSTANCEA_SIZE);
+                const size = wide ? DIDEVICEINSTANCEW_SIZE : DIDEVICEINSTANCEA_SIZE;
+                const diAddr = this.process.memory.alloc(size);
                 allocatedMemory.push(diAddr);
-
-                // Refetch guest memory after alloc. AddressSpace allocations can force
-                // buffer refreshes, and stale views here will corrupt callback payloads.
-                const curMem = this.getMemory();
-                const curView = new DataView(curMem.buffer, curMem.byteOffset, curMem.byteLength);
-
-                // Zero out the structure first
-                for (let i = 0; i < DIDEVICEINSTANCEA_SIZE; i++) {
-                    curMem[diAddr + i] = 0;
-                }
-
-                let offset = 0;
-
-                // dwSize (DWORD)
-                curView.setUint32(diAddr + offset, DIDEVICEINSTANCEA_SIZE, true);
-                offset += 4;
-
-                // guidInstance (GUID - 16 bytes)
-                for (let i = 0; i < 16; i++) {
-                    curMem[diAddr + offset + i] = device.guidInstance[i];
-                }
-                offset += 16;
-
-                // guidProduct (GUID - 16 bytes)
-                for (let i = 0; i < 16; i++) {
-                    curMem[diAddr + offset + i] = device.guidProduct[i];
-                }
-                offset += 16;
-
-                // dwDevType (DWORD)
-                curView.setUint32(diAddr + offset, device.devType, true);
-                offset += 4;
-
-                // tszInstanceName (CHAR[260] = MAX_PATH)
-                const instanceNameBytes = encodeAnsi(device.instanceName);
-                for (let i = 0; i < Math.min(instanceNameBytes.length, 259); i++) {
-                    curMem[diAddr + offset + i] = instanceNameBytes[i];
-                }
-                offset += 260;
-
-                // tszProductName (CHAR[260] = MAX_PATH)
-                const productNameBytes = encodeAnsi(device.productName);
-                for (let i = 0; i < Math.min(productNameBytes.length, 259); i++) {
-                    curMem[diAddr + offset + i] = productNameBytes[i];
-                }
-                offset += 260;
-
-                // guidFFDriver (GUID - 16 bytes) - leave as zeros
-                offset += 16;
-
-                // wUsagePage, wUsage (WORD, WORD)
-                // Leave as zeros
+                this.fillDeviceInstance(diAddr, size, wide, device);
 
                 // Invoke callback: BOOL CALLBACK EnumDevicesCallback(LPCDIDEVICEINSTANCEA lpddi, LPVOID pvRef)
                 const callbackMgr = callbackManager;
@@ -1266,6 +1217,7 @@ export class DInput implements IModule {
         };
         this.exports["IDirectInputA_EnumDevices"] = enumDevices(false);
         this.exports["IDirectInput8A_EnumDevices"] = enumDevices(true);
+        this.exports["IDirectInput8W_EnumDevices"] = enumDevices(true, true);
 
         // Custom implementation for IDirectInputA_CreateDevice
         this.exports["IDirectInputA_CreateDevice"] = (ctx, mem, args) => {
@@ -1492,7 +1444,7 @@ export class DInput implements IModule {
             return DI_OK;
         };
 
-        this.exports["IDirectInputDeviceA_GetDeviceInfo"] = (ctx, mem, args) => {
+        const getDeviceInfo = (wide: boolean): ThunkImplementation => (ctx, mem, args) => {
             const thisPtr = args[0];
             const lpddi = args[1];
             Logger.log(LogCategory.SYSTEM, `IDirectInputDeviceA_GetDeviceInfo: this=0x${thisPtr.toString(16)} lpddi=0x${lpddi.toString(16)}`);
@@ -1504,9 +1456,11 @@ export class DInput implements IModule {
             if (size < 4) return DIERR_INVALIDPARAM;
 
             const device = this.getDevice(thisPtr);
-            this.writeDeviceInstance(mem, lpddi, size, device?.deviceType ?? "unknown", device?.isDI8 ?? false);
+            this.writeDeviceInstance(lpddi, size, wide, device?.deviceType ?? "unknown", device?.isDI8 ?? false);
             return DI_OK;
         };
+        this.exports["IDirectInputDeviceA_GetDeviceInfo"] = getDeviceInfo(false);
+        this.exports["IDirectInputDevice8W_GetDeviceInfo"] = getDeviceInfo(true);
 
         this.exports["IDirectInputDeviceA_GetDeviceState"] = (ctx, mem, args) =>
             this.getDeviceStateImpl(mem, args[0], args[1], args[2]);
@@ -1696,10 +1650,7 @@ export class DInput implements IModule {
             return DIERR_UNSUPPORTED;
         };
 
-        // Write a DIDEVICEOBJECTINSTANCEA into guest memory (cap bytes = caller's dwSize
-        // for GetObjectInfo, full 316 for EnumObjects). Layout: dwSize, guidType(16),
-        // dwOfs, dwType, dwFlags, tszName[260], then DX5 FF/HID fields (zeroed).
-        const writeObjectInstance = (addr: number, obj: DeviceObjectSpec, cap: number): void => {
+        const writeObjectInstance = (addr: number, obj: DeviceObjectSpec, cap: number, wide: boolean): void => {
             const m = this.getMemory();
             const view = new DataView(m.buffer, m.byteOffset, m.byteLength);
             m.fill(0, addr, addr + cap);
@@ -1708,6 +1659,11 @@ export class DInput implements IModule {
             if (cap >= 24) view.setUint32(addr + 20, obj.dwOfs, true);
             if (cap >= 28) view.setUint32(addr + 24, obj.dwType, true);
             if (cap >= 32) view.setUint32(addr + 28, 0, true); // dwFlags
+            if (wide) {
+                const chars = Math.min(260, Math.floor((cap - 32) / 2));
+                if (chars > 0) Marshaler.writeWideString(m, addr + 32, obj.name, chars);
+                return;
+            }
             const nameBytes = encodeAnsi(obj.name);
             for (let i = 0; i < Math.min(nameBytes.length, 259) && 32 + i < cap; i++) {
                 m[addr + 32 + i] = nameBytes[i];
@@ -1716,7 +1672,7 @@ export class DInput implements IModule {
 
         // EnumObjects(this, lpCallback, pvRef, dwFlags) — invoke the app callback once per
         // device object (axes/buttons/keys), async via CallbackManager like EnumDevices.
-        this.exports["IDirectInputDeviceA_EnumObjects"] = (ctx, mem, args) => {
+        const enumObjects = (wide: boolean): ThunkImplementation => (ctx, mem, args) => {
             const thisPtr = args[0];
             const lpCallback = args[1];
             const pvRef = args[2];
@@ -1752,9 +1708,10 @@ export class DInput implements IModule {
             const processNext = (): void => {
                 if (currentIdx >= objects.length) return;
                 const obj = objects[currentIdx++];
-                const addr = this.process.memory.alloc(DIDEVICEOBJECTINSTANCEA_SIZE);
+                const size = wide ? DIDEVICEOBJECTINSTANCEW_SIZE : DIDEVICEOBJECTINSTANCEA_SIZE;
+                const addr = this.process.memory.alloc(size);
                 allocated.push(addr);
-                writeObjectInstance(addr, obj, DIDEVICEOBJECTINSTANCEA_SIZE);
+                writeObjectInstance(addr, obj, size, wide);
 
                 const { callbackId } = callbackMgr.invokeCallback(
                     lpCallback,
@@ -1800,10 +1757,11 @@ export class DInput implements IModule {
             }
             return { value: 0, suspendedForCallback: true, callbackId: firstCallbackId, stackCleanup: 16 };
         };
+        this.exports["IDirectInputDeviceA_EnumObjects"] = enumObjects(false);
 
         // GetObjectInfo(this, pdidoi, dwObj, dwHow) — fill the object descriptor for one
         // control, addressed by state offset (BYOFFSET) or by DIDFT id (BYID).
-        this.exports["IDirectInputDeviceA_GetObjectInfo"] = (ctx, mem, args) => {
+        const getObjectInfo = (wide: boolean): ThunkImplementation => (ctx, mem, args) => {
             const thisPtr = args[0];
             const pdidoi = args[1];
             const dwObj = args[2];
@@ -1826,9 +1784,10 @@ export class DInput implements IModule {
                     `IDirectInputDeviceA_GetObjectInfo: type=${device?.deviceType} dwObj=0x${dwObj.toString(16)} how=${dwHow} -> NOT FOUND`);
                 return DIERR_OBJECTNOTFOUND;
             }
-            writeObjectInstance(pdidoi, match, Math.min(cbSize, DIDEVICEOBJECTINSTANCEA_SIZE));
+            writeObjectInstance(pdidoi, match, Math.min(cbSize, wide ? DIDEVICEOBJECTINSTANCEW_SIZE : DIDEVICEOBJECTINSTANCEA_SIZE), wide);
             return DI_OK;
         };
+        this.exports["IDirectInputDeviceA_GetObjectInfo"] = getObjectInfo(false);
 
         // GetDeviceData — buffered input (keyboard, mouse, gamepad/joystick)
         this.exports["IDirectInputDeviceA_GetDeviceData"] = (ctx, mem, args) => {
@@ -2054,7 +2013,6 @@ export class DInput implements IModule {
         this.exports["IDirectInput8W_QueryInterface"] = this.exports["IDirectInputA_QueryInterface"];
         this.exports["IDirectInput8W_AddRef"] = this.exports["IDirectInputA_AddRef"];
         this.exports["IDirectInput8W_Release"] = this.exports["IDirectInputA_Release"];
-        this.exports["IDirectInput8W_EnumDevices"] = this.exports["IDirectInput8A_EnumDevices"];
         this.exports["IDirectInput8W_GetDeviceStatus"] = this.exports["IDirectInputA_GetDeviceStatus"];
         this.exports["IDirectInput8W_RunControlPanel"] = this.exports["IDirectInputA_RunControlPanel"];
         this.exports["IDirectInput8W_Initialize"] = this.exports["IDirectInput8A_Initialize"];
@@ -2129,7 +2087,7 @@ export class DInput implements IModule {
         this.exports["IDirectInputDevice8W_AddRef"] = this.exports["IDirectInputDeviceA_AddRef"];
         this.exports["IDirectInputDevice8W_Release"] = this.exports["IDirectInputDeviceA_Release"];
         this.exports["IDirectInputDevice8W_GetCapabilities"] = this.exports["IDirectInputDeviceA_GetCapabilities"];
-        this.exports["IDirectInputDevice8W_EnumObjects"] = this.exports["IDirectInputDeviceA_EnumObjects"];
+        this.exports["IDirectInputDevice8W_EnumObjects"] = enumObjects(true);
         this.exports["IDirectInputDevice8W_GetProperty"] = this.exports["IDirectInputDeviceA_GetProperty"];
         this.exports["IDirectInputDevice8W_SetProperty"] = this.exports["IDirectInputDeviceA_SetProperty"];
         this.exports["IDirectInputDevice8W_Acquire"] = this.exports["IDirectInputDeviceA_Acquire"];
@@ -2139,8 +2097,7 @@ export class DInput implements IModule {
         this.exports["IDirectInputDevice8W_SetDataFormat"] = this.exports["IDirectInputDeviceA_SetDataFormat"];
         this.exports["IDirectInputDevice8W_SetEventNotification"] = this.exports["IDirectInputDeviceA_SetEventNotification"];
         this.exports["IDirectInputDevice8W_SetCooperativeLevel"] = this.exports["IDirectInputDeviceA_SetCooperativeLevel"];
-        this.exports["IDirectInputDevice8W_GetObjectInfo"] = this.exports["IDirectInputDeviceA_GetObjectInfo"];
-        this.exports["IDirectInputDevice8W_GetDeviceInfo"] = this.exports["IDirectInputDeviceA_GetDeviceInfo"];
+        this.exports["IDirectInputDevice8W_GetObjectInfo"] = getObjectInfo(true);
         this.exports["IDirectInputDevice8W_RunControlPanel"] = this.exports["IDirectInputDeviceA_RunControlPanel"];
         this.exports["IDirectInputDevice8W_Initialize"] = this.exports["IDirectInputDeviceA_Initialize"];
         this.exports["IDirectInputDevice8W_CreateEffect"] = this.exports["IDirectInputDevice2A_CreateEffect"];
@@ -2266,19 +2223,11 @@ export class DInput implements IModule {
                 const device = devices[currentIdx++];
 
                 // Synthesize the DIDEVICEINSTANCE for this device.
-                const diAddr = this.process.memory.alloc(DIDEVICEINSTANCEA_SIZE);
+                const size = wide ? DIDEVICEINSTANCEW_SIZE : DIDEVICEINSTANCEA_SIZE;
+                const diAddr = this.process.memory.alloc(size);
                 allocatedMemory.push(diAddr);
+                this.fillDeviceInstance(diAddr, size, wide, { ...device, guidInstance: device.guid, guidProduct: device.guid });
                 const curMem = this.getMemory();
-                const curView = new DataView(curMem.buffer, curMem.byteOffset, curMem.byteLength);
-                for (let i = 0; i < DIDEVICEINSTANCEA_SIZE; i++) curMem[diAddr + i] = 0;
-                curView.setUint32(diAddr, DIDEVICEINSTANCEA_SIZE, true);
-                for (let i = 0; i < 16; i++) curMem[diAddr + 4 + i] = device.guid[i];       // guidInstance
-                for (let i = 0; i < 16; i++) curMem[diAddr + 20 + i] = device.guid[i];      // guidProduct
-                curView.setUint32(diAddr + 36, device.devType, true);                       // dwDevType (low byte @ +0x24)
-                const inName = encodeAnsi(device.instanceName);
-                for (let i = 0; i < Math.min(inName.length, 259); i++) curMem[diAddr + 40 + i] = inName[i];
-                const prName = encodeAnsi(device.productName);
-                for (let i = 0; i < Math.min(prName.length, 259); i++) curMem[diAddr + 300 + i] = prName[i];
 
                 // Create the live device object the callback will receive + use.
                 const deviceAddr = this.createDevice8Object(curMem, device.type, wide);
@@ -2945,42 +2894,38 @@ export class DInput implements IModule {
         return true;
     }
 
-    private writeDeviceInstance(mem: Uint8Array, address: number, size: number, deviceType: string, di8: boolean): void {
-        const freshMem = this.getMemory();
-        const view = new DataView(freshMem.buffer, freshMem.byteOffset, freshMem.byteLength);
-        const cappedSize = Math.min(size, DIDEVICEINSTANCEA_SIZE);
-        for (let i = 0; i < cappedSize; i++) mem[address + i] = 0;
-        view.setUint32(address, cappedSize, true);
-
+    private writeDeviceInstance(address: number, size: number, wide: boolean, deviceType: string, di8: boolean): void {
         const isKeyboard = deviceType === "keyboard";
         const isMouse = deviceType === "mouse";
         const isGamepad = deviceType === "gamepad" || deviceType === "joystick";
-        const guidInstance = isKeyboard ? GUID_SYS_KEYBOARD : (isMouse ? GUID_SYS_MOUSE : (isGamepad ? GUID_SYS_GAMEPAD : GUID_SYS_KEYBOARD));
-        const guidProduct = guidInstance;
-        const devType = this.getDeviceTypeValue(isKeyboard ? "keyboard" : isMouse ? "mouse" : isGamepad ? "joystick" : "unknown", di8);
-        const instanceName = isKeyboard ? "Keyboard" : (isMouse ? "Mouse" : (isGamepad ? "Gamepad" : "Input Device"));
-        const productName = isKeyboard ? "Standard Keyboard" : (isMouse ? "Standard Mouse" : (isGamepad ? "Browser Gamepad" : "Input Device"));
+        const guid = isMouse ? GUID_SYS_MOUSE : isGamepad ? GUID_SYS_GAMEPAD : GUID_SYS_KEYBOARD;
+        this.fillDeviceInstance(address, Math.min(size, wide ? DIDEVICEINSTANCEW_SIZE : DIDEVICEINSTANCEA_SIZE), wide, {
+            guidInstance: guid,
+            guidProduct: guid,
+            devType: this.getDeviceTypeValue(isKeyboard ? "keyboard" : isMouse ? "mouse" : isGamepad ? "joystick" : "unknown", di8),
+            instanceName: isKeyboard ? "Keyboard" : isMouse ? "Mouse" : isGamepad ? "Gamepad" : "Input Device",
+            productName: isKeyboard ? "Standard Keyboard" : isMouse ? "Standard Mouse" : isGamepad ? "Browser Gamepad" : "Input Device",
+        });
+    }
 
-        let offset = 4;
-        if (offset + 16 <= cappedSize) {
-            for (let i = 0; i < 16; i++) mem[address + offset + i] = guidInstance[i];
-        }
-        offset += 16;
-        if (offset + 16 <= cappedSize) {
-            for (let i = 0; i < 16; i++) mem[address + offset + i] = guidProduct[i];
-        }
-        offset += 16;
-        if (offset + 4 <= cappedSize) view.setUint32(address + offset, devType, true);
-        offset += 4;
-        if (offset + 260 <= cappedSize) {
-            const bytes = encodeAnsi(instanceName);
-            for (let i = 0; i < Math.min(bytes.length, 259); i++) mem[address + offset + i] = bytes[i];
-        }
-        offset += 260;
-        if (offset + 260 <= cappedSize) {
-            const bytes = encodeAnsi(productName);
-            for (let i = 0; i < Math.min(bytes.length, 259); i++) mem[address + offset + i] = bytes[i];
-        }
+    /** DIDEVICEINSTANCE, A or W, within `size` bytes. A field that does not fit is left out. */
+    private fillDeviceInstance(address: number, size: number, wide: boolean, device: {
+        guidInstance: ArrayLike<number>; guidProduct: ArrayLike<number>; devType: number; instanceName: string; productName: string;
+    }): void {
+        const mem = this.getMemory();
+        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+        mem.fill(0, address, address + size);
+        view.setUint32(address, size, true);
+        if (size >= 20) mem.set(device.guidInstance, address + 4);
+        if (size >= 36) mem.set(device.guidProduct, address + 20);
+        if (size >= 40) view.setUint32(address + 36, device.devType, true);
+        const nameBytes = wide ? 520 : 260;
+        [device.instanceName, device.productName].forEach((name, i) => {
+            const at = 40 + i * nameBytes;
+            if (at + nameBytes > size) return;
+            if (wide) Marshaler.writeWideString(mem, address + at, name, 260);
+            else mem.set(encodeAnsi(name).subarray(0, 259), address + at);
+        });
     }
 
     reset(): void {

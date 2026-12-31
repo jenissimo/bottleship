@@ -1,3 +1,4 @@
+import { AutomationTables } from "./oleaut32-tables";
 import { dateFromStr, dateFromUdate, udateFromDate, formatDate } from "./oleaut32-date";
 import { getSystemColorRef } from "./user32/system";
 import { automationPicture } from "./oleaut32-picture";
@@ -38,33 +39,35 @@ const VT_BYREF = 0x4000;
 const VT_TYPEMASK = 0x0fff;
 
 export const OLEAUT32_FIELDS = {
-    name: 'transient', exports: 'host', process: 'host', typeLibRuntime: 'derive', safeArray: 'save',
+    name: 'transient', exports: 'host', process: 'host', tables: 'save', typeLibRuntime: 'save', safeArray: 'save',
 } as const satisfies Record<string, FieldPolicy>;
 
 export interface Oleaut32State {
     safeArrays: Uint32Array;
+    types: ReturnType<TypeLibRuntime["captureState"]>;
+    tables: [string, number][];
 }
 
 export const OLEAUT32_SCHEMA = {
     module: OLEAUT32_FIELDS,
     safeArrayRow: ['descriptor', 'data'],
-    state: stateKeys<Oleaut32State>({ safeArrays: true }),
+    library: ["ptr", "refCount", "libAttrAddr", "path", "libid"],
+    info: ["ptr", "refCount", "libPtr", "index", "typeAttrAddr", "guid", "kind"],
+    table: ["name", "address"],
+    state: stateKeys<Oleaut32State>({ safeArrays: true, tables: true, types: true }),
 };
 
 export class Oleaut32 implements IModule {
     name = "oleaut32";
     exports: Record<string, ThunkImplementation> = {};
     private process!: Process;
+    private readonly tables = new AutomationTables();
     private typeLibRuntime = new TypeLibRuntime();
     private safeArray = createSafeArrayExports();
 
     captureSavestate(): Oleaut32State {
         if (hasErrorInfo(this.process)) throw new CaptureRefusal("oleaut32: live Automation error info");
-        const open = this.typeLibRuntime.openForSavestate();
-        if (open.length > 0) {
-            throw new Error(`oleaut32: not idle, ${open.length} thing(s) open: ${open.slice(0, 4).join(', ')}${open.length > 4 ? ', …' : ''}`);
-        }
-        return { safeArrays: this.safeArray.captureState() };
+        return { safeArrays: this.safeArray.captureState(), types: this.typeLibRuntime.captureState(), tables: this.tables.capture() };
     }
 
     restoreSavestate(s: Oleaut32State): void {
@@ -72,11 +75,18 @@ export class Oleaut32 implements IModule {
         const open = this.typeLibRuntime.openForSavestate();
         if (open.length > 0) throw new Error(`oleaut32: the fresh session is not idle: ${open.slice(0, 4).join(', ')}`);
         this.safeArray.restoreState(s.safeArrays);
+        this.tables.restore(this.process, s.tables);
+        this.typeLibRuntime.restoreState(s.types);
     }
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'oleaut32', version: 1, order: 67, covers: ['oleaut32'], schema: OLEAUT32_SCHEMA as unknown as SaveValue,
+            id: 'oleaut32', version: 2, order: 67, covers: ['oleaut32'], schema: OLEAUT32_SCHEMA as unknown as SaveValue,
+            migrations: {
+                1: { schemaHash: "1dd6aade52f87f64", migrate: v => ({
+                    safeArrays: (v as Record<string, SaveValue>).safeArrays!, types: { libraries: [], infos: [] }, tables: [],
+                }) },
+            },
             capture: () => {
                 try {
                     return this.captureSavestate() as unknown as SaveValue;
@@ -147,7 +157,7 @@ export class Oleaut32 implements IModule {
         };
 
         const sysAllocStringLen = this.exports["SysAllocStringLen"];
-        this.exports["OleCreateFontIndirect"] = automationFont(process, sysAllocStringLen).create;
+        this.exports["OleCreateFontIndirect"] = automationFont(process, sysAllocStringLen, this.tables).create;
         this.exports["OleTranslateColor"] = (ctx, mem, args) => {
             const [color, palette, dst] = args;
             const type = color >>> 24;
@@ -160,7 +170,7 @@ export class Oleaut32 implements IModule {
             }
             return S_OK;
         };
-        const picture = automationPicture(process);
+        const picture = automationPicture(process, this.tables);
         this.exports["VarDateFromUdate"] = dateFromUdate;
         this.exports["VarDateFromStr"] = dateFromStr;
         this.exports["VarUdateFromDate"] = udateFromDate;
@@ -535,6 +545,7 @@ export class Oleaut32 implements IModule {
 
     reset(): void {
         forgetErrorInfo(this.process);
+        this.tables.reset();
         this.typeLibRuntime.reset();
         this.safeArray.reset();
     }

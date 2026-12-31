@@ -322,6 +322,7 @@ export function emitPsMain(
     boundColorTargets = 0xF,
     /** Place of each float register in c[]; absent when c[] is the register file. */
     constantSlots?: ReadonlyMap<number, number>,
+    fixedVertex = false,
 ): string {
     const ps1x = prog.major === 1;
     const writesColor: [boolean, boolean, boolean, boolean] = [
@@ -357,7 +358,7 @@ export function emitPsMain(
         const slot = (): number => constantSlots ? packedSlot(constantSlots, num) : Math.min(Math.max(0, num), maxConstIdx);
         const base = prog.usesRelativeConst
             ? relativeConstExpr(`${num}`)
-            : (a.defConsts.has(num) ? `dc${num}` : `psc.c[${slot()}]`);
+            : (a.defConsts.has(num) ? `dc${num}` : fixedVertex ? `u.stageConstants[${num}]` : `psc.c[${slot()}]`);
         return ps1x ? `clamp(${base}, vec4<f32>(-1.0), vec4<f32>(1.0))` : base;
     };
 
@@ -582,6 +583,9 @@ export function emitPsMain(
         body.line(`return ${outVar};`);
     }
 
+    if (fixedVertex) return `fn shadePixel(in: PsInput) -> vec4<f32> {
+    ${body.toString().replace(/\n/g, "\n    ")}
+}`;
     const outputType = needsOutputStruct ? "PsOutput" : "@location(0) vec4<f32>";
     const fogPrelude = fog ? `${FFP_FOG_WGSL}\n\n` : "";
     const outputStruct = needsOutputStruct ? [
