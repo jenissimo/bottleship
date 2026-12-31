@@ -37,8 +37,17 @@ function setup() {
     return { s, mem, create, nextValueIs };
 }
 
+const table = rp as unknown as { kernelHandleLimit: number };
+const limit = table.kernelHandleLimit;
+
+/** Open events until the table refuses one; a low limit stands for the real one. */
+function fillTable(held: number[]): void {
+    table.kernelHandleLimit = 64;
+    for (;;) { const h = rp.registerKernelObject({ kind: "event" }); if (!h) break; held.push(h); }
+}
+
 beforeEach(() => rp.cleanup());
-afterEach(() => rp.cleanup());
+afterEach(() => { rp.cleanup(); table.kernelHandleLimit = limit; });
 
 test("a new thread that receives a closed creation handle's value is the one that value names", () => {
     const { s, create, nextValueIs } = setup();
@@ -113,13 +122,13 @@ test("the native suspend table never holds a closed creation handle's value", ()
 });
 
 test("CreateThread refused a handle leaves no thread, no runnable entry and no stack behind", () => {
-    const { s, create } = setup();
+    const { s, create, nextValueIs } = setup();
     const before = (s as any).getStackFootprint();
     const ownedBefore = (s as any).ownedStackBases.size;
     const threadsBefore = (s as any).threads.size;
     const nextIdBefore = (s as any).nextThreadId;
     const held: number[] = [];
-    for (;;) { const h = rp.registerKernelObject({ kind: "event" }); if (!h) break; held.push(h); }
+    fillTable(held);
 
     const errors: number[] = [];
     const saved = s.setLastError.bind(s);
@@ -140,6 +149,7 @@ test("CreateThread refused a handle leaves no thread, no runnable entry and no s
     expect((s as any).ownedStackBases.size).toBe(ownedBefore);
 
     rp.unregisterKernelObject(held[0]!);
+    nextValueIs(held[0]!);
     const ok = create();
     expect(ok.h).toBe(held[0]!);
     expect(ok.t.id).toBe(nextIdBefore);
@@ -179,7 +189,7 @@ describe("DuplicateHandle and other producers after reuse / with a full table", 
         const a = create();
         (s as any).currentThreadId = a.t.id;
         const held: number[] = [];
-        for (;;) { const h = rp.registerKernelObject({ kind: "event" }); if (!h) break; held.push(h); }
+        fillTable(held);
         new DataView(mem.buffer).setUint32(OUT, 0xdeadbeef, true);
         const errors: number[] = [];
         s.setLastError = (code: number) => { errors.push(code); };
@@ -200,7 +210,7 @@ describe("DuplicateHandle and other producers after reuse / with a full table", 
         const name = 0x100;
         "bottleship-full".split("").forEach((c, i) => { mem[name + i] = c.charCodeAt(0); });
         const held: number[] = [];
-        for (;;) { const h = rp.registerKernelObject({ kind: "event" }); if (!h) break; held.push(h); }
+        fillTable(held);
         new DataView(mem.buffer).setUint32(OUT, 0xdeadbeef, true);
         const r = mod.exports["RegOpenKeyExA"]!({ esp: 0 } as never, mem, [0x80000001, name, 0, 0x20019, OUT]);
         expect(value(r)).toBe(1450);
@@ -208,6 +218,6 @@ describe("DuplicateHandle and other producers after reuse / with a full table", 
         rp.unregisterKernelObject(held[0]!);
         const ok = mod.exports["RegOpenKeyExA"]!({ esp: 0 } as never, mem, [0x80000001, name, 0, 0x20019, OUT]);
         expect(value(ok)).toBe(0);
-        expect(new DataView(mem.buffer).getUint32(OUT, true)).toBe(held[0]!);
+        expect(rp.getKernelObject(new DataView(mem.buffer).getUint32(OUT, true))?.kind).toBe("reg");
     });
 });

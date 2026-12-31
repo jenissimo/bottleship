@@ -13,9 +13,9 @@ import type { HarnessService } from "../service";
 import { SystemResourceProvider, ResourceType } from "../../core/resources/system-resource-provider";
 import { comDoubleFreeCount, comLifecycleLog, comPoolStats, comReuseStats, poisonComObject } from "../../core/com/com-memory";
 
-/** End of each typed handle range (system-resource-provider layout). */
+/** End of each typed handle range (system-resource-provider layout); kernel handles go on in a second one. */
 const RANGE_END: Record<string, number> = {
-    [ResourceType.KERNEL_OBJECT]: 0x40000,
+
     [ResourceType.USER_OBJECT]: 0x50000,
     [ResourceType.FILE_HANDLE]: 0x60000,
     [ResourceType.GDI_OBJECT]: 0x70000,
@@ -25,6 +25,7 @@ export function registerResourceCommands(svc: HarnessService): void {
     svc.register("resources", () => {
         const p = SystemResourceProvider.getInstance() as unknown as {
             getStatistics(): Record<string, { count: number; peak: number }>;
+            kernelHandleKinds(): Record<string, number>;
             nextComHandle: number; nextGdiHandle: number; nextKernelHandle: number;
             nextUserHandle: number; nextFileHandle: number;
             freeComHandles: number[]; freeUserHandles: number[];
@@ -54,6 +55,7 @@ export function registerResourceCommands(svc: HarnessService): void {
                 remaining: end !== undefined ? Math.max(0, Math.floor((end - nextHandle) / 4)) : null,
                 exhausted: end !== undefined ? nextHandle >= end : false,
                 recycled: freeList[type] ?? 0,
+                ...(type === ResourceType.KERNEL_OBJECT && { kinds: p.kernelHandleKinds() }),
             };
         }
         return out;
