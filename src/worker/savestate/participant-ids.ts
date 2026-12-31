@@ -8,6 +8,7 @@ export const PARTICIPANT_IDS = [
     'module-images',
     'msvcp140',
     'msvcp90',
+    'msvcp60',
     'msvcrt',
     'crtdll',
     'resources',
