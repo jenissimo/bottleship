@@ -726,7 +726,9 @@ const syncModule = (() => {
     const fastPathLeaveCriticalSection: FastPathImplementation = (esp, dataView, mem8, mem32) => {
         const ptr = dataView.getUint32(esp + 4, true);
 
-        if (ptr === 0 || ptr + 24 > mem8.length || (ptr & 3) !== 0) return 0;
+        if (ptr === 0 || ptr + 24 > mem8.length) return 0;
+        // Programs with packed structures have such sections, and the slow path of Enter takes them.
+        if ((ptr & 3) !== 0) return null;
         const ptr32 = ptr >>> 2;
 
         const rec = mem32[ptr32 + 2]; // offset 8: RecursionCount
