@@ -2,6 +2,8 @@
  * User32 drawing / RECT-op / icon handlers. Self-contained: rect math + GDI
  * text/icon draw stubs that use only module imports (no window-manager state).
  */
+import { isValidAddress } from '../../core/memory/address-guard';
+import { COLOR_BTNFACE, drawRaisedEdge, drawSunkenEdge } from './classic-theme';
 import { ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
 import { Logger, LogCategory } from '../../core/logger';
 import { System } from '../../core/system';
@@ -377,7 +379,35 @@ export function registerWindowDrawingExports(exports: Record<string, ThunkImplem
         return drawIconToHdc(hdc, hIcon, x, y, 0, 0) ? 1 : 0;
     };
     exports['DrawCaption'] = () => 1;
-    exports['DrawFrameControl'] = () => 1;
+    exports['DrawFrameControl'] = (ctx, mem, args) => {
+        const [hdc, rect, type, state] = args;
+        const DFC_BUTTON = 4, DFCS_BUTTONPUSH = 16, DFCS_PUSHED = 0x200, DFCS_ADJUSTRECT = 0x2000;
+        if (type !== DFC_BUTTON || (state & 0xff) !== DFCS_BUTTONPUSH) return 1;
+        const adjust = state & DFCS_ADJUSTRECT;
+        if (!rect || (rect >>> 0) > mem.byteLength - 16 || !isValidAddress(mem, rect, 16, adjust ? 'w' : 'r')) return 0;
+        const gdi = System.getInstance().gdiContext;
+        const dc = gdi.getDC(hdc);
+        if (!dc) return 0;
+        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+        const x = view.getInt32(rect, true), y = view.getInt32(rect + 4, true);
+        const right = view.getInt32(rect + 8, true), bottom = view.getInt32(rect + 12, true);
+        const w = right - x, h = bottom - y;
+        if (w < 4 || h < 4) return 0;
+        dc.save();
+        try {
+            dc.fillStyle = COLOR_BTNFACE;
+            dc.fillRect(x, y, w, h);
+            (state & DFCS_PUSHED ? drawSunkenEdge : drawRaisedEdge)(dc, x, y, w, h);
+        } finally { dc.restore(); }
+        if (adjust) {
+            view.setInt32(rect, x + 2, true);
+            view.setInt32(rect + 4, y + 2, true);
+            view.setInt32(rect + 8, right - 2, true);
+            view.setInt32(rect + 12, bottom - 2, true);
+        }
+        gdi.setOverlayDirty(true);
+        return 1;
+    };
     exports['DrawEdge'] = () => 1;
     exports['DrawIconEx'] = (ctx, mem, args) => {
         const hdc = args[0];
