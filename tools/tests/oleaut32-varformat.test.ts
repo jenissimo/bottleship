@@ -193,3 +193,22 @@ test("by-reference integers convert the referenced value and leave the caller's 
     expect(v.getInt16(src + 8, true)).toBe(-14);
     expect(v.getInt16(fmt, true)).toBe(-14);
 });
+
+test("VariantCopyInd dereferences BSTR* while VariantCopy preserves the reference", () => {
+    v.setUint16(src, 0x4008, true);
+    v.setUint32(src + 8, fmt, true);
+    v.setUint32(fmt, fmt + 12, true);
+    v.setUint32(fmt + 8, 3, true);
+    mem.set([65, 0, 66, 0xfe], fmt + 12);
+    expect(call("VariantCopy", dst, src)).toBe(0);
+    expect(v.getUint16(dst, true)).toBe(0x4008);
+    expect(v.getUint32(dst + 8, true)).toBe(fmt);
+    expect(call("VariantCopyInd", dst, src)).toBe(0);
+    expect(v.getUint16(dst, true)).toBe(8);
+    const ptr = v.getUint32(dst + 8, true);
+    expect(ptr).not.toBe(fmt + 12);
+    expect([...mem.subarray(ptr, ptr + 5)]).toEqual([65, 0, 66, 0, 0]);
+    expect(v.getUint32(ptr - 4, true)).toBe(3);
+    v.setUint32(src + 8, mem.length - 1, true);
+    expect(call("VariantCopyInd", dst, src)).toBe(0x80070057);
+});

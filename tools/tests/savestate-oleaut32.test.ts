@@ -367,3 +367,23 @@ test("MSFT segment offsets are relative to the resource, with bounded names", ()
     data[348] = 5;
     expect(readMsftLibrary(data, "a.tlb")).toBeNull();
 });
+
+test("MSFT imports resolve the external OLE_COLOR alias by GUID", () => {
+    const data = new Uint8Array(548);
+    const v = new DataView(data.buffer);
+    // Directory at 88, one interface, one imported alias, two GUIDs, name,
+    // type description, then one HRESULT property setter and its parameter.
+    for (const [pos, value] of [[0, 0x5446534d], [4, 0x10002], [32, 1],
+        [88, 328], [92, 100], [104, 428], [108, 12], [168, 440], [172, 32],
+        [200, 472], [204, 16], [232, 488], [236, 8], [328, 4], [332, 496], [352, 1],
+        [428, 0x6010000], [436, 16], [488, 0x7fff001d], [492, 1], [496, 36],
+        [500, 36], [504, 25], [512, 28], [516, 0x420], [520, 1], [532, 1], [536, -501]]) {
+        v.setUint32(pos!, value!, true);
+    }
+    writeGuidToMem(data, 456, "66504301-be0f-101a-8bbb-00aa00300cab");
+    data.set([4, 0, 0, 0, 84, 101, 115, 116], 480);
+    const type = () => readMsftLibrary(data, "test.tlb")?.types[0]?.methods?.[0]?.args[0]?.type;
+    expect(type()).toBe(19);
+    v.setUint32(436, 32, true);
+    expect(type()).toBe(0);
+});

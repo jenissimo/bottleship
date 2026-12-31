@@ -42,6 +42,19 @@ export function readMsftLibrary(data: Uint8Array, path: string): TypeLibDescript
             return inner ? inner | 0x4000 : 0;
         }
         if (word(td) !== 29) return 0;
+        if (target & 1) {
+            const imp = segment(1, target & ~3, 12);
+            if (imp < 0 || !(int(imp) & 0x10000)) return 0;
+            const key = segment(5, int(imp + 8), 16);
+            if (key < 0) return 0;
+            const guid = readGuidFromMem(data, key);
+            switch (guid) {
+                case "66504301-be0f-101a-8bbb-00aa00300cab": return 19; // OLE_COLOR
+                case "bef6e003-a874-101a-8bba-00aa00300cab":
+                case "7bf80981-bf32-101a-8bbb-00aa00300cab": return 0x10009;
+                default: return 0;
+            }
+        }
         const other = segment(0, target, 100);
         if (other < 0) return 0;
         const kind = int(other) & 15;

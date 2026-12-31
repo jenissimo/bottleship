@@ -534,29 +534,30 @@ export class Oleaut32 implements IModule {
         const alloc = (size: number) => System.getInstance().process?.memory?.allocHeapBlock(size) ?? 0;
         if (!srcBstr) return 0;
         const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+        if (srcBstr < 4 || srcBstr > mem.length) return 0;
         const byteLen = view.getUint32(srcBstr - 4, true);
-        const charLen = byteLen / 2;
-        const totalSize = 4 + byteLen + 2;
-        const block = alloc(totalSize);
+        if (byteLen > mem.length - srcBstr) return 0;
+        const block = alloc(byteLen + 6);
         if (!block) return 0;
-        view.setUint32(block, byteLen, true);
-        for (let i = 0; i < charLen; i++) {
-            view.setUint16(block + 4 + i * 2, view.getUint16(srcBstr + i * 2, true), true);
-        }
-        view.setUint16(block + 4 + byteLen, 0, true);
+        const fresh = System.getInstance().process?.getCurrentMemory?.() ?? mem;
+        new DataView(fresh.buffer, fresh.byteOffset, fresh.byteLength).setUint32(block, byteLen, true);
+        fresh.copyWithin(block + 4, srcBstr, srcBstr + byteLen);
+        fresh.fill(0, block + 4 + byteLen, block + 6 + byteLen);
         return block + 4;
     }
 
     private variantCopy(mem: Uint8Array, dest: number, src: number): number {
         if (dest === src) return S_OK;
         this.variantClear(mem, dest);
-        const srcVt = this.readVariantType(mem, src);
+        const srcVt = new DataView(mem.buffer, mem.byteOffset, mem.byteLength).getUint16(src, true);
         const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
         view.setUint16(dest, srcVt, true);
         if (srcVt === VT_BSTR) {
             const srcBstr = view.getUint32(src + 8, true);
             const newBstr = this.copyBstr(mem, srcBstr);
-            view.setUint32(dest + 8, newBstr, true);
+            if (srcBstr && !newBstr) return 0x8007000e;
+            const fresh = System.getInstance().process?.getCurrentMemory?.() ?? mem;
+            new DataView(fresh.buffer, fresh.byteOffset, fresh.byteLength).setUint32(dest + 8, newBstr, true);
             return S_OK;
         }
         mem.set(mem.subarray(src + 2, src + 16), dest + 2);
@@ -565,13 +566,15 @@ export class Oleaut32 implements IModule {
 
     /** VariantCopy after resolving one level of VT_BYREF indirection on the source. */
     private variantCopyInd(mem: Uint8Array, dest: number, src: number): number {
-        const srcVt = this.readVariantType(mem, src);
+        const srcVt = new DataView(mem.buffer, mem.byteOffset, mem.byteLength).getUint16(src, true);
         if (!(srcVt & VT_BYREF)) return this.variantCopy(mem, dest, src);
 
         const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
         const vt = srcVt & VT_TYPEMASK;
         const ref = view.getUint32(src + 8, true) >>> 0;
-        if (!ref) return E_INVALIDARG;
+        const bytes = vt === VT_I2 || vt === VT_BOOL ? 2 : vt === VT_R8 ? 8 : 4;
+        if (!ref || ref + bytes > mem.length || !isValidAddress(mem, ref, bytes, "r")) return E_INVALIDARG;
+        if (srcVt & VT_ARRAY) return E_INVALIDARG;
 
         this.variantClear(mem, dest);
         view.setUint16(dest, vt, true);
@@ -584,7 +587,11 @@ export class Oleaut32 implements IModule {
             case VT_BOOL: view.setInt16(dest + 8, view.getInt16(ref, true), true); return S_OK;
             case VT_BSTR:
                 // A BYREF BSTR points at the BSTR variable, not at the characters.
-                view.setUint32(dest + 8, this.copyBstr(mem, view.getUint32(ref, true) >>> 0), true);
+                const bstr = view.getUint32(ref, true);
+                const copy = this.copyBstr(mem, bstr);
+                if (bstr && !copy) return 0x8007000e;
+                const fresh = System.getInstance().process?.getCurrentMemory?.() ?? mem;
+                new DataView(fresh.buffer, fresh.byteOffset, fresh.byteLength).setUint32(dest + 8, copy, true);
                 return S_OK;
             case VT_EMPTY:
             case VT_NULL: return S_OK;
