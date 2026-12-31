@@ -1,3 +1,4 @@
+import { parseNumber, numberFromParse } from "./oleaut32-decimal";
 import { IModule } from "../core/module";
 import { Process } from "../core/process";
 import { ThunkImplementation } from "../core/thunking/thunk-dispatcher";
@@ -25,6 +26,7 @@ const VT_R4 = 4;
 const VT_R8 = 5;
 const VT_BSTR = 8;
 const VT_BOOL = 11;
+const VT_UI1 = 17;
 const VT_UI4 = 19;
 const VT_BYREF = 0x4000;
 const VT_TYPEMASK = 0x0fff;
@@ -232,6 +234,76 @@ export class Oleaut32 implements IModule {
             return block + 4;
         };
         this.exports["SysAllocStringByteLen"] = sysAllocStringByteLen;
+
+        const putText = (ctx: Parameters<ThunkImplementation>[0], mem: Uint8Array, dst: number, text: string) => {
+            if (!dst || dst + 4 > mem.length || !isValidAddress(mem, dst, 4, "rw")) return E_INVALIDARG;
+            const out = Number(sysAllocStringLen(ctx, mem, [0, text.length]));
+            if (!out) return 0x8007000e;
+            const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+            for (let i = 0; i < text.length; i++) view.setUint16(out + i * 2, text.charCodeAt(i), true);
+            view.setUint32(dst, out, true);
+            return S_OK;
+        };
+        this.exports["VarBstrFromI2"] = (ctx, mem, a) => putText(ctx, mem, a[3] >>> 0, String((a[0] << 16) >> 16));
+        this.exports["VarBstrFromI4"] = (ctx, mem, a) => putText(ctx, mem, a[3] >>> 0, String(a[0] | 0));
+        this.exports["VarBstrFromUI1"] = (ctx, mem, a) => putText(ctx, mem, a[3] >>> 0, String(a[0] & 255));
+        const getText = (mem: Uint8Array, ptr: number) => {
+            if (!ptr) return "";
+            if (ptr < 4 || ptr > mem.length || !isValidAddress(mem, ptr - 4, 4, "r")) return null;
+            const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+            const size = view.getUint32(ptr - 4, true);
+            if (ptr + size > mem.length || (size && !isValidAddress(mem, ptr, size, "r"))) return null;
+            let text = "";
+            for (let p = ptr; p + 1 < ptr + size; p += 2) text += String.fromCharCode(view.getUint16(p, true));
+            return text;
+        };
+        this.exports["VarBstrCat"] = (ctx, mem, args) => {
+            const a = getText(mem, args[0] >>> 0), b = getText(mem, args[1] >>> 0);
+            if (a === null || b === null) return E_INVALIDARG;
+            return putText(ctx, mem, args[2] >>> 0, a + b);
+        };
+        this.exports["VarBstrCmp"] = (_ctx, mem, args) => {
+            let a = getText(mem, args[0] >>> 0), b = getText(mem, args[1] >>> 0);
+            if (a === null || b === null) return E_INVALIDARG;
+            if (args[3] & 1) { a = a.toLowerCase(); b = b.toLowerCase(); }
+            return a === b ? 1 : a < b ? 0 : 2;
+        };
+        this.exports["VarParseNumFromStr"] = parseNumber;
+        this.exports["VarNumFromParseNum"] = numberFromParse;
+        this.exports["VarFormat"] = (ctx, mem, [source, format, , , , result]) => {
+            const src = source >>> 0, fmt = format >>> 0, dst = result >>> 0;
+            if (!src || !dst || src + 16 > mem.length || dst + 4 > mem.length ||
+                !isValidAddress(mem, src, 16, "r") || !isValidAddress(mem, dst, 4, "rw")) return E_INVALIDARG;
+            const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+            let mask = "";
+            if (fmt) {
+                for (let p = fmt; ; p += 2) {
+                    if (p + 2 > mem.length || !isValidAddress(mem, p, 2, "r")) return E_INVALIDARG;
+                    const c = view.getUint16(p, true);
+                    if (!c) break;
+                    if (mask.length >= 255) return E_INVALIDARG;
+                    mask += String.fromCharCode(c);
+                }
+            }
+            const vt = view.getUint16(src, true);
+            const base = vt & ~VT_BYREF;
+            const size = base === VT_UI1 ? 1 : base === VT_I2 ? 2 : 4;
+            const p = vt & VT_BYREF ? view.getUint32(src + 8, true) : src + 8;
+            if (!p || p + size > mem.length || !isValidAddress(mem, p, size, "r")) return E_INVALIDARG;
+            let value: number;
+            switch (base) {
+                case VT_UI1: value = view.getUint8(p); break;
+                case VT_I2: value = view.getInt16(p, true); break;
+                case VT_I4: value = view.getInt32(p, true); break;
+                case VT_UI4: value = view.getUint32(p, true); break;
+                default: return 0x80004001;
+            }
+            if (mask && !/^#+0*$|^0+$/.test(mask)) return 0x80004001;
+            const digits = mask.replace(/^#+/, "").length;
+            const magnitude = value === 0 && mask && !digits ? "" : String(Math.abs(value));
+            const text = (value < 0 ? "-" : "") + magnitude.padStart(digits, "0");
+            return putText(ctx, mem, dst, text);
+        };
 
         // ---- VARIANT functions ----
 

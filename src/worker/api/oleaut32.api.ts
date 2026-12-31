@@ -67,6 +67,10 @@ export const oleaut32Module: ModuleDescriptor = {
         makeFunc("RegisterTypeLib", 3, { ordinal: 163, onUnimplemented: "hresult" }),
 
         // Variant conversion functions
+        makeFunc("VarBstrCat", 3, { ordinal: 313, onUnimplemented: "hresult" }),
+        makeFunc("VarBstrCmp", 4, { ordinal: 314, onUnimplemented: "hresult" }),
+        makeFunc("VarParseNumFromStr", 5, { ordinal: 46, onUnimplemented: "hresult" }),
+        makeFunc("VarNumFromParseNum", 4, { ordinal: 47, onUnimplemented: "hresult" }),
         makeFunc("VarI2FromStr", 4, { ordinal: 54, onUnimplemented: "hresult" }),
         makeFunc("VarI4FromStr", 4, { ordinal: 64, onUnimplemented: "hresult" }),
         makeFunc("VarR4FromStr", 4, { ordinal: 74, onUnimplemented: "hresult" }),
