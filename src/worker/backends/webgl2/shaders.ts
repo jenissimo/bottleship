@@ -78,6 +78,21 @@ function withDefinition(code: string, definition: string) {
     return code.slice(0, at) + definition + code.slice(at);
 }
 
+/** @transient(constant shader text) GLSL ES 3.00 has no textureGather. Reads at the centres of the four texels give the same values for every filter. */
+const GATHER = `vec4 gather_(highp sampler2D t, highp vec2 at, int c) {
+    highp vec2 size = vec2(textureSize(t, 0));
+    highp vec2 low = (floor(at * size - 0.5) + 0.5) / size;
+    highp vec2 high = low + 1.0 / size;
+    return vec4(textureLod(t, vec2(low.x, high.y), 0.0)[c], textureLod(t, high, 0.0)[c],
+        textureLod(t, vec2(high.x, low.y), 0.0)[c], textureLod(t, low, 0.0)[c]);
+}
+`;
+
+export function withGather(code: string) {
+    const out = code.replace(/\btextureGather\(/g, "gather_(");
+    return out === code ? code : withDefinition(out, GATHER);
+}
+
 export type Transfer = { encode: readonly number[]; decode: readonly Key[] };
 
 export function applyTransfer(code: string, textures: Reflection["textures"], { encode, decode }: Transfer) {
@@ -113,7 +128,8 @@ export function link(gl: WebGL2RenderingContext, compile: Compile, vs: Stage, fs
             : { code: "#version 300 es\nvoid main() {}", textures: [], uniforms: [] };
         shaders.push(info);
         const shader = gl.createShader(vertex ? gl.VERTEX_SHADER : gl.FRAGMENT_SHADER)!;
-        gl.shaderSource(shader, transfer ? applyTransfer(info.code, info.textures, vertex ? { ...transfer, encode: [] } : transfer) : info.code);
+        const code = withGather(info.code);
+        gl.shaderSource(shader, transfer ? applyTransfer(code, info.textures, vertex ? { ...transfer, encode: [] } : transfer) : code);
         gl.compileShader(shader);
         gl.attachShader(program, shader);
         gl.deleteShader(shader);
