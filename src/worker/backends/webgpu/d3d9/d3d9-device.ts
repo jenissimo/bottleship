@@ -1,6 +1,7 @@
 import { D3D9ColorSnapshot } from "./color-snapshot";
 /// <reference types="@webgpu/types" />
 import { WebGPUBackend } from "../webgpu-backend";
+import { emitPsMain } from "./shader/emit/ps";
 import { RenderFramePool, type ProgrammableDrawState, type RenderFrame } from "../render-frame";
 import { LruCache } from "../../../core/collections/lru-cache";
 import { registerGpuDeviceObserver } from "../../../core/gpu/gpu-device-lifecycle";
@@ -4008,6 +4009,14 @@ export class D3D9Device {
     getActivePsShader(): CompiledPs | null {
         if (this.activePixelShader === 0) return null;
         return this.psShaderRegistry.get(this.activePixelShader) ?? null;
+    }
+
+    private fixedVertexPixelShader(): CompiledPs | null {
+        if (this.activeVertexShader || !this.activePixelShader) return null;
+        const ps = this.getActivePsShader();
+        if (!ps || ps.prog.major !== 1 || ps.analysis.usesLegacyBumpEnv || ps.analysis.writesDepth ||
+            ps.analysis.constantCount > FFP_MAX_STAGES || ps.prog.usesRelativeConst) return null;
+        return ps;
     }
 
     /** Diagnostic: enumerate created vertex/pixel shaders with a compact disassembly.
@@ -10949,7 +10958,8 @@ export class D3D9Device {
         // so the common key keeps the shape it had.
         const dimMask = (this.boundCubeMask() | this.boundVolumeMask()) & ((1 << stages) - 1);
         const dim = dimMask !== 0 ? `|dim${dimMask.toString(16)}` : "";
-        return `${numericKey}|${fvfHigh}|s${stages}${texGen}${dim}|rt${this.activeColorTargetKey()}`
+        const pixel = this.activePixelShader && this.fixedVertexPixelShader() ? `|ps${this.activePixelShader}` : "";
+        return `${numericKey}|${fvfHigh}|s${stages}${texGen}${dim}${pixel}|rt${this.activeColorTargetKey()}`
             + `|${computeBlendKey(this.getRS)}|${this.alphaTestKey()}|${computeDepthKey(this.getRS)}`
             + `|df${this.activeDepthTargetFormat()}`
             + `|${this.rasterStateKey()}`
@@ -10967,6 +10977,7 @@ export class D3D9Device {
      * the pipeline cache key carries it (blendCacheKey).
      */
     private texGenActive(stageCount: number): boolean {
+        if (this.activePixelShader && this.fixedVertexPixelShader()) return true;
         for (let s = 0; s < stageCount; s++) {
             if ((this.getTextureStageState(s, D3DTSS_TEXCOORDINDEX) & 0xffff0000) !== 0) return true;
         }
@@ -10981,6 +10992,10 @@ export class D3D9Device {
      * one-stage shader small.
      */
     private activeStageCount(): number {
+        if (this.activePixelShader && !this.activeVertexShader) {
+            const ps = this.fixedVertexPixelShader();
+            if (ps) return 1 + Math.max(0, ...ps.analysis.samplers, ...ps.analysis.readsTexcoord);
+        }
         let n = 1;
         for (let s = 1; s < FFP_MAX_STAGES; s++) {
             const op = this.textureStageStates.get(this.makeStageStateKey(s, D3DTSS_COLOROP));
@@ -11194,7 +11209,7 @@ export class D3D9Device {
             ffpStageCount = this.activeStageCount();
             const strides = this.slotStrides(stride0Override);
             const built = buildShaderFromDecl(declElements, alphaTest, lit, ffpStageCount, strides, slotMask,
-                this.texGenActive(ffpStageCount), ffpSamplerStates, this.flatShadingEnabled(), cubeMask, takesDepthBias);
+                this.texGenActive(ffpStageCount), ffpSamplerStates, this.flatShadingEnabled(), cubeMask, takesDepthBias, this.fixedVertexPixelShader());
             shaderModule = gpuDevice.createShaderModule({ code: countingSource = built.wgsl });
             this.observeShaderCompilation(shaderModule, null, "ffp-declaration");
             vertexBuffers = built.buffers;
@@ -11212,7 +11227,7 @@ export class D3D9Device {
             const texGen = this.texGenActive(ffpStageCount);
             shaderModule = gpuDevice.createShaderModule({
                 code: countingSource = buildShader(fvf, alphaTest, lit, ffpStageCount, texGen, boundStride, ffpSamplerStates,
-                    this.flatShadingEnabled(), cubeMask, takesDepthBias),
+                    this.flatShadingEnabled(), cubeMask, takesDepthBias, this.fixedVertexPixelShader()),
             });
             this.observeShaderCompilation(shaderModule, null, "ffp-fvf");
             vertexBuffers = [{ arrayStride: layout.arrayStride, attributes: layout.attributes }];
@@ -12188,7 +12203,9 @@ export class D3D9Device {
         const index = frame.nextFfpState(block.length);
         const slot = frame.ffpStates[index];
         slot.block.set(block);
-        this.censusFfpGaps(stages);
+        const pixel = this.activePixelShader && this.fixedVertexPixelShader();
+        if (pixel) slot.block.set(this.psConstants.subarray(0, pixel.analysis.constantCount * 4), ffpStageConstantOffset(0));
+        else this.censusFfpGaps(stages);
         slot.stageCount = stageCount;
         // The pipeline for this draw is keyed on the same cube mask (blendCacheKey's dimMask),
         // so a cube stage here is a cube slot there.
@@ -14225,6 +14242,7 @@ fn unpackColor(color: u32) -> vec4<f32> {
  * texture stage, matching D3D (specular is not modulated by the texture).
  */
 export function emitFfpShader(d: {
+    pixelShader?: CompiledPs | null;
     inputFields: string[];
     hasRhw: boolean;
     hasTex: boolean;
@@ -14362,13 +14380,14 @@ export function emitFfpShader(d: {
     const stageCount = Math.max(1, Math.min(d.stageCount ?? 1, FFP_MAX_STAGES));
     // A stage samples whenever the pipeline was built to: either the vertex carries texture
     // coordinates, or a stage generates its own (D3DTSS_TCI_*) and needs no attribute at all.
-    const samples = d.hasTex || d.texGen;
+    const pixel = d.pixelShader;
+    const samples = d.hasTex || d.texGen || !!pixel;
     const cubeStageMask = (d.cubeStageMask ?? 0) >>> 0;
     const stageIsCube = (s: number): boolean => ((cubeStageMask >>> s) & 1) !== 0;
     const stageBindings = samples
         ? Array.from({ length: stageCount }, (_unused, s) =>
-            `@group(0) @binding(${1 + s * 2}) var texSampler${s || ""}: sampler;\n` +
-            `@group(0) @binding(${2 + s * 2}) var tex${s || ""}: `
+            `@group(0) @binding(${1 + s * 2}) var ${pixel ? "samp" : "texSampler"}${s || ""}: sampler;\n` +
+            `@group(0) @binding(${2 + s * 2}) var tex${pixel ? s : s || ""}: `
             + `${stageIsCube(s) ? "texture_cube<f32>" : "texture_2d<f32>"};`).join("\n")
         : "";
 
@@ -14459,7 +14478,18 @@ export function emitFfpShader(d: {
     };
     // TEMP starts at (0,0,0,0) and SPECULAR is vertex colour 1 — both are D3DTA registers the
     // stage cascade may read, so they exist for the whole cascade, not per stage.
-    const stageBody = samples
+    const inputs = Array.from({ length: stageCount }, (_, s) => s);
+    const pixelFunction = pixel ? `
+struct PsInput {
+    col0: vec4<f32>,
+    col1: vec4<f32>,
+    ${inputs.map(s => `tex${s}: vec4<f32>,`).join("\n    ")}
+}
+${emitPsMain(pixel.prog, pixel.analysis, null, cubeStageMask, 0, null, null, undefined, 0,
+    d.samplerStates, false, 1, undefined, true)}` : "";
+    const stageBody = pixel
+        ? `    _c = shadePixel(PsInput(input.color, input.specular, ${inputs.map(s => `input.tc${s}`).join(", ")}));`
+        : samples
         ? `    let _spec = input.specular;
     var _tmp: vec4<f32> = vec4<f32>(0.0);\n`
             + Array.from({ length: stageCount }, (_unused, s) => emitStage(s)).join("\n")
@@ -14594,7 +14624,7 @@ ${texCoordBody}
     return out;
 }
 
-${emitFfpCombinerWgsl(unhandledOpMagenta() ? "vec4<f32>(1.0, 0.0, 1.0, 1.0)" : "dst")}
+${pixelFunction || emitFfpCombinerWgsl(unhandledOpMagenta() ? "vec4<f32>(1.0, 0.0, 1.0, 1.0)" : "dst")}
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
@@ -14602,10 +14632,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let _diff = input.color;
     var _c: vec4<f32> = _diff;
 ${stageBody}
-    // SPECULARENABLE is a runtime render state, not a property of whether the
-    // vertex shader was built with T&L lighting.  Unlit FFP draws can still
-    // supply COLOR1 and D3D adds it after the texture cascade.
-    if (u.ctrl0.z > 0.5) { _c = vec4<f32>(clamp(_c.rgb + input.specular.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), _c.a); }
+    ${pixel ? "" : `if (u.ctrl0.z > 0.5) { _c = vec4<f32>(clamp(_c.rgb + input.specular.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), _c.a); }`}
     ${alphaTestSnippet(d.alphaTest, "_c.a")}
     var _fogFactor = input.fog;
     if (u.fogParams.w >= 1.0 && u.fogParams.w < 4.0) {
@@ -14624,7 +14651,7 @@ ${stageBody}
 function buildShader(fvf: number, alphaTest: AlphaTest | null = null, litRequested = false, stageCount = 1,
                      texGen = false, boundStride = 0,
                      samplerStates?: ReadonlyMap<number, SamplerSpec>, flatShading = false,
-                     cubeStageMask = 0, depthBias = false): string {
+                     cubeStageMask = 0, depthBias = false, pixelShader: CompiledPs | null = null): string {
     const f = planFvf(fvf, boundStride);
     const lit = litRequested && !f.hasRhw;
 
@@ -14682,6 +14709,7 @@ function buildShader(fvf: number, alphaTest: AlphaTest | null = null, litRequest
         alphaTest,
         flatShading,
         depthBias,
+        pixelShader,
     });
 }
 
@@ -14837,6 +14865,7 @@ function buildShaderFromDecl(
     /** Stages whose bound texture is a cube map — see emitFfpShader.cubeStageMask. */
     cubeStageMask = 0,
     depthBias = false,
+    pixelShader: CompiledPs | null = null,
 ): {
     wgsl: string;
     /** One layout per stream slot, indexed by stream number; null for slots the
@@ -15074,6 +15103,7 @@ function buildShaderFromDecl(
         alphaTest,
         flatShading,
         depthBias,
+        pixelShader,
     });
 
     return { wgsl, buffers, hasTexture: hasTex || texGen };
