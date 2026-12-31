@@ -494,3 +494,45 @@ test("IPicture selects its bitmap and renders HIMETRIC source bounds into the de
         }
     }
 });
+
+test("SafeArrayDestroyData clears static storage in place across repeated use and restore", () => {
+    const b = boot();
+    const psa = 0x3000;
+    const api = (name: string) => b.ole.exports[name]!({} as never, memory, [psa]);
+    Mem.writeUint32(psa, 0x00920002);
+    Mem.writeUint32(psa + 4, 2);
+    Mem.writeUint32(psa + 16, 3);
+    Mem.writeUint32(psa + 24, 2);
+    expect(api("SafeArrayAllocData")).toBe(0);
+    const data = Mem.readUint32(psa + 12)!;
+    b.ole.restoreSavestate(b.ole.captureSavestate());
+    for (let i = 0; i < 2; i++) {
+        memory.fill(123, data, data + 13);
+        Mem.writeUint32(psa + 8, 1);
+        expect(api("SafeArrayDestroyData")).toBe(0x8002000d);
+        expect(memory[data]).toBe(123);
+        Mem.writeUint32(psa + 8, 0);
+        expect(api("SafeArrayDestroyData")).toBe(0);
+        expect(Mem.readUint32(psa + 12)).toBe(data);
+        expect(memory.slice(data, data + 12)).toEqual(new Uint8Array(12));
+        expect(memory[data + 12]).toBe(123);
+        expect(b.freed).not.toContain(data);
+    }
+});
+
+test("static SAFEARRAY validates external storage before clearing elements", () => {
+    const b = boot();
+    const psa = 0x3000;
+    const clear = () => b.ole.exports.SafeArrayDestroyData!({} as never, memory, [psa]);
+    Mem.writeUint32(psa, 0x00020001);
+    Mem.writeUint32(psa + 4, 4);
+    Mem.writeUint32(psa + 12, 0x4000);
+    Mem.writeUint32(psa + 16, 0xffffffff);
+    Mem.writeUint32(0x4000, 7);
+    expect(clear()).toBe(0x80070057);
+    expect(Mem.readUint32(0x4000)).toBe(7);
+    Mem.writeUint32(psa + 16, 1);
+    expect(clear()).toBe(0);
+    expect(Mem.readUint32(0x4000)).toBe(0);
+    expect(Mem.readUint32(psa + 12)).toBe(0x4000);
+});
