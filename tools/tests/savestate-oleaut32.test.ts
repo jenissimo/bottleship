@@ -5,7 +5,6 @@ import { ThunkGenerator } from "../../src/worker/core/thunking/thunk-generator";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { readGuidFromMem, writeGuidToMem } from "../../src/worker/core/com/typelib/typelib-types";
 import { System } from "../../src/worker/core/system";
-import { CaptureRefusal } from "../../src/worker/savestate/object-codecs";
 import { savestateParticipants } from "../../src/worker/savestate/participant";
 
 const bytes = (v: unknown) => {
@@ -15,7 +14,7 @@ const bytes = (v: unknown) => {
 
 type Handler = (ctx: unknown, mem: Uint8Array, args: number[]) => number;
 type Internals = Record<string, unknown> & { exports: Record<string, Handler> };
-interface Booted { ole: Oleaut32 & Internals; handlers: Record<string, Handler>; freed: number[]; nextAllocation: () => number }
+interface Booted { generator: ThunkGenerator; ole: Oleaut32 & Internals; handlers: Record<string, Handler>; freed: number[]; nextAllocation: () => number }
 
 const system = System.getInstance();
 const savedProcess = system.process;
@@ -38,7 +37,7 @@ function boot(heapStart = 0x100000): Booted {
     system.process = process as never;
     const ole = new Oleaut32() as Oleaut32 & Internals;
     ole.initialize(process as never);
-    return { ole, handlers, freed, nextAllocation: () => next };
+    return { ole, generator, handlers, freed, nextAllocation: () => next };
 }
 
 function createArray(b: Booted, elements: number): number {
@@ -87,54 +86,76 @@ describe("oleaut32 participant", () => {
         const a = boot();
         createArray(a, 4);
         const base = a.ole.captureSavestate();
-        const values: Oleaut32State = { safeArrays: new Uint32Array([0x500000, 0x500040, 0x500080, 0x5000c0]) };
-        expect(Object.keys(values).sort()).toEqual(Object.keys(base).sort());
-        for (const [field, value] of Object.entries(values) as Array<[keyof Oleaut32State, unknown]>) {
-            expect({ field, same: bytes(value) === bytes(base[field]) }).toEqual({ field, same: false });
-            const fresh = boot().ole;
-            fresh.restoreSavestate(structuredClone({ ...base, [field]: value }) as Oleaut32State);
-            expect({ field, value: bytes(fresh.captureSavestate()[field]) }).toEqual({ field, value: bytes(value) });
-        }
+        expect(Object.keys(base).sort()).toEqual(["safeArrays", "tables", "types"]);
+        const fresh = boot().ole;
+        fresh.restoreSavestate(structuredClone(base));
+        expect(bytes(fresh.captureSavestate())).toBe(bytes(base));
     });
 
     test("a SAFEARRAY table of odd length is not restored", () => {
         const a = boot();
         createArray(a, 4);
-        expect(() => a.ole.restoreSavestate({ safeArrays: new Uint32Array(3) })).toThrow("oleaut32: a SAFEARRAY table of 3 words is not a list of pairs");
+        expect(() => a.ole.restoreSavestate({ ...a.ole.captureSavestate(), safeArrays: new Uint32Array(3) })).toThrow("oleaut32: a SAFEARRAY table of 3 words is not a list of pairs");
         expect(a.ole.captureSavestate().safeArrays.length).toBe(2);
     });
 
-    test("a loaded type library and a type info refuse the save by kind, address and name until they are released", () => {
-        const b = boot();
-        const lib = loadTypeLib(b);
-        expect(lib).toBeGreaterThan(0);
-        const hex = (n: number) => `0x${n.toString(16)}`;
-        expect(() => b.ole.captureSavestate()).toThrow(`oleaut32: not idle, 1 thing(s) open: type library ${hex(lib)} "SUN"`);
-        expect(b.handlers.TL_GetTypeInfo!({}, memory, [lib, 0, 0x2300])).toBe(0);
+    test("type info keeps its containing library across a save after the last external release", () => {
+        const a = boot();
+        const lib = loadTypeLib(a);
+        expect(a.handlers.TL_GetTypeInfo!({}, memory, [lib, 0, 0x2300])).toBe(0);
         const info = Mem.readUint32(0x2300)!;
-        expect(info).toBeGreaterThan(0);
-        expect(() => b.ole.captureSavestate()).toThrow(
-            `oleaut32: not idle, 2 thing(s) open: type library ${hex(lib)} "SUN", type info ${hex(info)} "BlowfishCipher"`);
-        expect(b.handlers.TL_Release!({}, memory, [lib])).toBe(0);
-        expect(() => b.ole.captureSavestate()).toThrow(`oleaut32: not idle, 1 thing(s) open: type info ${hex(info)} "BlowfishCipher"`);
+        expect(a.handlers.TI_AddRef!({}, memory, [info])).toBe(2);
+        expect(a.handlers.TL_Release!({}, memory, [lib])).toBe(0);
+        const state = structuredClone(a.ole.captureSavestate());
+        const b = boot();
+        b.ole.restoreSavestate(state);
+        expect(bytes(b.ole.captureSavestate())).toBe(bytes(state));
+        expect(b.handlers.TI_GetTypeAttr!({}, memory, [info, 0x2400])).toBe(0);
+        expect(Mem.readUint32(0x2400)).toBe(state.types.infos[0]!.typeAttrAddr);
+        expect(b.handlers.TI_GetContainingTypeLib!({}, memory, [info, 0x2404, 0x2408])).toBe(0);
+        expect(Mem.readUint32(0x2404)).toBe(lib);
+        expect(b.handlers.TI_Release!({}, memory, [info])).toBe(1);
         expect(b.handlers.TI_Release!({}, memory, [info])).toBe(0);
-        expect(b.ole.captureSavestate()).toEqual({ safeArrays: new Uint32Array(0) });
-    });
-
-    test("a second reference keeps the type library open", () => {
-        const b = boot();
-        const lib = loadTypeLib(b);
-        expect(b.handlers.TL_AddRef!({}, memory, [lib])).toBe(2);
-        expect(b.handlers.TL_Release!({}, memory, [lib])).toBe(1);
-        expect(() => b.ole.captureSavestate()).toThrow("type library");
+        expect(b.handlers.TL_GetTypeInfoCount!({}, memory, [lib])).toBe(2);
         expect(b.handlers.TL_Release!({}, memory, [lib])).toBe(0);
-        expect(() => b.ole.captureSavestate()).not.toThrow();
+        expect(b.ole.captureSavestate().types).toEqual({ libraries: [], infos: [] });
     });
 
-    test("more than four open things are counted and the list is cut", () => {
+    test("a dangling library pointer does not install a partial table", () => {
+        const a = boot();
+        const lib = loadTypeLib(a);
+        a.handlers.TL_GetTypeInfo!({}, memory, [lib, 0, 0x2300]);
+        const state = a.ole.captureSavestate();
+        state.types.infos[0]!.libPtr++;
         const b = boot();
-        for (let i = 0; i < 6; i++) loadTypeLib(b);
-        expect(() => b.ole.captureSavestate()).toThrow(/^oleaut32: not idle, 6 thing\(s\) open: (type library 0x[0-9a-f]+ "SUN", ){4}…$/);
+        expect(() => b.ole.restoreSavestate(state)).toThrow("invalid type info");
+        expect(b.ole.captureSavestate().types.libraries).toHaveLength(0);
+    });
+
+    test("restored font and picture methods use existing guest tables without allocating replacements", () => {
+        const a = boot();
+        a.ole.reset();
+        a.ole.recreateVTables();
+        writeGuidToMem(memory, 0x13200, "bef6e002-a874-101a-8bba-00aa00300cab");
+        expect(a.ole.exports.OleCreateFontIndirect!({}, memory, [0, 0x13200, 0x13300])).toBe(0);
+        const font = Mem.readUint32(0x13300)!;
+        writeGuidToMem(memory, 0x13200, "7bf80981-bf32-101a-8bbb-00aa00300cab");
+        expect(a.ole.exports.OleCreatePictureIndirect!({}, memory, [0, 0x13200, 0, 0x13304])).toBe(0);
+        const pic = Mem.readUint32(0x13304)!;
+        const state = structuredClone(a.ole.captureSavestate());
+        const b = boot();
+        b.ole.reset();
+        b.ole.recreateVTables();
+        b.generator.restoreState(a.generator.captureState());
+        const before = b.nextAllocation();
+        b.ole.restoreSavestate(state);
+        expect(before).toBe(b.nextAllocation());
+        expect(bytes(b.ole.captureSavestate())).toBe(bytes(state));
+        expect(b.handlers.get_Size!({}, memory, [font, 0x13400])).toBe(0);
+        expect(Mem.readUint32(0x13400)).toBe(80000);
+        expect(b.handlers.Invoke!({}, memory, [pic, 3, 0, 0, 2, 0x13500, 0x13600, 0, 0])).toBe(0);
+        expect(Mem.readUint16(0x13608)).toBe(65535);
+        expect(b.handlers.Release!({}, memory, [pic])).toBe(0);
     });
 
     test("a restore into a session that is not idle fails", () => {
@@ -144,14 +165,16 @@ describe("oleaut32 participant", () => {
         expect(() => b.ole.restoreSavestate(saved)).toThrow(`oleaut32: the fresh session is not idle: type library 0x${lib.toString(16)} "SUN"`);
     });
 
-    test("the registered participant covers oleaut32, refuses with a CaptureRefusal and has a pinned schema", () => {
+    test("the registered participant migrates v1 arrays with no live Automation objects", () => {
         const b = boot();
         const undo = b.ole.registerSavestate();
         try {
             expect(savestateParticipants.coveredModules().has("oleaut32")).toBe(true);
-            expect(savestateParticipants.schemas().oleaut32).toEqual({ version: 1, schemaHash: "1dd6aade52f87f64" });
-            loadTypeLib(b);
-            expect(() => savestateParticipants.all().find(p => p.id === "oleaut32")!.capture({} as never)).toThrow(CaptureRefusal);
+            expect(savestateParticipants.schemas().oleaut32).toEqual({ version: 2, schemaHash: "25a2c7ae38661ff6" });
+            const migration = savestateParticipants.migrationFor("oleaut32", { version: 1, schemaHash: "1dd6aade52f87f64" });
+            const safeArrays = new Uint32Array([0x500000, 0x500040]);
+            b.ole.restoreSavestate(migration!.migrate({ safeArrays }) as unknown as Oleaut32State);
+            expect(b.ole.captureSavestate()).toEqual({ safeArrays, tables: [], types: { libraries: [], infos: [] } });
         } finally {
             undo();
         }

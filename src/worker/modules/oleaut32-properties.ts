@@ -1,7 +1,7 @@
 import type { Process } from "../core/process";
 import { Mem } from "../core/memory/mem-accessor";
 import { isValidUserAddress } from "../core/memory/address-guard";
-import { installComVtable } from "../core/com/install-com-vtable";
+import { AutomationTables } from "./oleaut32-tables";
 import type { ThunkImplementation } from "../core/thunking/thunk-dispatcher";
 
 const offset = 128;
@@ -9,8 +9,7 @@ const badPointer = 0x80004003;
 const iidDispatch = "00020400-0000-0000-c000-000000000046";
 
 export function propertyDispatch(process: Process, moduleName: string, iid: string,
-    base: Record<string, ThunkImplementation>, props: [number, string, number][]) {
-    let table = 0;
+    base: Record<string, ThunkImplementation>, props: [number, string, number][], tables = new AutomationTables()) {
     const methods: Record<string, ThunkImplementation> = {};
     for (const name of ["QueryInterface", "AddRef", "Release"]) {
         methods[name] = (ctx, mem, [ptr, ...args]) => base[name](ctx, mem, [ptr - offset, ...args]);
@@ -71,14 +70,15 @@ export function propertyDispatch(process: Process, moduleName: string, iid: stri
         return 0;
     };
     const supports = (guid: string) => guid === iid || guid === iidDispatch;
+    const getTable = tables.define(process, moduleName, () => ({moduleName, handlers: methods,
+        methods: Object.keys(methods).map((name, i) => {
+            const argCount = [3, 1, 1, 2, 4, 6, 9][i];
+            return {name, argCount, stackCleanupBytes: argCount * 4};
+        }),
+    }));
     function pointer(p: number, guid: string) {
         if (!supports(guid)) return p;
-        table ||= installComVtable(process, {moduleName, handlers: methods,
-            methods: Object.keys(methods).map((name, i) => {
-                const argCount = [3, 1, 1, 2, 4, 6, 9][i];
-                return {name, argCount, stackCleanupBytes: argCount * 4};
-            }),
-        })?.vtableAddr ?? 0;
+        const table = getTable();
         if (!table) return 0;
         Mem.writeUint32(p + offset, table);
         return p + offset;
