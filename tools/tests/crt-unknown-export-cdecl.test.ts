@@ -37,5 +37,5 @@ test('the registry itself does not guess, so coverage is unchanged', () => {
 test('a shipped msvcrt.dll with an undescribed import is still loaded natively', () => {
     const functions = [{ name: 'printf' }, { name: 'zz_no_such_crt_export' }];
     expect(resolveImportBinding('MSVCRT.dll', functions, registryDeps(['msvcrt'])).isThunked).toBe(false);
-    expect(resolveImportBinding('MSVCRT.dll', [{ name: 'printf' }], registryDeps(['msvcrt'])).isThunked).toBe(true);
+    expect(resolveImportBinding('MSVCRT.dll', [{ name: 'printf' }], registryDeps(['msvcrt'])).isThunked).toBe(false);
 });

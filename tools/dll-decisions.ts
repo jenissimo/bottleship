@@ -12,6 +12,7 @@ import { basename, join, resolve } from "node:path";
 import { isPeImage, parsePeImports } from "@bottleship/formats/pe";
 import { ZipArchive } from "@bottleship/formats/zip";
 import { normalizeDllBaseName, resolveThunkedDllAlias } from "../src/worker/core/dll-aliases";
+import { crtRuntimeKind } from "../src/worker/core/crt-binding";
 import { dllRule, loadsMods, WRAPPED_DLLS, type DllSettings } from "../src/worker/core/dll-policy";
 import { readPeVersionString } from "../src/worker/core/pe-version";
 import type { ImportFn } from "../src/worker/core/pe-import-binding";
@@ -24,7 +25,7 @@ export interface ShippedDll {
     copy: "own" | "ours";
     /** The file loads mods. */
     mods?: true;
-    /** All that the images of the bundle import, where coverage decides. An ordinal is a number. */
+    /** All that is imported of it, where coverage decides. An ordinal is a number. */
     imports?: (string | number)[];
 }
 
@@ -49,29 +50,34 @@ async function shippedDlls(file: string, modules: ModuleExports): Promise<Bundle
             return bytes.subarray(0, readSync(fd, bytes, 0, bytes.length, start));
         } } as ConstructorParameters<typeof ZipArchive>[0]);
         await archive.init();
-        const { emulator = {} } = JSON.parse(new TextDecoder().decode(await archive.readEntry(archive.getEntry("manifest.json")!)));
+        const { entrypoint = "", emulator = {} } = JSON.parse(new TextDecoder().decode(await archive.readEntry(archive.getEntry("manifest.json")!)));
         const settings: DllSettings = { dlls: emulator.dlls, appDirDlls: emulator.appDirDlls, disabledDlls: emulator.disabledDlls };
-        const imports = new Map<string, Set<string | number>>(), shipped = new Map<string, true | undefined>();
+        const images = new Map<string, Map<string, Set<string | number>>>(), shipped = new Map<string, true | undefined>();
         for (const entry of archive.listEntries()) {
             if (!IMAGE.test(entry.name) || entry.size > MOST_BYTES) continue;
             const image = await archive.readEntry(entry);
             if (!isPeImage(image)) continue;
-            const name = normalizeDllBaseName(entry.name);
+            const name = normalizeDllBaseName(entry.name).replace(/\.exe$/, "");
             if (/\.dll$/i.test(entry.name) && modules.declared.has(resolveThunkedDllAlias(name))) {
                 const mods = WRAPPED_DLLS.includes(name) && loadsMods(readPeVersionString(image, "FileDescription"), readPeVersionString(image, "ProductName"));
                 shipped.set(name, mods || shipped.get(name) || undefined);
             }
             try {
                 for (const { dll, entries } of parsePeImports(image).dlls) {
-                    const of = normalizeDllBaseName(dll), all = imports.get(of) ?? new Set();
-                    imports.set(of, all);
+                    const of = normalizeDllBaseName(dll), its = images.get(name) ?? new Map<string, Set<string | number>>(), all = its.get(of) ?? new Set();
+                    images.set(name, its.set(of, all));
                     for (const { name, ordinal } of entries) all.add(name ?? ordinal!);
                 }
             } catch { /* packed */ }
         }
+        // The loader takes one C runtime for all that the program links with (crt-binding.ts), and looks at nothing else.
+        const linked = new Set([normalizeDllBaseName(String(entrypoint)).replace(/\.exe$/, "")]);
+        for (const image of linked) for (const dll of images.get(image)?.keys() ?? []) if (!crtRuntimeKind(dll)) linked.add(dll);
+        const importsOf = (dll: string) => [...images].flatMap(([image, its]) =>
+            crtRuntimeKind(dll) && !linked.has(image) ? [] : [...its.get(dll) ?? []]);
         const dlls: Record<string, ShippedDll> = {};
         for (const [dll, mods] of [...shipped].sort(([a], [b]) => a < b ? -1 : 1)) {
-            const all = [...imports.get(dll) ?? []].sort((a, b) => String(a) < String(b) ? -1 : 1);
+            const all = [...new Set(importsOf(dll))].sort((a, b) => String(a) < String(b) ? -1 : 1);
             const facts = { ...(mods && { mods }), ...(dllRule(dll).use === "covered" && { imports: all }) };
             dlls[dll] = { copy: decide(modules, settings, dll, facts).copy, ...facts };
         }

@@ -1622,6 +1622,7 @@ export class PELoader {
             findDllPath: (n) => this.findDllPath(n, 0, searchDirectories),
             setting: (raw) => EmulatorConfig.getInstance().dllSetting(raw),
             loadsMods: (raw) => this.isModLoader(raw),
+            isLoaded: (raw) => !!this.moduleRegistry?.getByName(/\.[^.\\/]*$/.test(raw) ? raw : `${raw}.dll`),
             isUnderSystemDirectory: (p) => isUnderSystemDirectory(normalizeDllPathToken(p)),
             exportFacts: (thunked, f) => f.name !== undefined
                 ? {

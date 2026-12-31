@@ -46,13 +46,13 @@ describe("resolveImportBinding", () => {
     });
 
     it("a derivable mangled name is not coverage for an ALIAS — only for the module that is the DLL", () => {
-        // Same import, no alias involved: the HLE module IS msvcrt, so an unimplemented export
+        // Same import, no alias involved: the HLE module IS quartz, so an unimplemented export
         // stays thunked and reports itself through the OUT trap.
-        const b = resolveImportBinding("msvcrt.dll", [MANGLED], deps({
-            modules: ["msvcrt"], files: ["msvcrt"],
+        const b = resolveImportBinding("quartz.dll", [MANGLED], deps({
+            modules: ["quartz"], files: ["quartz"],
         }));
         expect(b.isThunked).toBe(true);
-        expect(b.dllName).toBe("msvcrt");
+        expect(b.dllName).toBe("quartz");
     });
 
     it("the alias stands when the app ships no copy of the DLL", () => {
@@ -63,8 +63,8 @@ describe("resolveImportBinding", () => {
     });
 
     it("full coverage keeps the HLE module even with the real file present", () => {
-        const b = resolveImportBinding("MSVCR90.dll", [PLAIN], deps({
-            modules: ["msvcrt"], files: ["msvcr90"], known: { "msvcrt:_spawnl": 3 },
+        const b = resolveImportBinding("VCRUNTIME140.dll", [PLAIN], deps({
+            modules: ["msvcrt"], files: ["vcruntime140"], known: { "msvcrt:_spawnl": 3 },
         }));
         expect(b.isThunked).toBe(true);
         expect(b.dllName).toBe("msvcrt");

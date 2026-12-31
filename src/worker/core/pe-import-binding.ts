@@ -43,6 +43,8 @@ export interface ImportBindingDeps {
     findDllPath(name: string): string | null;
     /** What the bundle asks for under the raw import name. */
     setting(dllNameRaw: string): DllSetting | undefined;
+    /** Has the program loaded a file of its own under this name, from whatever folder? */
+    isLoaded?(dllNameRaw: string): boolean;
     /** Is the program's file one that loads mods? */
     loadsMods?(dllNameRaw: string): boolean;
     /** Would that path resolve to our own synthetic system directory rather than the game's? */
@@ -121,6 +123,8 @@ export function resolveImportBinding(
     };
     if (!deps.hasThunkedModule(dllName)) return { dllName, aliasTarget, isThunked: false, why: 'we have no module' };
     const shippedPath = deps.findDllPath(dllNameBeforeAlias);
+    // As on Windows. The search order alone does not find what came by a full path.
+    if (deps.isLoaded?.(dllNameRaw)) return own('it is loaded already');
     if (shippedPath === null) return ours('the program ships none');
 
     // A rule or a setting is about the program's file. A copy in the system directory can be our own presence there.

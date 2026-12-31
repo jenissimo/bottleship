@@ -12,7 +12,7 @@
  * So the decision is taken once, for the process, before the first import is bound: walk
  * every statically known image (the EXE, the real DLLs it pulls in, transitively, including
  * delay-load descriptors) and look at its CRT imports.
- *  - the program brings its own Visual C++ 7.x runtime → that one, as on Windows;
+ *  - the program brings its own (dll-policy.ts) → that one;
  *  - every importer fully covered → HLE for all of them;
  *  - any importer needs the shipped DLL → the shipped DLL for all of them;
  *  - the bundle does not ship one → HLE (nothing else exists), with a warning naming the
@@ -183,7 +183,7 @@ export async function planProcessCrt(
         const list = importers.filter(i => key(i.dll) === name);
         const images = [...new Set(list.map(i => i.image))];
         const why = mode !== 'auto' ? `manifest crt "${mode}"`
-            : choice === 'native' ? `shipped for or needed by ${[...new Set(list.filter(i => i.needsNative).map(i => i.image))].join(', ') || 'the C runtime'}`
+            : choice === 'native' ? `shipped with the program, for ${[...new Set(list.filter(i => i.needsNative).map(i => i.image))].join(', ') || 'the C runtime'}`
             : 'every importer covered';
         deps.log(`[PE] Process CRT binding: ${name} -> ${choice === 'native' ? 'shipped DLL' : 'HLE'} ` +
             `for ${images.join(', ')} (${why})`);

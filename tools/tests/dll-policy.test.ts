@@ -63,9 +63,13 @@ describe("a binding", () => {
         for (const dll of ["ddraw.dll", "msvcr71.dll"]) expect(source(dll, beside("own", { isUnderSystemDirectory: () => true }))).toBe("ours");
     });
 
+    test("is the file that is loaded already, also where the search order finds none", () => {
+        expect(source("mss32.dll", beside(undefined, { findDllPath: () => null, isLoaded: () => true }))).toBe("own");
+    });
+
     test("does not go by coverage where there is a rule", () => {
         expect(source("binkw32.dll", beside(undefined, { exportFacts: () => ({}) }))).toBe("ours");
-        expect(source("mss32.dll", beside(undefined, { hasThunkedModule: () => false }))).toBe("own");
+        expect(source("engine.dll", beside(undefined, { hasThunkedModule: () => false }))).toBe("own");
     });
 });
 

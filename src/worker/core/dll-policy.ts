@@ -24,18 +24,33 @@ export interface DllRule {
 
 /** The first that matches counts. */
 export const DLL_RULES: readonly DllRule[] = [
+    // Of Windows. A copy beside a program is a wrapper, or came with an installer.
     { names: /^(kernel32|kernelbase|ntdll|user32|gdi32|advapi32)$/, use: "ours", why: "it needs the Windows kernel" },
-    { names: /^(ddraw|d3d8|d3d9|dsound|dinput|dinput8|opengl32|glide2x|glide3x)$/, use: "ours", why: "it needs a driver" },
+    { names: /^(ddraw|d3d8|d3d9|d3d10|d3d10_1|d3d11|dxgi|dsound|dinput|dinput8|opengl32|glide2x|glide3x|winmm|wsock32|ws2_32|xinput\w+|x3daudio\w+|xaudio\w+|setupapi|cfgmgr32|hid)$/,
+        use: "ours", why: "it needs a driver" },
+    { names: /^(dbghelp|imagehlp|psapi|version)$/, use: "ours", why: "it reads the modules of the process, and ours are no files" },
+
+    // Of the program, but ours is faster.
     { names: /^(binkw32|smackw32|lgvid)$/, use: "ours", why: "a call decodes a whole frame, and the host does that faster", hidesFile: true },
     { names: /^d3dx9$/, use: "ours", why: "its shaders and textures go to our Direct3D", hidesFile: true },
-    { names: /^msvc[rp]7[01]$/, use: "own", why: "Windows has none, so programs bring it" },
+
+    // Of the program, and its own works in 19 of the 22 games tried. The others need ours: their bundles lack a
+    // configuration that Miles insists on, or bring plug-ins that it cannot load here yet.
+    { names: /^mss32$/, use: "ours", why: "a few programs do not run with their own yet" },
+
+    // Of the program. Its file is the exact version, its state is in the memory of the program, and a call
+    // stays in translated code: one into our module costs as much as thousands of instructions.
+    { names: /^(msvcrt|msvc[rp][67]\d)d?$/, use: "own", why: "the C runtime that the program was made for" },
+    // Later runtimes go by coverage: System Shock 2 does not start with its own Visual C++ 9.
+    { names: /^(openal32|wrap_oal|alut|a3d|cw3220)$/, use: "own", why: "it is the program's library and needs only Windows" },
 ];
 
 const UNKNOWN: DllRule = { names: /^/, use: "covered", why: "no rule: our module covers what is imported" };
 
 export function dllRule(pathOrName: string): DllRule {
     const name = normalizeDllBaseName(pathOrName), module = resolveThunkedDllAlias(name);
-    return DLL_RULES.find(({ names }) => names.test(name) || names.test(module)) ?? UNKNOWN;
+    // A file goes by its own name: vcruntime140 is not msvcrt, although one module of ours stands for both.
+    return DLL_RULES.find(({ names, use }) => names.test(name) || (use === "ours" && names.test(module))) ?? UNKNOWN;
 }
 
 /** The settings of a bundle. `dlls` is the current form, the lists are what older bundles have. */
