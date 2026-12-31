@@ -229,17 +229,14 @@ export interface WgbManifest {
          */
         cdLabel?: string;
         /**
-         * Case-insensitive LoadLibrary* deny-list for per-game driver toggles.
-         * Supports names, paths and wildcard patterns ("opengl3z", "opengl3z.dll", "drivers/opengl3/*").
+         * Which copy of a DLL the program gets: "own" is the file in its folder, "ours" the module of
+         * the emulator, "absent" none. The keys are names, paths or wildcards ("ddraw", "mss32.dll",
+         * "drivers/opengl3/*"). Without a setting src/worker/core/dll-policy.ts decides.
          */
+        dlls?: Record<string, "own" | "ours" | "absent">;
+        /** Older bundles: the DLLs that are "absent". */
         disabledDlls?: string[];
-        /**
-         * DLL names whose copy in the game directory must win over our HLE module, as
-         * Windows' search order does (application directory before System32). Needed by
-         * games that ship a wrapper/proxy DLL next to the exe — ASI loaders, Glide and
-         * ddraw wrappers — which never execute while the HLE answers first.
-         * Same rule syntax as disabledDlls ("ddraw", "ddraw.dll", wildcards).
-         */
+        /** Older bundles, and content layers: the DLLs that are the program's "own". */
         appDirDlls?: string[];
         /**
          * Which C runtime the whole process binds to when the bundle ships its own msvcrt.dll

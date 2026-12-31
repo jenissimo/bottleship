@@ -18,6 +18,7 @@ import { getStackGuardViolations } from "../core/memory/stack-write-guard";
 import { hypercallDataManager } from "../core/cpu/hypercall-data";
 import { loadDiagnostics } from "../core/diagnostics/load-diagnostics";
 import { processCrtBinding, type CrtPlanSummary } from "../core/crt-binding";
+import { dllChoices, type DllChoice } from "../core/dll-policy";
 import { getGpuErrorReport, type GpuErrorReport } from "../core/gpu-error-log";
 import { gpuDeviceLifecycle, type GpuDeviceLifecycleReport } from "../core/gpu/gpu-device-lifecycle";
 import { pendingMessageBoxes } from "../runtime/dialog-bridge";
@@ -302,6 +303,8 @@ export interface HarnessReport {
     mixedDllBindings: string[];
     /** The process-wide C runtime decision (crt-binding.ts): HLE or shipped, per CRT name. */
     crtBinding: CrtPlanSummary;
+    /** The DLLs that we have a module for: whether the program got it or its own file, and why. */
+    dllChoices: DllChoice[];
 }
 
 function readStackWords(esp: number, count = 4): string[] {
@@ -515,5 +518,6 @@ export function buildHarnessReport(esp?: number): HarnessReport {
         dllLoadFailures: loadDiagnostics.listDllFailures(),
         mixedDllBindings: loadDiagnostics.listMixedBindings(),
         crtBinding: processCrtBinding.summary(),
+        dllChoices: dllChoices.list(),
     };
 }

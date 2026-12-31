@@ -1,0 +1,98 @@
+/**
+ * Whether a program gets its own copy of a DLL or our module.
+ *
+ * What decides is whose library it is, not how much of it our module covers: otherwise a new function
+ * of ours moves a game to another library, and nobody notices. Coverage counts only where no rule is
+ * known yet. The import table, LoadLibrary and the offline tools all ask here.
+ */
+
+import { normalizeDllBaseName, resolveThunkedDllAlias } from "./dll-aliases";
+import { findDllRule } from "./dll-rules";
+
+/** What a bundle can ask for: the program's file, our module, or neither. */
+export type DllSetting = "own" | "ours" | "absent";
+
+export interface DllRule {
+    /** Of the DLL as it is asked for, or of our module for it. */
+    readonly names: RegExp;
+    /** `covered`: our module if it has all that an image imports, else the file. */
+    readonly use: "own" | "ours" | "covered";
+    readonly why: string;
+    /** LoadLibrary must not find the file either. */
+    readonly hidesFile?: boolean;
+}
+
+/** The first that matches counts. */
+export const DLL_RULES: readonly DllRule[] = [
+    { names: /^(kernel32|kernelbase|ntdll|user32|gdi32|advapi32)$/, use: "ours", why: "it needs the Windows kernel" },
+    { names: /^(ddraw|d3d8|d3d9|dsound|dinput|dinput8|opengl32|glide2x|glide3x)$/, use: "ours", why: "it needs a driver" },
+    { names: /^(binkw32|smackw32|lgvid)$/, use: "ours", why: "a call decodes a whole frame, and the host does that faster", hidesFile: true },
+    { names: /^d3dx9$/, use: "ours", why: "its shaders and textures go to our Direct3D", hidesFile: true },
+    { names: /^msvc[rp]7[01]$/, use: "own", why: "Windows has none, so programs bring it" },
+];
+
+const UNKNOWN: DllRule = { names: /^/, use: "covered", why: "no rule: our module covers what is imported" };
+
+export function dllRule(pathOrName: string): DllRule {
+    const name = normalizeDllBaseName(pathOrName), module = resolveThunkedDllAlias(name);
+    return DLL_RULES.find(({ names }) => names.test(name) || names.test(module)) ?? UNKNOWN;
+}
+
+/** The settings of a bundle. `dlls` is the current form, the lists are what older bundles have. */
+export interface DllSettings {
+    readonly dlls?: Readonly<Record<string, DllSetting>>;
+    readonly appDirDlls?: readonly string[];
+    readonly disabledDlls?: readonly string[];
+}
+
+/** The keys of `dlls` are names, paths or wildcards, as in the lists. */
+export function dllSetting({ dlls = {}, appDirDlls, disabledDlls }: DllSettings, pathOrName: string): DllSetting | undefined {
+    for (const [rule, setting] of Object.entries(dlls)) if (findDllRule([rule], pathOrName) !== null) return setting;
+    if (findDllRule(appDirDlls, pathOrName) !== null) return "own";
+    return findDllRule(disabledDlls, pathOrName) !== null ? "absent" : undefined;
+}
+
+export function parseDllSettings(value: unknown): Record<string, DllSetting> {
+    if (typeof value !== "object" || value === null) return {};
+    return Object.fromEntries(Object.entries(value).filter(([name, setting]) =>
+        name.trim() !== "" && (setting === "own" || setting === "ours" || setting === "absent"))) as Record<string, DllSetting>;
+}
+
+/** Names of Windows DLLs under which mods come into a program. */
+export const WRAPPED_DLLS: readonly string[] =
+    ["d3d8", "d3d9", "ddraw", "dinput", "dinput8", "dsound", "msacm32", "msvfw32", "opengl32", "version", "winmm", "wsock32", "ws2_32", "xinput1_3"];
+
+/**
+ * Whether a file with this description is there to load mods. It has to run. The others under such a
+ * name are for the graphics cards of today, which our module takes the place of.
+ */
+export function loadsMods(...descriptions: (string | null)[]): boolean {
+    return descriptions.some(text => /\basi loader\b/i.test(text ?? ""));
+}
+
+export interface DllChoice {
+    readonly dll: string;
+    readonly source: "own" | "ours";
+    readonly why: string;
+}
+
+/** What the running program got, for the report. */
+class DllChoices {
+    private readonly choices = new Map<string, DllChoice>();
+
+    note(pathOrName: string, source: "own" | "ours", why: string): void {
+        const dll = normalizeDllBaseName(pathOrName);
+        if (!this.choices.has(dll)) this.choices.set(dll, { dll, source, why });
+    }
+
+    list(): DllChoice[] {
+        return [...this.choices.values()];
+    }
+
+    reset(): void {
+        this.choices.clear();
+    }
+}
+
+// @transient(link-time record: System.reset clears it and the loader fills it again)
+export const dllChoices = new DllChoices();

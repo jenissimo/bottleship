@@ -46,7 +46,9 @@ export function findDllRule(rules: readonly string[] | undefined, pathOrName: st
         const ruleBaseNoExt = stripDllExtension(ruleBase);
 
         if (/[*?]/.test(rule) || /[*?]/.test(ruleBase)) {
-            const patterns = Array.from(new Set([rule, ruleNoDot, ruleNoDrive, ruleBase, ruleBaseNoExt]));
+            // Of "drivers\\*" the last part alone would match every DLL.
+            const last = /[^*?.]/.test(ruleBase) ? [ruleBase, ruleBaseNoExt] : [];
+            const patterns = Array.from(new Set([rule, ruleNoDot, ruleNoDrive, ...last]));
             for (const pattern of patterns) {
                 if (!pattern) continue;
                 const rx = wildcardToRegExp(pattern);

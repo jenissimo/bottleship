@@ -17,7 +17,7 @@ function deps(over: Partial<ImportBindingDeps> & { modules?: string[]; files?: s
     return {
         hasThunkedModule: (n) => modules.has(n),
         findDllPath: (n) => (files.has(n.toLowerCase()) ? `C:\\GAME\\${n}.dll` : null),
-        appDirRule: () => null,
+        setting: () => undefined,
         isUnderSystemDirectory: () => false,
         exportFacts: (thunked, f) => {
             const n = known[`${thunked}:${f.name}`];
@@ -90,7 +90,7 @@ describe("resolveImportBinding", () => {
     it("manifest.appDirDlls hands a wrapper its slot before coverage is considered", () => {
         const b = resolveImportBinding("ddraw.dll", [{ name: "DirectDrawCreate" }], deps({
             modules: ["ddraw"], files: ["ddraw"],
-            appDirRule: () => "ddraw.dll",
+            setting: () => "own",
         }));
         expect(b.isThunked).toBe(false);
     });
@@ -99,7 +99,7 @@ describe("resolveImportBinding", () => {
         const b = resolveImportBinding("MSVCR70.dll", [{ name: "swscanf" }], deps({
             modules: ["msvcrt"], files: ["msvcr70"],
             known: { "msvcrt:swscanf": 2 },
-            appDirRule: () => "msvcr70",
+            setting: () => "own",
         }));
         expect(b.isThunked).toBe(false);
         expect(b.dllName).toBe("msvcr70");
@@ -109,17 +109,17 @@ describe("resolveImportBinding", () => {
     it("an application rule drops the alias even when both CRT filenames exist", () => {
         const b = resolveImportBinding("MSVCR70.dll", [PLAIN], deps({
             modules: ["msvcrt"], files: ["msvcr70", "msvcrt"], known: { "msvcrt:_spawnl": 3 },
-            appDirRule: () => "msvcr70",
+            setting: () => "own",
         }));
-        expect(b).toEqual({ dllName: "msvcr70", aliasTarget: null, isThunked: false });
+        expect(b).toMatchObject({ dllName: "msvcr70", aliasTarget: null, isThunked: false });
     });
 
     it("a rule without the requested CRT file keeps the HLE alias, even if the alias file exists", () => {
         const b = resolveImportBinding("MSVCR70.dll", [PLAIN], deps({
             modules: ["msvcrt"], files: ["msvcrt"], known: { "msvcrt:_spawnl": 3 },
-            appDirRule: () => "msvcr70",
+            setting: () => "own",
         }));
-        expect(b).toEqual({ dllName: "msvcrt", aliasTarget: "msvcrt", isThunked: true });
+        expect(b).toMatchObject({ dllName: "msvcrt", aliasTarget: "msvcrt", isThunked: true });
     });
 
     it("a rule does not treat the requested CRT in System32 as an application copy", () => {
@@ -127,9 +127,9 @@ describe("resolveImportBinding", () => {
             modules: ["msvcrt"], known: { "msvcrt:_spawnl": 3 },
             findDllPath: () => "C:\\Windows\\System32\\msvcr70.dll",
             isUnderSystemDirectory: () => true,
-            appDirRule: () => "msvcr70",
+            setting: () => "own",
         }));
-        expect(b).toEqual({ dllName: "msvcrt", aliasTarget: "msvcrt", isThunked: true });
+        expect(b).toMatchObject({ dllName: "msvcrt", aliasTarget: "msvcrt", isThunked: true });
     });
 });
 
@@ -138,6 +138,6 @@ describe("libraries that every program brings along", () => {
         const registry = APIRegistry.getInstance();
         const binding = resolveImportBinding("BASS.dll", [{ name: "BASS_Init" }], deps({ hasThunkedModule: name => registry.hasModule(name), files: ["bass"] }));
         expect(registry.hasModule("winmm")).toBe(true);
-        expect(binding).toEqual({ dllName: "bass", aliasTarget: null, isThunked: false });
+        expect(binding).toMatchObject({ dllName: "bass", aliasTarget: null, isThunked: false });
     });
 });

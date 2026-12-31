@@ -8,7 +8,7 @@ function registryDeps(shipped: string[]): ImportBindingDeps {
     return {
         hasThunkedModule: (n) => n === 'msvcrt' || n === 'msvcr71' || n === 'kernel32',
         findDllPath: (n) => (shipped.includes(n.toLowerCase()) ? `C:\\GAME\\${n}.dll` : null),
-        appDirRule: () => null,
+        setting: () => undefined,
         isUnderSystemDirectory: () => false,
         exportFacts: (thunked, f) => (f.name === undefined ? {} : f.name === 'printf' ? { callingConvention: 'cdecl' } : {
             callingConvention: registry.getCallingConvention(thunked, f.name),

@@ -13,7 +13,6 @@ import { isValidAddress } from '../../core/memory/address-guard';
 import { System } from '../../core/system';
 import { KEY_TEXT_NONE, KEY_TEXT_UNKNOWN } from '../../../input/sab-layout';
 import { CONTROL_NONE, controlChar, hostTextToBytes, hostTextToChar } from './translate-message';
-import { EMU_NATIVE_VIDEO_DLLS } from '../../core/cpu/emulator-config';
 import { EmulatorConfig } from '../../core/emulator-config-manager';
 import { doubleBytePage } from '../../core/double-byte-page';
 import { bytesToText, convertFromAnsi } from '../../core/memory/ansi-text';
@@ -1965,7 +1964,7 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
         if (moduleRegistry && hInstance !== 0) {
             const module = moduleRegistry.getByBase(hInstance);
             if (module && module.name.toLowerCase().includes('mss') && uID === 1) {
-                versionString = EMU_NATIVE_VIDEO_DLLS ? "3.50F" : "3.00";
+                versionString = "3.00";
                 Logger.log(LogCategory.USER32, `LoadStringA: MSS32 version query (ID=${uID}) -> "${versionString}"`);
             }
         }

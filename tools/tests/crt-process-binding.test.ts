@@ -100,7 +100,7 @@ function bindingDeps(w: World): ImportBindingDeps {
     return {
         hasThunkedModule: (n) => n in HLE,
         findDllPath: (n) => (n.toLowerCase() in w.files ? `C:\\GAME\\${n}.dll` : null),
-        appDirRule: () => null,
+        setting: () => undefined,
         isUnderSystemDirectory: () => false,
         exportFacts: (thunked, f) => (f.name && HLE[thunked]?.includes(f.name)
             ? { callingConvention: "cdecl", argCount: 1 } : {}),

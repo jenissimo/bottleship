@@ -568,14 +568,6 @@ export const EMU_D3D_DEFAULT_CAPS = {
     wMaxSimultaneousTextures: 4,
 };
 
-// Video DLL support: when false (default), binkw32/smackw32 are handled by HLE stubs
-// (videos are gracefully skipped). Set true only if native x86 video DLLs are available
-// and functional.
-export const EMU_NATIVE_VIDEO_DLLS = false;
-
-// Names of video codec DLLs that are intercepted by HLE stubs when EMU_NATIVE_VIDEO_DLLS=false
-export const VIDEO_DLL_NAMES = new Set(['smackw32', 'binkw32', 'lgvid']);
-
 // Default DDCAPS values — matches real HW (0x85D007C1)
 export const EMU_DDRAW_DEFAULT_CAPS = {
     dwCaps:

@@ -211,8 +211,7 @@ import {
   EMU_VGA_MEMORY_SIZE,
   EMU_SCHEDULER_INTERVAL_MS,
   EMU_HEARTBEAT_INTERVAL_MS,
-  EMU_AUDIO_SAMPLE_UPDATE_INTERVAL_MS,
-  EMU_NATIVE_VIDEO_DLLS
+  EMU_AUDIO_SAMPLE_UPDATE_INTERVAL_MS
 } from "./core/cpu/emulator-config";
 import { applyLayers, LayerRefusal } from "./runtime/filesystem/bundle-layers";
 import { openLayerFiles } from "./runtime/filesystem/layer-files";
@@ -3107,11 +3106,9 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       dpnet.initialize(process);
       dpnlobby.initialize(process);
       mss32.initialize(process);
-      if (!EMU_NATIVE_VIDEO_DLLS) {
-        smackw32.initialize(process);
-        binkw32.initialize(process);
-        lgvid.initialize(process);
-      }
+      smackw32.initialize(process);
+      binkw32.initialize(process);
+      lgvid.initialize(process);
       quartz.initialize(process);
       dmusic.initialize(process);
       amstream.initialize(process);
@@ -3198,11 +3195,9 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       process.registerModule(dpnet.name, dpnet);
       process.registerModule(dpnlobby.name, dpnlobby);
       process.registerModule(mss32.name, mss32);
-      if (!EMU_NATIVE_VIDEO_DLLS) {
-        process.registerModule(smackw32.name, smackw32);
-        process.registerModule(binkw32.name, binkw32);
-        process.registerModule(lgvid.name, lgvid);
-      }
+      process.registerModule(smackw32.name, smackw32);
+      process.registerModule(binkw32.name, binkw32);
+      process.registerModule(lgvid.name, lgvid);
       process.registerModule(quartz.name, quartz);
       process.registerModule(dmusic.name, dmusic);
       process.registerModule(amstream.name, amstream);
@@ -3288,11 +3283,9 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       process.dispatcher.registerModule(dpnet.name, dpnet.exports);
       process.dispatcher.registerModule(dpnlobby.name, dpnlobby.exports);
       process.dispatcher.registerModule(mss32.name, mss32.exports);
-      if (!EMU_NATIVE_VIDEO_DLLS) {
-        process.dispatcher.registerModule(smackw32.name, smackw32.exports);
-        process.dispatcher.registerModule(binkw32.name, binkw32.exports);
-        process.dispatcher.registerModule(lgvid.name, lgvid.exports);
-      }
+      process.dispatcher.registerModule(smackw32.name, smackw32.exports);
+      process.dispatcher.registerModule(binkw32.name, binkw32.exports);
+      process.dispatcher.registerModule(lgvid.name, lgvid.exports);
       process.dispatcher.registerModule(quartz.name, quartz.exports);
       process.dispatcher.registerModule(dmusic.name, dmusic.exports);
       process.dispatcher.registerModule(amstream.name, amstream.exports);

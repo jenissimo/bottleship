@@ -20,10 +20,9 @@
  *      grSstWinOpen, wglCreateContext, ...). The imported DLL NAME never decides — 44 of
  *      69 bundles name ddraw.dll and most never create a DirectDraw object.
  *   R2 effective module: a shipped copy of an HLE-owned DLL never executes unless
- *      `manifest.emulator.appDirDlls` names it (`src/worker/core/pe-loader.ts`
- *      HLE_ONLY_DLLS), so a signal inside a shipped ddraw.dll/glide2x.dll wrapper is DEAD
+ *      the manifest asks for it (`src/worker/core/dll-policy.ts`), so a signal inside a shipped ddraw.dll/glide2x.dll wrapper is DEAD
  *      by default — which is what keeps glide→D3D9 and ddraw→D3D9 wrappers from reading as
- *      D3D9 titles. When appDirDlls DOES name it, the wrapper runs and its own creation
+ *      D3D9 titles. When it does, the wrapper runs and its own creation
  *      symbol is the effective one (gta3-ru's d3d8to9). `disabledDlls` drops candidates.
  *   R3 string: renderer DLL literals scanned in BOTH latin1 and utf16le (Unreal-1's
  *      D3DDrv.dll carries "ddraw" only as UTF-16). A candidate, never a verdict.
@@ -48,6 +47,7 @@ import * as path from 'path';
 import { ZipArchive, inflateRawSync, type ZipSource, type ZipEntry } from '@bottleship/formats/zip';
 import { readPeHeaders, parsePeImports, detectPacker } from '@bottleship/formats/pe';
 import { resolveThunkedDllAlias, normalizeDllBaseName } from '../src/worker/core/dll-aliases';
+import { dllRule } from '../src/worker/core/dll-policy';
 import { findDllRule } from '../src/worker/core/dll-rules';
 import { ZipStoreWriter } from './internal/zip-store-writer';
 
@@ -127,43 +127,6 @@ export interface BundleCensus {
     ms: number;
 }
 
-// ---------------------------------------------------------------------------
-// HLE_ONLY_DLLS — read from the runtime source, never hand-copied
-// ---------------------------------------------------------------------------
-
-/**
- * The set lives as a private const in the PE loader, and a copy here would drift silently
- * and invert exactly the wrapper verdicts this census exists to get right. Parsing it out
- * of the source keeps one definition; a shape change fails loudly instead of quietly
- * falling back to a stale list.
- */
-function parseHleOnlyDlls(src: string, where: string): Set<string> {
-    const m = /const HLE_ONLY_DLLS\s*=\s*new Set<string>\(\[([^\]]*)\]\)/.exec(src);
-    if (!m) {
-        throw new Error(
-            `HLE_ONLY_DLLS not found in ${where}. The census cannot decide whether a shipped ` +
-            `ddraw/glide wrapper executes without it; refusing to guess.`,
-        );
-    }
-    const names = [...m[1].matchAll(/'([^']+)'|"([^"]+)"/g)].map(x => (x[1] ?? x[2]).toLowerCase());
-    if (names.length < 8) {
-        throw new Error(`HLE_ONLY_DLLS in ${where} parsed as ${names.length} names — shape changed, refusing to guess.`);
-    }
-    for (const required of ['ddraw', 'd3d8', 'd3d9', 'glide2x', 'opengl32']) {
-        if (!names.includes(required)) {
-            throw new Error(
-                `HLE_ONLY_DLLS in ${where} no longer lists "${required}" — every wrapper verdict ` +
-                `would flip; refusing to guess.`,
-            );
-        }
-    }
-    return new Set(names);
-}
-
-function loadHleOnlyDlls(): Set<string> {
-    const file = path.join(REPO, 'src', 'worker', 'core', 'pe-loader.ts');
-    return parseHleOnlyDlls(readFileSync(file, 'utf8'), file);
-}
 
 // ---------------------------------------------------------------------------
 // Container access
@@ -258,7 +221,7 @@ interface Manifest {
     name?: string;
 }
 
-async function censusBundle(file: string, hleOnly: Set<string>, opts: Options): Promise<BundleCensus> {
+async function censusBundle(file: string, opts: Options): Promise<BundleCensus> {
     const started = performance.now();
     const row: BundleCensus = {
         bundle: baseNoExt(file), file, bytes: 0, verdict: 'ERROR', kinds: [], candidates: [],
@@ -321,7 +284,7 @@ async function censusBundle(file: string, hleOnly: Set<string>, opts: Options): 
                 opaque.push(`${entry.name}: disabled by manifest disabledDlls`);
                 continue;
             }
-            const isHleOwned = hleOnly.has(resolveThunkedDllAlias(base));
+            const isHleOwned = dllRule(base).use === 'ours';
             const appDirRule = findDllRule(appDirDlls, entry.name) ?? findDllRule(appDirDlls, base);
             const runs = !isHleOwned || appDirRule !== null;
 
@@ -640,7 +603,7 @@ function writeFixture(out: string, manifest: unknown, files: Array<[string, Buff
     w.finish();
 }
 
-async function selftest(hleOnly: Set<string>, opts: Options): Promise<number> {
+async function selftest(opts: Options): Promise<number> {
     const dir = path.join(process.env.TEMP ?? '/tmp', `census-presenter-selftest-${process.pid}`);
     rmSync(dir, { recursive: true, force: true });
     mkdirSync(dir, { recursive: true });
@@ -657,14 +620,14 @@ async function selftest(hleOnly: Set<string>, opts: Options): Promise<number> {
     // F4a: bare D3D9 importer → CARRIED.
     const bare = path.join(dir, 'bare-d3d9.wgb');
     writeFixture(bare, base, [['rom/game.exe', exe]]);
-    let r = await censusBundle(bare, hleOnly, opts);
+    let r = await censusBundle(bare, opts);
     check('bare Direct3DCreate9 importer is CARRIED', r.verdict === 'CARRIED', `${r.verdict} ${r.kinds.join('+')}`);
 
     // F4b: same exe plus a shipped ddraw wrapper that the manifest does NOT app-dir-override.
     // The wrapper never executes, so its DirectDrawCreateEx must not move the verdict.
     const dead = path.join(dir, 'dead-wrapper.wgb');
     writeFixture(dead, base, [['rom/game.exe', exe], ['rom/ddraw.dll', wrapper]]);
-    r = await censusBundle(dead, hleOnly, opts);
+    r = await censusBundle(dead, opts);
     check('shipped ddraw wrapper without appDirDlls stays DEAD', r.verdict === 'CARRIED', `${r.verdict} ${r.kinds.join('+')}`);
     check('...and the dead record is still reported as evidence',
         r.signals.some(s => s.kind === 'ddraw' && !s.runs), `${r.signals.filter(s => !s.runs).length} dead record(s)`);
@@ -674,14 +637,14 @@ async function selftest(hleOnly: Set<string>, opts: Options): Promise<number> {
     const live = path.join(dir, 'live-wrapper.wgb');
     writeFixture(live, { ...base, emulator: { appDirDlls: ['ddraw'] } },
         [['rom/game.exe', exe], ['rom/ddraw.dll', wrapper]]);
-    r = await censusBundle(live, hleOnly, opts);
+    r = await censusBundle(live, opts);
     check('appDirDlls ["ddraw"] flips the verdict off CARRIED',
         r.verdict !== 'CARRIED' && r.kinds.includes('ddraw'), `${r.verdict} ${r.kinds.join('+')}`);
 
     // F4d: a bundle with PEs but no graphics import at all must say UNKNOWN, loudly.
     const mute = path.join(dir, 'no-graphics.wgb');
     writeFixture(mute, base, [['rom/game.exe', buildPe(false, [{ dll: 'KERNEL32.dll', funcs: ['ExitProcess'] }])]]);
-    r = await censusBundle(mute, hleOnly, { ...opts, strings: true });
+    r = await censusBundle(mute, { ...opts, strings: true });
     check('a bundle with no graphics signal is UNKNOWN', r.verdict === 'UNKNOWN', `${r.verdict} — ${r.note}`);
 
     // R3 must be case-insensitive and must stay a CANDIDATE: SeriousEngine's renderer list
@@ -689,7 +652,7 @@ async function selftest(hleOnly: Set<string>, opts: Options): Promise<number> {
     const shouty = path.join(dir, 'shouty-literal.wgb');
     writeFixture(shouty, base, [['rom/game.exe',
         buildPe(false, [{ dll: 'KERNEL32.dll', funcs: ['ExitProcess'] }], ['OPENGL32.DLL'])]]);
-    r = await censusBundle(shouty, hleOnly, { ...opts, strings: true });
+    r = await censusBundle(shouty, { ...opts, strings: true });
     check('an uppercase renderer literal is seen, as a candidate only',
         r.verdict === 'UNCERTAIN' && r.candidates.includes('opengl') && r.kinds.length === 0,
         `${r.verdict} kinds=${r.kinds.join('+') || '-'} candidates=${r.candidates.join('+') || '-'}`);
@@ -698,7 +661,7 @@ async function selftest(hleOnly: Set<string>, opts: Options): Promise<number> {
     const trunc = path.join(dir, 'truncated.wgb');
     const good = readFileSync(bare);
     writeFileSync(trunc, good.subarray(0, Math.floor(good.length / 2)));
-    r = await censusBundle(trunc, hleOnly, opts);
+    r = await censusBundle(trunc, opts);
     check('a truncated bundle is an ERROR row', r.verdict === 'ERROR', `${r.verdict} — ${r.error}`);
 
     const noman = path.join(dir, 'no-manifest.wgb');
@@ -708,25 +671,15 @@ async function selftest(hleOnly: Set<string>, opts: Options): Promise<number> {
         w.addBuffer('rom/game.exe', exe);
         w.finish();
     }
-    r = await censusBundle(noman, hleOnly, opts);
+    r = await censusBundle(noman, opts);
     check('a bundle without manifest.json is an ERROR row', r.verdict === 'ERROR', `${r.verdict} — ${r.error}`);
 
     const nope = path.join(dir, 'does-not-exist.wgb');
-    r = await censusBundle(nope, hleOnly, opts);
+    r = await censusBundle(nope, opts);
     check('a nonexistent bundle is an ERROR row', r.verdict === 'ERROR', `${r.verdict} — ${r.error}`);
 
-    // The HLE_ONLY_DLLS import decides every wrapper verdict; falling back to a stale copy
-    // would invert them silently, so the parser must refuse a source it cannot read.
-    const badSources: Array<[string, string]> = [
-        ['a pe-loader without HLE_ONLY_DLLS', 'const SOMETHING_ELSE = new Set<string>([]);'],
-        ['an HLE_ONLY_DLLS that lost "ddraw"',
-            "const HLE_ONLY_DLLS = new Set<string>(['kernel32','ntdll','user32','gdi32','advapi32','d3d8','d3d9','dsound','glide2x','opengl32']);"],
-    ];
-    for (const [label, src] of badSources) {
-        let threw = '';
-        try { parseHleOnlyDlls(src, 'fixture'); } catch (e: any) { threw = e.message; }
-        check(`${label} is refused`, threw.length > 0, threw || 'no throw');
-    }
+    check('our module stands for every wrapped graphics DLL',
+        ['ddraw', 'd3d8', 'd3d9', 'glide2x', 'opengl32'].every(name => dllRule(name).use === 'ours'), 'dll-policy.ts');
 
     // F3: the doc oracle. Its first implementation matched the Kinds column and passed every
     // planted contradiction; these fixtures pin the ways a filled cell can be dropped instead.
@@ -810,9 +763,8 @@ function expandTargets(targets: string[]): string[] {
 
 async function main(): Promise<void> {
     const { targets, opts } = parseArgs(process.argv.slice(2));
-    const hleOnly = loadHleOnlyDlls();
 
-    if (opts.selftest) process.exit(await selftest(hleOnly, opts));
+    if (opts.selftest) process.exit(await selftest(opts));
 
     if (targets.length === 0) {
         console.error('census-presenter-kinds: give at least one .wgb or directory (or --selftest)');
@@ -823,7 +775,7 @@ async function main(): Promise<void> {
     const started = performance.now();
     const rows: BundleCensus[] = [];
     for (const f of files) {
-        const row = await censusBundle(f, hleOnly, opts);
+        const row = await censusBundle(f, opts);
         if (!opts.json) console.error(`  scanned ${row.bundle} → ${row.verdict} (${row.ms} ms)`);
         rows.push(row);
     }

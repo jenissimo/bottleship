@@ -5,14 +5,14 @@ import { preserveMemBinding } from "./helpers/scoped-process-state";
 
 preserveMemBinding();
 const modules = await moduleExports();
-const bindings = (shipped: string[] = [], appDirDlls: string[] = []) => new LoaderBindings(modules, name => shipped.find(file => file === name), appDirDlls);
+const bindings = (shipped: string[] = [], appDirDlls: string[] = []) => new LoaderBindings(modules, name => shipped.find(file => file === name), { appDirDlls });
 const COVERED = { name: "malloc" }, UNKNOWN = { name: "zz_no_such_export" };
 
 test("a DLL of the game answers where ours does not cover it, and only when the game brings one", () => {
     const alone = bindings(), shipped = bindings(["msvcr100", "kernel32"]);
-    expect(shipped.bind("MSVCR100.dll", [COVERED, UNKNOWN])).toEqual({ dllName: "msvcr100", aliasTarget: null, isThunked: false });
+    expect(shipped.bind("MSVCR100.dll", [COVERED, UNKNOWN])).toMatchObject({ dllName: "msvcr100", aliasTarget: null, isThunked: false });
     expect(shipped.bind("MSVCR100.dll", [COVERED]).isThunked).toBe(true);
-    expect(alone.bind("MSVCR100.dll", [COVERED, UNKNOWN])).toEqual({ dllName: "msvcrt", aliasTarget: "msvcrt", isThunked: true });
+    expect(alone.bind("MSVCR100.dll", [COVERED, UNKNOWN])).toMatchObject({ dllName: "msvcrt", aliasTarget: "msvcrt", isThunked: true });
     expect(shipped.bind("KERNEL32.dll", [UNKNOWN]).isThunked).toBe(true);
     expect(alone.bind("engine.dll", [UNKNOWN]).isThunked).toBe(false);
 });
