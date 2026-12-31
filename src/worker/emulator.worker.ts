@@ -1530,7 +1530,7 @@ const loadPeData = async (peData: Uint8Array, skipReset: boolean = false, launch
     // ordinary allocated RAM while continuing to share the low-memory GDT/IDT.
     const dllTableAddress = wwt ? system.process.memory.alloc((pendingDllInits.length + 1) * 8, 'THUNK_DATA') : undefined;
     const { code: bootCode, loadAddress, startAddress, protectedEntry, gdtAddress, idtAddress, externalDllTable } =
-      createBootloader(module.entryPoint, stackPointer, pendingDllInits, dllTableAddress, kernel32ProcessStart);
+      createBootloader(module.entryPoint, stackPointer, pendingDllInits, dllTableAddress, kernel32ProcessStart());
     if (externalDllTable && dllTableAddress !== undefined) mem8.set(externalDllTable, dllTableAddress);
 
     // Write bootloader at 0x7C00 (includes code + boot sig + GDT at 0x7E00)

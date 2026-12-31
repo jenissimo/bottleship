@@ -20,7 +20,7 @@ import {
 } from "./hle-system-catalog";
 import { resolveThunkedDllAlias, normalizeDllBaseName } from "./dll-aliases";
 import { APIRegistry } from "./api-registry";
-import { buildHleModuleImage, hleModuleImageSize, type HleImageExport } from "./hle-module-image";
+import { kernel32StartRva, buildHleModuleImage, hleModuleImageSize, type HleImageExport } from "./hle-module-image";
 import { writeGuestCode } from "./memory/guest-code";
 import { Mem } from "./memory/mem-accessor";
 import { calculateStackCleanup } from "../api/types";
@@ -34,7 +34,6 @@ let exportsByName = new Map<string, Map<string, number>>();
 let exportsByLowerName = new Map<string, Map<string, number>>();
 let ordinalsByName = new Map<string, Map<number, number>>();
 let owner: unknown = null;
-export let kernel32ProcessStart: number | undefined;
 let ownerGeneration = -1;
 /**
  * The modules this process actually LOADED, as opposed to the ones that merely have a
@@ -164,6 +163,12 @@ export function hleModuleNameByBase(base: number): string | undefined {
     return undefined;
 }
 
+export function kernel32ProcessStart(): number | undefined {
+    const base = hleImageBase("kernel32");
+    const exports = hleImageExports("kernel32");
+    return base !== undefined && exports.has("ExitProcess") ? base + kernel32StartRva(exports.size) : undefined;
+}
+
 /** Export addresses inside a materialized image (empty map when not materialized). */
 export function hleImageExports(dllName: string): Map<string, number> {
     return exportsByName.get(canonicalHleModuleName(dllName)) ?? new Map();
@@ -248,7 +253,6 @@ export function resetHleModuleImages(): void {
     loadedNames = new Set();
     retainedNames = new Map();
     redirectByAddress = new Map();
-    kernel32ProcessStart = undefined;
     owner = null;
     ownerGeneration = -1;
 }
@@ -281,7 +285,6 @@ export function loadedHleModules(): Array<{ name: string; base: number; size: nu
  */
 export function materializeHleModuleImages(process: any): void {
     if (owner === process && ownerGeneration === (process?.resetGeneration ?? 0)) return;
-    kernel32ProcessStart = undefined;
     owner = process;
     ownerGeneration = process?.resetGeneration ?? 0;
 
@@ -410,7 +413,6 @@ export function materializeHleModuleImages(process: any): void {
         // that does not exist makes a backtrace name bytes nobody wrote.
         addressSpace?.mapRegion?.(base, HLE_IMAGE_SLOT_SIZE, "rx", "ROM", "HleImages", name);
 
-        if (image.processStart !== undefined) kernel32ProcessStart = image.processStart;
         slotByName.set(name, slot);
         exportsByName.set(name, image.exportAddresses);
         exportsByLowerName.set(name, new Map(

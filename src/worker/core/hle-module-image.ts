@@ -42,6 +42,10 @@ const FILE_ALIGNMENT = 0x200;
 /** Each export body is one 16-byte OUT-trap stub, the same shape ThunkGenerator emits. */
 const STUB_SIZE = 16;
 
+export function kernel32StartRva(exportCount: number): number {
+    return TEXT_RVA + exportCount * STUB_SIZE;
+}
+
 export interface HleImageExport {
     name: string;
     /** Machine code for this export's body — 16 bytes from ThunkGenerator.allocateStubAt. */
@@ -62,7 +66,6 @@ export interface HleModuleImage {
     ordinalAddresses: Map<number, number>;
     /** Absolute address each export body must be written to (== exportAddresses). */
     textBase: number;
-    processStart?: number;
 }
 
 function align(value: number, to: number): number {
@@ -297,8 +300,7 @@ export function buildHleModuleImage(
     const image: HleModuleImage = { bytes, exportAddresses, ordinalAddresses, textBase: (base + TEXT_RVA) >>> 0 };
     const exitProcess = exportAddresses.get("ExitProcess");
     if (moduleName === "kernel32" && exitProcess !== undefined) {
-        const start = TEXT_RVA + exports.length * STUB_SIZE;
-        image.processStart = base + start;
+        const start = kernel32StartRva(exports.length);
         bytes.set([
             0x89, 0xc2,
             0x64, 0xa1, 0x30, 0, 0, 0,
@@ -308,7 +310,7 @@ export function buildHleModuleImage(
             0x50, 0xe8, 0, 0, 0, 0,
             0x0f, 0x0b,
         ], start);
-        view.setInt32(start + 18, exitProcess - (image.processStart + 22), true);
+        view.setInt32(start + 18, exitProcess - (base + start + 22), true);
     }
     return image;
 }
