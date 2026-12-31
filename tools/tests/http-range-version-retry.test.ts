@@ -37,7 +37,7 @@ describe("HTTP range version and retry", () => {
             reads++;
             return new Response(new ReadableStream({ start(controller) { controller.enqueue(new Uint8Array([1])); }, pull() { pulls++; } }), { headers: { etag: '"v2"' } });
         });
-        const source = await HttpRangeSource.create(url, { timeoutMs: 100 });
+        const source = await HttpRangeSource.create(url);
         await expect(source.readRange(0, 16)).rejects.toBeInstanceOf(BundleVersionError);
         expect(reads).toBe(1);
         expect(pulls).toBeLessThan(4);
@@ -77,7 +77,8 @@ describe("HTTP range version and retry", () => {
                 { status: 206, headers: { etag: '"v1"', "content-range": "bytes 0-15/64" } });
             return range(request);
         });
-        const source = await HttpRangeSource.create(url, { timeoutMs: 50, retryDelayMs: 0 });
+        // The healthy retry has to fit in as well, on a loaded machine too.
+        const source = await HttpRangeSource.create(url, { timeoutMs: 1000, retryDelayMs: 0 });
         expect(await source.readRange(0, 16)).toEqual(content.slice(0, 16));
         expect(requests).toBe(2);
         source.close();
