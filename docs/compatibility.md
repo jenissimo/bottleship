@@ -100,7 +100,7 @@ and the [smoke run instructions](harness.md#smoke-runs).
 | Worms World Party Remastered (Win32) | playable on v86; [fast WWT match and audio verified](#wwt-release-check) | ✓ |
 | Zombie Smashers X (freeware) | [protected WWT opening gameplay and audio verified](#wwt-release-check) | |
 | XIII (original, 2003) | Playable. Fast WWT reached the beach checkpoint with a new profile. Walking and camera controls verified | ✓ |
-| Serious Sam: The First Encounter (Classic) | Protected WWT, Hatshepsut. HUD and movement verified. Fast stopped while reading `Player.ecl` | ✓ |
+| Serious Sam: The First Encounter (Classic) | Protected WWT, Hatshepsut. HUD and movement verified. It starts in Protected by itself: Fast stopped while reading `Player.ecl` | ✓ |
 | KKND2: Krossfire | playable | ✓ |
 | Painkiller Black Edition | playable | ✓ |
 | Empire Earth (2.00, single player) | playable‡ | |
@@ -237,8 +237,8 @@ builds. In Fast WWT, GeneRally ran on `29ce9d856`, Mortal Kombat Project on
 Sonic 666 used Protected on `633ab5599` and `4f858d288` respectively.
 Sonic 666 has since reached the same level in Fast ([#623](https://github.com/jenissimo/bottleship/pull/623)).
 For Serious Sam, the full game and demo needed copies with
-`emulator.wwtMode` set to `protected` on `4f858d288`. Try
-[`wwtMode=protected` in the URL](bundles.md) to test without repacking.
+`emulator.wwtMode` set to `protected` on `4f858d288`. Both now
+[start in Protected by themselves](bundles.md).
 
 The Longest Journey reached the tree after Begin the Journey and April walked
 without leaving trails ([#589](https://github.com/jenissimo/bottleship/pull/589), [#590](https://github.com/jenissimo/bottleship/pull/590)). Unreal Tournament GOTY also reached
