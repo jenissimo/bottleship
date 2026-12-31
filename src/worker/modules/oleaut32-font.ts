@@ -173,9 +173,10 @@ export function automationFont(process: Process, allocate: ThunkImplementation, 
         return 0;
     };
     methods.AddRef = (_ctx, m, [p]) => refs(m, p, 1);
-    methods.Release = (ctx, m, [p]) => view(m).getUint32(p + 4, true) === 1
-        ? events.fire(ctx, m, p, -1, 4, () => refs(process.getCurrentMemory(), p, -1))
-        : refs(m, p, -1);
+    methods.Release = (ctx, m, [p]) => {
+        if (view(m).getUint32(p + 4, true) !== 1) return refs(m, p, -1);
+        return events.fire(ctx, m, p, -1, 4, () => refs(process.getCurrentMemory(), p, -1));
+    };
     methods.get_Name = (ctx, m, [p, dst]) => {
         if (!output(m, dst)) return pointerError;
         const name = nameOf(m, p + nameOffset);
