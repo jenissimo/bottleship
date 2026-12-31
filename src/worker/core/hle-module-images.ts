@@ -307,7 +307,7 @@ export function materializeHleModuleImages(process: any): void {
     // Pinned names first, then everything else the APIRegistry knows, sorted so the
     // assignment does not depend on descriptor load order. Those that came later go to the end,
     // so that the others keep their slots.
-    const age = (name: string) => isOptionalDll(name) ? 2 : name === 'd3dxof' ? 1 : 0;
+    const age = (name: string) => isOptionalDll(name) ? 3 : name === 'avrt' ? 2 : name === 'd3dxof' ? 1 : 0;
     const extra = registry.getModuleNames()
         .map(n => n.toLowerCase())
         .filter(n => !(n in HLE_IMAGE_SLOT))
