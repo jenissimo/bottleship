@@ -20,7 +20,8 @@ For i386, translation happens in two stages.
   learned this way are added to the cached module for the next launch.
 
 **Fast**, the default, gives the guest a flat RAM window without page permission checks.
-On i386, **Protected** goes through page tables for games that rely on access violations.
+On i386, **Protected** goes through page tables for games that rely on access violations. Those
+that fill memory from an exception filter get it by default (`src/worker/wwt/program-mode.ts`).
 The [compiler README](../tools/build-wwt-cpu/README.md) covers the build, caching and
 self-modifying code. [Win64](wwt64-d3d1x.md) uses Fast with its own PE32+ loader and
 64-bit register layout. Its Memory32 and Memory64 variants both execute AMD64 code.

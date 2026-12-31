@@ -1,5 +1,5 @@
-/** A PE32 that does nothing but import these functions, by DLL name. */
-export function peWithImports(dlls: Record<string, string[]>, linkerMajor = 9): Uint8Array<ArrayBuffer> {
+/** A PE32 that does nothing but import these functions, by DLL name. `code` is in it and nothing starts it. */
+export function peWithImports(dlls: Record<string, string[]>, linkerMajor = 9, code?: Uint8Array): Uint8Array<ArrayBuffer> {
     const pe = 0x80, optional = pe + 24, section = optional + 224, raw = 0x200, rva = 0x1000;
     const names = Object.entries(dlls);
     const bytes = new Uint8Array(raw + 0x1000);
@@ -28,7 +28,8 @@ export function peWithImports(dlls: Record<string, string[]>, linkerMajor = 9): 
     u32(section + 12, rva);
     u32(section + 16, 0x1000);
     u32(section + 20, raw);
-    u32(section + 36, 0x40000040);
+    u32(section + 36, code ? 0x60000060 : 0x40000040);
+    if (code) bytes.set(code, bytes.length - code.length);
     let free = (names.length + 1) * 20;
     const take = (size: number) => { const at = free; free += (size + 3) & ~3; return at; };
     const text = (value: string, before = 0) => {

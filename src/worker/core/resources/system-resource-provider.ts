@@ -16,6 +16,7 @@ import { Logger, LogCategory } from '../logger';
 // constants module while COM memory is initializing.
 import { checkComGuard, comVtableLabel, comVtableOwner, freeComObject } from '../com/com-memory';
 import { System } from '../system';
+import { namedObjects } from '../../modules/kernel32/named-objects';
 
 export enum ResourceType {
     COM_OBJECT = 'com_object',
@@ -527,6 +528,8 @@ export class SystemResourceProvider {
     unregisterKernelObject(handle: number): any {
         const obj = this.kernelObjects.release(handle);
         this.markKernelSlot(handle >>> 0, false);
+        // Not only CloseHandle takes a value away: an object that got it next could not be closed.
+        namedObjects.forget(handle);
         if (obj !== null) this.handleAttributes.delete(handle >>> 0);
         if (obj !== null && (typeof obj === 'object' || typeof obj === 'function')) {
             const remaining = (this.kernelObjectReferences.get(obj) ?? 1) - 1;
@@ -880,6 +883,7 @@ export class SystemResourceProvider {
         this.nextFileHandle   = 0x50000;
         this.moreKernelHandle = MORE_KERNEL_HANDLES_BASE;
         this.kernelSlotsInUse.fill(0);
+        namedObjects.reset();
         this.freeComHandles   = [];
         this.freeUserHandles  = [];
         this.freeFileHandles  = [];

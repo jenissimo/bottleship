@@ -6,6 +6,7 @@
   "description": "Binary format parsers for BottleShip — Inno Setup, ISO9660+CUE, InstallShield, FreeArc, unpack-WASM bindings. No emulator/DOM dependencies.",
   "exports": {
     "./*": "./src/*/index.ts",
+    "./pe/*": "./src/pe/*.ts",
     "./inno/entries/*": "./src/inno/entries/*.ts",
     "./inno/check-lang": "./src/inno/check-lang.ts",
     "./unpack/source": "./src/unpack/source.ts",
