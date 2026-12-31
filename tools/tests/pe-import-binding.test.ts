@@ -63,8 +63,8 @@ describe("resolveImportBinding", () => {
     });
 
     it("full coverage keeps the HLE module even with the real file present", () => {
-        const b = resolveImportBinding("MSVCR71.dll", [PLAIN], deps({
-            modules: ["msvcrt"], files: ["msvcr71"], known: { "msvcrt:_spawnl": 3 },
+        const b = resolveImportBinding("MSVCR90.dll", [PLAIN], deps({
+            modules: ["msvcrt"], files: ["msvcr90"], known: { "msvcrt:_spawnl": 3 },
         }));
         expect(b.isThunked).toBe(true);
         expect(b.dllName).toBe("msvcrt");

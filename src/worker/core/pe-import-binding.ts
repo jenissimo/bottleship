@@ -29,6 +29,12 @@ export function isD3dx9VersionedDll(dllNameLower: string): boolean {
     return resolveThunkedDllAlias(normalizeDllBaseName(dllNameLower)) === 'd3dx9';
 }
 
+/**
+ * The Visual C++ 7.x runtimes. Windows has no copy of its own, so a program brings one and
+ * runs with that. Later ones come from WinSxS or an installer, msvcrt.dll from Windows.
+ */
+const APP_LOCAL_CRT = /^msvc[rp]7[01]$/;
+
 export interface ImportFn { name?: string; ordinal?: number }
 
 /** The decorated name of a C++ variable. A function's name ends in Z, its empty exception specification. */
@@ -168,7 +174,9 @@ export function resolveImportBinding(
         // One C runtime per process (crt-binding.ts): the process decision outranks this
         // module's own coverage, in both directions, so no two importers end up on two CRTs.
         const processChoice = deps.processCrtChoice?.(dllNameRaw);
-        if (processChoice === 'native' && deps.findDllPath(dllNameBeforeAlias) !== null) {
+        const shippedPath = deps.findDllPath(dllNameBeforeAlias);
+        const appLocal = APP_LOCAL_CRT.test(dllNameBeforeAlias) && shippedPath !== null && !deps.isUnderSystemDirectory(shippedPath);
+        if (processChoice === 'native' && shippedPath !== null) {
             if (uncovered.length === 0) {
                 deps.log(`[PE] ${dllNameRaw}: HLE covers every import, but the process binds this CRT ` +
                     `to the shipped DLL — following it`);
@@ -177,13 +185,18 @@ export function resolveImportBinding(
             dllName = dllNameBeforeAlias;
             aliasTarget = null;
         } else if (processChoice === 'hle') {
-            if (uncovered.length > 0 && deps.findDllPath(dllNameBeforeAlias) !== null) {
+            if (uncovered.length > 0 && shippedPath !== null) {
                 deps.warn(
                     `[PE] ${dllNameRaw}: HLE does not cover ${uncovered.length}/${functions.length} imports ` +
                     `(${names}${uncovered.length > 5 ? ', …' : ''}), but the process binds this CRT to HLE — ` +
                     `following it rather than loading a second C runtime`);
             }
-        } else if (uncovered.length > 0 && deps.findDllPath(dllNameBeforeAlias) !== null) {
+        } else if (appLocal) {
+            deps.log(`[PE] ${dllNameRaw} -> the program's own ${shippedPath}`);
+            isThunked = false;
+            dllName = dllNameBeforeAlias;
+            aliasTarget = null;
+        } else if (uncovered.length > 0 && shippedPath !== null) {
             deps.warn(
                 `[PE] Thunked module "${dllName}" cannot cover ${uncovered.length}/${functions.length} ` +
                 `imports of ${dllNameRaw} (${names}${uncovered.length > 5 ? ', …' : ''}); ` +
