@@ -4216,17 +4216,11 @@ const handleWorkerMessage = (event: MessageEvent): void => {
         // Resizing discards the canvas. A paused or static guest may never submit another frame.
         if (system.guests.amd64) system.services.render.getActive()?.repaintLastFrame?.();
       }
+      const gdi = system.gdiContext;
+      if (gdi.hasOverlayContent()) gdi.setOverlayDirty(true);
     }
     // The window plane is guest-space, so a HOST resize must not touch it.
     syncOverlayToGuestScreen();
-
-    // Trigger repaint for all windows on resize
-    const WM_PAINT = 0x000F;
-    for (const window of system.windowManager.getAllWindows()) {
-      if (window.visible) {
-        system.windowManager.postMessage(window.hwnd, WM_PAINT, 0, 0);
-      }
-    }
   }
 
   if (message?.type === "load_pe") {
