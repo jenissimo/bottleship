@@ -115,3 +115,19 @@ test("a rect one tmHeight tall holds one line when the font's extents are fracti
     expect(layout.lengthDrawn).toBe(10);
     expect(layout.height).toBe(tmHeight);
 });
+
+test("GetTabbedTextExtentA uses the selected font and measures to a supplied tab stop", () => {
+    const gdi = fakeGdi();
+    (System as unknown as { instance: unknown }).instance = {
+        gdiContext: { drawText: (hdc: number, text: string, r: never, f: number) => drawText(gdi, hdc, text, r, f) },
+    };
+    const exports: Record<string, (ctx: never, mem: Uint8Array, args: number[]) => unknown> = {};
+    registerWindowDrawingExports(exports as never);
+    const mem = new Uint8Array(0x200);
+    mem.set(new TextEncoder().encode("a&b\tc"), 0x20);
+    const call = (n: number, tabs: number) => exports.GetTabbedTextExtentA({} as never, mem, [1, 0x20, n, tabs, 0x40]);
+    expect(call(3, 0)).toBe((LINE << 16) | 18);
+    new DataView(mem.buffer).setInt32(0x40, 35, true);
+    expect(call(5, 1)).toBe((LINE << 16) | 41);
+    expect(call(5, 0)).toBe((LINE << 16) | 54);
+});

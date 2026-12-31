@@ -117,3 +117,144 @@ test("decimal NUMPARSE observes USE_ALL and the requested type", () => {
     expect(v.getInt32(src, true)).toBe(1);
     expect(mem[dst]).toBe(0);
 });
+
+function wide(text: string) {
+    for (let i = 0; i <= text.length; i++) v.setUint16(fmt + i * 2, text.charCodeAt(i) || 0, true);
+    return fmt;
+}
+
+test("VarDateFromUdate and VarFormat use calendar days independent of host timezone", () => {
+    [2000,2,0,29,12,30,0,0,60].forEach((n, i) => v.setUint16(src + i * 2, n, true));
+    expect(call("VarDateFromUdate", src, 0, dst)).toBe(0);
+    expect(v.getFloat64(dst, true)).toBeCloseTo(36585 + 12.5/24, 8);
+    v.setUint16(src, 7, true);
+    v.setFloat64(src+8, v.getFloat64(dst, true), true);
+    expect(call("VarFormat",src,wide("yymmdd hh:nn:ss"),1,1,0,dst)).toBe(0);
+    expect(readBstr(dst)).toBe("000229 12:30:00");
+    v.setFloat64(src+8,-1.25,true);
+    expect(call("VarFormat",src,wide("yyyy-mm-dd hh:mm"),1,1,0,dst)).toBe(0);
+    expect(readBstr(dst)).toBe("1899-12-29 06:00");
+});
+
+test("date variants retain chronological order and day differences", () => {
+    for (const p of [src,fmt]) v.setUint16(p,7,true);
+    for (const [days,cmp] of [[-1,2],[0,1],[29,0],[30,0],[31,0]]) {
+        v.setFloat64(src+8,45000,true);
+        v.setFloat64(fmt+8,45000+days,true);
+        expect(call("VarCmp",src,fmt,1033,0)).toBe(cmp);
+        expect(call("VarSub",fmt,src,dst)).toBe(0);
+        expect(v.getFloat64(dst+8,true)).toBe(days);
+    }
+});
+
+test("integer narrowing checks bounds, preserves the destination and supports an aliased source", () => {
+    v.setUint16(src,3,true);
+    v.setInt32(src+8,-32769,true);
+    expect(call("VariantChangeType",src,src,0,2)).toBe(0x8002000a);
+    expect(v.getInt32(src+8,true)).toBe(-32769);
+    v.setInt32(src+8,-32768,true);
+    expect(call("VariantChangeType",src,src,0,2)).toBe(0);
+    expect(call("VariantChangeType",src,src,0,2)).toBe(0);
+    expect(call("VariantChangeType",src,src,0,3)).toBe(0);
+    expect(v.getInt32(src+8,true)).toBe(-32768);
+});
+
+test("string converters handle signed decimal, ties, different bases and invalid input", () => {
+    for (const [s,n] of [["&H2F",47],["&O17",15],["-2.5",-2],["3.5",4]] as const) {
+        v.setUint32(dst,0xdeadbeef,true);
+        expect(call("VarI2FromStr",wide(s),1033,0,dst)).toBe(0);
+        expect(v.getInt16(dst,true)).toBe(n);
+        expect(v.getUint16(dst+2,true)).toBe(0xdead);
+    }
+    expect(call("VarI2FromStr",wide("32768"),1033,0,dst)).toBe(0x8002000a);
+    expect(call("VarI4FromStr",wide("1.234,5"),1031,0,dst)).toBe(0);
+    expect(v.getInt32(dst,true)).toBe(1234);
+    expect(call("VarI4FromStr",wide("11abc"),1033,0,dst)).toBe(0x80020005);
+    v.setFloat64(src,1234.125,true);
+    expect(call("VarBstrFromR8",v.getUint32(src,true),v.getUint32(src+4,true),1033,0,dst)).toBe(0);
+    expect(readBstr(dst)).toBe("1234.125");
+});
+
+test("integer masks keep sign literals and choose separate positive, negative and zero sections", () => {
+    const mask = "+0000;- 0000;  0000";
+    expect(format(mask, 52)).toBe("+0052");
+    expect(format(mask, -5)).toBe("- 0005");
+    expect(format(mask, 0)).toBe("  0000");
+});
+
+test("by-reference integers convert the referenced value and leave the caller's storage intact", () => {
+    v.setUint16(src, 0x4002, true);
+    v.setUint32(src + 8, fmt, true);
+    v.setInt16(fmt, -14, true);
+    expect(call("VariantChangeType", dst, src, 0, 3)).toBe(0);
+    expect(v.getInt32(dst + 8, true)).toBe(-14);
+    expect(call("VariantChangeType", src, src, 0, 2)).toBe(0);
+    expect(v.getUint16(src, true)).toBe(2);
+    expect(v.getInt16(src + 8, true)).toBe(-14);
+    expect(v.getInt16(fmt, true)).toBe(-14);
+});
+
+test("VariantCopyInd dereferences BSTR* while VariantCopy preserves the reference", () => {
+    v.setUint16(src, 0x4008, true);
+    v.setUint32(src + 8, fmt, true);
+    v.setUint32(fmt, fmt + 12, true);
+    v.setUint32(fmt + 8, 3, true);
+    mem.set([65, 0, 66, 0xfe], fmt + 12);
+    expect(call("VariantCopy", dst, src)).toBe(0);
+    expect(v.getUint16(dst, true)).toBe(0x4008);
+    expect(v.getUint32(dst + 8, true)).toBe(fmt);
+    expect(call("VariantCopyInd", dst, src)).toBe(0);
+    expect(v.getUint16(dst, true)).toBe(8);
+    const ptr = v.getUint32(dst + 8, true);
+    expect(ptr).not.toBe(fmt + 12);
+    expect([...mem.subarray(ptr, ptr + 5)]).toEqual([65, 0, 66, 0, 0]);
+    expect(v.getUint32(ptr - 4, true)).toBe(3);
+    v.setUint32(src + 8, mem.length - 1, true);
+    expect(call("VariantCopyInd", dst, src)).toBe(0x80070057);
+});
+
+test("VariantChangeTypeEx converts signed short coordinates to single precision and back", () => {
+    v.setInt16(src + 8, -32768, true);
+    expect(call("VariantChangeTypeEx", dst, src, 0, 0, 4)).toBe(0);
+    expect(v.getFloat32(dst + 8, true)).toBe(-32768);
+    for (const [value, expected] of [[-2.5, -2], [3.5, 4], [4.1, 4]]) {
+        v.setFloat32(dst + 8, value!, true);
+        expect(call("VariantChangeTypeEx", src, dst, 0, 0, 2)).toBe(0);
+        expect(v.getInt16(src + 8, true)).toBe(expected);
+    }
+    v.setFloat32(dst + 8, 32767.5, true);
+    expect(call("VariantChangeTypeEx", src, dst, 0, 0, 2)).toBe(0x8002000a);
+});
+
+test("VarFormat handles double precision integers with a fifteen-digit zero mask", () => {
+    v.setUint16(src, 5, true);
+    for (const [value, expected] of [[345678901234, "000345678901234"], [999999999999999, "999999999999999"]] as const) {
+        v.setFloat64(src + 8, value, true);
+        expect(call("VarFormat",src,wide("000000000000000"),1,1,0,dst)).toBe(0);
+        const p = v.getUint32(dst, true);
+        expect(new TextDecoder("utf-16le").decode(mem.slice(p,p+30))).toBe(expected);
+    }
+});
+
+test("VariantChangeTypeEx reads both words of a referenced DATE including its fractional part", () => {
+    v.setUint16(src, 0x4007, true);
+    v.setUint32(src + 8, fmt, true);
+    v.setFloat64(fmt, 45297.375, true);
+    for (const type of [7,5]) {
+        expect(call("VariantChangeTypeEx",dst,src,0,0,type)).toBe(0);
+        expect(v.getUint16(dst, true)).toBe(type);
+        expect(v.getFloat64(dst + 8, true)).toBe(45297.375);
+    }
+});
+
+test("VarFormat without a mask keeps the fraction of a real number", () => {
+    const text = (type: number, value: number) => {
+        v.setUint16(src, type, true);
+        if (type === 4) v.setFloat32(src + 8, value, true);
+        else v.setFloat64(src + 8, value, true);
+        expect(call("VarFormat", src, 0, 1, 1, 0, dst)).toBe(0);
+        const p = v.getUint32(dst, true);
+        return new TextDecoder("utf-16le").decode(mem.slice(p, p + call("SysStringByteLen", p)));
+    };
+    expect([text(5, 1.5), text(5, -0.25), text(4, 0.1)]).toEqual(["1.5", "-0.25", "0.1"]);
+});

@@ -4,7 +4,7 @@ import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import type { Process } from "../../src/worker/core/process";
 import type { ThunkResult } from "../../src/worker/core/thunking/thunk-dispatcher";
 import { RegistryStore } from "../../src/worker/runtime/filesystem/registry";
-import { tryInprocCoCreateInstance } from "../../src/worker/core/com/inproc-com";
+import { createNativeInprocInRoutine, tryInprocCoCreateInstance } from "../../src/worker/core/com/inproc-com";
 
 const ORIGINAL = "11111111-2222-3333-4455-66778899aabb";
 const TARGET = "aabbccdd-eeff-1234-5678-90abcdef1234";
@@ -160,4 +160,25 @@ test("a redirected DLL without a class export cannot fall back to the original c
     missingExport = false; failLoad = true;
     expect(await activate()).toEqual({ value: 0x80040154, stackCleanup: 20 });
     expect(calls).toHaveLength(0);
+});
+
+test("an in-process class request forwards the requested IID and returns the factory without creating an instance", () => {
+    seed(ORIGINAL, "TreatAs", "{" + TARGET + "}");
+    const request = createNativeInprocInRoutine(process, ORIGINAL, 0x200, 0x300, true);
+    const step = request.next();
+    if (step.done) throw Error("missing factory call");
+    const { fn, args } = step.value;
+    expect(fn).toBe(0x9000);
+    expect(args.slice(1)).toEqual([0x200, 0x300]);
+    expect(Array.from(mem.slice(args[0], args[0] + 16))).toEqual(guidBytes(TARGET));
+    Mem.writeUint32(0x300, 0x8000);
+    expect(request.next(0)).toEqual({done: true, value: 0});
+    expect(Mem.readUint32(0x300)).toBe(0x8000);
+    expect(freed).toContain(args[0]);
+});
+
+test("in-process class requests preserve errors from DllGetClassObject", () => {
+    const request = createNativeInprocInRoutine(process, ORIGINAL, 0x200, 0x300, true);
+    expect(request.next().done).toBe(false);
+    expect(request.next(0x80004002)).toEqual({done: true, value: 0x80004002});
 });

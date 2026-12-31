@@ -558,7 +558,10 @@ export class VirtualFileSystem {
     }
 
     resolvePath(path: string): string {
-        const trimmed = path.trim().replace(/\//g, "\\");
+        // CRT callers can pass an extended drive path directly, without the
+        // Win32 file-name reader. Keep UNC, device and drive-relative names separate.
+        const local = path.startsWith("\\\\?\\") && /^[A-Za-z]:\\/.test(path.slice(4)) ? path.slice(4) : path;
+        const trimmed = local.trim().replace(/\//g, "\\");
         const driveRelative = trimmed.match(/^([A-Za-z]):(.*)$/);
 
         let absolute: string;

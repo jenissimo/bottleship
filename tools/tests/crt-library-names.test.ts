@@ -132,6 +132,18 @@ describe("descriptors", () => {
 });
 
 describe("files by a wide name", () => {
+    test("extended drive names reach the same file through CRT access, stat and open", () => {
+        seed([1, 2, 3]);
+        const path = "\\\\?\\" + PATH;
+        expect(call("_waccess", putWide(path), 4)).toBe(0);
+        expect(call("_wstat64i32", putWide(path), OUT)).toBe(0);
+        const fd = call("_wopen", putWide(path), 0, 0);
+        expect(call("_filelength", fd)).toBe(3);
+        expect(call("_close", fd)).toBe(0);
+        expect([call("_waccess", putWide(path + ".missing"), 4), errno()]).toEqual([-1, ENOENT]);
+        expect(call("_waccess", putWide("\\\\?\\UNC\\server\\file.txt"), 4)).toBe(-1);
+    });
+
     test("_waccess, _wstat64i32 and _wopen", () => {
         seed([1, 2, 3]);
         expect([call("_waccess", putWide(PATH), 0), call("_waccess", putWide("C:\\none"), 0), errno()]).toEqual([0, -1, ENOENT]);

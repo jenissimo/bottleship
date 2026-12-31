@@ -1,3 +1,4 @@
+import { persistedFont } from './oleaut32-font';
 import type {Process} from '../core/process';
 import type {ThunkResult, X86Context} from '../core/thunking/thunk-dispatcher';
 import {Mem} from '../core/memory/mem-accessor';
@@ -23,7 +24,7 @@ function callWithScratch(
     if (!callbacks) return E_FAIL;
     let scratch: number;
     try {
-        scratch = process.memory.alloc(40, 'THUNK_DATA');
+        scratch = process.memory.alloc(192, 'THUNK_DATA');
     } catch {
         return E_OUTOFMEMORY;
     }
@@ -89,6 +90,20 @@ export function oleLoadFromStream(
             if (Mem.readUint32(readCount) !== 16) return finish(STG_E_READFAULT);
             const clsid = readGuidFromMem(process.getCurrentMemory(), scratch);
             const factory = findFactory(clsid);
+            if (!factory && clsid === '0be35203-8f91-11ce-9de3-00aa004bb851') {
+                const data = scratch + 40;
+                return call(stream, 3, [data, 11, readCount], headerHr => {
+                    if (headerHr >>> 31) return finish(headerHr);
+                    if (Mem.readUint32(readCount) !== 11) return finish(STG_E_READFAULT);
+                    const length = process.getCurrentMemory()[data + 10];
+                    if (length > 31) return finish(E_FAIL);
+                    return call(stream, 3, [data + 11, length, readCount], nameHr => {
+                        if (nameHr >>> 31) return finish(nameHr);
+                        if (Mem.readUint32(readCount) !== length) return finish(STG_E_READFAULT);
+                        return finish(persistedFont(process, ctx, data, iid, out));
+                    }) ? null : finish(E_POINTER);
+                }) ? null : finish(E_POINTER);
+            }
             if (!factory) return finish(REGDB_E_CLASSNOTREG);
             const created = call(factory, 3, [0, persistIID, persistOut], createHr => {
                 if ((createHr | 0) < 0) return finish(createHr);

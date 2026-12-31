@@ -42,6 +42,16 @@ describe('GetLastActivePopup', () => {
 
     const get = (hwnd: number) => api.GetLastActivePopup({} as any, new Uint8Array(), [hwnd]);
 
+    test('GetParent only returns a parent for a child or an owner for a popup', () => {
+        const parent = (hwnd: number) => api.GetParent({}, new Uint8Array(), [hwnd]);
+        expect(parent(CHILD)).toBe(FRAME);
+        expect(parent(NESTED)).toBe(DIALOG);
+        windows.set(DIALOG, win(DIALOG, 0x10c80000, FRAME));
+        expect(parent(DIALOG)).toBe(0);
+        windows.delete(DIALOG);
+        expect(parent(NESTED)).toBe(0);
+    });
+
     test('answers hWnd itself until something is activated', () => {
         expect(get(FRAME)).toBe(FRAME);
     });
