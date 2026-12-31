@@ -72,15 +72,48 @@ export function automationPicture(process: Process, tables = new AutomationTable
     methods.get_Type = get(p => Mem.readUint32(p + 24) ?? 0, true);
     methods.get_Width = get(p => (Mem.readUint32(p + 12) ?? 0));
     methods.get_Height = get(p => (Mem.readUint32(p + 16) ?? 0));
-    methods.Render = (_, mem, [p, hdc, x, y, w, h, , , sw, sh]) => {
+    const selected = (p: number, handle: number) => {
+        const dc = Mem.readUint32(p + 32) ?? 0;
+        return dc && System.getInstance().gdiContext.getDCSelectedBitmap(dc) === handle ? dc : 0;
+    };
+    methods.Render = (_, mem, [p, hdc, x, y, w, h, sx, sy, sw, sh]) => {
         if (!w || !h || !sw || !sh) return 0x800a01e1;
-        if (Mem.readUint32(p + 24) !== 3) return 0x80004001;
         const handle = Mem.readUint32(p + 8) ?? 0;
-        return drawIconToHdc(hdc, handle, x | 0, y | 0, w | 0, h | 0) ? 0 : 0x80004005;
+        const type = Mem.readUint32(p + 24);
+        if (type === 3) return drawIconToHdc(hdc, handle, x | 0, y | 0, w | 0, h | 0) ? 0 : 0x80004005;
+        if (type !== 1) return 0x80004001;
+        const gdi = System.getInstance().gdiContext;
+        const current = selected(p, handle);
+        const source = current || gdi.createCompatibleDC(hdc);
+        if (!source) return 0x80004005;
+        const pixels = (hm: number) => Math.round(hm * 96 / 2540);
+        const top = pixels((Mem.readUint32(p + 16) ?? 0) - (sy | 0));
+        try {
+            if (!current) gdi.selectObject(source, handle);
+            if (gdi.getDCSelectedBitmap(source) !== handle) return 0x80004005;
+            return gdi.stretchBlt(hdc, x | 0, y | 0, w | 0, h | 0, source,
+                pixels(sx | 0), top, pixels(sw | 0), pixels(-(sh | 0)), 0xcc0020) ? 0 : 0x80004005;
+        } finally {
+            if (!current) gdi.deleteDC(source);
+        }
     };
     methods.set_hPal = () => 0x80004001;
-    methods.get_CurDC = get(() => 0);
-    methods.SelectPicture = () => 0x80004001;
+    methods.get_CurDC = get(p => selected(p, Mem.readUint32(p + 8) ?? 0));
+    methods.SelectPicture = (_, mem, [p, dc, old, bitmap]) => {
+        if ((old && !isValidUserAddress(mem, old, 4, "rw")) ||
+            (bitmap && !isValidUserAddress(mem, bitmap, 4, "rw"))) return 0x80004003;
+        if (Mem.readUint32(p + 24) !== 1) return 0x80004005;
+        const handle = Mem.readUint32(p + 8) ?? 0;
+        const gdi = System.getInstance().gdiContext;
+        const previous = selected(p, handle);
+        if (!dc || !handle) return 0x80070057;
+        gdi.selectObject(dc, handle);
+        if (gdi.getDCSelectedBitmap(dc) !== handle) return 0x80004005;
+        if (old) Mem.writeUint32(old, previous);
+        if (bitmap) Mem.writeUint32(bitmap, handle);
+        Mem.writeUint32(p + 32, dc);
+        return 0;
+    };
     methods.get_KeepOriginalFormat = get(p => (Mem.readUint32(p + 20) ?? 0));
     methods.put_KeepOriginalFormat = (_, m, [p, val]) => { Mem.writeUint32(p + 20, Number(!!val)); return 0; };
     methods.PictureChanged = () => 0x80004001;
@@ -159,6 +192,7 @@ export function automationPicture(process: Process, tables = new AutomationTable
         Mem.writeUint32(obj + 20, Number(!run));
         Mem.writeUint32(obj + 24, type);
         Mem.writeUint32(obj + 28, own);
+        Mem.writeUint32(obj + 32, 0);
         const iface = dispatch.pointer(obj, guid);
         if (!iface) { freeComObject(process.memory, obj); return 0x8007000e; }
         Mem.writeUint32(dst, iface);

@@ -450,3 +450,47 @@ test("ITypeInfo::Invoke passes any value to a VARIANT parameter unchanged", () =
         expect(calls.pop()).toEqual([object, type, 0, 5, 0]);
     }
 });
+
+test("IPicture selects its bitmap and renders HIMETRIC source bounds into the destination DC", () => {
+    const b = boot();
+    const gdi = system.gdiContext;
+    const calls: number[][] = [], deleted: number[] = [];
+    const selected = new Map<number, number>();
+    const originals = Object.getOwnPropertyDescriptors(gdi);
+    const temporary = {
+        createCompatibleDC: () => 92,
+        selectObject: (dc: number, handle: number) => { selected.set(dc, handle); return 1; },
+        getDCSelectedBitmap: (dc: number) => selected.get(dc) ?? 0,
+        stretchBlt: (...args: number[]) => { calls.push(args); return true; },
+        deleteDC: (dc: number) => { deleted.push(dc); return selected.delete(dc); },
+    };
+    const h = system.resourceProvider.registerUserObject({ type: "BITMAP", width: 96, height: 48, loading: false });
+    try {
+        Object.assign(gdi, temporary);
+        writeGuidToMem(memory, 0x13200, "7bf80980-bf32-101a-8bbb-00aa00300cab");
+        Mem.writeUint32(0x13400, 20);
+        Mem.writeUint32(0x13404, 1);
+        Mem.writeUint32(0x13408, h);
+        expect(b.ole.exports.OleCreatePictureIndirect!({}, memory, [0x13400, 0x13200, 0, 0x13300])).toBe(0);
+        const p = Mem.readUint32(0x13300)!;
+        const render = () => b.handlers.Render!({}, memory, [p, 91, 4, 8, 24, 12, 1270, 1270, 1270, -635 >>> 0, 0]);
+        expect(render()).toBe(0);
+        expect(calls[0]).toEqual([91, 4, 8, 24, 12, 92, 48, 0, 48, 24, 0xcc0020]);
+        expect(b.handlers.SelectPicture!({}, memory, [p, 93, 0x13500, 0x13504])).toBe(0);
+        expect(Mem.readUint32(0x13500)).toBe(0);
+        expect(Mem.readUint32(0x13504)).toBe(h);
+        expect(b.handlers.get_CurDC!({}, memory, [p, 0x13500])).toBe(0);
+        expect(Mem.readUint32(0x13500)).toBe(93);
+        expect(render()).toBe(0);
+        expect(calls[1]![5]).toBe(93);
+        expect(deleted).toEqual([92]);
+        expect(b.handlers.Release!({}, memory, [p])).toBe(0);
+    } finally {
+        system.resourceProvider.unregisterUserObject(h);
+        for (const key of Object.keys(temporary)) {
+            const original = Object.getOwnPropertyDescriptor(originals, key)?.value;
+            if (original) Object.defineProperty(gdi, key, original);
+            else Reflect.deleteProperty(gdi, key);
+        }
+    }
+});
