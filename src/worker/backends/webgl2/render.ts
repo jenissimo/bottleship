@@ -1,4 +1,4 @@
-import { BufferResource, type View } from "./resources";
+import { BufferResource, comparison, type View } from "./resources";
 import { encodeSrgb, link, type Stage, type Transfer } from "./shaders";
 
 type GL = WebGL2RenderingContext;
@@ -48,19 +48,6 @@ export function attach(gl: GL, point: number, view: View) {
     if (texture.target === gl.TEXTURE_3D || texture.target === gl.TEXTURE_2D_ARRAY) {
         gl.framebufferTextureLayer(gl.FRAMEBUFFER, point, texture.handle, mipLevel, layer);
     } else gl.framebufferTexture2D(gl.FRAMEBUFFER, point, texture.face(layer), texture.handle, mipLevel);
-}
-
-function comparison(gl: GL, v: GPUCompareFunction = "always") {
-    return {
-        never: gl.NEVER,
-        less: gl.LESS,
-        equal: gl.EQUAL,
-        "less-equal": gl.LEQUAL,
-        greater: gl.GREATER,
-        "not-equal": gl.NOTEQUAL,
-        "greater-equal": gl.GEQUAL,
-        always: gl.ALWAYS,
-    }[v];
 }
 
 type ColorState = {
