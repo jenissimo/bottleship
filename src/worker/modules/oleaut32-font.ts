@@ -36,6 +36,7 @@ function setName(m: Uint8Array, obj: number, text: string) {
     for (let i = 0; i <= text.length; i++) v.setUint16(obj + nameOffset + i * 2, text.charCodeAt(i) || 0, true);
 }
 
+// @transient(process-local factory, recreated by Oleaut32.initialize)
 const fonts = new WeakMap<Process, ThunkImplementation>();
 
 export function decodeFont(mem: Uint8Array, start: number, desc: number) {
@@ -123,28 +124,28 @@ export function automationFont(process: Process, allocate: ThunkImplementation) 
             if (!temp) return noMemory;
             try {
                 const count = temp + 144;
-                const current = () => process.getCurrentMemory();
-                const data = save ? encodeFont(current(), obj) : null;
-                if (data) current().set(data, temp);
+                const currentFontMemory = () => process.getCurrentMemory();
+                const data = save ? encodeFont(currentFontMemory(), obj) : null;
+                if (data) currentFontMemory().set(data, temp);
                 const size = data ? data.length : 11;
-                view(current()).setUint32(count, 0, true);
+                view(currentFontMemory()).setUint32(count, 0, true);
                 const hr = yield {fn, args: [stream, temp, size, count], tag};
                 if (hr >>> 31) return hr;
-                if (view(current()).getUint32(count, true) !== size) return save ? 0x8003001d : 0x8003001e;
+                if (view(currentFontMemory()).getUint32(count, true) !== size) return save ? 0x8003001d : 0x8003001e;
                 if (!save) {
-                    const len = current()[temp + 10];
+                    const len = currentFontMemory()[temp + 10];
                     if (len > 31) return invalid;
                     if (len) {
-                        view(current()).setUint32(count, 0, true);
+                        view(currentFontMemory()).setUint32(count, 0, true);
                         const next = yield {fn, args: [stream, temp + 11, len, count], tag};
                         if (next >>> 31) return next;
-                        if (view(current()).getUint32(count, true) !== len) return 0x8003001e;
+                        if (view(currentFontMemory()).getUint32(count, true) !== len) return 0x8003001e;
                     }
-                    if (!decodeFont(current(), temp, temp + 48)) return invalid;
-                    current().copyWithin(obj + 8, temp + 56, temp + 80);
-                    current().copyWithin(obj + nameOffset, temp + 80, temp + 80 + 2 * (len + 1));
+                    if (!decodeFont(currentFontMemory(), temp, temp + 48)) return invalid;
+                    currentFontMemory().copyWithin(obj + 8, temp + 56, temp + 80);
+                    currentFontMemory().copyWithin(obj + nameOffset, temp + 80, temp + 80 + 2 * (len + 1));
                 }
-                if (!save || clear) current()[obj + 40] = 0;
+                if (!save || clear) currentFontMemory()[obj + 40] = 0;
                 return 0;
             } finally { process.memory.free(temp); }
         })(), save ? 12 : 8, tag);

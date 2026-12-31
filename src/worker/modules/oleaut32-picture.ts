@@ -26,6 +26,7 @@ export function pictureIcon(bytes: Uint8Array, x: number, y: number) {
     return readIconFile(bytes, size(x), size(y));
 }
 
+// @transient(process-local factory, recreated by Oleaut32.initialize)
 const factories = new WeakMap<Process, ThunkImplementation>();
 export const standardPicture = (process: Process) => factories.get(process);
 
