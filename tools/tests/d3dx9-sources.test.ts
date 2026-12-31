@@ -147,7 +147,8 @@ beforeEach(async () => {
     });
     define("kernel32:CloseHandle", file => Number(open.delete(file)));
     define("kernel32:LoadLibraryA", name => text(name) === "d3dcompiler_43.dll" && addresses.has("compiler") ? 0x5000 : 0);
-    define("kernel32:GetProcAddress", (_module, name) => text(name) === "D3DCompile" ? addresses.get("compiler")! : 0);
+    define("kernel32:GetProcAddress", (_module, name) => text(name) === "D3DCompile" ? addresses.get("compiler")! :
+        text(name) === "D3DAssemble" ? addresses.get("assembler") ?? 0 : 0);
     define("compiler", compile as never);
     const nothing = define("nothing", () => { throw new Error("no such method"); });
     addresses.set("blob vtable", 0x3e0000);
@@ -428,6 +429,58 @@ describe("effects", () => {
 describe("shaders", () => {
     const ASSEMBLY = "vs_1_1\ndcl_position v0\nmov oPos, v0\n";
     const tokenOf = async (buffer: number) => rig.u32(blobs.has(buffer) ? buffer + 8 : await call("ID3DXBuffer_GetBufferPointer", buffer));
+
+    test("assembles macros from memory, a resource and a file through D3DAssemble", async () => {
+        const source = "vs_1_1\nmov oPos, INPUT\n";
+        const defs = 0x620;
+        poke(defs, put("INPUT", false, 0x640), put("v0", false, 0x660), 0, 0);
+        const seen: number[][] = [];
+        define("assembler", (ptr, length, name, macros, include, flags, code, errors) => {
+            expect(rig.mem.slice(ptr, ptr + length)).toEqual(bytes(source));
+            seen.push([name, macros, include, flags]);
+            poke(code, blob(Uint8Array.of(1, 1, 254, 255)));
+            poke(errors, 0);
+            return D3D_OK;
+        });
+        expect(await call("D3DXAssembleShader", put(source), source.length, defs, 0x710, 1, OUT, ERRORS)).toBe(D3D_OK);
+        expect(await tokenOf(rig.u32(OUT))).toBe(0xfffe0101);
+        const at = module([RT_RCDATA, 6, bytes(source)]);
+        expect(await call("D3DXAssembleShaderFromResourceA", at, 6, defs, 0, 0, OUT, 0)).toBe(D3D_OK);
+        files.set("a.vsh", bytes(source));
+        expect(await call("D3DXAssembleShaderFromFileW", put("a.vsh", true), defs, 0, 2, OUT, 0)).toBe(D3D_OK);
+        expect(seen).toEqual([[0, defs, 0x710, 1], [0, defs, 0, 0], [0, defs, expect.any(Number), 2]]);
+        expect(seen[2]![2]).not.toBe(0);
+    });
+
+    test("reports assembly errors and releases unrequested diagnostics", async () => {
+        const defs = 0x620;
+        poke(defs, put("INPUT", false, 0x640), 0, 0, 0);
+        let message = 0;
+        define("assembler", (_ptr, _length, _name, _macros, _include, _flags, _code, errors) => {
+            message = blob(bytes("bad shader"));
+            poke(errors, message);
+            return E_FAIL;
+        });
+        poke(OUT, 1, 1);
+        expect(await call("D3DXAssembleShader", put("bad"), 3, defs, 0, 0, OUT, ERRORS)).toBe(INVALIDDATA);
+        expect([rig.u32(OUT), rig.u32(ERRORS)]).toEqual([0, message]);
+        expect(await call("D3DXAssembleShader", put("bad"), 3, defs, 0, 0, OUT, 0)).toBe(INVALIDDATA);
+        expect(blobs.get(message)!.refs).toBe(0);
+    });
+
+    test("a missing assembler leaves compilation and plain assembly available", async () => {
+        const defs = 0x620;
+        poke(defs, put("INPUT", false, 0x640), put("v0", false, 0x660), 0, 0);
+        expect(await call("D3DXAssembleShader", put(ASSEMBLY), ASSEMBLY.length, defs, 0, 0, OUT, ERRORS)).toBe(INVALIDDATA);
+        expect(rig.u32(OUT)).toBe(0);
+        expect(rig.u32(ERRORS)).not.toBe(0);
+        poke(defs, 0, 0);
+        expect(await call("D3DXAssembleShader", put(ASSEMBLY), ASSEMBLY.length, defs, 0, 0, OUT, ERRORS)).toBe(D3D_OK);
+        expect(await tokenOf(rig.u32(OUT))).toBe(0xfffe0101);
+        const profile = put("vs_2_0", false, 0x680);
+        expect(await call("D3DXCompileShader", put("float4 vs();"), 12, 0, 0, 0x72, profile, 0, OUT, ERRORS, 0)).toBe(D3D_OK);
+        expect(await tokenOf(rig.u32(OUT))).toBe(0xfffe0200);
+    });
 
     test("in assembly, from a resource and from a file", async () => {
         const at = module([RT_RCDATA, 6, bytes(ASSEMBLY)]);

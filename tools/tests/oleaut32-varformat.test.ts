@@ -275,3 +275,37 @@ test("VarUdateFromDate unpacks signed dates, day of year, weekday and time", () 
     expect(unpack(2958466)).toBe(0x80070057);
     expect(unpack(0, mem.length - 17)).toBe(0x80070057);
 });
+
+function readDate(input: string, flags = 0, lcid = 0x409): number {
+    for (let i = 0; i <= input.length; i++) v.setUint16(src + i * 2, input.charCodeAt(i) || 0, true);
+    return call("VarDateFromStr", src, lcid, flags, dst);
+}
+
+test("VarDateFromStr reads unambiguous Gregorian year-first dates across locales", () => {
+    for (const locale of [0x409, 0x407, 0x400]) {
+        expect(readDate("#2000-02-29 12:00:00#", 0, locale)).toBe(0);
+        expect(v.getFloat64(dst, true)).toBe(36585.5);
+    }
+    expect(readDate("1899-12-29 06:00:00")).toBe(0);
+    expect(v.getFloat64(dst, true)).toBe(-1.25);
+    expect(readDate("1899-12-30")).toBe(0);
+    expect(v.getFloat64(dst, true)).toBe(0);
+});
+
+test("VarDateFromStr handles separated date and time fields and projection flags", () => {
+    expect(readDate(" #18:00:00# ")).toBe(0);
+    expect(v.getFloat64(dst, true)).toBe(0.75);
+    expect(readDate("2000-02-29 09:10:11", 1)).toBe(0);
+    expect(v.getFloat64(dst, true)).toBeCloseTo(33011 / 86400, 10);
+    expect(readDate("2000-02-29 12:00", 2)).toBe(0);
+    expect(v.getFloat64(dst, true)).toBe(36585);
+});
+
+test("VarDateFromStr rejects malformed literals and invalid memory", () => {
+    for (const bad of ["", "1900-02-29", "#2024-01-02", "2024-02-30", "24:01:00", "12:60:00", "2022-10-10xyz"]) {
+        expect(readDate(bad)).toBe(0x80020005);
+    }
+    expect(call("VarDateFromStr", src, 0x409, 0, mem.length - 7)).toBe(0x80070057);
+    v.setUint16(mem.length - 2, 49, true);
+    expect(call("VarDateFromStr", mem.length - 2, 0x409, 0, dst)).toBe(0x80070057);
+});

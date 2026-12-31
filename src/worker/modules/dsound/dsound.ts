@@ -95,6 +95,7 @@ const DSOUND_AUDIO_ID_BASE = 0x40000000;
 const DSBLOCK_FROMWRITECURSOR = 0x1;
 const DSBLOCK_ENTIREBUFFER = 0x2;
 const DSBPN_OFFSETSTOP = 0xFFFFFFFF;
+const DSSCL_WRITEPRIMARY = 4;
 const DSBCAPS_PRIMARYBUFFER = 0x00000001;
 const DSBCAPS_LOCHARDWARE = 0x00000004;
 const DSBCAPS_LOCDEFER = 0x00040000;
@@ -1813,6 +1814,7 @@ export class DSound implements IModule {
 
         this.exports["idirectsound8_setcooperativelevel"] = (ctx, mem, args) => {
             Logger.log(LogCategory.SYSTEM, `IDirectSound8::SetCooperativeLevel(hwnd=0x${args[1].toString(16)}, level=${args[2]})`);
+            if (args[2] === DSSCL_WRITEPRIMARY) return DSERR_UNSUPPORTED;
             return DS_OK;
         };
         this.exports["idirectsound8_compact"] = () => DS_OK;

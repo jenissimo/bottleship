@@ -1,4 +1,4 @@
-import { dateFromUdate, udateFromDate, formatDate } from "./oleaut32-date";
+import { dateFromStr, dateFromUdate, udateFromDate, formatDate } from "./oleaut32-date";
 import { getSystemColorRef } from "./user32/system";
 import { automationPicture } from "./oleaut32-picture";
 import { automationFont } from "./oleaut32-font";
@@ -162,6 +162,7 @@ export class Oleaut32 implements IModule {
         };
         const picture = automationPicture(process);
         this.exports["VarDateFromUdate"] = dateFromUdate;
+        this.exports["VarDateFromStr"] = dateFromStr;
         this.exports["VarUdateFromDate"] = udateFromDate;
         this.exports["OleCreatePictureIndirect"] = picture.create;
         this.exports["OleLoadPictureEx"] = picture.load(true);
