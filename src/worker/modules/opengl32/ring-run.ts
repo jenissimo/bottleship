@@ -12,7 +12,7 @@ import { immediateMaterialIndex } from "./lighting";
 import { beginPrimitive, endPrimitive } from "./immediate";
 
 /** Zero is no operation of a run. */
-export const enum RunOp { VERTEX3 = 1, VERTEX2, TEXCOORD2, NORMAL3, COLOR4F, COLOR3F, COLOR4UB, COLOR4UBV, BEGIN, END }
+export const enum RunOp { VERTEX3 = 1, VERTEX2, TEXCOORD2, NORMAL3, COLOR4F, COLOR3F, COLOR4UB, COLOR4UBV, COLOR3UB, BEGIN, END }
 
 const BYTE = Float32Array.from({ length: 256 }, (_, i) => i / 255);
 
@@ -88,6 +88,9 @@ export class ImmediateRun implements WriteBufRunConsumer {
                     const packed = words[p + 1];
                     r = BYTE[packed & 0xFF]; g = BYTE[(packed >>> 8) & 0xFF]; b = BYTE[(packed >>> 16) & 0xFF]; a = BYTE[packed >>> 24];
                     p += 2;
+                } else if (op === RunOp.COLOR3UB) {
+                    r = BYTE[words[p + 1] & 0xFF]; g = BYTE[words[p + 2] & 0xFF]; b = BYTE[words[p + 3] & 0xFF]; a = 1;
+                    p += 4;
                 } else if (op === RunOp.COLOR4UB) {
                     r = BYTE[words[p + 1] & 0xFF]; g = BYTE[words[p + 2] & 0xFF]; b = BYTE[words[p + 3] & 0xFF]; a = BYTE[words[p + 4] & 0xFF];
                     p += 5;

@@ -55,6 +55,7 @@ function randomFrame(next: () => number): Step[][] {
         if (next() < 0.1) batch.push(["glRotatef", f(), f(), f(), f()]);
         if (next() < 0.2) batch.push(["glColor4f", f(), f(), f(), f()]);
         if (next() < 0.1) batch.push(["glColor4ub", (next() * 0x1FF) | 0, 7, 0x180, 255]);
+        if (next() < 0.1) batch.push(["glColor3ub", (next() * 0x1FF) | 0, 7, 0x180]);
         if (next() < 0.05) batch.push(["glBegin", 7]);
         batch.push(["glBegin", modes[(next() * modes.length) | 0]!]);
         const n = 1 + ((next() * 9) | 0);

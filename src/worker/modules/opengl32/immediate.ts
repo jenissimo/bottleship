@@ -1262,6 +1262,17 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
             applyColorMaterial(ctx);
         }, RunOp.COLOR3F);
 
+    // --- glColor3ub (r, g, b) — like glColor4ub below ---
+    reg('glColor3ub', 3,
+        (m32, p) => [m32[p >> 2], m32[(p + 4) >> 2], m32[(p + 8) >> 2]],
+        (_mem8, mem32, ptr) => {
+            ctx.currentColor[0] = (mem32[ptr >> 2] & 0xFF) / 255;
+            ctx.currentColor[1] = (mem32[(ptr + 4) >> 2] & 0xFF) / 255;
+            ctx.currentColor[2] = (mem32[(ptr + 8) >> 2] & 0xFF) / 255;
+            ctx.currentColor[3] = 1;
+            applyColorMaterial(ctx);
+        }, RunOp.COLOR3UB);
+
     // --- glColor4ub (r, g, b, a) — byte args packed as separate u32 words in ring buffer ---
     reg('glColor4ub', 4,
         (m32, p) => [m32[p >> 2], m32[(p + 4) >> 2], m32[(p + 8) >> 2], m32[(p + 12) >> 2]],
