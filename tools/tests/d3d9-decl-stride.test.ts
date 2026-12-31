@@ -172,6 +172,17 @@ describe("FVF stride", () => {
 });
 
 describe("FVF programmable declaration", () => {
+    test("XYZW passes all four position components to the vertex shader without becoming POSITIONT", () => {
+        const decl = makeFvfDeclaration(0x4002 | D3DFVF_NORMAL | D3DFVF_TEX1)!;
+        expect(decl.map(({ offset, type, usage }) => [offset, type, usage])).toEqual([
+            [0, 3, 0],
+            [16, 2, 3],
+            [28, 1, 5],
+        ]);
+        expect(makeFvfDeclaration(D3DFVF_XYZRHW)![0]).toMatchObject({ type: 3, usage: 9 });
+        expect(makeFvfDeclaration(0x0006)![0]).toMatchObject({ type: 2, usage: 0 });
+    });
+
     test("preserves FLOAT1 and D3DCOLOR formats for a programmable VS", () => {
         // TEXCOORDSIZE1 is encoded as 3 in the first two-bit size field.
         const fvf = D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1 | (3 << 16);
