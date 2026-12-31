@@ -705,3 +705,48 @@ test("what the guest asks before the worklet is ready arrives behind the start i
     await new Promise(resolve => setTimeout(resolve, 0));
     assert.deepEqual(messages, ["play 1", "play 2", "register 3", "stop 1", "update 2", "unregister 3"]);
 });
+
+for (const stage of ["resume", "play"] as const) {
+    test(`a finite stream finishes once if autoplay blocks ${stage} and never replays after unlock`, async () => {
+        const { engine, context, element, statuses, start, dispose } = streamingEngine();
+        const blocked = deferred();
+        let ends = 0;
+        engine.onEnded = id => { assert.equal(id, 42); ends++; };
+        Object.assign(element, { duration: 0.015, currentTime: 0 });
+        if (stage === "resume") context.resume = async () => { await blocked.promise; context.state = "running"; };
+        else element.play = async () => { throw new DOMException("Activation required", "NotAllowedError"); };
+        try {
+            const request = start();
+            for (let i = 0; i < 30 && !ends; i++) await new Promise(resolve => setTimeout(resolve, 10));
+            assert.equal(ends, 1);
+            blocked.resolve();
+            await request;
+            await engine.resume();
+            assert.equal(element.paused, true);
+            assert.deepEqual(statuses, []);
+            assert.equal(ends, 1);
+        } finally {
+            blocked.resolve();
+            dispose();
+        }
+    });
+}
+
+test("a guest pause keeps an autoplay-blocked stream alive until playback can start", async () => {
+    const { engine, element, statuses, start, dispose } = streamingEngine();
+    let ends = 0;
+    engine.onEnded = () => ends++;
+    Object.assign(element, { duration: 0.01, currentTime: 0 });
+    element.play = async () => { throw new DOMException("Activation required", "NotAllowedError"); };
+    try {
+        await start();
+        engine.pauseSource(42);
+        await new Promise(resolve => setTimeout(resolve, 120));
+        assert.equal(ends, 0);
+        element.play = async () => { element.paused = false; };
+        engine.resumeSource(42);
+        await new Promise(resolve => setTimeout(resolve, 120));
+        assert.equal(ends, 0);
+        assert.deepEqual(statuses, ["started"]);
+    } finally { dispose(); }
+});

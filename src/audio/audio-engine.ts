@@ -85,6 +85,7 @@ type EncodedSource = {
   element: HTMLAudioElement;
   /** A paused first play still owes the guest its single audio_started event. */
   startPending: boolean;
+  cancelBlockedWait?: () => void;
   playAttempt?: { cancelledByPause: boolean };
   url: string;
   sourceNode: MediaElementAudioSourceNode;
@@ -1061,7 +1062,9 @@ export class AudioEngine {
     // may also throw NotAllowedError while the context is still suspended.
     if (!this.userPaused && needsAudioResume(this.context.state)) {
       try {
-        await this.context.resume();
+        const resume = this.context.resume();
+        if (source.loopsRemaining === Infinity) await resume;
+        else if (await Promise.race([resume, this.followBlockedStream(payload.id, source)])) return;
       } catch {
         // Gesture-gated failure — resume will be retried on next user interaction.
       }
@@ -1070,7 +1073,37 @@ export class AudioEngine {
     await this.playStreamElement(payload.id, source);
   }
 
+  private followBlockedStream(id: number, source: EncodedSource): Promise<boolean> {
+    source.cancelBlockedWait?.();
+    if (source.loopsRemaining === Infinity) return Promise.resolve(false);
+    return new Promise(resolve => {
+      let last = performance.now(), elapsed = 0;
+      const timer = setInterval(() => {
+        const now = performance.now(), delta = Math.max(0, now - last) / 1000;
+        last = now;
+        if (this.userPaused || this.guestPaused.has(id)) return;
+        const { duration, currentTime, playbackRate } = source.element;
+        elapsed += delta * playbackRate;
+        const end = source.endTime ?? duration;
+        if (!Number.isFinite(end)) {
+          if (elapsed >= 5) this.failEncodedSource(id, "No duration for blocked audio stream");
+          return;
+        }
+        const start = source.startApplied ? currentTime : source.startTime;
+        if (start + elapsed < end) return;
+        source.cancelBlockedWait?.();
+        this.handleEncodedEnded(id);
+      }, 50);
+      source.cancelBlockedWait = () => {
+        clearInterval(timer);
+        source.cancelBlockedWait = undefined;
+        resolve(true);
+      };
+    });
+  }
+
   private async playStreamElement(id: number, source: EncodedSource): Promise<void> {
+    source.cancelBlockedWait?.();
     if (this.guestPaused.has(id)) {
       // Only the guest's own resume may start it now.
       if (this.encodedSources.get(id) === source) this.pausedEncodedSources.delete(id);
@@ -1087,8 +1120,9 @@ export class AudioEngine {
         if (source.playAttempt !== attempt || (attempt.cancelledByPause && !this.userPaused)) return;
       } catch (err) {
         if (this.encodedSources.get(id) !== source || source.playAttempt !== attempt) return;
-        if (err instanceof DOMException && err.name === "NotAllowedError") {
+        if ((err as { name?: string } | null)?.name === "NotAllowedError") {
           this.pausedEncodedSources.add(id);
+          void this.followBlockedStream(id, source);
           return;
         }
         const aborted = err instanceof DOMException && err.name === "AbortError";
@@ -1150,6 +1184,7 @@ export class AudioEngine {
   private cleanupEncodedSource(id: number): void {
     const source = this.encodedSources.get(id);
     if (!source) return;
+    source.cancelBlockedWait?.();
     if (source.positionHandler) {
       source.element.removeEventListener("timeupdate", source.positionHandler);
       source.element.removeEventListener("seeking", source.positionHandler);
