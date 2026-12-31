@@ -145,6 +145,7 @@ export const oleaut32Module: ModuleDescriptor = {
         makeFunc("SystemTimeToVariantTime", 2, { ordinal: 184 }),
         makeFunc("VariantTimeToSystemTime", 3, { ordinal: 185 }),
         makeFunc("VarDateFromUdate", 3, { ordinal: 330, onUnimplemented: "hresult" }),
+        makeFunc("VarUdateFromDate", 4, { ordinal: 331, onUnimplemented: "hresult" }),
         makeFunc("VarDateFromStr", 4, { ordinal: 94, onUnimplemented: "hresult" }),
         makeFunc("VarBstrFromDate", 5, { ordinal: 114, onUnimplemented: "hresult" }), // (DATE, LCID, ULONG, BSTR*)
         makeFunc("VarFormat", 6, { ordinal: 87, onUnimplemented: "hresult" }),

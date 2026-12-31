@@ -246,3 +246,20 @@ test("VariantChangeTypeEx reads both words of a referenced DATE including its fr
         expect(v.getFloat64(dst + 8, true)).toBe(45297.375);
     }
 });
+
+test("VarUdateFromDate unpacks signed dates, day of year, weekday and time", () => {
+    const unpack = (days: number, out = dst) => {
+        v.setFloat64(src, days, true);
+        return call("VarUdateFromDate", v.getUint32(src, true), v.getUint32(src + 4, true), 0, out);
+    };
+    const fields = () => Array.from({length: 9}, (_, i) => v.getUint16(dst + 2 * i, true));
+    expect(unpack(0)).toBe(0);
+    expect(fields()).toEqual([1899, 12, 6, 30, 0, 0, 0, 0, 364]);
+    expect(unpack(-1.25)).toBe(0);
+    expect(fields()).toEqual([1899, 12, 5, 29, 6, 0, 0, 0, 363]);
+    expect(unpack(36585.5)).toBe(0);
+    expect(fields()).toEqual([2000, 2, 2, 29, 12, 0, 0, 0, 60]);
+    expect(unpack(NaN)).toBe(0x80070057);
+    expect(unpack(2958466)).toBe(0x80070057);
+    expect(unpack(0, mem.length - 17)).toBe(0x80070057);
+});
