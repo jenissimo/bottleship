@@ -138,7 +138,7 @@ function resolveTreatAsClass(clsid: string): string {
  * handles DllMain callbacks when its caller is a live callback return stub.
  */
 export function* createNativeInprocInRoutine(
-    process: Process, clsid: string, riid: number, ppv: number,
+    process: Process, clsid: string, riid: number, ppv: number, classObject = false,
 ): Generator<GuestCall, number | null, number> {
     const target = resolveTreatAsClass(clsid);
     const dllPath = resolveInprocDllPath(target);
@@ -165,6 +165,7 @@ export function* createNativeInprocInRoutine(
         const iidFactory = scratch + 16;
         const factoryOut = scratch + 32;
         Mem.writeBytes(scratch, guidToBytes(target));
+        if (classObject) return yield { fn: getClassObject, args: [scratch, riid, ppv], tag: "inproc.DllGetClassObject" };
         Mem.writeBytes(iidFactory, guidToBytes(IID_CLASSFACTORY_NORMALIZED));
         Mem.writeUint32(factoryOut, 0);
         const factoryHr = yield { fn: getClassObject, args: [scratch, iidFactory, factoryOut], tag: "inproc.DllGetClassObject" };

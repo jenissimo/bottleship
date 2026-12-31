@@ -253,3 +253,140 @@ test("Automation error info survives interface changes and is retrieved once on 
         system.scheduler.getCurrentThreadId = getThreadId;
     }
 });
+
+test("typed SAFEARRAY descriptor and data have independent lifetimes across restore", () => {
+    const b = boot();
+    const api = (name: string, ...args: number[]) => b.ole.exports[name]!({} as never, memory, args);
+    const allocation = b.nextAllocation();
+    expect(api("SafeArrayAllocDescriptorEx", 17, 1, 0x2100)).toBe(0);
+    const psa = Mem.readUint32(0x2100)!;
+    expect(Mem.readUint16(psa)).toBe(1);
+    expect(Mem.readUint32(psa - 4)).toBe(17);
+    expect(Mem.readUint32(psa + 4)).toBe(1);
+    Mem.writeUint32(psa + 16, 20);
+    expect(api("SafeArrayAllocData", psa)).toBe(0);
+    const data = Mem.readUint32(psa + 12)!;
+    expect(data).toBeGreaterThan(psa);
+    const saved = b.ole.captureSavestate();
+    b.ole.restoreSavestate(saved);
+    Mem.writeUint32(psa + 8, 1);
+    expect(api("SafeArrayDestroyData", psa)).toBe(0x8002000d);
+    expect(b.freed).not.toContain(data);
+    Mem.writeUint32(psa + 8, 0);
+    expect(api("SafeArrayDestroyData", psa)).toBe(0);
+    expect(Mem.readUint32(psa + 12)).toBe(0);
+    expect(api("SafeArrayDestroyDescriptor", psa)).toBe(0);
+    expect(b.freed.slice(-2)).toEqual([data, allocation]);
+    expect(b.ole.captureSavestate().safeArrays.length).toBe(0);
+});
+
+test("SafeArrayRedim keeps existing elements, clears the extension and respects locks", () => {
+    const b = boot();
+    const psa = createArray(b, 2);
+    const old = Mem.readUint32(psa + 12)!;
+    Mem.writeUint32(old, 0x1234);
+    Mem.writeUint32(old + 4, 0x4567);
+    Mem.writeUint32(0x2100, 5);
+    Mem.writeUint32(0x2104, 1);
+    const redim = () => b.ole.exports.SafeArrayRedim!({} as never, memory, [psa, 0x2100]);
+    Mem.writeUint32(psa + 8, 1);
+    expect(redim()).toBe(0x8002000d);
+    Mem.writeUint32(psa + 8, 0);
+    expect(redim()).toBe(0);
+    const data = Mem.readUint32(psa + 12)!;
+    expect([0,4,8,12,16].map(i => Mem.readUint32(data + i))).toEqual([0x1234,0x4567,0,0,0]);
+    expect(Mem.readUint32(psa + 20)).toBe(1);
+    expect(b.freed).toContain(old);
+    Mem.writeUint32(0x2100, 1);
+    expect(redim()).toBe(0);
+    expect(Mem.readUint32(Mem.readUint32(psa + 12)!)).toBe(0x1234);
+    expect(b.freed).toContain(data);
+});
+
+import { decodeFont, encodeFont } from "../../src/worker/modules/oleaut32-font";
+import { pictureIcon } from "../../src/worker/modules/oleaut32-picture";
+import { readMsftLibrary } from "../../src/worker/core/com/typelib/msft";
+import { Comctl32 } from "../../src/worker/modules/comctl32";
+
+test("StdFont stream, clone independence and COM lifetime", () => {
+    const b = boot();
+    const data = Uint8Array.of(1, 0, 0, 6, 144, 1, 128, 56, 1, 0, 4, 84, 101, 115, 116);
+    memory.set(data, 0x13000);
+    expect(decodeFont(memory, 0x13000, 0x13100)).toBe(true);
+    writeGuidToMem(memory, 0x13200, "bef6e002-a874-101a-8bba-00aa00300cab");
+    expect(b.ole.exports.OleCreateFontIndirect!({}, memory, [0x13100, 0x13200, 0x13300])).toBe(0);
+    const p = Mem.readUint32(0x13300)!;
+    expect(encodeFont(memory, p)).toEqual(data);
+    expect(b.handlers.Clone!({}, memory, [p, 0x13304])).toBe(0);
+    const q = Mem.readUint32(0x13304)!;
+    expect(b.handlers.IsEqual!({}, memory, [p, q])).toBe(0);
+    expect(b.handlers.put_Size!({}, memory, [q, 90000, 0])).toBe(0);
+    expect(b.handlers.IsEqual!({}, memory, [p, q])).toBe(1);
+    expect(encodeFont(memory, p)).toEqual(data);
+    for (const obj of [p, q]) expect(b.handlers.Release!({}, memory, [obj])).toBe(0);
+    memory[0x1300a] = 32;
+    expect(decodeFont(memory, 0x13000, 0x13100)).toBe(false);
+});
+
+test("blank picture exposes IPictureDisp properties without taking a handle", () => {
+    const b = boot();
+    writeGuidToMem(memory, 0x13100, "7bf80980-bf32-101a-8bbb-00aa00300cab");
+    expect(b.ole.exports.OleCreatePictureIndirect!({}, memory, [0, 0x13100, 0, 0x13200])).toBe(0);
+    const p = Mem.readUint32(0x13200)!;
+    const release = b.handlers.Release!;
+    writeGuidToMem(memory, 0x13100, "7bf80981-bf32-101a-8bbb-00aa00300cab");
+    expect(b.handlers.QueryInterface!({}, memory, [p, 0x13100, 0x13204])).toBe(0);
+    const q = Mem.readUint32(0x13204)!;
+    expect(b.handlers.Invoke!({}, memory, [q, 3, 0, 0, 2, 0x13400, 0x13300, 0, 0])).toBe(0);
+    expect(Mem.readUint16(0x13300)).toBe(2);
+    expect(Mem.readUint16(0x13308)).toBe(65535);
+    expect(b.handlers.Release!({}, memory, [q])).toBe(1);
+    expect(release({}, memory, [p])).toBe(0);
+    expect(pictureIcon(Uint8Array.of(108, 116, 0, 0, 20, 0, 0, 0), 0, 0)).toBeNull();
+});
+
+test("ImageList_ReplaceIcon appends at -1 and returns the new index", () => {
+    const control = new Comctl32();
+    control.initialize({} as never);
+    const api = control.exports as Record<string, Handler>;
+    const list = api.ImageList_Create!({}, memory, [16, 16, 0, 4, 1]);
+    for (let i = 0; i < 2; i++) expect(api.ImageList_ReplaceIcon!({}, memory, [list, 0xffffffff, 42])).toBe(i);
+    expect(api.ImageList_ReplaceIcon!({}, memory, [list, 0, 43])).toBe(0);
+    expect(api.ImageList_GetImageCount!({}, memory, [list])).toBe(2);
+});
+
+test("MSFT segment offsets are relative to the resource, with bounded names", () => {
+    const data = new Uint8Array(356);
+    const v = new DataView(data.buffer);
+    for (const [pos, value] of [[0, 0x5446534d], [4, 0x10002], [164, 324], [168, 16], [196, 340], [200, 16]]) {
+        v.setUint32(pos!, value!, true);
+    }
+    data.set([4, 0, 0, 0, 84, 101, 115, 116], 348);
+    expect(readMsftLibrary(data, "a.tlb")?.name).toBe("Test");
+    const shared = new Uint8Array(new SharedArrayBuffer(data.length));
+    shared.set(data);
+    expect(readMsftLibrary(shared, "a.tlb")?.name).toBe("Test");
+    for (const n of [0, 84, 290, 350, 355]) expect(readMsftLibrary(data.subarray(0, n), "a.tlb")).toBeNull();
+    data[348] = 5;
+    expect(readMsftLibrary(data, "a.tlb")).toBeNull();
+});
+
+test("MSFT imports resolve the external OLE_COLOR alias by GUID", () => {
+    const data = new Uint8Array(548);
+    const v = new DataView(data.buffer);
+    // Directory at 88, one interface, one imported alias, two GUIDs, name,
+    // type description, then one HRESULT property setter and its parameter.
+    for (const [pos, value] of [[0, 0x5446534d], [4, 0x10002], [32, 1],
+        [88, 328], [92, 100], [104, 428], [108, 12], [168, 440], [172, 32],
+        [200, 472], [204, 16], [232, 488], [236, 8], [328, 4], [332, 496], [352, 1],
+        [428, 0x6010000], [436, 16], [488, 0x7fff001d], [492, 1], [496, 36],
+        [500, 36], [504, 25], [512, 28], [516, 0x420], [520, 1], [532, 1], [536, -501]]) {
+        v.setUint32(pos!, value!, true);
+    }
+    writeGuidToMem(data, 456, "66504301-be0f-101a-8bbb-00aa00300cab");
+    data.set([4, 0, 0, 0, 84, 101, 115, 116], 480);
+    const type = () => readMsftLibrary(data, "test.tlb")?.types[0]?.methods?.[0]?.args[0]?.type;
+    expect(type()).toBe(19);
+    v.setUint32(436, 32, true);
+    expect(type()).toBe(0);
+});

@@ -11,13 +11,13 @@ export function applyRopCode(
         srcCtx: OffscreenCanvasRenderingContext2D,
         rop: number,
         xDest: number, yDest: number, wDest: number, hDest: number,
-        xSrc: number, ySrc: number, wSrc: number, hSrc: number
+        xSrc: number, ySrc: number, wSrc: number, hSrc: number, brush = 0xffffff
     ): void {
         const SRCINVERT = 0x00660046;    // Source XOR destination
         const SRCAND = 0x008800C6;      // Source AND destination
         const SRCPAINT = 0x00EE0086;    // Source OR destination
 
-        if (rop === SRCINVERT || rop === SRCAND || rop === SRCPAINT) {
+        if (rop === SRCINVERT || rop === SRCAND || rop === SRCPAINT || rop === 0xb8074a) {
             // Get source and destination image data
             const srcData = srcCtx.getImageData(xSrc, ySrc, wSrc, hSrc);
             const destData = destCtx.getImageData(xDest, yDest, wDest, hDest);
@@ -26,7 +26,14 @@ export function applyRopCode(
             const destPixels = destData.data;
 
             const applyOp = (srcOffset: number, destOffset: number): void => {
-                if (rop === SRCINVERT) {
+                if (rop === 0xb8074a) {
+                    // PSDPxax = P ^ (S & (D ^ P)), with P in COLORREF byte order.
+                    for (let i = 0; i < 3; i++) {
+                        const mask = srcPixels[srcOffset + i];
+                        destPixels[destOffset + i] = (mask & destPixels[destOffset + i]) | (~mask & (brush >>> (8 * i) & 255));
+                    }
+                    destPixels[destOffset + 3] = 255;
+                } else if (rop === SRCINVERT) {
                     // XOR: dest = src ^ dest
                     destPixels[destOffset] = srcPixels[srcOffset] ^ destPixels[destOffset]; // R
                     destPixels[destOffset + 1] = srcPixels[srcOffset + 1] ^ destPixels[destOffset + 1]; // G

@@ -13,6 +13,7 @@ import { isRenderSurface } from "../ddraw/com-objects";
 import { convertRGBAToSurface } from "../ddraw/gpu-texture-utils";
 import { setAuthorityCpu, surfaceHasActiveWriteLease } from "../ddraw/surface-sync";
 import { DDSCAPS_SYSTEMMEMORY, DDSCAPS_PRIMARYSURFACE, DDSCAPS_BACKBUFFER } from "../ddraw/constants";
+import { brushOf } from './drawing-context';
 import { applyRopCode } from './gdi-raster';
 import { DEFAULT_BITMAP_HANDLE, cssToColor } from './gdi-objects';
 import { bitmapMemory } from './bitmap-memory';
@@ -364,7 +365,7 @@ export function bitBlt(gdi: GDIContext, hdcDest: number, x: number, y: number, w
                 xSrc, ySrc, width, height,  // Source rectangle
                 x, y, width, height         // Destination rectangle
             );
-        } else if (rop === SRCINVERT || rop === SRCAND || rop === SRCPAINT) {
+        } else if (rop === SRCINVERT || rop === SRCAND || rop === SRCPAINT || rop === 0xb8074a) {
             // Use pixel-perfect bitwise operations for critical ROP codes
             gdi.forEachClipPart(hdcDest, x, y, width, height, (px, py, pw, ph) => {
                 const clamped = clampRectPairForCanvas(srcCtx, destCtx, {
@@ -389,7 +390,8 @@ export function bitBlt(gdi: GDIContext, hdcDest: number, x: number, y: number, w
                         clamped.xSrc,
                         clamped.ySrc,
                         clamped.wSrc,
-                        clamped.hSrc
+                        clamped.hSrc,
+                        rop === 0xb8074a ? solidBrush(gdi, hdcDest) : undefined
                     );
                 }
             });
@@ -760,7 +762,7 @@ export function stretchBlt(gdi: GDIContext, hdcDest: number, xDest: number, yDes
                 xDest, yDest, wDest, hDest // Destination rectangle
             );
 
-        } else if (rop === SRCINVERT || rop === SRCAND || rop === SRCPAINT) {
+        } else if (rop === SRCINVERT || rop === SRCAND || rop === SRCPAINT || rop === 0xb8074a) {
             // Use pixel-perfect bitwise operations for critical ROP codes
             gdi.forEachClipPart(hdcDest, xDest, yDest, wDest, hDest, (px, py, pw, ph) => {
                 const clamped = clampRectPairForCanvas(srcCtx, destCtx, {
@@ -785,7 +787,8 @@ export function stretchBlt(gdi: GDIContext, hdcDest: number, xDest: number, yDes
                         clamped.xSrc,
                         clamped.ySrc,
                         clamped.wSrc,
-                        clamped.hSrc
+                        clamped.hSrc,
+                        rop === 0xb8074a ? solidBrush(gdi, hdcDest) : undefined
                     );
                 }
             });
@@ -888,4 +891,12 @@ function clampRectPairForCanvas(
         wDest: w,
         hDest: h
     };
+}
+
+
+function solidBrush(gdi: GDIContext, hdc: number): number {
+    const state = gdi.hdcStates.get(hdc);
+    if (!state) return 0xffffff;
+    const brush = brushOf(gdi, state.hBrush, state.drawing);
+    return brush && "color" in brush ? brush.color : cssToColor(state.brushColor);
 }

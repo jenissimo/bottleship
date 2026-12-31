@@ -44,6 +44,18 @@ describe("VirtualAlloc at a fixed address claims the range from the anonymous al
         system.process = savedProcess; system.scheduler = savedScheduler;
     });
 
+    test("local blocks report their size and RtlMoveMemory preserves overlapping bytes", () => {
+        const block = call("LocalAlloc", [0, 0x644]);
+        expect(call("LocalSize", [block])).toBeGreaterThanOrEqual(0x644);
+        mem.set([1, 2, 3, 4], block);
+        call("RtlMoveMemory", [block + 1, block, 3]);
+        expect(Array.from(mem.subarray(block, block + 4))).toEqual([1, 1, 2, 3]);
+        call("RtlMoveMemory", [block, block + 1, 3]);
+        expect(Array.from(mem.subarray(block, block + 4))).toEqual([1, 2, 3, 3]);
+        expect(call("LocalFree", [block])).toBe(0);
+        expect(call("LocalSize", [0])).toBe(0);
+    });
+
     test("a released top-down range re-reserved by address is not handed out again", () => {
         // Two top-down pools; releasing the upper one (not at the high frontier) parks it
         // on the released-large list and VirtualQuery reports it MEM_FREE.

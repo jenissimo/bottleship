@@ -1,3 +1,4 @@
+import { isValidUserAddress } from "../../core/memory/address-guard";
 /**
  * Kernel32 Memory Management functions
  *
@@ -2657,6 +2658,16 @@ export const exports: Record<string, ThunkImplementation> = (() => {
         const size = sizeOfGlobalOrLocal(hMem);
         Logger.verbose(LogCategory.KERNEL32, `GlobalSize: hMem=0x${hMem.toString(16)} -> ${size}`);
         return size;
+    };
+
+    exports["LocalSize"] = exports["GlobalSize"];
+    exports["RtlMoveMemory"] = (ctx, mem, args) => {
+        const dst = args[0] >>> 0, src = args[1] >>> 0, size = args[2] >>> 0;
+        if (size && isValidUserAddress(mem, dst, size, "rw") && isValidUserAddress(mem, src, size, "r")) {
+            mem.copyWithin(dst, src, src + size);
+            invalidateGuestCode(dst, size);
+        }
+        return 0;
     };
 
     // GlobalCompact - Win16 legacy; on Win32 a no-op that reports the size of the largest free

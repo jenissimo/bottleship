@@ -13,6 +13,7 @@ const VT_I4 = 3;
 const VT_R4 = 4;
 const VT_R8 = 5;
 const VT_CY = 6;
+const VT_DATE = 7;
 const VT_BSTR = 8;
 const VT_BOOL = 11;
 const VT_UI4 = 19;
@@ -47,6 +48,7 @@ function asR8(mem: Uint8Array, p: number): number | null {
         case VT_UI4: return view.getUint32(p + 8, true);
         case VT_BOOL: return view.getUint32(p + 8, true) ? -1 : 0;
         case VT_R4: return view.getFloat32(p + 8, true);
+        case VT_DATE:
         case VT_R8: return view.getFloat64(p + 8, true);
         case VT_CY: return Number(view.getBigInt64(p + 8, true)) / 10000;
         case VT_BSTR: {

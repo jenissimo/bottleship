@@ -25,3 +25,15 @@ for (const stretch of [false, true]) for (const rop of [0x42, 0xff0062]) {
         expect(colors).toEqual(['#ff0000', '#ff0000']);
     });
 }
+import { applyRopCode } from '../../src/worker/modules/gdi32/gdi-raster';
+
+test("PSDPxax uses destination for set source bits and the selected brush elsewhere", () => {
+    const canvas = (input: number[]) => {
+        const data = new Uint8ClampedArray(input);
+        return { data, getImageData: () => ({data}), putImageData() {} };
+    };
+    const source = canvas([255, 0, 0xf0, 255]);
+    const dest = canvas([34, 56, 0x98, 255]);
+    applyRopCode(dest as never, source as never, 0xb8074a, 0,0,1,1, 0,0,1,1, 0x123456);
+    expect([...dest.data]).toEqual([34, 0x34, 0x92, 255]);
+});
