@@ -44,7 +44,7 @@ import {
     setCtrlFloat,
     CTRL_3D_POS_X, CTRL_3D_POS_Y, CTRL_3D_POS_Z,
     CTRL_3D_VEL_X, CTRL_3D_VEL_Y, CTRL_3D_VEL_Z,
-    CTRL_3D_MIN_DIST, CTRL_3D_MAX_DIST, CTRL_3D_MODE,
+    CTRL_3D_MIN_DIST, CTRL_3D_MAX_DIST, CTRL_3D_MODE, FLAG3D_HAS_3D, FLAG3D_SILENT_PAST_MAX,
     CTRL_3D_CONE_INNER, CTRL_3D_CONE_OUTER,
     CTRL_3D_CONE_ORI_X, CTRL_3D_CONE_ORI_Y, CTRL_3D_CONE_ORI_Z,
     CTRL_3D_CONE_OUTVOL, CTRL_3D_FLAGS,
@@ -445,7 +445,7 @@ export function applySample3D(sample: MSSSample): void {
     setCtrlFloat(sab, CTRL_3D_CONE_ORI_Y, cone ? cone.oriY : 0);
     setCtrlFloat(sab, CTRL_3D_CONE_ORI_Z, cone ? cone.oriZ : 1);
     setCtrl(sab, CTRL_3D_CONE_OUTVOL, cone ? cone.outVolCb : 0);
-    setCtrl(sab, CTRL_3D_FLAGS, 1); // enable 3D mixing for this source
+    setCtrl(sab, CTRL_3D_FLAGS, FLAG3D_HAS_3D | FLAG3D_SILENT_PAST_MAX);
 }
 
 // ==================== Sample Playback ====================

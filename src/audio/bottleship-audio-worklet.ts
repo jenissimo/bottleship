@@ -26,7 +26,7 @@ import {
     CTRL_3D_CONE_OUTVOL, CTRL_3D_FLAGS,
     CTRL_3D_ROLLOFF, CTRL_3D_MIN_GAIN, CTRL_3D_MAX_GAIN,
     CTRL_LOOP_START_FRAME, CTRL_LOOP_END_FRAME,
-    FLAG3D_HAS_3D, FLAG3D_SOURCE_ROLLOFF,
+    FLAG3D_HAS_3D, FLAG3D_SOURCE_ROLLOFF, FLAG3D_SILENT_PAST_MAX,
     LCTRL_POS_X, LCTRL_POS_Y, LCTRL_POS_Z,
     LCTRL_VEL_X, LCTRL_VEL_Y, LCTRL_VEL_Z,
     LCTRL_FRONT_X, LCTRL_FRONT_Y, LCTRL_FRONT_Z,
@@ -727,6 +727,7 @@ class BottleShipAudioProcessor extends AudioWorkletProcessor {
         p.sVelZ = i32ToFloat(Atomics.load(ctrl, CTRL_3D_VEL_Z));
         p.refDistance = i32ToFloat(Atomics.load(ctrl, CTRL_3D_MIN_DIST));
         p.maxDistance = i32ToFloat(Atomics.load(ctrl, CTRL_3D_MAX_DIST));
+        p.silentPastMax = (flags3d & FLAG3D_SILENT_PAST_MAX) !== 0;
         // Rolloff is a LISTENER property in DS3D and a SOURCE property in OpenAL.
         p.rolloff = (flags3d & FLAG3D_SOURCE_ROLLOFF) !== 0
           ? i32ToFloat(Atomics.load(ctrl, CTRL_3D_ROLLOFF))

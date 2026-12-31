@@ -218,9 +218,9 @@ says which one it gets, and why. What decides is whose library it is:
 | --- | --- |
 | is part of Windows or needs a driver: `ddraw`, `d3d9`, `dsound`, `winmm` | the emulator's. A copy beside the game is a wrapper for the graphics cards of today, which is not needed here |
 | loads mods (an ASI loader), whatever its name | its own |
-| is the game's library: `msvcrt`, `msvcr71`, `msvcp60`, OpenAL, A3D | its own |
+| is the game's library: `msvcrt`, `msvcr71`, `msvcp90`, OpenAL, A3D | its own. From Visual C++ 8 on only if the game is not in the root of `C:`, where that runtime does not find the folder |
 | decodes video, or is `d3dx9` | the emulator's, which is faster |
-| is Miles (`mss32`) | the emulator's, because a few games do not run with their own yet |
+| is Miles (`mss32`) | the emulator's, because a few games do not run with their own |
 | has no rule | the emulator's if it has all that the game imports, else its own |
 
 Another choice goes into the bundle: `own`, `ours` for the emulator's, or `absent`. The names can have wildcards.

@@ -43,6 +43,8 @@ export interface ImportBindingDeps {
     findDllPath(name: string): string | null;
     /** What the bundle asks for under the raw import name. */
     setting(dllNameRaw: string): DllSetting | undefined;
+    /** Is the program in the root of a drive? */
+    isInRoot?(): boolean;
     /** Has the program loaded a file of its own under this name, from whatever folder? */
     isLoaded?(dllNameRaw: string): boolean;
     /** Is the program's file one that loads mods? */
@@ -132,7 +134,7 @@ export function resolveImportBinding(
     if (setting === 'own' && beside) return own('asked for by the bundle');
     if (setting === 'ours') return ours('asked for by the bundle');
     if (beside && deps.loadsMods?.(dllNameRaw)) return own('it loads mods');
-    const rule = dllRule(dllNameRaw);
+    const rule = dllRule(dllNameRaw, deps.isInRoot?.());
     if (rule.use === 'ours') return ours(rule.why);
 
     const uncovered = functions.filter(f => !coversImport(dllName, f, aliasTarget !== null, deps));

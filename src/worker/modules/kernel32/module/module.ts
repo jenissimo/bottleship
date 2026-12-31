@@ -490,8 +490,8 @@ function requestsWrappedDll(requestedName: string): boolean {
 function ownDllShadowsOurs(dllName: string): boolean {
     const setting = EmulatorConfig.getInstance().dllSetting(dllName), choice = processCrtBinding.choiceFor(dllName);
     if (!dllName || setting === "ours") return false;
-    const wraps = wrapsWindowsDll(dllName);
-    if (!wraps && choice !== "native" && (choice === "hle" || dllRule(dllName).use !== "own")) return false;
+    const wraps = wrapsWindowsDll(dllName), inRoot = System.getInstance().process?.loader?.isProgramInRoot?.();
+    if (!wraps && choice !== "native" && (choice === "hle" || dllRule(dllName, inRoot).use !== "own")) return false;
     if (wraps && isUnderSystemDirectory(normalizeDllPathToken(dllName))) return false;
     const path = System.getInstance().process?.loader?.findDllPath(dllName);
     return !!path && (choice === "native" || !isUnderSystemDirectory(normalizeDllPathToken(path)));

@@ -20,6 +20,11 @@ describe("the rules", () => {
     });
 });
 
+test("a program in the root of a drive gets no later C runtime of its own", () => {
+    expect([dllRule("msvcr90").use, dllRule("msvcr90", true).use, dllRule("msvcr71", true).use]).toEqual(["own", "covered", "own"]);
+    expect(dllRule("vcruntime140").use).toBe("covered");
+});
+
 describe("the settings of a bundle", () => {
     test("dlls comes before the lists of older bundles, and takes paths and wildcards", () => {
         const settings = { dlls: { "mss32": "ours", "drivers/*": "absent" } as const, appDirDlls: ["mss32", "ddraw"], disabledDlls: ["opengl3z"] };
