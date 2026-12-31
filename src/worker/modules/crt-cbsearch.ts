@@ -85,10 +85,10 @@ export function ensureNativeCBsearch(process: Process): number {
     w3(0x03, 0x45, 0x0C);               // add eax, [ebp+12]   ; eax = base + mid*size = elem
 
     // cmp(key, elem)   — cdecl: push elem; push key; call cmp; add esp,8
-    w(0x50);                            // push eax            ; arg2 = elem  (also stashes elem on stack)
+    w(0x50);                            // push eax            ; arg2 = elem
     w3(0xFF, 0x75, 0x08);               // push dword [ebp+8]  ; arg1 = key
     w3(0xFF, 0x55, 0x18);               // call [ebp+24]       ; cmp()
-    w3(0x83, 0xC4, 0x04);               // add esp, 4          ; pop key only; elem still on stack at [esp]
+    w3(0x83, 0xC4, 0x08);               // add esp, 8          ; discard both arguments
 
     // test result sign / zero
     w2(0x85, 0xC0);                     // test eax, eax
@@ -99,20 +99,20 @@ export function ensureNativeCBsearch(process: Process): number {
 
     // --- r > 0 : lo = mid + 1 ---
     w3(0x8D, 0x73, 0x01);               // lea esi, [ebx+1]    ; lo = mid + 1
-    w3(0x83, 0xC4, 0x04);               // add esp, 4          ; discard stashed elem
     const jmpLoopAfterLoPatch = off + 1;
     w2(0xEB, 0x00);                     // jmp loop
 
     // --- r < 0 : hi = mid ---
     const setHiOff = off;
     w2(0x89, 0xDF);                     // mov edi, ebx        ; hi = mid
-    w3(0x83, 0xC4, 0x04);               // add esp, 4          ; discard stashed elem
     const jmpLoopAfterHiPatch = off + 1;
     w2(0xEB, 0x00);                     // jmp loop
 
-    // --- found: return elem (still on stack at [esp]) ---
+    // --- found: cmp may reuse both argument slots, e.g. before a tail call ---
     const foundOff = off;
-    w(0x58);                            // pop eax             ; eax = elem
+    w2(0x89, 0xD8);                     // mov eax, ebx        ; preserved mid
+    w4(0x0F, 0xAF, 0x45, 0x14);         // imul eax, [ebp+20]
+    w3(0x03, 0x45, 0x0C);               // add eax, [ebp+12]   ; base + mid * size
     const jmpEpiloguePatch = off + 1;
     w2(0xEB, 0x00);                     // jmp epilogue
 
