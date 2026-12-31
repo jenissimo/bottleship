@@ -108,6 +108,7 @@ export type WsaDatagramOptions = Pick<SocketState, typeof WSA_DATAGRAM_OPTION_KE
 export interface WsaDatagramBinding { kind: "wildcard" | "loopback" | "own"; port: number; address: number[] | null; }
 export interface WsaDatagramConfig {
     af: number; type: number; protocol: number; nonBlocking: boolean; overlapped: boolean;
+    listenBacklog?: number;
     binding: WsaDatagramBinding | null; options: WsaDatagramOptions;
     events: { mask: number; disabled: number; target: WsaEventTarget | null };
 }
@@ -282,8 +283,12 @@ export class WsaSocketTable {
     }
     inspectDatagram(sid: number): WsaDatagramInspection {
         const s = this.get(sid);
-        if (s.type !== 2) return { refusal: "is not a datagram socket" };
-        if (s.state !== "new" || s.peer || s.disconnected || s.connectTimer || s.connectContextPending || s.connectExCompleted ||
+        if (s.type !== 2 && s.type !== 1) return { refusal: "is not a datagram socket" };
+        const listening = s.type === 1 && s.state === "listening";
+        if (s.type === 1 && (this.network.connected || this.network.winsock)) return { refusal: "uses an online TCP provider" };
+        if (s.type === 1 && (s.pending.length || s.peerId || s.credit || s.connectedAt)) return { refusal: "has pending or established TCP state" };
+        if (listening && !s.local) return { refusal: "has no listener binding" };
+        if ((!listening && s.state !== "new") || s.peer || s.disconnected || s.connectTimer || s.connectContextPending || s.connectExCompleted ||
             s.originalLocal !== undefined || s.acceptListener !== undefined || s.acceptListenerObjectId !== undefined || s.pending.length) return { refusal: "has been connected" };
         if (s.packets.length || s.chunks.length || s.available || this.udpReceiveQueues.has(s.id) || s.oob !== null || s.oobPending.length ||
             s.urgentMark !== null || s.offset || s.readPosition) return { refusal: "holds received data" };
@@ -306,17 +311,22 @@ export class WsaSocketTable {
         for (const key of WSA_DATAGRAM_OPTION_KEYS) options[key] = s[key];
         return { config: {
             af: s.af, type: s.type, protocol: s.protocol, nonBlocking: s.nonBlocking, overlapped: s.overlapped, binding,
+            ...(listening ? { listenBacklog: s.backlog } : {}),
             options: options as WsaDatagramOptions,
             events: { mask: s.eventMask, disabled: s.eventDisabled, target: s.eventMask && s.eventTarget ? { ...s.eventTarget } : null },
         } };
     }
     restoreDatagram(config: WsaDatagramConfig, id?: number): number {
         const bad = () => fail(WSA.EINVAL);
-        if (!config || config.type !== 2 || typeof config.nonBlocking !== "boolean" || typeof config.overlapped !== "boolean" ||
+        if (!config || (config.type !== 2 && config.type !== 1) || typeof config.nonBlocking !== "boolean" || typeof config.overlapped !== "boolean" ||
             !config.options || !config.events || !u32(config.events.mask) || (config.events.mask & ~0x3f) ||
             !u32(config.events.disabled) || (config.events.disabled & ~0x3f)) bad();
         if (config.events.mask ? !validWsaEventTarget(config.events.target) : config.events.target !== null) bad();
         const binding = config.binding;
+        const backlog = config.listenBacklog;
+        if (config.type === 1 && (config.protocol !== 6 || (config.af !== 2 && config.af !== 23) ||
+            this.network.connected || this.network.winsock)) bad();
+        if (backlog !== undefined && (config.type !== 1 || !binding || !Number.isInteger(backlog) || backlog < 1 || backlog > 128)) bad();
         if (binding) {
             if (!["wildcard", "loopback", "own"].includes(binding.kind) || !Number.isInteger(binding.port) || binding.port < 1 || binding.port > 65535) bad();
             if (binding.kind === "loopback" ? !Array.isArray(binding.address) || binding.address.length !== (config.af === 2 ? 4 : 16) ||
@@ -326,7 +336,7 @@ export class WsaSocketTable {
         const resume = this.nextId;
         if (id !== undefined) this.nextId = id;
         let sid: number;
-        try { sid = this.socket(2, config.af, config.protocol); }
+        try { sid = this.socket(config.type, config.af, config.protocol); }
         finally { if (id !== undefined) this.nextId = Math.max(resume, id + 1); }
         try {
             const s = this.get(sid);
@@ -343,6 +353,7 @@ export class WsaSocketTable {
                 if (s.af === 23) address.ip6 = wildcard ? new Uint8Array(16) : binding.kind === "own" ? this.network.ipv6.slice() : Uint8Array.from(binding.address!);
                 this.bind(sid, address);
             }
+            if (backlog !== undefined) this.listen(sid, backlog, false);
             s.eventMask = config.events.mask; s.eventDisabled = config.events.disabled;
             s.eventTarget = config.events.target ? { ...config.events.target } : undefined;
         } catch (error) {
