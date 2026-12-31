@@ -363,6 +363,9 @@ test("MSFT segment offsets are relative to the resource, with bounded names", ()
     }
     data.set([4, 0, 0, 0, 84, 101, 115, 116], 348);
     expect(readMsftLibrary(data, "a.tlb")?.name).toBe("Test");
+    const shared = new Uint8Array(new SharedArrayBuffer(data.length));
+    shared.set(data);
+    expect(readMsftLibrary(shared, "a.tlb")?.name).toBe("Test");
     for (const n of [0, 84, 290, 350, 355]) expect(readMsftLibrary(data.subarray(0, n), "a.tlb")).toBeNull();
     data[348] = 5;
     expect(readMsftLibrary(data, "a.tlb")).toBeNull();

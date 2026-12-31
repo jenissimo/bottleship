@@ -23,7 +23,8 @@ export function readMsftLibrary(data: Uint8Array, path: string): TypeLibDescript
         if (entry < 0) return null;
         const length = data[entry + 8];
         if (segment(7, offset + 12, length) < 0) return null;
-        return decoder.decode(data.subarray(entry + 12, entry + 12 + length));
+        // Browser TextDecoder rejects views backed by shared WebAssembly memory.
+        return decoder.decode(data.slice(entry + 12, entry + 12 + length));
     };
     const lib = segment(5, int(8), 16);
     const name = nameAt(int(56));

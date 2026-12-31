@@ -28,6 +28,7 @@ const VT_I2 = 2;
 const VT_I4 = 3;
 const VT_R4 = 4;
 const VT_R8 = 5;
+const VT_DATE = 7;
 const VT_BSTR = 8;
 const VT_BOOL = 11;
 const VT_UI1 = 17;
@@ -354,7 +355,7 @@ export class Oleaut32 implements IModule {
             }
             const vt = view.getUint16(src, true);
             const base = vt & ~VT_BYREF;
-            const size = base === 7 ? 8 : base === VT_UI1 ? 1 : base === VT_I2 ? 2 : 4;
+            const size = base === 7 || base === VT_R8 ? 8 : base === VT_UI1 ? 1 : base === VT_I2 ? 2 : 4;
             const p = vt & VT_BYREF ? view.getUint32(src + 8, true) : src + 8;
             if (!p || p + size > mem.length || !isValidAddress(mem, p, size, "r")) return E_INVALIDARG;
             if (base === 7) {
@@ -367,6 +368,12 @@ export class Oleaut32 implements IModule {
                 case VT_I2: value = view.getInt16(p, true); break;
                 case VT_I4: value = view.getInt32(p, true); break;
                 case VT_UI4: value = view.getUint32(p, true); break;
+                case VT_R4:
+                case VT_R8:
+                    value = base === VT_R4 ? view.getFloat32(p, true) : view.getFloat64(p, true);
+                    if (!Number.isFinite(value) || Math.abs(value) > Number.MAX_SAFE_INTEGER) return 0x8002000a;
+                    value = Math.sign(value) * Math.round(Math.abs(value));
+                    break;
                 default: return 0x80004001;
             }
             const sections = mask.split(";");
@@ -614,10 +621,10 @@ export class Oleaut32 implements IModule {
         if (vt & ~VT_TYPEMASK & ~VT_BYREF) return DISP_E_TYPEMISMATCH;
         const indirect = (vt & VT_BYREF) !== 0;
         const p = indirect ? view.getUint32(src + 8, true) : src + 8;
-        const size = srcVt === VT_UI1 ? 1 : srcVt === VT_I2 || srcVt === VT_BOOL ? 2 : srcVt === VT_R8 ? 8 : 4;
+        const size = srcVt === VT_UI1 ? 1 : srcVt === VT_I2 || srcVt === VT_BOOL ? 2 : srcVt === VT_R8 || srcVt === VT_DATE ? 8 : 4;
         if (indirect && (!p || p + size > mem.length || !isValidAddress(mem, p, size, "r"))) return E_INVALIDARG;
         const srcVal = size === 1 ? view.getUint8(p) : size === 2 ? view.getUint16(p, true) : view.getUint32(p, true);
-        const srcR8 = srcVt === VT_R8 ? view.getFloat64(p, true) : 0;
+        const srcR8 = srcVt === VT_R8 || srcVt === VT_DATE ? view.getFloat64(p, true) : 0;
 
         const commit = () => {
             this.variantClear(mem, dest);
@@ -650,6 +657,7 @@ export class Oleaut32 implements IModule {
                 case VT_UI4: return view.getUint32(p, true);
                 case VT_BOOL: return srcVal ? 1 : 0;
                 case VT_R4: return view.getFloat32(p, true);
+                case VT_DATE:
                 case VT_R8: return srcR8;
                 case VT_BSTR: {
                     const s = this.readWide(mem, srcVal);
@@ -718,9 +726,11 @@ export class Oleaut32 implements IModule {
                 view.setFloat32(dest + 8, v, true);
                 return S_OK;
             }
+            case VT_DATE:
             case VT_R8: {
                 const v = toR8();
                 if (v === null) return DISP_E_TYPEMISMATCH;
+                if (vtNew === VT_DATE && (!Number.isFinite(v) || v <= -657435 || v >= 2958466)) return 0x8002000a;
                 commit();
                 view.setFloat64(dest + 8, v, true);
                 return S_OK;

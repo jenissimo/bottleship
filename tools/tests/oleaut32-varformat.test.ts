@@ -225,3 +225,24 @@ test("VariantChangeTypeEx converts signed short coordinates to single precision 
     v.setFloat32(dst + 8, 32767.5, true);
     expect(call("VariantChangeTypeEx", src, dst, 0, 0, 2)).toBe(0x8002000a);
 });
+
+test("VarFormat handles double precision integers with a fifteen-digit zero mask", () => {
+    v.setUint16(src, 5, true);
+    for (const [value, expected] of [[345678901234, "000345678901234"], [999999999999999, "999999999999999"]] as const) {
+        v.setFloat64(src + 8, value, true);
+        expect(call("VarFormat",src,wide("000000000000000"),1,1,0,dst)).toBe(0);
+        const p = v.getUint32(dst, true);
+        expect(new TextDecoder("utf-16le").decode(mem.slice(p,p+30))).toBe(expected);
+    }
+});
+
+test("VariantChangeTypeEx reads both words of a referenced DATE including its fractional part", () => {
+    v.setUint16(src, 0x4007, true);
+    v.setUint32(src + 8, fmt, true);
+    v.setFloat64(fmt, 45297.375, true);
+    for (const type of [7,5]) {
+        expect(call("VariantChangeTypeEx",dst,src,0,0,type)).toBe(0);
+        expect(v.getUint16(dst, true)).toBe(type);
+        expect(v.getFloat64(dst + 8, true)).toBe(45297.375);
+    }
+});
