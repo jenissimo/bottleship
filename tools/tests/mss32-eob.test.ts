@@ -245,7 +245,7 @@ describe("Miles end-of-buffer callbacks", () => {
         updateEmulatorState(ctx);
         expect(sample.isPlaying).toBe(false);
         updateEmulatorState(ctx);
-        expect(ctx.pendingEOSCallbacks).toEqual([{ callback: CALLBACK + 32, handle: HANDLE, user: 0 }]);
+        expect(ctx.pendingEOSCallbacks).toEqual([{ callback: CALLBACK + 32, handle: HANDLE }]);
         expect(calls).toEqual([]);
     });
 

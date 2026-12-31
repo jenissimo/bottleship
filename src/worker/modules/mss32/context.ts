@@ -101,12 +101,11 @@ export interface MSSContext {
     memAllocatedByMss: Set<number>;
     /** Queue of pending timer callbacks - processed during _AIL_serve to avoid corrupting CPU state */
     pendingTimerCallbacks: Array<{ callback: number; user: number; handle?: number }>;
-    /** Queue of pending EOS callbacks - processed during _AIL_serve to avoid corrupting CPU state */
-    pendingEOSCallbacks: Array<{ callback: number; handle: number; user: number }>;
+    /** EOS callbacks that could not be posted to the timer pump; AIL_serve runs them. */
+    pendingEOSCallbacks: Array<{ callback: number; handle: number }>;
     /** EOB events queued by mixer progress, drained only at a safe guest service point. */
     pendingEOBCallbacks: Array<{ callback: number; handle: number; id: number }>;
-    /** Stream callbacks (AIL_register_stream_callback) an incremental stream hit the end
-     *  of source on. One arg, HSTREAM — drained in _AIL_serve like the EOS queue. */
+    /** The same for stream callbacks (AIL_register_stream_callback). */
     pendingStreamCallbacks: Array<{ callback: number; handle: number }>;
     /** Flag to track if we're inside _AIL_serve (safe to invoke callbacks) */
     insideAilServe: boolean;
@@ -125,7 +124,7 @@ export interface MSSContext {
     memCallbacks: { malloc: number; free: number };
     /** Per-stream user data slots (AIL_set_stream_user_data), keyed by stream handle. */
     streamUserData: Map<number, number[]>;
-    /** Per-stream data-pump callback (AIL_register_stream_callback), keyed by stream handle. */
+    /** Per-stream end callback (AIL_register_stream_callback), keyed by stream handle. */
     streamCallbacks: Map<number, number>;
     /** Per-sequence user data slots and callback (the MIDI twins of the stream pair). */
     sequenceUserData: Map<number, number[]>;

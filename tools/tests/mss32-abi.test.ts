@@ -79,7 +79,7 @@ describe("MSS32 Miles ABI fixes", () => {
         let next = 0x400;
         const ctx = {
             process: { memory: { alloc: () => (next += 0x200), free: () => {} } },
-            memory, streams: new Map(), streamsById: new Map(), streamCallbacks: new Map(),
+            memory, streams: new Map(), streamsById: new Map(), streamCallbacks: new Map(), pendingEOSCallbacks: [], pendingStreamCallbacks: [],
             streamUserData: new Map(), nextStreamId: 1,
         } as unknown as MSSContext;
         const system = System.getInstance() as unknown as { fileSystem: unknown };
@@ -107,7 +107,7 @@ describe("MSS32 Miles ABI fixes", () => {
             let next = 0x400;
             const ctx = {
                 process: { getCurrentMemory: () => memory, memory: { alloc: () => (next += 0x200), free: () => {} } },
-                streams: new Map(), streamsById: new Map(), streamCallbacks: new Map(),
+                streams: new Map(), streamsById: new Map(), streamCallbacks: new Map(), pendingEOSCallbacks: [], pendingStreamCallbacks: [],
                 streamUserData: new Map(), nextStreamId: 1,
             } as unknown as MSSContext;
             const system = System.getInstance() as unknown as { fileSystem: unknown };
@@ -186,7 +186,7 @@ describe("MSS32 Miles ABI fixes", () => {
         let next = 0x400;
         const ctx = {
             process: { getCurrentMemory: () => memory, memory: { alloc: () => (next += 0x200), free: () => {} } },
-            memory, streams: new Map(), streamsById: new Map(), streamCallbacks: new Map(),
+            memory, streams: new Map(), streamsById: new Map(), streamCallbacks: new Map(), pendingEOSCallbacks: [], pendingStreamCallbacks: [],
             streamUserData: new Map(), nextStreamId: 1,
         } as unknown as MSSContext;
         const system = System.getInstance() as unknown as { fileSystem: unknown; resourceProvider: unknown };

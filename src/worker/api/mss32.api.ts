@@ -224,6 +224,9 @@ export const mss32Module: ModuleDescriptor = {
         makeFunc("_AIL_set_3D_sample_loop_count@8", 2),
         makeFunc("_AIL_3D_sample_loop_count@4", 1),
         makeFunc("_AIL_3D_sample_volume@4", 1),
+        makeFunc("_AIL_register_3D_EOS_callback@8", 2),  // (H3DSAMPLE, AIL3DSAMPLECB), returns previous callback
+        makeFunc("_AIL_set_3D_user_data@12", 3),         // (obj, index, value)
+        makeFunc("_AIL_3D_user_data@8", 2),
         makeFunc("_AIL_3D_sample_status@4", 1),
         makeFunc("_AIL_end_3D_sample@4", 1),
         makeFunc("_AIL_resume_3D_sample@4", 1),

@@ -50,7 +50,7 @@ function quantum(processor: any): Float32Array[] {
 function streamFixture(rate = 44100, loopCount = 1) {
     const memory = new Uint8Array(4096);
     const ctx = {
-        process: { getCurrentMemory: () => memory }, digitalDriverHandle: 0,
+        process: { getCurrentMemory: () => memory }, digitalDriverHandle: 0, streamCallbacks: new Map(),
     } as unknown as MSSContext;
     const source = {
         framesDecoded: 0, totalFrames: 1017, exhausted: false, pending: null,
@@ -200,7 +200,7 @@ describe("Miles stream start position", () => {
     function encodedStream(position: number): { ctx: MSSContext; stream: MSSStream } {
         const memory = new Uint8Array(4096);
         const ctx = {
-            process: { getCurrentMemory: () => memory }, digitalDriverHandle: 0,
+            process: { getCurrentMemory: () => memory }, digitalDriverHandle: 0, streamCallbacks: new Map(),
         } as unknown as MSSContext;
         const stream = {
             id: 9, handle: 64, channels: 2, sampleRate: 44100, playbackRate: 1, bitsPerSample: 16,

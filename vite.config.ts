@@ -61,6 +61,8 @@ function wwtCpuAssets(): Plugin {
 function audioWorkletPlugin(): Plugin {
   const src = path.resolve(__dirname, "src/audio/bottleship-audio-worklet.ts");
   const out = path.resolve(__dirname, "src/audio/bottleship-audio-worklet.js");
+  // Every module of the bundle: an edit of an imported one has to rebuild it too.
+  let inputs = new Set([src]);
 
   // BUNDLED, not merely transpiled: an AudioWorklet module cannot resolve imports at
   // runtime, so the worklet used to re-declare every control-block constant it reads.
@@ -74,8 +76,11 @@ function audioWorkletPlugin(): Plugin {
       target: "esnext",
       platform: "browser",
       write: false,
+      metafile: true,
+      absWorkingDir: __dirname,
       logLevel: "silent",
     });
+    inputs = new Set(Object.keys(result.metafile.inputs).map((file) => path.resolve(__dirname, file)));
     fs.writeFileSync(out, result.outputFiles[0]!.text);
   }
 
@@ -86,7 +91,7 @@ function audioWorkletPlugin(): Plugin {
     },
     configureServer(server) {
       server.watcher.on("change", async (file) => {
-        if (path.normalize(file) !== path.normalize(src)) return;
+        if (!inputs.has(path.normalize(file))) return;
         // A half-saved edit (or a module that does not resolve yet) must not take the dev
         // server down with it — keep the last good bundle and say what broke.
         try {
