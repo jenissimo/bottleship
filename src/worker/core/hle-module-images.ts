@@ -34,6 +34,7 @@ let exportsByName = new Map<string, Map<string, number>>();
 let exportsByLowerName = new Map<string, Map<string, number>>();
 let ordinalsByName = new Map<string, Map<number, number>>();
 let owner: unknown = null;
+export let kernel32ProcessStart: number | undefined;
 let ownerGeneration = -1;
 /**
  * The modules this process actually LOADED, as opposed to the ones that merely have a
@@ -247,6 +248,7 @@ export function resetHleModuleImages(): void {
     loadedNames = new Set();
     retainedNames = new Map();
     redirectByAddress = new Map();
+    kernel32ProcessStart = undefined;
     owner = null;
     ownerGeneration = -1;
 }
@@ -279,6 +281,7 @@ export function loadedHleModules(): Array<{ name: string; base: number; size: nu
  */
 export function materializeHleModuleImages(process: any): void {
     if (owner === process && ownerGeneration === (process?.resetGeneration ?? 0)) return;
+    kernel32ProcessStart = undefined;
     owner = process;
     ownerGeneration = process?.resetGeneration ?? 0;
 
@@ -407,6 +410,7 @@ export function materializeHleModuleImages(process: any): void {
         // that does not exist makes a backtrace name bytes nobody wrote.
         addressSpace?.mapRegion?.(base, HLE_IMAGE_SLOT_SIZE, "rx", "ROM", "HleImages", name);
 
+        if (image.processStart !== undefined) kernel32ProcessStart = image.processStart;
         slotByName.set(name, slot);
         exportsByName.set(name, image.exportAddresses);
         exportsByLowerName.set(name, new Map(

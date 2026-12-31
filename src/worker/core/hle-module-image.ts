@@ -62,6 +62,7 @@ export interface HleModuleImage {
     ordinalAddresses: Map<number, number>;
     /** Absolute address each export body must be written to (== exportAddresses). */
     textBase: number;
+    processStart?: number;
 }
 
 function align(value: number, to: number): number {
@@ -135,7 +136,8 @@ function layoutImage(
     exportNames: readonly string[],
     exportsForOrdinals: ReadonlyArray<{ ordinal?: number }> = exportNames.map(() => ({})),
 ): ImageLayout {
-    const textSize = align(Math.max(exportNames.length, 1) * STUB_SIZE, SECTION_ALIGNMENT);
+    const startupBytes = moduleName === "kernel32" && exportNames.includes("ExitProcess") ? 24 : 0;
+    const textSize = align(Math.max(exportNames.length, 1) * STUB_SIZE + startupBytes, SECTION_ALIGNMENT);
     const edataRva = TEXT_RVA + textSize;
 
     const dllNameBytes = asciiz(`${moduleName}.dll`);
@@ -292,7 +294,23 @@ export function buildHleModuleImage(
         bytes.set(dllNameBytes, dllNameRva);
     }
 
-    return { bytes, exportAddresses, ordinalAddresses, textBase: (base + TEXT_RVA) >>> 0 };
+    const image: HleModuleImage = { bytes, exportAddresses, ordinalAddresses, textBase: (base + TEXT_RVA) >>> 0 };
+    const exitProcess = exportAddresses.get("ExitProcess");
+    if (moduleName === "kernel32" && exitProcess !== undefined) {
+        const start = TEXT_RVA + exports.length * STUB_SIZE;
+        image.processStart = base + start;
+        bytes.set([
+            0x89, 0xc2,
+            0x64, 0xa1, 0x30, 0, 0, 0,
+            0x89, 0xc3,
+            0x55, 0x89, 0xe5,
+            0x50, 0xff, 0xd2,
+            0x50, 0xe8, 0, 0, 0, 0,
+            0x0f, 0x0b,
+        ], start);
+        view.setInt32(start + 18, exitProcess - (image.processStart + 22), true);
+    }
+    return image;
 }
 
 function writeSection(

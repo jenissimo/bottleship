@@ -41,6 +41,7 @@ export function createBootloader(
     stackPointer: number,
     dllInits: DllInitEntry[] = [],
     protectedModeDllTableAddress?: number,
+    processStart?: number,
 ): { code: Uint8Array; loadAddress: number; startAddress: number; protectedEntry: number; gdtAddress: number; idtAddress: number; externalDllTable?: Uint8Array } {
     const loadAddress = 0x7c00;
     const gdtAddress = GDT_ADDRESS;
@@ -167,7 +168,12 @@ export function createBootloader(
         (peEntryPoint >> 16) & 0xff,
         (peEntryPoint >> 24) & 0xff
     );
-    code.push(0xff, 0xe0); // JMP EAX
+    if (processStart !== undefined) {
+        const displacement = processStart - (loadAddress + code.length + 5);
+        code.push(0xe9, displacement & 255, (displacement >>> 8) & 255, (displacement >>> 16) & 255, displacement >>> 24);
+    } else {
+        code.push(0xff, 0xe0);
+    }
 
     // --- Data Structures ---
     const dataOffset = code.length;
