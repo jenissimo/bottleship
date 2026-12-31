@@ -79,6 +79,12 @@ function totalGain(p: SpatialParams): number {
     return Math.sqrt(out.leftGain * out.leftGain + out.rightGain * out.rightGain);
 }
 
+test("Miles silences a source beyond its maximum distance, the others only stop there", () => {
+    const at = (sPosZ: number, silentPastMax: boolean) => totalGain({ ...defaultParams(), sPosZ, maxDistance: 10, silentPastMax });
+    expect([at(-9, true), at(-11, false)].map(gain => gain > 0)).toEqual([true, true]);
+    expect(at(-11, true)).toBe(0);
+});
+
 describe("distance attenuation follows the AL 1.1 curve the app selected", () => {
     test("AL_INVERSE_DISTANCE_CLAMPED is ref/(ref + rolloff·(d−ref))", () => {
         // ref=1, rolloff=1 ⇒ exactly 1/d beyond the reference distance.

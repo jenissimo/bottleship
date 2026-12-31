@@ -161,6 +161,7 @@ export interface SpatialParams {
     sPosX: number; sPosY: number; sPosZ: number;
     sVelX: number; sVelY: number; sVelZ: number;
     refDistance: number; maxDistance: number; rolloff: number;
+    silentPastMax?: boolean;
     coneInner: number; coneOuter: number; coneOuterGain: number;
     dirX: number; dirY: number; dirZ: number;
     sourceGain: number; minGain: number; maxGain: number;
@@ -233,6 +234,7 @@ export function spatialize(p: SpatialParams, out: SpatialResult): void {
 
     if (gain < p.minGain) gain = p.minGain;
     if (gain > p.maxGain) gain = p.maxGain;
+    if (p.silentPastMax && dist > p.maxDistance) gain = 0;
     gain *= p.listenerGain;
 
     out.leftGain = gain * Math.cos(theta);

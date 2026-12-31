@@ -96,6 +96,8 @@ export const CTRL_3D_MAX_GAIN = 34;
 export const FLAG3D_HAS_3D = 1;
 /** CTRL_3D_FLAGS bit 1: use CTRL_3D_ROLLOFF instead of the listener's rolloff */
 export const FLAG3D_SOURCE_ROLLOFF = 2;
+/** Silent beyond the maximum distance, as Miles is. DirectSound3D only stops getting quieter there. */
+export const FLAG3D_SILENT_PAST_MAX = 4;
 
 /** Loop region start, in frames of the data (non-circular looping sources only) */
 export const CTRL_LOOP_START_FRAME = 35;
