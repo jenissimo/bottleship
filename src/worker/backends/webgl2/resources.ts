@@ -258,8 +258,25 @@ export class Texture {
 
 export type View = ReturnType<Texture["createView"]>;
 
+export function comparison(gl: GL, v: GPUCompareFunction = "always") {
+    return {
+        never: gl.NEVER,
+        less: gl.LESS,
+        equal: gl.EQUAL,
+        "less-equal": gl.LEQUAL,
+        greater: gl.GREATER,
+        "not-equal": gl.NOTEQUAL,
+        "greater-equal": gl.GEQUAL,
+        always: gl.ALWAYS,
+    }[v];
+}
+
 export function sampler(gl: GL, d: GPUSamplerDescriptor = {}) {
     const s = gl.createSampler()!;
+    if (d.compare !== undefined) {
+        gl.samplerParameteri(s, gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE);
+        gl.samplerParameteri(s, gl.TEXTURE_COMPARE_FUNC, comparison(gl, d.compare));
+    }
     const wrap = (v?: GPUAddressMode) =>
         v === "repeat" ? gl.REPEAT : v === "mirror-repeat" ? gl.MIRRORED_REPEAT : gl.CLAMP_TO_EDGE;
     gl.samplerParameteri(s, gl.TEXTURE_WRAP_S, wrap(d.addressModeU));

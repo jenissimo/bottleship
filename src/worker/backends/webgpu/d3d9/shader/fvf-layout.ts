@@ -194,7 +194,8 @@ export function makeFvfDeclaration(fvf: number): FvfDeclarationElement[] | null 
     const add = (offset: number, type: number, usage: number, usageIndex: number, reg?: number): void => {
         elements.push({ stream: 0, offset, type, usage, usageIndex, ...(reg === undefined ? {} : { reg }) });
     };
-    add(f.posOff, f.hasRhw ? 3 : 2, f.hasRhw ? 9 : 0, 0, f.posLoc);
+    const xyzw = (fvf & 0x400e) === 0x4002;
+    add(f.posOff, f.hasRhw || xyzw ? 3 : 2, f.hasRhw ? 9 : 0, 0, f.posLoc);
     if (f.hasNormal) add(f.normalOff, 2, 3, 0, f.normalLoc);
     if (f.psizeOff !== 0 || (fvf & D3DFVF_PSIZE) !== 0) add(f.psizeOff, 0, 4, 0);
     if (f.hasColor) add(f.colorOff, 4, 10, 0, f.colorLoc);
