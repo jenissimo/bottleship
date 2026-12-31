@@ -1,3 +1,4 @@
+import { fontEvents } from "./oleaut32-font-events";
 import { runGuestRoutine, type GuestRoutine } from "../core/thunking/guest-routine";
 import { propertyDispatch } from "./oleaut32-properties";
 import type { Process } from "../core/process";
@@ -78,7 +79,9 @@ export function persistedFont(process: Process, ctx: Parameters<ThunkImplementat
 
 export function automationFont(process: Process, allocate: ThunkImplementation, tables = new AutomationTables()) {
     const methods: Record<string, ThunkImplementation> = {};
-    const dispatch = propertyDispatch(process, "oleaut32_ifontdisp", "bef6e003-a874-101a-8bba-00aa00300cab", methods,
+    const events = fontEvents(process, tables, methods);
+    const dispatched = Object.create(methods) as typeof methods;
+    const dispatch = propertyDispatch(process, "oleaut32_ifontdisp", "bef6e003-a874-101a-8bba-00aa00300cab", dispatched,
         [[0,"Name",8],[2,"Size",6],[3,"Bold",11],[4,"Italic",11],[5,"Underline",11],[6,"Strikethrough",11],[7,"Weight",2],[8,"Charset",2]], tables);
     const refs = (m: Uint8Array, p: number, delta: number) => {
         const v = view(m);
@@ -156,11 +159,12 @@ export function automationFont(process: Process, allocate: ThunkImplementation, 
         view(m).setBigUint64(dst, BigInt(encodeFont(m, ptr - 132).length), true);
         return 0;
     };
-    methods.QueryInterface = (_ctx, m, [p, iid, dst]) => {
+    methods.QueryInterface = (ctx, m, [p, iid, dst]) => {
         if (!output(m, dst)) return pointerError;
         view(m).setUint32(dst, 0, true);
         if (!isValidUserAddress(m, iid, 16, "r")) return pointerError;
         const guid = readGuidFromMem(m, iid);
+        if (guid === events.containerId) return events.query(ctx, m, p, dst);
         if (!supported(m, iid) && !dispatch.supports(guid) && !persisted(guid)) return noInterface;
         const iface = pointer(p, guid);
         if (!iface) return noMemory;
@@ -169,7 +173,9 @@ export function automationFont(process: Process, allocate: ThunkImplementation, 
         return 0;
     };
     methods.AddRef = (_ctx, m, [p]) => refs(m, p, 1);
-    methods.Release = (_ctx, m, [p]) => refs(m, p, -1);
+    methods.Release = (ctx, m, [p]) => view(m).getUint32(p + 4, true) === 1
+        ? events.fire(ctx, m, p, -1, 4, () => refs(process.getCurrentMemory(), p, -1))
+        : refs(m, p, -1);
     methods.get_Name = (ctx, m, [p, dst]) => {
         if (!output(m, dst)) return pointerError;
         const name = nameOf(m, p + nameOffset);
@@ -215,6 +221,17 @@ export function automationFont(process: Process, allocate: ThunkImplementation, 
             else v.setUint32(p + offset, Number(!!value), true);
             return 0;
         };
+    }
+    for (const [field, id] of [["Name", 0], ["Size", 2], ["Bold", 3], ["Italic", 4], ["Underline", 5],
+        ["Strikethrough", 6], ["Weight", 7], ["Charset", 8]] as const) {
+        const name = "put_" + field, put = methods[name];
+        const notify = (cleanup: number): ThunkImplementation => (ctx, mem, args) => {
+            const result = put(ctx, mem, args);
+            if (result !== 0) return result;
+            return events.fire(ctx, mem, args[0], id, cleanup, () => 0);
+        };
+        methods[name] = notify(field === "Size" ? 12 : 8);
+        dispatched[name] = notify(36);
     }
     methods.get_hFont = (_ctx, m, [p, dst]) => {
         if (!output(m, dst)) return pointerError;
