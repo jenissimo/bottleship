@@ -688,8 +688,14 @@ export class Oleaut32 implements IModule {
 
         switch (vtNew) {
             case VT_I2: {
-                if (![VT_I2, VT_I4, VT_UI4, VT_UI1, VT_BOOL].includes(srcVt)) return DISP_E_TYPEMISMATCH;
-                const value = srcVt === VT_UI4 ? srcVal : toI4();
+                if (![VT_I2, VT_I4, VT_UI4, VT_UI1, VT_BOOL, VT_R4, VT_R8].includes(srcVt)) return DISP_E_TYPEMISMATCH;
+                let value = srcVt === VT_UI4 ? srcVal : toI4();
+                if (srcVt === VT_R4 || srcVt === VT_R8) {
+                    const x = toR8()!;
+                    if (!Number.isFinite(x)) return 0x8002000a;
+                    const floor = Math.floor(x);
+                    value = x - floor === 0.5 ? floor + (floor & 1) : Math.round(x);
+                }
                 if (value === null) return DISP_E_TYPEMISMATCH;
                 if (value < -32768 || value > 32767) return 0x8002000a;
                 commit();
@@ -702,6 +708,14 @@ export class Oleaut32 implements IModule {
                 if (v === null) return DISP_E_TYPEMISMATCH;
                 commit();
                 view.setInt32(dest + 8, v, true);
+                return S_OK;
+            }
+            case VT_R4: {
+                const v = toR8();
+                if (v === null) return DISP_E_TYPEMISMATCH;
+                if (!Number.isFinite(Math.fround(v))) return 0x8002000a;
+                commit();
+                view.setFloat32(dest + 8, v, true);
                 return S_OK;
             }
             case VT_R8: {

@@ -212,3 +212,16 @@ test("VariantCopyInd dereferences BSTR* while VariantCopy preserves the referenc
     v.setUint32(src + 8, mem.length - 1, true);
     expect(call("VariantCopyInd", dst, src)).toBe(0x80070057);
 });
+
+test("VariantChangeTypeEx converts signed short coordinates to single precision and back", () => {
+    v.setInt16(src + 8, -32768, true);
+    expect(call("VariantChangeTypeEx", dst, src, 0, 0, 4)).toBe(0);
+    expect(v.getFloat32(dst + 8, true)).toBe(-32768);
+    for (const [value, expected] of [[-2.5, -2], [3.5, 4], [4.1, 4]]) {
+        v.setFloat32(dst + 8, value!, true);
+        expect(call("VariantChangeTypeEx", src, dst, 0, 0, 2)).toBe(0);
+        expect(v.getInt16(src + 8, true)).toBe(expected);
+    }
+    v.setFloat32(dst + 8, 32767.5, true);
+    expect(call("VariantChangeTypeEx", src, dst, 0, 0, 2)).toBe(0x8002000a);
+});
