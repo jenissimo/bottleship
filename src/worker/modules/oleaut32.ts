@@ -1,3 +1,7 @@
+import { dateFromUdate, formatDate } from "./oleaut32-date";
+import { getSystemColorRef } from "./user32/system";
+import { automationPicture } from "./oleaut32-picture";
+import { automationFont } from "./oleaut32-font";
 import { parseNumber, numberFromParse } from "./oleaut32-decimal";
 import { IModule } from "../core/module";
 import { Process } from "../core/process";
@@ -141,6 +145,24 @@ export class Oleaut32 implements IModule {
         };
 
         const sysAllocStringLen = this.exports["SysAllocStringLen"];
+        this.exports["OleCreateFontIndirect"] = automationFont(process, sysAllocStringLen).create;
+        this.exports["OleTranslateColor"] = (ctx, mem, args) => {
+            const [color, palette, dst] = args;
+            const type = color >>> 24;
+            if (type === 128 && (color & 0xffffff) > 30) return E_INVALIDARG;
+            if (![0, 1, 2, 128].includes(type)) return E_INVALIDARG;
+            const ref = type === 128 ? getSystemColorRef(color & 255) : type === 0 && palette ? color | 0x02000000 : color;
+            if (dst) {
+                if (!isValidAddress(mem, dst, 4, "rw")) return E_INVALIDARG;
+                new DataView(mem.buffer, mem.byteOffset, mem.byteLength).setUint32(dst, ref, true);
+            }
+            return S_OK;
+        };
+        const picture = automationPicture(process);
+        this.exports["VarDateFromUdate"] = dateFromUdate;
+        this.exports["OleCreatePictureIndirect"] = picture.create;
+        this.exports["OleLoadPictureEx"] = picture.load(true);
+        this.exports["OleLoadPicture"] = picture.load(false);
 
         const sysReAllocStringLen: ThunkImplementation = (_ctx, mem, args) => {
             const pbstr = args[0] >>> 0;
@@ -245,6 +267,49 @@ export class Oleaut32 implements IModule {
             return S_OK;
         };
         this.exports["VarBstrFromI2"] = (ctx, mem, args) => putText(ctx, mem, args[3] >>> 0, String((args[0] << 16) >> 16));
+        const decimalComma = (lcid: number) => [7, 10, 12, 16].includes(lcid & 1023);
+        this.exports["VarBstrFromR8"] = (ctx, mem, args) => {
+            const v = new DataView(new ArrayBuffer(8));
+            v.setUint32(0, args[0], true);
+            v.setUint32(4, args[1], true);
+            const value = v.getFloat64(0, true);
+            if (!Number.isFinite(value)) return 0x8002000a;
+            const text = Number(value.toPrecision(15)).toString().replace("e", "E");
+            return putText(ctx, mem, args[4], decimalComma(args[2]) ? text.replace(".", ",") : text);
+        };
+        const fromStr = (short: boolean): ThunkImplementation => (ctx, mem, args) => {
+            const [ptr, lcid, , dst] = args;
+            if (!ptr || !dst || dst + (short ? 2 : 4) > mem.length || !isValidAddress(mem, dst, short ? 2 : 4, "rw")) return E_INVALIDARG;
+            let text = "";
+            const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+            for (let p = ptr; ; p += 2) {
+                if (p + 2 > mem.length || !isValidAddress(mem, p, 2, "r")) return E_INVALIDARG;
+                const c = view.getUint16(p, true);
+                if (!c) break;
+                if (text.length >= 65536) return 0x8002000a;
+                text += String.fromCharCode(c);
+            }
+            text = text.trim();
+            if (/^&(?:h[0-9a-f]+|o[0-7]+)$/i.test(text)) {
+                const value = Number.parseInt(text.slice(2), text[1].toLowerCase() === "h" ? 16 : 8);
+                if (value > (short ? 65535 : 4294967295)) return 0x8002000a;
+                if (short) view.setUint16(dst, value, true);
+                else view.setUint32(dst, value, true);
+                return S_OK;
+            }
+            if (decimalComma(lcid)) text = text.replace(/[,.]/g, c => c === "." ? "," : ".");
+            if (!/^[+-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(text)) return DISP_E_TYPEMISMATCH;
+            const number = Number(text.replace(/,/g, ""));
+            const lower = Math.floor(number);
+            const result = number - lower === 0.5 ? lower + (lower & 1) : Math.round(number);
+            if (!Number.isFinite(result) || result < -2147483648 || result > 2147483647) return 0x8002000a;
+            if (short && (result < -32768 || result > 32767)) return 0x8002000a;
+            if (short) view.setInt16(dst, result, true);
+            else view.setInt32(dst, result, true);
+            return S_OK;
+        };
+        this.exports["VarI4FromStr"] = fromStr(false);
+        this.exports["VarI2FromStr"] = fromStr(true);
         this.exports["VarBstrFromI4"] = (ctx, mem, args) => putText(ctx, mem, args[3] >>> 0, String(args[0] | 0));
         this.exports["VarBstrFromUI1"] = (ctx, mem, args) => putText(ctx, mem, args[3] >>> 0, String(args[0] & 255));
         const getText = (mem: Uint8Array, ptr: number) => {
@@ -288,9 +353,13 @@ export class Oleaut32 implements IModule {
             }
             const vt = view.getUint16(src, true);
             const base = vt & ~VT_BYREF;
-            const size = base === VT_UI1 ? 1 : base === VT_I2 ? 2 : 4;
+            const size = base === 7 ? 8 : base === VT_UI1 ? 1 : base === VT_I2 ? 2 : 4;
             const p = vt & VT_BYREF ? view.getUint32(src + 8, true) : src + 8;
             if (!p || p + size > mem.length || !isValidAddress(mem, p, size, "r")) return E_INVALIDARG;
+            if (base === 7) {
+                const date = formatDate(view.getFloat64(p, true), mask);
+                return date === null ? 0x80004001 : putText(ctx, mem, dst, date);
+            }
             let value: number;
             switch (base) {
                 case VT_UI1: value = view.getUint8(p); break;
@@ -299,10 +368,15 @@ export class Oleaut32 implements IModule {
                 case VT_UI4: value = view.getUint32(p, true); break;
                 default: return 0x80004001;
             }
-            if (mask && !/^#+0*$|^0+$/.test(mask)) return 0x80004001;
-            const digits = mask.replace(/^#+/, "").length;
-            const magnitude = value === 0 && mask && !digits ? "" : String(Math.abs(value));
-            const text = (value < 0 ? "-" : "") + magnitude.padStart(digits, "0");
+            const sections = mask.split(";");
+            if (sections.length > 4) return 0x80004001;
+            const separate = value < 0 && !!sections[1];
+            const pattern = (value === 0 ? sections[2] : separate ? sections[1] : "") || sections[0];
+            const parts = /^([+ -]*)(#*0*)([+ -]*)$/.exec(pattern);
+            if (!parts) return 0x80004001;
+            const digits = parts[2].replace(/^#+/, "").length;
+            const magnitude = value === 0 && pattern && !digits ? "" : String(Math.abs(value));
+            const text = (value < 0 && !separate ? "-" : "") + parts[1] + magnitude.padStart(digits, "0") + parts[3];
             return putText(ctx, mem, dst, text);
         };
 
@@ -448,7 +522,7 @@ export class Oleaut32 implements IModule {
 
     private variantClear(mem: Uint8Array, pvarg: number): void {
         const vt = this.readVariantType(mem, pvarg);
-        if (vt === VT_BSTR) {
+        if (vt === VT_BSTR && new DataView(mem.buffer, mem.byteOffset, mem.byteLength).getUint16(pvarg, true) === VT_BSTR) {
             const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
             const bstr = view.getUint32(pvarg + 8, true);
             this.sysFreeString(bstr);
@@ -474,6 +548,7 @@ export class Oleaut32 implements IModule {
     }
 
     private variantCopy(mem: Uint8Array, dest: number, src: number): number {
+        if (dest === src) return S_OK;
         this.variantClear(mem, dest);
         const srcVt = this.readVariantType(mem, src);
         const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
@@ -525,23 +600,30 @@ export class Oleaut32 implements IModule {
 
     private variantChangeType(mem: Uint8Array, dest: number, src: number, vtNew: number): number {
         const srcVt = this.readVariantType(mem, src);
-        if (srcVt === vtNew) {
-            return this.variantCopy(mem, dest, src);
-        }
         const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        const srcVal = view.getUint32(src + 8, true);
-        const srcR8 = view.getFloat64(src + 8, true);
+        const vt = view.getUint16(src, true);
+        if (vt === vtNew) return this.variantCopy(mem, dest, src);
+        if (vt & ~VT_TYPEMASK & ~VT_BYREF) return DISP_E_TYPEMISMATCH;
+        const indirect = (vt & VT_BYREF) !== 0;
+        const p = indirect ? view.getUint32(src + 8, true) : src + 8;
+        const size = srcVt === VT_UI1 ? 1 : srcVt === VT_I2 || srcVt === VT_BOOL ? 2 : srcVt === VT_R8 ? 8 : 4;
+        if (indirect && (!p || p + size > mem.length || !isValidAddress(mem, p, size, "r"))) return E_INVALIDARG;
+        const srcVal = size === 1 ? view.getUint8(p) : size === 2 ? view.getUint16(p, true) : view.getUint32(p, true);
+        const srcR8 = srcVt === VT_R8 ? view.getFloat64(p, true) : 0;
 
-        this.variantClear(mem, dest);
-        view.setUint16(dest, vtNew, true);
+        const commit = () => {
+            this.variantClear(mem, dest);
+            view.setUint16(dest, vtNew, true);
+        };
 
         const toI4 = (): number | null => {
             switch (srcVt) {
-                case VT_I2: return view.getInt16(src + 8, true);
-                case VT_I4: return view.getInt32(src + 8, true);
-                case VT_UI4: return view.getUint32(src + 8, true) | 0;
+                case VT_UI1: return view.getUint8(p);
+                case VT_I2: return view.getInt16(p, true);
+                case VT_I4: return view.getInt32(p, true);
+                case VT_UI4: return view.getUint32(p, true) | 0;
                 case VT_BOOL: return srcVal ? -1 : 0;
-                case VT_R4: return view.getFloat32(src + 8, true) | 0;
+                case VT_R4: return view.getFloat32(p, true) | 0;
                 case VT_R8: return srcR8 | 0;
                 case VT_BSTR: {
                     const s = this.readWide(mem, srcVal);
@@ -554,11 +636,12 @@ export class Oleaut32 implements IModule {
 
         const toR8 = (): number | null => {
             switch (srcVt) {
-                case VT_I2: return view.getInt16(src + 8, true);
-                case VT_I4: return view.getInt32(src + 8, true);
-                case VT_UI4: return view.getUint32(src + 8, true);
+                case VT_UI1: return view.getUint8(p);
+                case VT_I2: return view.getInt16(p, true);
+                case VT_I4: return view.getInt32(p, true);
+                case VT_UI4: return view.getUint32(p, true);
                 case VT_BOOL: return srcVal ? 1 : 0;
-                case VT_R4: return view.getFloat32(src + 8, true);
+                case VT_R4: return view.getFloat32(p, true);
                 case VT_R8: return srcR8;
                 case VT_BSTR: {
                     const s = this.readWide(mem, srcVal);
@@ -572,11 +655,12 @@ export class Oleaut32 implements IModule {
         const toBstr = (): number | null => {
             let text = "";
             switch (srcVt) {
-                case VT_I2: text = String(view.getInt16(src + 8, true)); break;
-                case VT_I4: text = String(view.getInt32(src + 8, true)); break;
-                case VT_UI4: text = String(view.getUint32(src + 8, true)); break;
+                case VT_UI1: text = String(view.getUint8(p)); break;
+                case VT_I2: text = String(view.getInt16(p, true)); break;
+                case VT_I4: text = String(view.getInt32(p, true)); break;
+                case VT_UI4: text = String(view.getUint32(p, true)); break;
                 case VT_BOOL: text = srcVal ? "-1" : "0"; break;
-                case VT_R4: text = String(view.getFloat32(src + 8, true)); break;
+                case VT_R4: text = String(view.getFloat32(p, true)); break;
                 case VT_R8: text = String(srcR8); break;
                 case VT_BSTR: return this.copyBstr(mem, srcVal);
                 default: return null;
@@ -595,28 +679,41 @@ export class Oleaut32 implements IModule {
         };
 
         switch (vtNew) {
+            case VT_I2: {
+                if (![VT_I2, VT_I4, VT_UI4, VT_UI1, VT_BOOL].includes(srcVt)) return DISP_E_TYPEMISMATCH;
+                const value = srcVt === VT_UI4 ? srcVal : toI4();
+                if (value === null) return DISP_E_TYPEMISMATCH;
+                if (value < -32768 || value > 32767) return 0x8002000a;
+                commit();
+                view.setInt16(dest + 8, value, true);
+                return S_OK;
+            }
             case VT_I4:
             case VT_UI4: {
                 const v = toI4();
                 if (v === null) return DISP_E_TYPEMISMATCH;
+                commit();
                 view.setInt32(dest + 8, v, true);
                 return S_OK;
             }
             case VT_R8: {
                 const v = toR8();
                 if (v === null) return DISP_E_TYPEMISMATCH;
+                commit();
                 view.setFloat64(dest + 8, v, true);
                 return S_OK;
             }
             case VT_BSTR: {
                 const bstr = toBstr();
                 if (!bstr) return DISP_E_TYPEMISMATCH;
+                commit();
                 view.setUint32(dest + 8, bstr, true);
                 return S_OK;
             }
             case VT_BOOL: {
                 const v = toI4();
                 if (v === null) return DISP_E_TYPEMISMATCH;
+                commit();
                 view.setUint32(dest + 8, v ? 0xffffffff : 0, true);
                 return S_OK;
             }

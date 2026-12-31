@@ -9,7 +9,7 @@ export const TKIND_UNION = 7;
 
 export const SYS_WIN32 = 2;
 
-export type TypeKind = typeof TKIND_COCLASS | typeof TKIND_INTERFACE | typeof TKIND_DISPATCH;
+export type TypeKind = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7;
 
 export interface TypeInfoDescriptor {
     name: string;
@@ -17,6 +17,8 @@ export interface TypeInfoDescriptor {
     kind: TypeKind;
     docString?: string;
     helpContext?: number;
+    flags?: number;
+    methods?: {id: number; offset: number; flags: number; name: string; args: {type: number; flags: number}[]}[];
 }
 
 export interface TypeLibDescriptor {

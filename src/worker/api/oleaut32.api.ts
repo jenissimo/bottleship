@@ -41,6 +41,12 @@ export const oleaut32Module: ModuleDescriptor = {
         makeFunc("RegisterActiveObject", 4, { ordinal: 33, onUnimplemented: "hresult" }),
         makeFunc("RevokeActiveObject", 2, { ordinal: 34, onUnimplemented: "hresult" }),
 
+        makeFunc("SafeArrayAllocDescriptor", 2, { ordinal: 36, onUnimplemented: "hresult" }),
+        makeFunc("SafeArrayDestroyData", 1, { ordinal: 39, onUnimplemented: "hresult" }),
+        makeFunc("SafeArrayRedim", 2, { ordinal: 40, onUnimplemented: "hresult" }),
+        makeFunc("SafeArraySetIID", 2, { ordinal: 57, onUnimplemented: "hresult" }),
+        makeFunc("SafeArrayGetIID", 2, { ordinal: 67, onUnimplemented: "hresult" }),
+        makeFunc("SafeArrayAllocDescriptorEx", 3, { ordinal: 41, onUnimplemented: "hresult" }),
         makeFunc("SafeArrayAllocData", 1, { ordinal: 37, onUnimplemented: "hresult" }),
         makeFunc("SafeArrayDestroyDescriptor", 1, { ordinal: 38, onUnimplemented: "hresult" }),
 
@@ -79,6 +85,7 @@ export const oleaut32Module: ModuleDescriptor = {
         makeFunc("VarUI4FromStr", 4, { ordinal: 277, onUnimplemented: "hresult" }),
         makeFunc("VarUI1FromStr", 4, { ordinal: 136, onUnimplemented: "hresult" }),
         makeFunc("VarBstrFromUI1", 4, { ordinal: 108 }),
+        makeFunc("VarBstrFromR8", 5, { ordinal: 112, onUnimplemented: "hresult" }),
         makeFunc("VarBstrFromI4", 4, { ordinal: 110 }),
 
         // Variant arithmetic / comparison
@@ -137,6 +144,7 @@ export const oleaut32Module: ModuleDescriptor = {
         makeFunc("VariantTimeToDosDateTime", 4, { ordinal: 13 }), // (DATE, USHORT*, USHORT*)
         makeFunc("SystemTimeToVariantTime", 2, { ordinal: 184 }),
         makeFunc("VariantTimeToSystemTime", 3, { ordinal: 185 }),
+        makeFunc("VarDateFromUdate", 3, { ordinal: 330, onUnimplemented: "hresult" }),
         makeFunc("VarDateFromStr", 4, { ordinal: 94, onUnimplemented: "hresult" }),
         makeFunc("VarBstrFromDate", 5, { ordinal: 114, onUnimplemented: "hresult" }), // (DATE, LCID, ULONG, BSTR*)
         makeFunc("VarFormat", 6, { ordinal: 87, onUnimplemented: "hresult" }),

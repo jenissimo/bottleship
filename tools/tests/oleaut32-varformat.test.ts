@@ -117,3 +117,79 @@ test("decimal NUMPARSE observes USE_ALL and the requested type", () => {
     expect(v.getInt32(src, true)).toBe(1);
     expect(mem[dst]).toBe(0);
 });
+
+function wide(text: string) {
+    for (let i = 0; i <= text.length; i++) v.setUint16(fmt + i * 2, text.charCodeAt(i) || 0, true);
+    return fmt;
+}
+
+test("VarDateFromUdate and VarFormat use calendar days independent of host timezone", () => {
+    [2000,2,0,29,12,30,0,0,60].forEach((n, i) => v.setUint16(src + i * 2, n, true));
+    expect(call("VarDateFromUdate", src, 0, dst)).toBe(0);
+    expect(v.getFloat64(dst, true)).toBeCloseTo(36585 + 12.5/24, 8);
+    v.setUint16(src, 7, true);
+    v.setFloat64(src+8, v.getFloat64(dst, true), true);
+    expect(call("VarFormat",src,wide("yymmdd hh:nn:ss"),1,1,0,dst)).toBe(0);
+    expect(readBstr(dst)).toBe("000229 12:30:00");
+    v.setFloat64(src+8,-1.25,true);
+    expect(call("VarFormat",src,wide("yyyy-mm-dd hh:mm"),1,1,0,dst)).toBe(0);
+    expect(readBstr(dst)).toBe("1899-12-29 06:00");
+});
+
+test("date variants retain chronological order and day differences", () => {
+    for (const p of [src,fmt]) v.setUint16(p,7,true);
+    for (const [days,cmp] of [[-1,2],[0,1],[29,0],[30,0],[31,0]]) {
+        v.setFloat64(src+8,45000,true);
+        v.setFloat64(fmt+8,45000+days,true);
+        expect(call("VarCmp",src,fmt,1033,0)).toBe(cmp);
+        expect(call("VarSub",fmt,src,dst)).toBe(0);
+        expect(v.getFloat64(dst+8,true)).toBe(days);
+    }
+});
+
+test("integer narrowing checks bounds, preserves the destination and supports an aliased source", () => {
+    v.setUint16(src,3,true);
+    v.setInt32(src+8,-32769,true);
+    expect(call("VariantChangeType",src,src,0,2)).toBe(0x8002000a);
+    expect(v.getInt32(src+8,true)).toBe(-32769);
+    v.setInt32(src+8,-32768,true);
+    expect(call("VariantChangeType",src,src,0,2)).toBe(0);
+    expect(call("VariantChangeType",src,src,0,2)).toBe(0);
+    expect(call("VariantChangeType",src,src,0,3)).toBe(0);
+    expect(v.getInt32(src+8,true)).toBe(-32768);
+});
+
+test("string converters handle signed decimal, ties, different bases and invalid input", () => {
+    for (const [s,n] of [["&H2F",47],["&O17",15],["-2.5",-2],["3.5",4]] as const) {
+        v.setUint32(dst,0xdeadbeef,true);
+        expect(call("VarI2FromStr",wide(s),1033,0,dst)).toBe(0);
+        expect(v.getInt16(dst,true)).toBe(n);
+        expect(v.getUint16(dst+2,true)).toBe(0xdead);
+    }
+    expect(call("VarI2FromStr",wide("32768"),1033,0,dst)).toBe(0x8002000a);
+    expect(call("VarI4FromStr",wide("1.234,5"),1031,0,dst)).toBe(0);
+    expect(v.getInt32(dst,true)).toBe(1234);
+    expect(call("VarI4FromStr",wide("11abc"),1033,0,dst)).toBe(0x80020005);
+    v.setFloat64(src,1234.125,true);
+    expect(call("VarBstrFromR8",v.getUint32(src,true),v.getUint32(src+4,true),1033,0,dst)).toBe(0);
+    expect(readBstr(dst)).toBe("1234.125");
+});
+
+test("integer masks keep sign literals and choose separate positive, negative and zero sections", () => {
+    const mask = "+0000;- 0000;  0000";
+    expect(format(mask, 52)).toBe("+0052");
+    expect(format(mask, -5)).toBe("- 0005");
+    expect(format(mask, 0)).toBe("  0000");
+});
+
+test("by-reference integers convert the referenced value and leave the caller's storage intact", () => {
+    v.setUint16(src, 0x4002, true);
+    v.setUint32(src + 8, fmt, true);
+    v.setInt16(fmt, -14, true);
+    expect(call("VariantChangeType", dst, src, 0, 3)).toBe(0);
+    expect(v.getInt32(dst + 8, true)).toBe(-14);
+    expect(call("VariantChangeType", src, src, 0, 2)).toBe(0);
+    expect(v.getUint16(src, true)).toBe(2);
+    expect(v.getInt16(src + 8, true)).toBe(-14);
+    expect(v.getInt16(fmt, true)).toBe(-14);
+});

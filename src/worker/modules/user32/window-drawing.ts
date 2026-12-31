@@ -281,15 +281,36 @@ export function registerWindowDrawingExports(exports: Record<string, ThunkImplem
     exports['DrawTextExA'] = drawTextEx(false);
     exports['DrawTextExW'] = drawTextEx(true);
 
-    exports['TabbedTextOutA'] = (ctx, mem, args) => {
-        Logger.verbose(LogCategory.USER32, `TabbedTextOutA(...)`);
-        return 0;
+    const tabbed = (paint: boolean): ThunkImplementation => (ctx, mem, args) => {
+        const [hdc, x, y] = args;
+        const [ptr, count, stops, addr, origin] = args.slice(paint ? 3 : 1);
+        if (!ptr || (count | 0) <= 0 || stops > 65536 || (stops && (!addr || addr + 4 * stops > mem.length))) return 0;
+        const text = readDrawText(mem, ptr, count | 0, false);
+        const gdi = System.getInstance().gdiContext;
+        const measure = (str: string) => gdi.drawText(hdc, str, undefined, DT_CALCRECT | 0x820);
+        const average = measure("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz");
+        if (!average) return 0;
+        const v = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+        const stop = (i: number) => v.getInt32(addr + 4 * i, true);
+        const spacing = (stops === 1 && Math.abs(stop(0))) || 8 * Math.max(1, Math.round(average.width / 52));
+        const start = paint ? x | 0 : 0, base = paint ? origin | 0 : 0;
+        let pos = start, index = 0;
+        for (const [i, part] of text.split("\t").entries()) {
+            const width = part ? measure(part)?.width ?? 0 : 0;
+            if (i) {
+                while (index < stops && (stops === 1 || base + Math.abs(stop(index)) <= pos)) index++;
+                if (index < stops) {
+                    const tab = stop(index++);
+                    pos = base + Math.abs(tab) - (tab < 0 ? width : 0);
+                } else pos = base + (Math.floor((pos - base) / spacing) + 1) * spacing;
+            }
+            if (paint && part) gdi.textOut(hdc, pos, y | 0, part);
+            pos += width;
+        }
+        return ((average.height << 16) | ((pos - start) & 0xffff)) >>> 0;
     };
-
-    exports['GetTabbedTextExtentA'] = (ctx, mem, args) => {
-        Logger.verbose(LogCategory.USER32, `GetTabbedTextExtentA(...)`);
-        return 0; // Size as DWORD (loword=width, hiword=height)
-    };
+    exports['TabbedTextOutA'] = tabbed(true);
+    exports['GetTabbedTextExtentA'] = tabbed(false);
 
     exports['LoadBitmapA'] = (ctx, mem, args) => {
         const hInstance = args[0];
