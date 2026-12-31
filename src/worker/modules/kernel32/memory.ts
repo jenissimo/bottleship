@@ -325,7 +325,7 @@ function slabGrowBudget(): number | null {
     // nothing there, so its headroom is spendable in full. Only the LOW heap needs the
     // reserve, because there the arena's growth is taken straight out of the guest's.
     const high = stats?.find((b) => b.kind === "HEAP_HIGH");
-    if (high && high.free > 0) return high.free;
+    if (high && high.free >= HEAP_SLAB_INITIAL_SIZE) return high.free;
     const reserve = (heap.limit - heap.base) * HEAP_SLAB_BUMP_RESERVE_FRACTION;
     // `free` is slab-aware (slabTop - next), i.e. exactly the gap the two frontiers share.
     return heap.free - reserve;
