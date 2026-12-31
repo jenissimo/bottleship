@@ -82,6 +82,7 @@ export interface CrashFaultPayload {
     cxxExceptions?: HarnessReport["cxxExceptions"];
     /** @deprecated Use faults — same data, kept for older host builds. */
     recentFaults?: Array<{ eip: number; faultAddr: number; lastThunk: string; threadId: number | null; kind: string }>;
+    kernelHandles?: HarnessReport["kernelHandles"];
     threads?: HarnessReport["threads"];
     /** Scheduler/async-restore state captured at fatal time. */
     schedulerDetail?: string | null;
@@ -865,6 +866,7 @@ export class System {
             fault.recentGetProc = report.recentGetProc;
             fault.faults = report.faults;
             fault.cxxExceptions = report.cxxExceptions;
+            fault.kernelHandles = report.kernelHandles;
             fault.threads = report.threads;
             fault.stackGuardViolations = report.stackGuardViolations;
             fault.sehDispatchTrace = report.sehDispatchTrace;

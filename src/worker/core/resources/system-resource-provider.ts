@@ -84,6 +84,18 @@ export function describeComObject(obj: unknown): string {
 const KERNEL_HANDLE_BASE = KERNEL_EVENT_HANDLE_BASE;
 const KERNEL_HANDLE_END = 0x40000;
 const KERNEL_HANDLE_SLOTS = (KERNEL_HANDLE_END - KERNEL_HANDLE_BASE) >> 2;
+/**
+ * Where kernel handles go on while all values of the first range are open: an archive library that
+ * keeps two events for every packed file needs more than those.
+ */
+const MORE_KERNEL_HANDLES_BASE = 0x1000000;
+const MORE_KERNEL_HANDLES_END = 0x5000000;
+/** NT refuses a process the handle after 2^24. Each one costs host memory, so a leak ends earlier here. */
+const KERNEL_HANDLE_LIMIT = 1 << 20;
+
+const isKernelHandleValue = (handle: number): boolean => (handle & 3) === 0
+    && (handle >= KERNEL_HANDLE_BASE && handle < KERNEL_HANDLE_END
+        || handle >= MORE_KERNEL_HANDLES_BASE && handle < MORE_KERNEL_HANDLES_END);
 
 export class SystemResourceProvider {
     private static instance: SystemResourceProvider;
@@ -124,7 +136,7 @@ export class SystemResourceProvider {
     // | Type   | Range            | Mask       |
     // |--------|------------------|------------|
     // | COM    | 0x01000-0x2FFFF  | 0x0-2xxxx  | (slot; +generation in bits >=19)
-    // | KERNEL | 0x30000-0x3FFFF  | 0x3xxxx    |
+    // | KERNEL | 0x30000-0x3FFFF  | 0x3xxxx    | then 0x1000000-0x4FFFFFF
     // | USER   | 0x40000-0x4FFFF  | 0x4xxxx    |
     // | FILE   | 0x50000-0x5FFFF  | 0x5xxxx    |
     // | GDI    | 0x60000-0x6FFFF  | 0x6xxxx    |
@@ -133,6 +145,10 @@ export class SystemResourceProvider {
     private nextKernelHandle = 0x30000;
     private nextUserHandle   = 0x40000;
     private nextFileHandle   = 0x50000;
+    private moreKernelHandle = MORE_KERNEL_HANDLES_BASE;
+    private kernelHandleLimit = KERNEL_HANDLE_LIMIT;
+    /** One bit for each value of the first kernel range that is open. */
+    private readonly kernelSlotsInUse = new Uint32Array(KERNEL_HANDLE_SLOTS >> 5);
 
     // Free lists for handle recycling.
     // Holds RAW slot values (not the generation-tagged handle). FIFO (push/shift) so reuse
@@ -399,50 +415,66 @@ export class SystemResourceProvider {
     registerKernelObject(obj: any, attributes?: HandleAttributes): number {
         // A fresh object gets the next value nobody holds (values a process inherited at
         // creation are already taken, see registerKernelObjectAt). Values of closed handles
-        // come back round, as on NT: the range holds 16384 live handles, and a title that
-        // opens and closes one per frame or per file walks past its end in minutes. Past
-        // 0x3FFFF a value lands in the USER range and every later lookup of it fails.
-        const cursor = this.nextKernelHandle, inTable = obj?.kind === 'event' || obj?.kind === 'mutex' ? this.nextFreeEventHandle() : 0;
-        const handle = inTable || this.nextFreeKernelHandle();
-        if (handle === 0) {
-            Logger.error(LogCategory.RESOURCE, `Kernel handle table full: ${KERNEL_HANDLE_SLOTS} handles open`);
+        // come back round, as on NT: a title that opens and closes one per frame or per file
+        // walks past the end of the first range in minutes.
+        if (this.kernelObjects.size >= this.kernelHandleLimit) {
+            Logger.error(LogCategory.RESOURCE, `Kernel handle table full: `
+                + Object.entries(this.kernelHandleKinds()).map(([kind, count]) => `${kind} ${count}`).join(", "));
             return 0;
         }
-        this.kernelObjects.create(handle, obj);
-        this.handleAttributes.set(handle, attributes ?? {
+        const cursor = (this.nextKernelHandle - KERNEL_HANDLE_BASE) >>> 2;
+        // Guest code and the second processor know an event or a mutex only from the event table,
+        // so one with a value outside of it is slower.
+        const inTable = obj?.kind === 'event' || obj?.kind === 'mutex' ? this.freeKernelSlot(cursor % EVENT_TABLE_SLOTS, EVENT_TABLE_SLOTS) : -1;
+        const slot = inTable >= 0 ? inTable : this.freeKernelSlot(cursor, KERNEL_HANDLE_SLOTS);
+        const handle = slot >= 0 ? KERNEL_HANDLE_BASE + slot * 4 : this.nextFreeMoreKernelHandle();
+        this.addKernelObject(handle, obj, attributes ?? {
             grantedAccess: obj?.kind === 'iocp' ? IO_COMPLETION_ALL_ACCESS : 0x001fffff, flags: 0,
         });
-        if (obj !== null && (typeof obj === 'object' || typeof obj === 'function')) {
-            this.kernelObjectReferences.set(obj, (this.kernelObjectReferences.get(obj) ?? 0) + 1);
+        if (slot >= 0) {
+            const next = (inTable >= 0 ? Math.max(cursor, slot) : slot) + 1;
+            this.nextKernelHandle = KERNEL_HANDLE_BASE + next % KERNEL_HANDLE_SLOTS * 4;
         }
-        const next = (inTable ? Math.max(cursor, handle) : handle) + 4;
-        this.nextKernelHandle = next < KERNEL_HANDLE_END ? next : KERNEL_HANDLE_BASE;
 
         Logger.verbose(LogCategory.RESOURCE, `Registered kernel object handle=0x${handle.toString(16)}`);
         return handle;
     }
 
-    /**
-     * The same among the values that have a place in the event table. Guest code and the second
-     * processor know an event or a mutex only from there, so one with a larger value is slower.
-     */
-    private nextFreeEventHandle(): number {
-        const first = (this.nextKernelHandle - KERNEL_HANDLE_BASE) >>> 2;
-        for (let n = 0; n < EVENT_TABLE_SLOTS; n++) {
-            const handle = KERNEL_HANDLE_BASE + (first + n) % EVENT_TABLE_SLOTS * 4;
-            if (this.kernelObjects.getByHandle(handle) === null) return handle;
+    /** The first free one of the first `slots` values, from `from` on and then round; -1: all are open. */
+    private freeKernelSlot(from: number, slots: number): number {
+        const words = slots >>> 5, first = from >>> 5;
+        for (let n = 0; n <= words; n++) {
+            const word = (first + n) % words;
+            const free = ~this.kernelSlotsInUse[word]! & (n === 0 ? -1 << (from & 31) : -1);
+            if (free !== 0) return word * 32 + 31 - Math.clz32(free & -free);
         }
-        return 0;
+        return -1;
     }
 
-    /** The next unused kernel handle value at or after the cursor, wrapping once; 0 = all in use. */
-    private nextFreeKernelHandle(): number {
-        let h = this.nextKernelHandle >>> 0;
-        for (let n = 0; n < KERNEL_HANDLE_SLOTS; n++, h += 4) {
-            if (h < KERNEL_HANDLE_BASE || h >= KERNEL_HANDLE_END) h = KERNEL_HANDLE_BASE;
-            if (this.kernelObjects.getByHandle(h) === null) return h;
+    private nextFreeMoreKernelHandle(): number {
+        let handle = this.moreKernelHandle;
+        const step = () => { handle = handle + 4 < MORE_KERNEL_HANDLES_END ? handle + 4 : MORE_KERNEL_HANDLES_BASE; };
+        while (this.kernelObjects.isValid(handle)) step();
+        const found = handle;
+        step();
+        this.moreKernelHandle = handle;
+        return found;
+    }
+
+    private addKernelObject(handle: number, obj: any, attributes: HandleAttributes): void {
+        this.kernelObjects.create(handle, obj);
+        this.markKernelSlot(handle, true);
+        this.handleAttributes.set(handle, attributes);
+        if (obj !== null && (typeof obj === 'object' || typeof obj === 'function')) {
+            this.kernelObjectReferences.set(obj, (this.kernelObjectReferences.get(obj) ?? 0) + 1);
         }
-        return 0;
+    }
+
+    private markKernelSlot(handle: number, open: boolean): void {
+        if (handle < KERNEL_HANDLE_BASE || handle >= KERNEL_HANDLE_END) return;
+        const slot = (handle - KERNEL_HANDLE_BASE) >>> 2, bit = 1 << (slot & 31);
+        if (open) this.kernelSlotsInUse[slot >>> 5]! |= bit;
+        else this.kernelSlotsInUse[slot >>> 5]! &= ~bit;
     }
 
     /**
@@ -455,13 +487,8 @@ export class SystemResourceProvider {
      */
     registerKernelObjectAt(handle: number, obj: any, attributes?: HandleAttributes): boolean {
         handle >>>= 0;
-        if (handle < 0x30000 || handle >= 0x40000 || (handle & 3) !== 0) return false;
-        if (this.kernelObjects.getByHandle(handle) !== null) return false;
-        this.kernelObjects.create(handle, obj);
-        this.handleAttributes.set(handle, attributes ?? { grantedAccess: 0x001fffff, flags: 0 });
-        if (obj !== null && (typeof obj === 'object' || typeof obj === 'function')) {
-            this.kernelObjectReferences.set(obj, (this.kernelObjectReferences.get(obj) ?? 0) + 1);
-        }
+        if (!isKernelHandleValue(handle) || this.kernelObjects.isValid(handle)) return false;
+        this.addKernelObject(handle, obj, attributes ?? { grantedAccess: 0x001fffff, flags: 0 });
         return true;
     }
 
@@ -481,6 +508,16 @@ export class SystemResourceProvider {
         return this.kernelObjects.getByHandle(handle);
     }
 
+    /** Open kernel handles by the kind of their object, the most frequent first. */
+    kernelHandleKinds(): Record<string, number> {
+        const counts = new Map<string, number>();
+        for (const obj of this.kernelObjects.getAllItems()) {
+            const kind = String(obj?.kind ?? obj?.constructor?.name ?? typeof obj);
+            counts.set(kind, (counts.get(kind) ?? 0) + 1);
+        }
+        return Object.fromEntries([...counts].sort((a, b) => b[1] - a[1]));
+    }
+
     /** Told about an object that has no handle in this process any more. */
     onLastHandleClosed: ((object: object) => void) | null = null;
 
@@ -489,6 +526,7 @@ export class SystemResourceProvider {
      */
     unregisterKernelObject(handle: number): any {
         const obj = this.kernelObjects.release(handle);
+        this.markKernelSlot(handle >>> 0, false);
         if (obj !== null) this.handleAttributes.delete(handle >>> 0);
         if (obj !== null && (typeof obj === 'object' || typeof obj === 'function')) {
             const remaining = (this.kernelObjectReferences.get(obj) ?? 1) - 1;
@@ -661,7 +699,7 @@ export class SystemResourceProvider {
         if (handle >= 0x60000 && handle < 0x70000) {
             resource = this.gdiObjects.getByHandle(handle);
             if (resource) return { type: ResourceType.GDI_OBJECT, resource };
-        } else if (handle >= 0x30000 && handle < 0x40000) {
+        } else if (isKernelHandleValue(handle)) {
             resource = this.kernelObjects.getByHandle(handle);
             if (resource) return { type: ResourceType.KERNEL_OBJECT, resource };
         } else if (handle >= 0x40000 && handle < 0x50000) {
@@ -764,7 +802,7 @@ export class SystemResourceProvider {
             handleToAddress: [...this.handleToAddress],
             handleToPrimaryAddress: [...this.handleToPrimaryAddress],
             surfacePtrs: [...this.handleToSurfacePtr],
-            counters: [this.nextComHandle, this.nextGdiHandle, this.nextKernelHandle, this.nextUserHandle, this.nextFileHandle],
+            counters: [this.nextComHandle, this.nextGdiHandle, this.nextKernelHandle, this.nextUserHandle, this.nextFileHandle, this.moreKernelHandle],
             freeCom: [...this.freeComHandles],
             freeUser: [...this.freeUserHandles],
             freeFile: [...this.freeFileHandles],
@@ -781,6 +819,8 @@ export class SystemResourceProvider {
         fill(this.comObjects, state.com);
         fill(this.gdiObjects, state.gdi);
         fill(this.kernelObjects, state.kernel);
+        this.kernelSlotsInUse.fill(0);
+        for (const [handle] of state.kernel) this.markKernelSlot(handle, true);
         fill(this.userObjects, state.user);
         fill(this.fileHandles, state.file);
         this.kernelObjectReferences = new WeakMap();
@@ -795,7 +835,8 @@ export class SystemResourceProvider {
         this.surfacePtrIndex.clear();
         this.handleToSurfacePtr.clear();
         for (const [handle, ptr] of state.surfacePtrs) this.registerSurfacePtr(handle, ptr);
-        [this.nextComHandle, this.nextGdiHandle, this.nextKernelHandle, this.nextUserHandle, this.nextFileHandle] = state.counters;
+        [this.nextComHandle, this.nextGdiHandle, this.nextKernelHandle, this.nextUserHandle, this.nextFileHandle,
+            this.moreKernelHandle = MORE_KERNEL_HANDLES_BASE] = state.counters;
         this.freeComHandles = [...state.freeCom];
         this.freeUserHandles = [...state.freeUser];
         this.freeFileHandles = [...state.freeFile];
@@ -837,6 +878,8 @@ export class SystemResourceProvider {
         this.nextKernelHandle = 0x30000;
         this.nextUserHandle   = 0x40000;
         this.nextFileHandle   = 0x50000;
+        this.moreKernelHandle = MORE_KERNEL_HANDLES_BASE;
+        this.kernelSlotsInUse.fill(0);
         this.freeComHandles   = [];
         this.freeUserHandles  = [];
         this.freeFileHandles  = [];
