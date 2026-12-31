@@ -17,10 +17,33 @@ export const dateFromUdate: ThunkImplementation = (_ctx, mem, [src, flags, dst])
     return 0;
 };
 
-export function formatDate(serial: number, mask: string): string | null {
+function calendarDate(serial: number): Date | null {
     if (!Number.isFinite(serial) || serial <= -657435 || serial >= 2958466) return null;
     const days = Math.trunc(serial);
     const date = new Date(Date.UTC(1899, 11, 30) + Math.round((days + Math.abs(serial - days)) * 86400) * 1000);
+    return date.getUTCFullYear() > 9999 ? null : date;
+}
+
+export const udateFromDate: ThunkImplementation = (_ctx, mem, [lo, hi, flags, dst]) => {
+    if (!isValidUserAddress(mem, dst, 18, "rw")) return 0x80070057;
+    if (flags !== 0) return 0x80004001;
+    const words = new DataView(new ArrayBuffer(8));
+    words.setUint32(0, lo, true);
+    words.setUint32(4, hi, true);
+    const date = calendarDate(words.getFloat64(0, true));
+    if (!date) return 0x80070057;
+    const year = date.getUTCFullYear();
+    const dayOfYear = 1 + Math.floor((date.getTime() - Date.UTC(year, 0, 1)) / 86400000);
+    const fields = [year, date.getUTCMonth() + 1, date.getUTCDay(), date.getUTCDate(),
+        date.getUTCHours(), date.getUTCMinutes(), date.getUTCSeconds(), 0, dayOfYear];
+    const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+    fields.forEach((value, i) => view.setUint16(dst + 2 * i, value, true));
+    return 0;
+};
+
+export function formatDate(serial: number, mask: string): string | null {
+    const date = calendarDate(serial);
+    if (!date) return null;
     const year = date.getUTCFullYear(), month = date.getUTCMonth() + 1, day = date.getUTCDate();
     const hour = date.getUTCHours(), minute = date.getUTCMinutes(), second = date.getUTCSeconds();
     const two = (n: number) => String(n).padStart(2, "0");
