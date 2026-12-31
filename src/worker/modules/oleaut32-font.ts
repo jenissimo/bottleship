@@ -204,7 +204,6 @@ export function automationFont(process: Process, allocate: ThunkImplementation) 
         methods["get_" + field] = (_ctx, m, [p, dst]) => {
             if (!output(m, dst, short ? 2 : 4)) return pointerError;
             const v = view(m);
-            m[p + 40] = 1;
             if (short) v.setInt16(dst, v.getInt16(p + offset, true), true);
             else v.setUint32(dst, field === "Bold" ? Number(v.getInt16(p + 16, true) >= 600) : v.getUint32(p + offset, true), true);
             return 0;

@@ -246,3 +246,15 @@ test("VariantChangeTypeEx reads both words of a referenced DATE including its fr
         expect(v.getFloat64(dst + 8, true)).toBe(45297.375);
     }
 });
+
+test("VarFormat without a mask keeps the fraction of a real number", () => {
+    const text = (type: number, value: number) => {
+        v.setUint16(src, type, true);
+        if (type === 4) v.setFloat32(src + 8, value, true);
+        else v.setFloat64(src + 8, value, true);
+        expect(call("VarFormat", src, 0, 1, 1, 0, dst)).toBe(0);
+        const p = v.getUint32(dst, true);
+        return new TextDecoder("utf-16le").decode(mem.slice(p, p + call("SysStringByteLen", p)));
+    };
+    expect([text(5, 1.5), text(5, -0.25), text(4, 0.1)]).toEqual(["1.5", "-0.25", "0.1"]);
+});

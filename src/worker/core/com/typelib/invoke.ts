@@ -30,6 +30,11 @@ export function invokeMember(ctx: X86Context, mem: Uint8Array, args: number[], e
         const p = array + --remaining * 16;
         let source = Mem.readUint16(p) ?? 0;
         if (arg.type === 0x400c) { values.push(p); continue; }
+        if (arg.type === 12) {
+            // A VARIANT by value takes any type, so nothing is converted.
+            for (let i = 0; i < 16; i += 4) values.push(Mem.readUint32(p + i) ?? 0);
+            continue;
+        }
         let addr = p + 8;
         if (source & 0x4000) {
             addr = Mem.readUint32(addr) ?? 0;
@@ -40,7 +45,6 @@ export function invokeMember(ctx: X86Context, mem: Uint8Array, args: number[], e
         if (source !== base && !([2,3,11,17,19].includes(base) && [2,3,11,17,19].includes(source))) return 0x80020005;
         const bits = source === 17 ? mem[addr] : [2,11].includes(source) ? Mem.readUint16(addr) ?? 0 : Mem.readUint32(addr) ?? 0;
         if (arg.type & 0x4000) values.push(addr);
-        else if (base === 12) for (let i = 0; i < 16; i += 4) values.push(Mem.readUint32(p + i) ?? 0);
         else if ([5,6,7].includes(base)) values.push(bits, Mem.readUint32(addr + 4) ?? 0);
         else if ([2,3,4,8,9,11,13,17,19].includes(base)) values.push(source === 2 || source === 11 ? bits << 16 >> 16 : source === 17 ? bits & 255 : bits);
         else return 0x80020008;

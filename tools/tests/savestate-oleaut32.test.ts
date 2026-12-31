@@ -390,3 +390,40 @@ test("MSFT imports resolve the external OLE_COLOR alias by GUID", () => {
     v.setUint32(436, 32, true);
     expect(type()).toBe(0);
 });
+
+import { invokeMember } from "../../src/worker/core/com/typelib/invoke";
+
+test("reading a StdFont property leaves the font clean, writing one makes it dirty", () => {
+    const b = boot();
+    writeGuidToMem(memory, 0x13200, "bef6e002-a874-101a-8bba-00aa00300cab");
+    expect(b.ole.exports.OleCreateFontIndirect!({}, memory, [0, 0x13200, 0x13300])).toBe(0);
+    const p = Mem.readUint32(0x13300)!;
+    const { get_Bold, get_Charset, put_Bold, QueryInterface } = b.handlers;
+    writeGuidToMem(memory, 0x13200, "00000109-0000-0000-c000-000000000046");
+    expect(QueryInterface!({}, memory, [p, 0x13200, 0x13304])).toBe(0);
+    const isDirty = () => b.handlers.IsDirty!({}, memory, [Mem.readUint32(0x13304)!]);
+    for (const get of [get_Bold, get_Charset]) expect(get!({}, memory, [p, 0x13400])).toBe(0);
+    expect(isDirty()).toBe(1);
+    expect(put_Bold!({}, memory, [p, 1])).toBe(0);
+    expect(isDirty()).toBe(0);
+});
+test("ITypeInfo::Invoke passes any value to a VARIANT parameter unchanged", () => {
+    boot();
+    const calls: number[][] = [];
+    const dispatcher = (system.process as unknown as { dispatcher: Record<string, unknown> }).dispatcher;
+    dispatcher.callbackManager = { invokeCallback: (_fn: number, args: number[]) => { calls.push(args); return { callbackId: 1 }; } };
+    const object = 0x14000, table = 0x14100, params = 0x14200, arg = 0x14300;
+    Mem.writeUint32(object, table);
+    Mem.writeUint32(table + 28, 0x15000);
+    Mem.writeUint32(params, arg);
+    Mem.writeUint32(params + 8, 1);
+    Mem.writeUint32(0x16000, 0x15100);
+    const entry = { name: "I", guid: "", kind: 4 as const,
+        methods: [{ id: 1, offset: 28, flags: 1, name: "M", args: [{ type: 12, flags: 1 }] }] };
+    for (const type of [3, 8]) {
+        Mem.writeUint32(arg, type);
+        Mem.writeUint32(arg + 8, 5);
+        invokeMember({ esp: 0x16000 } as never, memory, [0, object, 1, 1, params, 0, 0, 0], entry);
+        expect(calls.pop()).toEqual([object, type, 0, 5, 0]);
+    }
+});

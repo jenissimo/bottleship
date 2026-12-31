@@ -371,7 +371,13 @@ export class Oleaut32 implements IModule {
                 case VT_R4:
                 case VT_R8:
                     value = base === VT_R4 ? view.getFloat32(p, true) : view.getFloat64(p, true);
-                    if (!Number.isFinite(value) || Math.abs(value) > Number.MAX_SAFE_INTEGER) return 0x8002000a;
+                    if (!Number.isFinite(value)) return 0x8002000a;
+                    if (!mask) {
+                        // Without a mask the number keeps its fraction, to the precision of its type.
+                        const digits = base === VT_R4 ? 7 : 15;
+                        return putText(ctx, mem, dst, Number(value.toPrecision(digits)).toString().replace("e", "E"));
+                    }
+                    if (Math.abs(value) > Number.MAX_SAFE_INTEGER) return 0x8002000a;
                     value = Math.sign(value) * Math.round(Math.abs(value));
                     break;
                 default: return 0x80004001;
