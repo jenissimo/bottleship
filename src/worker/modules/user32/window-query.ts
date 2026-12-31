@@ -266,7 +266,10 @@ export function registerWindowQueryExports(exports: Record<string, ThunkImplemen
     exports['GetParent'] = (ctx, mem, args) => {
         const hWnd = args[0];
         const win = windows.get(hWnd);
-        const parent = win?.parent || 0;
+        // A regular overlapped window can have an owner (GW_OWNER).
+        // GetParent only exposes an owner for WS_POPUP.
+        if (!win || !(win.style & (0x40000000 /* WS_CHILD */ | 0x80000000 /* WS_POPUP */))) return 0;
+        const parent = win.parent || 0;
         // Don't return a parent handle whose window no longer exists. A child can
         // outlive its stored parent ref during teardown; returning a dead handle makes
         // callers that walk the parent chain (e.g. MFC CWnd::WalkPreTranslateTree →
