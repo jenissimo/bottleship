@@ -62,6 +62,11 @@ async function execute(code: Uint8Array, entry = START, expectedTranslations?: n
     } finally { machine.dispose(); }
 }
 
+/** As after the first code that the guest wrote itself. */
+function trackWrites(machine: BottleShipMachine) {
+    (machine as unknown as { activatePreciseFast(reason: string, address: number): boolean }).activatePreciseFast("test", 0);
+}
+
 function dword(code: Uint8Array, offset: number, value: number) {
     new DataView(code.buffer).setUint32(offset, value, true);
 }
@@ -135,6 +140,7 @@ async function withStackCode<T>(compiler: WwtCompiler, keep: boolean,
 test("a caller's stack write retires a returned trampoline and re-entry checks its bytes", async () => {
     const compiler = await WwtCompiler.fromBytes(await Bun.file(artifact).arrayBuffer(), "fast");
     const exercise = (keep: boolean) => withStackCode(compiler, keep, (machine, bytes, run, esp) => {
+        trackWrites(machine);
         const trampoline = STACK + 0x100, writer = START + PAGE;
         // Both sides push a value on the same page. The trampoline must survive its own push.
         bytes.set([0xb8, 40, 0, 0, 0, 0x50, 0x58, 0xc3], trampoline);
@@ -237,6 +243,7 @@ test("a read-only caller's pushes beside stack code are checked once, when that 
 test("retiring stack code still checks instructions rooted on the preceding page", async () => {
     const compiler = await WwtCompiler.fromBytes(await Bun.file(artifact).arrayBuffer(), "fast");
     await withStackCode(compiler, false, (machine, bytes, run) => {
+        trackWrites(machine);
         const trampoline = STACK + 0x100, neighbour = trampoline + 1, second = STACK + 0x200, entry = STACK - 2;
         bytes.set([0xc3, 0xb8, 7, 0, 0, 0, 0xc3], trampoline);
         bytes[second] = 0xc3;
@@ -278,6 +285,7 @@ test("WwtCpu host invalidation ends transient ownership even if the same bytes r
         });
         const core = new WwtCpu(machine, LIMIT, hooks, state);
         core.setCodePermissionReader(address => address === STACK);
+        trackWrites(machine);
         const trampoline = STACK + 0x100, esp = STACK + 0x800;
         core.mem8[trampoline] = 0xc3;
         const caller = Uint8Array.of(0xe8, 0, 0, 0, 0, 0x50, 0x58, 0xef, 0x90); // call; push eax; pop eax; out dx,eax
@@ -468,3 +476,57 @@ for (let top = 0; top < 8; ++top) {
         } finally { machine.dispose(); }
     });
 }
+
+/** `publish` puts a trampoline that returns 40 on the stack, and the read-only code at START makes it return 41. */
+async function withPublishedStackCode(exercise: (host: { machine: BottleShipMachine; bytes: Uint8Array; run: (entry: number) => number;
+    trampoline: number; publish: () => void; precise: () => boolean }) => void) {
+    const compiler = await WwtCompiler.fromBytes(await Bun.file(artifact).arrayBuffer(), "fast");
+    await withStackCode(compiler, false, (machine, bytes, run) => {
+        const trampoline = STACK + 0x100, page = STACK / PAGE;
+        const patch = Uint8Array.of(0xc6, 0x05, 0, 0, 0, 0, 41, 0xc3);
+        dword(patch, 2, trampoline + 1);
+        bytes.set(patch, START);
+        const publish = () => {
+            bytes.set([0xb8, 40, 0, 0, 0, 0xc3], trampoline);
+            machine.invalidateTranslationPages(page, page + 1, trampoline, trampoline + 6);
+            machine.registerTransientCode(trampoline, trampoline + 6);
+        };
+        exercise({ machine, bytes, run, trampoline, publish, precise: () => (machine as unknown as { preciseFast: boolean }).preciseFast });
+    }, true);
+}
+
+test("code that the host publishes on the stack does not turn on precise tracking", async () => {
+    await withPublishedStackCode(({ machine, run, trampoline, publish, precise }) => {
+        publish();
+        expect(run(trampoline)).toBe(40);
+        expect(machine.lookup(trampoline)).toBeGreaterThan(0);
+        machine.updateCodePermissions(STACK / PAGE, STACK / PAGE + 1);
+        expect(machine.lookup(trampoline)).toBe(0);
+        expect(run(trampoline)).toBe(40);
+        expect(machine.translationStats.relinked).toBe(1);
+        publish();
+        expect(run(trampoline)).toBe(40);
+        expect(precise()).toBe(false);
+    });
+});
+
+test("published stack code goes when the guest writes over it, and the guest's own code there is tracked", async () => {
+    await withPublishedStackCode(({ machine, run, trampoline, publish, precise }) => {
+        publish();
+        expect(run(trampoline)).toBe(40);
+        run(START);
+        expect(machine.lookup(trampoline)).toBe(0);
+        expect(precise()).toBe(false);
+        expect(run(trampoline)).toBe(41);
+        expect(precise()).toBe(true);
+    });
+});
+
+test("stack code beside a publication still turns on precise tracking", async () => {
+    await withPublishedStackCode(({ bytes, run, trampoline, publish, precise }) => {
+        publish();
+        bytes.set([0xb8, 7, 0, 0, 0, 0xc3], trampoline + 6);
+        expect(run(trampoline + 6)).toBe(7);
+        expect(precise()).toBe(true);
+    });
+});
