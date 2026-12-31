@@ -1298,6 +1298,7 @@ export function convertSurfaceToRGBACpu(
                     if (pixelOffset < 0 || pixelOffset + bytesPerPixel > mem.length) continue;
                     let pixelValue = 0;
                     if (bytesPerPixel === 2) pixelValue = (mem[pixelOffset] | (mem[pixelOffset + 1] << 8)) >>> 0;
+                    else if (bytesPerPixel === 3) pixelValue = mem[pixelOffset] | (mem[pixelOffset + 1] << 8) | (mem[pixelOffset + 2] << 16);
                     else if (bytesPerPixel === 4) pixelValue = (mem[pixelOffset] | (mem[pixelOffset + 1] << 8) | (mem[pixelOffset + 2] << 16) | (mem[pixelOffset + 3] << 24)) >>> 0;
                     else pixelValue = mem[pixelOffset];
                     const pixelM = (pixelValue & ckMask) >>> 0;
