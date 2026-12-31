@@ -384,7 +384,7 @@ export function registerWindowDrawingExports(exports: Record<string, ThunkImplem
         const DFC_BUTTON = 4, DFCS_BUTTONPUSH = 16, DFCS_PUSHED = 0x200, DFCS_ADJUSTRECT = 0x2000;
         if (type !== DFC_BUTTON || (state & 0xff) !== DFCS_BUTTONPUSH) return 1;
         const adjust = state & DFCS_ADJUSTRECT;
-        if (!rect || (rect >>> 0) > mem.byteLength - 16 || !isValidAddress(mem, rect, 16, adjust ? 'w' : 'r')) return 0;
+        if (!rect || (rect >>> 0) > mem.byteLength - 16 || !isValidAddress(mem, rect, 16, adjust ? 'rw' : 'r')) return 0;
         const gdi = System.getInstance().gdiContext;
         const dc = gdi.getDC(hdc);
         if (!dc) return 0;
