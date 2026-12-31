@@ -18,6 +18,8 @@ export interface DllRule {
     /** `covered`: our module if it has all that an image imports, else the file. */
     readonly use: "own" | "ours" | "covered";
     readonly why: string;
+    /** Not for a program in the root of a drive, where Windows programs never are. */
+    readonly notInRoot?: boolean;
     /** LoadLibrary must not find the file either. */
     readonly hidesFile?: boolean;
 }
@@ -34,23 +36,25 @@ export const DLL_RULES: readonly DllRule[] = [
     { names: /^(binkw32|smackw32|lgvid)$/, use: "ours", why: "a call decodes a whole frame, and the host does that faster", hidesFile: true },
     { names: /^d3dx9$/, use: "ours", why: "its shaders and textures go to our Direct3D", hidesFile: true },
 
-    // Of the program, and its own works in 19 of the 22 games tried. The others need ours: their bundles lack a
-    // configuration that Miles insists on, or bring plug-ins that it cannot load here yet.
-    { names: /^mss32$/, use: "ours", why: "a few programs do not run with their own yet" },
+    // Of the program, and its own works in 19 of the 22 games tried. Its usual address is taken here, and the patched
+    // file of GTA III runs nowhere else. The bundle of the Blade of Darkness demo lacks a sound setup that only ours
+    // does without. Re-Volt's beta crashes in its own.
+    { names: /^mss32$/, use: "ours", why: "a few programs do not run with their own" },
 
     // Of the program. Its file is the exact version, its state is in the memory of the program, and a call
     // stays in translated code: one into our module costs as much as thousands of instructions.
     { names: /^(msvcrt|msvc[rp][67]\d)d?$/, use: "own", why: "the C runtime that the program was made for" },
-    // Later runtimes go by coverage: System Shock 2 does not start with its own Visual C++ 9.
+    // Its _stat says that "C:" does not exist. A program in the root asks for that, and ours lets it pass.
+    { names: /^msvc[rp](?!140)\d{2,3}d?$/, use: "own", why: "the C runtime that the program was made for", notInRoot: true },
     { names: /^(openal32|wrap_oal|alut|a3d|cw3220)$/, use: "own", why: "it is the program's library and needs only Windows" },
 ];
 
 const UNKNOWN: DllRule = { names: /^/, use: "covered", why: "no rule: our module covers what is imported" };
 
-export function dllRule(pathOrName: string): DllRule {
+export function dllRule(pathOrName: string, inRoot = false): DllRule {
     const name = normalizeDllBaseName(pathOrName), module = resolveThunkedDllAlias(name);
     // A file goes by its own name: vcruntime140 is not msvcrt, although one module of ours stands for both.
-    return DLL_RULES.find(({ names, use }) => names.test(name) || (use === "ours" && names.test(module))) ?? UNKNOWN;
+    return DLL_RULES.find(({ names, use, notInRoot }) => !(inRoot && notInRoot) && names.test(name) || (use === "ours" && names.test(module))) ?? UNKNOWN;
 }
 
 /** The settings of a bundle. `dlls` is the current form, the lists are what older bundles have. */

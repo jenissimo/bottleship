@@ -1622,6 +1622,7 @@ export class PELoader {
             findDllPath: (n) => this.findDllPath(n, 0, searchDirectories),
             setting: (raw) => EmulatorConfig.getInstance().dllSetting(raw),
             loadsMods: (raw) => this.isModLoader(raw),
+            isInRoot: () => this.isProgramInRoot(),
             isLoaded: (raw) => !!this.moduleRegistry?.getByName(/\.[^.\\/]*$/.test(raw) ? raw : `${raw}.dll`),
             isUnderSystemDirectory: (p) => isUnderSystemDirectory(normalizeDllPathToken(p)),
             exportFacts: (thunked, f) => f.name !== undefined
@@ -1639,6 +1640,11 @@ export class PELoader {
 
     /** The DLLs of the program that load mods, by the name of the Windows DLL whose place they take. */
     private modLoaders: ReadonlySet<string> = new Set();
+
+    /** Is the folder of the program the root of a drive? */
+    isProgramInRoot(): boolean {
+        return /^[a-z]:\\?$/i.test(this.vfs?.programDir ?? "");
+    }
 
     isModLoader(dllName: string): boolean {
         return this.modLoaders.has(normalizeDllBaseName(dllName));

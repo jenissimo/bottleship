@@ -12,7 +12,8 @@ export class LoaderBindings {
     private readonly deps: ImportBindingDeps;
 
     /** `shipped` finds a file of the bundle by the name of a DLL without `.dll`, `settings` are those of its manifest. */
-    constructor(private readonly modules: Pick<ModuleExports, "declared" | "variables">, shipped: (name: string) => string | undefined, settings: DllSettings = {}, loadsMods: (name: string) => boolean = () => false) {
+    constructor(private readonly modules: Pick<ModuleExports, "declared" | "variables">, shipped: (name: string) => string | undefined, settings: DllSettings = {}, loadsMods: (name: string) => boolean = () => false,
+        inRoot = false) {
         const enabled = Logger.isGlobalEnabled();
         Logger.setGlobalEnabled(false);
         try {
@@ -28,6 +29,7 @@ export class LoaderBindings {
             findDllPath: name => shipped(name) ?? null,
             setting: name => dllSetting(settings, name),
             loadsMods,
+            isInRoot: () => inRoot,
             isUnderSystemDirectory: () => false,
             exportFacts: (dll, f) => f.name === undefined ? { argCount: registry.getArgCountByOrdinal(dll, f.ordinal!) } : {
                 callingConvention: registry.getCallingConvention(dll, f.name),

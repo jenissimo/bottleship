@@ -250,9 +250,10 @@ describe("a Visual C++ runtime beside the program", () => {
         expect(await late("hle")).toBe(true);
     });
 
-    it("does not change the rule for later runtimes", async () => {
-        const vc9 = buildPe({ "MSVCR90.dll": ["malloc"] });
-        expect((await boot(vc9, { msvcr90: MSVCRT_FILE })).bound(vc9, "MSVCR90.dll")).toBe(true);
+    it("goes for later ones too, but not for the family of vcruntime140, which programs bring in part", async () => {
+        const vc9 = buildPe({ "MSVCR90.dll": ["malloc"] }), vc14 = buildPe({ "VCRUNTIME140.dll": ["malloc"] });
+        expect((await boot(vc9, { msvcr90: MSVCRT_FILE })).bound(vc9, "MSVCR90.dll")).toBe(false);
+        expect((await boot(vc14, { vcruntime140: MSVCRT_FILE })).bound(vc14, "VCRUNTIME140.dll")).toBe(true);
     });
 });
 

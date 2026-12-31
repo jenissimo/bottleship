@@ -31,12 +31,14 @@ export interface ShippedDll {
 
 export interface BundleDlls {
     settings?: DllSettings;
+    /** The program is in the root of its drive. */
+    inRoot?: true;
     dlls: Record<string, ShippedDll>;
 }
 
-export function decide(modules: ModuleExports, settings: DllSettings | undefined, dll: string, { mods, imports = [] }: Omit<ShippedDll, "copy">) {
+export function decide(modules: ModuleExports, settings: DllSettings | undefined, dll: string, { mods, imports = [] }: Omit<ShippedDll, "copy">, inRoot = false) {
     const functions = imports.map((f): ImportFn => typeof f === "number" ? { ordinal: f } : { name: f });
-    const { isThunked, why } = new LoaderBindings(modules, name => name === dll ? dll : undefined, settings, () => mods === true).bind(`${dll}.dll`, functions);
+    const { isThunked, why } = new LoaderBindings(modules, name => name === dll ? dll : undefined, settings, () => mods === true, inRoot).bind(`${dll}.dll`, functions);
     return { copy: isThunked ? "ours" as const : "own" as const, why };
 }
 
@@ -75,13 +77,13 @@ async function shippedDlls(file: string, modules: ModuleExports): Promise<Bundle
         for (const image of linked) for (const dll of images.get(image)?.keys() ?? []) if (!crtRuntimeKind(dll)) linked.add(dll);
         const importsOf = (dll: string) => [...images].flatMap(([image, its]) =>
             crtRuntimeKind(dll) && !linked.has(image) ? [] : [...its.get(dll) ?? []]);
-        const dlls: Record<string, ShippedDll> = {};
+        const dlls: Record<string, ShippedDll> = {}, inRoot = !/[\\/]/.test(String(entrypoint).replace(/^rom[\\/]/, ""));
         for (const [dll, mods] of [...shipped].sort(([a], [b]) => a < b ? -1 : 1)) {
             const all = [...new Set(importsOf(dll))].sort((a, b) => String(a) < String(b) ? -1 : 1);
-            const facts = { ...(mods && { mods }), ...(dllRule(dll).use === "covered" && { imports: all }) };
-            dlls[dll] = { copy: decide(modules, settings, dll, facts).copy, ...facts };
+            const facts = { ...(mods && { mods }), ...(dllRule(dll, inRoot).use === "covered" && { imports: all }) };
+            dlls[dll] = { copy: decide(modules, settings, dll, facts, inRoot).copy, ...facts };
         }
-        return { ...(Object.values(settings).some(value => value !== undefined) && { settings }), dlls };
+        return { ...(Object.values(settings).some(value => value !== undefined) && { settings }), ...(inRoot && { inRoot }), dlls };
     } finally {
         closeSync(fd);
     }
@@ -105,7 +107,7 @@ if (import.meta.main) {
         try {
             const found = await shippedDlls(file, modules);
             if (Object.keys(found.dlls).length) kept[game] = found;
-            for (const [dll, facts] of Object.entries(found.dlls)) console.log(`${game}: ${dll} ${facts.copy} (${decide(modules, found.settings, dll, facts).why})`);
+            for (const [dll, facts] of Object.entries(found.dlls)) console.log(`${game}: ${dll} ${facts.copy} (${decide(modules, found.settings, dll, facts, found.inRoot).why})`);
         } catch (error) {
             console.error(`${game}: ${error}`);
         }
