@@ -135,3 +135,16 @@ describe("DirectSound primary buffer per device object", () => {
         }
     });
 });
+
+test("a mixer without a writable primary declines write-primary but accepts priority", () => {
+    const t = setup();
+    try {
+        const device = t.createDevice();
+        expect(t.call("idirectsound8_setcooperativelevel", device, 0x100, 4)).toBe(0x80004001);
+        for (const level of [1, 2, 3]) {
+            expect(t.call("idirectsound8_setcooperativelevel", device, 0x100, level)).toBe(DS_OK);
+        }
+    } finally {
+        t.restore();
+    }
+});
