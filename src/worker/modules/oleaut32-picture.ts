@@ -10,7 +10,7 @@ import { runGuestRoutine, type GuestRoutine } from "../core/thunking/guest-routi
 import { System } from "../core/system";
 import { readIconFile } from "../winapi/user32/icon-image";
 import { allocateComObject, freeComObject } from "../core/com/com-memory";
-import { installComVtable } from "../core/com/install-com-vtable";
+import { AutomationTables } from "./oleaut32-tables";
 
 const supported = (guid: string) => guid === "7bf80980-bf32-101a-8bbb-00aa00300cab" || guid === "00000000-0000-0000-c000-000000000046";
 
@@ -30,11 +30,10 @@ export function pictureIcon(bytes: Uint8Array, x: number, y: number) {
 const factories = new WeakMap<Process, ThunkImplementation>();
 export const standardPicture = (process: Process) => factories.get(process);
 
-export function automationPicture(process: Process) {
-    let vtable = 0;
+export function automationPicture(process: Process, tables = new AutomationTables()) {
     const methods: Record<string, ThunkImplementation> = {};
     const dispatch = propertyDispatch(process, "oleaut32_ipicturedisp", "7bf80981-bf32-101a-8bbb-00aa00300cab", methods,
-        [[0,"Handle",3],[2,"hPal",3],[3,"Type",2],[4,"Width",3],[5,"Height",3]]);
+        [[0,"Handle",3],[2,"hPal",3],[3,"Type",2],[4,"Width",3],[5,"Height",3]], tables);
     const refs = (p: number, diff: number) => {
         const count = (Mem.readUint32(p + 4) ?? 0) + diff;
         Mem.writeUint32(p + 4, count);
@@ -141,14 +140,15 @@ export function automationPicture(process: Process) {
             return hr;
         })(), cleanup, scope);
     };
+    const getVtable = tables.define(process, "oleaut32_ipicture", () => ({
+        moduleName: "oleaut32_ipicture", handlers: methods,
+        methods: Object.keys(methods).map((name, i) => {
+            const argCount = [3,1,1,2,2,2,2,2,11,2,2,4,2,2,1,4,2][i];
+            return {name, argCount, stackCleanupBytes: argCount * 4};
+        }),
+    }));
     function make(handle: number, type: number, width: number, height: number, own: number, run: number, guid: string, dst: number) {
-        vtable ||= installComVtable(process, {
-            moduleName: "oleaut32_ipicture", handlers: methods,
-            methods: Object.keys(methods).map((name, i) => {
-                const argCount = [3,1,1,2,2,2,2,2,11,2,2,4,2,2,1,4,2][i];
-                return {name, argCount, stackCleanupBytes: argCount * 4};
-            }),
-        })?.vtableAddr ?? 0;
+        const vtable = getVtable();
         if (!vtable) return 0x8007000e;
         const obj = allocateComObject(process.memory, process.getCurrentMemory(), vtable);
         if (!obj) return 0x8007000e;
