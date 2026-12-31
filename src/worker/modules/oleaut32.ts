@@ -244,9 +244,9 @@ export class Oleaut32 implements IModule {
             view.setUint32(dst, out, true);
             return S_OK;
         };
-        this.exports["VarBstrFromI2"] = (ctx, mem, a) => putText(ctx, mem, a[3] >>> 0, String((a[0] << 16) >> 16));
-        this.exports["VarBstrFromI4"] = (ctx, mem, a) => putText(ctx, mem, a[3] >>> 0, String(a[0] | 0));
-        this.exports["VarBstrFromUI1"] = (ctx, mem, a) => putText(ctx, mem, a[3] >>> 0, String(a[0] & 255));
+        this.exports["VarBstrFromI2"] = (ctx, mem, args) => putText(ctx, mem, args[3] >>> 0, String((args[0] << 16) >> 16));
+        this.exports["VarBstrFromI4"] = (ctx, mem, args) => putText(ctx, mem, args[3] >>> 0, String(args[0] | 0));
+        this.exports["VarBstrFromUI1"] = (ctx, mem, args) => putText(ctx, mem, args[3] >>> 0, String(args[0] & 255));
         const getText = (mem: Uint8Array, ptr: number) => {
             if (!ptr) return "";
             if (ptr < 4 || ptr > mem.length || !isValidAddress(mem, ptr - 4, 4, "r")) return null;
@@ -270,7 +270,8 @@ export class Oleaut32 implements IModule {
         };
         this.exports["VarParseNumFromStr"] = parseNumber;
         this.exports["VarNumFromParseNum"] = numberFromParse;
-        this.exports["VarFormat"] = (ctx, mem, [source, format, , , , result]) => {
+        this.exports["VarFormat"] = (ctx, mem, args) => {
+            const [source, format, , , , result] = args;
             const src = source >>> 0, fmt = format >>> 0, dst = result >>> 0;
             if (!src || !dst || src + 16 > mem.length || dst + 4 > mem.length ||
                 !isValidAddress(mem, src, 16, "r") || !isValidAddress(mem, dst, 4, "rw")) return E_INVALIDARG;
