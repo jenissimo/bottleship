@@ -530,7 +530,8 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
 
     exports['MessageBeep'] = () => 1;
 
-    const winHelp = (wide: boolean): ThunkImplementation => (_, mem, [, address, command]) => {
+    const winHelp = (wide: boolean): ThunkImplementation => (ctx, mem, args) => {
+        const [, address, command] = args;
         if (command === 2) {
             if (typeof self !== "undefined") self.postMessage({ type: "winhelp", topics: null });
             return 1;
