@@ -37,9 +37,6 @@ function componentValue(args: readonly number[], before: number, component: numb
  * Null when that cannot give what the commands give one by one.
  */
 export function prebakeDisplayList(commands: readonly GLListCommand[]): GLPrebakedItem[] | null {
-    // Another list can change every attribute.
-    if (commands.some(({ fn }) => fn === "glCallList" || fn === "glCallLists")) return null;
-
     const items: GLPrebakedItem[] = [];
     /** One vertex with the attributes that the list has set so far. */
     const vertex = new Float32Array(VERT_FLOATS);
@@ -86,7 +83,8 @@ export function prebakeDisplayList(commands: readonly GLListCommand[]): GLPrebak
             settle();
             from = i + 1;
             items.push({ kind: "cmd", ...command });
-            if (fn === "glPopAttrib") known = 0;
+            // Another list can change every attribute.
+            if (fn === "glPopAttrib" || fn === "glCallList" || fn === "glCallLists") known = 0;
             continue;
         }
         if (!attribute) return null;
