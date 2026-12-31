@@ -32,6 +32,7 @@ const VT_BSTR = 8;
 const VT_BOOL = 11;
 const VT_UI1 = 17;
 const VT_UI4 = 19;
+const VT_ARRAY = 0x2000;
 const VT_BYREF = 0x4000;
 const VT_TYPEMASK = 0x0fff;
 
