@@ -100,7 +100,7 @@ function bindingDeps(w: World): ImportBindingDeps {
     return {
         hasThunkedModule: (n) => n in HLE,
         findDllPath: (n) => (n.toLowerCase() in w.files ? `C:\\GAME\\${n}.dll` : null),
-        appDirRule: () => null,
+        setting: () => undefined,
         isUnderSystemDirectory: () => false,
         exportFacts: (thunked, f) => (f.name && HLE[thunked]?.includes(f.name)
             ? { callingConvention: "cdecl", argCount: 1 } : {}),
@@ -166,12 +166,12 @@ describe("planProcessCrt: one CRT for the whole process", () => {
         expect(bound(engine, "MSVCRT.dll")).toBe(false);
     });
 
-    it("all importers covered keeps HLE for all, even with a shipped msvcrt.dll", async () => {
+    it("a shipped msvcrt.dll serves all importers, although HLE covers them", async () => {
         const coveredEngine = buildPe({ "MSVCRT.dll": ["fopen", "_mbscmp"] }, true);
         const { choices, bound } = await boot(exe, { engine: coveredEngine, msvcrt: MSVCRT_FILE });
-        expect(choices.get("msvcrt")).toBe("hle");
-        expect(bound(exe, "MSVCRT.dll")).toBe(true);
-        expect(bound(coveredEngine, "MSVCRT.dll")).toBe(true);
+        expect(choices.get("msvcrt")).toBe("native");
+        expect(bound(exe, "MSVCRT.dll")).toBe(false);
+        expect(bound(coveredEngine, "MSVCRT.dll")).toBe(false);
     });
 
     it("no shipped CRT: HLE for all, and a warning naming what HLE does not cover", async () => {
@@ -226,7 +226,7 @@ describe("planProcessCrt: one CRT for the whole process", () => {
     });
 });
 
-describe("a Visual C++ 7.x runtime beside the program", () => {
+describe("a Visual C++ runtime beside the program", () => {
     const exe = buildPe({ "MSVCR71.dll": ["malloc", "free"] });
 
     it("is used although HLE covers every import", async () => {
@@ -259,7 +259,7 @@ describe("a Visual C++ 7.x runtime beside the program", () => {
 describe("processCrtBinding: late modules follow the decision", () => {
     it("a LoadLibrary'd module with uncovered imports stays on the HLE the process chose", async () => {
         const exe = buildPe({ "MSVCRT.dll": ["malloc"] });
-        const { bindDeps, w } = await boot(exe, { msvcrt: MSVCRT_FILE });
+        const { bindDeps, w } = await boot(exe, { msvcrt: MSVCRT_FILE }, "hle");
         expect(processCrtBinding.choiceFor("msvcrt.dll")).toBe("hle");
         const late = resolveImportBinding("MSVCRT.dll", [{ name: "_ismbcalpha" }], bindDeps);
         expect(late.isThunked).toBe(true);

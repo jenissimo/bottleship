@@ -118,6 +118,7 @@ payload and `--reg-install` is an intentional registry override; keep them consi
 unless the installer requires otherwise. Registry seeds are still generated from Inno/GOG
 metadata; literal paths in that metadata are not guessed or rewritten.
 
-Local wrapper DLLs remain an explicit compatibility choice, never an automatic policy.
+Local wrapper DLLs remain an explicit compatibility choice, except for one that loads mods
+(see [The game's own DLLs](bundles.md#the-games-own-dlls)).
 For example, `--app-dir-dlls ddraw.dll` asks the loader to use that copy from
 the executable's directory. It does not alter their bytes or enable every native DLL.

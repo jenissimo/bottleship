@@ -33,7 +33,7 @@ import { SILENT_STUBS } from '../core/diagnostics/api-census';
 import { REFERENCE_ARG_COUNTS } from '../reference-argcounts.generated';
 import type { FunctionDescriptor } from '../api/types';
 import { resolveThunkedDllAlias } from '../core/dll-aliases';
-import { EMU_NATIVE_VIDEO_DLLS, VIDEO_DLL_NAMES } from '../core/cpu/emulator-config';
+import { dllRule } from '../core/dll-policy';
 import { deriveStackCleanupFromMangledName } from '../core/thunking/msvc-mangling';
 
 /**
@@ -886,17 +886,14 @@ export class ApiCoverageIndex {
      * DLLs the loader refuses to map natively NO MATTER WHAT the bundle ships — the HLE
      * module always wins. Distinct from the coverage-based fallback: `loadDll` returns
      * null for these before any import is examined, so a shipped copy is dead weight.
-     *   - VIDEO_DLL_NAMES while EMU_NATIVE_VIDEO_DLLS is false (smackw32, binkw32)
-     *   - every versioned d3dx9 redist
+     *   - those that a rule of dll-policy.ts hides (the video decoders, d3dx9)
      *   - DLL_FORCE_STUB (ifc2x force-feedback, mscoree)
      * Missing this reads a shipped smackw32.dll as "the guest's own decoder runs", which
      * points a video bug at exactly the wrong layer.
      */
     isAlwaysHle(dllName: string): boolean {
         const base = this.canonicalModule(dllName);
-        if (!EMU_NATIVE_VIDEO_DLLS && VIDEO_DLL_NAMES.has(base)) return true;
-        if (base === 'd3dx9') return true;
-        return FORCE_STUB_DLLS.has(base);
+        return dllRule(base).hidesFile || FORCE_STUB_DLLS.has(base);
     }
 
     getModule(dllName: string): ModuleCoverage | undefined {

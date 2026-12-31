@@ -10,14 +10,13 @@ import { Logger, LogCategory } from './logger';
 import { ModuleRegistry, LoadedPEModule } from './module-registry';
 import type { AddressSpace, RegionEntry } from './memory/address-space';
 import { VirtualFileSystem } from '../runtime/filesystem/vfs';
-import { EMU_NATIVE_VIDEO_DLLS, VIDEO_DLL_NAMES } from './cpu/emulator-config';
 import { hypercallDataManager } from './cpu/hypercall-data';
 import { libHleManager } from './hle-lib/lib-hle-manager';
 import { hookRegistry } from './hooks';
 import { runNativeModulePatchers } from '../modules/native-patchers';
 import { savestatesEnabled } from '../savestate/participant';
 import { sha256HexSync } from '../savestate/sha256';
-import { findDllRule, normalizeDllPathToken } from './dll-rules';
+import { normalizeDllPathToken } from './dll-rules';
 import { isUnderSystemDirectory, isWithheldDll } from './hle-system-catalog';
 import { EmulatorConfig } from './emulator-config-manager';
 import { installCw3220Stdio } from '../modules/cw3220/cw3220-stdio';
@@ -37,9 +36,11 @@ import { loadDiagnostics } from './diagnostics/load-diagnostics';
 import { writeGuestCode, invalidateGuestCode } from './memory/guest-code';
 import { markGuestPagesDirty, zeroGuestRange } from './memory/guest-page-dirty';
 import {
-    resolveImportBinding, isD3dx9VersionedDll, trapsUnknownImport, bindTimeCallingConvention, uncoveredHleImports,
+    resolveImportBinding, trapsUnknownImport, bindTimeCallingConvention, uncoveredHleImports,
     type ImportBindingDeps, type ImportFn,
 } from './pe-import-binding';
+import { dllChoices, dllRule, loadsMods, WRAPPED_DLLS } from './dll-policy';
+import { readPeVersionString } from './pe-version';
 import { planProcessCrt, processCrtBinding, type CrtScanImport } from './crt-binding';
 import { parsePeImports, readPeSymbolName } from '@bottleship/formats/pe';
 import { applyBaseRelocations } from './pe-relocations';
@@ -744,6 +745,7 @@ export class PELoader {
         await this.bindManifest(readManifestFromModule(this.memory, baseAddress)
             ?? (this.vfs && await readManifestBeside(this.vfs, exePath)), exePath);
         // One C runtime for the whole process, decided before the first import is bound.
+        await this.findModLoaders();
         await this.planProcessCrtBinding(system.executableName || 'exe', peData);
         if (importDirRVA !== 0) {
             await this.processImports(baseAddress, importDirRVA, sizeOfImage);
@@ -882,17 +884,9 @@ export class PELoader {
 
         const dllNameLower = dllName.toLowerCase().replace(/\.dll$/, '');
 
-        // Explicit app-directory rules override video HLE only for a shipped copy;
-        // a rule alone must not select a DLL from a system directory.
-        if (!EMU_NATIVE_VIDEO_DLLS && VIDEO_DLL_NAMES.has(dllNameLower)
-            && findDllRule(EmulatorConfig.getInstance().appDirDlls, dllName) === null) {
-            Logger.log(LogCategory.SYSTEM, `[PE] Skipping native load of "${dllName}" — HLE stubs active`);
-            return { kind: "none" }; // IAT will be resolved to HLE thunk stubs
-        }
-
-        // D3DX9 versioned redist DLLs (d3dx9_24 … d3dx9_43) — always HLE via canonical d3dx9 module.
-        if (isD3dx9VersionedDll(dllNameLower)) {
-            Logger.log(LogCategory.SYSTEM, `[PE] Skipping native load of "${dllName}" — d3dx9 HLE active`);
+        const hidden = dllRule(dllNameLower).hidesFile;
+        if (hidden && EmulatorConfig.getInstance().dllSetting(dllName) !== "own") {
+            Logger.log(LogCategory.SYSTEM, `[PE] "${dllName}" is not loaded: our module stands for it`);
             return { kind: "none" };
         }
 
@@ -913,8 +907,7 @@ export class PELoader {
         // Find DLL in VFS
         const dllPath = this.findDllPath(dllNameLower, loadFlags, searchDirectories);
         if (!dllPath) return { kind: "none" };
-        if (!EMU_NATIVE_VIDEO_DLLS && VIDEO_DLL_NAMES.has(dllNameLower)
-            && isUnderSystemDirectory(normalizeDllPathToken(dllPath))) {
+        if (hidden && isUnderSystemDirectory(normalizeDllPathToken(dllPath))) {
             return { kind: "none" };
         }
         return { kind: "path", path: dllPath, nameLower: dllNameLower };
@@ -1627,7 +1620,9 @@ export class PELoader {
         return {
             hasThunkedModule: (n) => this.apiRegistry.hasModule(n) && !isWithheldDll(n),
             findDllPath: (n) => this.findDllPath(n, 0, searchDirectories),
-            appDirRule: (raw) => findDllRule(EmulatorConfig.getInstance().appDirDlls, raw),
+            setting: (raw) => EmulatorConfig.getInstance().dllSetting(raw),
+            loadsMods: (raw) => this.isModLoader(raw),
+            isLoaded: (raw) => !!this.moduleRegistry?.getByName(/\.[^.\\/]*$/.test(raw) ? raw : `${raw}.dll`),
             isUnderSystemDirectory: (p) => isUnderSystemDirectory(normalizeDllPathToken(p)),
             exportFacts: (thunked, f) => f.name !== undefined
                 ? {
@@ -1640,6 +1635,35 @@ export class PELoader {
             log: quiet ? () => {} : (m) => Logger.log(LogCategory.SYSTEM, m),
             warn: quiet ? () => {} : (m) => Logger.warn(LogCategory.SYSTEM, m),
         };
+    }
+
+    /** The DLLs of the program that load mods, by the name of the Windows DLL whose place they take. */
+    private modLoaders: ReadonlySet<string> = new Set();
+
+    isModLoader(dllName: string): boolean {
+        return this.modLoaders.has(normalizeDllBaseName(dllName));
+    }
+
+    /** Reads the files, which the binding of an import or a LoadLibrary cannot wait for. */
+    private async findModLoaders(): Promise<void> {
+        const found = new Set<string>();
+        this.modLoaders = found;
+        if (!this.vfs) return;
+        for (const name of WRAPPED_DLLS) {
+            const path = this.findDllPath(name, 0, this.getDllSearchDirectories());
+            if (path === null || isUnderSystemDirectory(normalizeDllPathToken(path))) continue;
+            try {
+                const handle = await this.vfs.open(path, 0x80000000, 3);
+                if (!handle) continue;
+                const image = await this.vfs.read(handle, this.vfs.getFileSize(path));
+                const description = readPeVersionString(image, "FileDescription");
+                const mods = loadsMods(description, readPeVersionString(image, "ProductName"));
+                if (mods) found.add(name);
+                Logger.log(LogCategory.SYSTEM, `[PE] ${path} (${description ?? "no description"}) ${mods ? "loads mods" : "takes the place of a Windows DLL"}`);
+            } catch (e) {
+                Logger.warn(LogCategory.SYSTEM, `[PE] ${path} cannot be read: ${e}`);
+            }
+        }
     }
 
     /**
@@ -1735,10 +1759,11 @@ export class PELoader {
             const functions = this.parseImportTable(baseAddress, iltRVA || iatRVA, sizeOfImage);
             await this.nameOrdinalImportsFromShippedDll(dllNameRaw, functions, searchDirectories);
 
-            const { dllName, aliasTarget, isThunked } = resolveImportBinding(dllNameRaw, functions, {
+            const { dllName, aliasTarget, isThunked, why } = resolveImportBinding(dllNameRaw, functions, {
                 ...this.importBindingDeps(searchDirectories),
                 processCrtChoice: (raw) => processCrtBinding.choiceFor(raw),
             });
+            if (this.apiRegistry.hasModule(resolveThunkedDllAlias(dllNameRaw))) dllChoices.note(dllNameRaw, isThunked ? 'ours' : 'own', why);
             const crtChoice = processCrtBinding.choiceFor(dllNameRaw);
             if (crtChoice !== undefined &&
                 resolveImportBinding(dllNameRaw, functions, this.importBindingDeps(searchDirectories, true)).isThunked !== isThunked) {

@@ -209,6 +209,37 @@ play for a while before you write `2` into the bundle of another one.
 if the game breaks. In the browser the same setting is **Processors** in the import wizard and in
 the settings of a library game.
 
+### The game's own DLLs
+
+A game often brings DLLs that the emulator has a module for. [dll-policy.ts](../src/worker/core/dll-policy.ts)
+says which one it gets, and why. What decides is whose library it is:
+
+| The DLL | The game gets |
+| --- | --- |
+| is part of Windows or needs a driver: `ddraw`, `d3d9`, `dsound`, `winmm` | the emulator's. A copy beside the game is a wrapper for the graphics cards of today, which is not needed here |
+| loads mods (an ASI loader), whatever its name | its own |
+| is the game's library: `msvcrt`, `msvcr71`, `msvcp60`, OpenAL, A3D | its own |
+| decodes video, or is `d3dx9` | the emulator's, which is faster |
+| is Miles (`mss32`) | the emulator's, because a few games do not run with their own yet |
+| has no rule | the emulator's if it has all that the game imports, else its own |
+
+Another choice goes into the bundle: `own`, `ours` for the emulator's, or `absent`. The names can have wildcards.
+
+```sh
+bun tools/make-wgb.ts game-dir game.wgb --dll "mss32=own,ddraw=ours"
+bun tools/wgb.ts patch-manifest game.wgb emulator.dlls '{"mss32":"own"}'
+```
+
+`appDirDlls` (each is `own`) and `disabledDlls` (each is `absent`) of older bundles still work, and `crt` chooses for the C runtime as
+a whole. `report().dllChoices` lists what a running game got. This plays games with another copy, without a change to the bundle:
+
+```sh
+bun tools/harness/regression/library-smoke.ts http://localhost:5174 out --dll mss32=own game.wgb
+```
+
+`tools/dll-decisions.json` holds what each game of our library gets. If its test fails, a change moved a game to another copy:
+play that game before you write the file again with `bun tools/dll-decisions.ts <library> --write`.
+
 ### Shaders built ahead
 
 A Direct3D 8 or 9 game says which shaders it needs at the draw that needs them, and compiling them

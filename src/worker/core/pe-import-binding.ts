@@ -6,34 +6,10 @@
  * surfaces as an illegal instruction or a silent zero return somewhere else entirely.
  */
 
-import { EMU_NATIVE_VIDEO_DLLS, VIDEO_DLL_NAMES } from './cpu/emulator-config';
-import { normalizeDllBaseName, resolveThunkedDllAlias } from './dll-aliases';
+import { resolveThunkedDllAlias } from './dll-aliases';
+import { dllRule, type DllSetting } from './dll-policy';
 import { deriveStackCleanupFromMangledName } from './thunking/msvc-mangling';
 import type { CrtChoice } from './crt-binding';
-
-/**
- * DLLs whose implementation IS the emulator. The "registry cannot cover these imports, but
- * a real file exists in the VFS — load it natively" fallback must never reach them: a real
- * kernel32/ntdll/user32 expects an NT kernel underneath (syscalls, PEB/TEB internals, a
- * real GDI driver) and there is none, so satisfying the import from a shipped copy trades
- * a handful of missing exports for a certain, unexplainable death. A bundle that happens
- * to ship one of these (installers routinely do) must stay thunked; unknown imports keep
- * their trap stubs, which fail one call loudly instead of the whole process silently.
- */
-export const HLE_ONLY_DLLS = new Set<string>([
-    'kernel32', 'kernelbase', 'ntdll', 'user32', 'gdi32', 'advapi32',
-    'ddraw', 'd3d8', 'd3d9', 'dsound', 'dinput', 'dinput8', 'opengl32', 'glide2x', 'glide3x',
-]);
-
-export function isD3dx9VersionedDll(dllNameLower: string): boolean {
-    return resolveThunkedDllAlias(normalizeDllBaseName(dllNameLower)) === 'd3dx9';
-}
-
-/**
- * The Visual C++ 7.x runtimes. Windows has no copy of its own, so a program brings one and
- * runs with that. Later ones come from WinSxS or an installer, msvcrt.dll from Windows.
- */
-const APP_LOCAL_CRT = /^msvc[rp]7[01]$/;
 
 export interface ImportFn { name?: string; ordinal?: number }
 
@@ -65,8 +41,12 @@ export interface ImportBindingDeps {
     hasThunkedModule(name: string): boolean;
     /** The real file's stored path, or null. Probed under the name the IMAGE asked for. */
     findDllPath(name: string): string | null;
-    /** The matching manifest.appDirDlls rule for the raw import name, or null. */
-    appDirRule(dllNameRaw: string): string | null;
+    /** What the bundle asks for under the raw import name. */
+    setting(dllNameRaw: string): DllSetting | undefined;
+    /** Has the program loaded a file of its own under this name, from whatever folder? */
+    isLoaded?(dllNameRaw: string): boolean;
+    /** Is the program's file one that loads mods? */
+    loadsMods?(dllNameRaw: string): boolean;
     /** Would that path resolve to our own synthetic system directory rather than the game's? */
     isUnderSystemDirectory(path: string): boolean;
     exportFacts(thunkedName: string, f: ImportFn): ExportFacts;
@@ -84,6 +64,8 @@ export interface ImportBinding {
     dllName: string;
     aliasTarget: string | null;
     isThunked: boolean;
+    /** Why it is this one. */
+    why: string;
 }
 
 /**
@@ -117,7 +99,7 @@ export function uncoveredHleImports(
 ): ImportFn[] {
     const before = dllNameRaw.toLowerCase().replace(/\.dll$/i, '');
     const name = resolveThunkedDllAlias(before);
-    if (!deps.hasThunkedModule(name) || HLE_ONLY_DLLS.has(name) || isD3dx9VersionedDll(name)) return [];
+    if (!deps.hasThunkedModule(name) || dllRule(name).use === 'ours') return [];
     return functions.filter(f => !coversImport(name, f, name !== before, deps));
 }
 
@@ -127,87 +109,46 @@ export function resolveImportBinding(
     deps: ImportBindingDeps,
 ): ImportBinding {
     const dllNameBeforeAlias = dllNameRaw.toLowerCase().replace(/\.dll$/i, '');
-    let dllName = resolveThunkedDllAlias(dllNameBeforeAlias);
-    let aliasTarget = dllName !== dllNameBeforeAlias ? dllName : null;
+    const dllName = resolveThunkedDllAlias(dllNameBeforeAlias);
+    const aliasTarget = dllName !== dllNameBeforeAlias ? dllName : null;
     if (aliasTarget) {
         deps.log(`[PE] DLL alias: ${dllNameRaw} → ${aliasTarget} (using thunked implementation)`);
     }
 
-    // Video DLLs are excluded when native loading is enabled — they fall through to VFS.
-    let isThunked = deps.hasThunkedModule(dllName) &&
-        !(EMU_NATIVE_VIDEO_DLLS && VIDEO_DLL_NAMES.has(dllName));
+    const ours = (why: string): ImportBinding => ({ dllName, aliasTarget, isThunked: true, why });
+    // Under the name the image asked for: an alias would look for another file.
+    const own = (why: string): ImportBinding => {
+        deps.log(`[PE] ${dllNameRaw} -> the program's own ${shippedPath} (${why})`);
+        return { dllName: dllNameBeforeAlias, aliasTarget: null, isThunked: false, why };
+    };
+    if (!deps.hasThunkedModule(dllName)) return { dllName, aliasTarget, isThunked: false, why: 'we have no module' };
+    const shippedPath = deps.findDllPath(dllNameBeforeAlias);
+    // As on Windows. The search order alone does not find what came by a full path.
+    if (deps.isLoaded?.(dllNameRaw)) return own('it is loaded already');
+    if (shippedPath === null) return ours('the program ships none');
 
-    // manifest.appDirDlls: the game ships its own copy of this DLL next to the exe, and
-    // Windows' search order binds to THAT — it is a wrapper/proxy (ASI loader, Glide or ddraw
-    // shim) whose whole purpose is to run first. Checked before the coverage rule below and
-    // outside its exclusions, because the DLLs games wrap are exactly the video ones that rule
-    // skips. A rule with no file on disk stays thunked: metadata must not be able to turn an
-    // import into an unbound one.
-    if (isThunked && deps.appDirRule(dllNameRaw) !== null) {
-        const appDirPath = deps.findDllPath(dllNameBeforeAlias);
-        if (appDirPath && !deps.isUnderSystemDirectory(appDirPath)) {
-            deps.log(`[PE] "${dllNameRaw}" -> the game's own ${appDirPath} (manifest.appDirDlls), not the HLE module`);
-            isThunked = false;
-            // An explicit app-directory rule selects the actual requested image.
-            // Keeping an HLE alias here would try loading a different filename.
-            dllName = dllNameBeforeAlias;
-            aliasTarget = null;
-        }
+    // A rule or a setting is about the program's file. A copy in the system directory can be our own presence there.
+    const beside = !deps.isUnderSystemDirectory(shippedPath), setting = deps.setting(dllNameRaw);
+    if (setting === 'own' && beside) return own('asked for by the bundle');
+    if (setting === 'ours') return ours('asked for by the bundle');
+    if (beside && deps.loadsMods?.(dllNameRaw)) return own('it loads mods');
+    const rule = dllRule(dllNameRaw);
+    if (rule.use === 'ours') return ours(rule.why);
+
+    const uncovered = functions.filter(f => !coversImport(dllName, f, aliasTarget !== null, deps));
+    const names = `${uncovered.slice(0, 5).map(f => f.name ?? `ord_${f.ordinal}`).join(', ')}${uncovered.length > 5 ? ', …' : ''}`;
+    const lacks = `our module lacks ${uncovered.length} of ${functions.length} imports: ${names}`;
+    // One C runtime per process (crt-binding.ts): two importers must not end up on two of them.
+    const processChoice = deps.processCrtChoice?.(dllNameRaw);
+    if (processChoice === 'native') return own('the C runtime of the process');
+    if (processChoice === 'hle') {
+        if (uncovered.length > 0) deps.warn(`[PE] ${dllNameRaw}: ${lacks}, but the process binds this CRT to HLE`);
+        return ours('the C runtime of the process');
     }
-
-    // A thunked module must cover every requested import — stdcall stubs need argCount or
-    // stackCleanupBytes, and generateStubDll throws otherwise. A registry module name can
-    // collide with an unrelated real DLL a game ships (same filename, different library).
-    //
-    // An ALIAS is our substitute for a DLL the app does not ship (msvcp71 -> msvcp90, an
-    // api-set -> msvcrt), so it must not outrank the file the app DOES ship: Windows binds
-    // `MSVCP71.dll` to the copy next to the exe, and our substitute answering for it with trap
-    // stubs turns "we do not implement this export" into an illegal instruction inside a static
-    // constructor. Probe under the name the image asked for, and drop the alias when that file
-    // takes over. DLLs the native loader refuses (HLE-only, video, d3dx9) stay thunked.
-    if (isThunked &&
-        !HLE_ONLY_DLLS.has(dllName) &&
-        !(!EMU_NATIVE_VIDEO_DLLS && VIDEO_DLL_NAMES.has(dllName)) &&
-        !isD3dx9VersionedDll(dllName)) {
-        const uncovered = functions.filter(f => !coversImport(dllName, f, aliasTarget !== null, deps));
-        const names = uncovered.slice(0, 5).map(f => f.name ?? `ord_${f.ordinal}`).join(', ');
-        // One C runtime per process (crt-binding.ts): the process decision outranks this
-        // module's own coverage, in both directions, so no two importers end up on two CRTs.
-        const processChoice = deps.processCrtChoice?.(dllNameRaw);
-        const shippedPath = deps.findDllPath(dllNameBeforeAlias);
-        const appLocal = APP_LOCAL_CRT.test(dllNameBeforeAlias) && shippedPath !== null && !deps.isUnderSystemDirectory(shippedPath);
-        if (processChoice === 'native' && shippedPath !== null) {
-            if (uncovered.length === 0) {
-                deps.log(`[PE] ${dllNameRaw}: HLE covers every import, but the process binds this CRT ` +
-                    `to the shipped DLL — following it`);
-            }
-            isThunked = false;
-            dllName = dllNameBeforeAlias;
-            aliasTarget = null;
-        } else if (processChoice === 'hle') {
-            if (uncovered.length > 0 && shippedPath !== null) {
-                deps.warn(
-                    `[PE] ${dllNameRaw}: HLE does not cover ${uncovered.length}/${functions.length} imports ` +
-                    `(${names}${uncovered.length > 5 ? ', …' : ''}), but the process binds this CRT to HLE — ` +
-                    `following it rather than loading a second C runtime`);
-            }
-        } else if (appLocal) {
-            deps.log(`[PE] ${dllNameRaw} -> the program's own ${shippedPath}`);
-            isThunked = false;
-            dllName = dllNameBeforeAlias;
-            aliasTarget = null;
-        } else if (uncovered.length > 0 && shippedPath !== null) {
-            deps.warn(
-                `[PE] Thunked module "${dllName}" cannot cover ${uncovered.length}/${functions.length} ` +
-                `imports of ${dllNameRaw} (${names}${uncovered.length > 5 ? ', …' : ''}); ` +
-                `real DLL exists in VFS — loading natively instead of thunking`);
-            isThunked = false;
-            dllName = dllNameBeforeAlias;
-            aliasTarget = null;
-        }
-    }
-
-    return { dllName, aliasTarget, isThunked };
+    if (rule.use === 'own' && beside) return own(rule.why);
+    if (uncovered.length === 0) return ours(rule.why);
+    deps.warn(`[PE] ${dllNameRaw}: ${lacks}`);
+    return own(lacks);
 }
 
 const CRT_DLL = /^(msvcrt(d|20|40)?|msvcr\d+d?|ucrtbased?|crtdll|api-ms-win-crt-[a-z0-9-]+)$/;

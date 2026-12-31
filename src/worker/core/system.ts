@@ -27,6 +27,7 @@ import { memoryEventBuffer } from "./memory/memory-event-buffer";
 import { faultRecorder, unhandledFaultReason } from "./memory/fault-recorder";
 import { loadDiagnostics } from "./diagnostics/load-diagnostics";
 import { processCrtBinding } from "./crt-binding";
+import { dllChoices } from './dll-policy';
 import { serializeCpu } from "../harness/serialize";
 import { buildHarnessReport, type HarnessReport } from "../harness/build-report";
 import { frameProfiler } from "./frame-profiler";
@@ -476,6 +477,7 @@ export class System {
 
         add('load-diagnostics', 'subsystems', () => loadDiagnostics.reset());
         add('crt-binding', 'subsystems', () => processCrtBinding.reset());
+        add('dll-choices', 'subsystems', () => dllChoices.reset());
         add('window-manager', 'subsystems', () => this.windowManager.reset());
         add('gdi', 'subsystems', () => this.gdiContext.reset());
         add('input', 'subsystems', () => this.inputManager.reset());
