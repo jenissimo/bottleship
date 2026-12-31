@@ -319,9 +319,6 @@ const PS_ORDER_CW = [0, 1, 3, 0, 3, 2] as const;
 // face, so point sprites stay visible under ANY cull mode (D3D never back-face-culls points).
 const PS_ORDER_CCW = [0, 3, 1, 0, 2, 3] as const;
 
-/** Cap on the blank-check scan; textures above it are sampled with a stride. */
-const BLANK_SCAN_BUDGET = 256 * 1024;
-
 /**
  * True while a surface's pixel memory is still entirely zero — nothing has written it
  * since CreateSurface handed out zeroed pages. The direct measurement behind the
@@ -334,8 +331,19 @@ function surfacePixelsAreBlank(state: DirectDrawSurfaceState, mem: Uint8Array | 
     const pitch = state.pitch && state.pitch >= rowBytes ? state.pitch : rowBytes;
     const bytes = Math.min(pitch * state.height, mem.length - state.surfacePtr);
     if (bytes <= 0) return true;
-    const stride = bytes > BLANK_SCAN_BUDGET ? Math.ceil(bytes / BLANK_SCAN_BUDGET) : 1;
-    for (let i = 0; i < bytes; i += stride) {
+    const start = mem.byteOffset + state.surfacePtr;
+    const prefix = Math.min(bytes, -start & 3);
+    for (let i = 0; i < prefix; i++) {
+        if (mem[state.surfacePtr + i] !== 0) return false;
+    }
+    const count = Math.floor((bytes - prefix) / 4);
+    if (count > 0) {
+        const words = new Uint32Array(mem.buffer, start + prefix, count);
+        for (let i = 0; i < count; i++) {
+            if (words[i] !== 0) return false;
+        }
+    }
+    for (let i = prefix + count * 4; i < bytes; i++) {
         if (mem[state.surfacePtr + i] !== 0) return false;
     }
     return true;
