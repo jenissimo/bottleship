@@ -158,7 +158,8 @@ const DIDFT_POV = 0x00000010;
 const DIPH_DEVICE = 0;
 const DIPH_BYOFFSET = 1;
 const DIPH_BYID = 2;
-const DIDEVICEOBJECTINSTANCEA_SIZE = 316; // DX5+ A variant; DX3 subset is the first 288 bytes
+const DIDEVICEOBJECTINSTANCEA_SIZE = 316;
+const DIDEVICEOBJECTINSTANCEW_SIZE = 576;
 
 // Object-type GUIDs (dinput.h), little-endian byte order
 const GUID_XAXIS  = [0xE0, 0x02, 0x6D, 0xA3, 0xF3, 0xC9, 0xCF, 0x11, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00];
@@ -1696,10 +1697,7 @@ export class DInput implements IModule {
             return DIERR_UNSUPPORTED;
         };
 
-        // Write a DIDEVICEOBJECTINSTANCEA into guest memory (cap bytes = caller's dwSize
-        // for GetObjectInfo, full 316 for EnumObjects). Layout: dwSize, guidType(16),
-        // dwOfs, dwType, dwFlags, tszName[260], then DX5 FF/HID fields (zeroed).
-        const writeObjectInstance = (addr: number, obj: DeviceObjectSpec, cap: number): void => {
+        const writeObjectInstance = (addr: number, obj: DeviceObjectSpec, cap: number, wide: boolean): void => {
             const m = this.getMemory();
             const view = new DataView(m.buffer, m.byteOffset, m.byteLength);
             m.fill(0, addr, addr + cap);
@@ -1708,6 +1706,11 @@ export class DInput implements IModule {
             if (cap >= 24) view.setUint32(addr + 20, obj.dwOfs, true);
             if (cap >= 28) view.setUint32(addr + 24, obj.dwType, true);
             if (cap >= 32) view.setUint32(addr + 28, 0, true); // dwFlags
+            if (wide) {
+                const chars = Math.min(260, Math.floor((cap - 32) / 2));
+                if (chars > 0) Marshaler.writeWideString(m, addr + 32, obj.name, chars);
+                return;
+            }
             const nameBytes = encodeAnsi(obj.name);
             for (let i = 0; i < Math.min(nameBytes.length, 259) && 32 + i < cap; i++) {
                 m[addr + 32 + i] = nameBytes[i];
@@ -1716,7 +1719,7 @@ export class DInput implements IModule {
 
         // EnumObjects(this, lpCallback, pvRef, dwFlags) — invoke the app callback once per
         // device object (axes/buttons/keys), async via CallbackManager like EnumDevices.
-        this.exports["IDirectInputDeviceA_EnumObjects"] = (ctx, mem, args) => {
+        const enumObjects = (wide: boolean): ThunkImplementation => (ctx, mem, args) => {
             const thisPtr = args[0];
             const lpCallback = args[1];
             const pvRef = args[2];
@@ -1752,9 +1755,10 @@ export class DInput implements IModule {
             const processNext = (): void => {
                 if (currentIdx >= objects.length) return;
                 const obj = objects[currentIdx++];
-                const addr = this.process.memory.alloc(DIDEVICEOBJECTINSTANCEA_SIZE);
+                const size = wide ? DIDEVICEOBJECTINSTANCEW_SIZE : DIDEVICEOBJECTINSTANCEA_SIZE;
+                const addr = this.process.memory.alloc(size);
                 allocated.push(addr);
-                writeObjectInstance(addr, obj, DIDEVICEOBJECTINSTANCEA_SIZE);
+                writeObjectInstance(addr, obj, size, wide);
 
                 const { callbackId } = callbackMgr.invokeCallback(
                     lpCallback,
@@ -1800,10 +1804,11 @@ export class DInput implements IModule {
             }
             return { value: 0, suspendedForCallback: true, callbackId: firstCallbackId, stackCleanup: 16 };
         };
+        this.exports["IDirectInputDeviceA_EnumObjects"] = enumObjects(false);
 
         // GetObjectInfo(this, pdidoi, dwObj, dwHow) — fill the object descriptor for one
         // control, addressed by state offset (BYOFFSET) or by DIDFT id (BYID).
-        this.exports["IDirectInputDeviceA_GetObjectInfo"] = (ctx, mem, args) => {
+        const getObjectInfo = (wide: boolean): ThunkImplementation => (ctx, mem, args) => {
             const thisPtr = args[0];
             const pdidoi = args[1];
             const dwObj = args[2];
@@ -1826,9 +1831,10 @@ export class DInput implements IModule {
                     `IDirectInputDeviceA_GetObjectInfo: type=${device?.deviceType} dwObj=0x${dwObj.toString(16)} how=${dwHow} -> NOT FOUND`);
                 return DIERR_OBJECTNOTFOUND;
             }
-            writeObjectInstance(pdidoi, match, Math.min(cbSize, DIDEVICEOBJECTINSTANCEA_SIZE));
+            writeObjectInstance(pdidoi, match, Math.min(cbSize, wide ? DIDEVICEOBJECTINSTANCEW_SIZE : DIDEVICEOBJECTINSTANCEA_SIZE), wide);
             return DI_OK;
         };
+        this.exports["IDirectInputDeviceA_GetObjectInfo"] = getObjectInfo(false);
 
         // GetDeviceData — buffered input (keyboard, mouse, gamepad/joystick)
         this.exports["IDirectInputDeviceA_GetDeviceData"] = (ctx, mem, args) => {
@@ -2129,7 +2135,7 @@ export class DInput implements IModule {
         this.exports["IDirectInputDevice8W_AddRef"] = this.exports["IDirectInputDeviceA_AddRef"];
         this.exports["IDirectInputDevice8W_Release"] = this.exports["IDirectInputDeviceA_Release"];
         this.exports["IDirectInputDevice8W_GetCapabilities"] = this.exports["IDirectInputDeviceA_GetCapabilities"];
-        this.exports["IDirectInputDevice8W_EnumObjects"] = this.exports["IDirectInputDeviceA_EnumObjects"];
+        this.exports["IDirectInputDevice8W_EnumObjects"] = enumObjects(true);
         this.exports["IDirectInputDevice8W_GetProperty"] = this.exports["IDirectInputDeviceA_GetProperty"];
         this.exports["IDirectInputDevice8W_SetProperty"] = this.exports["IDirectInputDeviceA_SetProperty"];
         this.exports["IDirectInputDevice8W_Acquire"] = this.exports["IDirectInputDeviceA_Acquire"];
@@ -2139,7 +2145,7 @@ export class DInput implements IModule {
         this.exports["IDirectInputDevice8W_SetDataFormat"] = this.exports["IDirectInputDeviceA_SetDataFormat"];
         this.exports["IDirectInputDevice8W_SetEventNotification"] = this.exports["IDirectInputDeviceA_SetEventNotification"];
         this.exports["IDirectInputDevice8W_SetCooperativeLevel"] = this.exports["IDirectInputDeviceA_SetCooperativeLevel"];
-        this.exports["IDirectInputDevice8W_GetObjectInfo"] = this.exports["IDirectInputDeviceA_GetObjectInfo"];
+        this.exports["IDirectInputDevice8W_GetObjectInfo"] = getObjectInfo(true);
         this.exports["IDirectInputDevice8W_GetDeviceInfo"] = this.exports["IDirectInputDeviceA_GetDeviceInfo"];
         this.exports["IDirectInputDevice8W_RunControlPanel"] = this.exports["IDirectInputDeviceA_RunControlPanel"];
         this.exports["IDirectInputDevice8W_Initialize"] = this.exports["IDirectInputDeviceA_Initialize"];
