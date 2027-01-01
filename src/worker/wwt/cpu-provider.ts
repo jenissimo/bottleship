@@ -9,9 +9,9 @@ import type { HotCode, HotCodeStart } from "./hot-code";
 import type { HeatCpu } from "./heat-sampler";
 import { sha256Hex } from "../savestate/chunk-store";
 
-export const WWT_ABI11_SHA256 = "8daa5cf90361a836b11d707999503317b792322cc1c10962df36f15457648b3e";
+export const WWT_ABI11_SHA256 = "7bce20ec600f12c81d342c7b3a7eee2ccda20b211cfde3ae7a96b908a13aa42d";
 /** The same compiler source built with threads (wwt_abi11_threads.wasm). Empty: there is no such build, translate on one thread. */
-export const WWT_ABI11_THREADS_SHA256: string = "f3823e1e3f5a4883278a342c44c8e471844879e70de440d6e3fb266faf6bf2af";
+export const WWT_ABI11_THREADS_SHA256: string = "875934f44cd53452c71f61ae2eaf8ec0e13d88e608308650154ee5116f498ec6";
 
 export interface WwtAbi {
     version: number;
