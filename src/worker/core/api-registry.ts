@@ -8,6 +8,7 @@ import { shcoreModule } from "../api/shcore.api";
 import { kernelbaseModule } from "../api/kernelbase.api";
 import { lgvidModule } from "../api/lgvid.api";
 import { avicap32Module } from '../api/avicap32.api';
+import { avrtModule } from '../api/avrt.api';
 import { oledlgModule } from "../api/oledlg.api";
 import { dnsapiModule } from "../api/dnsapi.api";
 import { winhttpModule } from "../api/winhttp.api";
@@ -107,6 +108,7 @@ export class APIRegistry {
         this.registerModule(lgvidModule);
         this.registerModule(oledlgModule);
         this.registerModule(avicap32Module);
+        this.registerModule(avrtModule);
         this.registerModule(dnsapiModule);
         this.registerModule(winhttpModule);
         this.registerModule(mscoreeModule);

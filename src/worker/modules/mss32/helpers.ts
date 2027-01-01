@@ -9,6 +9,7 @@ import { probeAudio, sniffAudioContainer } from "@bottleship/formats/audio";
 import { MSSContext, SMP_DONE, SMP_FREE, SMP_PLAYING } from "./context";
 import { MSSSample, MSSStream } from "./types";
 import { panGain } from "./volume-levels";
+import { notifyStreamEnd } from "./callbacks";
 
 // ==================== Memory helpers ====================
 
@@ -672,17 +673,14 @@ export function setStreamStatus(ctx: MSSContext, stream: MSSStream, status: numb
     const view = makeView(mem);
     if (!MemoryGuard.isValidRange(mem, stream.handle, 4)) return;
 
-    // Miles notifies the registered stream callback when a stream reaches the end of
-    // its file, however it was fed. An incrementally served stream reaches that point
-    // in stream-engine's rollOver, which has its own once-guard; one played from a
-    // whole decoded buffer only ever reaches it here, at the PLAYING→DONE edge, and
-    // firing on the edge is what keeps a status rewritten every heartbeat to one call.
+    // Miles notifies the app when the stream has been PLAYED to its end, after the last
+    // loop. Firing on the PLAYING→DONE edge keeps a status rewritten every heartbeat to
+    // one call; firing when the source is merely read out would let the app close the
+    // stream while its tail is still in the ring.
     const previous = view.getUint32(stream.handle + 0x00, true);
-    if (status === SMP_DONE && previous === SMP_PLAYING && !stream.source) {
-        const callback = ctx.streamCallbacks.get(stream.handle) ?? 0;
-        if (callback) ctx.pendingStreamCallbacks.push({ callback, handle: stream.handle });
-    }
+    const ended = status === SMP_DONE && previous === SMP_PLAYING;
     view.setUint32(stream.handle + 0x00, status, true);
+    if (ended) notifyStreamEnd(ctx, stream.handle);
 }
 
 export function writeStreamPosition(ctx: MSSContext, stream: MSSStream, position: number): void {

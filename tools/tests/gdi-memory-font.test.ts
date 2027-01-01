@@ -49,7 +49,7 @@ beforeEach(() => {
         constructor(public width: number, public height: number) {}
         getContext() {
             const canvas = this;
-            return { font: '', textBaseline: '', textAlign: '', fillStyle: '',
+            return { canvas, clearRect: () => {}, font: '', textBaseline: '', textAlign: '', fillStyle: '',
                 measureText: () => bounds,
                 fillText(text: string, x: number, y: number) {
                     draws.push({ text, x, y, font: this.font, width: canvas.width, height: canvas.height });

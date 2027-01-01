@@ -29,6 +29,19 @@ import {
 import { beforeQueueWrite } from "./queue-write-guard";
 import type { ReadbackConversion, ReadbackConversionOutput, TextureRegion } from "./gpu-readback";
 
+function opaqueBlackXrgb(memory: Uint8Array, offset: number, pixels: number): boolean {
+    const words = new Uint32Array(memory.buffer, memory.byteOffset + offset, pixels);
+    if ((words[0]! | words[pixels >>> 2]! | words[pixels >>> 1]! | words[pixels - 1]!) & 0x00ffffff) return false;
+    let i = 0;
+    for (; i + 8 <= pixels; i += 8) {
+        const rgb = words[i]! | words[i + 1]! | words[i + 2]! | words[i + 3]! |
+            words[i + 4]! | words[i + 5]! | words[i + 6]! | words[i + 7]!;
+        if (rgb & 0x00ffffff) return false;
+    }
+    for (; i < pixels; i++) if (words[i]! & 0x00ffffff) return false;
+    return true;
+}
+
 // Threshold for using GPU compute vs CPU fallback (in pixels)
 const GPU_PIXEL_THRESHOLD = 64 * 64; // 4096 pixels
 
@@ -1074,6 +1087,21 @@ fn main(@builtin(global_invocation_id) global_id: vec3u) {
         // Validation: srcAddr should be within memory bounds (no offset subtraction needed)
         if (srcAddr < 0 || srcAddr + srcSize > memory.length) {
             Logger.error(LogCategory.DDRAW, `convertToTexture: Invalid srcAddr=0x${srcAddr.toString(16)}, memory.length=${memory.length}, srcSize=${srcSize}`);
+            profiler.end("TextureConverter.convertToTexture");
+            return;
+        }
+
+        if (pixelFormat === PixelFormat.XRGB8888 && !colorkey && !palette && this.debugMode === 0 &&
+            width * height >= 65536 && pitch === width * 4 && Number.isSafeInteger(srcAddr) &&
+            (memory.byteOffset + srcAddr) % 4 === 0 &&
+            (textureFormat === "bgra8unorm" || textureFormat === "rgba8unorm") && texture.format === textureFormat &&
+            texture.width === width && texture.height === height && texture.dimension === "2d" &&
+            texture.depthOrArrayLayers === 1 && texture.sampleCount === 1 && (texture.usage & GPUTextureUsage.RENDER_ATTACHMENT) !== 0 &&
+            opaqueBlackXrgb(memory, srcAddr, width * height)) {
+            const view = texture.createView({ baseMipLevel: 0, mipLevelCount: 1 });
+            encoder.beginRenderPass({
+                colorAttachments: [{ view, loadOp: "clear", clearValue: { r: 0, g: 0, b: 0, a: 1 }, storeOp: "store" }],
+            }).end();
             profiler.end("TextureConverter.convertToTexture");
             return;
         }

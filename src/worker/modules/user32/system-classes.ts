@@ -135,6 +135,12 @@ export function resolveModuleWndProcStub(moduleName: string, exportName: string)
     return addr;
 }
 
+/** Whether the address is the Button class procedure that GetClassInfo gives out. */
+export function isButtonWndProc(address: number): boolean {
+    const generator = (System.getInstance().process?.dispatcher as any)?.thunkGenerator;
+    return address !== 0 && ['a', 'w'].some(face => generator?.getExportAddress(`user32:buttonwndproc${face}`) === address);
+}
+
 function resolveWndProcStub(exportName: string): number {
     return resolveModuleWndProcStub('user32', exportName);
 }

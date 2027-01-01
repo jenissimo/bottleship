@@ -114,7 +114,7 @@ function incremental(ctx: MSSContext, id: number, over: Partial<MSSStream> = {})
     const src: MSSStreamSource = {
         kind: "vfs", fileHandle: 0, scratch: 0, vfsHandle: { kind: "file", path: "C:\\music\\track9.wav", position: 0, access: 0, source: "rom" },
         fileSize: 40044, info: { ...WAV_INFO }, blockBytes: 4, framesPerBlock: 1, dataStart: 44, dataEnd: 40044, totalFrames: 10000,
-        readOffset: 44, cursor: 44, framesDecoded: 0, busy: false, exhausted: false, endReported: false, pending: null,
+        readOffset: 44, cursor: 44, framesDecoded: 0, busy: false, exhausted: false, pending: null,
     };
     const s = stream(ctx, id, { filename: "..\\music\\track9.wav", fileFormat: "wav", pcmBytes: 40000, source: src, ...over });
     ensureStreamingRing(s, 2048 * 8);
@@ -232,7 +232,7 @@ describe("mss32 participant", () => {
     test("a populated context comes back byte for byte in a fresh context", async () => {
         const first = captureMssSavestate(populated());
         const fresh = context(populated().memory);
-        fresh.pendingEOSCallbacks.push({ callback: 1, handle: 2, user: 3 });
+        fresh.pendingEOSCallbacks.push({ callback: 1, handle: 2 });
         fresh.insideAilServe = true;
         await restoreMssSavestate(fresh, throughCodec(first));
         expect(bytes(captureMssSavestate(fresh))).toBe(bytes(first));
@@ -409,7 +409,7 @@ describe("mss32 participant", () => {
         expect(audible).toBe(1000 * 4);
         const state = captureMssSavestate(ctx);
         expect(state.streams[0].fields.position).toBe(audible);
-        expect(state.streams[0].source).toMatchObject({ kind: "vfs", fileSize: 40044, totalFrames: 10000, endReported: false });
+        expect(state.streams[0].source).toMatchObject({ kind: "vfs", fileSize: 40044, totalFrames: 10000 });
 
         const fs = fileSystem({ "..\\music\\track9.wav": new Uint8Array(40044) });
         const fresh = context();
@@ -423,17 +423,6 @@ describe("mss32 participant", () => {
         expect(getCtrl(ring, CTRL_WRITE_CURSOR)).toBe(0);
         expect(incrementalStreamPosition(back)).toBe(audible);
         expect(bytes(captureMssSavestate(fresh).streams)).toBe(bytes(state.streams));
-    });
-
-    test("a looping stream whose reader already passed the end does not report that end twice", () => {
-        const ctx = context();
-        const { s, src } = incremental(ctx, 0x10001, { loopCount: 0 });
-        startStreamingRing(ctx, s);
-        const fed = appendStreamingRing(s, new Float32Array(1500 * 2).fill(0.25));
-        src.framesDecoded = 9000 + fed / 2;
-        expect(captureMssSavestate(ctx).streams[0].source!.endReported).toBe(true);
-        s.loopCount = 1;
-        expect(captureMssSavestate(ctx).streams[0].source!.endReported).toBe(false);
     });
 
     test("a paused incremental stream gets a stopped ring; a changed or missing file fails the restore", async () => {
@@ -563,7 +552,7 @@ describe("mss32 participant", () => {
         };
         expect(refusal(() => {})).toBe("");
         expect(refusal(c => { c.insideAilServe = true; })).toBe("mss32: AIL_serve is running; try saving again");
-        expect(refusal(c => { c.pendingEOSCallbacks.push({ callback: 1, handle: 2, user: 3 }); c.pendingTimerCallbacks.push({ callback: 1, user: 2 }); }))
+        expect(refusal(c => { c.pendingEOSCallbacks.push({ callback: 1, handle: 2 }); c.pendingTimerCallbacks.push({ callback: 1, user: 2 }); }))
             .toBe("mss32: 2 Miles callback(s) are queued for AIL_serve; try saving again");
         expect(refusal(c => { c.fileHandles.set(0x50000000, { kind: "file", path: "C:\\data\\sfx.raw", position: 0, access: 0, source: "rom" }); }))
             .toBe("mss32: 1 file(s) open through AIL_file_open are not part of a v1 savestate: C:\\data\\sfx.raw");
@@ -590,7 +579,7 @@ describe("mss32 participant", () => {
             const p = savestateParticipants.all().find(x => x.id === "mss32")!;
             expect(p.covers).toEqual(["mss32"]);
             expect(savestateParticipants.coveredModules().has("mss32")).toBe(true);
-            expect(savestateParticipants.schemas().mss32).toEqual({ version: 6, schemaHash: "fc2743f2e59f6492" });
+            expect(savestateParticipants.schemas().mss32).toEqual({ version: 7, schemaHash: "9adbe8f3693f3c31" });
             const current = savestateParticipants.schemas();
             const withMss32 = (saved: { version: number; schemaHash: string }) => ({
                 buildSha: "b", contentHash: "c", configHash: "k", bootLayout: "l", participants: { mss32: saved },
@@ -598,15 +587,16 @@ describe("mss32 participant", () => {
             const only = { buildSha: "b", contentHash: "c", configHash: "k", bootLayout: "l", participants: { mss32: current.mss32! } } as never;
             const canMigrate = (id: string, schema: { version: number; schemaHash: string }) => !!savestateParticipants.migrationFor(id, schema);
             expect(canMigrate("mss32", { version: 5, schemaHash: "bbf220ec95a19b44" })).toBe(true);
+            expect(canMigrate("mss32", { version: 6, schemaHash: "fc2743f2e59f6492" })).toBe(true);
             expect(canMigrate("mss32", { version: 4, schemaHash: "unknown" })).toBe(false);
             expect(incompatibilities(withMss32({ version: 3, schemaHash: "1ed07c699b5ae2a7" }), only, canMigrate)).toEqual([]);
             expect(incompatibilities(withMss32({ version: 4, schemaHash: "e800b1f2fcaa2fb0" }), only, canMigrate)).toEqual([]);
             expect(incompatibilities(withMss32({ version: 4, schemaHash: "e800b1f2fcaa2fb1" }), only, canMigrate))
-                .toEqual(["participant mss32 is v6, snapshot has v4"]);
+                .toEqual(["participant mss32 is v7, snapshot has v4"]);
             expect(incompatibilities(withMss32({ version: 3, schemaHash: "e14dc5add5c06465" }), only, canMigrate))
-                .toEqual(["participant mss32 is v6, snapshot has v3"]);
+                .toEqual(["participant mss32 is v7, snapshot has v3"]);
             expect(incompatibilities(withMss32({ version: 3, schemaHash: "1ed07c699b5ae2a7" }), only))
-                .toEqual(["participant mss32 is v6, snapshot has v3"]);
+                .toEqual(["participant mss32 is v7, snapshot has v3"]);
             ctx.insideAilServe = true;
             expect(() => p.capture({} as never)).toThrow(CaptureRefusal);
         } finally {

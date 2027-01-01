@@ -17,6 +17,7 @@ import { assembleShader, disassembleShader } from './shader-asm';
 import { createD3DXBufferFrom, createD3DXTextBuffer } from './buffer';
 import { createConstantTable, noteConstantTableMissing } from './constant-table';
 import { type GuestRoutine, runGuestRoutine } from '../../core/thunking/guest-routine';
+import type { assembleWithMacros } from './compile-shader';
 import { bothSpellings, findSource, readText, RT_RCDATA, type Source, SourceFiles } from './source';
 
 const S_OK = 0;
@@ -171,7 +172,7 @@ export function getShaderConstantTable(process: Process, pFunction: number, ppCo
     return Mem.writeUint32(ppConstantTable, objPtr) ? S_OK : D3DERR_INVALIDCALL;
 }
 
-export function createShaderExports(process: Process, files = new SourceFiles(process)): Record<string, ThunkImplementation> {
+export function createShaderExports(process: Process, files: SourceFiles, assembleMacros: typeof assembleWithMacros): Record<string, ThunkImplementation> {
     const exports: Record<string, ThunkImplementation> = {};
 
     /** Publish an error blob and the matching HRESULT — never S_OK with nothing in it. */
@@ -185,18 +186,19 @@ export function createShaderExports(process: Process, files = new SourceFiles(pr
     };
 
     /** `args` from pDefines on. */
-    const assemble = ({ ptr, length }: Source, args: readonly number[]): number => {
-        const [pDefines, , , ppShader, ppErrorMsgs] = args.map((a) => a >>> 0) as [number, number, number, number, number];
+    function assemble({ ptr, length }: Source, args: readonly number[], include = 0): number | GuestRoutine {
+        const [pDefines, pInclude, flags, ppShader, ppErrorMsgs] = args.map((a) => a >>> 0) as [number, number, number, number, number];
 
         if (ppShader) Mem.writeUint32(ppShader, 0);
         if (ppErrorMsgs) Mem.writeUint32(ppErrorMsgs, 0);
         if (!ptr || !ppShader) return D3DERR_INVALIDCALL;
 
-        // pInclude only matters once a #include appears, which the assembler
-        // rejects on its own; a non-empty macro list, though, means the source
-        // needs an expansion pass we do not have.
         if (pDefines && (Mem.readUint32(pDefines) ?? 0) !== 0) {
-            return fail(ppErrorMsgs, 'D3DXMACRO defines are not supported by the D3DX HLE assembler');
+            const size = length || Marshaler.readString(Mem.getView()!, ptr).length;
+            return (function* (): GuestRoutine {
+                const hr = yield* assembleMacros(process, { ptr, length: size }, pDefines, pInclude || include, flags, ppShader, ppErrorMsgs);
+                return hr ?? fail(ppErrorMsgs, 'D3DAssemble is unavailable for shader macros');
+            })();
         }
 
         let tokens: Uint32Array;
@@ -209,15 +211,18 @@ export function createShaderExports(process: Process, files = new SourceFiles(pr
         const bufPtr = createD3DXBufferFrom(process, new Uint8Array(tokens.buffer));
         if (!bufPtr) return E_OUTOFMEMORY;
         return Mem.writeUint32(ppShader, bufPtr) ? S_OK : D3DERR_INVALIDCALL;
+    }
+
+    const assembleEntry = (name: string, wide?: boolean): ThunkImplementation => (ctx, mem, args) => {
+        const source = wide === undefined
+            ? { ptr: args[0]! >>> 0, length: args[1]! >>> 0 }
+            : findSource(mem, args[0]! >>> 0, args[1]! >>> 0, wide, [RT_RCDATA]);
+        if (!source) return D3DXERR_INVALIDDATA;
+        const result = assemble(source, args.slice(2));
+        return typeof result === 'number' ? result : runGuestRoutine(ctx, mem, result, 28, name);
     };
-
-    exports['D3DXAssembleShader'] = (_ctx, _mem, args) => assemble({ ptr: args[0]! >>> 0, length: args[1]! >>> 0 }, args.slice(2));
-
-    // (hSrcModule, pSrcResource, pDefines, ...)
-    Object.assign(exports, bothSpellings('D3DXAssembleShaderFromResource', (wide) => (_ctx, mem, args) => {
-        const source = findSource(mem, args[0]! >>> 0, args[1]! >>> 0, wide, [RT_RCDATA]);
-        return source ? assemble(source, args.slice(2)) : D3DXERR_INVALIDDATA;
-    }));
+    exports['D3DXAssembleShader'] = assembleEntry('D3DXAssembleShader');
+    Object.assign(exports, bothSpellings('D3DXAssembleShaderFromResource', (wide, name) => assembleEntry(name, wide)));
 
     // (pSrcFile, pDefines, ...)
     Object.assign(exports, bothSpellings('D3DXAssembleShaderFromFile', (wide, name) => (ctx, mem, args) => {
@@ -227,7 +232,8 @@ export function createShaderExports(process: Process, files = new SourceFiles(pr
             const file = yield* files.open(path);
             if (!file) return E_FAIL;
             try {
-                return assemble(file, rest);
+                const result = assemble(file, rest, file.include);
+                return typeof result === 'number' ? result : yield* result;
             } finally {
                 files.close(file);
             }

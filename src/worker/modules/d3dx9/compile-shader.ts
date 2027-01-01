@@ -52,6 +52,8 @@ const VTBL_GET_BUFFER_SIZE = 4;
 interface CompilerBinding {
     /** D3DCompile, once resolved; the module stays loaded, as d3dx9 keeps it. */
     d3dCompile: number;
+    d3dAssemble?: number;
+    module?: number;
     /** The DLL was looked for and is not there — say so once, not per shader. */
     missing: boolean;
 }
@@ -62,6 +64,8 @@ let warnedLegacy = false;
 
 export function resetCompileShaderState(): void {
     binding.d3dCompile = 0;
+    delete binding.d3dAssemble;
+    delete binding.module;
     binding.missing = false;
     profileStrings.clear();
     warnedLegacy = false;
@@ -133,31 +137,54 @@ interface HlslResult {
 }
 
 /** LoadLibrary + GetProcAddress, as guest calls, so the loader and search order are Windows'. */
-function* bindCompiler(process: Process, scratch: number): GuestSteps<number> {
-    if (binding.d3dCompile) return binding.d3dCompile;
+function* bindCompiler(process: Process, scratch: number, entry = 'D3DCompile'): GuestSteps<number> {
+    const key = entry === 'D3DCompile' ? 'd3dCompile' : 'd3dAssemble';
+    const cached = binding[key];
+    if (cached) return cached;
     if (binding.missing) return 0;
     const dispatcher = process.dispatcher;
-    const loadLibrary = resolveHleExportAddress(dispatcher, 'kernel32', 'LoadLibraryA');
-    const getProcAddress = resolveHleExportAddress(dispatcher, 'kernel32', 'GetProcAddress');
-    const dllName = scratch;
-    const procName = scratch + D3DX_COMPILER_DLL.length + 1;
-    writeAscii(dllName, D3DX_COMPILER_DLL);
-    writeAscii(procName, 'D3DCompile');
-
-    // Both return NULL on failure.
-    const module = yield { fn: loadLibrary, args: [dllName], tag: 'LoadLibraryA' };
-    const entry = module
-        ? yield { fn: getProcAddress, args: [module, procName], tag: 'GetProcAddress' }
-        : 0;
-    if (!entry) {
-        binding.missing = true;
-        Logger.error(LogCategory.D3D9,
-            `d3dx9: ${D3DX_COMPILER_DLL} could not be loaded — the DirectX runtime ` +
-            `installs it into C:\\Windows\\System32; without it no HLSL compiles`);
-        return 0;
+    if (!binding.module) {
+        const loadLibrary = resolveHleExportAddress(dispatcher, 'kernel32', 'LoadLibraryA');
+        writeAscii(scratch, D3DX_COMPILER_DLL);
+        const module = yield { fn: loadLibrary, args: [scratch], tag: 'LoadLibraryA' };
+        if (!module) {
+            binding.missing = true;
+            Logger.error(LogCategory.D3D9, `d3dx9: ${D3DX_COMPILER_DLL} could not be loaded`);
+            return 0;
+        }
+        binding.module = module >>> 0;
     }
-    binding.d3dCompile = entry >>> 0;
-    return binding.d3dCompile;
+    const getProcAddress = resolveHleExportAddress(dispatcher, 'kernel32', 'GetProcAddress');
+    writeAscii(scratch, entry);
+    const address = yield { fn: getProcAddress, args: [binding.module, scratch], tag: 'GetProcAddress' };
+    binding[key] = address >>> 0;
+    return binding[key];
+}
+
+export function* assembleWithMacros(process: Process, source: Source, defines: number, include: number, flags: number,
+    shader: number, errors: number): GuestSteps<number | null> {
+    const scratch = process.memory.alloc(72, 'HEAP', 'rw') >>> 0;
+    if (!scratch) return 0x8007000e;
+    try {
+        const fn = yield* bindCompiler(process, scratch + 8, 'D3DAssemble');
+        if (!fn) return null;
+        Mem.writeUint32(scratch, 0);
+        Mem.writeUint32(scratch + 4, 0);
+        const hr = (yield {
+            fn, tag: 'D3DAssemble',
+            args: [source.ptr, source.length, 0, defines, include, flags, scratch, scratch + 4],
+        }) >>> 0;
+        const code = Mem.readUint32(scratch) ?? 0;
+        yield* handOver(Mem.readUint32(scratch + 4) ?? 0, errors);
+        if (failed(hr) || !code) {
+            yield* releaseBlob(code);
+            return hr === E_FAIL || !failed(hr) ? D3DXERR_INVALIDDATA : hr;
+        }
+        yield* handOver(code, shader);
+        return hr;
+    } finally {
+        process.memory.free(scratch);
+    }
 }
 
 /** Null when there is no compiler. */

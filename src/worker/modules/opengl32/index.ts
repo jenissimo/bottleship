@@ -38,6 +38,7 @@ import { createBlitExports } from "./blit-framebuffer";
 import { createGenerateMipmapExports } from "./generate-mipmap";
 import { withPixelBuffers } from "./pixel-buffers";
 import { createQueryObjectExports } from "./queries";
+import { registerFastDraws } from "./fast-draw";
 import { registerWriteBufferGLStateFunctions } from "./wbuf-state";
 import { GL_COMPILE } from "./constants";
 import { resetImmediateMaterials } from "./lighting";
@@ -168,7 +169,9 @@ export class OpenGL32 implements IModule {
 
         // State / bind / array-pointer entrypoints drain through the table above, so this
         // must run AFTER the display-list wrapper has replaced every entry.
-        registerWriteBufferGLStateFunctions(process.dispatcher, this.exports, runs);
+        // The ring cannot wait for pixels on their way into a buffer; it binds the buffer, and the draws wait.
+        registerWriteBufferGLStateFunctions(process.dispatcher, { ...this.exports, glBindBuffer: objectExports.glBindBuffer }, runs);
+        registerFastDraws(process.dispatcher, this.exports, this.context);
     }
 
     setBackend(backend: WebGPUBackend): void {

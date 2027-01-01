@@ -44,6 +44,19 @@ function callUnimplemented(dllName: string, functionName: string, functionId = 0
 const succeeded = (hr: number): boolean => (hr & 0x80000000) === 0;
 
 describe('unimplemented exports never answer "success"', () => {
+    it('declines optional multimedia scheduling with the correct stdcall stack cleanup', () => {
+        for (const [name, count] of [
+            ['AvSetMmThreadCharacteristicsA', 2],
+            ['AvSetMmThreadCharacteristicsW', 2],
+            ['AvSetMmThreadPriority', 2],
+            ['AvRevertMmThreadCharacteristics', 1],
+        ] as const) {
+            expect(registry.getArgCount('avrt', name)).toBe(count);
+            expect(registry.getStackCleanupBytes('avrt', name)).toBe(count * 4);
+            expect(callUnimplemented('avrt', name)).toBe(0);
+        }
+    });
+
     it('NtQuerySystemInformation has a four-argument ABI and reports NTSTATUS failure', () => {
         const descriptor = ntdllModule.functions.find(fn => fn.name === 'NtQuerySystemInformation')!;
         expect(descriptor.params).toHaveLength(4);

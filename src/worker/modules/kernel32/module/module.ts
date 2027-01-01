@@ -7,12 +7,11 @@ import { System } from '../../../core/system';
 import { Marshaler } from '../../../core/memory/marshaler';
 import { Logger, LogCategory, LogLevel } from '../../../core/logger';
 import { APIRegistry } from '../../../core/api-registry';
-import { EMU_NATIVE_VIDEO_DLLS } from '../../../core/cpu/emulator-config';
 import { EmulatorConfig, VER_PLATFORM_WIN32_WINDOWS } from '../../../core/emulator-config-manager';
 import { encodeAnsi } from '../../codepage-utils';
 import { resolveThunkedDllAlias } from '../../../core/dll-aliases';
 import { FORCE_NATIVE_PACKAGE_LOAD, isUnderSystemDirectory } from '../../../core/hle-system-catalog';
-import { findDllRule } from '../../../core/dll-rules';
+import { dllChoices, dllRule } from '../../../core/dll-policy';
 import { validLoadLibrarySearchFlags } from '../../../core/dll-search-order';
 import { hleImageBase, hleModuleNameByBase, isHleModuleLoaded, materializedHleModules, retainHleModuleLoaded, type HleModuleLoadReference } from '../../../core/hle-module-images';
 import { getProcAddressRegistry, type GetProcResolution } from '../../../core/diagnostics/get-proc-address-registry';
@@ -467,54 +466,35 @@ function stripDllExtension(value: string): string {
     return value.replace(/\.dll$/i, "");
 }
 
-function findDisabledDllRule(dllName: string): string | null {
-    return findDllRule(EmulatorConfig.getInstance().disabledDlls, dllName);
+const isAbsent = (dllName: string) => EmulatorConfig.getInstance().dllSetting(dllName) === "absent";
+
+/** Does the program's file under this name take the place of a Windows DLL? */
+function wrapsWindowsDll(dllName: string): boolean {
+    return EmulatorConfig.getInstance().dllSetting(dllName) === "own" || !!System.getInstance().process?.loader?.isModLoader?.(dllName);
 }
 
 /**
- * Does the game directory's copy of this DLL outrank our HLE module (manifest.appDirDlls)?
- *
- * An EXPLICIT system-directory path never does: that is how a proxy reaches the library it
- * wraps ("C:\WINDOWS\SYSTEM32\ddraw.dll" from an ASI loader's own DllMain). Without this
- * carve-out the proxy resolves to itself and recurses.
+ * An EXPLICIT system-directory path is how such a file reaches the DLL it wraps. The handle cache and
+ * the loaded modules know only the bare name and would hand it back its own base.
  */
-function prefersAppDirDll(requestedName: string): boolean {
-    if (!requestedName) return false;
-    if (isUnderSystemDirectory(normalizeDllPathToken(requestedName))) return false;
-    return findDllRule(EmulatorConfig.getInstance().appDirDlls, requestedName) !== null;
+function requestsWrappedDll(requestedName: string): boolean {
+    return !!requestedName && isUnderSystemDirectory(normalizeDllPathToken(requestedName)) && wrapsWindowsDll(requestedName);
 }
 
 /**
- * The mirror of prefersAppDirDll: an EXPLICIT system-directory request for a name that has
- * an app-dir rule. Such a request must bypass both the handle cache and the loaded-module
- * registry (which key on the bare name and would hand the proxy back its own base) and land
- * on the HLE module.
+ * Does the program's own file take the place of our module? The same answer as the import table gets
+ * (pe-import-binding.ts), except that a caller of LoadLibrary does not say what it needs of the DLL.
+ * The file must exist: without it a setting would fail the load. The VFS also advertises our own
+ * modules under the system directory.
  */
-function requestsSystemCopyOfAppDirDll(requestedName: string): boolean {
-    if (!requestedName) return false;
-    if (!isUnderSystemDirectory(normalizeDllPathToken(requestedName))) return false;
-    return findDllRule(EmulatorConfig.getInstance().appDirDlls, requestedName) !== null;
-}
-
-/**
- * Does a real game-directory PE actually exist to take the HLE module's place? A rule alone
- * is not enough — without the file we would skip the HLE and then fail the load outright,
- * turning a metadata typo into a missing import. The VFS also advertises virtual HLE system
- * files, so a hit under the system directory is our own presence, not the game's copy.
- */
-function appDirDllShadowsHle(dllName: string): boolean {
-    // The process bound this C runtime to the shipped DLL (crt-binding.ts): a LoadLibrary of
-    // it must hand back that same module, not the HLE one the IATs never saw.
-    if (processCrtBinding.choiceFor(dllName) === 'native') {
-        const path = System.getInstance().process?.loader?.findDllPath(dllName);
-        if (path) {
-            Logger.verbose(LogCategory.KERNEL32, `"${dllName}" -> the shipped ${path} (process CRT binding is native)`);
-            return true;
-        }
-    }
-    if (!prefersAppDirDll(dllName)) return false;
+function ownDllShadowsOurs(dllName: string): boolean {
+    const setting = EmulatorConfig.getInstance().dllSetting(dllName), choice = processCrtBinding.choiceFor(dllName);
+    if (!dllName || setting === "ours") return false;
+    const wraps = wrapsWindowsDll(dllName), inRoot = System.getInstance().process?.loader?.isProgramInRoot?.();
+    if (!wraps && choice !== "native" && (choice === "hle" || dllRule(dllName, inRoot).use !== "own")) return false;
+    if (wraps && isUnderSystemDirectory(normalizeDllPathToken(dllName))) return false;
     const path = System.getInstance().process?.loader?.findDllPath(dllName);
-    return !!path && !isUnderSystemDirectory(normalizeDllPathToken(path));
+    return !!path && (choice === "native" || !isUnderSystemDirectory(normalizeDllPathToken(path)));
 }
 
 function formatLoadLibraryCaller(ctx: { eip?: number } | null | undefined): string {
@@ -535,11 +515,10 @@ function tryBlockThunkedDllLoad(
     apiName: string,
     callerInfo = ""
 ): { value: number; stackCleanup: number } | null {
-    const matchedRule =
-        findDisabledDllRule(requestedDllName) ??
-        findDisabledDllRule(thunkedModuleName) ??
-        findDisabledDllRule(`${thunkedModuleName}.dll`);
-    if (!matchedRule) return null;
+    if (!isAbsent(requestedDllName) && !isAbsent(thunkedModuleName)) {
+        dllChoices.note(requestedDllName, "ours", "loaded by name: " + dllRule(requestedDllName).why);
+        return null;
+    }
 
     const system = System.getInstance();
     if (system.process) {
@@ -547,7 +526,7 @@ function tryBlockThunkedDllLoad(
     }
     Logger.log(
         LogCategory.KERNEL32,
-        `${apiName}("${requestedDllName}") -> BLOCKED THUNKED MODULE "${thunkedModuleName}" by manifest.disabledDlls rule "${matchedRule}"${callerInfo}`
+        `${apiName}("${requestedDllName}") -> the bundle wants "${thunkedModuleName}" absent${callerInfo}`
     );
     return { value: 0, stackCleanup };
 }
@@ -902,7 +881,7 @@ function initModuleFunctions(): void {
         const loader = system.process?.loader;
 
         // PRIORITY 1: Check if already loaded (real DLL from VFS)
-        if (moduleRegistry && !requestsSystemCopyOfAppDirDll(dllName)) {
+        if (moduleRegistry && !requestsWrappedDll(dllName)) {
             const existing = moduleRegistry.getByName(dllName);
             if (existing) {
                 rememberLoadLibraryHandle(dllName, existing.baseAddress);
@@ -911,9 +890,9 @@ function initModuleFunctions(): void {
             }
         }
 
-        // PRIORITY 2: Check if it's a thunked DLL (unless the game ships its own — appDirDlls)
+        // PRIORITY 2: Check if it's a thunked DLL (unless the program gets its own file)
         const thunkedName = getThunkedModuleName(dllName);
-        const thunkedBase = appDirDllShadowsHle(dllName) ? undefined : getThunkedDllBase(dllName);
+        const thunkedBase = ownDllShadowsOurs(dllName) ? undefined : getThunkedDllBase(dllName);
         if (thunkedBase !== undefined) {
             const blocked = tryBlockThunkedDllLoad(dllName, thunkedName, 12, "LoadLibraryExW");
             if (blocked) {
@@ -993,7 +972,7 @@ function initModuleFunctions(): void {
         const loader = system.process?.loader;
 
         // PRIORITY 1: Check if already loaded (real DLL from VFS)
-        if (moduleRegistry && !requestsSystemCopyOfAppDirDll(dllName)) {
+        if (moduleRegistry && !requestsWrappedDll(dllName)) {
             const existing = moduleRegistry.getByName(dllName);
             if (existing) {
                 rememberLoadLibraryHandle(dllName, existing.baseAddress);
@@ -1002,9 +981,9 @@ function initModuleFunctions(): void {
             }
         }
 
-        // PRIORITY 2: Check if it's a thunked DLL (unless the game ships its own — appDirDlls)
+        // PRIORITY 2: Check if it's a thunked DLL (unless the program gets its own file)
         const thunkedName = getThunkedModuleName(dllName);
-        const thunkedBase = appDirDllShadowsHle(dllName) ? undefined : getThunkedDllBase(dllName);
+        const thunkedBase = ownDllShadowsOurs(dllName) ? undefined : getThunkedDllBase(dllName);
         if (thunkedBase !== undefined) {
             const blocked = tryBlockThunkedDllLoad(dllName, thunkedName, 12, "LoadLibraryExA");
             if (blocked) {
@@ -1072,7 +1051,7 @@ function initModuleFunctions(): void {
 
         ensureProcessLocalCaches();
         pinUntrackedModules();
-        const wantsSystemCopy = requestsSystemCopyOfAppDirDll(dllName);
+        const wantsSystemCopy = requestsWrappedDll(dllName);
         const cached = wantsSystemCopy ? undefined : getCachedLoadLibraryHandle(dllName);
         if (cached !== undefined) {
             return { value: cached, stackCleanup: 4 };
@@ -1091,9 +1070,9 @@ function initModuleFunctions(): void {
             }
         }
 
-        // PRIORITY 2: thunked DLL (unless the game ships its own — appDirDlls)
+        // PRIORITY 2: thunked DLL (unless the program gets its own file)
         const thunkedName = getThunkedModuleName(dllName);
-        const thunkedBase = appDirDllShadowsHle(dllName) ? undefined : getThunkedDllBase(dllName);
+        const thunkedBase = ownDllShadowsOurs(dllName) ? undefined : getThunkedDllBase(dllName);
         if (thunkedBase !== undefined) {
             const blocked = tryBlockThunkedDllLoad(dllName, thunkedName, 4, "LoadLibraryW");
             if (blocked) return blocked;
@@ -1155,7 +1134,7 @@ function initModuleFunctions(): void {
 
         ensureProcessLocalCaches();
         pinUntrackedModules();
-        const wantsSystemCopy = requestsSystemCopyOfAppDirDll(dllName);
+        const wantsSystemCopy = requestsWrappedDll(dllName);
         const cached = wantsSystemCopy ? undefined : getCachedLoadLibraryHandle(dllName);
         if (cached !== undefined) {
             return { value: cached, stackCleanup: 4 };
@@ -1187,14 +1166,14 @@ function initModuleFunctions(): void {
             }
         }
 
-        // PRIORITY 2: thunked DLL (unless the game ships its own — appDirDlls)
-        const thunkedBase = appDirDllShadowsHle(dllName) ? undefined : getThunkedDllBase(dllName);
+        // PRIORITY 2: thunked DLL (unless the program gets its own file)
+        const thunkedBase = ownDllShadowsOurs(dllName) ? undefined : getThunkedDllBase(dllName);
         if (thunkedBase !== undefined) {
             const blocked = tryBlockThunkedDllLoad(dllName, thunkedName, 4, "LoadLibraryA", callerInfo);
             if (blocked) return blocked;
 
             // Under HLE video stubs, deny MSS32 for Smacker/Bink callers.
-            if (!EMU_NATIVE_VIDEO_DLLS && dllBaseName === 'mss32' && (isSmackerCaller || isBinkCaller)) {
+            if (dllBaseName === 'mss32' && (isSmackerCaller || isBinkCaller)) {
                 system.scheduler.setLastError(126); // ERROR_MOD_NOT_FOUND
                 Logger.warn(LogCategory.KERNEL32, `LoadLibraryA("${dllName}") denied for caller "${callerName || "unknown"}"`);
                 return { value: 0, stackCleanup: 4 };
@@ -1613,13 +1592,13 @@ export function registerFastPathModuleFunctions(dispatcher: HleDispatcher): void
         const name = Marshaler.readString(mem8, lpName);
         const thunkedName = getThunkedModuleName(name);
         // Answer ONLY where the slow path would answer the same. It consults the loaded-module
-        // registry FIRST, so a game shipping its own ddraw/d3d8 (manifest.appDirDlls) must not
-        // get the HLE image's base here — two handles for one name means it patches the wrong
-        // image. Same for manifest.disabledDlls: a module we must not provide.
+        // registry FIRST, so a program with its own ddraw/d3d8 must not get the HLE image's base
+        // here — two handles for one name means it patches the wrong image. Nor one that must not
+        // find the module.
         const registry = System.getInstance().process?.moduleRegistry;
         if (registry?.getByName(name)) return null;
-        if (appDirDllShadowsHle(name) || requestsSystemCopyOfAppDirDll(name)) return null;
-        if (findDisabledDllRule(name) || findDisabledDllRule(thunkedName)) return null;
+        if (ownDllShadowsOurs(name) || requestsWrappedDll(name)) return null;
+        if (isAbsent(name) || isAbsent(thunkedName)) return null;
         const base = getLoadedThunkedDllBase(name);
         if (base !== undefined) return base;
         return null; // Fall through to slow path for real DLLs, exe name, etc.

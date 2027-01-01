@@ -15,7 +15,7 @@ import { cancelDialog, isSentinelWndProc } from './dialog';
 import { paintDeclinedDialog } from './dialog-paint';
 import type { DirectThunkReturn } from './owner-draw';
 import { windows, type WindowInfo } from './shared-state';
-import { getDefDlgProcAddress, getDefWindowProcAddress, getDefWindowProcWAddress } from './system-classes';
+import { getDefDlgProcAddress, getDefWindowProcAddress, getDefWindowProcWAddress, isButtonWndProc } from './system-classes';
 import { windowGuest32 } from './window-screen';
 
 const WM_PAINT = 0x000F, WM_CLOSE = 0x0010, WM_SYSCOMMAND = 0x0112;
@@ -155,7 +155,8 @@ export function procedureOf(window: WindowInfo, wide: boolean): number {
 export function subclass(window: WindowInfo, procedure: number): void {
     if (window.isSystemControl && procedure !== 0) {
         // Everything here knows the class procedure of a control by its A address.
-        if (procedure === getDefWindowProcWAddress()) procedure = getDefWindowProcAddress();
+        if (procedure === getDefWindowProcWAddress()
+            || (window.systemControlClass === 'Button' && isButtonWndProc(procedure))) procedure = getDefWindowProcAddress();
         // With a procedure of the program the control paints itself, and gets WM_PAINT.
         window.wndProcSubclassed = procedure !== getDefWindowProcAddress();
     }

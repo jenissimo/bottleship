@@ -3,7 +3,7 @@
 import { Logger, LogCategory } from '../../core/logger';
 import { System } from '../../core/system';
 import type { WindowManager } from '../../runtime/windowing/window-manager';
-import { builtinSystemClasses, getBuiltinSystemClass, getDefDlgProcAddress, getDefWindowProcAddress, resetDefWindowProcCache, type BuiltinSystemClass } from './system-classes';
+import { resolveModuleWndProcStub, builtinSystemClasses, getBuiltinSystemClass, getDefDlgProcAddress, getDefWindowProcAddress, resetDefWindowProcCache, type BuiltinSystemClass } from './system-classes';
 import { getSystemCursorHandle, IDC_ARROW } from './system-cursors';
 import { pickDefined, type FieldPolicy } from '../../savestate/participant';
 
@@ -264,4 +264,10 @@ export function restoreUser32Classes(s: User32ClassState): void {
     nextClassId = s.nextClassId;
     builtinClassInfoCache.clear();
     for (const [name, c] of s.builtins) builtinClassInfoCache.set(name, { ...c, atom: getBuiltinSystemClass(name)!.atom, global: true });
+}
+
+export function classProcedure(info: User32ClassInfo, wide: boolean): number {
+    if (info.className !== 'Button' || !info.isBuiltinSystemClass ||
+        !info.lpfnWndProc || info.lpfnWndProc !== getDefWindowProcAddress()) return info.lpfnWndProc;
+    return resolveModuleWndProcStub('user32', wide ? 'ButtonWndProcW' : 'ButtonWndProcA') || info.lpfnWndProc;
 }

@@ -103,6 +103,11 @@ describe("InsertMenu", () => {
         expect(getMenuItems(popup).map(({ id, text }) => [id, text])).toEqual([[9, "對"], [7, "&Game"]]);
         expect(callMenu("CheckMenuItem", [popup, 9, 8])).toBe(0);
         expect(callMenu("GetMenuState", [popup, 9, 0])).toBe(8);
+        expect(callMenu("ModifyMenuA", [root, 9, 0, 10, ansi])).toBe(1);
+        expect(callMenu("ModifyMenuW", [root, 0, 0x410, popup, unicode])).toBe(1);
+        expect(callMenu("ModifyMenuW", [root, 8, 0x400, 11, unicode])).toBe(0);
+        expect(getMenuItems(root)[0]?.text).toBe("對");
+        expect(getMenuItems(popup).map(({ id, text }) => [id, text])).toEqual([[10, "&Game"], [7, "&Game"]]);
     });
 });
 

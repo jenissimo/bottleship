@@ -20,9 +20,14 @@ export class ImmediateRun implements WriteBufRunConsumer {
     /** @transient(the memory of the last run under another type) */
     private floats = new Float32Array(0);
 
+    entries = 0;
+    next = 0;
+
     constructor(private readonly ctx: OpenGLContext) {}
 
     run(_mem8: Uint8Array, words: Uint32Array, base: number, offset: number, head: number, tables: WriteBufRunTables): number {
+        this.entries = 0;
+        this.next = offset;
         const { ctx } = this, { owners, ops } = tables;
         let { floats } = this;
         if (floats.buffer !== words.buffer || floats.byteOffset !== words.byteOffset || floats.length !== words.length) {
@@ -37,10 +42,13 @@ export class ImmediateRun implements WriteBufRunConsumer {
             if (ops[id] === RunOp.BEGIN) {
                 beginPrimitive(ctx, words[at + 1], same >= 0);
                 offset += 8;
+                this.entries++;
             } else if (ops[id] === RunOp.END) {
                 same = endPrimitive(ctx, same);
                 offset += 8;
+                this.entries++;
             } else offset = this.attributes(words, floats, base, offset, head, tables);
+            this.next = offset;
         }
         return offset;
     }
@@ -54,7 +62,7 @@ export class ImmediateRun implements WriteBufRunConsumer {
         let coloured = false, textured = false;
         let target = ctx.immediateFlatBuf, at = ctx.immediateFlatCount * VERT_FLOATS;
         const first = (base + offset) >> 2, end = (base + head) >> 2;
-        let p = first;
+        let p = first, count = 0;
         while (p < end) {
             const id = words[p];
             if (id >= owners.length || owners[id] !== this) break;
@@ -100,6 +108,7 @@ export class ImmediateRun implements WriteBufRunConsumer {
                     else { a = 1; p += 4; }
                 }
             }
+            count++;
         }
         ctx.immediateFlatCount = at / VERT_FLOATS;
         normal[0] = nx; normal[1] = ny; normal[2] = nz;
@@ -108,6 +117,7 @@ export class ImmediateRun implements WriteBufRunConsumer {
             color[0] = r; color[1] = g; color[2] = b; color[3] = a;
             applyColorMaterial(ctx);
         }
+        this.entries += count;
         return offset + ((p - first) << 2);
     }
 }

@@ -10,6 +10,7 @@ export const STATELESS_MODULES: Readonly<Record<string, string>> = {
     msimg32: 'AlphaBlend, GradientFill and TransparentBlt draw into DCs that gdi32 owns',
     wintrust: 'WinVerifyTrust answers a fixed verdict',
     iphlpapi: 'adapter queries write into the caller\'s buffers; no handle and no address change notification is given out',
+    avrt: 'multimedia thread scheduling requests fail without creating task handles',
     dnsapi: 'queries fail without allocating records, and freeing records does nothing',
     crypt32: 'open certificate stores, contexts and chains are refused by name; the keys of CryptProtectData are in the database of the browser',
     winspool: 'OpenPrinter fails and the queries answer fixed values; no printer handle exists',

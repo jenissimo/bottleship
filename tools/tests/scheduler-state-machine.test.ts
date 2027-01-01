@@ -1535,6 +1535,41 @@ describe("scheduler/thread-exit liveness — survivor switched in after a siblin
         expect(yielded).toBe(true);
     });
 
+    for (const applied of [true, false]) {
+        test(`a restore that pauses during yield resume keeps the CPU stopped (applied=${applied})`, () => {
+            const s = mkProcSched();
+            inject(s, mkThread(1, ThreadState.RUNNING), { current: true });
+            const scheduler = s as any;
+            const sys = System.getInstance();
+            const wasPaused = sys.isPaused;
+            const sources: string[] = [];
+            let runs = 0;
+            let served = 0;
+            scheduler.yieldCpu = fakeCpu({ eip: 0x00401000 });
+            scheduler.yieldEngine = { run: () => { runs++; }, stop: () => {} };
+            scheduler.yieldMs = 4;
+            scheduler.yieldStartMs = performance.now();
+            scheduler.serveWhileIdle = () => { served++; };
+            scheduler.onPollAsyncRestores = (_cpu: unknown, source: string) => {
+                sources.push(source);
+                sys.isPaused = true;
+                return applied;
+            };
+            try {
+                sys.isPaused = false;
+                s.intentionalYield = true;
+                scheduler.resumeFromYield();
+                expect(runs).toBe(0);
+                expect(served).toBe(0);
+                expect(sources).toEqual(["yieldToHost.resume"]);
+                expect(s.intentionalYield).toBe(false);
+                expect(scheduler.idleYieldResumeActive).toBe(false);
+            } finally {
+                sys.isPaused = wasPaused;
+            }
+        });
+    }
+
     // A pause landing while every thread sleeps finds v86 already stopped by the yield, so it
     // stops nothing; the yield's own resume then restarted the guest under the pause.
     test("an idle-yield resume does not restart a paused CPU", () => {

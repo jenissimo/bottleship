@@ -137,3 +137,31 @@ describe('ThunkResult.resumeOnOwner', () => {
         expect(f.d.pendingAsyncRestores).toEqual([replacement]);
     });
 });
+
+it('stops once after the owner has its result and the restore queue is empty', () => {
+    const f = fixture();
+    const seen: number[][] = [];
+    f.d.afterNextAsyncRestore(() => seen.push([f.restored.length, f.d.pendingAsyncRestoreCount()]));
+    f.queue(() => 7);
+    expect(f.poll()).toBe(false);
+    expect(seen).toEqual([]);
+    f.setThread(1);
+    expect(f.poll()).toBe(true);
+    f.queue(() => 8);
+    expect(f.poll()).toBe(true);
+    expect(seen).toEqual([[1, 0]]);
+});
+
+it('cancels the restore stop on timeout or dispatcher reset', () => {
+    for (const reset of [false, true]) {
+        const f = fixture();
+        let calls = 0;
+        const cancel = f.d.afterNextAsyncRestore(() => calls++);
+        if (reset) f.d.reset();
+        else cancel();
+        f.setThread(1);
+        f.queue(() => 9);
+        f.poll();
+        expect(calls).toBe(0);
+    }
+});

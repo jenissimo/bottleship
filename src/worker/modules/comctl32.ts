@@ -316,6 +316,7 @@ export class Comctl32 implements IModule {
             const index = args[1] | 0;
             const list = this.imageLists.get(handle);
             if (!list) return -1;
+            if (index === -1) return list.count++;
             if (index >= list.count) {
                 list.count = index + 1;
             }

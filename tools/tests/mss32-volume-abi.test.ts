@@ -24,6 +24,7 @@ function context(memory: Uint8Array): MSSContext {
         streams: new Map(),
         streamCallbacks: new Map(),
         pendingStreamCallbacks: [],
+        pendingEOSCallbacks: [],
         ribProviders: new Map(),
         digitalDriverHandle: DRIVER,
         preferences: new Array(32).fill(0),

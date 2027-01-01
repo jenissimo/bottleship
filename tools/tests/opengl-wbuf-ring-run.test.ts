@@ -25,6 +25,7 @@ function snapshot(r: GLRing) {
         cull: c.enableFlags.has(0x0B44),
         draws: c.frameSnapshot.drawCalls,
         foreign: r.foreign,
+        hits: r.hits(),
     };
 }
 

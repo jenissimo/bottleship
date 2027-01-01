@@ -337,6 +337,7 @@ export class MSS32 implements IModule {
         ctx.pendingTimerCallbacks.length = 0;
         ctx.pendingEOSCallbacks.length = 0;
         ctx.pendingEOBCallbacks.length = 0;
+        ctx.pendingStreamCallbacks.length = 0;
         ctx.insideAilServe = false;
         clearQuickAudio(ctx);
         resetMssRingBuffers();

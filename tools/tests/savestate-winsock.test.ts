@@ -113,12 +113,12 @@ describe("winsock idle participant", () => {
         try {
             const covered = savestateParticipants.coveredModules();
             expect([covered.has("wsock32"), covered.has("ws2_32")]).toEqual([true, true]);
-            expect(savestateParticipants.schemas().winsock).toEqual({ version: 3, schemaHash: "e3d692c19297dda9" });
+            expect(savestateParticipants.schemas().winsock).toEqual({ version: 4, schemaHash: "45c40eba56b9092e" });
             const participant = savestateParticipants.all().find(p => p.id === "winsock")!;
             expect(participant.order).toBe(77);
             expect(participant.capture({} as never)).toEqual(s.capture() as unknown as SaveValue);
             s.call(s.ws2_32, "WSAStartup", [0x0202, 0x1000]);
-            s.call(s.ws2_32, "socket", [2, 1, 6]);
+            s.call(s.ws2_32, "socket", [2, 3, 255]);
             expect(() => participant.capture({} as never)).toThrow(CaptureRefusal);
         } finally {
             undo();
@@ -248,17 +248,17 @@ describe("winsock idle participant", () => {
         expect(s.memory.slice(first.protoent, first.servent + 96)).toEqual(before);
     });
 
-    test("an open stream socket refuses the save by kind and handle until it is closed", () => {
-        const env = environment(), s = env.open(), hex = (n: number) => `0x${n.toString(16)}`;
+    test("an offline stream can be captured before and after listen, including its handle flags", () => {
+        const env = environment(), s = env.open();
         s.call(s.ws2_32, "WSAStartup", [0x0202, 0x1000]);
         const tcp = s.call(s.wsock32, "socket", [2, 1, 6]);
-        expect(() => s.capture()).toThrow(`${NOT_IDLE}socket ${hex(tcp)} (TCP): is not a datagram socket`);
+        expect(s.capture().datagrams[0]?.config.type).toBe(1);
         expect(s.call(s.wsock32, "bind", [tcp, s.sockaddr(0x2000, 4321), 16])).toBe(0);
         expect(s.call(s.wsock32, "listen", [tcp, 5])).toBe(0);
-        expect(() => s.capture()).toThrow(`${NOT_IDLE}socket ${hex(tcp)} (TCP, listening on port 4321): is not a datagram socket`);
+        expect(s.capture().datagrams[0]?.config.listenBacklog).toBe(5);
         s.state.table.setHandleFlags(tcp, 2, 2);
         expect(s.call(s.ws2_32, "closesocket", [tcp])).toBe(0);
-        expect(() => s.capture()).toThrow(`socket ${hex(tcp)} (TCP, listening on port 4321)`);
+        expect(s.capture().datagrams[0]!.handleFlags & 2).toBe(2);
         s.state.table.setHandleFlags(tcp, 2, 0);
         expect(s.call(s.ws2_32, "closesocket", [tcp])).toBe(0);
         expect(s.capture().startups).toBe(1);
@@ -402,8 +402,8 @@ describe("winsock idle participant", () => {
     test("more than four open things are counted and the list is cut", () => {
         const env = environment(), s = env.open();
         s.call(s.ws2_32, "WSAStartup", [0x0202, 0x1000]);
-        const first = s.call(s.ws2_32, "socket", [2, 1, 6]), hex = (n: number) => `socket 0x${n.toString(16)} (TCP): is not a datagram socket`;
-        for (let i = 1; i < 12; i++) s.call(s.ws2_32, "socket", [2, 1, 6]);
+        const first = s.call(s.ws2_32, "socket", [2, 3, 255]), hex = (n: number) => `socket 0x${n.toString(16)} (RAW): is not a datagram socket`;
+        for (let i = 1; i < 12; i++) s.call(s.ws2_32, "socket", [2, 3, 255]);
         expect(() => s.capture()).toThrow(`winsock: not idle, 12 thing(s) open: ${[0, 1, 2, 3].map(i => hex(first + i)).join(", ")}, …`);
     });
 
@@ -411,7 +411,7 @@ describe("winsock idle participant", () => {
         const env = environment(), saved = (await used(env)).capture(), s = env.open();
         s.call(s.ws2_32, "WSAStartup", [0x0202, 0x1000]);
         const socket = s.call(s.ws2_32, "socket", [2, 2, 17]), stream = s.call(s.ws2_32, "socket", [2, 1, 6]);
-        expect(() => s.restore(saved)).toThrow(`winsock: the fresh session is not idle: socket 0x${stream.toString(16)} (TCP): is not a datagram socket, socket 0x${socket.toString(16)} (UDP)`);
+        expect(() => s.restore(saved)).toThrow(`winsock: the fresh session is not idle: socket 0x${socket.toString(16)} (UDP), socket 0x${stream.toString(16)} (TCP)`);
         expect(s.state.counter.captureState()).toEqual({ startups: 1, version: 0x0202 });
     });
 });
@@ -439,7 +439,7 @@ describe("winsock idle check in the socket actor", () => {
         expect((kernel.execute(one, "openForSavestate", []) as { count: number }).count).toBe(0);
         expect(kernel.execute(two, "closesocket", [copy], true)).toBe(0);
         expect((kernel.execute(two, "openForSavestate", []) as { count: number }).count).toBe(0);
-        for (let i = 0; i < 10; i++) kernel.execute(one, "socket", [1, 2, 6]);
+        for (let i = 0; i < 10; i++) kernel.execute(one, "socket", [3, 2, 255]);
         const many = kernel.execute(one, "openForSavestate", []) as { count: number; open: string[] };
         expect([many.count, many.open.length]).toEqual([10, 8]);
         kernel.execute(one, "advanceHandles", [0x10000400]);
@@ -461,8 +461,8 @@ describe("winsock idle check in the socket actor", () => {
             expect(table.openForSavestate().idle.map(item => item.handle)).toEqual([socket]);
             expect(capture().datagrams.map(item => item.handle)).toEqual([socket]);
             const stream = table.socket(1, 2, 6);
-            expect(table.openForSavestate()).toMatchObject({ count: 1, open: [`socket 0x${stream.toString(16)} (TCP): is not a datagram socket`], nextHandle: stream + 1 });
-            expect(capture).toThrow(`${NOT_IDLE}socket 0x${stream.toString(16)} (TCP): is not a datagram socket`);
+            expect(table.openForSavestate()).toMatchObject({ count: 1, open: [`socket 0x${stream.toString(16)} (TCP): uses an online TCP provider`], nextHandle: stream + 1 });
+            expect(capture).toThrow(`${NOT_IDLE}socket 0x${stream.toString(16)} (TCP): uses an online TCP provider`);
             table.closesocket(stream);
             table.closesocket(socket);
             expect(capture().nextSocket).toBe(stream + 1);

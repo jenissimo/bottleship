@@ -9,7 +9,7 @@ import { Mem } from '../memory/mem-accessor';
 import { readGuidFromMem } from './typelib/typelib-types';
 import { registerHleComServer, lookupHleComClass } from './hle-com-registry';
 import { retainHleModuleLoaded, type HleModuleLoadReference } from '../hle-module-images';
-import { isBlockedByDisabledDlls } from '../hle-system-catalog';
+import { isDllAbsent } from '../hle-system-catalog';
 
 const UNKNOWN = '00000000-0000-0000-c000-000000000046';
 const FACTORY = '00000001-0000-0000-c000-000000000046';
@@ -42,7 +42,7 @@ export class HleComServer {
     get holdsLoaderReference(): boolean { return this.loaderReference !== undefined; }
     /** COM loads the registered server before asking it to accept the requested IID. */
     acquireLoaderReference(attach = true): boolean {
-        if (isBlockedByDisabledDlls(this.descriptor.name)) return false;
+        if (isDllAbsent(this.descriptor.name)) return false;
         const generation = this.process.resetGeneration ?? 0;
         if (this.loaderReference && this.loaderGeneration === generation) return true;
         this.releaseLoaderReference();

@@ -59,3 +59,14 @@ for (const [name, what, before, answer, after] of [
         expect({ bare, takes, locked }).toEqual({ bare: [], takes: 1, locked: false });
     });
 }
+
+test("the fast paths leave a section at no multiple of 4 to the handlers", () => {
+    const section = SECTION + 2, view = new DataView(mem.buffer);
+    view.setUint32(STACK + 4, section, true);
+    [0, 0, 1, ME, 0x44, 0].forEach((value, i) => view.setUint32(section + i * 4, value, true));
+    const before = [...mem];
+    for (const name of ["EnterCriticalSection", "LeaveCriticalSection"]) {
+        expect(fastPaths[name]!(STACK, view, mem, words, null)).toBeNull();
+        expect([...mem]).toEqual(before);
+    }
+});

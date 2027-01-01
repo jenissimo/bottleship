@@ -1,3 +1,5 @@
+import { WinHelp } from "./WinHelp";
+import type { HelpTopic } from "../worker/modules/user32/winhelp";
 import { ArrowRight } from "@phosphor-icons/react";
 import { EmulatorInfo, EmulatorToolbar, type Engine } from "./EmulatorBar";
 import { PerformanceHud } from "./PerformanceHud";
@@ -417,6 +419,7 @@ export default function App() {
   const dismissLayerHint = useCallback(() => setLayerHint(false), []);
   const [refusedLayers, setRefusedLayers] = useState<RefusedLayers | null>(null);
   const [fpuStrictEnabled, setFpuStrictEnabled] = useState(false);
+  const [helpTopics, setHelpTopics] = useState<HelpTopic[] | null>(null);
   const [messageBox, setMessageBox] = useState<MessageBoxRequest | null>(null);
   const [fileDialogs, setFileDialogs] = useState<FileDialogRequest[]>([]);
   const fileDialog = fileDialogs[0] ?? null;
@@ -1047,7 +1050,7 @@ export default function App() {
   // folder, and dropping the hold for a moment would let the guest take the pointer back.
   // updatePointerLockIntent reads only refs and the store, so whichever render's copy runs here
   // does the same thing.
-  const pageDialog = messageBox !== null || fileDialog !== null;
+  const pageDialog = helpTopics !== null || messageBox !== null || fileDialog !== null;
   useEffect(() => {
     if (!pageDialog) return;
     relativeIntent.setHostHold(true);
@@ -2122,6 +2125,10 @@ export default function App() {
         const targetWorker = worker instanceof SessionWorker ? worker.replyTarget(event) : event.target as Worker;
         setFileDialogs(queue => queue.map(dialog => dialog.id === id && dialog.worker === targetWorker
           ? { ...dialog, state, directory: state.directory ?? dialog.directory, entries: state.entries ?? dialog.entries } : dialog));
+      }
+      if (event.data?.type === "winhelp") {
+        setHelpTopics(event.data.topics);
+        return;
       }
       if (event.data?.type === "message_box_shown") {
         // The box is a window of the program. Only the harness has something to do with it here.
@@ -3858,6 +3865,7 @@ export default function App() {
         />
       )}
 
+      {helpTopics && <WinHelp topics={helpTopics} close={() => setHelpTopics(null)} />}
       {messageBox && (
         <MessageBoxModal messageBox={messageBox} onClose={() => setMessageBox(null)} />
       )}

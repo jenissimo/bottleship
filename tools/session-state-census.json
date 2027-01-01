@@ -271,9 +271,6 @@
     "lastSeenBytes",
     "ledgerSince"
   ],
-  "src/worker/core/cpu/emulator-config.ts": [
-    "VIDEO_DLL_NAMES"
-  ],
   "src/worker/core/cpu/hypercall-data.ts": [
     "BULK_MEMORY_HANDLERS",
     "WASM_WRITE_HANDLERS",
@@ -532,9 +529,6 @@
   ],
   "src/worker/core/pe-export-names.ts": [
     "shippedExportNames"
-  ],
-  "src/worker/core/pe-import-binding.ts": [
-    "HLE_ONLY_DLLS"
   ],
   "src/worker/core/pe-loader.ts": [
     "static PELoader.CRT_MATH_MODULES",

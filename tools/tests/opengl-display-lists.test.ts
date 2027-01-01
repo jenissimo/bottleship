@@ -356,6 +356,7 @@ describe("baked lists", () => {
             for (let n = random(3); n > 0; n--) calls.push(attribute());
             if (random(4) === 0) calls.push(...([["glPushAttrib", GL_CURRENT_BIT], attribute(), ["glPopAttrib"]] as [string, ...number[]][]));
             if (random(3) === 0) calls.push(["glEnable", GL_BLEND], ["glTranslatef", value(), value(), 0]);
+            if (random(5) === 0) calls.push(["glCallList", 2 + random(2)]);
             calls.push(["glBegin", [GL_POINTS, GL_TRIANGLES, 5, 6, GL_QUADS, 9][random(6)]]);
             for (let n = random(7), first = true; n > 0; n--, first = false) {
                 if (first || seed % 2 === 0) for (let m = random(3); m > 0; m--) calls.push(attribute());
@@ -374,6 +375,8 @@ describe("baked lists", () => {
             const results = [true, false].map(keepBaked => {
                 const r = openGLRig();
                 color(r, .5, .25, .125); r.call("glNormal3f", 0, bits(1), 0); r.call("glMultiTexCoord2f", GL_TEXTURE0 + 1, bits(.5), bits(.5));
+                compile(r, 2, () => { color(r, .125, .75, 1); r.call("glMultiTexCoord2f", GL_TEXTURE0 + 1, 0, bits(.75)); });
+                compile(r, 3, () => { r.call("glBegin", 9); for (const x of [1, 2, 4, 5]) { r.call("glNormal3f", bits(x / 8), 0, 0); r.call("glVertex2i", x, x * x); } r.call("glEnd"); });
                 compile(r, 1, () => { for (const [name, ...args] of calls) r.call(name, ...args); });
                 const list = r.context().displayLists.get(1)!;
                 if (keepBaked && list.prebaked) baked++;

@@ -9,6 +9,7 @@ export interface HaltIo {
     flushWriteBuffer(): void;
     readiness(): Readiness;
     sleep(ms: number): Promise<void>;
+    afterRestore?(pause: () => void): (() => void) | undefined;
 }
 
 export interface SafePoint {
@@ -36,7 +37,7 @@ export async function haltAtSafePoint(io: HaltIo): Promise<SafePoint> {
         },
     });
     const settle = async (): Promise<Readiness> => {
-        io.pause();
+        if (wasPaused || !io.isPaused()) io.pause();
         try {
             await stopped(io);
         } catch (e) {
@@ -55,8 +56,14 @@ export async function haltAtSafePoint(io: HaltIo): Promise<SafePoint> {
     for (let attempt = 0; attempt < HALT_ATTEMPTS; attempt++) {
         last = await settle();
         if (last.ready) return safePoint();
-        io.resume();
-        await io.sleep(3 + (attempt % 7));
+        const cancel = attempt + 1 < HALT_ATTEMPTS && last.blockers.some(b => b.kind === 'async-park' || b.kind === 'async-restore')
+            ? io.afterRestore?.(() => io.pause()) : undefined;
+        try {
+            io.resume();
+            await io.sleep(3 + (attempt % 7));
+        } finally {
+            cancel?.();
+        }
     }
     throw new CaptureRefusal(`savestate: no safe point: ${last ? describe(last) : ''}`);
 }

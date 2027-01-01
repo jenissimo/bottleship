@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { BottleShipMachine } from "../../src/worker/wwt/machine";
 import { HotCode } from "../../src/worker/wwt/hot-code";
-import { resolveWwtMode } from "../../src/worker/wwt/mode";
+import { requestedWwtMode } from "../../src/worker/wwt/mode";
 import { WwtCompiler, WwtTranslationStackOverflow } from "../../src/worker/wwt/translator";
 import { WwtWallClock } from "../../src/worker/wwt/wall-clock";
 import { WwtCpu } from "../../src/worker/wwt/cpu";
@@ -23,15 +23,15 @@ async function fastMachine() {
 }
 
 describe("WWT execution mode", () => {
-    test("uses fast unless a manifest or explicit compatibility option asks for protected", () => {
-        expect(resolveWwtMode(undefined, undefined)).toBe("fast");
-        expect(resolveWwtMode(undefined, "protected")).toBe("protected");
-        expect(resolveWwtMode(undefined, "unknown")).toBe("fast");
-        expect(resolveWwtMode("fast", "protected", "paged", "page-local")).toBe("fast");
-        expect(resolveWwtMode("protected", "fast")).toBe("protected");
-        expect(resolveWwtMode(undefined, "fast", "paged")).toBe("protected");
-        expect(resolveWwtMode(undefined, undefined, undefined, "page-local")).toBe("protected");
-        expect(resolveWwtMode(undefined, undefined)).toBe("fast");
+    test("the page goes before the manifest, and without either the program decides", () => {
+        expect(requestedWwtMode(undefined, undefined)).toBeUndefined();
+        expect(requestedWwtMode(undefined, "protected")).toBe("protected");
+        expect(requestedWwtMode(undefined, "fast")).toBe("fast");
+        expect(requestedWwtMode(undefined, "unknown")).toBeUndefined();
+        expect(requestedWwtMode("fast", "protected", "paged", "page-local")).toBe("fast");
+        expect(requestedWwtMode("protected", "fast")).toBe("protected");
+        expect(requestedWwtMode(undefined, "fast", "paged")).toBe("protected");
+        expect(requestedWwtMode(undefined, undefined, undefined, "page-local")).toBe("protected");
     });
 
     test("uses unsigned wall deadlines and rotates the epoch before wrap", () => {

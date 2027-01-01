@@ -1,3 +1,6 @@
+import { invokeMember } from "./invoke";
+import { readMsftLibrary } from "./msft";
+import { findResourceInPE } from "../../../modules/kernel32/resource";
 import { Process } from "../../process";
 import { System } from "../../system";
 import { ThunkImplementation } from "../../thunking/thunk-dispatcher";
@@ -66,6 +69,55 @@ export class TypeLibRuntime {
         this.typeInfoVtableAddr = 0;
     }
 
+    captureState() {
+        return {
+            libraries: [...this.typeLibInstances].map(([ptr, { refCount, descriptor, libAttrAddr }]) => ({
+                ptr, refCount, libAttrAddr, path: descriptor.path, libid: descriptor.libid,
+            })),
+            infos: [...this.typeInfoInstances].map(([ptr, { refCount, entry, libPtr, index, typeAttrAddr }]) => ({
+                ptr, refCount, libPtr, index, typeAttrAddr, guid: entry.guid, kind: entry.kind,
+            })),
+        };
+    }
+
+    restoreState(saved: ReturnType<TypeLibRuntime["captureState"]>): void {
+        const libs = new Map<number, TypeLibState>(), infos = new Map<number, TypeInfoState>();
+        const mem = this.process.getCurrentMemory();
+        const valid = (ptr: number, size: number) => Number.isInteger(ptr) && ptr > 0 && ptr + size <= mem.length;
+        const validObject = (ptr: number, table: number) => valid(ptr, 4) && Mem.readUint32(ptr) === table &&
+            !libs.has(ptr) && !infos.has(ptr);
+        for (const { ptr, refCount, path, libid, libAttrAddr } of saved.libraries) {
+            const descriptor = this.resolveDescriptor(path);
+            if (!descriptor || descriptor.libid !== libid || !validObject(ptr, this.typeLibVtableAddr) ||
+                !valid(libAttrAddr, TYPELIBATTR_SIZE) || readGuidFromMem(mem, libAttrAddr) !== normalizeGuid(libid) ||
+                !Number.isSafeInteger(refCount) || refCount < 0) throw new Error("oleaut32: invalid type library");
+            libs.set(ptr, { refCount, descriptor, libAttrAddr });
+        }
+        const parents = new Set<number>();
+        for (const { ptr, refCount, libPtr, index, typeAttrAddr, guid, kind } of saved.infos) {
+            const type = libs.get(libPtr)?.descriptor.types[index];
+            if (!Number.isInteger(index) || !type || type.guid !== guid || !validObject(ptr, this.typeInfoVtableAddr) ||
+                !valid(typeAttrAddr, TYPEATTR_SIZE) || readGuidFromMem(mem, typeAttrAddr) !== normalizeGuid(guid) ||
+                !Number.isSafeInteger(refCount) || refCount < 1 ||
+                (kind !== type.kind && !(kind === 3 && type.kind === 4 && ((type.flags ?? 0) & 64)))) {
+                throw new Error("oleaut32: invalid type info");
+            }
+            parents.add(libPtr);
+            infos.set(ptr, { refCount, entry: kind === type.kind ? type : { ...type, kind }, libPtr, index, typeAttrAddr });
+        }
+        for (const [ptr, lib] of libs) {
+            if (!lib.refCount && !parents.has(ptr)) throw new Error("oleaut32: unreferenced library");
+        }
+        this.typeLibInstances = libs;
+        this.typeInfoInstances = infos;
+    }
+
+    private dropUnusedLibrary(ptr: number): void {
+        if (this.typeLibInstances.get(ptr)?.refCount !== 0) return;
+        for (const info of this.typeInfoInstances.values()) if (info.libPtr === ptr) return;
+        this.typeLibInstances.delete(ptr);
+    }
+
     openForSavestate(): string[] {
         return [
             ...[...this.typeLibInstances].map(([address, state]) => `type library 0x${address.toString(16)} "${state.descriptor.name}"`),
@@ -83,7 +135,17 @@ export class TypeLibRuntime {
     resolveDescriptor(path: string): TypeLibDescriptor | null {
         const key = path.replace(/\\/g, "/").split("/").pop()?.toLowerCase() ?? "";
         if (matchSunTypeLibPath(path)) return SUN_TYPELIB;
-        return this.descriptorsByPath.get(key) ?? null;
+        const known = this.descriptorsByPath.get(key);
+        if (known) return known;
+        const module = this.process?.moduleRegistry?.getByName(key);
+        if (!module) return null;
+        const mem = this.process.getCurrentMemory();
+        const res = findResourceInPE(mem, module.baseAddress, "TYPELIB", 1);
+        if (!res) return null;
+        const start = module.baseAddress + res.dataRVA;
+        if (start + res.size > mem.length) return null;
+        const result = readMsftLibrary(mem.subarray(start, start + res.size), path);
+        return result;
     }
 
     resolveByLibId(libid: string): TypeLibDescriptor | null {
@@ -183,6 +245,7 @@ export class TypeLibRuntime {
             this.process.getCurrentMemory(),
             this.typeInfoVtableAddr
         );
+
         this.typeInfoInstances.set(objAddr, { refCount: 1, entry, libPtr, index, typeAttrAddr });
         return objAddr;
     }
@@ -260,7 +323,7 @@ export class TypeLibRuntime {
             const state = self.getTypeLibState(thisPtr);
             if (!state) return 0;
             state.refCount--;
-            if (state.refCount <= 0) self.typeLibInstances.delete(thisPtr);
+            self.dropUnusedLibrary(thisPtr);
             return Math.max(state.refCount, 0);
         };
 
@@ -490,7 +553,10 @@ export class TypeLibRuntime {
             const state = self.getTypeInfoState(thisPtr);
             if (!state) return 0;
             state.refCount--;
-            if (state.refCount <= 0) self.typeInfoInstances.delete(thisPtr);
+            if (state.refCount <= 0) {
+                self.typeInfoInstances.delete(thisPtr);
+                self.dropUnusedLibrary(state.libPtr);
+            }
             return Math.max(state.refCount, 0);
         };
 
@@ -531,13 +597,30 @@ export class TypeLibRuntime {
             TI_GetFuncDesc: notImpl,
             TI_GetVarDesc: notImpl,
             TI_GetNames: notImpl,
-            TI_GetRefTypeOfImplType: notImpl,
+            TI_GetRefTypeOfImplType: (_, mem, [ptr, index, out]) => {
+                const state = self.getTypeInfoState(ptr);
+                if (!state || !out || out + 4 > mem.length) return E_POINTER;
+                if ((index | 0) !== -1 || state.entry.kind !== 4 || !((state.entry.flags ?? 0) & 64)) return TYPE_E_ELEMENTNOTFOUND;
+                Mem.writeUint32(out, 0xfffffffe);
+                return S_OK;
+            },
             TI_GetImplTypeFlags: notImpl,
             TI_GetIDsOfNames: notImpl,
-            TI_Invoke: notImpl,
+            TI_Invoke: (ctx, mem, args) => {
+                const state = self.getTypeInfoState(args[0]);
+                if (!state) return E_POINTER;
+                return invokeMember(ctx, mem, args, state.entry);
+            },
             TI_GetDocumentation: notImpl,
             TI_GetDllEntry: notImpl,
-            TI_GetRefTypeInfo: notImpl,
+            TI_GetRefTypeInfo: (_, mem, [ptr, ref, out]) => {
+                const state = self.getTypeInfoState(ptr);
+                if (!state || !out || out + 4 > mem.length) return E_POINTER;
+                if ((ref | 0) !== -2 || state.entry.kind !== 4 || !((state.entry.flags ?? 0) & 64)) return TYPE_E_ELEMENTNOTFOUND;
+                const dual = self.createTypeInfo({...state.entry, kind: 3}, state.libPtr, state.index);
+                Mem.writeUint32(out, dual);
+                return dual ? S_OK : 0x8007000e;
+            },
             TI_AddressOfMember: notImpl,
             TI_CreateInstance: notImpl,
             TI_GetMops: notImpl,

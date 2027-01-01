@@ -109,47 +109,48 @@ export const generatesCoordinates = ({ textureGeneration }: OpenGLContext): bool
 
 /** @transient(normal matrix of one draw) */
 const normalMatrix = new Float64Array(9);
-/** One vertex: its place in object space and in eye space, the direction from the eye, and the normal there.
- *  @transient(written before every read) */
-const vertex = new Float64Array(14);
-const enum At { OBJECT = 0, EYE = 4, DIRECTION = 8, NORMAL = 11 }
+/** What the coordinates of one vertex are made from. @transient(written before every read) */
+const vertex = new Float64Array(20);
+const enum At { OBJECT = 0, EYE = 4, NORMAL = 8, REFLECTION = 12, SPHERE = 16 }
+/** Where a coordinate comes from: a plane of numbers and the place it stands in, or the generated value itself. */
+interface Source { plane: Float32Array | null; at: number }
 
-function normalize(at: At): void {
-    const length = Math.hypot(vertex[at], vertex[at + 1], vertex[at + 2]) || 1;
-    for (let i = 0; i < 3; i++) vertex[at + i] /= length;
-}
-
-function eyeVertex(modelview: Float32Array, buffer: Float32Array, at: number): void {
-    const x = buffer[at], y = buffer[at + 1], z = buffer[at + 2], w = buffer[at + 3];
-    for (let i = 0; i < 4; i++) {
-        vertex[At.OBJECT + i] = buffer[at + i];
-        vertex[At.EYE + i] = modelview[i] * x + modelview[4 + i] * y + modelview[8 + i] * z + modelview[12 + i] * w;
-    }
-    const nx = buffer[at + 8], ny = buffer[at + 9], nz = buffer[at + 10];
-    for (let i = 0; i < 3; i++) {
-        vertex[At.DIRECTION + i] = vertex[At.EYE + i];
-        vertex[At.NORMAL + i] = normalMatrix[i] * nx + normalMatrix[3 + i] * ny + normalMatrix[6 + i] * nz;
-    }
-    normalize(At.DIRECTION);
-    normalize(At.NORMAL);
-}
-
-const planeValue = (coefficients: Float32Array, at: At): number =>
-    coefficients[0] * vertex[at] + coefficients[1] * vertex[at + 1] + coefficients[2] * vertex[at + 2] + coefficients[3] * vertex[at + 3];
-
-/** Component `k` of the direction from the eye, mirrored at the surface. */
-const reflected = (k: number): number => vertex[At.DIRECTION + k] - 2 * vertex[At.NORMAL + k]
-    * (vertex[At.DIRECTION] * vertex[At.NORMAL] + vertex[At.DIRECTION + 1] * vertex[At.NORMAL + 1] + vertex[At.DIRECTION + 2] * vertex[At.NORMAL + 2]);
-
-function generated({ mode, objectPlane, eyePlane }: GLTexGenState, coordinate: number): number {
+function sourceOf({ mode, objectPlane, eyePlane }: GLTexGenState, coordinate: number): Source {
     switch (mode) {
-        case GL_OBJECT_LINEAR: return planeValue(objectPlane, At.OBJECT);
-        case GL_EYE_LINEAR: return planeValue(eyePlane, At.EYE);
-        case GL_SPHERE_MAP: return reflected(coordinate) / (2 * Math.hypot(reflected(0), reflected(1), reflected(2) + 1) || 1) + 0.5;
-        case GL_REFLECTION_MAP: return reflected(coordinate);
-        case GL_NORMAL_MAP: return vertex[At.NORMAL + coordinate];
-        default: return 0;
+        case GL_OBJECT_LINEAR: return { plane: objectPlane, at: At.OBJECT };
+        case GL_EYE_LINEAR: return { plane: eyePlane, at: At.EYE };
+        case GL_NORMAL_MAP: return { plane: null, at: At.NORMAL + coordinate };
+        case GL_REFLECTION_MAP: return { plane: null, at: At.REFLECTION + coordinate };
+        default: return { plane: null, at: At.SPHERE + coordinate };
     }
+}
+
+const generated = ({ plane, at }: Source): number =>
+    plane ? plane[0] * vertex[at] + plane[1] * vertex[at + 1] + plane[2] * vertex[at + 2] + plane[3] * vertex[at + 3] : vertex[at];
+
+function placeVertex(modelview: Float32Array, buffer: Float32Array, at: number): void {
+    const x = buffer[at], y = buffer[at + 1], z = buffer[at + 2], w = buffer[at + 3];
+    vertex[At.OBJECT] = x; vertex[At.OBJECT + 1] = y; vertex[At.OBJECT + 2] = z; vertex[At.OBJECT + 3] = w;
+    vertex[At.EYE] = modelview[0] * x + modelview[4] * y + modelview[8] * z + modelview[12] * w;
+    vertex[At.EYE + 1] = modelview[1] * x + modelview[5] * y + modelview[9] * z + modelview[13] * w;
+    vertex[At.EYE + 2] = modelview[2] * x + modelview[6] * y + modelview[10] * z + modelview[14] * w;
+    vertex[At.EYE + 3] = modelview[3] * x + modelview[7] * y + modelview[11] * z + modelview[15] * w;
+}
+
+/** The normal, the direction from the eye mirrored at the surface, and its place on the sphere. Math.hypot takes several times as long. */
+function mirrorVertex(buffer: Float32Array, at: number): void {
+    const x = buffer[at + 8], y = buffer[at + 9], z = buffer[at + 10], m = normalMatrix;
+    let nx = m[0] * x + m[3] * y + m[6] * z, ny = m[1] * x + m[4] * y + m[7] * z, nz = m[2] * x + m[5] * y + m[8] * z;
+    const normal = Math.sqrt(nx * nx + ny * ny + nz * nz) || 1;
+    nx /= normal; ny /= normal; nz /= normal;
+    let dx = vertex[At.EYE], dy = vertex[At.EYE + 1], dz = vertex[At.EYE + 2];
+    const distance = Math.sqrt(dx * dx + dy * dy + dz * dz) || 1;
+    dx /= distance; dy /= distance; dz /= distance;
+    const twice = 2 * (dx * nx + dy * ny + dz * nz), rx = dx - nx * twice, ry = dy - ny * twice, rz = dz - nz * twice;
+    const sphere = 2 * Math.sqrt(rx * rx + ry * ry + (rz + 1) * (rz + 1)) || 1;
+    vertex[At.NORMAL] = nx; vertex[At.NORMAL + 1] = ny; vertex[At.NORMAL + 2] = nz;
+    vertex[At.REFLECTION] = rx; vertex[At.REFLECTION + 1] = ry; vertex[At.REFLECTION + 2] = rz;
+    vertex[At.SPHERE] = rx / sphere + 0.5; vertex[At.SPHERE + 1] = ry / sphere + 0.5; vertex[At.SPHERE + 2] = rz / sphere + 0.5;
 }
 
 /** What the fixed functions make of the coordinates of assembled vertices, whose positions are still in object
@@ -168,15 +169,18 @@ function transformUnit(
     buffer: Float32Array, base: number, count: number, slot: number,
 ): void {
     const modelview = modelviewStack.stack[modelviewStack.top];
-    if (enabled) prepareNormalMatrix(modelview, normalMatrix);
+    const [s0, t0, r0, q0] = coordinates.map(sourceOf);
+    const mirrors = [s0, t0, r0, q0].some(({ at }, k) => (enabled >> k & 1) !== 0 && at >= At.NORMAL);
+    if (mirrors) prepareNormalMatrix(modelview, normalMatrix);
     for (let v = 0, at = base; v < count; v++, at += VERT_FLOATS) {
         let s = buffer[at + slot], t = buffer[at + slot + 1], r = 0, q = 1;
         if (enabled) {
-            eyeVertex(modelview, buffer, at);
-            if (enabled & 1) s = generated(coordinates[0], 0);
-            if (enabled & 2) t = generated(coordinates[1], 1);
-            if (enabled & 4) r = generated(coordinates[2], 2);
-            if (enabled & 8) q = generated(coordinates[3], 3);
+            placeVertex(modelview, buffer, at);
+            if (mirrors) mirrorVertex(buffer, at);
+            if (enabled & 1) s = generated(s0);
+            if (enabled & 2) t = generated(t0);
+            if (enabled & 4) r = generated(r0);
+            if (enabled & 8) q = generated(q0);
         }
         if (matrix) {
             const x = s, y = t, w = q;

@@ -49,6 +49,7 @@ import { parsePeImports, isPeImage } from "../packages/formats/src/pe";
 import { trapsUnknownImport } from "../src/worker/core/pe-import-binding";
 import { ApiCoverageIndex } from "../src/worker/tools/api-coverage";
 import { LoaderBindings } from "./loader-bindings";
+import type { DllSettings } from "../src/worker/core/dll-policy";
 import { moduleExports, type ModuleExports } from "./module-exports";
 
 const REPO = resolve(import.meta.dir, "..");
@@ -140,11 +141,11 @@ function* peFilesFromWgb(archive: string, queue: string[]): Generator<[string, U
     }
 }
 
-/** The DLLs that the manifest of a bundle takes from the game's own files. */
-function appDirDllsOf(target: string, isArchive: boolean): string[] {
-    if (!isArchive) return [];
+/** What the manifest of a bundle says about its DLLs. */
+function dllSettingsOf(target: string, isArchive: boolean): DllSettings {
+    if (!isArchive) return {};
     const { status, stdout } = spawnSync("bun", [join(REPO, "tools", "wgb.ts"), "cat", target, "manifest.json"], { encoding: "utf8" });
-    return status === 0 ? JSON.parse(stdout).emulator?.appDirDlls ?? [] : [];
+    return status === 0 ? JSON.parse(stdout).emulator ?? {} : {};
 }
 
 /** `MZ` in the first two bytes, without reading the rest — a `.big` archive costs 2 bytes. */
@@ -264,7 +265,7 @@ async function main(): Promise<void> {
         if (!extname(file)) continue;
         guestDlls.set(basename(file).toLowerCase().replace(/\.dll$/, ""), file);
     }
-    const bindings = new LoaderBindings(modules, name => guestDlls.get(name.toLowerCase()), appDirDllsOf(resolvedTarget, isArchive));
+    const bindings = new LoaderBindings(modules, name => guestDlls.get(name.toLowerCase()), dllSettingsOf(resolvedTarget, isArchive));
 
     for (const [name, bytes] of source) {
         if (!isPeImage(bytes)) continue;

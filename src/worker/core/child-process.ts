@@ -10,6 +10,7 @@ import type { GuestImagePatch } from './system';
 import type { HostJitMode } from '../../utils/host-jit-policy';
 import type { ProcessStartupInfo } from './process-startup-info';
 import { ChildWorkerPreload } from './child-worker-preload';
+import { modeForProgram } from '../wwt/program-mode';
 
 export interface ChildProcessPreparation { imagePatches?: GuestImagePatch[]; }
 
@@ -113,8 +114,10 @@ export interface ChildBoot extends ChildProcessRequest {
     /** What the page told the parent about the device. */
     appleMobile?: boolean;
     cpuBackend?: 'v86' | 'wwt';
-    wwtFlatRam?: boolean;
+    /** What the page or the bundle asked for. */
     wwtMode?: import("../wwt/mode").WwtMode;
+    /** What this program needs, when nobody asked: a launcher and its game can differ. */
+    programWwtMode?: import("../wwt/mode").WwtMode;
     wwtProcessors?: number;
     /** The game whose crash decides about them next time, if nobody asked for a number. */
     processorsChosenFor?: string;
@@ -202,7 +205,7 @@ let nextChildBootId = 1;
 const unfinished = new Set<ChildProcessRecord>();
 let publishSession: ((port: MessagePort, record: ChildProcessRecord) => void) | undefined;
 let sessionFinished: (() => void) | undefined;
-let bootContext: (() => Pick<ChildBoot, 'config' | 'registry' | 'sessionObjects' | 'jitMode' | 'jitReason' | 'appleMobile' | 'cpuBackend' | 'wwtFlatRam' | 'wwtMode' | 'wwtProcessors' | 'processorsChosenFor' | 'debugFlags'>) | undefined;
+let bootContext: (() => Pick<ChildBoot, 'config' | 'registry' | 'sessionObjects' | 'jitMode' | 'jitReason' | 'appleMobile' | 'cpuBackend' | 'wwtMode' | 'wwtProcessors' | 'processorsChosenFor' | 'debugFlags'>) | undefined;
 export function setChildBootContext(provider: typeof bootContext): void { bootContext = provider; }
 
 /** Applies a child's registry write to THIS process's store — the registry is system-wide,
@@ -385,21 +388,31 @@ export function startChildProcess(vfs: VirtualFileSystem, request: ChildProcessR
             alive = false;
             if (context.signal.aborted) settleReady(new ChildProcessCancelled());
         });
-        const file = await vfs.open(request.imagePath, 0x80000000, 3);
-        context.checkActive();
-        if (!file) throw missingImageError(vfs, request.imagePath);
-        const bytes = new Uint8Array(vfs.getFileSize(file.path));
+        const readImage = async (path: string): Promise<Uint8Array | null> => {
+            const file = await vfs.open(path, 0x80000000, 3);
+            context.checkActive();
+            if (!file) return null;
+            const bytes = new Uint8Array(vfs.getFileSize(file.path));
+            let offset = 0;
+            while (offset < bytes.length) {
+                const chunk = await vfs.read(file, bytes.length - offset);
+                context.checkActive();
+                if (!chunk.length) throw new Error(`Short read of child image: ${path}`);
+                bytes.set(chunk, offset);
+                offset += chunk.length;
+            }
+            return bytes;
+        };
+        const bytes = await readImage(request.imagePath);
+        if (!bytes) throw missingImageError(vfs, request.imagePath);
         // Nothing to load: an empty file is not a Win32 image, and the child would wait
         // for a readiness it can never signal.
         if (!bytes.length) throw new ChildStartFailure(`Child image is empty: ${request.imagePath}`, ERROR_BAD_EXE_FORMAT);
-        let offset = 0;
-        while (offset < bytes.length) {
-            const chunk = await vfs.read(file, bytes.length - offset);
-            context.checkActive();
-            if (!chunk.length) throw new Error(`Short read of child image: ${request.imagePath}`);
-            bytes.set(chunk, offset);
-            offset += chunk.length;
-        }
+        const folder = request.imagePath.slice(0, Math.max(request.imagePath.lastIndexOf('\\'), request.imagePath.lastIndexOf('/')) + 1);
+        const programWwtMode = inherited?.cpuBackend === 'wwt' && !inherited.wwtMode
+            ? await modeForProgram(request.imagePath, bytes, async name =>
+                vfs.statEntry(folder + name)?.kind === 'file' ? await readImage(folder + name) ?? undefined : undefined)
+            : undefined;
         const io = noteSharedBuffer('child-io', new SharedArrayBuffer(CHILD_IO_BYTES));
         const serve = createChildVfsServer(vfs, io, path => {
             context.record.fileMutations = (context.record.fileMutations ?? 0) + 1;
@@ -501,7 +514,7 @@ export function startChildProcess(vfs: VirtualFileSystem, request: ChildProcessR
                     }
                 }
             };
-            child.postMessage({ type: 'child_boot', ...request, ...inherited, bootId, bytes, io,
+            child.postMessage({ type: 'child_boot', ...request, ...inherited, programWwtMode, bootId, bytes, io,
                 networkNamespace: network.boot, processIdentity: identity, ipcPort: ipc.port } satisfies ChildBoot, [network.boot.port, ipc.port]);
             offer();
         });

@@ -4,6 +4,7 @@ import { MemoryGuard } from "../../core/memory/mem-guard";
 import { isValidAddress } from "../../core/memory/address-guard";
 import { MSSContext, SMP_DONE, SMP_FREE, SMP_PLAYING, SMP_PLAYINGBUTRELEASED, SMP_STOPPED } from "./context";
 import { MSSSample } from "./types";
+import { sampleEOSCallback, withdrawEndCallbacks } from "./callbacks";
 import {
     ensureDriverHandle, getBytesPerSecond, getMemory, makeView,
     setSampleStatus, updateSampleMemory, refreshSampleLenDone,
@@ -168,6 +169,7 @@ export function createSampleExports(ctx: MSSContext): Record<string, ThunkImplem
         const handle = args[0];
         const sample = ctx.samples.get(handle);
         if (sample) {
+            withdrawEndCallbacks(ctx, handle, sampleEOSCallback(ctx, handle));
             // Stop playback and drop buffered PCM ownership before handle reuse.
             if (sample.bufferPlayback) releaseRingBuffer(sample.id);
             else if (sample.isPlaying || sample.isStopped) {
@@ -921,6 +923,9 @@ export function createSampleExports(ctx: MSSContext): Record<string, ThunkImplem
         if (!MemoryGuard.isValidRange(mem, sample + 0x4C, 4)) return 0;
         const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
         const previous = view.getUint32(sample + 0x4C, true);
+        if (callback !== previous) withdrawEndCallbacks(ctx, sample, previous);
+        // Miles calls back from its own thread; make sure ours exists before a sound ends.
+        if (callback) System.getInstance().scheduler?.ensureTimerPumpThread();
         view.setUint32(sample + 0x4C, callback, true);
         return previous === 0xFFFFFFFF ? 0 : previous;
     };
@@ -1042,6 +1047,15 @@ export function createSampleExports(ctx: MSSContext): Record<string, ThunkImplem
     exports["_AIL_set_3D_sample_offset@8"] = (ctxThunk, mem, args) =>
         exports["_AIL_set_sample_position@8"]!(ctxThunk, mem, args);
 
+    exports["_AIL_register_3D_EOS_callback@8"] = (ctxThunk, mem, args) =>
+        exports["_AIL_register_EOS_callback@8"]!(ctxThunk, mem, args);
+
+    exports["_AIL_set_3D_user_data@12"] = (ctxThunk, mem, args) =>
+        exports["_AIL_set_sample_user_data@12"]!(ctxThunk, mem, args);
+
+    exports["_AIL_3D_user_data@8"] = (ctxThunk, mem, args) =>
+        exports["_AIL_sample_user_data@8"]!(ctxThunk, mem, args);
+
     // Reverb/occlusion strength — no DSP for it yet; accept and ignore.
     exports["_AIL_set_3D_sample_effects_level@8"] = () => 0;
 
@@ -1111,12 +1125,14 @@ export function createSampleExports(ctx: MSSContext): Record<string, ThunkImplem
         return 0;
     };
 
-    // _AIL_set_3D_sample_distances@12(S3D, max_dist, min_dist) — floats
+    // _AIL_set_3D_sample_distances@12(S3D, max_dist, min_dist) — floats. Miles takes the larger one as
+    // the maximum, and games pass them the wrong way round.
     exports["_AIL_set_3D_sample_distances@12"] = (ctxThunk, mem, args) => {
         const s = ctx.samples.get(args[0]);
         if (s) {
-            s.maxDist3D = i32ToFloat(args[1]);
-            s.minDist3D = i32ToFloat(args[2]);
+            const a = i32ToFloat(args[1]), b = i32ToFloat(args[2]);
+            s.maxDist3D = Math.max(a, b);
+            s.minDist3D = Math.min(a, b);
             applySample3D(s);
         }
         return 0;

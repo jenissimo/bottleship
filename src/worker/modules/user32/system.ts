@@ -1,3 +1,4 @@
+import { readWinHelp } from "./winhelp";
 /**
  * User32 System functions
  *
@@ -13,7 +14,6 @@ import { isValidAddress } from '../../core/memory/address-guard';
 import { System } from '../../core/system';
 import { KEY_TEXT_NONE, KEY_TEXT_UNKNOWN } from '../../../input/sab-layout';
 import { CONTROL_NONE, controlChar, hostTextToBytes, hostTextToChar } from './translate-message';
-import { EMU_NATIVE_VIDEO_DLLS } from '../../core/cpu/emulator-config';
 import { EmulatorConfig } from '../../core/emulator-config-manager';
 import { doubleBytePage } from '../../core/double-byte-page';
 import { bytesToText, convertFromAnsi } from '../../core/memory/ansi-text';
@@ -529,16 +529,28 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
 
     exports['MessageBeep'] = () => 1;
 
-    // BOOL WinHelp(HWND, LPCSTR lpszHelp, UINT uCommand, ULONG_PTR dwData). There is no
-    // help engine (winhlp32) to start, so every request fails; HELP_QUIT with no help
-    // window open has nothing to close and succeeds, as Windows and Wine answer it.
-    const HELP_QUIT = 0x0002;
+    const HELP_QUIT = 2, HELP_CONTENTS = 3, HELP_FINDER = 0x0b;
     const winHelp = (wide: boolean): ThunkImplementation => (ctx, mem, args) => {
-        const command = args[2] >>> 0;
-        const ok = command === HELP_QUIT ? 1 : 0;
-        Logger.log(LogCategory.USER32,
-            `WinHelp${wide ? 'W' : 'A'}(hwnd=0x${(args[0] >>> 0).toString(16)}, cmd=0x${command.toString(16)}) -> ${ok ? 'TRUE' : 'FALSE (no help engine)'}`);
-        return ok;
+        const [, address, command] = args;
+        if (command === HELP_QUIT) {
+            if (typeof self !== "undefined") self.postMessage({ type: "winhelp", topics: null });
+            return 1;
+        }
+        if ((command !== HELP_CONTENTS && command !== HELP_FINDER) || !address || !isValidAddress(mem, address, wide ? 2 : 1, "r")) return 0;
+        const name = wide ? Marshaler.readWideString(mem, address) : readAnsiFromGuest(mem, address);
+        const file = name.split(">", 1)[0]!;
+        if (!/\.hlp$/i.test(file)) return 0;
+        const vfs = System.getInstance().fileSystem;
+        const path = vfs.resolvePath(file), size = vfs.getFileSize(path);
+        if (size < 16 || size > 32 * 1024 * 1024) return 0;
+        return (async () => {
+            const handle = await vfs.open(path, 0x80000000, 3);
+            if (!handle) return 0;
+            const topics = readWinHelp(await vfs.read(handle, size));
+            if (!topics.length) return 0;
+            self.postMessage({ type: "winhelp", topics });
+            return 1;
+        })().catch(() => 0);
     };
     exports['WinHelpA'] = winHelp(false);
     exports['WinHelpW'] = winHelp(true);
@@ -1965,7 +1977,7 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
         if (moduleRegistry && hInstance !== 0) {
             const module = moduleRegistry.getByBase(hInstance);
             if (module && module.name.toLowerCase().includes('mss') && uID === 1) {
-                versionString = EMU_NATIVE_VIDEO_DLLS ? "3.50F" : "3.00";
+                versionString = "3.00";
                 Logger.log(LogCategory.USER32, `LoadStringA: MSS32 version query (ID=${uID}) -> "${versionString}"`);
             }
         }

@@ -18,6 +18,7 @@ import { getStackGuardViolations } from "../core/memory/stack-write-guard";
 import { hypercallDataManager } from "../core/cpu/hypercall-data";
 import { loadDiagnostics } from "../core/diagnostics/load-diagnostics";
 import { processCrtBinding, type CrtPlanSummary } from "../core/crt-binding";
+import { dllChoices, type DllChoice } from "../core/dll-policy";
 import { getGpuErrorReport, type GpuErrorReport } from "../core/gpu-error-log";
 import { gpuDeviceLifecycle, type GpuDeviceLifecycleReport } from "../core/gpu/gpu-device-lifecycle";
 import { pendingMessageBoxes } from "../runtime/dialog-bridge";
@@ -264,6 +265,8 @@ export interface HarnessReport {
     /** Recent C++ (0xe06d7363) exceptions: decoded type/message + caught/unhandled outcome.
      *  The usual root cause of an MSVC/UE "Runtime Error! terminate" is an `unhandled` entry. */
     cxxExceptions: Array<{ seq: number; threadId: number; type: string; thrown: string; throwModule: string; rethrow: boolean; outcome: string; caughtBy: string }>;
+    /** Open kernel handles by kind: a title that never closes one kind ends with a full table. */
+    kernelHandles: Record<string, number>;
     threads: ReturnType<typeof serializeThreads>;
     /** Recent thunks with arg0 and EAX return (from WinApiCallRing). */
     thunkTrace: string[];
@@ -300,6 +303,8 @@ export interface HarnessReport {
     mixedDllBindings: string[];
     /** The process-wide C runtime decision (crt-binding.ts): HLE or shipped, per CRT name. */
     crtBinding: CrtPlanSummary;
+    /** The DLLs that we have a module for: whether the program got it or its own file, and why. */
+    dllChoices: DllChoice[];
 }
 
 function readStackWords(esp: number, count = 4): string[] {
@@ -484,6 +489,7 @@ export function buildHarnessReport(esp?: number): HarnessReport {
             outcome: e.outcome,
             caughtBy: e.caughtBy,
         })),
+        kernelHandles: sys().resourceProvider.kernelHandleKinds(),
         threads,
         thunkTrace,
         lastHypercalls,
@@ -512,5 +518,6 @@ export function buildHarnessReport(esp?: number): HarnessReport {
         dllLoadFailures: loadDiagnostics.listDllFailures(),
         mixedDllBindings: loadDiagnostics.listMixedBindings(),
         crtBinding: processCrtBinding.summary(),
+        dllChoices: dllChoices.list(),
     };
 }

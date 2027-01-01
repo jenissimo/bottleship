@@ -2,6 +2,7 @@
  * MSVCP60 — MSVC 6.0 C++ standard library (minimal std::basic_string<char> HLE).
  */
 
+import { savestateParticipants, savestatesEnabled } from "../savestate/participant";
 import { IModule } from "../core/module";
 import { Process } from "../core/process";
 import { ThunkImplementation } from "../core/thunking/thunk-dispatcher";
@@ -59,6 +60,30 @@ export class Msvcp60 implements IModule {
     private badCastVtableAddr = 0;
     private exceptionVtableAddr = 0;
     private unknownExceptionAddr = 0;
+
+    registerSavestate(): () => void {
+        const addresses = [
+            "nullstrAddr", "nposAddr", "refcntAddr", "logicErrorVtableAddr",
+            "badCastVtableAddr", "exceptionVtableAddr", "unknownExceptionAddr",
+        ] as const;
+        type State = Record<typeof addresses[number], number>;
+        return savestateParticipants.add({
+            id: 'msvcp60', version: 1, order: 6, covers: ["msvcp60"],
+            schema: { state: [...addresses] },
+            capture: () => Object.fromEntries(addresses.map(key => [key, this[key]])),
+            verify: state => {
+                for (const key of addresses) {
+                    const address = (state as State | null)?.[key];
+                    if (typeof address !== "number" || address === 0 || address !== (address >>> 0)) {
+                        throw new Error(`msvcp60: invalid ${key}`);
+                    }
+                }
+            },
+            restore: state => {
+                for (const key of addresses) this[key] = (state as State)[key];
+            },
+        });
+    }
 
     setMsvcrt(msvcrt: Msvcrt): void {
         this.msvcrt = msvcrt;
@@ -180,6 +205,7 @@ export class Msvcp60 implements IModule {
         this.ensureExceptionStorage(process);
         this.registerDataExports(process);
 
+        if (savestatesEnabled()) this.registerSavestate();
         const nullstr = () => this.nullstrAddr;
         const heap = this.heap;
         const EXC_OBJ_SIZE = 20;

@@ -473,6 +473,8 @@ export const kernel32Module: ModuleDescriptor = {
         makeFunc("LocalLock", 1),
         makeFunc("LocalUnlock", 1),
         makeFunc("LocalReAlloc", 3),
+        makeFunc("LocalSize", 1),
+        makeFunc("RtlMoveMemory", 3),
         // Global memory (additional)
         makeFunc("GlobalFlags", 1),
         makeFunc("GlobalHandle", 1),

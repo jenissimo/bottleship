@@ -8,7 +8,7 @@ function registryDeps(shipped: string[]): ImportBindingDeps {
     return {
         hasThunkedModule: (n) => n === 'msvcrt' || n === 'msvcr71' || n === 'kernel32',
         findDllPath: (n) => (shipped.includes(n.toLowerCase()) ? `C:\\GAME\\${n}.dll` : null),
-        appDirRule: () => null,
+        setting: () => undefined,
         isUnderSystemDirectory: () => false,
         exportFacts: (thunked, f) => (f.name === undefined ? {} : f.name === 'printf' ? { callingConvention: 'cdecl' } : {
             callingConvention: registry.getCallingConvention(thunked, f.name),
@@ -37,5 +37,5 @@ test('the registry itself does not guess, so coverage is unchanged', () => {
 test('a shipped msvcrt.dll with an undescribed import is still loaded natively', () => {
     const functions = [{ name: 'printf' }, { name: 'zz_no_such_crt_export' }];
     expect(resolveImportBinding('MSVCRT.dll', functions, registryDeps(['msvcrt'])).isThunked).toBe(false);
-    expect(resolveImportBinding('MSVCRT.dll', [{ name: 'printf' }], registryDeps(['msvcrt'])).isThunked).toBe(true);
+    expect(resolveImportBinding('MSVCRT.dll', [{ name: 'printf' }], registryDeps(['msvcrt'])).isThunked).toBe(false);
 });

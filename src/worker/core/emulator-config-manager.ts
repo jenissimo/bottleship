@@ -13,6 +13,7 @@ import { asBufferSource } from "../../dom-buffer";
 import { normalizeNetworkConfig, type NetworkConfig } from "../../network-config";
 import type { ExeRegistryRedirect } from "@bottleship/formats/sdb";
 import { parseCrtBindingMode, type CrtBindingMode } from "./crt-binding";
+import { dllSetting, parseDllSettings, type DllSetting } from "./dll-policy";
 
 // OS Version constants
 export const VER_PLATFORM_WIN32_WINDOWS = 0x1;
@@ -382,15 +383,17 @@ export class EmulatorConfig {
     // LCID (locale identifier) — default 0x0409 (English US)
     public lcid = 0x0409;
 
-    // Per-game deny-list for LoadLibrary* (case-insensitive; wildcard allowed)
+    /** manifest.emulator.dlls: which copy of a DLL the program gets, by name, path or wildcard (dll-policy.ts). */
+    public dlls: Record<string, DllSetting> = {};
+    /** The same as "absent" and "own" in `dlls`, from older bundles. */
     public disabledDlls: string[] = [];
-
-    // DLL names whose copy in the GAME DIRECTORY wins over our HLE module — Windows'
-    // real search order (the application directory precedes System32 for anything that
-    // is not a KnownDLL). Wrapper/proxy DLLs a game ships next to its exe (ASI loaders,
-    // Glide and ddraw wrappers) only run at all under this. Same rule syntax as
-    // disabledDlls. Opt-in per bundle while the default order is still HLE-first.
     public appDirDlls: string[] = [];
+
+    /** The worker flag `__dlls`, set before a program loads, comes before the bundle: to compare the copies. */
+    public dllSetting(pathOrName: string): DllSetting | undefined {
+        const { __dlls } = globalThis as { __dlls?: unknown };
+        return (__dlls ? dllSetting({ dlls: parseDllSettings(__dlls) }, pathOrName) : undefined) ?? dllSetting(this, pathOrName);
+    }
 
     // manifest.emulator.crt: one C runtime per process, HLE or the bundle's own msvcrt.dll
     // (crt-binding.ts). "auto" decides from the CRT imports of every statically known image.
@@ -689,6 +692,13 @@ export class EmulatorConfig {
             );
         }
 
+        if (config.dlls !== undefined) {
+            this.dlls = parseDllSettings(config.dlls);
+            Logger.log(LogCategory.SYSTEM, `EmulatorConfig: dlls ${JSON.stringify(this.dlls)}`);
+            const ignored = Object.keys(config.dlls).filter(name => !(name in this.dlls));
+            if (ignored.length) Logger.warn(LogCategory.SYSTEM, `EmulatorConfig: dlls ignored (own | ours | absent): ${ignored.join(", ")}`);
+        }
+
         if (config.crt !== undefined) {
             const mode = parseCrtBindingMode(config.crt);
             if (mode) {
@@ -790,6 +800,7 @@ export class EmulatorConfig {
         this.skipVideo = false;
         this.fpuStrict = false;
         this.direct3d10 = false;
+        this.dlls = {};
         this.disabledDlls = [];
         this.appDirDlls = [];
         this.crtBinding = "auto";

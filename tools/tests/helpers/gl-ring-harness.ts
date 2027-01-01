@@ -21,6 +21,7 @@ export interface GLRing {
     gl: Record<string, ThunkImplementation>;
     put(name: string, ...args: number[]): void;
     drain(): void;
+    hits(): number;
     mem: Uint8Array;
     foreign: number[];
 }
@@ -90,6 +91,7 @@ export function glRing(useRun: boolean): GLRing {
 
     let head = 0;
     const r: GLRing = {
+        hits: () => d.getWbufStats().hits,
         ctx, gl, mem, foreign,
         put(name: string, ...args: number[]) {
             const id = ids.get(name);

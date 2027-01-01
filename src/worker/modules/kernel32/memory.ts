@@ -1,3 +1,4 @@
+import { isValidUserAddress } from "../../core/memory/address-guard";
 /**
  * Kernel32 Memory Management functions
  *
@@ -193,20 +194,28 @@ let slabGrowLastAttempt = 0; // performance.now() of last grow attempt (throttle
  * mutations here is what keeps the index from answering out of a stale membership: there
  * is no separate invalidation call to forget.
  */
-class IntervalMap {
+export class IntervalMap {
+    private static readonly MIN_INDEX_SIZE = 8;
+    private static readonly INDEX_AFTER_REMOVALS = 8;
+    private removals = 0;
     private readonly map = new Map<number, number>();
     private sorted: Array<{ base: number; size: number }> | null = null;
+
+    private invalidate(): void {
+        this.sorted = null;
+        this.removals = 0;
+    }
 
     get size(): number { return this.map.size; }
     has(base: number): boolean { return this.map.has(base >>> 0); }
     get(base: number): number | undefined { return this.map.get(base >>> 0); }
-    set(base: number, size: number): void { this.map.set(base >>> 0, size); this.sorted = null; }
+    set(base: number, size: number): void { this.map.set(base >>> 0, size); this.invalidate(); }
     delete(base: number): boolean {
         const removed = this.map.delete(base >>> 0);
-        if (removed) this.sorted = null;
+        if (removed) this.invalidate();
         return removed;
     }
-    clear(): void { this.map.clear(); this.sorted = null; }
+    clear(): void { this.map.clear(); this.invalidate(); }
     [Symbol.iterator](): IterableIterator<[number, number]> { return this.map[Symbol.iterator](); }
 
     intersects(base: number, size: number): boolean {
@@ -233,6 +242,9 @@ class IntervalMap {
     }
 
     removeRange(base: number, size: number): void {
+        if (!this.map.size || size <= 0) return;
+        if (this.map.size >= IntervalMap.MIN_INDEX_SIZE &&
+            (this.sorted || ++this.removals >= IntervalMap.INDEX_AFTER_REMOVALS) && !this.intersects(base, size)) return;
         const end = base + size, remaining: Array<[number, number]> = [];
         for (const [b, length] of this.map) {
             if (b >= end || b + length <= base) continue;
@@ -325,7 +337,7 @@ function slabGrowBudget(): number | null {
     // nothing there, so its headroom is spendable in full. Only the LOW heap needs the
     // reserve, because there the arena's growth is taken straight out of the guest's.
     const high = stats?.find((b) => b.kind === "HEAP_HIGH");
-    if (high && high.free > 0) return high.free;
+    if (high && high.free >= HEAP_SLAB_INITIAL_SIZE) return high.free;
     const reserve = (heap.limit - heap.base) * HEAP_SLAB_BUMP_RESERVE_FRACTION;
     // `free` is slab-aware (slabTop - next), i.e. exactly the gap the two frontiers share.
     return heap.free - reserve;
@@ -2646,6 +2658,16 @@ export const exports: Record<string, ThunkImplementation> = (() => {
         const size = sizeOfGlobalOrLocal(hMem);
         Logger.verbose(LogCategory.KERNEL32, `GlobalSize: hMem=0x${hMem.toString(16)} -> ${size}`);
         return size;
+    };
+
+    exports["LocalSize"] = exports["GlobalSize"];
+    exports["RtlMoveMemory"] = (ctx, mem, args) => {
+        const dst = args[0] >>> 0, src = args[1] >>> 0, size = args[2] >>> 0;
+        if (size && isValidUserAddress(mem, dst, size, "rw") && isValidUserAddress(mem, src, size, "r")) {
+            mem.copyWithin(dst, src, src + size);
+            invalidateGuestCode(dst, size);
+        }
+        return 0;
     };
 
     // GlobalCompact - Win16 legacy; on Win32 a no-op that reports the size of the largest free

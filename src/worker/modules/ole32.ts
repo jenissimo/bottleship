@@ -1,3 +1,4 @@
+import { standardPicture } from "./oleaut32-picture";
 import { IModule } from "../core/module";
 import { Process } from "../core/process";
 import { ThunkImplementation, ThunkResult, type X86Context } from "../core/thunking/thunk-dispatcher";
@@ -9,7 +10,8 @@ import { lookupHleComClass, releaseHleComServerLoads, leaveComApartment, capture
 import { SystemResourceProvider } from "../core/resources/system-resource-provider";
 import { allocateComObject } from "../core/com/com-memory";
 import { installComVtable, ComVtableMethod, type InstalledComVtable } from "../core/com/install-com-vtable";
-import { tryInprocCoCreateInstance, startInprocFromFactory } from "../core/com/inproc-com";
+import { runGuestRoutine, type GuestRoutine } from "../core/thunking/guest-routine";
+import { createNativeInprocInRoutine, resolveInprocDllPath, tryInprocCoCreateInstance, startInprocFromFactory } from "../core/com/inproc-com";
 import { Mem } from "../core/memory/mem-accessor";
 import { isValidAddress } from "../core/memory/address-guard";
 import { readGuidFromMem } from "../core/com/typelib/typelib-types";
@@ -338,6 +340,10 @@ export class Ole32 implements IModule {
             }
 
             // Generic native inproc COM (registry / ROM DLL → DllGetClassObject chain)
+            if (dwClsContext & 1 && clsidNormalized === "0be35204-8f91-11ce-9de3-00aa004bb851") {
+                const create = standardPicture(this.process);
+                if (create) return create(ctx, mem, [0, riid, 1, ppv]);
+            }
             const inprocArgs = { rclsid, riid, ppv, clsidNormalized };
             const inprocResult = tryInprocCoCreateInstance(this.process, ctx, mem, inprocArgs);
             if (inprocResult !== null) {
@@ -361,9 +367,18 @@ export class Ole32 implements IModule {
             Mem.writeUint32(out, 0);
             if (!isValidAddress(mem, clsid, 16, "r") || !isValidAddress(mem, iid, 16, "r")) return E_POINTER;
             if (reserved) return E_INVALIDARG;
-            const registered = lookupHleComClass(this.process, readGuidFromMem(mem, clsid));
-            if (!registered || !(context & 1) || !registered.server.acquireLoaderReference()) return REGDB_E_CLASSNOTREG;
-            return registered.server.getClassObject(ctx, clsid, iid, out);
+            if (!(context & 1)) return REGDB_E_CLASSNOTREG;
+            const guid = readGuidFromMem(mem, clsid);
+            const process = this.process;
+            const registered = lookupHleComClass(process, guid);
+            if (registered) {
+                if (!registered.server.acquireLoaderReference()) return REGDB_E_CLASSNOTREG;
+                return registered.server.getClassObject(ctx, clsid, iid, out);
+            }
+            if (!resolveInprocDllPath(guid)) return REGDB_E_CLASSNOTREG;
+            return runGuestRoutine(ctx, mem, (function* (): GuestRoutine {
+                return (yield* createNativeInprocInRoutine(process, guid, iid, out, true)) ?? REGDB_E_CLASSNOTREG;
+            })(), 20, "CoGetClassObject");
         };
 
         // CoSetProxyBlanket - set authentication on a proxy. Everything here is

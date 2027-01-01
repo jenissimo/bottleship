@@ -20,7 +20,7 @@ import {
 } from "./hle-system-catalog";
 import { resolveThunkedDllAlias, normalizeDllBaseName } from "./dll-aliases";
 import { APIRegistry } from "./api-registry";
-import { buildHleModuleImage, hleModuleImageSize, type HleImageExport } from "./hle-module-image";
+import { kernel32StartRva, buildHleModuleImage, hleModuleImageSize, type HleImageExport } from "./hle-module-image";
 import { writeGuestCode } from "./memory/guest-code";
 import { Mem } from "./memory/mem-accessor";
 import { calculateStackCleanup } from "../api/types";
@@ -163,6 +163,12 @@ export function hleModuleNameByBase(base: number): string | undefined {
     return undefined;
 }
 
+export function kernel32ProcessStart(): number | undefined {
+    const base = hleImageBase("kernel32");
+    const exports = hleImageExports("kernel32");
+    return base !== undefined && exports.has("ExitProcess") ? base + kernel32StartRva(exports.size) : undefined;
+}
+
 /** Export addresses inside a materialized image (empty map when not materialized). */
 export function hleImageExports(dllName: string): Map<string, number> {
     return exportsByName.get(canonicalHleModuleName(dllName)) ?? new Map();
@@ -301,7 +307,7 @@ export function materializeHleModuleImages(process: any): void {
     // Pinned names first, then everything else the APIRegistry knows, sorted so the
     // assignment does not depend on descriptor load order. Those that came later go to the end,
     // so that the others keep their slots.
-    const age = (name: string) => isOptionalDll(name) ? 2 : name === 'd3dxof' ? 1 : 0;
+    const age = (name: string) => isOptionalDll(name) ? 3 : name === 'avrt' ? 2 : name === 'd3dxof' ? 1 : 0;
     const extra = registry.getModuleNames()
         .map(n => n.toLowerCase())
         .filter(n => !(n in HLE_IMAGE_SLOT))

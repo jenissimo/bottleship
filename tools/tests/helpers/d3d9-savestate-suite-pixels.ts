@@ -97,6 +97,26 @@ export function defineD3D9PixelSuite(split = false): void {
             expect(slices).toBe(after + 1);
         });
 
+        test.skipIf(split)("round-trips an A2B10G10R10 render target across padded rows", async () => {
+            const { r } = await sceneRig();
+            await ok(r, "IDirect3DDevice9_CreateTexture", r.devicePtr, 3, 2, 1, 1, 31, 0, 0x300, 0);
+            const ptr = r.u32(0x300);
+            const target = () => {
+                const store = priv(r.device).textures;
+                return store.getGpuTexture(store.getIndex(ptr)) as FakeTexture;
+            };
+            const before = Uint8Array.of(255, 0, 0, 0, 0, 127, 255, 85, 7, 8, 9, 170, 144, 39, 196, 255, 0, 0, 0, 0, 254, 1, 128, 255);
+            target().data.set(before);
+            const first = await capture(r);
+            const store = priv(r.device).textures;
+            const packed = store.getData(store.getIndex(ptr)) as Uint8Array;
+            expect(new DataView(packed.buffer, packed.byteOffset).getUint32(0, true))
+                .toBe(target().format.startsWith("bgra") ? 1023 << 20 : 1023);
+            freshWorker(r, snapshotRam(r));
+            await restoreInto(r, first.saved, first.graph);
+            expect(target().data).toEqual(before);
+        });
+
         test("a render target of a format with no readback conversion refuses by name", async () => {
             const { r } = await sceneRig();
             const hr = await r.call("IDirect3DDevice9_CreateTexture", r.devicePtr, 8, 8, 1, 1, 32, 0, 0x300, 0);

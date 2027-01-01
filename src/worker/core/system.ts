@@ -27,6 +27,7 @@ import { memoryEventBuffer } from "./memory/memory-event-buffer";
 import { faultRecorder, unhandledFaultReason } from "./memory/fault-recorder";
 import { loadDiagnostics } from "./diagnostics/load-diagnostics";
 import { processCrtBinding } from "./crt-binding";
+import { dllChoices } from './dll-policy';
 import { serializeCpu } from "../harness/serialize";
 import { buildHarnessReport, type HarnessReport } from "../harness/build-report";
 import { frameProfiler } from "./frame-profiler";
@@ -82,6 +83,7 @@ export interface CrashFaultPayload {
     cxxExceptions?: HarnessReport["cxxExceptions"];
     /** @deprecated Use faults — same data, kept for older host builds. */
     recentFaults?: Array<{ eip: number; faultAddr: number; lastThunk: string; threadId: number | null; kind: string }>;
+    kernelHandles?: HarnessReport["kernelHandles"];
     threads?: HarnessReport["threads"];
     /** Scheduler/async-restore state captured at fatal time. */
     schedulerDetail?: string | null;
@@ -475,6 +477,7 @@ export class System {
 
         add('load-diagnostics', 'subsystems', () => loadDiagnostics.reset());
         add('crt-binding', 'subsystems', () => processCrtBinding.reset());
+        add('dll-choices', 'subsystems', () => dllChoices.reset());
         add('window-manager', 'subsystems', () => this.windowManager.reset());
         add('gdi', 'subsystems', () => this.gdiContext.reset());
         add('input', 'subsystems', () => this.inputManager.reset());
@@ -865,6 +868,7 @@ export class System {
             fault.recentGetProc = report.recentGetProc;
             fault.faults = report.faults;
             fault.cxxExceptions = report.cxxExceptions;
+            fault.kernelHandles = report.kernelHandles;
             fault.threads = report.threads;
             fault.stackGuardViolations = report.stackGuardViolations;
             fault.sehDispatchTrace = report.sehDispatchTrace;

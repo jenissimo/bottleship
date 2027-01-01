@@ -346,17 +346,17 @@ export function registerFileIoPathExports(exports: Record<string, ThunkImplement
         const cchBuffer = args[2] >>> 0;
 
         const longPath = lpszLongPath ? readStringA(mem, lpszLongPath) : '';
-        const shortPath = longPath;
+        const shortPath = System.getInstance().fileSystem.romPathNames(longPath, true);
         const pathBytes = encodeFileApiString(shortPath + '\0');
 
         if (cchBuffer < pathBytes.length) {
-            return shortPath.length; // Required size (excluding null)
+            return pathBytes.length; // Insufficient capacity includes the terminator.
         }
 
         if (lpszShortPath) {
             Mem.writeBytes(lpszShortPath, pathBytes);
         }
-        return shortPath.length;
+        return pathBytes.length - 1;
     };
 
     const echoExistingPathW: ThunkImplementation = (ctx, mem, args) => {
@@ -396,8 +396,7 @@ export function registerFileIoPathExports(exports: Record<string, ThunkImplement
         const cchBuffer = args[2] >>> 0;
 
         const inputPath = lpszShortPath ? readStringA(mem, lpszShortPath) : '';
-        // Real Windows resolves the path to its long (fully-qualified) form. We have no 8.3
-        // short names, so for ABSOLUTE inputs we echo verbatim. For RELATIVE inputs we must
+        // For RELATIVE inputs we must
         // qualify against the current directory — code that takes longPath[0] as a drive
         // letter (e.g. CD-drive detection: GetLongPathName("CD Drive"=".\")
         // expects "C:\") otherwise gets '.' and later dereferences a bogus device slot.
@@ -423,6 +422,7 @@ export function registerFileIoPathExports(exports: Record<string, ThunkImplement
             if (full.length === 2 && full[1] === ':') full += '\\';
             longPath = full;
         }
+        if (longPath.includes("~")) longPath = System.getInstance().fileSystem.romPathNames(longPath, false);
         const pathBytes = encodeFileApiString(longPath + '\0');
 
         Logger.verbose(LogCategory.KERNEL32, `GetLongPathNameA("${inputPath}") -> "${longPath}"`);

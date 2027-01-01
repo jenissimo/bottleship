@@ -41,7 +41,7 @@ const always = <T>(value: T) => () => Promise.resolve(value);
 type RelinkImage = (current: () => boolean) => Promise<void>;
 
 interface LinkedModule {
-    /** The decoded bytes, in address order. Only precise tracking records them. */
+    /** The decoded bytes, in address order. Only precise tracking and `unwatchedCode` record them. */
     readonly code?: readonly CodeSnapshot[];
     readonly codeWrites: CodeWrites;
     /** Set for a PE whose code ignores code writes, to replace it when they start to matter. */
@@ -93,6 +93,8 @@ export class BottleShipMachine implements WwtMachine {
     private lastStackPage = -1;
     private stackWrites = 0;
     private readonly stackCode = new Set<CodeSnapshot>();
+    /** Linked translations of `stackCode` from before precise tracking: no store tells of a write to them. */
+    private readonly unwatchedCode = new Set<LinkedModule>();
     private changedFrom = 0;
     private changedEnd = 0;
     readonly zeroL2;
@@ -309,6 +311,29 @@ export class BottleShipMachine implements WwtMachine {
         }
     }
 
+    /** Whether all of this code that the guest can write is what the host has put on a stack. */
+    private isPublishedStackCode(ranges: Uint32Array): boolean {
+        for (let i = 0; i < ranges.length; i += 2) {
+            if (!this.hasWritableSource(ranges.subarray(i, i + 2))) continue;
+            const start = ranges[i], end = ranges[i + 1];
+            let published = false;
+            for (const code of this.stackCode) {
+                if (code.address > start || code.address + code.bytes.length < end || !holdsCode(this.bytes, code)) continue;
+                published = true;
+                break;
+            }
+            if (!published) return false;
+        }
+        return true;
+    }
+
+    /** The guest reuses the stack of a trampoline that is done. Its translation must not outlive the bytes. */
+    private dropOverwrittenStackCode(): void {
+        for (const module of this.unwatchedCode) {
+            if (!module.code!.every(piece => holdsCode(this.bytes, piece))) this.setAside(module);
+        }
+    }
+
     private retireStackCode(page: number, modules: Set<LinkedModule>): boolean {
         let retired = false;
         for (const code of this.stackCode) {
@@ -351,6 +376,7 @@ export class BottleShipMachine implements WwtMachine {
     private flushSmc(cpu: number, resumePc?: number, pages: "asked" | "marked" | "all" = "asked"): boolean {
         const { SMC_FIRST_PAGE, SMC_END_PAGE, SMC_WRITTEN } = this.abi.cpu;
         if (SMC_END_PAGE === undefined) return false;
+        if (this.unwatchedCode.size) this.dropOverwrittenStackCode();
         const endWord = (cpu + SMC_END_PAGE) >>> 2, flagWord = (cpu + (SMC_WRITTEN ?? 0)) >>> 2;
         const end = this.words[endWord], flag = SMC_WRITTEN === undefined ? 0 : this.words[flagWord];
         const written = flag === LOOK_AT_MARKS || pages !== "asked";
@@ -558,6 +584,7 @@ export class BottleShipMachine implements WwtMachine {
     private unlinkModule(module: LinkedModule): void {
         if (module.image && this.hotModule?.hotOf!.includes(module.image)) this.setAside(this.hotModule);
         module.linked = false;
+        this.unwatchedCode.delete(module);
         this.onUnlink?.();
         this.askProcessors(FRAMES_ARE_OLD);
         for (const page of module.sourcePages) {
@@ -826,8 +853,10 @@ export class BottleShipMachine implements WwtMachine {
             if (alias) return alias;
             if (this.restartAfterSmc !== undefined) return 1;
         }
+        if (this.unwatchedCode.size) this.dropOverwrittenStackCode();
         const idle = this.idle.take(address, this.bytes);
-        if (idle && (idle.codeWrites === "leave" || !idle.sourcePages.some(page => this.isWritableCodePage(page)))) {
+        // Before precise tracking, only published stack code is kept.
+        if (idle && (!this.preciseFast || idle.codeWrites === "leave" || !idle.sourcePages.some(page => this.isWritableCodePage(page)))) {
             this.linkModule(idle, true);
             this.translationStats.relinked++;
             // Code that switches between known variants has its translations.
@@ -859,7 +888,7 @@ export class BottleShipMachine implements WwtMachine {
                 // Another processor can write the code meanwhile.
                 source = this.parallel ? this.bytes.slice(address, end) : this.bytes.subarray(address, end);
                 wasm = this.compiler.translate(source, address, known,
-                    this.guestLimit, this.guestMmio, this.regionOpt, codeWrites);
+                    this.guestLimit, this.guestMmio, this.regionOpt, codeWrites, this.bytes);
                 built = performance.now();
                 module = new WebAssembly.Module(wasm);
                 if (this.isWithoutFunctions(module)) {
@@ -881,7 +910,8 @@ export class BottleShipMachine implements WwtMachine {
                 known = known.filter(pc => pc < end);
             }
         }
-        if (ranges && !this.preciseFast && this.hasWritableSource(ranges) && this.activatePreciseFast("translation", address)) {
+        const unwatched = ranges !== undefined && !this.preciseFast && this.hasWritableSource(ranges);
+        if (ranges && unwatched && !this.isPublishedStackCode(ranges) && this.activatePreciseFast("translation", address)) {
             // The miss may be inside older translated callers. Unwind first so no
             // unchecked continuation can execute after the new code becomes reachable.
             this.restartAfterSmc = address;
@@ -890,7 +920,7 @@ export class BottleShipMachine implements WwtMachine {
         }
         if (resumeEnd && end === resumeEnd && ranges && ranges[ranges.length - 1] > end - MAX_INSTRUCTION_BYTES) this.resumeCuts.add(end);
         this.installCompiledModule(module, address.toString(16), undefined, undefined, this.wallClock !== undefined,
-            ranges && { root: address, source, ranges, wasm }, codeWrites);
+            ranges && { root: address, source, ranges, wasm, unwatched }, codeWrites);
         if (!this.wallClock && this.abi.fault.SMC_RESUME !== undefined) {
             for (let page = address >>> 12; page <= (end - 1) >>> 12; page++) {
                 this.markCodePage(page);
@@ -1084,7 +1114,7 @@ export class BottleShipMachine implements WwtMachine {
 
     private installCompiledModule(module: WebAssembly.Module, name: string, canInstall?: (address: number) => boolean,
         fullImage?: WwtPeImageBounds, keepExisting = false,
-        demand?: { root: number; source: Uint8Array; ranges: Uint32Array; wasm: Uint8Array<ArrayBuffer> }, codeWrites: CodeWrites = "ignore",
+        demand?: { root: number; source: Uint8Array; ranges: Uint32Array; wasm: Uint8Array<ArrayBuffer>; unwatched?: boolean }, codeWrites: CodeWrites = "ignore",
         relink?: RelinkImage, image?: HotCodeImage): WwtModule & { entries: number } {
         const map = this.functionMap(module, name);
         if (canInstall && map.subarray(1).some(pc => !canInstall(pc))) {
@@ -1128,8 +1158,8 @@ export class BottleShipMachine implements WwtMachine {
             sourcePages = pages;
         } else if (demand) {
             // A demand input window may contain data. Track only what the compiler decoded.
-            const { root, source, ranges } = demand;
-            if (this.preciseFast) code = [];
+            const { root, source, ranges, unwatched } = demand;
+            if (this.preciseFast || unwatched) code = [];
             const pages = new Set<number>();
             for (let i = 0; i < ranges.length; i += 2) {
                 const start = ranges[i], finish = ranges[i + 1];
@@ -1260,6 +1290,7 @@ export class BottleShipMachine implements WwtMachine {
         if (code) this.recheckPages(code);
         if (traps) this.traps?.add(traps);
         module.linked = true;
+        if (code && !this.preciseFast) this.unwatchedCode.add(module);
         for (let i = 0; i < entries.length; i++) {
             if (!keepExisting || !this.lookup(entries[i])) this.installEntry(entries[i], firstSlot + i);
         }
@@ -1318,6 +1349,8 @@ export class BottleShipMachine implements WwtMachine {
         if (!this.wallClock) return false;
         // A page that stops being writable is not looked at again.
         let invalidated = this.parallel && this.checkWrittenPages(false);
+        // The same bytes bring them back, so they are no reason for precise tracking.
+        for (const module of this.unwatchedCode) if (module.sourcePages.some(page => page >= first && page < end)) this.setAside(module);
         for (let page = first; page < end; page++) {
             if (!(this.bytes[this.storeMap + page] & STORE_MAP_CODE) && !this.linkedBySource.has(page)) continue;
             const writable = this.isWritableCodePage(page);

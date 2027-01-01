@@ -8,6 +8,8 @@ export interface WriteBufRunTables {
 
 /** Reads entries that follow one another off the ring in one loop, instead of a handler call for each. */
 export interface WriteBufRunConsumer {
+    readonly entries: number;
+    readonly next: number;
     /** `offset` is the first entry, one of its own, and `head` the end. Returns the first entry that it left; `offset` declines. */
     run(mem8: Uint8Array, mem32: Uint32Array, base: number, offset: number, head: number, tables: WriteBufRunTables): number;
 }

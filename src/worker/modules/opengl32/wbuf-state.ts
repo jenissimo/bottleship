@@ -21,6 +21,7 @@ import { Logger, LogCategory } from "../../core/logger";
 import { bindWriteBufRun } from "../../core/thunking/wbuf-run";
 import { type ImmediateRun, RunOp } from "./ring-run";
 import { APIRegistry } from "../../core/api-registry";
+import { DRIVER_MODULE } from "./capabilities";
 
 /**
  * [export name, DWORD count the caller pushes]. The count must match
@@ -30,8 +31,9 @@ import { APIRegistry } from "../../core/api-registry";
  * Deliberately absent, with the reason:
  *   glUnlockArraysEXT                   — ends the CVA lock; dropping the cache must not be
  *                                        deferred past a following trap that reads arrays.
- *   glLoadMatrix* / glMultMatrix* / gl*fv — GL dereferences the pointer AT CALL TIME, so a
- *                                        deferred read can see a scratch the guest reused.
+ *   gl*fv of a size that depends on pname — GL dereferences the pointer AT CALL TIME, so a
+ *                                        deferred read can see a scratch the guest reused. Those of
+ *                                        a fixed size are in VECTOR_FUNCTIONS, which copy the values.
  *   glOrtho / glFrustum                 — six GLdoubles = 12 DWORDs, past the 8-arg trampolines.
  *   glViewport / glClear                — append to the command stream, not just context state.
  *   glGet* / glIsEnabled / glGetError / glReadPixels — the guest reads the result.
@@ -72,6 +74,21 @@ const RING_FUNCTIONS: ReadonlyArray<readonly [string, number]> = [
     ["glLockArraysEXT", 2],
 ];
 
+/** Functions that wglGetProcAddress gives out, by the name that they have in the driver module. */
+const DRIVER_RING_FUNCTIONS: ReadonlyArray<readonly [string, number]> = [
+    ["glBindBuffer", 2], ["glBindProgramARB", 2], ["glVertexAttribPointer", 6],
+    ["glEnableVertexAttribArray", 1], ["glDisableVertexAttribArray", 1],
+];
+
+/**
+ * Functions whose last argument points at `dwords` values, which the guest copies into the ring at
+ * the call.
+ */
+const VECTOR_FUNCTIONS: ReadonlyArray<readonly [module: string, name: string, argCount: number, dwords: number]> = [
+    ["opengl32", "glLoadMatrixf", 1, 16], ["opengl32", "glMultMatrixf", 1, 16],
+    [DRIVER_MODULE, "glProgramEnvParameter4fvARB", 3, 4], [DRIVER_MODULE, "glProgramLocalParameter4fvARB", 3, 4],
+];
+
 const ZERO_ARG_RING_FUNCTIONS: ReadonlyArray<string> = [
     "glPushMatrix", "glPopMatrix", "glLoadIdentity", "glEnd", "glPopAttrib", "glPopClientAttrib",
 ];
@@ -100,21 +117,21 @@ export function registerWriteBufferGLStateFunctions(
 
     const apiRegistry = APIRegistry.getInstance();
     let count = 0;
-    for (const [name, argCount] of RING_FUNCTIONS) {
+    // A wrong arity corrupts both the ring stride and the stub's RET N — a stack skew that
+    // surfaces far from this file. Check it against the same descriptor the stub was generated
+    // from and keep the OUT trap rather than register a broken one.
+    const fits = (module: string, name: string, argCount: number): boolean => {
+        if (typeof exports[name] !== "function") return false;
+        const declared = apiRegistry.getArgCount(module, name);
+        if (declared === undefined || declared === argCount) return true;
+        Logger.error(LogCategory.SYSTEM,
+            `[WBUF] ${module}:${name} arity ${argCount} disagrees with the API descriptor ` +
+            `(${declared}) — left on the OUT trap`);
+        return false;
+    };
+    const register = (module: string, name: string, argCount: number): void => {
+        if (!fits(module, name, argCount)) return;
         const impl = exports[name];
-        if (typeof impl !== "function") continue;
-
-        // A wrong arity here corrupts both the ring stride and the stub's RET N — a stack
-        // skew that surfaces far from this file. Check it against the same descriptor the
-        // stub was generated from and keep the OUT trap rather than register a broken one.
-        const declared = apiRegistry.getArgCount("opengl32", name);
-        if (declared !== undefined && declared !== argCount) {
-            Logger.error(LogCategory.SYSTEM,
-                `[WBUF] opengl32:${name} arity ${argCount} disagrees with the API descriptor ` +
-                `(${declared}) — left on the OUT trap`);
-            continue;
-        }
-
         // One array per registration, reused: the drain is the hot path and the
         // export table's display-list wrapper copies what it needs to keep.
         const args: number[] = new Array(argCount).fill(0);
@@ -126,8 +143,26 @@ export function registerWriteBufferGLStateFunctions(
             impl(null as unknown as X86Context, mem8, args);
         };
 
-        dispatcher.registerWriteBufferFunction("opengl32", name, argCount, handler, true /* stdcall */);
+        dispatcher.registerWriteBufferFunction(module, name, argCount, handler, true /* stdcall */);
         count++;
+    };
+    for (const [name, argCount] of RING_FUNCTIONS) register("opengl32", name, argCount);
+    for (const [name, argCount] of DRIVER_RING_FUNCTIONS) register(DRIVER_MODULE, name, argCount);
+
+    if (typeof dispatcher.registerStructCaptureWriteBufferFunction === "function") {
+        for (const [module, name, argCount, dwords] of VECTOR_FUNCTIONS) {
+            if (!fits(module, name, argCount)) continue;
+            const impl = exports[name], args: number[] = new Array(argCount).fill(0);
+            const handler: WriteBufHandler = (mem8, mem32, dataPtr) => {
+                const base = dataPtr >> 2;
+                for (let i = 0; i < argCount - 1; i++) args[i] = mem32[base + i] >>> 0;
+                // The values follow the arguments.
+                args[argCount - 1] = dataPtr + argCount * 4;
+                impl(null as unknown as X86Context, mem8, args);
+            };
+            dispatcher.registerStructCaptureWriteBufferFunction(module, name, argCount, argCount - 1, dwords, handler);
+            count++;
+        }
     }
 
     if (typeof dispatcher.registerZeroArgWriteBufferFunction === "function") {

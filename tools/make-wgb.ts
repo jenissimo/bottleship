@@ -63,7 +63,11 @@
  *                         still checks for its disc. Usually "{app}" (the install dir).
  *   --cd-label <str>      Volume label of that disc, as GetVolumeInformation reports it for
  *                         D:\ — what a title that checks its disc by label compares against.
- *   --app-dir-dlls <list> Comma/semicolon-separated DLL names whose copy IN THE GAME
+ *   --dll <name=copy,...> Which copy of a DLL the game gets: own (the file in its folder), ours
+ *                         (the emulator's module) or absent. Without it a rule decides, see
+ *                         src/worker/core/dll-policy.ts. Example: --dll "mss32=own,ddraw=ours"
+ *   --app-dir-dlls <list> The same as "own" for each of them.
+ *                         Comma/semicolon-separated DLL names whose copy IN THE GAME
  *                         DIRECTORY must win over our HLE module, as Windows' search
  *                         order does (app dir before System32). Required for a game that
  *                         ships a wrapper/proxy DLL — an ASI loader, a Glide or ddraw
@@ -127,6 +131,7 @@ import { printProcessorAdvice } from './internal/processor-advice';
 import { isValidGameId, deriveGameId, KNOWN_GAME_ID_SCHEMES } from '@bottleship/formats/wgb/container-id';
 import { parseRegFile, mergeRegSeeds, type RegSeed } from '@bottleship/formats/reg';
 import { parseSdb, validateRedirects, virtualRegistryRedirects, type ExeRegistryRedirect } from '@bottleship/formats/sdb';
+import { parseDllSettings } from '../src/worker/core/dll-policy';
 import { OS_PRESETS } from '@bottleship/repack/os-presets';
 import { DRIVE_FOLDERS, defaultGameDir, installerGuestPath, normalizeInstallDir, romPrefixOf } from '@bottleship/repack/installer-layout';
 
@@ -359,6 +364,8 @@ const cdLabel = get('--cd-label');
 
 // DLLs whose game-directory copy must beat our HLE module (Windows' own search order).
 // Wrapper/proxy DLLs a game ships — ASI loaders, Glide/ddraw shims — never execute without it.
+/** `--dll mss32=own,ddraw=ours`: which copy the program gets, see src/worker/core/dll-policy.ts. */
+const dlls = parseDllSettings(Object.fromEntries((get('--dll') ?? '').split(/[,;]/).filter(Boolean).map(entry => entry.split('=').map(part => part.trim()))));
 const appDirDlls = (get('--app-dir-dlls') ?? '')
     .split(/[,;]/)
     .map((d) => d.trim())
@@ -470,6 +477,7 @@ const manifest: Record<string, unknown> = {
         ...(get('--lcid') ? { lcid: parseInt(get('--lcid')!, 16) } : {}),
         ...(createDirs.length > 0 ? { createDirs } : {}),
         ...(appDirDlls.length > 0 ? { appDirDlls } : {}),
+        ...(Object.keys(dlls).length > 0 ? { dlls } : {}),
         ...(registryRedirects.length > 0 ? { registryRedirects } : {}),
         ...(cdPath ? { cdPath } : {}),
         ...(cdLabel ? { cdLabel } : {}),

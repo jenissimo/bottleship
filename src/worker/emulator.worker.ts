@@ -53,7 +53,7 @@ let cpuBackend: "v86" | "wwt" = wwtOnly ? "wwt" : "v86";
 // @transient(a worker cannot replace its initialized CPU backend in place)
 let cpuBackendLocked = false;
 // @transient(explicit page CPU mode; manifests are resolved independently on each boot)
-let requestedWwtMode: WwtMode | undefined;
+let pageWwtMode: WwtMode | undefined;
 // @transient(explicit page or deployment compatibility override across game switches)
 let requestedWwtMemory: unknown = import.meta.env.VITE_WWT_MEMORY;
 // @transient(explicit page AOT layout carried into the CPU mode choice)
@@ -64,8 +64,13 @@ let activeWwtMode: WwtMode = "fast";
 let activeWwtProcessors = 1;
 // @transient(game that the default number of processors was chosen for, set again with every load)
 let processorsChosenFor: string | undefined;
-const wwtModeFor = (manifest?: WgbManifest): WwtMode =>
-  resolveWwtMode(requestedWwtMode, manifest?.emulator?.wwtMode, requestedWwtMemory, requestedWwtLinkage);
+// @transient(what the page or the bundle asked for, handed to the processes that this one starts)
+let askedWwtMode: WwtMode | undefined;
+const wwtModeFor = async (bundle?: WgbBundle, program?: Uint8Array): Promise<WwtMode> => {
+  askedWwtMode = requestedWwtMode(pageWwtMode, bundle?.manifest.emulator?.wwtMode, requestedWwtMemory, requestedWwtLinkage);
+  if (askedWwtMode || cpuBackend !== "wwt") return askedWwtMode ?? "fast";
+  return bundle ? modeForBundle(bundle) : program ? modeForProgram("the program", program, async () => undefined) : "fast";
+};
 const chooseWwtProcessors = (mode: WwtMode, manifest?: WgbManifest, program?: Uint8Array): Promise<number> => {
   const wanted = manifest?.emulator?.processors;
   processorsChosenFor = manifest && processorsAreLeftToHost(wanted) ? resolveGameId(manifest) : undefined;
@@ -86,7 +91,7 @@ setChildBootContext(() => ({
   appleMobile: onAppleMobile(),
   jitReason: execHealth.getPolicyReason(),
   cpuBackend,
-  wwtMode: activeWwtMode,
+  wwtMode: askedWwtMode,
   wwtProcessors: activeWwtProcessors,
   processorsChosenFor,
   config: EmulatorConfig.getInstance().snapshotForChild(),
@@ -206,16 +211,16 @@ import {
   EMU_VGA_MEMORY_SIZE,
   EMU_SCHEDULER_INTERVAL_MS,
   EMU_HEARTBEAT_INTERVAL_MS,
-  EMU_AUDIO_SAMPLE_UPDATE_INTERVAL_MS,
-  EMU_NATIVE_VIDEO_DLLS
+  EMU_AUDIO_SAMPLE_UPDATE_INTERVAL_MS
 } from "./core/cpu/emulator-config";
 import { applyLayers, LayerRefusal } from "./runtime/filesystem/bundle-layers";
 import { openLayerFiles } from "./runtime/filesystem/layer-files";
 import { copySavesOnce } from "./runtime/filesystem/layer-saves";
 import { layerSavesId, nameList } from "@bottleship/formats/wgb/content-layers";
 import { MAX_WGB_ENTRYPOINT_BYTES } from "@bottleship/formats/wgb/limits";
-import { WgbLoader, buildRomIndex, readBundleHotCode, readBundleShaders, readEntrypointBytes, type WgbManifest, type WgbWriteFileSpec } from "./runtime/filesystem/wgb-loader";
-import { parseWwtMode, resolveWwtMode, type WwtMode } from "./wwt/mode";
+import { WgbLoader, buildRomIndex, readBundleHotCode, readBundleShaders, readEntrypointBytes, type WgbBundle, type WgbManifest, type WgbWriteFileSpec } from "./runtime/filesystem/wgb-loader";
+import { parseWwtMode, requestedWwtMode, type WwtMode } from "./wwt/mode";
+import { modeForBundle, modeForProgram } from "./wwt/program-mode";
 import { noteAppleMobile, onAppleMobile } from "./wwt/pe-aot-thread-count";
 import { processorsAreLeftToHost, resolveWwtProcessors } from "./wwt/processors/processor-count";
 import { noteProcessorCrash } from "./wwt/processors/processor-crashes";
@@ -279,7 +284,7 @@ import { registerFastPathPointerFunctions } from "./modules/kernel32/exception";
 import { registerFastPathProcessFunctions } from "./modules/kernel32/process/process";
 import { registerFastPathThreadInformation } from "./modules/ntdll/thread-information";
 import { prePopulateGetProcAddressCache, registerFastPathModuleFunctions, ensureGetProcAddressDynamicExports } from "./modules/kernel32/module/module";
-import { materializeHleModuleImages } from "./core/hle-module-images";
+import { kernel32ProcessStart, materializeHleModuleImages } from "./core/hle-module-images";
 import { processModules } from "./core/process-modules";
 import { KERNEL32_VISTA_WARMUP_EXPORTS } from "./api/kernel32-vista-supplement";
 // Load diagnostics commands (exposes frameDiagnostics to console)
@@ -1524,7 +1529,7 @@ const loadPeData = async (peData: Uint8Array, skipReset: boolean = false, launch
     // ordinary allocated RAM while continuing to share the low-memory GDT/IDT.
     const dllTableAddress = wwt ? system.process.memory.alloc((pendingDllInits.length + 1) * 8, 'THUNK_DATA') : undefined;
     const { code: bootCode, loadAddress, startAddress, protectedEntry, gdtAddress, idtAddress, externalDllTable } =
-      createBootloader(module.entryPoint, stackPointer, pendingDllInits, dllTableAddress);
+      createBootloader(module.entryPoint, stackPointer, pendingDllInits, dllTableAddress, kernel32ProcessStart());
     if (externalDllTable && dllTableAddress !== undefined) mem8.set(externalDllTable, dllTableAddress);
 
     // Write bootloader at 0x7C00 (includes code + boot sig + GDT at 0x7E00)
@@ -1743,10 +1748,11 @@ const prepareFullGameSwitch = async (preserveBundleSource = false): Promise<void
 };
 
 /** Replace the WWT runtime at a clean game switch, reusing the worker's canvas. */
-async function switchWwtRuntime(manifest: WgbManifest | undefined, program: Uint8Array, queueBoot: () => void): Promise<boolean> {
-  const current = System.getInstance().process?.v86, mode = wwtModeFor(manifest);
-  if (!(current instanceof WwtEmulator) || (activeWwtMode === mode &&
-    activeWwtProcessors === await chooseWwtProcessors(mode, manifest, program))) return false;
+async function switchWwtRuntime(bundle: WgbBundle | undefined, program: Uint8Array, queueBoot: () => void): Promise<boolean> {
+  const current = System.getInstance().process?.v86;
+  if (!(current instanceof WwtEmulator)) return false;
+  const mode = await wwtModeFor(bundle, program);
+  if (activeWwtMode === mode && activeWwtProcessors === await chooseWwtProcessors(mode, bundle?.manifest, program)) return false;
   const canvas = state.canvas;
   if (!canvas) throw new Error("No canvas for WWT mode switch");
   queueBoot();
@@ -2028,7 +2034,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
       await applyLayers(bundle, payload.layers ?? (Array.isArray(chosen) ? chosen.map(String) : undefined), beside);
     }
 
-    if (await switchWwtRuntime(bundle.manifest, bundle.entrypointBytes, () => {
+    if (await switchWwtRuntime(bundle, bundle.entrypointBytes, () => {
       bootsInThisWorker--;
       pendingBundle = payload;
       preparedPendingBundle = { payload, bundle };
@@ -2747,8 +2753,11 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
   resetHleReady();
   // Try to apply RAM configuration from pending bundle if available
   let ramSize = EMU_MEMORY_SIZE;
-  let wwtMode = childBoot?.wwtMode ?? (childBoot?.wwtFlatRam === false ? "protected" : wwtModeFor());
-  if (childBoot) processorsChosenFor = childBoot.processorsChosenFor;
+  let wwtMode = childBoot ? childBoot.wwtMode ?? childBoot.programWwtMode ?? "fast" : await wwtModeFor(undefined, pendingPeData?.bytes);
+  if (childBoot) {
+    askedWwtMode = childBoot.wwtMode;
+    processorsChosenFor = childBoot.processorsChosenFor;
+  }
   // A launcher and its game can be of different ages: only a number that somebody asked for is inherited.
   let wwtProcessors = childBoot && processorsChosenFor === undefined
     ? await resolveWwtProcessors(wwtMode, childBoot.wwtProcessors)
@@ -2777,7 +2786,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       const emulatorConfig = EmulatorConfig.getInstance();
       emulatorConfig.reset();
       emulatorConfig.applyFromManifest(bundle.manifest);
-      wwtMode = wwtModeFor(bundle.manifest);
+      wwtMode = await wwtModeFor(bundle);
       wwtProcessors = await chooseWwtProcessors(wwtMode, bundle.manifest, bundle.entrypointBytes);
       postBundleMeta(bundle.manifest, resolveGameId(bundle.manifest));
       if (bundle.manifest.emulator?.memory?.ram !== undefined) {
@@ -3097,11 +3106,9 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       dpnet.initialize(process);
       dpnlobby.initialize(process);
       mss32.initialize(process);
-      if (!EMU_NATIVE_VIDEO_DLLS) {
-        smackw32.initialize(process);
-        binkw32.initialize(process);
-        lgvid.initialize(process);
-      }
+      smackw32.initialize(process);
+      binkw32.initialize(process);
+      lgvid.initialize(process);
       quartz.initialize(process);
       dmusic.initialize(process);
       amstream.initialize(process);
@@ -3188,11 +3195,9 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       process.registerModule(dpnet.name, dpnet);
       process.registerModule(dpnlobby.name, dpnlobby);
       process.registerModule(mss32.name, mss32);
-      if (!EMU_NATIVE_VIDEO_DLLS) {
-        process.registerModule(smackw32.name, smackw32);
-        process.registerModule(binkw32.name, binkw32);
-        process.registerModule(lgvid.name, lgvid);
-      }
+      process.registerModule(smackw32.name, smackw32);
+      process.registerModule(binkw32.name, binkw32);
+      process.registerModule(lgvid.name, lgvid);
       process.registerModule(quartz.name, quartz);
       process.registerModule(dmusic.name, dmusic);
       process.registerModule(amstream.name, amstream);
@@ -3278,11 +3283,9 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       process.dispatcher.registerModule(dpnet.name, dpnet.exports);
       process.dispatcher.registerModule(dpnlobby.name, dpnlobby.exports);
       process.dispatcher.registerModule(mss32.name, mss32.exports);
-      if (!EMU_NATIVE_VIDEO_DLLS) {
-        process.dispatcher.registerModule(smackw32.name, smackw32.exports);
-        process.dispatcher.registerModule(binkw32.name, binkw32.exports);
-        process.dispatcher.registerModule(lgvid.name, lgvid.exports);
-      }
+      process.dispatcher.registerModule(smackw32.name, smackw32.exports);
+      process.dispatcher.registerModule(binkw32.name, binkw32.exports);
+      process.dispatcher.registerModule(lgvid.name, lgvid.exports);
       process.dispatcher.registerModule(quartz.name, quartz.exports);
       process.dispatcher.registerModule(dmusic.name, dmusic.exports);
       process.dispatcher.registerModule(amstream.name, amstream.exports);
@@ -3999,7 +4002,7 @@ const handleWorkerMessage = (event: MessageEvent): void => {
   if (message?.type === "set_cpu_backend") {
     if (!cpuBackendLocked && (wwtOnly || import.meta.env.VITE_WWT_EXPERIMENT === "1") && message.backend === "wwt") {
       cpuBackend = "wwt";
-      requestedWwtMode = parseWwtMode(message.mode);
+      pageWwtMode = parseWwtMode(message.mode);
       requestedWwtMemory = message.memory ?? requestedWwtMemory;
       requestedWwtLinkage = message.linkage;
     }
@@ -4206,17 +4209,11 @@ const handleWorkerMessage = (event: MessageEvent): void => {
         // Resizing discards the canvas. A paused or static guest may never submit another frame.
         if (system.guests.amd64) system.services.render.getActive()?.repaintLastFrame?.();
       }
+      const gdi = system.gdiContext;
+      if (gdi.hasOverlayContent()) gdi.setOverlayDirty(true);
     }
     // The window plane is guest-space, so a HOST resize must not touch it.
     syncOverlayToGuestScreen();
-
-    // Trigger repaint for all windows on resize
-    const WM_PAINT = 0x000F;
-    for (const window of system.windowManager.getAllWindows()) {
-      if (window.visible) {
-        system.windowManager.postMessage(window.hwnd, WM_PAINT, 0, 0);
-      }
-    }
   }
 
   if (message?.type === "load_pe") {

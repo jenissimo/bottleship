@@ -15,9 +15,7 @@
  */
 
 import { normalizeDllBaseName, resolveThunkedDllAlias } from "./dll-aliases";
-import { findDllRule } from "./dll-rules";
 import {
-    EMU_NATIVE_VIDEO_DLLS, VIDEO_DLL_NAMES,
     MEM_HLE_IMAGE_BASE, MEM_HLE_IMAGE_SIZE, HLE_IMAGE_SLOT_SIZE,
 } from "./cpu/emulator-config";
 import { EmulatorConfig } from "./emulator-config-manager";
@@ -134,9 +132,9 @@ export const VIRTUAL_SYSTEM_DIRECTORY_PATHS = new Set([
  */
 export const VIRTUAL_HLE_DLL_SIZE = HLE_IMAGE_SLOT_SIZE;
 
-/** Mirrors LoadLibrary disabledDlls blocking for virtual presence. */
-export function isBlockedByDisabledDlls(pathOrName: string): boolean {
-    return findDllRule(EmulatorConfig.getInstance().disabledDlls, pathOrName) !== null;
+/** Whether the bundle wants the program not to find this DLL. */
+export function isDllAbsent(pathOrName: string): boolean {
+    return EmulatorConfig.getInstance().dllSetting(pathOrName) === "absent";
 }
 
 export function isUnderSystemDirectory(normalizedPath: string): boolean {
@@ -192,7 +190,7 @@ const MODULES_WITHOUT_DLL: readonly string[] = ["openglicd"];
  * May this module have a synthetic image, i.e. may an HMODULE for it ever exist?
  *
  * Deliberately NOT the same question as isVirtualHleSystemFile: that one asks whether the
- * VFS advertises the file, and answers no under disabledDlls or native-video mode so the
+ * VFS advertises the file, and answers no when the bundle wants it absent so the
  * REAL DLL is found instead. Whether an image exists is separate from who is handed its
  * base — LoadLibrary and GetModuleHandle still apply those policies before returning one.
  * The modules that must never have an image are the forced-native packages, because for them
@@ -206,7 +204,7 @@ export function hleModuleMayHaveImage(canonicalName: string): boolean {
 
 /**
  * True when the guest path names an HLE system DLL that LoadLibrary would satisfy
- * without a ROM/overlay PE (respects disabledDlls and native-video mode).
+ * without a ROM/overlay PE (respects the settings of the bundle).
  */
 export function isVirtualHleSystemFile(normalizedPath: string): boolean {
     if (!isUnderSystemDirectory(normalizedPath)) return false;
@@ -214,11 +212,7 @@ export function isVirtualHleSystemFile(normalizedPath: string): boolean {
     const canonical = resolveThunkedDllAlias(normalizeDllBaseName(normalizedPath));
     if (!canonical || !isHleSystemDll(canonical)) return false;
 
-    if (EMU_NATIVE_VIDEO_DLLS && VIDEO_DLL_NAMES.has(canonical)) {
-        return false;
-    }
-
-    if (isBlockedByDisabledDlls(normalizedPath) || isBlockedByDisabledDlls(canonical)) {
+    if (isDllAbsent(normalizedPath) || isDllAbsent(canonical)) {
         return false;
     }
 

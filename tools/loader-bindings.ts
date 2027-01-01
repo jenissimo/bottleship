@@ -1,6 +1,6 @@
 /** Which of our modules or files of a bundle answer an import: the loader's own decision, without a program that runs. */
 import { APIRegistry } from "../src/worker/core/api-registry";
-import { findDllRule } from "../src/worker/core/dll-rules";
+import { dllSetting, type DllSettings } from "../src/worker/core/dll-policy";
 import { Logger } from "../src/worker/core/logger";
 import { bindTimeCallingConvention, resolveImportBinding, type ImportBinding, type ImportBindingDeps, type ImportFn } from "../src/worker/core/pe-import-binding";
 import { ThunkGenerator } from "../src/worker/core/thunking/thunk-generator";
@@ -11,8 +11,9 @@ export class LoaderBindings {
     private readonly generator = new ThunkGenerator();
     private readonly deps: ImportBindingDeps;
 
-    /** `shipped` finds a file of the bundle by the name of a DLL without `.dll`, `appDirDlls` is that of its manifest. */
-    constructor(private readonly modules: Pick<ModuleExports, "declared" | "variables">, shipped: (name: string) => string | undefined, appDirDlls: readonly string[] = []) {
+    /** `shipped` finds a file of the bundle by the name of a DLL without `.dll`, `settings` are those of its manifest. */
+    constructor(private readonly modules: Pick<ModuleExports, "declared" | "variables">, shipped: (name: string) => string | undefined, settings: DllSettings = {}, loadsMods: (name: string) => boolean = () => false,
+        inRoot = false) {
         const enabled = Logger.isGlobalEnabled();
         Logger.setGlobalEnabled(false);
         try {
@@ -26,7 +27,9 @@ export class LoaderBindings {
         this.deps = {
             hasThunkedModule: name => registry.hasModule(name),
             findDllPath: name => shipped(name) ?? null,
-            appDirRule: name => findDllRule(appDirDlls, name),
+            setting: name => dllSetting(settings, name),
+            loadsMods,
+            isInRoot: () => inRoot,
             isUnderSystemDirectory: () => false,
             exportFacts: (dll, f) => f.name === undefined ? { argCount: registry.getArgCountByOrdinal(dll, f.ordinal!) } : {
                 callingConvention: registry.getCallingConvention(dll, f.name),

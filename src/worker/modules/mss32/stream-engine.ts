@@ -2,12 +2,11 @@
  * Incremental AIL stream engine — one open handle, seek, refill.
  *
  * Miles streams a file: it keeps the stream's file open for the life of the
- * HSTREAM, reads a buffer at a time as playback consumes it, and asks the app
- * for more through the callback AIL_register_stream_callback installed. It does
- * not read the file. We used to: AIL_open_stream ran open → seek(END) →
+ * HSTREAM, reads a buffer at a time as playback consumes it. It does
+ * not read the whole file. We used to: AIL_open_stream ran open → seek(END) →
  * seek(BEGIN) → N × read → close through the app's OWN file callbacks and
  * buffered the entire thing, so a 50 MB radio station was read end to end every
- * time the app opened it, and AIL_register_stream_callback had nothing to call.
+ * time the app opened it.
  *
  * The engine here holds the file open, seeds a fixed circular ring from the
  * header read, and tops the ring up a slab at a time as playback drains it.
@@ -265,7 +264,6 @@ function adoptSource(
         framesDecoded: 0,
         busy: false,
         exhausted: false,
-        endReported: false,
         pending: null,
     };
     stream.source = source;
@@ -395,7 +393,12 @@ function planRefill(stream: MSSStream, src: MSSStreamSource): number {
 /** A slab has landed: decode the whole blocks in it and advance the read offset. */
 function absorb(stream: MSSStream, src: MSSStreamSource, slab: Uint8Array): number {
     const usable = Math.floor(slab.length / src.blockBytes) * src.blockBytes;
-    if (usable <= 0) return 0;
+    if (usable <= 0) {
+        // Less than one block is left (a data chunk of an odd size): asking for it again
+        // would never advance, so the data ends at the last whole block.
+        src.dataEnd = src.readOffset;
+        return 0;
+    }
     pushDecoded(stream, slab.subarray(0, usable));
     src.readOffset += usable;
     return usable;
@@ -428,11 +431,7 @@ export function* refillStream(ctx: MSSContext, stream: MSSStream): Generator<Gue
         if (drainPending(stream, src)) return 0;
 
         if (src.readOffset >= src.dataEnd) {
-            if (!(yield* rollOver(ctx, stream))) return 0;
-            // rollOver hands the app its stream callback, whose canonical job is
-            // close-and-open-the-next-track. Everything below dereferences `src` and
-            // writes into its scratch, both of which that callback may have freed.
-            if (stream.source !== src) return 0;
+            if (!restartOrExhaust(stream, src)) return 0;
         }
 
         const ask = planRefill(stream, src);
@@ -652,7 +651,7 @@ export async function refillVfsStream(ctx: MSSContext, stream: MSSStream): Promi
     src.busy = true;
     try {
         if (drainPending(stream, src)) return 0;
-        if (src.readOffset >= src.dataEnd && !rollOverVfs(ctx, stream)) return 0;
+        if (src.readOffset >= src.dataEnd && !restartOrExhaust(stream, src)) return 0;
 
         const ask = planRefill(stream, src);
         if (ask <= 0) return 0;
@@ -706,40 +705,6 @@ export function closeVfsStreamSource(stream: MSSStream): void {
     src.vfsHandle = null;
 }
 
-/**
- * End of the source data. Loop back to the start when the app asked for more
- * plays, otherwise mark the stream exhausted; either way this is the point at
- * which Miles notifies the app's registered stream callback.
- */
-function* rollOver(ctx: MSSContext, stream: MSSStream): Generator<GuestCall, boolean, number> {
-    const src = stream.source!;
-    const callback = takeEndCallback(ctx, stream);
-    if (callback) yield { fn: callback, args: [stream.handle], label: "stream_callback" };
-    return restartOrExhaust(stream, src);
-}
-
-/** rollOver for a VFS-backed stream: no chain to yield on, so the app's stream
- *  callback goes on the queue AIL_serve drains, exactly like an EOS callback. */
-function rollOverVfs(ctx: MSSContext, stream: MSSStream): boolean {
-    const src = stream.source!;
-    const callback = takeEndCallback(ctx, stream);
-    if (callback) ctx.pendingStreamCallbacks.push({ callback, handle: stream.handle });
-    return restartOrExhaust(stream, src);
-}
-
-/** The app's stream callback, once per end-of-source. */
-function takeEndCallback(ctx: MSSContext, stream: MSSStream): number {
-    const src = stream.source!;
-    if (src.endReported) return 0;
-    src.endReported = true;
-    const callback = ctx.streamCallbacks.get(stream.handle) ?? 0;
-    if (callback) {
-        Logger.log(LogCategory.SYSTEM,
-            `MSS32: stream callback 0x${callback.toString(16)} for stream 0x${stream.handle.toString(16)} at end of source`);
-    }
-    return callback;
-}
-
 /** Loop back to the start when the app asked for more plays, else mark it spent. */
 function restartOrExhaust(stream: MSSStream, src: MSSStreamSource): boolean {
     streamEngineStats.rollovers++;
@@ -749,7 +714,6 @@ function restartOrExhaust(stream: MSSStream, src: MSSStreamSource): boolean {
         return false;
     }
     src.readOffset = src.dataStart;
-    src.endReported = false;
     return true;
 }
 
@@ -778,16 +742,14 @@ export function seekIncrementalStream(stream: MSSStream, positionBytes: number):
     src.framesDecoded = block * src.framesPerBlock;
     src.pending = null;
     src.exhausted = false;
-    src.endReported = false;
     resetStreamingRing(stream);
 }
 
-export function restoreStreamingSource(stream: MSSStream, positionBytes: number, endReported: boolean): void {
+export function restoreStreamingSource(stream: MSSStream, positionBytes: number): void {
     const src = stream.source;
     if (!src) return;
     ensureStreamingRing(stream, sourceRingBytes(src.info));
     seekIncrementalStream(stream, positionBytes);
-    src.endReported = endReported;
 }
 
 /** Begin (or resume) playback of an incrementally fed stream. */

@@ -1,42 +1,52 @@
 import { Logger, LogCategory } from "../../core/logger";
+import { System } from "../../core/system";
 import { MSSContext } from "./context";
 import { MSSSample } from "./types";
 import { getMemory, makeView } from "./helpers";
 import { runGuestCallChain } from "./app-file-io";
 import type { ThunkResult } from "../../core/thunking/thunk-dispatcher";
 
-/** Invoke EOS_callback (0x4C) with [sample_handle, user_data]; stdcall 8 bytes. */
+/**
+ * Tell the app that a voice has ended. Miles does it from its own background thread, so
+ * a title need never call AIL_serve: the callback runs on the shared timer-pump thread.
+ * The AIL_serve queues are only the fallback when that thread cannot be created.
+ * AILSAMPLECB and AILSTREAMCB both take one argument, the handle.
+ */
+function postEndCallback(queue: MSSContext["pendingEOSCallbacks"], callback: number, handle: number): void {
+    if (System.getInstance().scheduler?.postTimerCallback(callback, [handle])) return;
+    queue.push({ callback, handle });
+}
+
+/**
+ * Withdraw end notifications of `handle` that have not started. In Miles releasing the
+ * handle or changing its callback excludes the background thread, so none follows.
+ */
+export function withdrawEndCallbacks(ctx: MSSContext, handle: number, callback: number): void {
+    if (callback) {
+        System.getInstance().scheduler?.cancelTimerCallbacks((cb) =>
+            cb.callbackAddr === callback && cb.args?.length === 1 && cb.args[0] === handle);
+    }
+    for (const queue of [ctx.pendingEOSCallbacks, ctx.pendingStreamCallbacks]) {
+        for (let i = queue.length - 1; i >= 0; i--) {
+            if (queue[i]!.handle === handle) queue.splice(i, 1);
+        }
+    }
+}
+
+/** The sample's EOS callback (guest struct +0x4C), or 0. The struct starts with -1 there. */
+export function sampleEOSCallback(ctx: MSSContext, handle: number): number {
+    const eos = makeView(getMemory(ctx)).getUint32(handle + 0x4C, true);
+    return eos === 0xFFFFFFFF ? 0 : eos;
+}
+
 export function invokeEOSCallback(ctx: MSSContext, sample: MSSSample): void {
-    const mem = getMemory(ctx);
-    const view = makeView(mem);
-    const eos = view.getUint32(sample.handle + 0x4C, true);
-    // 0 = no callback, 0xFFFFFFFF = sentinel "none" (real MSS32 init value)
-    if (!eos || eos === 0xFFFFFFFF) return;
-    const userData = view.getUint32(sample.handle + 0x40, true);
+    const eos = sampleEOSCallback(ctx, sample.handle);
+    if (eos) postEndCallback(ctx.pendingEOSCallbacks, eos, sample.handle);
+}
 
-    if (!ctx.insideAilServe) {
-        ctx.pendingEOSCallbacks.push({ callback: eos, handle: sample.handle, user: userData });
-        Logger.verbose(LogCategory.SYSTEM,
-            `MSS32: Queued EOS_callback for sample 0x${sample.handle.toString(16)} (queue size: ${ctx.pendingEOSCallbacks.length})`);
-        return;
-    }
-
-    const cm = ctx.process?.dispatcher?.callbackManager;
-    if (!cm) return;
-
-    const dispatcher = ctx.process?.dispatcher;
-    if (dispatcher?.hasActiveAsyncThunks()) {
-        ctx.pendingEOSCallbacks.push({ callback: eos, handle: sample.handle, user: userData });
-        Logger.verbose(LogCategory.SYSTEM,
-            `MSS32: Queued EOS_callback for sample 0x${sample.handle.toString(16)} - async thunk pending`);
-        return;
-    }
-
-    try {
-        cm.invokeCallback(eos, [sample.handle, userData], 0);
-    } catch (e) {
-        Logger.warn(LogCategory.SYSTEM, `MSS32: EOS_callback invoke failed: ${e}`);
-    }
+export function notifyStreamEnd(ctx: MSSContext, handle: number): void {
+    const callback = ctx.streamCallbacks.get(handle) ?? 0;
+    if (callback) postEndCallback(ctx.pendingStreamCallbacks, callback, handle);
 }
 
 /**
@@ -64,11 +74,7 @@ export function processPendingTimerCallbacks(ctx: MSSContext): boolean {
     }
 }
 
-/**
- * Process one pending stream callback (AIL_register_stream_callback), queued when an
- * incrementally fed stream reached the end of its source outside a guest call chain.
- * Miles declares AILSTREAMCB as one argument, HSTREAM — do not pass a second.
- */
+/** Process one pending stream callback (AIL_register_stream_callback). */
 export function processPendingStreamCallbacks(ctx: MSSContext): boolean {
     if (ctx.pendingStreamCallbacks.length === 0) return false;
 
@@ -88,7 +94,7 @@ export function processPendingStreamCallbacks(ctx: MSSContext): boolean {
 }
 
 /**
- * Process pending EOS callbacks that were queued from the scheduler timer wheel.
+ * Process pending EOS callbacks that could not be posted to the timer pump.
  * Called during _AIL_serve@0 when CPU state is stable.
  * Only processes ONE callback per call to avoid re-entrancy issues.
  */
@@ -102,7 +108,7 @@ export function processPendingEOSCallbacks(ctx: MSSContext): boolean {
     if (!pending) return false;
 
     try {
-        cm.invokeCallback(pending.callback, [pending.handle, pending.user], 0);
+        cm.invokeCallback(pending.callback, [pending.handle], 0);
         Logger.verbose(LogCategory.SYSTEM,
             `MSS32: Processed EOS callback 0x${pending.callback.toString(16)} (${ctx.pendingEOSCallbacks.length} remaining)`);
         return true;
@@ -112,7 +118,7 @@ export function processPendingEOSCallbacks(ctx: MSSContext): boolean {
     }
 }
 
-/** EOB is a one-argument AILSAMPLECB, unlike the legacy two-argument EOS path.
+/** EOB is a one-argument AILSAMPLECB.
  * Heartbeats only queue events. An ordinary export owns the suspended caller. */
 export function servePendingEOBCallbacks(
     ctx: MSSContext, thunkCtx: unknown, cleanup: number, source: string, answer: number,
