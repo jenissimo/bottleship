@@ -123,7 +123,12 @@ export function resolveImportBinding(
         deps.log(`[PE] ${dllNameRaw} -> the program's own ${shippedPath} (${why})`);
         return { dllName: dllNameBeforeAlias, aliasTarget: null, isThunked: false, why };
     };
-    if (!deps.hasThunkedModule(dllName)) return { dllName, aliasTarget, isThunked: false, why: 'we have no module' };
+    if (!deps.hasThunkedModule(dllName)) {
+        if (aliasTarget && deps.findDllPath(dllNameBeforeAlias) !== null) {
+            return { dllName: dllNameBeforeAlias, aliasTarget: null, isThunked: false, why: 'the original library is available' };
+        }
+        return { dllName, aliasTarget, isThunked: false, why: 'we have no module' };
+    }
     const shippedPath = deps.findDllPath(dllNameBeforeAlias);
     // As on Windows. The search order alone does not find what came by a full path.
     if (deps.isLoaded?.(dllNameRaw)) return own('it is loaded already');

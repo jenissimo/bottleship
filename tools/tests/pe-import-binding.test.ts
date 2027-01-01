@@ -134,6 +134,13 @@ describe("resolveImportBinding", () => {
 });
 
 describe("libraries that every program brings along", () => {
+    it("a library in a subdirectory is loaded from there when no module of ours stands for it", () => {
+        const imports = [{ name: "BASS_Free" }, { name: "BASS_ChannelPlay" }];
+        expect(resolveImportBinding("res\\bass.dll", imports, deps({ files: ["res\\bass"] })))
+            .toMatchObject({ dllName: "res\\bass", aliasTarget: null, isThunked: false });
+        expect(resolveImportBinding("res\\bass.dll", imports, deps({ files: ["bass"] })).dllName).toBe("bass");
+    });
+
     it("BASS is the program's own: no module of ours answers for bass.dll", () => {
         const registry = APIRegistry.getInstance();
         const binding = resolveImportBinding("BASS.dll", [{ name: "BASS_Init" }], deps({ hasThunkedModule: name => registry.hasModule(name), files: ["bass"] }));
