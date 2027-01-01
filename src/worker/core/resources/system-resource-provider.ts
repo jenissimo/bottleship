@@ -527,7 +527,7 @@ export class SystemResourceProvider {
      */
     unregisterKernelObject(handle: number): any {
         const obj = this.kernelObjects.release(handle);
-        this.markKernelSlot(handle >>> 0, false);
+        if (obj !== null) this.markKernelSlot(handle >>> 0, false);
         // Not only CloseHandle takes a value away: an object that got it next could not be closed.
         namedObjects.forget(handle);
         if (obj !== null) this.handleAttributes.delete(handle >>> 0);
