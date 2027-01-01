@@ -1,6 +1,8 @@
 import { shaderCompiler } from "./shaders";
 import { MAX_BUFFER_SIZE, BufferResource, bytes, extent, type Region, sampler, Texture, type View, xyz } from "./resources";
 import { attach, colorSetup, type Pipeline, recordPass } from "./render";
+import type { ResolvedField } from "../webgpu/shared/occlusion-counters";
+import { accumulateSamples } from "./occlusion";
 
 type Commands = (() => void)[];
 type Layout = GPUTexelCopyBufferLayout & { buffer: BufferResource };
@@ -50,10 +52,16 @@ export async function createWebGL2Device(display: OffscreenCanvas, handoff = fal
     let indexed!: OES_draw_buffers_indexed | null;
     let scratch!: WebGLFramebuffer | null;
     let loser!: WEBGL_lose_context | null;
+    let counters = false;
+    let attachments = 0;
+    let pixelsForCounts = new Float32Array(0);
     function prepare() {
         indexed = gl.getExtension("OES_draw_buffers_indexed");
         loser = gl.getExtension("WEBGL_lose_context");
-        gl.getExtension("EXT_color_buffer_float");
+        const floating = gl.getExtension("EXT_color_buffer_float");
+        const blending = gl.getExtension("EXT_float_blend");
+        attachments = Math.min(gl.getParameter(gl.MAX_COLOR_ATTACHMENTS), gl.getParameter(gl.MAX_DRAW_BUFFERS));
+        counters = !!(indexed && floating && blending && attachments >= 5);
         gl.getExtension("OES_texture_float_linear");
         gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
         gl.pixelStorei(gl.PACK_ALIGNMENT, 1);
@@ -160,6 +168,35 @@ export async function createWebGL2Device(display: OffscreenCanvas, handoff = fal
         return {
             beginRenderPass(desc: Parameters<typeof recordPass>[2]) {
                 return recordPass(gl, compile, desc, commands, touched);
+            },
+            reduceOcclusion(totals: BufferResource, views: View[], fields: ResolvedField[]) {
+                commands.push(() => {
+                    const words = new Uint32Array(totals.size / 4);
+                    totals.bind(gl.COPY_READ_BUFFER);
+                    gl.getBufferSubData(gl.COPY_READ_BUFFER, 0, words);
+                    for (let t = 0; t < views.length; t++) {
+                        const { texture } = views[t]!;
+                        read({ texture });
+                        const { width, height } = texture;
+                        if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE)
+                            throw new Error("Incomplete occlusion framebuffer");
+                        const red = gl.getParameter(gl.IMPLEMENTATION_COLOR_READ_FORMAT) === gl.RED
+                            && gl.getParameter(gl.IMPLEMENTATION_COLOR_READ_TYPE) === gl.FLOAT;
+                        const channels = red ? 1 : 4;
+                        const selected = fields.filter(f => f.target === t);
+                        const stride = width * channels;
+                        const rows = Math.min(height, Math.max(1, Math.floor(1048576 / stride)));
+                        if (pixelsForCounts.length < rows * stride) pixelsForCounts = new Float32Array(rows * stride);
+                        for (let y = 0; y < height; y += rows) {
+                            const n = Math.min(rows, height - y);
+                            gl.readPixels(0, y, width, n, red ? gl.RED : gl.RGBA, gl.FLOAT, pixelsForCounts);
+                            const error = gl.getError();
+                            if (error !== gl.NO_ERROR) throw new Error("Occlusion readback failed: " + error);
+                            accumulateSamples(words, selected, pixelsForCounts.subarray(0, n * stride), channels);
+                        }
+                    }
+                    totals.write(0, new Uint8Array(words.buffer));
+                });
             },
             beginComputePass() {
                 throw new Error("WebGL2 cannot execute a compute pass");
@@ -314,8 +351,9 @@ export async function createWebGL2Device(display: OffscreenCanvas, handoff = fal
             maxStorageBufferBindingSize: 0,
             maxBufferSize: MAX_BUFFER_SIZE,
             maxVertexBufferArrayStride: 255,
+            maxColorAttachments: attachments,
         },
-        features: new Set(),
+        features: new Set(counters ? ["float32-blendable"] : []),
         createTexture: (d: GPUTextureDescriptor) => new Texture(gl, d),
         createSampler: (d: GPUSamplerDescriptor) => sampler(gl, d),
         createBuffer: (d: GPUBufferDescriptor) => new BufferResource(gl, d),

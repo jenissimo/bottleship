@@ -309,7 +309,7 @@ export class D3D9QueryManager {
         if (kind === 'timestamp' && !this.device.features?.has('timestamp-query')) {
             return { kind, supported: false, reason: 'timestamp-query-feature-missing' };
         }
-        if (typeof this.device.createQuerySet !== 'function') {
+        if (!this.isCounted(kind) && typeof this.device.createQuerySet !== 'function') {
             return { kind, supported: false, reason: 'create-query-set-unavailable' };
         }
         return { kind, supported: true };

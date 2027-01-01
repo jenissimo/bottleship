@@ -2,7 +2,7 @@
  *  counter attachments after the discard, depth and stencil tests, and one compute pass adds the
  *  fields to the totals of the intervals they belong to (occlusion-plan.ts lays the fields out). */
 
-import { MAX_COUNTER_FIELDS, MAX_COUNTER_TARGETS, MAX_FIELD_LINKS, type OcclusionPlan } from "./occlusion-plan";
+import { MAX_COUNTER_FIELDS, MAX_COUNTER_TARGETS, MAX_FIELD_LINKS, type OcclusionField, type OcclusionPlan } from "./occlusion-plan";
 
 /** The compute shader that adds the texels of `targets` attachments into the totals. */
 export function counterReduction(sampleCount: number, targets: number): string {
@@ -77,6 +77,12 @@ interface CountingPass {
 
 /** Counters blend floats, which not every adapter can. */
 export const canCount = (device: GPUDevice): boolean => device.features.has("float32-blendable" as GPUFeatureName);
+
+export type ResolvedField = OcclusionField & { slots: number[] };
+
+interface AttachmentEncoder {
+    reduceOcclusion?(totals: GPUBuffer, views: GPUTextureView[], fields: ResolvedField[]): void;
+}
 
 export class OcclusionCounters {
     private readonly reductions = new Map<number, GPUComputePipeline>();
@@ -191,6 +197,13 @@ export class OcclusionCounters {
     reduce(encoder: GPUCommandEncoder): void {
         const { plan, buffers: { params }, views, width, height, sampleCount } = this.pass!;
         if (plan.targets === 0) return;
+        const attachmentEncoder = encoder as GPUCommandEncoder & AttachmentEncoder;
+        if (attachmentEncoder.reduceOcclusion) {
+            attachmentEncoder.reduceOcclusion(this.totals, views, plan.fields.map(field => ({
+                ...field, slots: field.ids.map(id => this.slots.get(id)!),
+            })));
+            return;
+        }
         const words = this.paramWords;
         let links = 0;
         for (let t = 0; t < plan.targets; t++) {
