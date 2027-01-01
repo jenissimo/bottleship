@@ -13,6 +13,22 @@ export function bytes(src: Data, offset = 0, size?: number) {
 
 export const MAX_BUFFER_SIZE = 256 * 1024 * 1024;
 
+export function half(value: number, scratch = new DataView(new ArrayBuffer(4))): number {
+    scratch.setFloat32(0, value);
+    const bits = scratch.getUint32(0);
+    const sign = (bits >>> 16) & 0x8000;
+    const exponent = (bits >>> 23) & 0xff;
+    const mantissa = bits & 0x7fffff;
+    if (exponent === 0xff) return sign | 0x7c00 | (mantissa ? 0x200 : 0);
+    const e = exponent - 127 + 15;
+    if (e >= 0x1f) return sign | 0x7c00;
+    if (e < -10) return sign;
+    const shift = e > 0 ? 13 : 14 - e;
+    const m = e > 0 ? mantissa : mantissa | 0x800000;
+    const bias = (1 << (shift - 1)) - 1 + ((m >>> shift) & 1);
+    return sign | ((Math.max(0, e) << 10) + ((m + bias) >>> shift));
+}
+
 export class BufferResource {
     private handle: WebGLBuffer | null = null;
     private mapped?: ArrayBuffer;
@@ -160,6 +176,9 @@ export class Texture {
             "bgra8unorm-srgb": [gl.SRGB8_ALPHA8, gl.RGBA, gl.UNSIGNED_BYTE, 4],
             rgba16float: [gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, 8],
             rgba32float: [gl.RGBA32F, gl.RGBA, gl.FLOAT, 16],
+            rg16float: [gl.RG16F, gl.RG, gl.HALF_FLOAT, 4],
+            rg32float: [gl.RG32F, gl.RG, gl.FLOAT, 8],
+            r16float: [gl.R16F, gl.RED, gl.HALF_FLOAT, 2],
             r32float: [gl.R32F, gl.RED, gl.FLOAT, 4],
             r8unorm: [gl.R8, gl.RED, gl.UNSIGNED_BYTE, 1],
             r16uint: [gl.R16UI, gl.RED_INTEGER, gl.UNSIGNED_SHORT, 2],
@@ -257,6 +276,38 @@ export class Texture {
 }
 
 export type View = ReturnType<Texture["createView"]>;
+
+export function readbackTexels(gl: GL, texture: Texture, count: number) {
+    const type = texture.layout[2];
+    if (type === gl.UNSIGNED_INT || type === gl.UNSIGNED_SHORT) return { format: gl.RGBA_INTEGER, type: gl.UNSIGNED_INT, texels: new Uint32Array(count * 4) };
+    if (type === gl.FLOAT || type === gl.HALF_FLOAT) return { format: gl.RGBA, type: gl.FLOAT, texels: new Float32Array(count * 4) };
+    return { format: gl.RGBA, type: gl.UNSIGNED_BYTE, texels: new Uint8Array(count * 4) };
+}
+
+export function packTexels(gl: GL, texture: Texture, texels: ArrayLike<number>, w: number, h: number, bytesPerRow?: number) {
+    const [, , type, bpp] = texture.layout;
+    const name = texture.format;
+    const channels = name.startsWith("rgba") || name.startsWith("bgra") ? 4 : name.startsWith("rg") ? 2 : 1;
+    const size = bpp / channels;
+    const pitch = bytesPerRow ?? w * bpp;
+    const out = new Uint8Array((h - 1) * pitch + w * bpp);
+    const view = new DataView(out.buffer);
+    const scratch = type === gl.HALF_FLOAT ? new DataView(new ArrayBuffer(4)) : undefined;
+    for (let row = 0; row < h; row++) {
+        for (let col = 0; col < w; col++) {
+            for (let c = 0; c < channels; c++) {
+                const value = texels[(row * w + col) * 4 + c]!;
+                const at = row * pitch + col * bpp + c * size;
+                if (type === gl.FLOAT) view.setFloat32(at, value, true);
+                else if (type === gl.HALF_FLOAT) view.setUint16(at, half(value, scratch), true);
+                else if (size === 4) view.setUint32(at, value, true);
+                else if (size === 2) view.setUint16(at, value, true);
+                else out[at] = value;
+            }
+        }
+    }
+    return out;
+}
 
 export function comparison(gl: GL, v: GPUCompareFunction = "always") {
     return {
