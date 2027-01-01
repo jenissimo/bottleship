@@ -150,12 +150,13 @@ function executorProbe(dropDraw = false) {
     const queue = { submit() { submits++; } };
     const backend = { getDevice: () => device, getQueue: () => queue, getContext: () => ({ canvas: { width: 640, height: 480 }, getCurrentTexture: () => ({ createView: () => ({}) }) }), getFormat: () => 'bgra8unorm', supportsBC: () => true };
     const e = Object.assign(Object.create(OpenGLBackendExecutor.prototype), {
-        backend, replacedTextures: [], offscreenView: {}, depthView: {}, uniformBuffer: {}, vertexBuffer: {},
+        backend, replacedTextures: [], offscreenView: {}, depthView: {},
+        passState: { pass: null, pipeline: null, bindGroup: null, uniforms: 0, hasVertices: false, viewport: new Float64Array(6), scissor: new Float64Array(4) }, uniformBuffer: {}, vertexBuffer: {},
         depthRangeMin: 0, depthRangeMax: 1, getDrawableSize: () => [640, 480], resolveRenderScale: () => 1,
         ensureStaticResources() {}, ensureTargets() {}, pruneTextureCache() {}, ensureUniformCapacity() {}, ensureVertexBufferCapacity() {},
         applyColorSeed() {}, prepareDrawData: () => dropDraw ? null : ({ data: new Float32Array(48), byteLength: 192, vertexCount: 3, topology: 'triangle-list' }),
         uploadVertices: () => 0, resolveTexture: () => null, getDefaultSampler: () => ({}), getWhiteTextureView: () => ({}),
-        allocateUniformSlot: () => 0, writeUniforms() {}, getOrCreatePipeline: () => ({}), getOrCreateBindGroup: () => ({}),
+        stageUniforms: () => 0, writeUniforms() {}, getOrCreatePipeline: () => ({}), getOrCreateBindGroup: () => ({}),
         applyScissor: () => true, encodeClearPass: () => true,
         blitOffscreenToCanvas() { presented.push('window'); }, compositeStatsOverlay() {},
     }) as OpenGLBackendExecutor;

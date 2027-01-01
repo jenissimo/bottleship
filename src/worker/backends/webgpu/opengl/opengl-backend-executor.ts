@@ -98,6 +98,22 @@ import { statsOverlay } from "../../../core/stats-overlay";
 
 type OpenGLTopology = "triangle-list" | "line-list" | "line-strip" | "point-list";
 
+function samePipeline(a: OpenGLPipelineConfig, b: OpenGLPipelineConfig): boolean {
+    let key: keyof OpenGLPipelineConfig;
+    for (key in a) if (a[key] !== b[key]) return false;
+    return true;
+}
+
+interface PassState {
+    pass: GPURenderPassEncoder | null;
+    pipeline: GPURenderPipeline | null;
+    bindGroup: GPUBindGroup | null;
+    uniforms: number;
+    hasVertices: boolean;
+    readonly viewport: Float64Array;
+    readonly scissor: Float64Array;
+}
+
 interface PreparedDrawData {
     topology: OpenGLTopology;
     vertexCount: number;
@@ -199,9 +215,14 @@ export class OpenGLBackendExecutor {
     private vertexBufferSize = 0;
     private vertexUploadCursor = 0;
     private vertexScratch = new Float32Array(0);
+    private readonly passState: PassState = {
+        pass: null, pipeline: null, bindGroup: null, uniforms: 0, hasVertices: false, viewport: new Float64Array(6), scissor: new Float64Array(4),
+    };
+    private lastPipeline: { readonly config: OpenGLPipelineConfig; readonly pipeline: GPURenderPipeline } | null = null;
+    private lastBindGroup: { readonly resources: readonly [GPUSampler, GPUTextureView, GPUSampler, GPUTextureView]; readonly group: GPUBindGroup } | null = null;
     /** What the draws of a frame read, until flushDrawData. */
     private vertexStaging = new Float32Array(0);
-    private uniformStaging = new Uint8Array(0);
+    private uniformStaging = new Uint32Array(0);
     /** Staging for polygon-mode wireframe / line-loop closing expansions. */
     private expandScratch = new Float32Array(0);
 
@@ -212,7 +233,6 @@ export class OpenGLBackendExecutor {
     private readonly uniformScratchBuffer = new ArrayBuffer(UNIFORM_BLOCK_SIZE);
     private readonly uniformScratchF32 = new Float32Array(this.uniformScratchBuffer);
     private readonly uniformScratchU32 = new Uint32Array(this.uniformScratchBuffer);
-    private readonly uniformBytes = new Uint8Array(this.uniformScratchBuffer);
 
     /** Current draw's glDepthRange, as WebGPU takes it (see readDepthRange). */
     private depthRangeMin = 0;
@@ -245,7 +265,7 @@ export class OpenGLBackendExecutor {
                 this.blitter = null;
                 this.queries = null;
                 this.resetCopyTexResources();
-                this.bindGroupCache.clear();
+                this.dropBindGroups();
                 this.whiteTexture = null;
                 this.whiteTextureView = null;
                 this.defaultSampler = null;
@@ -430,6 +450,7 @@ export class OpenGLBackendExecutor {
                     this.queries?.leave(passes);
                     this.clearer ??= new OpenGLClearer(device);
                     this.clearer.clear(passes, stream, c);
+                    this.passState.pass = null;
                     this.programs?.newPass();
                     break;
                 }
@@ -462,10 +483,9 @@ export class OpenGLBackendExecutor {
                     const view1 = tex1?.view ?? this.getWhiteTextureView(device, queue);
                     if (!view0 || !view1) break;
 
-                    const uniformOffset = this.allocateUniformSlot();
+                    this.writeUniforms(target, I, F, i, f, tex0, tex1);
+                    const uniformOffset = this.stageUniforms();
                     if (uniformOffset < 0) break;
-
-                    this.writeUniforms(uniformOffset, target, I, F, i, f, tex0, tex1);
 
                     const stencilTest = (flags & DF_STENCIL_TEST) !== 0;
                     const offsetFill = prepared.topology === "triangle-list" && (flags & DF_DEPTH_TEST) !== 0;
@@ -506,21 +526,33 @@ export class OpenGLBackendExecutor {
                     const behind = I[i + CI_VERT_OFFSET] + vertCount * VERT_FLOATS;
                     const stipple = (flags & DF_POLYGON_STIPPLE) !== 0
                         ? new Int32Array(input.vertArena.buffer, input.vertArena.byteOffset + behind * 4, STIPPLE_ROWS) : null;
-                    const pipeline = this.getOrCreatePipeline(device, pipelineCfg, stipple, target.scale, target.bottomUp ? null : guestH);
+                    let pipeline = !stipple && this.lastPipeline && samePipeline(this.lastPipeline.config, pipelineCfg) ? this.lastPipeline.pipeline : null;
+                    if (!pipeline) {
+                        pipeline = this.getOrCreatePipeline(device, pipelineCfg, stipple, target.scale, target.bottomUp ? null : guestH);
+                        if (!stipple) this.lastPipeline = { config: pipelineCfg, pipeline };
+                    }
                     const bindGroup = this.getOrCreateBindGroup(device, sampler0, view0, sampler1, view1);
                     this.queries?.leave(passes);
-                    const pass = passes.begin(target);
+                    const pass = passes.begin(target), known = this.stateOf(pass);
                     if (!this.applyScissor(pass, I, i, flags, target)) break;
                     if (!this.applyViewport(pass, I, i, target)) break;
 
                     this.programs?.newPass();
-                    pass.setPipeline(pipeline);
+                    if (known.pipeline !== pipeline) pass.setPipeline(known.pipeline = pipeline);
                     if (stencilTest) {
                         pass.setStencilReference(I[i + CI_STENCIL_REF] >>> 0);
                     }
-                    pass.setBindGroup(0, bindGroup, [uniformOffset]);
-                    pass.setVertexBuffer(0, this.vertexBuffer!, vertexOffset, prepared.byteLength);
-                    pass.draw(prepared.vertexCount, 1, 0, 0);
+                    if (known.bindGroup !== bindGroup || known.uniforms !== uniformOffset) {
+                        pass.setBindGroup(0, bindGroup, [uniformOffset]);
+                        known.bindGroup = bindGroup;
+                        known.uniforms = uniformOffset;
+                    }
+                    if (!known.hasVertices) {
+                        pass.setVertexBuffer(0, this.vertexBuffer!);
+                        known.hasVertices = true;
+                    }
+                    const firstVertex = vertexOffset / VERTEX_BYTE_STRIDE;
+                    pass.draw(prepared.vertexCount, 1, firstVertex, 0);
                     if (audit) { audit.encodedDraws++; audit.encodedVertices += prepared.vertexCount; }
                     break;
                 }
@@ -532,6 +564,9 @@ export class OpenGLBackendExecutor {
                     const pass = this.queries ? this.queries.begin(passes, target, stream, c, programs) : passes.begin(target);
                     if (!this.applyScissor(pass, I, i, I[i + CI_FLAGS], target)) break;
                     if (!this.applyViewport(pass, I, i, target)) break;
+                    const known = this.stateOf(pass);
+                    known.pipeline = known.bindGroup = null;
+                    known.hasVertices = false;
                     if (!programs.draw(pass, stream, c, programTextures)) break;
                     if (audit) { audit.encodedDraws++; audit.encodedVertices += I[i + CI_PROGRAM_COUNT] * I[i + CI_PROGRAM_INSTANCES]; }
                     break;
@@ -558,6 +593,7 @@ export class OpenGLBackendExecutor {
                         passes, target, I, i, part => this.blitSource(textures, passes.open, I, i, part, target, windowTarget),
                         I[i + CI_BLIT_FLAGS] & BLIT_ZOOM ? F.subarray(f + CF_BLIT_TO, f + CF_BLIT_TO + 4) : undefined,
                     );
+                    this.passState.pass = null;
                     this.programs?.newPass();
                     break;
                 }
@@ -569,6 +605,7 @@ export class OpenGLBackendExecutor {
         }
 
         passes.end();
+        this.passState.pass = null;
         textures.end();
 
         this.flushCopyTexUniforms(queue);
@@ -686,7 +723,7 @@ export class OpenGLBackendExecutor {
         this.textures = null;
         this.blitter?.destroy();
         this.blitter = null;
-        this.bindGroupCache.clear();
+        this.dropBindGroups();
         this.dropPipelines();
 
         if (this.whiteTexture) {
@@ -779,7 +816,7 @@ export class OpenGLBackendExecutor {
 
         if (!sameFormat) {
             this.dropPipelines();
-            this.bindGroupCache.clear();
+            this.dropBindGroups();
         }
 
         this.targetFormat = format;
@@ -887,7 +924,7 @@ export class OpenGLBackendExecutor {
 
     /** Bind groups hold views of the textures they were made with. */
     private dropTextureGroups(): void {
-        this.bindGroupCache.clear();
+        this.dropBindGroups();
         this.programs?.texturesChanged();
     }
 
@@ -933,7 +970,7 @@ export class OpenGLBackendExecutor {
             usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
         });
         this.uniformCapacity = nextCapacity;
-        this.bindGroupCache.clear();
+        this.dropBindGroups();
     }
 
     private ensureVertexBufferCapacity(device: GPUDevice, requiredBytes: number): void {
@@ -949,14 +986,26 @@ export class OpenGLBackendExecutor {
             usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
         });
         this.vertexBufferSize = nextSize;
+        this.vertexStaging = new Float32Array(nextSize / 4);
     }
 
-    private allocateUniformSlot(): number {
-        if (!this.uniformBuffer || this.uniformCursor >= this.uniformCapacity) {
-            return -1;
+    private stageUniforms(): number {
+        const { uniformStride } = this, words = this.uniformScratchU32;
+        if (this.uniformStaging.byteLength < this.uniformCapacity * uniformStride) {
+            const larger = new Uint32Array(this.uniformCapacity * uniformStride / 4);
+            larger.set(this.uniformStaging);
+            this.uniformStaging = larger;
         }
-        const offset = this.uniformCursor * this.uniformStride;
-        this.uniformCursor++;
+        const staging = this.uniformStaging;
+        if (this.uniformCursor > 0) {
+            const last = (this.uniformCursor - 1) * uniformStride / 4;
+            let k = 0;
+            while (k < words.length && staging[last + k] === words[k]) k++;
+            if (k === words.length) return last * 4;
+        }
+        if (!this.uniformBuffer || this.uniformCursor >= this.uniformCapacity) return -1;
+        const offset = this.uniformCursor++ * uniformStride;
+        staging.set(words, offset / 4);
         return offset;
     }
 
@@ -965,8 +1014,7 @@ export class OpenGLBackendExecutor {
         const offset = this.vertexUploadCursor;
         this.vertexUploadCursor += byteLength;
         if (this.vertexUploadCursor > this.vertexBufferSize) return -1;
-        if (this.vertexStaging.byteLength < this.vertexBufferSize) this.vertexStaging = new Float32Array(this.vertexBufferSize / 4);
-        this.vertexStaging.set(vertices.subarray(0, byteLength / 4), offset / 4);
+        if (vertices.buffer !== this.vertexStaging.buffer) this.vertexStaging.set(vertices.subarray(0, byteLength / 4), offset / 4);
         return offset;
     }
 
@@ -989,14 +1037,15 @@ export class OpenGLBackendExecutor {
 
         const count = selected.count;
         const floatCount = count * VERTEX_FLOAT_STRIDE;
-        if (this.vertexScratch.length < floatCount) {
+        const staged = this.vertexUploadCursor / 4, fits = staged + floatCount <= this.vertexStaging.length;
+        if (!fits && this.vertexScratch.length < floatCount) {
             this.vertexScratch = new Float32Array(this.nextPow2(floatCount));
         }
-        const out = this.vertexScratch.subarray(0, floatCount);
+        const out = fits ? this.vertexStaging : this.vertexScratch, start = fits ? staged : 0;
 
         const src = selected.data;
         let si = selected.first;
-        let idx = 0;
+        let idx = start;
         for (let i = 0; i < count; i++) {
             out[idx++] = src[si];       // clip.x
             out[idx++] = src[si+1];     // clip.y
@@ -1020,7 +1069,7 @@ export class OpenGLBackendExecutor {
         return {
             topology: selected.topology,
             vertexCount: count,
-            data: out,
+            data: out.subarray(start, start + floatCount),
             byteLength: count * VERTEX_BYTE_STRIDE,
         };
     }
@@ -1366,6 +1415,16 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         sampler1: GPUSampler,
         view1: GPUTextureView,
     ): GPUBindGroup {
+        const last = this.lastBindGroup;
+        if (last && last.resources[0] === sampler0 && last.resources[1] === view0 && last.resources[2] === sampler1 && last.resources[3] === view1) return last.group;
+        const group = this.findBindGroup(device, sampler0, view0, sampler1, view1);
+        this.lastBindGroup = { resources: [sampler0, view0, sampler1, view1], group };
+        return group;
+    }
+
+    private findBindGroup(
+        device: GPUDevice, sampler0: GPUSampler, view0: GPUTextureView, sampler1: GPUSampler, view1: GPUTextureView,
+    ): GPUBindGroup {
         const layout = this.bindGroupLayout!;
         const uniformBuffer = this.uniformBuffer!;
         const key = `${this.getWeakId(this.samplerIds, sampler0)}|${this.getWeakId(this.textureViewIds, view0)}|${this.getWeakId(this.samplerIds, sampler1)}|${this.getWeakId(this.textureViewIds, view1)}`;
@@ -1390,7 +1449,13 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         return bindGroup;
     }
 
+    private dropBindGroups(): void {
+        this.bindGroupCache.clear();
+        this.lastBindGroup = null;
+    }
+
     private dropPipelines(): void {
+        this.lastPipeline = null;
         this.pipelineCache.clear();
         this.stippledPipelines.clear();
         this.otherModules.clear();
@@ -1485,7 +1550,6 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
     }
 
     private writeUniforms(
-        offset: number,
         { guestW, guestH, bottomUp }: PassTarget,
         I: Int32Array,
         F: Float32Array,
@@ -1559,15 +1623,35 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
             this.uniformScratchF32[32 + k] = this.clamp01(F[f + CF_ENV_COLOR1 + k]);
         }
 
-        if (this.uniformStaging.length < this.uniformCapacity * this.uniformStride) {
-            const larger = new Uint8Array(this.uniformCapacity * this.uniformStride);
-            larger.set(this.uniformStaging);
-            this.uniformStaging = larger;
-        }
-        this.uniformStaging.set(this.uniformBytes, offset);
     }
 
     /** The guest's scissor box (guest pixels, GL lower-left) placed in the scaled render target. */
+    private stateOf(pass: GPURenderPassEncoder): PassState {
+        const state = this.passState;
+        if (state.pass !== pass) {
+            state.pass = pass;
+            state.pipeline = state.bindGroup = null;
+            state.hasVertices = false;
+            state.viewport.fill(NaN);
+            state.scissor.fill(NaN);
+        }
+        return state;
+    }
+
+    private setScissor(pass: GPURenderPassEncoder, x: number, y: number, w: number, h: number): void {
+        const { scissor } = this.stateOf(pass);
+        if (scissor[0] === x && scissor[1] === y && scissor[2] === w && scissor[3] === h) return;
+        scissor[0] = x; scissor[1] = y; scissor[2] = w; scissor[3] = h;
+        pass.setScissorRect(x, y, w, h);
+    }
+
+    private setViewport(pass: GPURenderPassEncoder, x: number, y: number, w: number, h: number): void {
+        const { viewport } = this.stateOf(pass), near = this.depthRangeMin, far = this.depthRangeMax;
+        if (viewport[0] === x && viewport[1] === y && viewport[2] === w && viewport[3] === h && viewport[4] === near && viewport[5] === far) return;
+        viewport[0] = x; viewport[1] = y; viewport[2] = w; viewport[3] = h; viewport[4] = near; viewport[5] = far;
+        pass.setViewport(x, y, w, h, near, far);
+    }
+
     private applyScissor(
         pass: GPURenderPassEncoder,
         I: Int32Array,
@@ -1576,7 +1660,7 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         { guestW, guestH, scale, renderW, renderH, bottomUp }: PassTarget,
     ): boolean {
         if ((flags & DF_SCISSOR) === 0) {
-            pass.setScissorRect(0, 0, renderW, renderH);
+            this.setScissor(pass, 0, 0, renderW, renderH);
             return true;
         }
 
@@ -1584,7 +1668,7 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
             I[i + CI_SCISSOR_X], I[i + CI_SCISSOR_Y], I[i + CI_SCISSOR_W], I[i + CI_SCISSOR_H],
             guestW, guestH, scale, renderW, renderH, bottomUp);
         if (!r) return false;
-        pass.setScissorRect(r.x, r.y, r.w, r.h);
+        this.setScissor(pass, r.x, r.y, r.w, r.h);
         return true;
     }
 
@@ -1597,7 +1681,7 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
     ): boolean {
         const width = I[i + CI_VP_W] > 0 ? I[i + CI_VP_W] : guestW, height = I[i + CI_VP_H] > 0 ? I[i + CI_VP_H] : guestH;
         const vp = viewportRect(I[i + CI_VP_X], I[i + CI_VP_Y], width, height, guestW, guestH, scale, renderW, renderH, bottomUp);
-        if (vp) pass.setViewport(vp.x, vp.y, vp.w, vp.h, this.depthRangeMin, this.depthRangeMax);
+        if (vp) this.setViewport(pass, vp.x, vp.y, vp.w, vp.h);
         return vp !== null;
     }
 
