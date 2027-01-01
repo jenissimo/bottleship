@@ -73,7 +73,11 @@ export function integerFromText(host: CrtNumberTextHost, { wide = false, unsigne
         const { negative, radix, start, end } = digits, limit = unsigned ? 0xffffffff : negative ? 0x80000000 : 0x7fffffff;
         let value = 0;
         for (let i = start; i < end && value <= limit; i++) value = value * radix + digitOf(unitAt(args[0]! >>> 0, wide, i));
-        if (value > limit) { host.setErrno(ERANGE); value = limit; }
+        if (value > limit) {
+            host.setErrno(ERANGE);
+            if (unsigned) return limit | 0;
+            value = limit;
+        }
         return (negative ? -value : value) | 0;
     };
 }
@@ -85,7 +89,11 @@ export function integer64FromText(host: CrtNumberTextHost, { wide = false, unsig
         if (!digits) return returnInt64(host.process.v86, 0n);
         const limit = unsigned ? 0xffffffffffffffffn : digits.negative ? 0x8000000000000000n : 0x7fffffffffffffffn;
         let value = digitsAsBigInt(args[0]! >>> 0, wide, digits);
-        if (value > limit) { host.setErrno(ERANGE); value = limit; }
+        if (value > limit) {
+            host.setErrno(ERANGE);
+            if (unsigned) return returnInt64(host.process.v86, limit);
+            value = limit;
+        }
         return returnInt64(host.process.v86, digits.negative ? -value : value);
     };
 }

@@ -118,6 +118,10 @@ test("strtod reads what a C number is and no more", () => {
 test("C99 integer conversions return both words and strtof checks the float range", () => {
     expect(parse("strtoll", "_wcstoi64", "-0x100000001!", 0, 64)).toEqual([-4294967297n, 12, 0]);
     expect(parse("strtoull", "_wcstoui64", "0xffffffffffffffff", 0, 64)).toEqual([-1n, 18, 0]);
+    expect(parse("strtoull", "_wcstoui64", "-18446744073709551616!", 10, 64)).toEqual([-1n, 21, ERANGE]);
+    expect(parse("strtoull", "_wcstoui64", "-18446744073709551615!", 10, 64)).toEqual([1n, 21, 0]);
+    expect(strtoul("-4294967296!")).toEqual([-1, 11, ERANGE]);
+    expect(strtoul("-4294967295!")).toEqual([1, 11, 0]);
     for (const text of ["1e39", "1e-49"]) {
         put(text);
         errno = 0;

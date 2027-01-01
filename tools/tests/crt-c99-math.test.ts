@@ -43,6 +43,19 @@ test("C99 math takes float words and double pairs and returns through ST(0), EAX
     check(1 / 32, "scalbnf", word(1), -5);
     expect(call("lround", ...pair(-2.5))).toBe(-3);
     expect(call("lroundf", word(2.5))).toBe(3);
+    expect(call("lround", ...pair(-2147483648))).toBe(-2147483648);
+    expect(call("lround", ...pair(2147483647))).toBe(2147483647);
+    expect(errno).toBe(0);
+    for (const value of [NaN, Infinity, -Infinity, 2147483647.5, -2147483648.5]) {
+        errno = 0;
+        expect(call("lround", ...pair(value))).toBe(0);
+        expect(errno).toBe(33);
+    }
+    errno = 0;
+    expect(call("lroundf", word(Infinity))).toBe(0);
+    expect(errno).toBe(33);
+    errno = 0;
+    expect(call("lroundf", word(-2147483648))).toBe(-2147483648);
     expect(errno).toBe(0);
     check(Infinity, "scalbnf", word(1), 128);
     expect(errno).toBe(34);

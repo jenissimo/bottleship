@@ -187,7 +187,7 @@ export function registerCrtMathExports(exports: Record<string, ThunkImplementati
         const n = away(x);
         if (n >= -0x80000000 && n <= 0x7fffffff) return n | 0;
         host.setErrno(33);
-        return -0x80000000;
+        return 0;
     };
     const push = (n: number) => { fpuPush(host.process.v86, n); return 0; };
     const scale = (x: number, power: number, single: boolean) => {
