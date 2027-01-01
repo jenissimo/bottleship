@@ -1,6 +1,5 @@
 import { getGlyphOutline as getGlyphOutlineImpl, type GlyphOutlineResult } from './gdi-text';
 
-import { LruCache } from "../../core/collections/lru-cache";
 import { Logger, LogCategory } from "../../core/logger";
 import { SystemResourceProvider } from "../../core/resources/system-resource-provider";
 import { System } from "../../core/system";
@@ -342,11 +341,6 @@ export class GDIContext {
     /** Current pen position per HDC (MoveToEx / LineTo). */
     private hdcCurrentPos = new Map<number, { x: number; y: number }>();
 
-    private readonly MAX_FONT_CACHE_SIZE = 100;
-    // LRU cache for fonts with max size limit
-    fontCache = new LruCache<string, number>({ maxEntries: this.MAX_FONT_CACHE_SIZE }); // cacheKey -> handle
-    private handleRefs: Map<number, number> = new Map(); // handle -> refCount for internal caching if needed, but let's keep it simple for now
-    
     // Cache for ImageBitmaps created from BMP pixels (async loading)
     bitmapImageBitmapCache: Map<number, Promise<ImageBitmap>> = new Map(); // hbitmap -> Promise<ImageBitmap>
     bitmapImageBitmapReady: Map<number, ImageBitmap> = new Map(); // hbitmap -> ImageBitmap (when ready)
@@ -2711,8 +2705,8 @@ export class GDIContext {
             nextHgdiobj: this.nextHgdiobj,
             dcs,
             currentPos: [...this.hdcCurrentPos].map(([h, p]) => [h, p.x, p.y]),
-            fontCache: [...this.fontCache.entries()],
-            handleRefs: [...this.handleRefs],
+            fontCache: [],
+            handleRefs: [],
             bitmapDCs: [...this.bitmapDCCache],
             bitmapVersions: [...this.bitmapVersions],
             dcBitmapSync: [...this.dcBitmapSyncState].map(([h, v]) => [h, v.hbitmap, v.version]),
@@ -2754,9 +2748,6 @@ export class GDIContext {
             this.hdcStates.set(dc.hdc, st);
         }
         this.hdcCurrentPos = new Map(s.currentPos.map(([h, x, y]) => [h, { x, y }]));
-        this.fontCache.clear();
-        for (const [key, h] of [...s.fontCache].reverse()) this.fontCache.set(key, h);
-        this.handleRefs = new Map(s.handleRefs.map(([h, n]) => [h, n]));
         this.bitmapDCCache = new Map(s.bitmapDCs.map(([b, h]) => [b, h]));
         this.bitmapVersions = new Map(s.bitmapVersions.map(([b, v]) => [b, v]));
         this.dcBitmapSyncState = new Map(s.dcBitmapSync.map(([h, b, v]) => [h, { hbitmap: b, version: v }]));
@@ -2781,8 +2772,6 @@ export class GDIContext {
         this.stockObjects.clear();
         this.linkedSurfaces.clear();
         this.colorCache.clear();
-        this.fontCache.clear();
-        this.handleRefs.clear();
         for (const bm of this.bitmapImageBitmapReady.values()) {
             try { bm.close(); } catch { /* ImageBitmap may already be closed */ }
         }
