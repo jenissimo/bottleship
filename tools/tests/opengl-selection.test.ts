@@ -1,4 +1,4 @@
-import { describe, test, expect } from "bun:test";
+import { describe, spyOn, test, expect } from "bun:test";
 import { createOpenGLContext, VERT_FLOATS } from "../../src/worker/modules/opengl32/context";
 import { createRasterImageExports } from "../../src/worker/modules/opengl32/raster-images";
 import { createRasterPositionExports } from "../../src/worker/modules/opengl32/raster-position";
@@ -6,6 +6,8 @@ import { createStateExports } from "../../src/worker/modules/opengl32/state";
 import { createImmediateExports } from "../../src/worker/modules/opengl32/immediate";
 import { createArrayExports } from "../../src/worker/modules/opengl32/arrays";
 import { createListExports } from "../../src/worker/modules/opengl32/lists";
+import * as selection from "../../src/worker/modules/opengl32/selection";
+import { SelectionGeometry } from "../../src/worker/modules/opengl32/selection-geometry";
 import * as G from "../../src/worker/modules/opengl32/constants";
 import { doubleWords } from "./helpers/stack-words";
 
@@ -123,10 +125,61 @@ describe("OpenGL selection records", () => {
     });
     test("display list selection replays original object primitives and names",()=>{
         const s=setup();
-        // This matches the recorded command representation, including cached geometry.
-        s.ctx.displayLists.set(1,{commands:[{fn:"glLoadName",args:[23]},{fn:"glBegin",args:[G.GL_TRIANGLES]},
-            ...[[-.5,-.5,0],[.5,-.5,0],[0,.5,0]].map(point=>({fn:"glVertex3d",args:doubleWords(...point)})),{fn:"glEnd",args:[]}],
-            prebaked:[{kind:"verts",mode:G.GL_TRIANGLES,flatVerts:new Float32Array(3*VERT_FLOATS),count:3,inherited:0}]});
+        s.call("glNewList",1,G.GL_COMPILE);
+        s.ctx.compilingCommands=[{fn:"glLoadName",args:[23]},{fn:"glBegin",args:[G.GL_TRIANGLES]},
+            ...[[-.5,-.5,0],[.5,-.5,0],[0,.5,0]].map(point=>({fn:"glVertex3d",args:doubleWords(...point)})),{fn:"glEnd",args:[]}];
+        s.call("glEndList");
         s.begin();s.call("glPushName",0);s.call("glCallList",1);expect(s.end()).toBe(1);expect(s.words(4)[3]).toBe(23);
     });
+});
+
+test("a list answers a selection as its calls do, without looking at every vertex again", () => {
+    const modes = [G.GL_POINTS, G.GL_LINES, G.GL_LINE_LOOP, G.GL_LINE_STRIP, G.GL_TRIANGLES, G.GL_TRIANGLE_STRIP, G.GL_TRIANGLE_FAN, G.GL_QUADS, G.GL_QUAD_STRIP, G.GL_POLYGON];
+    let seed = 7, clipped = 0;
+    const next = (): number => (seed = Math.imul(seed, 1103515245) + 12345 >>> 0) / 4294967296;
+    const shapes = modes.map(mode => ({ mode, points: Array.from({ length: 12 }, () => [next() * 2 - 1, next() * 2 - 1, next() * 2 - 1, next() < .1 ? -1 : 1]) }));
+    const answers = [false, true].map(fromList => {
+        seed = 99;
+        const s = setup(400), draw = spyOn(SelectionGeometry.prototype, "draw"), look = spyOn(selection, "selectDraw");
+        const calls = ({ mode, points }: typeof shapes[number]) => [
+            { fn: "glBegin", args: [mode] }, ...points.map(point => ({ fn: "glVertex4d", args: doubleWords(...point) })), { fn: "glEnd", args: [] as number[] }];
+        shapes.forEach((shape, i) => {
+            s.call("glNewList", i + 1, G.GL_COMPILE);
+            s.ctx.compilingCommands = [{ fn: "glLoadName", args: [i] }, ...calls(shape)];
+            s.call("glEndList");
+        });
+        const output = [];
+        for (let frame = 0; frame < 200; frame++) {
+            if (frame % 4 === 0) {
+                const projection = s.ctx.projectionStack.stack[0], modelview = s.ctx.modelviewStack.stack[0], zoom = [1, 4, 50][Math.floor(next() * 3)];
+                projection[0] = projection[5] = zoom;
+                projection[12] = (next() * 2 - 1) * zoom; projection[13] = (next() * 2 - 1) * zoom;
+                projection[11] = next() < .5 ? -.25 : 0;
+                modelview[12] = next() - .5; modelview[1] = next() - .5;
+                s.ctx.depthRangeNear = next() < .3 ? .75 : 0;
+                s.ctx.depthRangeFar = next() < .3 ? .25 : 1;
+                s.call(next() < .4 ? "glEnable" : "glDisable", G.GL_CULL_FACE);
+                s.call("glCullFace", next() < .5 ? G.GL_BACK : G.GL_FRONT);
+                s.call("glFrontFace", next() < .5 ? G.GL_CW : G.GL_CCW);
+                s.call(next() < .2 ? "glEnable" : "glDisable", G.GL_CLIP_PLANE0);
+                s.ctx.clipPlanes.set([1, 0, 0, .25]);
+            }
+            s.mem().fill(0xA5, 256, 256 + 1600);
+            s.begin();
+            s.call("glPushName", 77);
+            shapes.forEach((shape, i) => {
+                if (fromList) { s.call("glCallList", i + 1); return; }
+                s.call("glLoadName", i);
+                for (const { fn, args } of calls(shape)) s.call(fn, ...args);
+            });
+            output.push({ hits: s.end(), words: s.words(400), error: s.ctx.error });
+        }
+        expect(draw).toHaveBeenCalledTimes(fromList ? 2000 : 0);
+        if (fromList) expect(look.mock.calls.length).toBeLessThan(1000);
+        clipped += output.filter(({ hits }) => hits > 0 && hits < 10).length;
+        draw.mockRestore(); look.mockRestore();
+        return output;
+    });
+    expect(answers[1]).toEqual(answers[0]);
+    expect(clipped).toBeGreaterThan(100);
 });

@@ -46,6 +46,7 @@ export type GLPrebakedItem =
     /** `inherited` has the attributes (InheritedAttribute) that the list had not set at this primitive. */
     | {
         kind: 'verts'; mode: number; flatVerts: Float32Array; count: number; inherited: number;
+        geometry?: import("./selection-geometry").SelectionGeometry;
         /** The commands of the list that make it. */
         from: number; to: number;
         /** Whether the vertices have everything that these commands say. */
@@ -614,7 +615,7 @@ export interface GLListCommand {
 
 export interface GLDisplayList {
     commands: GLListCommand[];
-    prebaked: GLPrebakedItem[] | null;
+    prebaked: (GLPrebakedItem[] & { selection?: GLPrebakedItem[] | null }) | null;
 }
 
 export interface GLStencilSide {
