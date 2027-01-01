@@ -1,5 +1,5 @@
 import { shaderCompiler } from "./shaders";
-import { MAX_BUFFER_SIZE, BufferResource, bytes, extent, type Region, sampler, Texture, type View, xyz } from "./resources";
+import { MAX_BUFFER_SIZE, BufferResource, bytes, extent, packTexels, readbackTexels, type Region, sampler, Texture, type View, xyz } from "./resources";
 import { attach, colorSetup, type Pipeline, recordPass } from "./render";
 import type { ResolvedField } from "../webgpu/shared/occlusion-counters";
 import { accumulateSamples } from "./occlusion";
@@ -148,6 +148,12 @@ export async function createWebGL2Device(display: OffscreenCanvas, handoff = fal
     function pixels(src: Region, dst: Layout, size: GPUExtent3D) {
         const [x, y] = read(src);
         const [w, h] = extent(size);
+        if (!src.texture.format.startsWith("depth") && (src.texture.layout[3] !== 4 || src.texture.layout[2] !== gl.UNSIGNED_BYTE)) {
+            const { format, type, texels } = readbackTexels(gl, src.texture, w * h);
+            gl.readPixels(x, y, w, h, format, type, texels);
+            dst.buffer.takePixels(dst.offset ?? 0, packTexels(gl, src.texture, texels, w, h, dst.bytesPerRow));
+            return;
+        }
         const pitch = dst.bytesPerRow ?? w * 4;
         const b = new Uint8Array((h - 1) * pitch + w * 4);
         gl.pixelStorei(gl.PACK_ROW_LENGTH, pitch / 4);
