@@ -1,10 +1,11 @@
+import { SelectionGeometry } from "./selection-geometry";
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { Mem } from "../../core/memory/mem-accessor";
 import { bitsToF32, bitsToF64 } from "./by-value";
 import { InheritedAttribute, ensureGatherScratch, fillInherited } from "./client-arrays";
 import { OpenGLContext, GLListCommand, GLPrebakedItem, VERT_FLOATS } from "./context";
 import { programInUse } from "./assembly-programs";
-import { GL_LINE, GL_TRIANGLES, GL_COMPILE, GL_COMPILE_AND_EXECUTE, GL_INVALID_VALUE, GL_INVALID_OPERATION, GL_OUT_OF_MEMORY, GL_TEXTURE0,
+import { GL_LINE, GL_TRIANGLES, GL_COMPILE, GL_COMPILE_AND_EXECUTE, GL_POLYGON, GL_INVALID_VALUE, GL_INVALID_OPERATION, GL_OUT_OF_MEMORY, GL_TEXTURE0,
          GL_2_BYTES, GL_3_BYTES, GL_4_BYTES, GL_UNSIGNED_BYTE, GL_SHORT, GL_UNSIGNED_SHORT,
          GL_INT, GL_UNSIGNED_INT, GL_BYTE, GL_FLOAT } from "./constants";
 import { assembledVertCount, assembleFlatVerts, emitDrawCommandFlat, emitDrawCommandFromPrebaked } from "./immediate";
@@ -36,7 +37,7 @@ function componentValue(args: readonly number[], before: number, component: numb
  * The primitives of a list as assembled vertices, with the rest of its commands between them.
  * Null when that cannot give what the commands give one by one.
  */
-export function prebakeDisplayList(commands: readonly GLListCommand[]): GLPrebakedItem[] | null {
+export function prebakeDisplayList(commands: readonly GLListCommand[], selection = false): GLPrebakedItem[] | null {
     const items: GLPrebakedItem[] = [];
     /** One vertex with the attributes that the list has set so far. */
     const vertex = new Float32Array(VERT_FLOATS);
@@ -62,8 +63,8 @@ export function prebakeDisplayList(commands: readonly GLListCommand[]): GLPrebak
         const command = commands[i], { fn, args } = command;
         if (mode >= 0 && fn === "glEnd") {
             const count = vertices.length / VERT_FLOATS;
-            const flatVerts = new Float32Array(assembledVertCount(mode, count) * VERT_FLOATS);
-            const assembled = assembleFlatVerts(new Float32Array(vertices), count, mode, flatVerts);
+            const flatVerts = selection ? new Float32Array(vertices) : new Float32Array(assembledVertCount(mode, count) * VERT_FLOATS);
+            const assembled = selection ? count : assembleFlatVerts(new Float32Array(vertices), count, mode, flatVerts);
             // A primitive without a vertex leaves what it sets to the commands of the next one.
             if (assembled > 0) {
                 row.push({ kind: "verts", mode, flatVerts, count: assembled, inherited: InheritedAttribute.ALL & ~known, from, to: i + 1, complete });
@@ -78,6 +79,7 @@ export function prebakeDisplayList(commands: readonly GLListCommand[]): GLPrebak
         if (mode < 0 && (!attribute || attribute[1] === "Vertex")) {
             if (fn === "glBegin") {
                 mode = args[0] >>> 0;
+                if (mode > GL_POLYGON) return null;
                 continue;
             }
             settle();
@@ -205,11 +207,20 @@ export function createListExports(ctx: OpenGLContext): Record<string, ThunkImple
         ctx.replayingList = true;
         depth++;
         try {
-            // Selection needs the primitives as they were given.
-            if (list.prebaked && ctx.renderMode !== GL_SELECT) {
-                for (const item of list.prebaked) {
+            let items: GLPrebakedItem[] | null = list.prebaked;
+            const selecting = ctx.renderMode === GL_SELECT;
+            if (selecting && (globalThis as { __glSelectionCache?: boolean }).__glSelectionCache !== true) items = null;
+            if (selecting && items && list.prebaked) {
+                if (list.prebaked.selection === undefined) list.prebaked.selection = prebakeDisplayList(list.commands, true);
+                items = list.prebaked.selection;
+            }
+            if (items) {
+                for (const item of items) {
                     if (item.kind === "cmd") run(sysCtx, mem, table, item);
-                    else drawPrimitive(sysCtx, mem, table, list.commands, item);
+                    else if (selecting) {
+                        item.geometry ??= new SelectionGeometry(item.flatVerts, item.mode, item.count);
+                        item.geometry.draw(ctx);
+                    } else drawPrimitive(sysCtx, mem, table, list.commands, item);
                 }
             } else {
                 for (const command of list.commands) run(sysCtx, mem, table, command);
