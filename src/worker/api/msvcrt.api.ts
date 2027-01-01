@@ -787,5 +787,21 @@ export const msvcrtModule: ModuleDescriptor = {
         makeFunc("??_V@YAXPAX@Z", 1),
         ...[...CRT_EXCEPTION_EXPORTS, ...TYPE_INFO_EXPORTS].map(({ name, bytes, cdecl }) =>
             cdecl ? makeFunc(name, bytes / 4) : makeThiscall(name, bytes)),
+        makeFunc("strtoll", 3),
+        makeFunc("strtoull", 3),
+        makeFunc("strtof", 2),
+        makeFunc("__stdio_common_vsnprintf_s", 8),
+        makeFunc("round", 2),
+        makeFunc("roundf", 1),
+        makeFunc("lround", 2),
+        makeFunc("lroundf", 1),
+        makeFunc("trunc", 2),
+        makeFunc("truncf", 1),
+        makeFunc("copysign", 4),
+        makeFunc("copysignf", 2),
+        makeFunc("scalbn", 3),
+        makeFunc("scalbnf", 2),
+        makeFunc("_libm_sse2_asin_precise", 0, { returnType: "void" }),
+        makeFunc("_libm_sse2_log10_precise", 0, { returnType: "void" }),
     ]
 };

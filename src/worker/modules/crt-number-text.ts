@@ -73,7 +73,11 @@ export function integerFromText(host: CrtNumberTextHost, { wide = false, unsigne
         const { negative, radix, start, end } = digits, limit = unsigned ? 0xffffffff : negative ? 0x80000000 : 0x7fffffff;
         let value = 0;
         for (let i = start; i < end && value <= limit; i++) value = value * radix + digitOf(unitAt(args[0]! >>> 0, wide, i));
-        if (value > limit) { host.setErrno(ERANGE); value = limit; }
+        if (value > limit) {
+            host.setErrno(ERANGE);
+            if (unsigned) return limit | 0;
+            value = limit;
+        }
         return (negative ? -value : value) | 0;
     };
 }
@@ -85,7 +89,11 @@ export function integer64FromText(host: CrtNumberTextHost, { wide = false, unsig
         if (!digits) return returnInt64(host.process.v86, 0n);
         const limit = unsigned ? 0xffffffffffffffffn : digits.negative ? 0x8000000000000000n : 0x7fffffffffffffffn;
         let value = digitsAsBigInt(args[0]! >>> 0, wide, digits);
-        if (value > limit) { host.setErrno(ERANGE); value = limit; }
+        if (value > limit) {
+            host.setErrno(ERANGE);
+            if (unsigned) return returnInt64(host.process.v86, limit);
+            value = limit;
+        }
         return returnInt64(host.process.v86, digits.negative ? -value : value);
     };
 }
@@ -136,11 +144,83 @@ export function readDouble(ptr: number, wide = false): { value: number; length: 
     return { value: Number(text), length: i, nonZero };
 }
 
-/** strtod and wcstod: infinity with ERANGE for a number too large, zero with ERANGE for one too small. */
-export function doubleFromText(host: CrtNumberTextHost, { wide = false }: TextForm = {}): ThunkImplementation {
+function roundedFloat(n: bigint, d: bigint, sticky: boolean): number {
+    let exponent = n.toString(2).length - d.toString(2).length;
+    if (exponent >= 0 ? n < (d << BigInt(exponent)) : (n << BigInt(-exponent)) < d) exponent--;
+    if (exponent > 127) return Infinity;
+    const step = Math.max(exponent - 23, -149);
+    if (step < 0) n <<= BigInt(-step);
+    else d <<= BigInt(step);
+    let bits = n / d;
+    const twice = 2n * (n % d);
+    if (twice > d || (twice === d && (sticky || (bits & 1n) !== 0n))) bits++;
+    return Math.fround(Number(bits) * 2 ** step);
+}
+
+function readSingle(ptr: number, wide: boolean): { value: number; length: number; nonZero: boolean } {
+    let i = 0;
+    const at = (offset = 0) => unitAt(ptr, wide, i + offset);
+    while (isSpace(at())) i++;
+    const sign = at() === 45 ? -1 : 1;
+    if (isSign(at())) i++;
+    const matches = (word: string) => [...word].every((c, j) => (at(j) | 32) === c.charCodeAt(0));
+    if (matches("inf")) return { value: sign * Infinity, length: i + (matches("infinity") ? 8 : 3), nonZero: false };
+    if (matches("nan")) {
+        i += 3;
+        if (at() === 40) {
+            let j = 1;
+            while (digitOf(at(j)) < 36 || at(j) === 95) j++;
+            if (at(j) === 41) i += j + 1;
+        }
+        return { value: NaN, length: i, nonZero: false };
+    }
+    const hex = at() === 48 && (at(1) | 32) === 120 && (digitOf(at(2)) < 16 || (at(2) === 46 && digitOf(at(3)) < 16));
+    if (hex) i += 2;
+    const radix = hex ? 16 : 10;
+    let digits = 0, scale = 0, sticky = false, kept = 0, n = 0n;
+    const consume = (fraction: boolean) => {
+        for (let digit = digitOf(at()); digit < radix; digit = digitOf(at())) {
+            i++;
+            digits++;
+            if (fraction) scale--;
+            if (n === 0n && digit === 0) continue;
+            if (kept < 160) {
+                n = n * BigInt(radix) + BigInt(digit);
+                kept++;
+            } else {
+                scale++;
+                sticky ||= digit !== 0;
+            }
+        }
+    };
+    consume(false);
+    if (at() === 46) { i++; consume(true); }
+    if (!digits) return { value: 0, length: 0, nonZero: false };
+    if (hex) scale *= 4;
+    if ((at() | 32) === (hex ? 112 : 101)) {
+        const first = isSign(at(1)) ? 2 : 1;
+        if (digitOf(at(first)) < 10) {
+            const direction = at(1) === 45 ? -1 : 1;
+            i += first;
+            let exponent = 0;
+            while (digitOf(at()) < 10) {
+                exponent = Math.min(1e11, exponent * 10 + digitOf(at()));
+                i++;
+            }
+            scale += direction * exponent;
+        }
+    }
+    const base = hex ? 2n : 10n;
+    const value = n === 0n || scale < -800 ? 0 : scale > 128 ? Infinity
+        : roundedFloat(n * base ** BigInt(Math.max(0, scale)), base ** BigInt(Math.max(0, -scale)), sticky);
+    return { value: sign * value, length: i, nonZero: n !== 0n };
+}
+
+/** strtof, strtod and wcstod: infinity with ERANGE for a number too large, zero with ERANGE for one too small. */
+export function doubleFromText(host: CrtNumberTextHost, { wide = false, single = false }: TextForm & { single?: boolean } = {}): ThunkImplementation {
     return (_ctx, _mem, args) => {
-        const ptr = args[0]! >>> 0, endPtr = args[1]! >>> 0, { value, length, nonZero } = readDouble(ptr, wide);
-        if (!Number.isFinite(value) || (value === 0 && nonZero)) host.setErrno(ERANGE);
+        const ptr = args[0]! >>> 0, endPtr = args[1]! >>> 0, { value, length, nonZero } = single ? readSingle(ptr, wide) : readDouble(ptr, wide);
+        if (nonZero && (!Number.isFinite(value) || value === 0)) host.setErrno(ERANGE);
         if (endPtr) Mem.writeUint32(endPtr, (ptr + length * (wide ? 2 : 1)) >>> 0);
         fpuPush(host.process.v86, value);
         return 0;
@@ -165,12 +245,13 @@ export function registerCrtNumberTextExports(exports: Record<string, ThunkImplem
     exports["strtoul"] = integerFromText(host, { unsigned });
     exports["wcstol"] = integerFromText(host, { wide });
     exports["wcstoul"] = integerFromText(host, { wide, unsigned });
-    exports["_strtoi64"] = integer64FromText(host);
-    exports["_strtoui64"] = integer64FromText(host, { unsigned });
+    exports["strtoll"] = exports["_strtoi64"] = integer64FromText(host);
+    exports["strtoull"] = exports["_strtoui64"] = integer64FromText(host, { unsigned });
     exports["_wcstoi64"] = integer64FromText(host, { wide });
     exports["_wcstoui64"] = integer64FromText(host, { wide, unsigned });
     exports["atof"] = plainDoubleFromText(host);
     exports["_wtof"] = plainDoubleFromText(host, { wide });
+    exports["strtof"] = doubleFromText(host, { single: true });
     exports["strtod"] = doubleFromText(host);
     exports["wcstod"] = doubleFromText(host, { wide });
 }

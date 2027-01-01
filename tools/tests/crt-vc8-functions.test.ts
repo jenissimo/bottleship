@@ -98,6 +98,13 @@ describe("printf with a bounded buffer", () => {
         expect([mem[OUT], mem[OUT + 5], errno()]).toEqual([0, 0x55, ERANGE]);
     });
 
+    test("__stdio_common_vsnprintf_s takes a 64-bit options word and a va_list after the locale", () => {
+        expect(call("__stdio_common_vsnprintf_s", 0, 0, OUT, 8, 7, put("%d"), 0, vaList(42))).toBe(2);
+        expect(text(OUT)).toBe("42");
+        expect(call("__stdio_common_vsnprintf_s", 0, 0, OUT, 4, 0xffffffff, put("%d"), 0, vaList(12345))).toBe(-1);
+        expect([text(OUT), errno()]).toEqual(["123", 0]);
+    });
+
     test("_vsnprintf_s and _vsnwprintf_s read a va_list and truncate on request", () => {
         expect(call("_vsnprintf_s", OUT, 4, 0xffffffff, put("%d"), vaList(12345))).toBe(-1);
         expect([text(OUT), errno()]).toEqual(["123", 0]);
@@ -375,7 +382,7 @@ describe("small functions", () => {
 
 test("every function has a handler and the stack size of its C prototype", () => {
     const slots: Record<string, number> = {
-        _vsnprintf_s: 5, _vscprintf: 2, _vscwprintf: 2, _vswprintf_c_l: 5, _itoa_s: 4, _i64toa_s: 5, _makepath_s: 6, _splitpath_s: 9,
+        __stdio_common_vsnprintf_s: 8, _vsnprintf_s: 5, _vscprintf: 2, _vscwprintf: 2, _vswprintf_c_l: 5, _itoa_s: 4, _i64toa_s: 5, _makepath_s: 6, _splitpath_s: 9,
         _strlwr_s: 2, _strdate_s: 2, _strtime_s: 2, _ftime64: 1, _flushall: 0, fopen_s: 3, freopen_s: 4, isgraph: 1, ldiv: 2, mbtowc: 3,
         raise: 1, _set_purecall_handler: 1, _set_sbh_threshold: 1, _j1: 2, _malloc_crt: 1,
     };

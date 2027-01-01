@@ -681,3 +681,4 @@ none ?_Xoverflow_error@std@@YAXPBD@Z
 none ?_Xruntime_error@std@@YAXPBD@Z
 none ?uncaught_exception@std@@YA_NXZ
 none ?uncaught_exceptions@std@@YAHXZ
+none _Thrd_id

@@ -1,5 +1,6 @@
 /** Text to number as the Microsoft CRT does it: limits, signs, prefixes, end pointers, errno. */
 import { beforeEach, expect, test } from "bun:test";
+import { F80_SIZE, FPU_ST_OFFSET, fpuPush } from "../../src/worker/core/fpu-helper";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { msvcrtModule } from "../../src/worker/api/msvcrt.api";
 import { readDouble, registerCrtNumberTextExports } from "../../src/worker/modules/crt-number-text";
@@ -114,7 +115,62 @@ test("strtod reads what a C number is and no more", () => {
     }
 });
 
+test("C99 integer conversions return both words and strtof checks the float range", () => {
+    expect(parse("strtoll", "_wcstoi64", "-0x100000001!", 0, 64)).toEqual([-4294967297n, 12, 0]);
+    expect(parse("strtoull", "_wcstoui64", "0xffffffffffffffff", 0, 64)).toEqual([-1n, 18, 0]);
+    expect(parse("strtoull", "_wcstoui64", "-18446744073709551616!", 10, 64)).toEqual([-1n, 21, ERANGE]);
+    expect(parse("strtoull", "_wcstoui64", "-18446744073709551615!", 10, 64)).toEqual([1n, 21, 0]);
+    expect(strtoul("-4294967296!")).toEqual([-1, 11, ERANGE]);
+    expect(strtoul("-4294967295!")).toEqual([1, 11, 0]);
+    for (const text of ["1e39", "1e-49"]) {
+        put(text);
+        errno = 0;
+        exports["strtof"]({}, mem, [TEXT, END]);
+        expect(Mem.readUint32(END)).toBe(TEXT + text.length);
+        expect(errno).toBe(ERANGE);
+    }
+});
+
+test("strtof rounds to float before pushing ST(0)", () => {
+    const v86 = { cpu: { wasm_memory: new WebAssembly.Memory({ initial: 1 }) } };
+    registerCrtNumberTextExports(exports, { process: { v86 } as never, setErrno: code => { errno = code; } });
+    const buf = new Uint8Array(v86.cpu.wasm_memory.buffer), slot = FPU_ST_OFFSET + 7 * F80_SIZE;
+    fpuPush(v86, 16777216);
+    const bits = buf.slice(slot, slot + F80_SIZE);
+    buf.fill(0, slot, slot + F80_SIZE);
+    buf[1032] = 0;
+    put("16777217!");
+    exports["strtof"]({}, mem, [TEXT, END]);
+    expect(Mem.readUint32(END)).toBe(TEXT + 8);
+    expect(buf.slice(slot, slot + F80_SIZE)).toEqual(bits);
+});
+
 test("every form is exported with the arguments it takes", () => {
     const counts = Object.fromEntries(Object.keys(exports).map(name => [name, msvcrtModule.functions.find(f => f.name === name)?.params.length]));
-    expect(counts).toEqual(Object.fromEntries(Object.keys(exports).map(name => [name, /to(l|ul|i64|ui64)$/.test(name) && !/^_?(w|a)to/.test(name) ? 3 : /^(str|wcs)tod$/.test(name) ? 2 : 1])));
+    expect(counts).toEqual(Object.fromEntries(Object.keys(exports).map(name => [name, /to(ll?|ull?|i64|ui64)$/.test(name) && !/^_?(w|a)to/.test(name) ? 3 : /^(str|wcs)to[df]$/.test(name) ? 2 : 1])));
+});
+
+test("strtof follows UCRT syntax, end pointers and single rounding", () => {
+    const v86 = { cpu: { wasm_memory: new WebAssembly.Memory({ initial: 1 }) } };
+    registerCrtNumberTextExports(exports, { process: { v86 } as never, setErrno: code => { errno = code; } });
+    const buf = new Uint8Array(v86.cpu.wasm_memory.buffer), slot = FPU_ST_OFFSET + 7 * F80_SIZE;
+    for (const [text, value, count, code] of [
+        ["1D2!", 1, 1, 17], ["0x1.8p+1!", 3, 8, 17], ["INF!", Infinity, 3, 17],
+        [" -Infinity!", -Infinity, 10, 17], ["NaN(x)!", NaN, 6, 17], ["0x!", 0, 1, 17],
+        ["1.0000000596046448!", 1.0000001192092896, 18, 17],
+        ["1.000000059604644775390625!", 1, 26, 17], ["1.e+!", 1, 2, 17],
+        ["0x1p128!", Infinity, 7, ERANGE], ["0x1p-150!", 0, 8, ERANGE],
+        ["0x1p-149!", 2 ** -149, 8, 17], [" -.!", 0, 0, 17],
+    ] as const) {
+        buf.fill(0);
+        fpuPush(v86, value);
+        const bits = buf.slice(slot, slot + F80_SIZE);
+        buf.fill(0);
+        put(text);
+        errno = 17;
+        exports["strtof"]({}, mem, [TEXT, END]);
+        expect([text, Mem.readUint32(END)! - TEXT, errno, buf.slice(slot, slot + F80_SIZE)]).toEqual([text, count, code, bits]);
+    }
+    put("1D2!");
+    expect(readDouble(TEXT)).toMatchObject({ value: 100, length: 3 });
 });
