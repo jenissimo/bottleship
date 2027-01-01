@@ -1082,8 +1082,7 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
 /** Returns what reads runs of these calls. */
 export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLContext): ImmediateRun | null {
     if (typeof dispatcher.registerWriteBufferFunction !== 'function') return null;
-    // `globalThis.__noGlRingRun` gives every call to its own handler, for a comparison.
-    const runs = (globalThis as { __noGlRingRun?: boolean }).__noGlRingRun ? null : new ImmediateRun(ctx);
+    const runs = (globalThis as { __glRingRun?: boolean }).__glRingRun === true ? new ImmediateRun(ctx) : null;
 
     // GL_COMPILE = 0x1300.  Inline the constant to avoid an extra import at hot-path drain time.
     const _GL_COMPILE = 0x1300;

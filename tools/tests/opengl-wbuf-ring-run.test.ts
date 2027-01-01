@@ -37,6 +37,7 @@ function play(useRun: boolean, steps: Step[][], before?: (r: GLRing) => void) {
         for (const [name, ...args] of batch) r.put(name, ...args);
         r.drain();
     }
+    expect(r.hits()).toBe(steps.reduce((count, batch) => count + batch.length, 0));
     return snapshot(r);
 }
 

@@ -78,10 +78,11 @@ export function glRing(useRun: boolean): GLRing {
             return impl(c, m, args);
         };
     }
-    const flags = globalThis as { __noGlRingRun?: boolean };
-    flags.__noGlRingRun = !useRun;
+    const flags = globalThis as { __glRingRun?: boolean };
+    flags.__glRingRun = useRun;
     let runs: ReturnType<typeof registerWriteBufferGLFunctions>;
-    try { runs = registerWriteBufferGLFunctions(d, ctx); } finally { delete flags.__noGlRingRun; }
+    try { runs = registerWriteBufferGLFunctions(d, ctx); } finally { delete flags.__glRingRun; }
+    if (Boolean(runs) !== useRun) throw new Error("GL run selection did not match the test mode");
     registerWriteBufferGLStateFunctions(d, gl, runs);
     const foreign: number[] = [];
     d.registerWriteBufferFunction("other", "Foreign", 1, (_m8: Uint8Array, mm: Uint32Array, p: number) => {
