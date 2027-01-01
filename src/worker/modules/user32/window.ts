@@ -69,6 +69,7 @@ import {
 import { isSentinelWndProc } from './dialog';
 import { converse, sendingExports32, trySuspendForSyncWindowMessage } from './window-guest';
 import { windowGuest32 } from './window-screen';
+import { tryRichEditStreamMessage } from './rich-edit-stream';
 import { handleSystemControlMessage, isContentChangingMessage } from './dialog-control-messages';
 
 import { noteDialogOverlayCandidate, isWindowFullyCoveredByHigherTopLevel } from './dialog-overlay';
@@ -1088,7 +1089,7 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
     registerWindowDestroyFinalizer(finalizeDestroy);
 
     const defWindowProc = (
-        ctx: X86Context, mem: Uint8Array, args: number[], textWidth?: 'ansi' | 'wide', stackCleanup = 16,
+        ctx: X86Context, mem: Uint8Array, args: number[], textWidth?: 'ansi' | 'wide', stackCleanup = 16, guestFrame = false,
     ): number | ThunkResult => {
         const hWnd = args[0];
         const Msg = args[1];
@@ -1176,6 +1177,10 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
                 }
                 return 0;
             }
+            if (guestFrame) {
+                const stream = tryRichEditStreamMessage(ctx, mem, win, Msg, wParam, lParam, stackCleanup, 'DefWindowProc');
+                if (stream) return stream;
+            }
             const result = handleSystemControlMessage(win, Msg, wParam, lParam, mem, textWidth);
             if (isContentChangingMessage(win, Msg)) repaintDialogAfterContentChange(win.parent ?? hWnd);
             return result;
@@ -1216,15 +1221,15 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
     exports['ButtonWndProcA'] = (ctx, mem, args) => buttonWndProc(ctx, mem, args, 'ansi');
     exports['ButtonWndProcW'] = (ctx, mem, args) => buttonWndProc(ctx, mem, args, 'wide');
 
-    exports['DefWindowProcA'] = (ctx, mem, args) => defWindowProc(ctx, mem, args);
+    exports['DefWindowProcA'] = (ctx, mem, args) => defWindowProc(ctx, mem, args, 'ansi', 16, true);
 
     // DefWindowProc never awaits, so the dialog manager can call it inline.
-    defWindowProcImpl = exports['DefWindowProcA'] as SyncWndProcImpl;
+    defWindowProcImpl = defWindowProc;
 
     // The A and W procedures differ only in the charset of the text messages — a Unicode
     // app that forwards WM_GETTEXT expects wide characters in its buffer, and answering
     // ANSI there is a silent corruption rather than a visible failure.
-    exports['DefWindowProcW'] = (ctx, mem, args) => defWindowProc(ctx, mem, args, 'wide');
+    exports['DefWindowProcW'] = (ctx, mem, args) => defWindowProc(ctx, mem, args, 'wide', 16, true);
     exports['DefMDIChildProcA'] = exports['DefWindowProcA'];
     exports['DefMDIChildProcW'] = exports['DefWindowProcW'];
     exports['DefFrameProcA'] = (ctx, mem, args) =>
