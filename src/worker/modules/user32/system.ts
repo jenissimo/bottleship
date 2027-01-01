@@ -1446,7 +1446,7 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
                 resourceData.bitCount = header.bitsPerPixel;
                 resourceData.dibStride = header.rowSize;
                 resourceData.dibTopDown = header.isTopDown;
-                resourceData.dibBits = data.slice(header.offset, header.offset + header.rowSize * header.height);
+                resourceData.dibBits = header.decodedRows ?? data.slice(header.offset, header.offset + header.rowSize * header.height);
                 resourceData.loading = false;
                 Logger.verbose(LogCategory.USER32, `${apiName} BMP: Successfully loaded "${normalizedFilename}" ${header.width}x${header.height} -> handle=0x${handle.toString(16)}`);
 

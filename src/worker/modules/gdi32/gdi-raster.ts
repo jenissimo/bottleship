@@ -4,6 +4,7 @@
  * parseBMPHeader/parseBMPPixels decode a DIB/BMP byte stream (GetDIBits,
  * LoadBitmap, icon/cursor extractors).
  */
+import { decodeDibRle } from './dib-rle';
 import { Logger, LogCategory } from '../../core/logger';
 
 export function applyRopCode(
@@ -100,7 +101,7 @@ export function bmpFileOfDib(dib: Uint8Array): Uint8Array {
      * Parse BMP file header and info header
      * Returns parsed header information or null if invalid
      */
-export function parseBMPHeader(data: Uint8Array): { width: number; height: number; bitsPerPixel: number; compression: number; offset: number; rowSize: number; isTopDown: boolean; palette: Uint32Array | null } | null {
+export function parseBMPHeader(data: Uint8Array): { width: number; height: number; bitsPerPixel: number; compression: number; offset: number; rowSize: number; isTopDown: boolean; palette: Uint32Array | null; decodedRows?: Uint8Array } | null {
         if (data.length < 54) {
             Logger.warn(LogCategory.GDI32, 'parseBMPHeader: File too small for BMP headers');
             return null;
@@ -135,8 +136,9 @@ export function parseBMPHeader(data: Uint8Array): { width: number; height: numbe
             return null;
         }
 
-        if (biCompression !== 0) {
-            Logger.warn(LogCategory.GDI32, `parseBMPHeader: Unsupported compression ${biCompression}, expected 0 (BI_RGB)`);
+        const rle = (biCompression === 1 && biBitCount === 8) || (biCompression === 2 && biBitCount === 4);
+        if (biCompression !== 0 && !rle) {
+            Logger.warn(LogCategory.GDI32, `parseBMPHeader: Unsupported compression ${biCompression} for ${biBitCount}bpp`);
             return null;
         }
 
@@ -210,11 +212,33 @@ export function parseBMPHeader(data: Uint8Array): { width: number; height: numbe
         }
 
 
+        let decodedRows: Uint8Array | undefined;
+        if (rle) {
+            const size = view.getUint32(34, true) || data.length - bfOffBits;
+            if (biSize < 40 || biWidth <= 0 || biHeight <= 0 || width * height > (1 << 26)
+                || !palette || biClrUsed > (1 << biBitCount) || bfOffBits < 14 + biSize + palette.length * 4
+                || size < 2 || bfOffBits + size > data.length) return null;
+
+            const indices = decodeDibRle(data, bfOffBits, width, height, biBitCount === 4, size);
+            decodedRows = biBitCount === 8 && rowSize === width ? indices : new Uint8Array(rowSize * height);
+            for (let y = 0; decodedRows !== indices && y < height; y++) {
+                const row = indices.subarray(y * width, (y + 1) * width);
+                if (biBitCount === 8) {
+                    decodedRows.set(row, y * rowSize);
+                } else {
+                    for (let x = 0; x < width; x += 2) {
+                        decodedRows[y * rowSize + (x >> 1)] = (row[x] << 4) | (row[x + 1] ?? 0);
+                    }
+                }
+            }
+        }
+
         return {
             width,
             height,
             bitsPerPixel: biBitCount,
             compression: biCompression,
+            decodedRows,
             offset: bfOffBits, // Use bfOffBits from file header, not calculated value
             rowSize,
             isTopDown,
@@ -226,8 +250,10 @@ export function parseBMPHeader(data: Uint8Array): { width: number; height: numbe
      * Parse BMP pixel data and convert BGR to RGBA
      * Returns RGBA pixel data as Uint8Array
      */
-export function parseBMPPixels(data: Uint8Array, header: { width: number; height: number; bitsPerPixel: number; offset: number; rowSize: number; isTopDown: boolean; palette: Uint32Array | null }): Uint8Array | null {
-        const { width, height, bitsPerPixel, offset, rowSize, isTopDown, palette } = header;
+export function parseBMPPixels(data: Uint8Array, header: { width: number; height: number; bitsPerPixel: number; offset: number; rowSize: number; isTopDown: boolean; palette: Uint32Array | null; decodedRows?: Uint8Array }): Uint8Array | null {
+        const { width, height, bitsPerPixel, rowSize, isTopDown, palette, decodedRows } = header;
+        const offset = decodedRows ? 0 : header.offset;
+        if (decodedRows) data = decodedRows;
         const bytesPerPixel = bitsPerPixel >= 8 ? bitsPerPixel / 8 : 1;
 
         if (data.length < offset + height * rowSize) {

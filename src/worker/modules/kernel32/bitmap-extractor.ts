@@ -86,7 +86,7 @@ export function loadBitmapFromPeResource(
         bitCount: header.bitsPerPixel,
         dibStride: header.rowSize,
         dibTopDown: header.isTopDown,
-        dibBits: bmpData.slice(header.offset, header.offset + header.rowSize * header.height),
+        dibBits: header.decodedRows ?? bmpData.slice(header.offset, header.offset + header.rowSize * header.height),
     };
     if (header.palette) {
         resourceData.palette = header.palette;
