@@ -8,7 +8,7 @@ import { GuestProcessorClient } from "./processors/guest-processor-client";
 import { DUE } from "./processors/protocol";
 import { deliverProtectedFault, emulateDescriptorInstruction, emulateProtectedInstruction, updateSegment } from "./cpu-protected";
 import { emulateWwtPortIo } from "./port-io";
-import { packMappedPe, readOnlyCodePrefix } from "./pe-aot";
+import { packMappedPe, peLinkData, type PeLinkData, readOnlyCodePrefix } from "./pe-aot";
 import { PeAotCompileSkippedError, PeAotCompileTimeoutError } from "./pe-aot-compiler";
 import type { PeAotStatus } from "./pe-aot-progress";
 import type { BundlePeAot } from "./pe-aot-layer";
@@ -30,6 +30,7 @@ const PAGE = 0x1000;
 const ARITHMETIC_FLAGS = 0x8d5;
 const SYSTEM_FLAGS = 0x00247300;
 const EFLAGS_DIRECTION = 0x400;
+interface PeImage { name: string; base: number; end: number; linkData?: PeLinkData; runtime: boolean; digest?: string }
 const DEFAULT_SLICE_BUDGET = 500_003;
 /** Between two looks at the clock. */
 const SMC_BATCH_INSNS = 16384;
@@ -183,7 +184,7 @@ export class WwtCpu {
     private profileRecorder?: PeProfileRecorder;
     private callRecorder?: PeCallRecorder;
     private readonly moduleRanges: Array<{ start: number; end: number; writable: boolean }> = [];
-    private readonly peImages: Array<{ name: string; base: number; end: number; digest?: string }> = [];
+    private readonly peImages: PeImage[] = [];
     private readonly untranslatable = new Set<number>();
     private readonly pageLimit: number;
     private cpu: number;
@@ -574,7 +575,7 @@ export class WwtCpu {
             ? Array.from({ length: EVENT_COUNT }, (_, i) => this.cpuWord(this.cpu, EVENT_COUNTERS + 4 * i) >>> 0)
             : undefined;
         return { ...this.machine.translationStats, ...(eventCounters && { eventCounters }), peAotCache: peAotCacheStats(), contract: { ...this.contract },
-            peImages: this.peImages.filter(image => image.digest).map(image => ({ ...image })),
+            peImages: this.peImages.filter(image => image.digest).map(({ name, base, end, digest }) => ({ name, base, end, digest })),
             linkedPeAot: this.machine.linkedPeAot?.(),
             yieldCauses: { ...this.yieldCauses, timerFiredByKind: this.timerFiredByKind?.().slice() },
             untranslatable: [...this.untranslatable], precisionControlExits: [...this.precisionControlExits] };
@@ -645,8 +646,26 @@ export class WwtCpu {
     do_many_cycles(): void { this.main_loop(); }
 
     async registerPeImage(name: string, base: number, size: number, file: Uint8Array, runtime = false): Promise<void> {
-        const image = { name, base, end: base + size, digest: undefined as string | undefined };
+        const image: PeImage = { name, base, end: base + size, runtime };
         this.peImages.push(image);
+        await this.linkPeImage(image, file);
+    }
+
+    /** An image that a savestate brought along. relinkPeImages() links it once its memory is there. */
+    addRestoredPeImage(name: string, base: number, size: number, file: Uint8Array, digest: string): void {
+        const image: PeImage = { name, base, end: base + size, runtime: true, digest };
+        this.peImages.push(image);
+        try { image.linkData = peLinkData(file); }
+        catch (error) { console.warn(`[WWT AOT] ${name}: ${String(error)}`); }
+    }
+
+    /** After a savestate was loaded into memory. */
+    async relinkPeImages(): Promise<void> {
+        for (const image of [...this.peImages]) if (image.digest && image.linkData) await this.linkPeImage(image);
+    }
+
+    private async linkPeImage(image: PeImage, original?: Uint8Array): Promise<void> {
+        const { name, base, runtime } = image, size = image.end - base;
         const options = globalThis as {
             __wwtPeAot?: boolean | "learn" | "auto" | string[];
             __wwtPeAotLinkage?: "page-local" | "full";
@@ -673,8 +692,8 @@ export class WwtCpu {
         const bundle = this.bundlePeAot;
         let onStatus: ((status: PeAotStatus) => void) | undefined;
         try {
-            const digest = await sha256Hex(file);
-            image.digest = digest;
+            const file = image.linkData ??= peLinkData(original!);
+            const digest = image.digest ??= await sha256Hex(original!);
             const executable = (pc: number) => ranges.some(range => range.start <= pc && pc < range.end);
             const saved = selector === "learn" ? [] : await peProfileEntries(digest, base, size);
             // Keep the canonical RVA order and leave obsolete, non-executable entries

@@ -32,7 +32,7 @@ export const MODULE_IMAGES_SCHEMA = {
     inlineStubs: stateKeys<InlineStubState>({ heap: true, crt: true, caseFold: true, locale: true, mbwc: true, mbwcDeclined: true, math: true, chars: true, teb: true, sync: true }),
 };
 
-export type ImageLoader = Pick<PELoader, 'readImageFile' | 'parseExportTable' | 'captureInlineStubs' | 'restoreInlineStubs'>;
+export type ImageLoader = Pick<PELoader, 'readImageFile' | 'parseExportTable' | 'captureInlineStubs' | 'restoreInlineStubs' | 'registerRestoredImage'>;
 export type BlobReader = (hash: string) => Uint8Array;
 
 const hex = (n: number) => `0x${(n >>> 0).toString(16)}`;
@@ -91,6 +91,7 @@ export function restoreModuleImages(state: ModuleImagesState, files: ReadonlyMap
         const module: LoadedPEModule = { ...pickDefined(image as LoadedPEModule, MODULE_IMAGE_FIELDS), exports, ordinalExports: ordinals, isRealDll: true };
         if (image.blob !== undefined) module.imageBytes = bytes;
         registry.register(module);
+        loader.registerRestoredImage(module, bytes);
     }
     loader.restoreInlineStubs(state.inlineStubs);
     registry.restoreLayout(state.nextDllBase, state.freeDllRanges, state.lastDllRanges);

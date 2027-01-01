@@ -198,6 +198,38 @@ async function restoreInto(fresh: Session, state: ModuleImagesState, blobs: Read
     restoreModuleImages(state, files, fresh.registry, fresh.loader);
 }
 
+test("a restore registers the code of the DLLs that this session did not load", async () => {
+    const files = { ...FILES(), "C:\\APP\\plugin.dll": image({ imports: "GetTickCount", tag: 7 }) };
+    const saved = await booted(files);
+    await saved.loader.loadDll("plugin.dll");
+    const { state, blobs } = capture(saved);
+    const plugin = state.images.find(m => m.contentHash)!;
+
+    const fresh = await booted(files);
+    const calls: unknown[][] = [];
+    const cpu = {
+        registerCodeRange(...range: unknown[]) { calls.push(["code", ...range]); },
+        addRestoredPeImage(name: string, base: number, size: number, file: Uint8Array, digest: string) {
+            calls.push(["image", name, base, size, sha256HexSync(file) === digest]);
+        },
+        updateCodePermissions(base: number, size: number) { calls.push(["protection", base, size]); },
+        async relinkPeImages() { calls.push(["relink"]); },
+    };
+    const page = { base: plugin.baseAddress + 0x1000, size: 0x1000 };
+    const addressSpace = {
+        findRegionsIntersecting: (base: number) => base === plugin.baseAddress
+            ? [{ base, size: 0x1000 }, { ...page, protection: 0x40 }] : [],
+    };
+    system.process = { ...(fresh.process as object), addressSpace, v86: { cpu } } as never;
+    await restoreInto(fresh, state, blobs);
+    expect(calls.splice(0)).toEqual([
+        ["code", page.base, page.base + page.size, true],
+        ["image", "plugin.dll", plugin.baseAddress, plugin.size, true],
+    ]);
+    await fresh.loader.relinkRestoredImages();
+    expect(calls).toEqual([["protection", page.base, page.size], ["relink"]]);
+});
+
 test("PE registration distinguishes boot imports from a runtime DLL and its dependencies", async () => {
     const s = session({ ...FILES(), "C:\\APP\\plugin.dll": image({ importDll: "other.dll" }) });
     const registrations: [string, boolean][] = [];

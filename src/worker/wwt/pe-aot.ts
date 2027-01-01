@@ -47,14 +47,13 @@ function flagReaderImports(file: Uint8Array, rva: number): Uint8Array {
     return Uint8Array.from(bytes);
 }
 
-export function packMappedPe(image: Uint8Array, originalFile: Uint8Array, imageBase: number): Uint8Array<ArrayBuffer> {
-    // The original can contain a large overlay, such as game data. Only
-    // its headers and the mapped image contribute to the compiler input.
-    if (originalFile.length < 64 || image.length > MAX_FILE_SIZE || imageBase % 0x10000 !== 0 ||
-        imageBase < 0x10000 || imageBase + image.length > 2 ** 32) {
-        throw new Error("Unsupported AOT image size or address");
-    }
+export interface PeLinkData {
+    headers: Uint8Array;
+    imports: Uint8Array;
+}
 
+function readHeaders(originalFile: Uint8Array) {
+    if (originalFile.length < 64) throw new Error("Unsupported AOT image size or address");
     const original = new DataView(originalFile.buffer, originalFile.byteOffset, originalFile.byteLength);
     const pe = original.getUint32(0x3c, true);
     if (original.getUint16(0, true) !== 0x5a4d || pe + 24 > originalFile.length ||
@@ -73,7 +72,23 @@ export function packMappedPe(image: Uint8Array, originalFile: Uint8Array, imageB
     if (alignment < 0x200 || alignment > 0x10000 || (alignment & (alignment - 1)) !== 0) {
         throw new Error("Unsupported PE file alignment");
     }
-    const imports = flagReaderImports(originalFile, align(headerEnd, 4));
+    if (headerEnd > MAX_FILE_SIZE) throw new Error("Invalid AOT header range");
+    return { original, pe, sectionCount, optionalSize, optional, sectionTable, headerEnd, alignment };
+}
+
+export function peLinkData(file: Uint8Array): PeLinkData {
+    const { headerEnd } = readHeaders(file);
+    return { headers: Uint8Array.from(file.subarray(0, headerEnd)), imports: flagReaderImports(file, align(headerEnd, 4)) };
+}
+
+export function packMappedPe(image: Uint8Array, source: Uint8Array | PeLinkData, imageBase: number): Uint8Array<ArrayBuffer> {
+    if (image.length > MAX_FILE_SIZE || imageBase % 0x10000 !== 0 ||
+        imageBase < 0x10000 || imageBase + image.length > 2 ** 32) {
+        throw new Error("Unsupported AOT image size or address");
+    }
+    const originalFile = source instanceof Uint8Array ? source : source.headers;
+    const { original, pe, sectionCount, optionalSize, optional, sectionTable, headerEnd, alignment } = readHeaders(originalFile);
+    const imports = source instanceof Uint8Array ? flagReaderImports(source, align(headerEnd, 4)) : source.imports;
     const importsEnd = align(headerEnd, 4) + imports.length;
     const headerLength = align(Math.max(importsEnd, original.getUint32(optional + 60, true)), alignment);
     if (headerLength > image.length || headerLength > MAX_FILE_SIZE) throw new Error("Invalid AOT header range");

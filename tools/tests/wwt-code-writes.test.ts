@@ -4,6 +4,7 @@
  */
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { WwtCpu } from "../../src/worker/wwt/cpu";
+import { packMappedPe, readOnlyCodePrefix } from "../../src/worker/wwt/pe-aot";
 import { installWwtHypercall } from "../../src/worker/wwt/hypercall";
 import { BottleShipMachine } from "../../src/worker/wwt/machine";
 import { WwtCompiler } from "../../src/worker/wwt/translator";
@@ -312,6 +313,41 @@ test.each(["changed code", "a reset", "writable code"])("an image does not retur
     } finally { machine.dispose(); }
 });
 
+test("an image is linked again for the memory of a savestate", async () => {
+    installFakeOpfs();
+    const { machine, core, load, linked } = await launch();
+    try {
+        await load();
+        const cache = () => { const { hits, misses } = core.getTranslationStats().peAotCache; return [hits, misses]; };
+        for (const changed of [false, true]) {
+            const [hits, misses] = cache();
+            const registers = core.saveRegisters(null);
+            if (changed) core.mem8[ENTRY + 14] = 0x91;
+            core.restoreRegisters(registers);
+            expect(linked()).toEqual([]);
+            await core.relinkPeImages();
+            await machine.settlePeAotWrites();
+            expect(linked()).toEqual(["ignore"]);
+            expect(cache()).toEqual(changed ? [hits, misses! + 1] : [hits! + 1, misses]);
+        }
+    } finally { machine.dispose(); }
+});
+
+test("a savestate brings an image that this session did not load", async () => {
+    installFakeOpfs();
+    const { machine, core, call, linked } = await launch();
+    try {
+        core.addRestoredPeImage("plugin.dll", BASE, SIZE, program, new Bun.CryptoHasher("sha256").update(program).digest("hex"));
+        core.restoreRegisters(core.saveRegisters(null));
+        expect(linked()).toEqual([]);
+        await core.relinkPeImages();
+        await machine.settlePeAotWrites();
+        expect(linked()).toEqual(["ignore"]);
+        expect(call()).toBe(19);
+        await machine.settlePeAotWrites(); // The call made HEAP writable code, and the image is built again.
+    } finally { machine.dispose(); }
+});
+
 test("an image whose build is overtaken by writable code is built again", async () => {
     installFakeOpfs();
     const results: number[] = [];
@@ -347,5 +383,37 @@ test("read-only code that a host call makes writable sees its own next write", a
         core.reg32[2] = PORT;
         runGuest(core, () => output.length >= 2);
         expect(output).toEqual([0, 5]);
+    } finally { machine.dispose(); }
+});
+
+test("the first link and relink keep a flag reader beyond the first 64 KiB without a lookup table", async () => {
+    installFakeOpfs();
+    const { machine, core } = await launch();
+    try {
+        const file = new Uint8Array(0x10600);
+        file.set(program);
+        const view = new DataView(file.buffer);
+        const write = (at: number, value: number) => view.setUint32(at, value, true);
+        write(0x138 + 40 + 20, 0x10400);
+        write(0xc0, 0x2000);
+        write(0xc4, 40);
+        write(0x1040c, 0x2060);
+        write(0x10410, 0x2040);
+        write(0x10440, 0x2070);
+        file.set(new TextEncoder().encode("crt.dll"), 0x10460);
+        file.set(new TextEncoder().encode("_chkesp"), 0x10472);
+        core.mem8.set(file.subarray(0x10400), DATA);
+        core.mem8.set(dword(HEAP), DATA + 0x40);
+        const packed = packMappedPe(core.mem8.subarray(BASE, BASE + SIZE), file, BASE);
+        const expected = readOnlyCodePrefix(packed, BASE, [{ start: ENTRY, end: ENTRY + 0x200 }])?.file ?? packed;
+        expect(new TextDecoder().decode(expected.subarray(0, 0x400))).toContain("_chkesp");
+        const seen: Uint8Array[] = [];
+        machine.loadPeAot = async bytes => { seen.push(bytes.slice()); };
+        await core.registerPeImage("checked.exe", BASE, SIZE, file);
+        file.fill(0);
+        core.restoreRegisters(core.saveRegisters(null));
+        await core.relinkPeImages();
+        expect(seen).toHaveLength(2);
+        for (const bytes of seen) expect(bytes).toEqual(expected);
     } finally { machine.dispose(); }
 });
