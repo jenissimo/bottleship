@@ -1,5 +1,6 @@
 import { XBinaryFormatError } from './x-binary';
-import type { XTemplate } from './x-templates';
+import { readXTemplates, type XTemplate } from './x-templates';
+import { tokenizeTemplates } from './x-template-text';
 import { packXMembers, type XDataObject } from './x-data';
 
 export type { XDataObject } from './x-data';
@@ -17,7 +18,7 @@ function guidBytes(text: string): Uint8Array {
     return out;
 }
 
-type Token = { kind: 'word' | 'number' | 'string' | 'punct' | 'guid'; value: string; bytes?: Uint8Array };
+type Token = { kind: 'word' | 'number' | 'string' | 'punct' | 'guid' | 'template'; value: string; schema?: XTemplate; bytes?: Uint8Array };
 
 export function readXText(bytes: Uint8Array, templates: Map<string, XTemplate>): XDataObject[] {
     const source = new TextDecoder('windows-1252').decode(Uint8Array.from(bytes));
@@ -42,9 +43,18 @@ export function readXText(bytes: Uint8Array, templates: Map<string, XTemplate>):
             if (end === source.length) throw new XBinaryFormatError('unterminated string');
             tokens.push({kind:'string',value:source.slice(at+1,end),bytes:Uint8Array.from(bytes.subarray(at+1,end))}); at = end+1; continue;
         }
+        const identifier = /^\d[\w.\-]*(?=\s*\{)/.exec(tail);
+        if (identifier) { tokens.push({kind:'word',value:identifier[0]}); at += identifier[0].length; continue; }
         const number = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?/.exec(tail);
         if (number) { tokens.push({kind:'number',value:number[0]}); at += number[0].length; continue; }
         const word = /^[A-Za-z_][A-Za-z_0-9.\-]*/.exec(tail);
+        if (word && word[0].toLowerCase() === 'template') {
+            const declaration = tokenizeTemplates(source, at, true);
+            const [schema] = readXTemplates(declaration.tokens).values();
+            tokens.push({kind:'template', value:'template', schema});
+            at = declaration.end;
+            continue;
+        }
         if (word) { tokens.push({kind:'word',value:word[0]}); at += word[0].length; continue; }
         throw new XBinaryFormatError(`invalid text character at ${at}`);
     }
@@ -94,6 +104,17 @@ export function readXText(bytes: Uint8Array, templates: Map<string, XTemplate>):
         take('}');
         return {type,name,id,...packed,children};
     };
-    while (pos < tokens.length) { separators(); if (pos < tokens.length) objects.push(object(0)); }
+    while (pos < tokens.length) {
+        separators();
+        if (pos === tokens.length) break;
+        const schema = tokens[pos].schema;
+        if (schema) {
+            templates.set(schema.name.toLowerCase(), schema);
+            pos++;
+        } else {
+            objects.push(object(0));
+            if (tokens[pos]?.value === '}') pos++;
+        }
+    }
     return objects;
 }

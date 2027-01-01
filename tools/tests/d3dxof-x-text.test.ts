@@ -31,3 +31,33 @@ test('keeps instance GUIDs separate from template GUIDs and resolves GUID refere
     expect(mesh.children[1]).toMatchObject({reference:'original'});
     expect(() => readXText(input('Mesh box { <bad> 0; }'),templates)).toThrow();
 });
+
+test('uses inline templates for children and retains their GUID for GetType', () => {
+    const local = new Map(templates);
+    const [mesh] = readXText(input(`
+        template Weight {
+            <3D82AB43-62DA-11CF-AB39-0020AF71E433>
+            WORD count; // } is not the end
+            array FLOAT values[count];
+            [...]
+        }
+        Mesh root { 0; Weight { 1; 0.5; } }
+    `), local);
+    expect(mesh.children[0]).toMatchObject({type:'Weight', data:Uint8Array.of(1,0,0,0,0,63)});
+    expect(local.get('weight')?.guid[0]).toBe(0x43);
+    expect(templates.has('weight')).toBe(false);
+});
+
+test('rejects broken inline templates and leaves quoted text alone', () => {
+    expect(() => readXText(input('template bad { DWORD a; }'),new Map())).toThrow();
+    expect(() => readXText(input('template bad {'),new Map())).toThrow();
+    expect(readXText(input('Texture { "template { ... }"; }'),templates)[0].strings[0].value).toBe('template { ... }');
+});
+
+test('keeps exported root objects with redundant terminator and digit-prefixed labels', () => {
+    const [mesh, texture] = readXText(input('Mesh 12_part { 0; } } Texture 77 { "ok"; }'),templates);
+    expect(mesh.name).toBe('12_part');
+    expect(texture.name).toBe('77');
+    expect(() => readXText(input('} Mesh { 0; }'),templates)).toThrow();
+    expect(() => readXText(input('Mesh { 0; Texture { "a"; }'),templates)).toThrow();
+});
