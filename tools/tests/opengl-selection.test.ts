@@ -133,7 +133,19 @@ describe("OpenGL selection records", () => {
     });
 });
 
-test("a list answers a selection as its calls do, without looking at every vertex again", () => {
+function withSelectionCache(fn: () => void): () => void {
+    return () => {
+        const flags = globalThis as { __glSelectionCache?: boolean };
+        const before = flags.__glSelectionCache;
+        flags.__glSelectionCache = true;
+        try { fn(); } finally {
+            if (before === undefined) delete flags.__glSelectionCache;
+            else flags.__glSelectionCache = before;
+        }
+    };
+}
+
+test("a list answers a selection as its calls do, without looking at every vertex again", withSelectionCache(() => {
     const modes = [G.GL_POINTS, G.GL_LINES, G.GL_LINE_LOOP, G.GL_LINE_STRIP, G.GL_TRIANGLES, G.GL_TRIANGLE_STRIP, G.GL_TRIANGLE_FAN, G.GL_QUADS, G.GL_QUAD_STRIP, G.GL_POLYGON];
     let seed = 7, clipped = 0;
     const next = (): number => (seed = Math.imul(seed, 1103515245) + 12345 >>> 0) / 4294967296;
@@ -182,4 +194,26 @@ test("a list answers a selection as its calls do, without looking at every verte
     });
     expect(answers[1]).toEqual(answers[0]);
     expect(clipped).toBeGreaterThan(100);
-});
+}));
+
+test("selection reports an invalid primitive mode in a display list exactly as in direct calls", withSelectionCache(() => {
+    const run = (list: boolean) => {
+        const s = setup();
+        const calls = [
+            { fn: "glBegin", args: [G.GL_POLYGON + 1] },
+            { fn: "glVertex3d", args: doubleWords(0, 0, 0) },
+            { fn: "glEnd", args: [] as number[] },
+        ];
+        s.call("glNewList", 1, G.GL_COMPILE);
+        s.ctx.compilingCommands = calls;
+        s.call("glEndList");
+        s.begin();
+        s.call("glPushName", 23);
+        if (list) s.call("glCallList", 1);
+        else for (const { fn, args } of calls) s.call(fn, ...args);
+        return { hits: s.end(), words: s.words(4), error: s.ctx.error };
+    };
+    const direct = run(false);
+    expect(direct.error).not.toBe(G.GL_NO_ERROR);
+    expect(run(true)).toEqual(direct);
+}));

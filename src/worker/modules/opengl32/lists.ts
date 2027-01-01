@@ -5,7 +5,7 @@ import { bitsToF32, bitsToF64 } from "./by-value";
 import { InheritedAttribute, ensureGatherScratch, fillInherited } from "./client-arrays";
 import { OpenGLContext, GLListCommand, GLPrebakedItem, VERT_FLOATS } from "./context";
 import { programInUse } from "./assembly-programs";
-import { GL_LINE, GL_TRIANGLES, GL_COMPILE, GL_COMPILE_AND_EXECUTE, GL_INVALID_VALUE, GL_INVALID_OPERATION, GL_OUT_OF_MEMORY, GL_TEXTURE0,
+import { GL_LINE, GL_TRIANGLES, GL_COMPILE, GL_COMPILE_AND_EXECUTE, GL_POLYGON, GL_INVALID_VALUE, GL_INVALID_OPERATION, GL_OUT_OF_MEMORY, GL_TEXTURE0,
          GL_2_BYTES, GL_3_BYTES, GL_4_BYTES, GL_UNSIGNED_BYTE, GL_SHORT, GL_UNSIGNED_SHORT,
          GL_INT, GL_UNSIGNED_INT, GL_BYTE, GL_FLOAT } from "./constants";
 import { assembledVertCount, assembleFlatVerts, emitDrawCommandFlat, emitDrawCommandFromPrebaked } from "./immediate";
@@ -79,6 +79,7 @@ export function prebakeDisplayList(commands: readonly GLListCommand[], selection
         if (mode < 0 && (!attribute || attribute[1] === "Vertex")) {
             if (fn === "glBegin") {
                 mode = args[0] >>> 0;
+                if (mode > GL_POLYGON) return null;
                 continue;
             }
             settle();
@@ -208,7 +209,8 @@ export function createListExports(ctx: OpenGLContext): Record<string, ThunkImple
         try {
             let items: GLPrebakedItem[] | null = list.prebaked;
             const selecting = ctx.renderMode === GL_SELECT;
-            if (selecting && list.prebaked) {
+            if (selecting && (globalThis as { __glSelectionCache?: boolean }).__glSelectionCache !== true) items = null;
+            if (selecting && items && list.prebaked) {
                 if (list.prebaked.selection === undefined) list.prebaked.selection = prebakeDisplayList(list.commands, true);
                 items = list.prebaked.selection;
             }
