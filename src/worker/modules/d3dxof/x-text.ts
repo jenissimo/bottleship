@@ -43,9 +43,11 @@ export function readXText(bytes: Uint8Array, templates: Map<string, XTemplate>):
             if (end === source.length) throw new XBinaryFormatError('unterminated string');
             tokens.push({kind:'string',value:source.slice(at+1,end),bytes:Uint8Array.from(bytes.subarray(at+1,end))}); at = end+1; continue;
         }
-        const identifier = /^\d[\w.\-]*(?=\s*\{)/.exec(tail);
-        if (identifier) { tokens.push({kind:'word',value:identifier[0]}); at += identifier[0].length; continue; }
         const number = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?/.exec(tail);
+        const label = /^\d[\w.\-]*/.exec(tail);
+        if (label && label[0].length > (number?.[0].length ?? 0)) {
+            tokens.push({kind:'word',value:label[0]}); at += label[0].length; continue;
+        }
         if (number) { tokens.push({kind:'number',value:number[0]}); at += number[0].length; continue; }
         const word = /^[A-Za-z_][A-Za-z_0-9.\-]*/.exec(tail);
         if (word && word[0].toLowerCase() === 'template') {
@@ -63,6 +65,14 @@ export function readXText(bytes: Uint8Array, templates: Map<string, XTemplate>):
     const take = (value: string) => { if (tokens[pos++]?.value !== value) fail(); };
     const separators = () => { while (tokens[pos]?.value === ',' || tokens[pos]?.value === ';') pos++; };
     const word = () => { const t=tokens[pos++]; return t?.kind === 'word' ? t.value : fail(); };
+    const label = () => {
+        const token = tokens[pos];
+        if (token?.kind === 'word' || (token?.kind === 'number' && /^\d[\w.\-]*$/.test(token.value))) {
+            pos++;
+            return token.value;
+        }
+        return null;
+    };
     const objects: XDataObject[] = [];
     const reader = {
         number: (type: string) => {
@@ -82,7 +92,7 @@ export function readXText(bytes: Uint8Array, templates: Map<string, XTemplate>):
         const type = word();
         const schema = templates.get(type.toLowerCase());
         if (!schema) return fail();
-        const name = tokens[pos]?.kind === 'word' ? word() : null;
+        const name = label();
         take('{');
         let id: Uint8Array | null = null;
         if (tokens[pos]?.kind === 'guid') id = guidBytes(tokens[pos++].value);
@@ -93,7 +103,7 @@ export function readXText(bytes: Uint8Array, templates: Map<string, XTemplate>):
             if (pos >= tokens.length) fail();
             if (tokens[pos].value === '{') {
                 pos++;
-                const reference = tokens[pos]?.kind === 'word' ? word() : '';
+                const reference = label() ?? '';
                 const refId = tokens[pos]?.kind === 'guid' ? guidBytes(tokens[pos++].value) : undefined;
                 if (!reference && !refId) fail();
                 take('}');
@@ -102,7 +112,7 @@ export function readXText(bytes: Uint8Array, templates: Map<string, XTemplate>):
             separators();
         }
         take('}');
-        return {type,name,id,...packed,children};
+        return {type,typeGuid:schema.guid,name,id,...packed,children};
     };
     while (pos < tokens.length) {
         separators();

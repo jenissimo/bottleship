@@ -166,7 +166,7 @@ export class D3dxof implements IModule {
         }
         if(kind==='data'&&method==='GetType'){
             const out=a(1);if(!this.valid(out,4,true))return BADVALUE;
-            const guid=state.templates?.get(state.node!.type.toLowerCase())?.guid;if(!guid)return BADVALUE;
+            const guid=state.node!.typeGuid ?? state.templates?.get(state.node!.type.toLowerCase())?.guid;if(!guid)return BADVALUE;
             let ptr=state.guidPtr;
             if(!ptr){
                 ptr=this.alloc(16);if(!ptr)return BADALLOC;

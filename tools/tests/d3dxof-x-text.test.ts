@@ -61,3 +61,19 @@ test('keeps exported root objects with redundant terminator and digit-prefixed l
     expect(() => readXText(input('} Mesh { 0; }'),templates)).toThrow();
     expect(() => readXText(input('Mesh { 0; Texture { "a"; }'),templates)).toThrow();
 });
+
+test('keeps the type GUID used to pack each object across template redeclarations', () => {
+    const nodes = readXText(input(`
+        template Item { <00000001-0002-0003-0405-060708090a0b> WORD v; }
+        Item first { 1; }
+        template Item { <00000002-0002-0003-0405-060708090a0b> DWORD v; }
+        Item second { 2; }
+    `), new Map());
+    expect(nodes.map(n => [n.data.length, n.typeGuid?.[0]])).toEqual([[2,1],[4,2]]);
+});
+
+test('references digit-prefixed labels while preserving numeric members', () => {
+    const nodes = readXText(input('Mesh 12_part { 0 } Mesh 77 { 0; } Mesh other { 1; 0.5; 1e2; { 12_part } { 77 } }'), templates);
+    expect(nodes[2].children).toEqual([{reference:'12_part'}, {reference:'77'}]);
+    expect(new DataView(nodes[2].data.buffer).getFloat32(8, true)).toBe(100);
+});
