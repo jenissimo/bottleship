@@ -6,6 +6,7 @@
  * argument of the constructors. A program derives ifstream or stringstream from these classes
  * and calls the constructors of the DLL with that argument at zero.
  */
+import { System } from "../core/system";
 import { Mem } from "../core/memory/mem-accessor";
 import type { Locales } from "./msvcp140-locale";
 import type { ExceptionKind } from "./msvcp140-exceptions";
@@ -756,6 +757,7 @@ export class Streams {
             "manipulator.setbase": flags((old, value) => old & ~FLAG.base | (value === 8 ? FLAG.oct : value === 10 ? FLAG.dec : value === 16 ? FLAG.hex : 0)),
             "manipulator.setprecision": wideField(IOS_BASE.precision), "manipulator.setw": wideField(IOS_BASE.width),
             "std.openFile": open(CHAR), "std.openFileWide": open(CHAR_KINDS[1]),
+            "std._Thrd_id": () => System.getInstance().scheduler.getCurrentThreadId(),
             "std._Query_perf_counter": clock("QueryPerformanceCounter"), "std._Query_perf_frequency": clock("QueryPerformanceFrequency"),
             "std._Xtime_get_ticks": (f, self, a) => (clock("GetSystemTimeAsFileTime")(f, self, a) as bigint) - TICKS_BEFORE_1970,
         };

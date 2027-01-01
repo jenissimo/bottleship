@@ -136,10 +136,11 @@ export function readDouble(ptr: number, wide = false): { value: number; length: 
     return { value: Number(text), length: i, nonZero };
 }
 
-/** strtod and wcstod: infinity with ERANGE for a number too large, zero with ERANGE for one too small. */
-export function doubleFromText(host: CrtNumberTextHost, { wide = false }: TextForm = {}): ThunkImplementation {
+/** strtof, strtod and wcstod: infinity with ERANGE for a number too large, zero with ERANGE for one too small. */
+export function doubleFromText(host: CrtNumberTextHost, { wide = false, single = false }: TextForm & { single?: boolean } = {}): ThunkImplementation {
     return (_ctx, _mem, args) => {
-        const ptr = args[0]! >>> 0, endPtr = args[1]! >>> 0, { value, length, nonZero } = readDouble(ptr, wide);
+        const ptr = args[0]! >>> 0, endPtr = args[1]! >>> 0, { value: parsed, length, nonZero } = readDouble(ptr, wide);
+        const value = single ? Math.fround(parsed) : parsed;
         if (!Number.isFinite(value) || (value === 0 && nonZero)) host.setErrno(ERANGE);
         if (endPtr) Mem.writeUint32(endPtr, (ptr + length * (wide ? 2 : 1)) >>> 0);
         fpuPush(host.process.v86, value);
@@ -165,12 +166,13 @@ export function registerCrtNumberTextExports(exports: Record<string, ThunkImplem
     exports["strtoul"] = integerFromText(host, { unsigned });
     exports["wcstol"] = integerFromText(host, { wide });
     exports["wcstoul"] = integerFromText(host, { wide, unsigned });
-    exports["_strtoi64"] = integer64FromText(host);
-    exports["_strtoui64"] = integer64FromText(host, { unsigned });
+    exports["strtoll"] = exports["_strtoi64"] = integer64FromText(host);
+    exports["strtoull"] = exports["_strtoui64"] = integer64FromText(host, { unsigned });
     exports["_wcstoi64"] = integer64FromText(host, { wide });
     exports["_wcstoui64"] = integer64FromText(host, { wide, unsigned });
     exports["atof"] = plainDoubleFromText(host);
     exports["_wtof"] = plainDoubleFromText(host, { wide });
+    exports["strtof"] = doubleFromText(host, { single: true });
     exports["strtod"] = doubleFromText(host);
     exports["wcstod"] = doubleFromText(host, { wide });
 }

@@ -97,7 +97,10 @@ export function registerCrtBoundedFormatExports(exports: Record<string, ThunkImp
     exports["sprintf_s"] = secure(NARROW, false, false);
     exports["vsprintf_s"] = secure(NARROW, false, true);
     exports["_snprintf_s"] = secure(NARROW, true, false);
-    exports["_vsnprintf_s"] = secure(NARROW, true, true);
+    const bounded = secure(NARROW, true, true);
+    exports["_vsnprintf_s"] = bounded;
+    exports["__stdio_common_vsnprintf_s"] = (ctx, mem, a) =>
+        bounded(ctx, mem, [a[2]!, a[3]!, a[4]!, a[5]!, a[7]!]);
     exports["swprintf_s"] = secure(WIDE, false, false);
     exports["vswprintf_s"] = secure(WIDE, false, true);
     exports["_snwprintf_s"] = secure(WIDE, true, false);

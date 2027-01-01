@@ -543,7 +543,7 @@ const STD = `
 `;
 
 /** `extern "C"` exports: name and argument bytes. */
-const C_EXPORTS: Array<[string, number]> = [["_Query_perf_counter", 0], ["_Query_perf_frequency", 0], ["_Xtime_get_ticks", 0]];
+const C_EXPORTS: Array<[string, number]> = [["_Query_perf_counter", 0], ["_Query_perf_frequency", 0], ["_Xtime_get_ticks", 0], ["_Thrd_id", 0]];
 
 const numeric = (name: string, iterator: string) => (c: string): string => `?$${name}@${c}V?$${iterator}@${c}${traits(c)}@std@@@std@@`;
 

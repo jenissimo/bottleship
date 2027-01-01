@@ -92,6 +92,8 @@ export function registerCrtMathExports(exports: Record<string, ThunkImplementati
         xmmSetLowDouble(host.process.v86, 0, fn(x));
         return 0;
     };
+    exports["_libm_sse2_asin_precise"] = sse2Unary(Math.asin);
+    exports["_libm_sse2_log10_precise"] = sse2Unary(Math.log10);
     exports["_libm_sse2_acos_precise"] = sse2Unary(Math.acos);
     exports["_libm_sse2_atan_precise"] = sse2Unary(Math.atan);
     exports["_libm_sse2_cos_precise"] = sse2Unary(Math.cos);
@@ -175,7 +177,40 @@ export function registerCrtMathExports(exports: Record<string, ThunkImplementati
         return 0;
     };
 
-    exports["_copysign"] = (_c, _m, a) => {
+    const bits = new DataView(new ArrayBuffer(4));
+    const float = (word: number): number => {
+        bits.setUint32(0, word);
+        return bits.getFloat32(0);
+    };
+    const away = (x: number) => x < 0 ? -Math.round(-x) : Math.round(x);
+    const asLong = (x: number) => {
+        const n = away(x);
+        if (n >= -0x80000000 && n <= 0x7fffffff) return n | 0;
+        host.setErrno(33);
+        return -0x80000000;
+    };
+    const push = (n: number) => { fpuPush(host.process.v86, n); return 0; };
+    const scale = (x: number, power: number, single: boolean) => {
+        let n = power | 0;
+        if (!x || !Number.isFinite(x)) return push(x);
+        while (n > 1023 && Number.isFinite(x)) { x *= 2 ** 1023; n -= 1023; }
+        while (n < -1022 && x) { x *= 2 ** -969; n += 969; }
+        const product = x * 2 ** n;
+        const result = single ? Math.fround(product) : product;
+        if (!Number.isFinite(result) || !result) host.setErrno(34);
+        return push(result);
+    };
+
+    exports["round"] = (_c, _m, a) => push(away(host.u32PairToDouble(a[0]!, a[1]!)));
+    exports["roundf"] = (_c, _m, a) => push(away(float(a[0]!)));
+    exports["lround"] = (_c, _m, a) => asLong(host.u32PairToDouble(a[0]!, a[1]!));
+    exports["lroundf"] = (_c, _m, a) => asLong(float(a[0]!));
+    exports["trunc"] = (_c, _m, a) => push(Math.trunc(host.u32PairToDouble(a[0]!, a[1]!)));
+    exports["truncf"] = (_c, _m, a) => push(Math.trunc(float(a[0]!)));
+    exports["scalbn"] = (_c, _m, a) => scale(host.u32PairToDouble(a[0]!, a[1]!), a[2]!, false);
+    exports["scalbnf"] = (_c, _m, a) => scale(float(a[0]!), a[1]!, true);
+    exports["copysignf"] = (_c, _m, a) => push(float((a[0]! & 0x7fffffff) | (a[1]! & 0x80000000)));
+    exports["copysign"] = exports["_copysign"] = (_c, _m, a) => {
         fpuPush(host.process.v86, host.u32PairToDouble(a[0] ?? 0, ((a[1] ?? 0) & 0x7fffffff) | ((a[3] ?? 0) & 0x80000000)));
         return 0;
     };
