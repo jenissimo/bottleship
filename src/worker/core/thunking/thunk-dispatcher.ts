@@ -588,6 +588,14 @@ export class ThunkDispatcher {
     private activeAsyncThunks: Map<Promise<number | ThunkResult>, ActiveAsyncThunk> = new Map();
     private pendingAsyncRestores: PendingAsyncRestore[] = [];
     private asyncEpoch = 0;
+    private restoreStop?: () => void;
+
+    afterNextAsyncRestore(pause: () => void): () => void {
+        this.restoreStop = pause;
+        return () => {
+            if (this.restoreStop === pause) this.restoreStop = undefined;
+        };
+    }
 
     // Async-park telemetry: per-thunk wall-clock spent parked (spin loop) per thread.
     // This is the idle-classification instrument — names which async thunk drives the
@@ -4398,7 +4406,15 @@ export class ThunkDispatcher {
                 this.applyPendingAsyncRestoreAtSafePoint(pending, cpu);
                 // A continuation can reset the dispatcher; never remove a new lifetime's completion.
                 const completedIndex = this.pendingAsyncRestores.indexOf(pending);
-                if (completedIndex >= 0) this.pendingAsyncRestores.splice(completedIndex, 1);
+                if (completedIndex >= 0) {
+                    this.pendingAsyncRestores.splice(completedIndex, 1);
+                    const stop = this.restoreStop;
+                    if (stop && this.pendingAsyncRestores.length === 0) {
+                        this.restoreStop = undefined;
+                        preemptionManager.endSliceUntilNextTick();
+                        stop();
+                    }
+                }
                 (scheduler as any).traceTimerEvent?.(currentTid,
                     `restoreApplied ${pending.completionName} ret=0x${((pending.info.returnAddr ?? 0) >>> 0).toString(16)}`);
                 return true;  // applied this tick → caller early-returns
@@ -9633,6 +9649,7 @@ export class ThunkDispatcher {
         this.isWaitingForEipDump = false;
         this.activeAsyncThunks.clear();
         this.pendingAsyncRestores.length = 0;
+        this.restoreStop = undefined;
         this.pendingRegistrations.clear();
         this.noteRegistrationChanged();
         this.implLookupMissGen.fill(0);
