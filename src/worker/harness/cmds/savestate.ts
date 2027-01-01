@@ -68,6 +68,7 @@ function haltIo(): HaltIo {
             dispatcher?.executeWbufQueue();
         },
         readiness,
+        afterRestore: pause => System.getInstance().process?.dispatcher?.afterNextAsyncRestore(pause),
         sleep: (ms) => new Promise(r => setTimeout(r, ms)),
     };
 }
