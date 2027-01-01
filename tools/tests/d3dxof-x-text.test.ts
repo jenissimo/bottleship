@@ -31,3 +31,49 @@ test('keeps instance GUIDs separate from template GUIDs and resolves GUID refere
     expect(mesh.children[1]).toMatchObject({reference:'original'});
     expect(() => readXText(input('Mesh box { <bad> 0; }'),templates)).toThrow();
 });
+
+test('uses inline templates for children and retains their GUID for GetType', () => {
+    const local = new Map(templates);
+    const [mesh] = readXText(input(`
+        template Weight {
+            <3D82AB43-62DA-11CF-AB39-0020AF71E433>
+            WORD count; // } is not the end
+            array FLOAT values[count];
+            [...]
+        }
+        Mesh root { 0; Weight { 1; 0.5; } }
+    `), local);
+    expect(mesh.children[0]).toMatchObject({type:'Weight', data:Uint8Array.of(1,0,0,0,0,63)});
+    expect(local.get('weight')?.guid[0]).toBe(0x43);
+    expect(templates.has('weight')).toBe(false);
+});
+
+test('rejects broken inline templates and leaves quoted text alone', () => {
+    expect(() => readXText(input('template bad { DWORD a; }'),new Map())).toThrow();
+    expect(() => readXText(input('template bad {'),new Map())).toThrow();
+    expect(readXText(input('Texture { "template { ... }"; }'),templates)[0].strings[0].value).toBe('template { ... }');
+});
+
+test('keeps exported root objects with redundant terminator and digit-prefixed labels', () => {
+    const [mesh, texture] = readXText(input('Mesh 12_part { 0; } } Texture 77 { "ok"; }'),templates);
+    expect(mesh.name).toBe('12_part');
+    expect(texture.name).toBe('77');
+    expect(() => readXText(input('} Mesh { 0; }'),templates)).toThrow();
+    expect(() => readXText(input('Mesh { 0; Texture { "a"; }'),templates)).toThrow();
+});
+
+test('keeps the type GUID used to pack each object across template redeclarations', () => {
+    const nodes = readXText(input(`
+        template Item { <00000001-0002-0003-0405-060708090a0b> WORD v; }
+        Item first { 1; }
+        template Item { <00000002-0002-0003-0405-060708090a0b> DWORD v; }
+        Item second { 2; }
+    `), new Map());
+    expect(nodes.map(n => [n.data.length, n.typeGuid?.[0]])).toEqual([[2,1],[4,2]]);
+});
+
+test('references digit-prefixed labels while preserving numeric members', () => {
+    const nodes = readXText(input('Mesh 12_part { 0 } Mesh 77 { 0; } Mesh other { 1; 0.5; 1e2; { 12_part } { 77 } }'), templates);
+    expect(nodes[2].children).toEqual([{reference:'12_part'}, {reference:'77'}]);
+    expect(new DataView(nodes[2].data.buffer).getFloat32(8, true)).toBe(100);
+});

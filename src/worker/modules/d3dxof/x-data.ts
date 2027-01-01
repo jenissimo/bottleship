@@ -3,6 +3,7 @@ import type { XTemplate, XMember } from './x-templates';
 
 export interface XDataObject {
     type: string;
+    typeGuid?: Uint8Array;
     name: string | null;
     data: Uint8Array;
     id: Uint8Array | null;

@@ -73,7 +73,7 @@ export function readXBinaryData(tokens: XBinaryToken[], templates: Map<string, X
             else fail();
         }
         take(11);
-        return {type,name:objectName,id,...packed,children};
+        return {type,typeGuid:schema.guid,name:objectName,id,...packed,children};
     };
     const objects: XDataObject[] = [];
     for (;;) {

@@ -14,9 +14,13 @@ export function isXText(bytes: Uint8Array): boolean {
 export function readXTemplateText(bytes: Uint8Array): XBinaryToken[] {
     if (!isXText(bytes)) throw new XBinaryFormatError('not an uncompressed text x file');
     const source = new TextDecoder('windows-1252').decode(Uint8Array.from(bytes)).replace(/\0[\s\S]*$/, '');
+    return tokenizeTemplates(source, 16, false).tokens;
+}
+
+export function tokenizeTemplates(source: string, start: number, single: boolean) {
     const tokens: XBinaryToken[] = [];
     let restriction = false;
-    TOKEN.lastIndex = 16;
+    TOKEN.lastIndex = start;
     while (TOKEN.lastIndex < source.length) {
         const at = TOKEN.lastIndex, match = TOKEN.exec(source);
         if (!match) throw new XBinaryFormatError(`invalid template character at ${at}`);
@@ -26,6 +30,7 @@ export function readXTemplateText(bytes: Uint8Array): XBinaryToken[] {
         } else if (Object.hasOwn(PUNCT, text)) {
             restriction = text === '[' || (restriction && text !== ']');
             tokens.push({ kind: 'punct', code: PUNCT[text] });
+            if (single && text === '}') break;
         } else if (/^\d/.test(text)) {
             tokens.push({ kind: 'integer', value: Number(text) });
         } else if (/^[a-z_]/i.test(text)) {
@@ -33,7 +38,7 @@ export function readXTemplateText(bytes: Uint8Array): XBinaryToken[] {
             tokens.push(code ? { kind: 'punct', code } : { kind: 'name', value: text });
         }
     }
-    return tokens;
+    return { tokens, end: TOKEN.lastIndex };
 }
 
 function guidBytes(parts: string[]): Uint8Array {
