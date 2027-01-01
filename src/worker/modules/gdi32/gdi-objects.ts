@@ -478,16 +478,6 @@ export function deleteObject(gdi: GDIContext, hgdiobj: number): boolean {
         ?? (obj ? undefined : provider.getUserObject(hgdiobj));
     const isBitmap = obj?.type === 'BITMAP' || bitmapUserObj?.type === 'BITMAP';
 
-    if (obj?.type === 'FONT') {
-        // CreateFont must not give it to anybody any more.
-        for (const [key, handle] of gdi.fontCache.entries()) {
-            if (handle === hgdiobj) {
-                gdi.fontCache.delete(key);
-                break;
-            }
-        }
-    }
-
     // A DC that has the object goes on drawing with it, and the object goes when the DC lets go
     // of it. Programs routinely delete a brush or a back buffer before they select the old one.
     if ((obj || isBitmap) && isSelected(gdi, hgdiobj)) {
@@ -603,20 +593,7 @@ export function createFont(gdi: GDIContext, height: number, width: number, weigh
     height = height | 0;
     width = width | 0;
     const resolvedName = resolveWindowsFontName(faceName);
-    // lfCharSet is part of a font's identity, not a display attribute: two fonts that
-    // differ only in charset realise differently and GetTextCharsetInfo must be able to
-    // tell them apart, so it belongs in the key.
     const lfCharSet = (charSet ?? DEFAULT_CHARSET) & 0xff;
-    const cacheKey = `${height}-${width}-${weight}-${italic}-${resolvedName}-${escapement || 0}-${quality || 0}-${lfCharSet}`;
-
-    // Check cache with LRU tracking
-    const cachedHandle = gdi.fontCache.get(cacheKey);
-    if (cachedHandle !== undefined) {
-        if (gdi.objects.has(cachedHandle)) {
-            return cachedHandle;
-        }
-        gdi.fontCache.delete(cacheKey);
-    }
 
     // Convert Windows lfHeight to CSS em-height (px):
     //   lfHeight < 0 : abs(lfHeight) is the em-height (character height) directly
@@ -650,7 +627,6 @@ export function createFont(gdi: GDIContext, height: number, width: number, weigh
         faceName: resolvedName,
     });
 
-    gdi.fontCache.set(cacheKey, handle);
     return handle;
 }
 
