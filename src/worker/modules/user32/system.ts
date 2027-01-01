@@ -1503,7 +1503,7 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
         [SPI_GETSHOWSOUNDS, 0],
         [SPI_GETKEYBOARDPREF, 0],
         [SPI_GETSCREENREADER, 0],
-        [SPI_GETFONTSMOOTHING, 0],
+        [SPI_GETFONTSMOOTHING, 1],
         [SPI_GETLOWPOWERTIMEOUT, 0],
         [SPI_GETPOWEROFFTIMEOUT, 0],
         [SPI_GETLOWPOWERACTIVE, 0],

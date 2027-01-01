@@ -86,16 +86,18 @@ test("SystemParametersInfo shares the desktop font-smoothing setting with GDI", 
     const SPI_SETFONTSMOOTHING = 75;
     const out = 0x100;
     const gdi = System.getInstance().gdiContext;
-    expect(gdi.fontSmoothingEnabled).toBe(false);
+    expect(call("SystemParametersInfoW", [SPI_GETFONTSMOOTHING, 0, out, 0])).toBe(1);
+    expect(view.getUint32(out, true)).toBe(1);
+    expect(gdi.fontSmoothingEnabled).toBe(true);
     try {
-        expect(call("SystemParametersInfoA", [SPI_SETFONTSMOOTHING, 1, 0, 0])).toBe(1);
+        expect(call("SystemParametersInfoA", [SPI_SETFONTSMOOTHING, 0, 0, 0])).toBe(1);
         expect(call("SystemParametersInfoW", [SPI_GETFONTSMOOTHING, 0, out, 0])).toBe(1);
-        expect(gdi.fontSmoothingEnabled).toBe(true);
-        expect(view.getUint32(out, true)).toBe(1);
+        expect(gdi.fontSmoothingEnabled).toBe(false);
+        expect(view.getUint32(out, true)).toBe(0);
     } finally {
-        call("SystemParametersInfoA", [SPI_SETFONTSMOOTHING, 0, 0, 0]);
+        call("SystemParametersInfoA", [SPI_SETFONTSMOOTHING, 1, 0, 0]);
     }
-    expect(gdi.fontSmoothingEnabled).toBe(false);
+    expect(gdi.fontSmoothingEnabled).toBe(true);
 });
 
 describe("descriptors", () => {
