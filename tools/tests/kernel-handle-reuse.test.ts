@@ -58,6 +58,9 @@ describe("kernel handle values", () => {
         for (const [h, object] of held) expect(rp.getResource(h)?.resource).toBe(object);
         expect(rp.kernelHandleKinds()).toEqual({ event: 70000 });
         const freed = [...held.keys()][1234]!;
+        rp.unregisterKernelObject(freed + 1);
+        expect(inKernelRange(rp.registerKernelObject({ kind: "event" }))).toBe(false);
+        expect(rp.getKernelObject(freed)).toBe(held.get(freed));
         rp.unregisterKernelObject(freed);
         expect(rp.getKernelObject(freed)).toBeNull();
         expect(rp.registerKernelObject({ kind: "event", id: "again" })).toBe(freed);
