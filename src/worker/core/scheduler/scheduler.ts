@@ -6559,7 +6559,9 @@ export class Scheduler {
                 // May need multiple passes if several restores queued for current thread.
                 // Cap the loop to avoid any unexpected reentry.
                 for (let i = 0; i < 8; i++) {
-                    if (!this.onPollAsyncRestores(cpu, "yieldToHost.resume")) break;
+                    const applied = this.onPollAsyncRestores(cpu, "yieldToHost.resume");
+                    if (System.getInstance().isPaused) return;
+                    if (!applied) break;
                 }
             }
             // Time passes while the CPU idles: a thread asleep beside one parked in an
