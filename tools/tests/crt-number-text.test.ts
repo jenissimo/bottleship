@@ -145,3 +145,28 @@ test("every form is exported with the arguments it takes", () => {
     const counts = Object.fromEntries(Object.keys(exports).map(name => [name, msvcrtModule.functions.find(f => f.name === name)?.params.length]));
     expect(counts).toEqual(Object.fromEntries(Object.keys(exports).map(name => [name, /to(ll?|ull?|i64|ui64)$/.test(name) && !/^_?(w|a)to/.test(name) ? 3 : /^(str|wcs)to[df]$/.test(name) ? 2 : 1])));
 });
+
+test("strtof follows UCRT syntax, end pointers and single rounding", () => {
+    const v86 = { cpu: { wasm_memory: new WebAssembly.Memory({ initial: 1 }) } };
+    registerCrtNumberTextExports(exports, { process: { v86 } as never, setErrno: code => { errno = code; } });
+    const buf = new Uint8Array(v86.cpu.wasm_memory.buffer), slot = FPU_ST_OFFSET + 7 * F80_SIZE;
+    for (const [text, value, count, code] of [
+        ["1D2!", 1, 1, 17], ["0x1.8p+1!", 3, 8, 17], ["INF!", Infinity, 3, 17],
+        [" -Infinity!", -Infinity, 10, 17], ["NaN(x)!", NaN, 6, 17], ["0x!", 0, 1, 17],
+        ["1.0000000596046448!", 1.0000001192092896, 18, 17],
+        ["1.000000059604644775390625!", 1, 26, 17], ["1.e+!", 1, 2, 17],
+        ["0x1p128!", Infinity, 7, ERANGE], ["0x1p-150!", 0, 8, ERANGE],
+        ["0x1p-149!", 2 ** -149, 8, 17], [" -.!", 0, 0, 17],
+    ] as const) {
+        buf.fill(0);
+        fpuPush(v86, value);
+        const bits = buf.slice(slot, slot + F80_SIZE);
+        buf.fill(0);
+        put(text);
+        errno = 17;
+        exports["strtof"]({}, mem, [TEXT, END]);
+        expect([text, Mem.readUint32(END)! - TEXT, errno, buf.slice(slot, slot + F80_SIZE)]).toEqual([text, count, code, bits]);
+    }
+    put("1D2!");
+    expect(readDouble(TEXT)).toMatchObject({ value: 100, length: 3 });
+});
