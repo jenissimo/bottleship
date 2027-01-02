@@ -5,13 +5,15 @@ import { GlideBackendExecutor } from "../../src/worker/backends/webgpu/glide/gli
 import { System } from "../../src/worker/core/system";
 import { DDrawPresenter } from "../../src/worker/modules/ddraw/presenter";
 import { GDIContext } from "../../src/worker/modules/gdi32/context";
-import { clearOverlayUnderDialogs } from "../../src/worker/modules/user32/dialog-overlay";
+import { publishPresentedClient } from "../../src/worker/runtime/windowing/fullscreen-window";
+import { clearOverlayUnderDialogs, getLiveDialogOverlayRects, noteDialogOverlayCandidate } from "../../src/worker/modules/user32/dialog-overlay";
 import { windows, type WindowInfo } from "../../src/worker/modules/user32/shared-state";
 
 const { services, gdiContext } = System.getInstance();
 const spies: { mockRestore(): void }[] = [];
 afterEach(() => {
     for (const spy of spies.splice(0)) spy.mockRestore();
+    publishPresentedClient(0);
     windows.clear();
 });
 
@@ -86,4 +88,36 @@ test("the overlay is cleared around what stays", () => {
     expect(gdi.hasOverlayContent()).toBe(true);
     gdi.clearOverlay();
     expect(gdi.hasOverlayContent()).toBe(false);
+});
+
+function presentedWindow() {
+    spies.push(spyOn(services.render, "getActive").mockReturnValue({ suppressGdiOverlay: true } as never));
+    const win: WindowInfo = {
+        handle: 1, title: "", style: 0x50000000, x: 0, y: 0, width: 400, height: 300,
+        children: [2], visible: true, wndProc: 0, userData: 0,
+    };
+    windows.set(1, win);
+    windows.set(2, { ...win, handle: 2, parent: 1, children: [], width: 20, height: 10, isSystemControl: true });
+    publishPresentedClient(1);
+    return win;
+}
+
+test("a control on the presenting client does not turn the frame into a dialog", () => {
+    const win = presentedWindow();
+    noteDialogOverlayCandidate(win);
+    expect(!!win.overlayOnFlipScreen).toBe(false);
+});
+
+test("Clear drops a restored mark on the presenting client but keeps its child dialog", () => {
+    const win = presentedWindow();
+    win.overlayOnFlipScreen = true;
+    win.children.push(3);
+    windows.set(3, { ...win, handle: 3, parent: 1, children: [], nativeClassName: "#32770",
+        x: 10, y: 20, width: 60, height: 40, guestCustomPaint: true });
+    const keep: unknown[] = [];
+    spies.push(spyOn(gdiContext, "clearOverlay").mockImplementation(rects => { keep.push(rects); }));
+    clearOverlayUnderDialogs();
+    expect(keep).toEqual([[{ x: 10, y: 20, w: 60, h: 40 }]]);
+    publishPresentedClient(0);
+    expect(getLiveDialogOverlayRects()).toEqual([{ x: 0, y: 0, w: 400, h: 300 }]);
 });

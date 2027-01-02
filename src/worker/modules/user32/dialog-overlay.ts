@@ -124,8 +124,10 @@ export function isGameContentOnScreen(renderActive?: RenderActive | null): boole
  * the main window) would otherwise be mistaken for live UI, and their WM_ERASEBKGND
  * background fill would cover every frame.
  */
-export function isScreenOwnerWindow(hwnd: number): boolean {
+export function isScreenOwnerWindow(hwnd: number, renderActive?: RenderActive | null): boolean {
     const ddrawCtx = getDDrawContext();
+    if (hwnd && hwnd === presentingDeviceWindow() &&
+        shouldSuppress3DGdiOverlay(renderActive ?? System.getInstance().services.render.getActive(), ddrawCtx)) return true;
     // No primary surface ⇒ nothing of DirectDraw is on screen, so this window's client
     // area is not "the primary" and its GDI paints are ordinary window output.
     if (!hwnd || !ddrawOwnsScreen(ddrawCtx)) return false;
@@ -564,7 +566,7 @@ export function hasLiveDialogOverlay(): boolean {
  * top-level window (e.g. the DDraw Afx main window), which is the parent of the
  * dialog but not part of it.
  */
-function getDialogRoot(hwnd: number): number {
+function getDialogRoot(hwnd: number, renderActive?: RenderActive | null): number {
     let cur = hwnd;
     const seen = new Set<number>();
     while (!seen.has(cur)) {
@@ -572,6 +574,7 @@ function getDialogRoot(hwnd: number): number {
         const p = windows.get(cur)?.parent ?? 0;
         const pw = p ? windows.get(p) : undefined;
         if (!pw || (pw.nativeClassName !== '#32770' && !pw.overlayOnFlipScreen)) return cur;
+        if (isScreenOwnerWindow(p, renderActive)) return cur;
         cur = p;
     }
     return cur;
@@ -705,8 +708,8 @@ export function getLiveDialogOverlays(renderActive?: RenderActive | null): Array
         // screen owner afterwards; re-check here, the one place the rects are consumed.
         if (!dialogOverlayComposites({
             gdiOutputOnScreen: gdiOutputOnScreen || hasOverlayForm(win.handle),
-            isScreenOwnerWindow: isScreenOwnerWindow(win.handle),
-            isDialogRoot: getDialogRoot(win.handle) === win.handle,
+            isScreenOwnerWindow: isScreenOwnerWindow(win.handle, renderActive),
+            isDialogRoot: getDialogRoot(win.handle, renderActive) === win.handle,
             hasOverlayContent: dialogGroupHasOverlayContent(win.handle),
         })) continue;
         const b = getWindowVisualBounds(win.handle);
