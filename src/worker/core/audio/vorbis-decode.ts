@@ -53,6 +53,7 @@ function pooledDecoder(description: Uint8Array, rate: number, channels: number):
         slot.decoder = new g.AudioDecoder({
             output: (data) => {
                 try {
+                    if (data.numberOfFrames === 0) return;
                     const plane = new Float32Array(data.numberOfFrames);
                     data.copyTo(plane, { planeIndex: 0, format: "f32-planar" });
                     slot.sink.push(plane);
