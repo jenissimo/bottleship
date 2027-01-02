@@ -295,6 +295,17 @@ export async function saveToSlot(
 ): Promise<SaveReport> {
     checkSlotName(name);
     const game = gameDir();
+    const system = System.getInstance();
+    const process = system.process;
+    const generation = process?.resetGeneration;
+    const identity = boot;
+    const assertCurrent = (): void => {
+        if (!process?.moduleRegistry.getExecutableModule()) throw new CaptureRefusal('savestate: no active executable');
+        if (system.process !== process || process.resetGeneration !== generation || boot !== identity) {
+            throw new CaptureRefusal('savestate: the game changed during capture');
+        }
+    };
+    assertCurrent();
     const early = coverageRefusal({ touchedModules: coverageModules }) ?? permanentBlockers().map(b => `savestate: ${b}`)[0] ?? null;
     if (early) throw new CaptureRefusal(early);
     return withGameLock(game, async () => {
@@ -305,6 +316,7 @@ export async function saveToSlot(
         const picture = takePicture && await pictureOrNothing(takePicture,
             why => Logger.warn(LogCategory.SYSTEM, `[SAVESTATE] ${name} is saved without a picture: ${why}`));
         const t0 = performance.now();
+        assertCurrent();
         const safe = await halt();
         const haltedAt = performance.now();
         let resumedAt = 0;
@@ -315,7 +327,7 @@ export async function saveToSlot(
         };
         let result;
         try {
-            result = await captureSession(t, known, () => safe.stillReady(), undefined, resume);
+            result = await captureSession(t, known, () => { assertCurrent(); safe.stillReady(); }, undefined, resume);
         } finally {
             resume();
         }
@@ -326,6 +338,7 @@ export async function saveToSlot(
         let chunkBytes = 0;
         for (const [, hash] of result.manifest.chunks) chunkBytes += sizes.get(hash) ?? 0;
         for (const [hash] of result.blobs) chunkBytes += sizes.get(hash) ?? 0;
+        assertCurrent();
         await store.save(name, result.bytes, chunkBytes, picture);
         const t2 = performance.now();
         return {
