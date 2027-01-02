@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test';
+import { deflateRaw } from 'pako';
 import { readXFile } from '../../src/worker/modules/d3dxof/x-file';
 import type { XTemplate } from '../../src/worker/modules/d3dxof/x-templates';
 
@@ -68,6 +69,19 @@ const binary = (bits: '0032' | '0064' = '0032') => {
     return Uint8Array.from(out);
 };
 
+const compress = (bytes: Uint8Array, format: string, chunk: number) => {
+    const body = bytes.subarray(16), out: number[] = [...bytes.subarray(0, 8), ...new TextEncoder().encode(format), ...bytes.subarray(12, 16)];
+    const dword = (v: number) => out.push(v & 255, v >> 8 & 255, v >> 16 & 255, v >>> 24);
+    dword(bytes.length);
+    for (let at = 0; at < body.length; at += chunk) {
+        const part = body.subarray(at, at + chunk);
+        const dictionary = at ? body.subarray(Math.max(0, at - 32768), at) : undefined;
+        const packed = deflateRaw(part, dictionary ? {dictionary} : {});
+        out.push(part.length & 255, part.length >> 8, (packed.length + 2) & 255, (packed.length + 2) >> 8, 0x43, 0x4b, ...packed);
+    }
+    return Uint8Array.from(out);
+};
+
 test('binary files produce the same data objects as the equivalent text file', () => {
     const expected = readXFile(new TextEncoder().encode(text), templates());
     expect(expected.map(o => o.type)).toEqual(['Header', 'Material', 'Frame']);
@@ -78,6 +92,12 @@ test('binary files produce the same data objects as the equivalent text file', (
     expect(mesh.children[0]).toMatchObject({type: 'MeshMaterialList', children: [{reference: 'Red'}]});
     expect(mesh.members.map(m => [m.name, m.size])).toEqual([['nVertices', 4], ['vertices', 48], ['nFaces', 4], ['faces', 32]]);
     expect(expected[1].children[0]).toMatchObject({strings: [{offset: 0, value: 'T1.BMP'}]});
+});
+
+test('MSZIP compressed binary and text files inflate across chunks', () => {
+    const expected = readXFile(new TextEncoder().encode(text), templates());
+    expect(readXFile(compress(binary(), 'bzip', 64), templates())).toEqual(expected);
+    expect(readXFile(compress(new TextEncoder().encode(text), 'tzip', 100), templates())).toEqual(expected);
 });
 
 test('binary templates declared in the file are registered before data objects', () => {
@@ -94,7 +114,7 @@ test('binary templates declared in the file are registered before data objects',
     expect([...extra.data]).toEqual([9, 0, 0, 0]);
 });
 
-test('rejects truncated and mistyped binary data', () => {
+test('rejects truncated, mistyped and oversized binary data', () => {
     const good = binary();
     for (const bytes of [good.subarray(0, good.length - 2), good.subarray(0, 40)])
         expect(() => readXFile(bytes, templates())).toThrow();
@@ -102,6 +122,9 @@ test('rejects truncated and mistyped binary data', () => {
     const push = (...v: number[]) => out.push(...v);
     push(1, 0, 6, 0, 0, 0, ...new TextEncoder().encode('Header'), 10, 0, 7, 0, 3, 0, 0, 0, 0, 0, 128, 63, 0, 0, 128, 63, 0, 0, 128, 63, 11, 0);
     expect(() => readXFile(Uint8Array.from(out), templates())).toThrow();
+    const bad = compress(good, 'bzip', 64);
+    bad[16] = 255; bad[17] = 255; bad[18] = 255; bad[19] = 127;
+    expect(() => readXFile(bad, templates())).toThrow();
 });
 
 test('binary objects and references keep their GUID and raw string bytes', () => {
@@ -114,4 +137,22 @@ test('binary objects and references keep their GUID and raw string bytes', () =>
     expect(texture.id).toEqual(id);
     expect(texture.strings).toEqual([{offset: 0, value: '\u00e4A', bytes: Uint8Array.of(0xe4, 0x41)}]);
     expect(frame.children).toEqual([{reference: '', id}]);
+});
+
+test('rejects broken MSZIP framing and data longer than a declared chunk', () => {
+    const file = compress(binary(), 'bzip', 64);
+    for (const offset of [16, 20, 22, 24]) {
+        const bad = file.slice();
+        bad[offset]--;
+        expect(() => readXFile(bad, templates())).toThrow();
+    }
+    expect(() => readXFile(file.subarray(0, file.length - 1), templates())).toThrow();
+    const short = file.slice();
+    const view = new DataView(short.buffer);
+    view.setUint32(16, view.getUint32(16, true) - 1, true);
+    short[20]--;
+    expect(() => readXFile(short, templates())).toThrow("exceeds declared size");
+    const framed = new Uint8Array(file.length + 3);
+    framed.set(file, 3);
+    expect(readXFile(framed.subarray(3), templates())).toEqual(readXFile(binary(), templates()));
 });
