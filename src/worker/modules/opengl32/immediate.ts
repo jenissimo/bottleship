@@ -15,11 +15,12 @@ import {
 } from "./context";
 import {
     GL_TRIANGLES, GL_TRIANGLE_STRIP, GL_TRIANGLE_FAN, GL_QUADS, GL_QUAD_STRIP,
-    GL_POLYGON, GL_POINTS, GL_LINES, GL_LINE_STRIP, GL_LINE_LOOP,
+    GL_FILL, GL_POLYGON, GL_POINTS, GL_LINES, GL_LINE_STRIP, GL_LINE_LOOP,
     GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_POLYGON_OFFSET_FILL,
     GL_LIGHTING, GL_STENCIL_TEST, GL_RENDER, GL_SELECT, GL_FOG,
 } from "./constants";
 import { bitsToF32, bitsToF64 } from "./by-value";
+import { expandWide } from "./wide-primitives";
 import { selectDraw } from "./selection";
 import { isStippled, STIPPLE_ROWS, writeStippleRows } from "./polygon-stipple";
 import { transformTextureCoordinates } from "./texture-coordinates";
@@ -477,6 +478,26 @@ export function emitArenaDraw(
     applyLightingFlat(ctx, arena.data, base, count, mode, ctx.immediateFlatCount > 0);
     if (!preTransformed) transformFlatVerts(ctx, arena.data, base, count);
 
+    publish(ctx, mode, base, count, capture);
+}
+
+// The generated triangles cover a point or a line. Polygon state does not apply.
+const rasterState: DrawChange = (_ctx, i32, f32, i, f) => {
+    i32[i + CI_FLAGS] &= ~DF_CULL;
+    i32[i + CI_POLYGON_MODE] = GL_FILL;
+    f32[f + CF_POLYGON_OFFSET_FACTOR] = 0;
+    f32[f + CF_POLYGON_OFFSET_UNITS] = 0;
+};
+
+function publish(ctx: OpenGLContext, mode: number, base: number, count: number, capture?: GLDrawEmissionCapture): void {
+    if (mode < GL_TRIANGLES && (mode === GL_POINTS ? ctx.pointSize : ctx.lineWidth) > 1) {
+        const { vertArena: arena } = ctx;
+        const first = arena.used;
+        expandWide(ctx, mode, base, count);
+        const corners = (arena.used - first) / VERT_FLOATS;
+        if (corners) pushGLDrawCommand(ctx, GL_TRIANGLES, first, corners, capture, rasterState);
+        return;
+    }
     pushGLDrawCommand(ctx, mode, base, count, capture);
 }
 
@@ -506,7 +527,7 @@ export function emitDrawCommandFromPrebaked(
     applyLightingFlat(ctx, arena.data, base, count, mode, ctx.immediateFlatCount > 0);
     transformFlatVerts(ctx, arena.data, base, count);
 
-    pushGLDrawCommand(ctx, mode, base, count, capture);
+    publish(ctx, mode, base, count, capture);
 }
 
 export function createImmediateExports(ctx: OpenGLContext): Record<string, ThunkImplementation> {

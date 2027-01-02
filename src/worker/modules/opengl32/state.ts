@@ -440,8 +440,20 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
         },
 
         // Line width / Point size
-        glLineWidth: (_c, _m, args) => { ctx.lineWidth = bitsToF32(args[0]); return 0; },
-        glPointSize: (_c, _m, args) => { ctx.pointSize = bitsToF32(args[0]); return 0; },
+        glLineWidth: (_c, _m, args) => {
+            if (!outsidePrimitive()) return 0;
+            const size = bitsToF32(args[0]);
+            if (!(size > 0)) return fail(ctx, GL_INVALID_VALUE);
+            ctx.lineWidth = size;
+            return 0;
+        },
+        glPointSize: (_c, _m, args) => {
+            if (!outsidePrimitive()) return 0;
+            const size = bitsToF32(args[0]);
+            if (!(size > 0)) return fail(ctx, GL_INVALID_VALUE);
+            ctx.pointSize = size;
+            return 0;
+        },
 
         // Fog
         glFogf: (_c, _m, args) => setFog(args[0] >>> 0, bitsToF32(args[1])),
