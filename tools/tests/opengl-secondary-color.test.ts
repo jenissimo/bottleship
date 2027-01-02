@@ -17,7 +17,7 @@ interface ExecutorProbe {
 }
 function executor(): ExecutorProbe {
     return Object.assign(Object.create(OpenGLBackendExecutor.prototype), {
-        vertexScratch: new Float32Array(0), vertexStaging: new Float32Array(0), vertexUploadCursor: 0, expandScratch: new Float32Array(0), pipelineCache: new Map(), otherModules: { get: (_name: string, make: () => unknown) => make() },
+        vertexScratch: new Float32Array(0), expandScratch: new Float32Array(0), pipelineCache: new Map(), otherModules: { get: (_name: string, make: () => unknown) => make() },
     }) as ExecutorProbe;
 }
 function vertex(arena: Float32Array, index: number, secondary: number[]) {
