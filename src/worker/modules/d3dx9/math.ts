@@ -201,7 +201,7 @@ export function createMathExports(): Record<string, ThunkImplementation> {
         return writeMatrix(pOut, m) ? pOut : 0;
     };
 
-    exports['D3DXMatrixPerspectiveFovLH'] = (_ctx, _mem, args) => {
+    const perspectiveFov = (args: number[], direction: number): number => {
         const pOut = args[0] >>> 0;
         const fovy = u32AsFloat(args[1]);
         const aspect = u32AsFloat(args[2]);
@@ -212,22 +212,26 @@ export function createMathExports(): Record<string, ThunkImplementation> {
         const m = new Float32Array(16);
         m[0] = xScale;
         m[5] = yScale;
-        m[10] = zf / (zf - zn);
-        m[11] = 1;
+        m[10] = direction * zf / (zf - zn);
+        m[11] = direction;
         m[14] = (-zn * zf) / (zf - zn);
         return writeMatrix(pOut, m) ? pOut : 0;
     };
 
-    exports['D3DXMatrixLookAtLH'] = (_ctx, _mem, args) => {
+    exports['D3DXMatrixPerspectiveFovLH'] = (_ctx, _mem, args) => perspectiveFov(args, 1);
+    exports['D3DXMatrixPerspectiveFovRH'] = (_ctx, _mem, args) => perspectiveFov(args, -1);
+
+    const lookAt = (args: number[], rightHanded: boolean): number => {
         const pOut = args[0] >>> 0;
         const eye = readVec3(args[1] >>> 0);
         const at = readVec3(args[2] >>> 0);
         const up = readVec3(args[3] >>> 0);
         if (!eye || !at || !up) return 0;
 
-        let zx = eye[0] - at[0];
-        let zy = eye[1] - at[1];
-        let zz = eye[2] - at[2];
+        const sign = rightHanded ? 1 : -1;
+        let zx = sign * (eye[0] - at[0]);
+        let zy = sign * (eye[1] - at[1]);
+        let zz = sign * (eye[2] - at[2]);
         let len = Math.hypot(zx, zy, zz);
         if (len === 0) return 0;
         zx /= len; zy /= len; zz /= len;
@@ -254,6 +258,33 @@ export function createMathExports(): Record<string, ThunkImplementation> {
         ]);
         return writeMatrix(pOut, m) ? pOut : 0;
     };
+
+    exports['D3DXMatrixLookAtLH'] = (_ctx, _mem, args) => lookAt(args, false);
+    exports['D3DXMatrixLookAtRH'] = (_ctx, _mem, args) => lookAt(args, true);
+
+    const orthoOffCenter = (pOut: number, l: number, r: number, b: number, t: number, zn: number, zf: number, rightHanded: boolean): number => {
+        const m = new Float32Array(16);
+        m[0] = 2 / (r - l);
+        m[5] = 2 / (t - b);
+        m[10] = (rightHanded ? 1 : -1) / (zn - zf);
+        m[12] = (l + r) / (l - r);
+        m[13] = (t + b) / (b - t);
+        m[14] = zn / (zn - zf);
+        m[15] = 1;
+        return writeMatrix(pOut, m) ? pOut : 0;
+    };
+    exports['D3DXMatrixOrthoLH'] = (_ctx, _mem, args) => {
+        const w = u32AsFloat(args[1]), h = u32AsFloat(args[2]);
+        return orthoOffCenter(args[0] >>> 0, -w / 2, w / 2, -h / 2, h / 2, u32AsFloat(args[3]), u32AsFloat(args[4]), false);
+    };
+    exports['D3DXMatrixOrthoRH'] = (_ctx, _mem, args) => {
+        const w = u32AsFloat(args[1]), h = u32AsFloat(args[2]);
+        return orthoOffCenter(args[0] >>> 0, -w / 2, w / 2, -h / 2, h / 2, u32AsFloat(args[3]), u32AsFloat(args[4]), true);
+    };
+    exports['D3DXMatrixOrthoOffCenterLH'] = (_ctx, _mem, args) => orthoOffCenter(args[0] >>> 0,
+        u32AsFloat(args[1]), u32AsFloat(args[2]), u32AsFloat(args[3]), u32AsFloat(args[4]), u32AsFloat(args[5]), u32AsFloat(args[6]), false);
+    exports['D3DXMatrixOrthoOffCenterRH'] = (_ctx, _mem, args) => orthoOffCenter(args[0] >>> 0,
+        u32AsFloat(args[1]), u32AsFloat(args[2]), u32AsFloat(args[3]), u32AsFloat(args[4]), u32AsFloat(args[5]), u32AsFloat(args[6]), true);
 
     /**
      * Catmull-Rom spline through V1..V2 with V0/V3 as the outer control points, exactly as
