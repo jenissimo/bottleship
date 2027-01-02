@@ -277,19 +277,16 @@ export function transformFlatVerts(ctx: OpenGLContext, buf: Float32Array, offset
     }
 
     const fog = ctx.enableFlags.has(GL_FOG);
-    // The compiler cannot keep the elements of the matrices itself: the vertices may lie in the same memory.
-    const m0 = m[0], m1 = m[1], m2 = m[2], m3 = m[3], m4 = m[4], m5 = m[5], m6 = m[6], m7 = m[7];
-    const m8 = m[8], m9 = m[9], m10 = m[10], m11 = m[11], m12 = m[12], m13 = m[13], m14 = m[14], m15 = m[15];
-    const f0 = mv[2], f1 = mv[6], f2 = mv[10], f3 = mv[14];
     // Output clip-space coordinates directly — GPU handles perspective divide,
     // near/far plane clipping, and viewport transform via setViewport().
-    for (let b = offset, end = offset + count * VERT_FLOATS; b < end; b += VERT_FLOATS) {
+    for (let i = 0; i < count; i++) {
+        const b = offset + i * VERT_FLOATS;
         const x = buf[b], y = buf[b+1], z = buf[b+2], w = buf[b+3];
-        if (fog) buf[b + VERT_FOG_DIST] = Math.abs(f0*x + f1*y + f2*z + f3*w);
-        buf[b]   = m0*x + m4*y + m8*z  + m12*w;  // clip.x
-        buf[b+1] = m1*x + m5*y + m9*z  + m13*w;  // clip.y
-        buf[b+2] = m2*x + m6*y + m10*z + m14*w;  // clip.z
-        buf[b+3] = m3*x + m7*y + m11*z + m15*w;  // clip.w
+        if (fog) buf[b + VERT_FOG_DIST] = Math.abs(mv[2]*x + mv[6]*y + mv[10]*z + mv[14]*w);
+        buf[b]   = m[0]*x + m[4]*y + m[8]*z  + m[12]*w;  // clip.x
+        buf[b+1] = m[1]*x + m[5]*y + m[9]*z  + m[13]*w;  // clip.y
+        buf[b+2] = m[2]*x + m[6]*y + m[10]*z + m[14]*w;  // clip.z
+        buf[b+3] = m[3]*x + m[7]*y + m[11]*z + m[15]*w;  // clip.w
     }
 }
 
@@ -485,7 +482,7 @@ function emitAssembled(ctx: OpenGLContext, mode: number, src: Float32Array, srcC
 }
 
 /** Draws the open primitive. `same` and the result are records as pushGLDrawCommand has them. */
-export function endPrimitive(ctx: OpenGLContext, same = -1): number {
+export function endPrimitive(ctx: OpenGLContext, same?: number): number {
     if (!ctx.immediateMode) {
         ctx.error = GL_INVALID_OPERATION;
         return -1;
@@ -497,7 +494,7 @@ export function endPrimitive(ctx: OpenGLContext, same = -1): number {
     if (immediateProgram) drawVertices(ctx, immediateProgram, mode, wideVertices(vertices).words, count);
     else if (ctx.renderMode === GL_SELECT) selectDraw(ctx, mode, vertices, 0, count);
     // The vertices are finished before a strip or a polygon takes them apart: there are fewer. Light needs the triangles.
-    else if (assembledVertCount(mode, count) > count && !ctx.enableFlags.has(GL_LIGHTING) && !isCaptureArmed()) {
+    else if (same !== undefined && assembledVertCount(mode, count) > count && !ctx.enableFlags.has(GL_LIGHTING) && !isCaptureArmed()) {
         finishVertices(ctx, mode, vertices, 0, count, Finished.NOTHING);
         record = emitAssembled(ctx, mode, vertices, count, Finished.ALL, same);
     } else record = emitAssembled(ctx, mode, vertices, count, Finished.NOTHING, same);
@@ -1262,7 +1259,7 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
         }, RunOp.COLOR3F);
 
     // --- glColor3ub (r, g, b) — like glColor4ub below ---
-    reg('glColor3ub', 3,
+    if (runs) reg('glColor3ub', 3,
         (m32, p) => [m32[p >> 2], m32[(p + 4) >> 2], m32[(p + 8) >> 2]],
         (_mem8, mem32, ptr) => {
             ctx.currentColor[0] = (mem32[ptr >> 2] & 0xFF) / 255;

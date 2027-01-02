@@ -47,6 +47,7 @@ export function glRing(useRun: boolean): GLRing {
     };
     const d = new ThunkDispatcher({ add_listener: () => { } } as any, generator as any) as any;
     d.cachedMem8 = mem;
+    d.wbufDrainCount = 5;
     d.cachedDataView = new DataView(mem.buffer);
     d.cachedMem32 = m32;
     d.cachedWasmBuffer = mem.buffer;

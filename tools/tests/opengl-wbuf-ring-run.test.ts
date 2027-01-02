@@ -25,7 +25,6 @@ function snapshot(r: GLRing) {
         cull: c.enableFlags.has(0x0B44),
         draws: c.frameSnapshot.drawCalls,
         foreign: r.foreign,
-        hits: r.hits(),
     };
 }
 
@@ -33,11 +32,18 @@ function play(useRun: boolean, steps: Step[][], before?: (r: GLRing) => void) {
     const r = glRing(useRun);
     r.ctx.renderMode = 0x1C00;
     before?.(r);
+    let direct = 0;
     for (const batch of steps) {
-        for (const [name, ...args] of batch) r.put(name, ...args);
+        for (const [name, ...args] of batch) {
+            if (!useRun && name === "glColor3ub") {
+                r.drain();
+                r.gl.glColor3ub({} as any, r.mem, args);
+                direct++;
+            } else r.put(name, ...args);
+        }
         r.drain();
     }
-    expect(r.hits()).toBe(steps.reduce((count, batch) => count + batch.length, 0));
+    expect(r.hits()).toBe(steps.reduce((count, batch) => count + batch.length, 0) - direct);
     return snapshot(r);
 }
 
@@ -140,4 +146,22 @@ test("primitives without a change of state between them are one draw, and a chan
     const a = play(true, [[...triangle, ...triangle, ...triangle, ["glEnable", 0x0B44], ...triangle, ...line, ...line]]);
     expect(a.types.length).toBe(4);
     expect(a.draws).toBe(4);
+});
+
+test("glColor3ub stays a direct call by default", () => {
+    expect(() => glRing(false).put("glColor3ub", 1, 2, 3)).toThrow("not on the ring");
+});
+
+test("only a ring run transforms the input of an expanding strip in place", () => {
+    for (const enabled of [false, true]) {
+        const r = glRing(enabled);
+        r.put("glTranslatef", fbits(2), 0, 0);
+        r.put("glBegin", 5);
+        for (let k = 0; k < 4; k++) r.put("glVertex2f", fbits(k), 0);
+        r.put("glEnd");
+        r.drain();
+        expect(r.hits()).toBe(7);
+        expect(r.ctx.vertArena.data[0]).toBe(2);
+        expect(r.ctx.immediateFlatBuf[0]).toBe(enabled ? 2 : 0);
+    }
 });

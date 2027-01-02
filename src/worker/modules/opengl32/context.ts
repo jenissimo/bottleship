@@ -1013,15 +1013,15 @@ export function mat4Identity(out: Float32Array): void {
 }
 
 export function mat4Multiply(out: Float32Array, a: Float32Array, b: Float32Array): void {
-    // Column-major: out = a * b. Every primitive takes one, so the loops over rows and terms are written out.
-    const a0 = a[0], a1 = a[1], a2 = a[2], a3 = a[3], a4 = a[4], a5 = a[5], a6 = a[6], a7 = a[7];
-    const a8 = a[8], a9 = a[9], a10 = a[10], a11 = a[11], a12 = a[12], a13 = a[13], a14 = a[14], a15 = a[15];
-    for (let c = 0; c < 16; c += 4) {
-        const b0 = b[c], b1 = b[c + 1], b2 = b[c + 2], b3 = b[c + 3];
-        out[c] = a0 * b0 + a4 * b1 + a8 * b2 + a12 * b3;
-        out[c + 1] = a1 * b0 + a5 * b1 + a9 * b2 + a13 * b3;
-        out[c + 2] = a2 * b0 + a6 * b1 + a10 * b2 + a14 * b3;
-        out[c + 3] = a3 * b0 + a7 * b1 + a11 * b2 + a15 * b3;
+    // Column-major: out = a * b
+    for (let col = 0; col < 4; col++) {
+        for (let row = 0; row < 4; row++) {
+            let sum = 0;
+            for (let k = 0; k < 4; k++) {
+                sum += a[k * 4 + row] * b[col * 4 + k];
+            }
+            out[col * 4 + row] = sum;
+        }
     }
 }
 
