@@ -346,6 +346,8 @@ export interface HookedFunctionMatch {
     address: number;
     /** The prologue length in this build, where it is not the declared one. */
     prologueLen?: number;
+    /** The entry filter for this copy, where it needs what the resolver found. */
+    entryFilter?: HookedFunction['entryFilter'];
 }
 
 export interface LibMatch {

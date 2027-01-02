@@ -338,6 +338,7 @@ fn ascii_lower(ch: u32) -> u32 {
 // Existing RTTI algorithm with the caller's guarded memory context.
 mod heap_slab;
 mod inflate_fast;
+mod opcode_tree;
 #[path = "reused/hypercall_rtti.rs"]
 mod rtti;
 mod crt_files;
@@ -1307,6 +1308,7 @@ unsafe fn handle(guest: Guest, page: u32, id: u8) -> Option<u32> {
         120 => (u32_at(page + OFF_HC_HAS_RUNNABLE_PEERS) == 0).then_some(0),
         132 => eagl_token::dispatch(guest, page),
         135 => inflate_fast::run(guest),
+        136 => opcode_tree::run(guest),
         _ => None,
     }
 }
@@ -1320,7 +1322,7 @@ pub extern "C" fn abi_version() -> u32 {
 
 #[no_mangle]
 pub extern "C" fn supports_handler(id: u32) -> u32 {
-    matches!(id, 1 | 3..=45 | 51..=68 | 70..=120 | 128..=132 | 135) as u32
+    matches!(id, 1 | 3..=45 | 51..=68 | 70..=120 | 128..=132 | 135 | 136) as u32
 }
 
 #[no_mangle]
