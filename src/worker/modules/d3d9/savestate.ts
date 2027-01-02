@@ -910,6 +910,7 @@ export function registerD3D9Participant(): () => void {
             12: { schemaHash: "cdc93ba7651f3f71", migrate: (saved) => saved },
             // v14 classified which stages the stage window covers, which is derived.
             13: { schemaHash: "765a1f6ab47373b0", migrate: (saved) => saved },
+            14: { schemaHash: "a977b3cf76fbc453", migrate: (saved) => saved },
         },
         prepare: () => prepareD3D9(),
         verify: (saved, blob) => verifyD3D9(saved as unknown as D3D9SavedState, blob),
