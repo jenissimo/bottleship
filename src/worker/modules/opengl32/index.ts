@@ -165,12 +165,12 @@ export class OpenGL32 implements IModule {
         // Register Tier-0 write-buffer stubs for high-frequency immediate-mode functions.
         // Stubs may not exist yet (PE loading is deferred); registerWriteBufferGLFunctions
         // uses the pending-registration mechanism and will be applied at applyPendingRegistrations().
-        registerWriteBufferGLFunctions(process.dispatcher, this.context);
+        const runs = registerWriteBufferGLFunctions(process.dispatcher, this.context);
 
         // State / bind / array-pointer entrypoints drain through the table above, so this
         // must run AFTER the display-list wrapper has replaced every entry.
         // The ring cannot wait for pixels on their way into a buffer; it binds the buffer, and the draws wait.
-        registerWriteBufferGLStateFunctions(process.dispatcher, { ...this.exports, glBindBuffer: objectExports.glBindBuffer });
+        registerWriteBufferGLStateFunctions(process.dispatcher, { ...this.exports, glBindBuffer: objectExports.glBindBuffer }, runs);
         registerFastDraws(process.dispatcher, this.exports, this.context);
     }
 

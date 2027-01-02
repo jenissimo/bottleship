@@ -27,13 +27,15 @@ import { TextureTarget } from "./texture-object";
 import { Logger, LogCategory } from "../../core/logger";
 import { fillInherited, guestViews } from "./client-arrays";
 import { coverageOf, isCulled, isNowhere, OUTPUT_BITS, writtenComponents } from "./draw-target";
-import { captureGLDrawEmissionIfArmed, type GLDrawEmissionCapture } from "./frame-capture";
+import { captureGLDrawEmissionIfArmed, isCaptureArmed, type GLDrawEmissionCapture } from "./frame-capture";
 import { useDrawTarget } from "./framebuffers";
 import { afterImmediateMaterialChange, applyLightingFlat, beforeImmediateMaterialChange, immediateMaterialIndex, resetImmediateMaterials } from "./lighting";
 import { hasOwnProgram, programInUse } from "./assembly-programs";
 import { AttributeClass, fail } from "./objects";
 import { drawVertices, feedOf, FLAT_PLACES, type ProgramFeed } from "./program-draw";
 import { writeCurrent, type VertexWords } from "./vertex-streams";
+import { bindWriteBufRun } from "../../core/thunking/wbuf-run";
+import { ImmediateRun, RunOp } from "./ring-run";
 
 // Module-level scratch buffers — zero allocations on hot paths
 /** @transient(matrix product scratch, written before every read) */
@@ -91,12 +93,16 @@ function feedInUse(ctx: OpenGLContext): ProgramFeed | null | undefined {
     return immediateMaterialIndex(ctx) === 0 || hasOwnProgram(ctx) ? feedOf(executable) : null;
 }
 
-function beginPrimitive(ctx: OpenGLContext, mode: number): void {
+/** `sameState`: since a primitive of the fixed functions ended, only values of vertices changed. */
+export function beginPrimitive(ctx: OpenGLContext, mode: number, sameState = false): void {
     if (ctx.immediateMode) { fail(ctx, GL_INVALID_OPERATION); return; }
     if (mode > GL_POLYGON) { fail(ctx, GL_INVALID_ENUM); return; }
-    resetImmediateMaterials(ctx);
-    const feed = feedInUse(ctx);
-    if (feed === undefined) return;
+    let feed: ProgramFeed | null | undefined = null;
+    if (!sameState) {
+        resetImmediateMaterials(ctx);
+        feed = feedInUse(ctx);
+        if (feed === undefined) return;
+    }
     ctx.immediateMode = true;
     ctx.immediateProgram = feed;
     ctx.immediatePrimMode = mode;
@@ -249,10 +255,11 @@ export function assembleFlatVerts(
 /** @transient(diagnostic counter that limits log output) */
 let transformDiagCount = 0;
 
-export function transformFlatVerts(ctx: OpenGLContext, buf: Float32Array, offset: number, count: number): void {
+/** `sameMatrices`: no matrix changed since the last call. */
+export function transformFlatVerts(ctx: OpenGLContext, buf: Float32Array, offset: number, count: number, sameMatrices = false): void {
     const mv = ctx.modelviewStack.stack[ctx.modelviewStack.top];
     const proj = ctx.projectionStack.stack[ctx.projectionStack.top];
-    mat4Multiply(_mvpScratch, proj, mv);
+    if (!sameMatrices) mat4Multiply(_mvpScratch, proj, mv);
     const m = _mvpScratch;
 
     if (transformDiagCount < 2 && count > 0) {
@@ -305,6 +312,12 @@ function mergePrimStride(mode: number): number {
     return 3; // every triangle-ish mode has been expanded to a triangle list
 }
 
+/** Whether the vertices of the draw at p end with a whole primitive where new ones begin. */
+function continues(i32: Int32Array, p: number, mode: number, vertOffset: number): boolean {
+    const count = i32[p + CI_VERT_COUNT];
+    return i32[p + CI_VERT_OFFSET] + count * VERT_FLOATS === vertOffset && count % mergePrimStride(mode) === 0;
+}
+
 /** True when two DRAW records differ only in their vertex range. */
 function drawStateEqual(i32: Int32Array, f32: Float32Array, a: number, b: number): boolean {
     const ai = a * CMD_I32, bi = b * CMD_I32;
@@ -333,14 +346,24 @@ function keepStipple(ctx: OpenGLContext): void {
     arena.used += vertices * VERT_FLOATS;
 }
 
-function pushGLDrawCommand(ctx: OpenGLContext, mode: number, vertOffset: number, vertCount: number, capture?: GLDrawEmissionCapture, change?: DrawChange): void {
+function pushGLDrawCommand(ctx: OpenGLContext, mode: number, vertOffset: number, vertCount: number, capture?: GLDrawEmissionCapture, change?: DrawChange, same = -1): number {
+    // `same` is the record of a draw since which no state changed, so only the vertices have to fit.
+    if (same >= 0 && same === ctx.commands.count - 1 && isMergeableMode(mode)) {
+        const { i32 } = ctx.commands, p = same * CMD_I32;
+        if (i32[p + CI_MODE] === mode && continues(i32, p, mode, vertOffset)) {
+            i32[p + CI_VERT_COUNT] += vertCount;
+            ctx.frameSnapshot.vertexCount += vertCount;
+            if (capture) capture.commandIndex = same;
+            return same;
+        }
+    }
     // GL_SELECT and GL_FEEDBACK do not touch the framebuffer (GL 1.3 §5.2). A picking
     // pass re-renders the whole scene, so rasterizing it would overwrite the frame the
     // guest just presented.
-    if (ctx.renderMode !== GL_RENDER) return;
+    if (ctx.renderMode !== GL_RENDER) return -1;
     const target = useDrawTarget(ctx);
     // Images and bitmaps, which change the record, have no faces.
-    if (!target || isNowhere(target) || (!change && isCulled(ctx, mode))) return;
+    if (!target || isNowhere(target) || (!change && isCulled(ctx, mode))) return -1;
 
     const unit0 = ctx.textureUnits[0];
     const unit1 = ctx.textureUnits[1];
@@ -424,33 +447,66 @@ function pushGLDrawCommand(ctx: OpenGLContext, mode: number, vertOffset: number,
     // exactly where ours begin — the concatenated range is the same draw.
     if (idx > 0 && isMergeableMode(mode) && stream.typeAt(idx - 1) === GLDrawCommandType.DRAW && !stream.textureChanges.changedAt(idx)) {
         const p = (idx - 1) * CMD_I32;
-        if (I[p + CI_VERT_OFFSET] + I[p + CI_VERT_COUNT] * VERT_FLOATS === vertOffset &&
-            I[p + CI_VERT_COUNT] % mergePrimStride(mode) === 0 &&
-            drawStateEqual(I, F, idx - 1, idx)) {
+        if (continues(I, p, mode, vertOffset) && drawStateEqual(I, F, idx - 1, idx)) {
             I[p + CI_VERT_COUNT] += vertCount;
             stream.pop();
             if (capture) capture.commandIndex = idx - 1;
-            return;
+            return idx - 1;
         }
     }
 
     if (capture) capture.commandIndex = idx;
     ctx.frameSnapshot.drawCalls++;
+    return idx;
 }
 
 export function emitDrawCommandFlat(
     ctx: OpenGLContext, mode: number, src: Float32Array, srcCount: number, preTransformed = false,
 ): void {
     if (ctx.renderMode === GL_SELECT) { selectDraw(ctx, mode, src, 0, srcCount); return; }
+    emitAssembled(ctx, mode, src, srcCount, preTransformed ? Finished.POSITIONS : Finished.NOTHING);
+}
+
+/** What the vertices of a draw have already: clip coordinates, or everything that depends on the state. */
+const enum Finished { NOTHING, POSITIONS, ALL }
+
+function emitAssembled(ctx: OpenGLContext, mode: number, src: Float32Array, srcCount: number, finished: Finished, same = -1): number {
     const expected = assembledVertCount(mode, srcCount);
-    if (expected === 0) return;
+    if (expected === 0) return -1;
 
     const arena = ctx.vertArena;
     arena.reserve(expected);
     const base = arena.used;
     const asmCount = assembleFlatVerts(src, srcCount, mode, arena.data, base);
-    if (asmCount === 0) return;
-    emitArenaDraw(ctx, mode, base, asmCount, preTransformed);
+    return asmCount === 0 ? -1 : publish(ctx, mode, base, asmCount, finished, same);
+}
+
+/** Draws the open primitive. `same` and the result are records as pushGLDrawCommand has them. */
+export function endPrimitive(ctx: OpenGLContext, same?: number): number {
+    if (!ctx.immediateMode) {
+        ctx.error = GL_INVALID_OPERATION;
+        return -1;
+    }
+    const { immediateProgram, immediatePrimMode: mode, immediateFlatBuf: vertices, immediateFlatCount: count } = ctx;
+    let record = -1;
+    ctx.immediateMode = false;
+    ctx.immediateProgram = null;
+    if (immediateProgram) drawVertices(ctx, immediateProgram, mode, wideVertices(vertices).words, count);
+    else if (ctx.renderMode === GL_SELECT) selectDraw(ctx, mode, vertices, 0, count);
+    // The vertices are finished before a strip or a polygon takes them apart: there are fewer. Light needs the triangles.
+    else if (same !== undefined && assembledVertCount(mode, count) > count && !ctx.enableFlags.has(GL_LIGHTING) && !isCaptureArmed()) {
+        finishVertices(ctx, mode, vertices, 0, count, Finished.NOTHING);
+        record = emitAssembled(ctx, mode, vertices, count, Finished.ALL, same);
+    } else record = emitAssembled(ctx, mode, vertices, count, Finished.NOTHING, same);
+    ctx.immediateFlatCount = 0;
+    resetImmediateMaterials(ctx);
+    return record;
+}
+
+function finishVertices(ctx: OpenGLContext, mode: number, vertices: Float32Array, base: number, count: number, finished: Finished, sameMatrices = false): void {
+    transformTextureCoordinates(ctx, vertices, base, count);
+    applyLightingFlat(ctx, vertices, base, count, mode, ctx.immediateFlatCount > 0);
+    if (finished === Finished.NOTHING) transformFlatVerts(ctx, vertices, base, count, sameMatrices);
 }
 
 /** Reserve room for `vertCount` vertices in the frame arena and return the float offset
@@ -469,15 +525,15 @@ export function emitArenaDraw(
 ): void {
     if (count === 0) return;
     if (ctx.renderMode === GL_SELECT) { selectDraw(ctx, mode, ctx.vertArena.data, base, count); return; }
-    const arena = ctx.vertArena;
+    publish(ctx, mode, base, count, preTransformed ? Finished.POSITIONS : Finished.NOTHING);
+}
+
+function publish(ctx: OpenGLContext, mode: number, base: number, count: number, finished: Finished, same = -1): number {
+    const { vertArena: arena } = ctx;
     arena.used = base + count * VERT_FLOATS;
     const capture = captureGLDrawEmissionIfArmed(ctx, base, count);
-
-    transformTextureCoordinates(ctx, arena.data, base, count);
-    applyLightingFlat(ctx, arena.data, base, count, mode, ctx.immediateFlatCount > 0);
-    if (!preTransformed) transformFlatVerts(ctx, arena.data, base, count);
-
-    pushGLDrawCommand(ctx, mode, base, count, capture);
+    if (finished !== Finished.ALL) finishVertices(ctx, mode, arena.data, base, count, finished, same >= 0);
+    return pushGLDrawCommand(ctx, mode, base, count, capture, undefined, same);
 }
 
 /** Publishes triangles whose vertices have everything already: clip coordinates, colours and the coordinates of both units. */
@@ -517,20 +573,7 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         return 0;
     };
 
-    exports['glEnd'] = (): number => {
-        if (!ctx.immediateMode) {
-            ctx.error = GL_INVALID_OPERATION;
-            return 0;
-        }
-        const { immediateProgram, immediatePrimMode, immediateFlatBuf, immediateFlatCount } = ctx;
-        ctx.immediateMode = false;
-        ctx.immediateProgram = null;
-        if (immediateProgram) drawVertices(ctx, immediateProgram, immediatePrimMode, wideVertices(immediateFlatBuf).words, immediateFlatCount);
-        else emitDrawCommandFlat(ctx, immediatePrimMode, immediateFlatBuf, immediateFlatCount);
-        ctx.immediateFlatCount = 0;
-        resetImmediateMaterials(ctx);
-        return 0;
-    };
+    exports['glEnd'] = (): number => { endPrimitive(ctx); return 0; };
 
     // glVertex variants
     exports['glVertex2f'] = (_c, _m, args): number => {
@@ -1033,8 +1076,10 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
  * args are recorded into compilingCommands and execution is skipped.  During
  * GL_COMPILE_AND_EXECUTE they are recorded AND executed.
  */
-export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLContext): void {
-    if (typeof dispatcher.registerWriteBufferFunction !== 'function') return;
+/** Returns what reads runs of these calls. */
+export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLContext): ImmediateRun | null {
+    if (typeof dispatcher.registerWriteBufferFunction !== 'function') return null;
+    const runs = (globalThis as { __glRingRun?: boolean }).__glRingRun === true ? new ImmediateRun(ctx) : null;
 
     // GL_COMPILE = 0x1300.  Inline the constant to avoid an extra import at hot-path drain time.
     const _GL_COMPILE = 0x1300;
@@ -1043,7 +1088,7 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
     // `readArgs` extracts the arg array from the ring buffer (same values the normal thunk
     // would pass in `args[]`).  When compiling a list we push {fn, args} and optionally
     // skip execution (GL_COMPILE).
-    const reg = (name: string, argCount: number, readArgs: (mem32: Uint32Array, ptr: number) => number[], handler: WriteBufHandler) => {
+    const reg = (name: string, argCount: number, readArgs: (mem32: Uint32Array, ptr: number) => number[], handler: WriteBufHandler, op?: RunOp) => {
         const wrapped: WriteBufHandler = (mem8, mem32, ptr) => {
             if (ctx.compilingList !== null) {
                 ctx.compilingCommands.push({ fn: name, args: readArgs(mem32, ptr) });
@@ -1051,6 +1096,7 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
             }
             handler(mem8, mem32, ptr);
         };
+        if (runs && op) bindWriteBufRun(wrapped, runs, op);
         dispatcher.registerWriteBufferFunction('opengl32', name, argCount, wrapped, true /* stdcall */);
     };
 
@@ -1063,7 +1109,7 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
     // lists.ts replay for *fv variants treats args[0] as a pointer — using the scalar
     // name ensures the replay switch-case interprets the args as float bits correctly.
     if (typeof dispatcher.registerPtrDerefWriteBufferFunction === 'function') {
-        const regPd = (name: string, scalarName: string, floatCount: number, readArgs: (mem32: Uint32Array, ptr: number) => number[], handler: WriteBufHandler) => {
+        const regPd = (name: string, scalarName: string, floatCount: number, readArgs: (mem32: Uint32Array, ptr: number) => number[], handler: WriteBufHandler, op?: RunOp) => {
             const wrapped: WriteBufHandler = (mem8, mem32, ptr) => {
                 if (ctx.compilingList !== null) {
                     ctx.compilingCommands.push({ fn: scalarName, args: readArgs(mem32, ptr) });
@@ -1071,6 +1117,7 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
                 }
                 handler(mem8, mem32, ptr);
             };
+            if (runs && op) bindWriteBufRun(wrapped, runs, op);
             dispatcher.registerPtrDerefWriteBufferFunction('opengl32', name, floatCount, wrapped, true /* stdcall */);
         };
 
@@ -1083,7 +1130,7 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
                     bitsToF32(mem32[(ptr + 4) >> 2]),
                     bitsToF32(mem32[(ptr + 8) >> 2]),
                     1);
-            });
+            }, RunOp.VERTEX3);
 
         // glNormal3fv(const GLfloat *v) — ring contains 3 float bits, record as glNormal3f
         regPd('glNormal3fv', 'glNormal3f', 3,
@@ -1092,7 +1139,7 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
                 ctx.currentNormal[0] = bitsToF32(mem32[ptr >> 2]);
                 ctx.currentNormal[1] = bitsToF32(mem32[(ptr + 4) >> 2]);
                 ctx.currentNormal[2] = bitsToF32(mem32[(ptr + 8) >> 2]);
-            });
+            }, RunOp.NORMAL3);
 
         if ((globalThis as { __noGlColorPtrDerefWbuf?: boolean }).__noGlColorPtrDerefWbuf !== true) {
         // glColor4ubv(const GLubyte *v) — ring contains the 4 bytes as one dword (r in the low
@@ -1106,7 +1153,7 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
                 ctx.currentColor[2] = ((c >>> 16) & 0xFF) / 255;
                 ctx.currentColor[3] = (c >>> 24) / 255;
                 applyColorMaterial(ctx);
-            });
+            }, RunOp.COLOR4UBV);
 
         // glColor4fv(const GLfloat *v) — ring contains 4 float bits, record as glColor4f
         regPd('glColor4fv', 'glColor4f', 4,
@@ -1117,7 +1164,7 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
                 ctx.currentColor[2] = bitsToF32(mem32[(ptr + 8) >> 2]);
                 ctx.currentColor[3] = bitsToF32(mem32[(ptr + 12) >> 2]);
                 applyColorMaterial(ctx);
-            });
+            }, RunOp.COLOR4F);
 
         // glColor3fv(const GLfloat *v) — ring contains 3 float bits, record as glColor3f
         regPd('glColor3fv', 'glColor3f', 3,
@@ -1128,7 +1175,7 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
                 ctx.currentColor[2] = bitsToF32(mem32[(ptr + 8) >> 2]);
                 ctx.currentColor[3] = 1.0;
                 applyColorMaterial(ctx);
-            });
+            }, RunOp.COLOR3F);
 
         }
 
@@ -1140,7 +1187,7 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
                 tc[0] = bitsToF32(mem32[ptr >> 2]);
                 tc[1] = bitsToF32(mem32[(ptr + 4) >> 2]);
                 tc[2] = 0; tc[3] = 1;
-            });
+            }, RunOp.TEXCOORD2);
     }
 
     // --- glBegin (mode) ---
@@ -1150,7 +1197,7 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
         (m32, p) => [m32[p >> 2]],
         (_mem8, mem32, ptr) => {
             beginPrimitive(ctx, mem32[ptr >> 2] >>> 0);
-        });
+        }, RunOp.BEGIN);
 
     // --- glVertex3f (x, y, z) ---
     reg('glVertex3f', 3,
@@ -1161,14 +1208,14 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
                 bitsToF32(mem32[(ptr + 4) >> 2]),
                 bitsToF32(mem32[(ptr + 8) >> 2]),
                 1);
-        });
+        }, RunOp.VERTEX3);
 
     // --- glVertex2f (x, y) ---
     reg('glVertex2f', 2,
         (m32, p) => [m32[p >> 2], m32[(p + 4) >> 2]],
         (_mem8, mem32, ptr) => {
             pushVertex(ctx, bitsToF32(mem32[ptr >> 2]), bitsToF32(mem32[(ptr + 4) >> 2]), 0, 1);
-        });
+        }, RunOp.VERTEX2);
 
     // --- glNormal3f (nx, ny, nz) ---
     reg('glNormal3f', 3,
@@ -1177,7 +1224,7 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
             ctx.currentNormal[0] = bitsToF32(mem32[ptr >> 2]);
             ctx.currentNormal[1] = bitsToF32(mem32[(ptr + 4) >> 2]);
             ctx.currentNormal[2] = bitsToF32(mem32[(ptr + 8) >> 2]);
-        });
+        }, RunOp.NORMAL3);
 
     // --- glTexCoord2f (s, t) ---
     reg('glTexCoord2f', 2,
@@ -1187,7 +1234,7 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
             tc[0] = bitsToF32(mem32[ptr >> 2]);
             tc[1] = bitsToF32(mem32[(ptr + 4) >> 2]);
             tc[2] = 0; tc[3] = 1;
-        });
+        }, RunOp.TEXCOORD2);
 
     // --- glColor4f (r, g, b, a) ---
     reg('glColor4f', 4,
@@ -1198,7 +1245,7 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
             ctx.currentColor[2] = bitsToF32(mem32[(ptr + 8) >> 2]);
             ctx.currentColor[3] = bitsToF32(mem32[(ptr + 12) >> 2]);
             applyColorMaterial(ctx);
-        });
+        }, RunOp.COLOR4F);
 
     // --- glColor3f (r, g, b) ---
     reg('glColor3f', 3,
@@ -1209,7 +1256,18 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
             ctx.currentColor[2] = bitsToF32(mem32[(ptr + 8) >> 2]);
             ctx.currentColor[3] = 1.0;
             applyColorMaterial(ctx);
-        });
+        }, RunOp.COLOR3F);
+
+    // --- glColor3ub (r, g, b) — like glColor4ub below ---
+    if (runs) reg('glColor3ub', 3,
+        (m32, p) => [m32[p >> 2], m32[(p + 4) >> 2], m32[(p + 8) >> 2]],
+        (_mem8, mem32, ptr) => {
+            ctx.currentColor[0] = (mem32[ptr >> 2] & 0xFF) / 255;
+            ctx.currentColor[1] = (mem32[(ptr + 4) >> 2] & 0xFF) / 255;
+            ctx.currentColor[2] = (mem32[(ptr + 8) >> 2] & 0xFF) / 255;
+            ctx.currentColor[3] = 1;
+            applyColorMaterial(ctx);
+        }, RunOp.COLOR3UB);
 
     // --- glColor4ub (r, g, b, a) — byte args packed as separate u32 words in ring buffer ---
     reg('glColor4ub', 4,
@@ -1220,8 +1278,9 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
             ctx.currentColor[2] = (mem32[(ptr + 8) >> 2] & 0xFF) / 255;
             ctx.currentColor[3] = (mem32[(ptr + 12) >> 2] & 0xFF) / 255;
             applyColorMaterial(ctx);
-        });
+        }, RunOp.COLOR4UB);
 
     Logger.log(LogCategory.SYSTEM,
         'Registered Tier-0 write-buffer stubs for OpenGL immediate-mode functions');
+    return runs;
 }
