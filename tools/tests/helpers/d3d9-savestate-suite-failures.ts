@@ -113,6 +113,20 @@ export function defineD3D9FailureSuite(split = false): void {
         });
     });
 
+    test("restore a v14 device only for the recorded v14 schema", async () => {
+        const { r, scene } = await sceneRig();
+        const first = await capture(r);
+        const migration = savestateParticipants.migrationFor("d3d9", { version: 14, schemaHash: "a977b3cf76fbc453" });
+        expect(migration).toBeDefined();
+        expect(savestateParticipants.migrationFor("d3d9", { version: 14, schemaHash: "a977b3cf76fbc452" })).toBeUndefined();
+        const saved = migration!.migrate(first.saved);
+        expect(bytes(saved)).toBe(bytes(first.saved));
+        freshWorker(r, snapshotRam(r));
+        await restoreInto(r, saved, first.graph);
+        expect(devices.has(r.devicePtr)).toBe(true);
+        expect(textureMeta.has(scene.tex)).toBe(true);
+    });
+
     describe("a recording that is still open is carried", () => {
         test("EndStateBlock after a load yields the block the guest was recording", async () => {
             const { r, scene } = await sceneRig();
