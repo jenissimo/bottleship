@@ -7,7 +7,7 @@ import { readBits, writeBits } from "./bitmap";
 import { capabilitiesOf } from "./capabilities";
 import { elemSize, guestViews } from "./client-arrays";
 import {
-    GL_DRAW_BUFFER, GL_DRAW_BUFFER0, GL_FLOAT, GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE, GL_READ_BUFFER, GL_UNSIGNED_INT, GL_UNSIGNED_SHORT, MAX_PIXEL_MAP_TABLE,
+    MAX_RASTER_WIDTH, GL_DRAW_BUFFER, GL_DRAW_BUFFER0, GL_FLOAT, GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE, GL_READ_BUFFER, GL_UNSIGNED_INT, GL_UNSIGNED_SHORT, MAX_PIXEL_MAP_TABLE,
 } from "./constants";
 import type { OpenGLContext } from "./context";
 import { fail } from "./objects";
@@ -78,8 +78,8 @@ export function keptFloats(ctx: OpenGLContext, pname: number): number | ArrayLik
         case 0x80AA: return ctx.sampleCoverage; // GL_SAMPLE_COVERAGE_VALUE
         case 0x0DD0: return mapGrid.subarray(1, 3); // GL_MAP1_GRID_DOMAIN
         case 0x0DD2: return [mapGrid[4], mapGrid[5], mapGrid[7], mapGrid[8]]; // GL_MAP2_GRID_DOMAIN
-        // Points and lines are one pixel wide, whatever their size: GL_POINT_SIZE_RANGE, GL_LINE_WIDTH_RANGE and both for aliased ones.
-        case 0x0B12: case 0x0B22: case 0x846D: case 0x846E: return [1, 1];
+        // GL_POINT_SIZE_RANGE, GL_LINE_WIDTH_RANGE and their aliased counterparts.
+        case 0x0B12: case 0x0B22: case 0x846D: case 0x846E: return [1, MAX_RASTER_WIDTH];
         // GL_POINT_SIZE_GRANULARITY, GL_LINE_WIDTH_GRANULARITY. Programs divide by them.
         case 0x0B13: case 0x0B23: return 0.125;
         default: return null;

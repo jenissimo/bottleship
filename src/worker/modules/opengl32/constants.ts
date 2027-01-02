@@ -22,6 +22,7 @@ export const GL_3_BYTES = 0x1408;
 export const GL_4_BYTES = 0x1409;
 
 // Primitives
+export const MAX_RASTER_WIDTH = 64;
 export const GL_POINTS = 0x0000;
 export const GL_LINES = 0x0001;
 export const GL_LINE_LOOP = 0x0002;

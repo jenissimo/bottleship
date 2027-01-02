@@ -42,7 +42,7 @@ const integer = (r: ReturnType<typeof rig>, name: number) => {
 
 describe("a plain context", () => {
     // The fixture was recorded from the module before it knew any newer context; since then only state
-    // that used to answer 0 was added, and GL_FOG_MODE got the initial value of the specification.
+    // that used to answer 0, the fog mode default and the supported point and line ranges have changed.
     test("without newer contexts answers exactly what it always answered", () => {
         flags.__gl32Contexts = false;
         expect(describePlainContext(rig())).toEqual(plainContext);
