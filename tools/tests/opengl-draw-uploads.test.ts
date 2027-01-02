@@ -28,8 +28,8 @@ function gpu() {
             setBindGroup(_slot: number, { entries }: { entries: { resource: { buffer?: Bytes } }[] }, [offset]: number[]) {
                 uniforms = entries.find(({ resource }) => resource.buffer)!.resource.buffer!; block = offset;
             },
-            draw(count: number) {
-                const [from, start, values, place] = [vertices.bytes, at, uniforms.bytes, block];
+            draw(count: number, _instances: number, firstVertex = 0) {
+                const [from, start, values, place] = [vertices.bytes, at + firstVertex * STRIDE, uniforms.bytes, block];
                 open.push(() => draws.push({
                     positions: Array.from({ length: count }, (_, i) => [...new Float32Array(from.buffer, start + i * STRIDE, 3)]),
                     uniforms: [...new Float32Array(values.buffer, place, BLOCK / 4)],
